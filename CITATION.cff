@@ -1,0 +1,72 @@
+cff-version: 1.2.0
+title: "RELION-5 Neon: Performance-Optimized Fork of RELION 5.1.1"
+message: "If you use RELION-5 Neon in your research, please cite upstream RELION, any companion tools used in your workflow, and this repository."
+type: software
+version: "5.0.0"
+date-released: "2026-12-18"
+license: GPL-2.0-or-later
+repository-code: "https://github.com/LabBMH/relion-5-neon"
+authors:
+  - family-names: "Unseld"
+    given-names: "Ole"
+    email: "ole.unseld@ki.se"
+    affiliation: "LabBMH"
+keywords:
+  - cryo-EM
+  - single-particle analysis
+  - RELION
+  - CUDA
+  - GPU acceleration
+  - Bayesian polishing
+  - structural biology
+references:
+  - type: article
+    title: "RELION: Implementation of a Bayesian approach to cryo-EM structure determination"
+    authors:
+      - family-names: "Scheres"
+        given-names: "Sjors H. W."
+    journal: "Journal of Structural Biology"
+    volume: 180
+    issue: 3
+    start: 519
+    end: 530
+    year: 2012
+    doi: "10.1016/j.jsb.2012.09.006"
+  - type: article
+    title: "Data-driven regularization lowers the size barrier of cryo-EM structure determination"
+    authors:
+      - family-names: "Kimanius"
+        given-names: "Dari"
+      - family-names: "Jamali"
+        given-names: "Kiarash"
+      - family-names: "Wilkinson"
+        given-names: "Michael E."
+      - family-names: "Lovestam"
+        given-names: "Sofia"
+      - family-names: "Velazhahan"
+        given-names: "Vaithish"
+      - family-names: "Nakane"
+        given-names: "Takanori"
+      - family-names: "Scheres"
+        given-names: "Sjors H. W."
+    journal: "Nature Methods"
+    volume: 21
+    start: 1216
+    end: 1221
+    year: 2024
+    doi: "10.1038/s41592-024-02304-8"
+  - type: article
+    title: "A Bayesian approach to beam-induced motion correction in cryo-EM single-particle analysis"
+    authors:
+      - family-names: "Zivanov"
+        given-names: "Jasenko"
+      - family-names: "Nakane"
+        given-names: "Takanori"
+      - family-names: "Scheres"
+        given-names: "Sjors H. W."
+    journal: "IUCrJ"
+    volume: 6
+    start: 5
+    end: 17
+    year: 2019
+    doi: "10.1107/S205225251801463X"
