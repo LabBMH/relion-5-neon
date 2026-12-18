@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Adapted from ideas in moritztng/tt-cryo (Moritz Tang & contributors, GPL-2.0/MIT)
+// Adapted from ideas in moritztng/tt-cryo (Moritz Thüning & contributors, GPL-2.0/MIT)
 // Implemented and modified 2026 by RELION-5 Neon contributors (LabBMH).
 #ifndef PEER_MEMORY_H_
 #define PEER_MEMORY_H_

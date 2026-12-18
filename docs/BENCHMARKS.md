@@ -24,7 +24,7 @@ All RELION-5 Neon runs used **zero `--free_gpu_memory` flags** (0 OOMs across 11
 
 ### Datasets Tested
 1. **EMPIAR-10028** (*Plasmodium falciparum* 80S Ribosome): `360px` box (`1.34 A/px`), 105,247 polished particles (Wong et al. 2014, *eLife* 3:e03080).
-2. **EMPIAR-10061** (Beta-Galactosidase / RELION 5.0 Tutorial subset): `256px` box, 4,760 particles (`4,452` post-2D subset for cross-arch 2D/InitialModel) and 24 native `uint16` ADOBE_DEFLATE K2 movies (Bartesaghi et al. 2015, *Science* 348:1147-1151).
+2. **EMPIAR-10204** (Beta-Galactosidase / RELION 5.0 Tutorial subset): `256px` box, 4,760 particles (`4,452` post-2D subset for cross-arch 2D/InitialModel) and 24 native `uint16` ADOBE_DEFLATE K2 movies from a 200 kV JEOL CRYO ARM 200 (`0.885 A/px`; Kato, Terahara & Namba, `EMD-6840`, https://doi.org/10.6019/EMPIAR-10204).
 3. **Anonymized Large-Box & K3 Stress Datasets** *(Sections 6 and 7B only)*: Internal `352^3 / 448^3 / 512^3` single-particle and `5760x4092` K3 movie datasets used to measure large-box VRAM ceilings and picking/extraction/utility speedups vs Stock RELION 5.1.1 until replaced with public EMPIAR equivalents in a future update.
 
 ### Representative CLI Parameters Used
@@ -81,7 +81,7 @@ All headline wall-time benchmarks above ran on local NVMe scratch so network jit
 
 ![Workstation A 2x RTX 4090 Headline Speedups](benchmarks/fig1_headline_speedups.png)
 
-### 3A. 3D Auto-Refine, Class3D & Utilities (EMPIAR-10028 & EMPIAR-10061)
+### 3A. 3D Auto-Refine, Class3D & Utilities (EMPIAR-10028 & EMPIAR-10204)
 
 | Workload (2x RTX 4090, `--pad 2`) | Scope & Iters | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Validation |
 |---|---|---:|---:|---:|---|
@@ -108,7 +108,7 @@ All headline wall-time benchmarks above ran on local NVMe scratch so network jit
 | **80S `InitialModel K=3` 1-GPU** (105k) | Full (`200` it) | - | **`744.34 s`** | - | `10.6 GiB` | M-step `4.4 s` (`32.8x` faster than CPU M-step) |
 | **80S `InitialModel K=1` 1-GPU** (2k, `-j 1`) | Full (`50` it) | `198.58 s` | **`29.97 s`** | **`6.63x`** | `23.9 -> 3.4 GiB` | M-step `86.93 -> 0.36 s` (`240x` vs Stock) |
 
-### 3C. Bayesian Polishing (EMPIAR-10061 Beta-Gal, All 24 Native `uint16` DEFLATE Movies, 4,760 Particles)
+### 3C. Bayesian Polishing (EMPIAR-10204 Beta-Gal, All 24 Native `uint16` DEFLATE Movies, 4,760 Particles)
 
 | Polishing Mode (Workstation A) | Stock 5.1.1 (CPU) | Neon `v5.0.0` | Speedup vs Stock | Peak RSS | Mean CC vs Stock (24 `.mrcs`) |
 |---|---:|---:|---:|---:|---|
@@ -163,7 +163,7 @@ A single compiled multi-architecture binary (`-DCUDA_ARCH="75;86"`) ran every wo
 | `--K 50` (VDAM 200 it) | `275.85 s` | **`35.81 s`** | **`7.70x`** | - | - | - | `2.4 GiB` VRAM | - |
 | `--K 200` (VDAM 200 it) | `469.43 s` | **`75.07 s`** | **`6.25x`** | - | - | - | `5.7 GiB` VRAM | - |
 
-### 5B. Bayesian Polishing Parameter Invariance (EMPIAR-10061 Beta-Gal Native `uint16` DEFLATE, 24 Movies)
+### 5B. Bayesian Polishing Parameter Invariance (EMPIAR-10204 Beta-Gal Native `uint16` DEFLATE, 24 Movies)
 
 | Polishing Parameter Variation | Stock CPU (`--j 24`) | Neon CPU (`--j 24`) | Neon GPU (`--gpu 0 --j 8`) | CPU / GPU Speedup | Min CC vs Stock (24 `.mrcs`) |
 |---|---:|---:|---:|---:|---|
@@ -211,7 +211,7 @@ A single compiled multi-architecture binary (`-DCUDA_ARCH="75;86"`) ran every wo
 
 Both panels in Figure 5 compare strictly identical single-dataset jobs against untouched **Stock RELION 5.1.1** on an explicitly labeled `[Log10 Scale]` axis. The tables below provide the exact underlying **Stock RELION 5.1.1 vs RELION-5 Neon `v5.0.0`** wall times for both **CPU-only** and **opt-in `--gpu`** modes, plus **local NVMe vs shared network storage (NFS)** measurements.
 
-### 7A. Public Datasets: EMPIAR-10028 (`360^3`, 105k) & EMPIAR-10061 (`256^3`, 4.7k / 24 Movies)
+### 7A. Public Datasets: EMPIAR-10028 (`360^3`, 105k) & EMPIAR-10204 (`256^3`, 4.7k / 24 Movies)
 
 | SPA Stage | Dataset & Workstation | Stock 5.1.1 | Neon CPU | Neon `--gpu` | Speedup vs Stock (CPU / GPU) |
 |---|---|---:|---:|---:|---|
@@ -280,5 +280,5 @@ Measured on Workstation A (`24C/48T`, RTX 4090) comparing identical jobs on loca
 ### EMPIAR-10028 80S Ribosome Converged 25-Iter `Class2D EM` (`K=50`, 10k particles, `7.20 A`)
 ![EMPIAR-10028 Class2D EM 25-Iter Contact Sheet](benchmarks/contact_sheet_80s_class2d_em25.png)
 
-### EMPIAR-10061 Beta-Galactosidase Cross-Arch `Class2D VDAM` (`sm_86` 12 GiB & `sm_75` 11 GiB)
-![EMPIAR-10061 Cross-Arch Class2D VDAM Contact Sheet](benchmarks/contact_sheet_betagal_class2d_xarch.png)
+### EMPIAR-10204 Beta-Galactosidase Cross-Arch `Class2D VDAM` (`sm_86` 12 GiB & `sm_75` 11 GiB)
+![EMPIAR-10204 Cross-Arch Class2D VDAM Contact Sheet](benchmarks/contact_sheet_betagal_class2d_xarch.png)

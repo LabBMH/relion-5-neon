@@ -33,8 +33,8 @@ RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with f
 
 | Pipeline Stage | Scope | Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
 |---|---|---|---|---:|---:|---:|---|
-| **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10061 Beta-Gal | RTX 4090 / 3080 Ti (`--gpu`) | `117.2` / `279.3 s` | **`15.1` / `25.2 s`** | **`7.79x` / `11.07x`** | `2.6 GiB`; `7.61x` on K3 `bin=1` |
-| **`CTFFIND 5.0.2` (batch)** | Full (24 mics) | EMPIAR-10061 Beta-Gal | 24C / 14C CPU | `3.53` / `4.84 s` | **`0.62` / `1.19 s`** | **`5.69x` / `4.07x`** | `7.7x-17.3x` on K3 PS/tilt+thickness |
+| **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10204 Beta-Gal | RTX 4090 / 3080 Ti (`--gpu`) | `117.2` / `279.3 s` | **`15.1` / `25.2 s`** | **`7.79x` / `11.07x`** | `2.6 GiB`; `7.61x` on K3 `bin=1` |
+| **`CTFFIND 5.0.2` (batch)** | Full (24 mics) | EMPIAR-10204 Beta-Gal | 24C / 14C CPU | `3.53` / `4.84 s` | **`0.62` / `1.19 s`** | **`5.69x` / `4.07x`** | `7.7x-17.3x` on K3 PS/tilt+thickness |
 | **`AutoPick` (LoG / Template)** | Full (12 K3 mics) | K3 micrographs | 24C CPU / RTX 4090 | baseline | - | **`3.53x` / `1.50x`** | `100.000%` bit-exact (`0.0000 px`) |
 | **`AutoPick` Topaz daemon** | Full (12 K3 mics) | K3 micrographs | RTX 4090 | `35.0 s` | **`4.5 s`** | **`7.73x`** (`7.87x` NFS) | `75,031/75,031` bit-exact; `5-8x` less VRAM |
 | **`Extract` (`preprocess`)** | Full (128 K3 mics) | 4,282 K3 particles | 24C CPU / RTX 4090 (`--gpu`) | baseline | - | **`5.00x`** CPU / **`8.42x`** GPU | `5.26x` CPU on NFS; bit-exact dust removal |
@@ -47,8 +47,8 @@ RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with f
 | **`Class3D` Align (Std / Blush)** | Fixed (`5` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (stream) | `447` / `654 s` | **`92` / `121 s`** | **`4.85x` / `5.41x`** | `2.1` / `5.8 GiB` (`3.17x`/`3.74x` preread) |
 | **`Class3D --skip_align`** | Fixed (`5` iters) | 80S (105k) / Beta-Gal | 2x 4090 / 1x 3080 Ti | `424` / `576 s` (+Blush) | **`111` / `53 s`** | **`3.83x` / `10.80x`** | `2.87x` / `7.28x` without Blush |
 | **`CtfRefine`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `939.7 s` | **`311.0`** / **`163.9 s`** | **`3.02x`** CPU / **`5.73x`** GPU | `6.9 GiB` VRAM; `4.97x-5.14x` on Beta-Gal |
-| **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10061 Beta-Gal | 24C/48T CPU | `979.1 s` | **`134.8 s`** | **`7.26x`** | Exact `0.45 1290 2.655` |
-| **`Polish Apply`** | Full (24 movies, 4,760 pts) | EMPIAR-10061 Beta-Gal | 24C CPU / 2x 4090 MPI | `229.9 s` | **`15.3`** / **`19.0 s`** | **`15.00x`** CPU / **`12.11x`** GPU | `10.2 GiB` RSS, CC `0.999994` (`0.0` diff) |
+| **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10204 Beta-Gal | 24C/48T CPU | `979.1 s` | **`134.8 s`** | **`7.26x`** | Exact `0.45 1290 2.655` |
+| **`Polish Apply`** | Full (24 movies, 4,760 pts) | EMPIAR-10204 Beta-Gal | 24C CPU / 2x 4090 MPI | `229.9 s` | **`15.3`** / **`19.0 s`** | **`15.00x`** CPU / **`12.11x`** GPU | `10.2 GiB` RSS, CC `0.999994` (`0.0` diff) |
 | **`Particle Subtract`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `449.0 s` | **`102.8`** / **`13.0 s`** | **`4.37x`** CPU / **`34.54x`** GPU | `3.9 GiB` VRAM |
 | **`Reconstruct 3D`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `744.7 s` | **`202.2`** / **`22.3 s`** | **`3.68x`** CPU / **`33.38x`** GPU | Exact FP64 GPU M-step (`5.3 GiB`) |
 | **`MaskCreate`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 6T CPU / RTX 4090 (`--gpu`) | `32.5` / `18.4 s` | **`0.47 s`** GPU / **`0.44 s`** CPU | **`69.04x`** GPU / **`41.77x`** CPU | `1.5 GiB` VRAM on `360^3` |
@@ -149,8 +149,8 @@ Without the foundational work of the upstream **RELION** developers, companion-t
 - **spIsoNet** (`IsoNet-cryoET/spIsoNet`): [Liu et al. (2025, *Nature Methods*)](https://doi.org/10.1038/s41592-024-02505-1).
 - **RECOVAR** (`ma-gilles/recovar`): [Gilles & Singer (2025, *PNAS*)](https://doi.org/10.1073/pnas.2419140122).
 - **3DFSC, Sphericity, SCF\* & Orientation Diagnostics** (metrics implemented in `relion_neon_diag`): [Wadell (1935, *J. Geol.*)](https://doi.org/10.1086/624298); [Tan et al. (2017, *Nature Methods*)](https://doi.org/10.1038/nmeth.4347); [Baldwin & Lyumkis (2020, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2019.09.002); [Baldwin & Lyumkis (2021, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2020.06.003); [Peretroukhin, McLean & Punjani (2026, *bioRxiv*)](https://doi.org/10.64898/2026.08.11.744264).
-- **Upstream Open-Source Optimization Projects**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16` & `feature/cpu-polishing`); Moritz Tang & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
-- **Public Benchmark Datasets**: **EMPIAR-10028** 80S Ribosome ([Wong et al., 2014, *eLife*](https://doi.org/10.7554/eLife.03080)) and **EMPIAR-10061** Beta-Galactosidase ([Bartesaghi et al., 2015, *Science*](https://doi.org/10.1126/science.aab1576)).
+- **Upstream Open-Source Optimization Projects**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16` & `feature/cpu-polishing`); Moritz Thüning & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
+- **Public Benchmark Datasets**: **EMPIAR-10028** 80S Ribosome ([Wong et al., 2014, *eLife*](https://doi.org/10.7554/eLife.03080)) and **EMPIAR-10204** Beta-Galactosidase / RELION 5.0 Tutorial ([Kato, Terahara & Namba, EMD-6840](https://doi.org/10.6019/EMPIAR-10204)).
 
 ### Methodological Inspiration & Prior Art
 

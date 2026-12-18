@@ -14,4 +14,4 @@ Concise description of the change, affected subsystem(s), and motivation.
 - [ ] GPL-2.0 compatibility preserved for all core binaries
 
 ## Benchmark & Parity Summary
-Provide dataset (e.g. EMPIAR-10028 / EMPIAR-10061), hardware specs, wall times, peak VRAM/RAM, and numerical parity metrics (CC, FSC, max diff).
+Provide dataset (e.g. EMPIAR-10028 / EMPIAR-10204), hardware specs, wall times, peak VRAM/RAM, and numerical parity metrics (CC, FSC, max diff).

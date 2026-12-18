@@ -435,7 +435,7 @@ def make_fig4(data):
 def make_fig5(data):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 7.6), gridspec_kw={"width_ratios": [1.08, 1.0]})
 
-    # Left: EMPIAR-10061 Beta-Galactosidase (identical dataset on 2x 4090 vs 1x 3080 Ti)
+    # Left: EMPIAR-10204 Beta-Galactosidase (identical dataset on 2x 4090 vs 1x 3080 Ti)
     bg = data["fig5_pipeline"]["betagal"]
     bg_stages = [r["stage"] for r in bg]
     bg_4090 = [r["sp_4090"] for r in bg]
@@ -462,7 +462,7 @@ def make_fig5(data):
     ax1.set_yticklabels(bg_stages, fontsize=8.8)
     ax1.invert_yaxis()
     ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 [Log10 Scale]")
-    ax1.set_title("EMPIAR-10061 Beta-Galactosidase (256^3) [Log10 Scale]")
+    ax1.set_title("EMPIAR-10204 Beta-Galactosidase (256^3) [Log10 Scale]")
     ax1.grid(axis="x", which="both", alpha=0.6)
     ax1.legend(loc="lower right", fontsize=8.4)
 
