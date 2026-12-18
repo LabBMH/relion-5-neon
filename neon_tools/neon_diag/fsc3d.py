@@ -6,8 +6,9 @@ community diagnostic conventions:
 - Conical 3DFSC & Wadell Sphericity (Tan et al., Nature Methods 2017;
   Wadell, J. Geol. 1935)
 - Conical FSC Area Ratio (cFAR) & Toroidal FSC Area Ratio / Relative Signal
-  (tFAR), conceptually inspired by CryoSPARC Orientation Diagnostics
-  (Structura Biotechnology Inc.)
+  (tFAR), conceptually inspired by Peretroukhin, McLean & Punjani (2026,
+  bioRxiv, https://doi.org/10.64898/2026.08.11.744264) and CryoSPARC
+  Orientation Diagnostics (Structura Biotechnology Inc.)
 
 Memory & performance invariants:
 - Sequential ``rfftn``: copies read-only ``mrcfile`` mmap to writable FP32,

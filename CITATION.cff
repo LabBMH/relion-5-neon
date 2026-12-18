@@ -244,3 +244,15 @@ references:
     end: 1221
     year: 2020
     doi: "10.1038/s41592-020-00990-8"
+  - type: article
+    title: "cFAR and Relative Signal: Diagnosing Preferred Orientation in Single-Particle Cryo-EM"
+    authors:
+      - family-names: "Peretroukhin"
+        given-names: "Valentin"
+      - family-names: "McLean"
+        given-names: "Michael"
+      - family-names: "Punjani"
+        given-names: "Ali"
+    journal: "bioRxiv"
+    year: 2026
+    doi: "10.64898/2026.08.11.744264"
