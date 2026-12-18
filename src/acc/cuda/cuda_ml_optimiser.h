@@ -14,6 +14,10 @@
 
 #include "src/acc/acc_ml_optimiser.h"
 #include "src/acc/acc_ptr.h"
+#ifndef ACC_DOUBLE_PRECISION
+#include "src/acc/cuda/a2_prior_cache.h"
+#endif
+#include <memory>
 
 class MlDeviceBundle
 {
@@ -30,23 +34,65 @@ public:
 
 	//Used for precalculations of projection setup
 	bool generateProjectionPlanOnTheFly;
+
 	std::vector< AccProjectorPlan > coarseProjectionPlans;
 
 	MlOptimiser *baseMLO;
 
 	int device_id;
+	int compute_capability_major;
 
 	int rank_shared_count;
 
 	bool haveWarnedRefinementMem;
+
+	// Opaque per-iteration GPU cache for --skip_align (cleared before allocator leak checks & in destructor)
+	void *skipAlignCache;
+	// Opaque per-iteration shared projection cache for A2 batched coarse scoring
+	void *a2cache;
+	// Opaque per-iteration shared multi-class 2D projection cache for A2-2D batched coarse scoring
+	void *a2_2dcache;
+
+#ifdef RELION_CUDA_FLOAT2_TEX
+	// Packed 2D layered texture for multi-class Class2D coarse diff2 (single launch across all active classes)
+	cudaArray_t layered2DArray;
+	cudaTextureObject_t layered2DTex;
+	int layered2DX;
+	int layered2DY;
+	int layered2DLayers;
+	int layered2DInitY;
+	int layered2DMaxR;
+	XFLOAT layered2DPadFactor;
+	bool layered2DValid;
+	uint64_t layered2DGen;
+
+	void buildLayered2DProjector();
+	void clearLayered2DProjector();
+#endif
 
 	MlDeviceBundle(MlOptimiser *baseMLOptimiser):
 			baseMLO(baseMLOptimiser),
 			generateProjectionPlanOnTheFly(false),
 			rank_shared_count(1),
 			device_id(-1),
+			compute_capability_major(0),
 			haveWarnedRefinementMem(false),
-			allocator(NULL)
+			allocator(NULL),
+			skipAlignCache(NULL),
+			a2cache(NULL),
+			a2_2dcache(NULL)
+#ifdef RELION_CUDA_FLOAT2_TEX
+			, layered2DArray(0),
+			layered2DTex(0),
+			layered2DX(0),
+			layered2DY(0),
+			layered2DLayers(0),
+			layered2DInitY(0),
+			layered2DMaxR(0),
+			layered2DPadFactor((XFLOAT)0),
+			layered2DValid(false),
+			layered2DGen(0)
+#endif
 	{};
 
 	void setDevice(int did)
@@ -57,20 +103,65 @@ public:
 	size_t checkFixedSizedObjects(int shares);
 	void setupFixedSizedObjects();
 	void setupTunableSizedObjects(size_t allocationSize);
+	void uploadProjectors(const std::vector<bool> *skip_direct_uploaded = NULL);
+	void rebuildCoarseProjectionPlans();
+	void prepareForNextIteration(const std::vector<bool> *uploaded_gpu_direct = NULL);
+#ifdef RELION_CUDA_FLOAT2_TEX
+	void prepareProjectorTexturesForDirectUpload(int current_size, std::vector<void*> &out_tex_arrays_3d);
+	bool prepareProjectorTexturesForDirectUpload2D(int current_size,
+	                                               std::vector<void*> &out_tex2d_ptrs,
+	                                               std::vector<size_t> &out_tex2d_pitches,
+	                                               void *&out_layered_array,
+	                                               int &out_xdim, int &out_ydim);
+#endif
 
 	void syncAllBackprojects()
 	{
 		DEBUG_HANDLE_ERROR(cudaDeviceSynchronize());
 	}
 
+	void clearSkipAlignCache();
+	void a2ReleaseCache();
+	void a2_2dReleaseCache();
 
 	~MlDeviceBundle()
 	{
+		int prevDev = -1;
+		bool switchedDev = false;
+		if (device_id >= 0)
+		{
+			if (cudaGetDevice(&prevDev) == cudaSuccess)
+			{
+				if (prevDev != device_id)
+				{
+					if (cudaSetDevice(device_id) == cudaSuccess)
+						switchedDev = true;
+					else
+						cudaGetLastError();
+				}
+			}
+			else
+			{
+				cudaGetLastError();
+				prevDev = -1;
+			}
+		}
+		clearSkipAlignCache();
+		a2ReleaseCache();
+		a2_2dReleaseCache();
+#ifdef RELION_CUDA_FLOAT2_TEX
+		clearLayered2DProjector();
+#endif
 		projectors.clear();
 		backprojectors.clear();
 		coarseProjectionPlans.clear();
 		//Delete this lastly
 		delete allocator;
+		if (switchedDev && prevDev >= 0)
+		{
+			if (cudaSetDevice(prevDev) != cudaSuccess)
+				cudaGetLastError();
+		}
 	}
 
 };
@@ -82,6 +173,8 @@ public:
 
    //Class streams ( for concurrent scheduling of class-specific kernels)
 	std::vector< cudaStream_t > classStreams;
+	std::vector< cudaEvent_t > classEvents;
+	cudaEvent_t mainEvent;
 	cudaError_t errorStatus;
 
 	CudaFFT transformer1;
@@ -103,6 +196,15 @@ public:
 	//Used for precalculations of projection setup
 	bool generateProjectionPlanOnTheFly;
 
+	// Per-worker A2 cuBLAS/cuBLASLt state, fd2fine workspace, orientation prior cache, and H7-S10/H14 caches
+	void *a2thread;
+	void *fd2ws;
+#ifndef ACC_DOUBLE_PRECISION
+	A2PriorCache priorCache;
+#endif
+	std::shared_ptr<void> s10minv;
+	std::shared_ptr<void> h14shells;
+
 
 #ifdef TIMING_FILES
 	relion_timer timer;
@@ -121,19 +223,99 @@ public:
 			timer(timing_fnm),
 #endif
 			errorStatus((cudaError_t)0),
+			mainEvent(0),
 			allocator(bundle->allocator),
-			generateProjectionPlanOnTheFly(bundle->generateProjectionPlanOnTheFly)
+			generateProjectionPlanOnTheFly(bundle->generateProjectionPlanOnTheFly),
+			a2thread(NULL),
+			fd2ws(NULL)
 	{};
 
 	void resetData();
+	void refreshForNextIteration();
+	void a2ReleaseThread();
+	void fd2ReleaseThread();
+
+	void releaseIterationCaches()
+	{
+		int prevDev = -1;
+		bool switchedDev = false;
+		if (device_id >= 0)
+		{
+			if (cudaGetDevice(&prevDev) == cudaSuccess)
+			{
+				if (prevDev != device_id)
+				{
+					if (cudaSetDevice(device_id) == cudaSuccess)
+						switchedDev = true;
+					else
+						cudaGetLastError();
+				}
+			}
+			else
+			{
+				cudaGetLastError();
+				prevDev = -1;
+			}
+		}
+		a2ReleaseThread();
+		fd2ReleaseThread();
+#ifndef ACC_DOUBLE_PRECISION
+		priorCache.release();
+#endif
+		s10minv.reset();
+		h14shells.reset();
+		if (allocator != NULL)
+			allocator->flushThreadCache();
+		if (switchedDev && prevDev >= 0)
+		{
+			if (cudaSetDevice(prevDev) != cudaSuccess)
+				cudaGetLastError();
+		}
+	}
 
 	void doThreadExpectationSomeParticles(int thread_id);
 
 	~MlOptimiserCuda()
 	{
-		for (int i = 0; i < classStreams.size(); i++)
+		releaseIterationCaches();
+		int prevDev = -1;
+		bool switchedDev = false;
+		if (device_id >= 0)
+		{
+			if (cudaGetDevice(&prevDev) == cudaSuccess)
+			{
+				if (prevDev != device_id)
+				{
+					if (cudaSetDevice(device_id) == cudaSuccess)
+						switchedDev = true;
+					else
+						cudaGetLastError();
+				}
+			}
+			else
+			{
+				cudaGetLastError();
+				prevDev = -1;
+			}
+		}
+		for (size_t i = 0; i < classStreams.size(); i++)
 			if (classStreams[i] != NULL)
-				HANDLE_ERROR(cudaStreamDestroy(classStreams[i]));
+				if (cudaStreamDestroy(classStreams[i]) != cudaSuccess)
+					cudaGetLastError();
+		for (size_t i = 0; i < classEvents.size(); i++)
+			if (classEvents[i] != 0)
+				if (cudaEventDestroy(classEvents[i]) != cudaSuccess)
+					cudaGetLastError();
+		if (mainEvent != 0)
+			if (cudaEventDestroy(mainEvent) != cudaSuccess)
+				cudaGetLastError();
+		transformer1.clear();
+		transformer2.clear();
+		if (switchedDev && prevDev >= 0)
+		{
+			if (cudaSetDevice(prevDev) != cudaSuccess)
+				cudaGetLastError();
+		}
 	}
 
 	CudaCustomAllocator *getAllocator()	
@@ -142,5 +324,7 @@ public:
 	};
 	
 };
+
+void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_first_part_id, long int my_last_part_id);
 
 #endif

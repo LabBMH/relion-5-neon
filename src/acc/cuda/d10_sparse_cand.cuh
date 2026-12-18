@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Adapted from ideas in moritztng/tt-cryo (Moritz Tang & contributors, GPL-2.0/MIT)
+// Implemented and modified 2026 by RELION-5 Neon contributors (LabBMH).
+#ifndef D10_SPARSE_CAND_CUH_
+#define D10_SPARSE_CAND_CUH_
+
+/*
+ * Wave 14C (D10): Sparse coarse->fine candidate list (W=40) eliminating dense Mweight
+ * and dense Mcoarse_significant allocation/scan when adaptive_oversampling > 0.
+ * Concept adapted from moritztng/tt-cryo (relion5-tt-candidates.patch, GPL-2.0) and
+ * integrated cleanly with BOTH single-particle CUDA and Wave 13 A2+A0 stageC + D8 GPU histogram
+ * + FD3 / I61 / H13-S4 fine job building.
+ *
+ * Runtime controls:
+ *   RELION_D10_SPARSE_CAND = 1 (default): enable sparse coarse->fine candidate bridge
+ *                          = 0          : disable (use dense Mweight + Mcoarse_significant)
+ *                          = 2          : enable + self-check significant (iorientclass, itrans) set vs dense
+ *   RELION_D10_WINDOW      = 40.0 (default): log-likelihood window above best_e
+ */
+
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cmath>
+#include <vector>
+#include <algorithm>
+#include <limits>
+#include "src/acc/acc_ptr.h"
+#include "src/acc/cuda/d8_hist_thresh.cuh"
+
+namespace d10cand {
+
+inline int mode()
+{
+	static const int m = []() {
+		const char *e = std::getenv("RELION_D10_SPARSE_CAND");
+		return (e && *e) ? std::atoi(e) : 1;
+	}();
+	return m;
+}
+
+inline float window()
+{
+	static const float w = []() {
+		const char *e = std::getenv("RELION_D10_WINDOW");
+		float v = (e && *e) ? (float)std::atof(e) : 40.0f;
+		return (v >= 20.0f) ? v : 40.0f;
+	}();
+	return w;
+}
+
+struct ClassSlice
+{
+	const unsigned long *d_iorientclasses;
+	const float         *d_allWeights;
+	size_t               ori_num;
+	uint32_t             iclass;
+};
+
+struct CandPair
+{
+	uint32_t iorientclass;
+	uint32_t itrans;
+	bool operator<(const CandPair &o) const
+	{
+		return (iorientclass < o.iorientclass) ||
+		       (iorientclass == o.iorientclass && itrans < o.itrans);
+	}
+	bool operator==(const CandPair &o) const
+	{
+		return iorientclass == o.iorientclass && itrans == o.itrans;
+	}
+};
+
+struct D10MinState
+{
+	float    min_diff2;
+	float    best_e;
+	uint32_t valid_any;
+	uint32_t nonfinite;
+};
+
+struct D10HostScratch
+{
+	D10MinState *h_min = nullptr;
+	uint32_t    *h_cnt = nullptr;
+	int dev = -1;
+
+	void ensure(int cur_dev)
+	{
+		if (h_min != nullptr && dev == cur_dev)
+			return;
+		release();
+		dev = cur_dev;
+		if (cudaHostAlloc((void **)&h_min, sizeof(D10MinState), cudaHostAllocDefault) != cudaSuccess)
+			h_min = nullptr;
+		if (cudaHostAlloc((void **)&h_cnt, sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess)
+			h_cnt = nullptr;
+		if (!h_min || !h_cnt)
+		{
+			cudaGetLastError();
+			release();
+		}
+	}
+
+	void release()
+	{
+		if (h_min) { cudaFreeHost(h_min); h_min = nullptr; }
+		if (h_cnt) { cudaFreeHost(h_cnt); h_cnt = nullptr; }
+		dev = -1;
+	}
+
+	~D10HostScratch() { release(); }
+};
+
+inline D10HostScratch &tlsScratch()
+{
+	static thread_local D10HostScratch s;
+	return s;
+}
+
+struct SparseCoarseResult
+{
+	bool ok = false;
+	float min_diff2 = 0.0f;
+	double sum_weight = 0.0;
+	float significant_weight = 0.0f;
+	float max_weight = 0.0f;
+	size_t max_coarse_idx = 0;
+	long int nr_significant = 0;
+	std::vector<CandPair> sig_pairs; // sorted ascending by (iorientclass, itrans)
+};
+
+constexpr int kD10Threads = 256;
+constexpr int kD10MaxBlocks = 128;
+
+__device__ __forceinline__ void atomicMinFloat(float *addr, float val)
+{
+	int *addr_as_i = reinterpret_cast<int *>(addr);
+	int old = *addr_as_i, assumed;
+	do {
+		assumed = old;
+		if (__int_as_float(assumed) <= val)
+			break;
+		old = atomicCAS(addr_as_i, assumed, __float_as_int(val));
+	} while (assumed != old);
+}
+
+static __global__ void __launch_bounds__(kD10Threads)
+d10_find_min_e_kernel(
+	const ClassSlice * __restrict__ slices,
+	const size_t * __restrict__ slice_offsets,
+	int n_slices,
+	size_t total_n,
+	size_t nr_trans,
+	size_t ori_base,
+	uint32_t iclass_min,
+	const float * __restrict__ pdf_ori,
+	const bool  * __restrict__ pdf_ori_zero,
+	const float * __restrict__ pdf_off,
+	const bool  * __restrict__ pdf_off_zero,
+	D10MinState *out)
+{
+	__shared__ float s_min_d2[kD10Threads / 32];
+	__shared__ float s_min_e[kD10Threads / 32];
+	__shared__ uint32_t s_valid;
+	__shared__ uint32_t s_nf;
+
+	const int tid = threadIdx.x;
+	if (tid == 0) { s_valid = 0u; s_nf = 0u; }
+	__syncthreads();
+
+	float my_d2 = INFINITY;
+	float my_e  = INFINITY;
+	uint32_t my_valid = 0u;
+	uint32_t my_nf = 0u;
+
+	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
+	for (size_t g = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)tid; g < total_n; g += stride)
+	{
+		// Binary search slice (typically 1..8 slices)
+		int lo = 0, hi = n_slices - 1;
+		while (lo < hi)
+		{
+			const int mid = (lo + hi + 1) >> 1;
+			if (slice_offsets[mid] <= g) lo = mid;
+			else hi = mid - 1;
+		}
+		const ClassSlice &sl = slices[lo];
+		const size_t loc = g - slice_offsets[lo];
+		const float d2 = sl.d_allWeights[loc];
+		if (!isfinite(d2)) { my_nf = 1u; continue; }
+		if (d2 < my_d2) my_d2 = d2;
+
+		const size_t o = loc / nr_trans;
+		const size_t t = loc - o * nr_trans;
+		const size_t ioc = (size_t)sl.d_iorientclasses[o];
+		const size_t ori_idx = ioc - ori_base;
+		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
+		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
+		{
+			// pdf_ori / pdf_off store log(prior) (non-positive), matching weights_exponent_coarse:
+			// diff2 - min_diff2 - log(pdf_ori) - log(pdf_off) = e - min_diff2
+			const float e = d2 - pdf_ori[ori_idx] - pdf_off[off_idx];
+			if (isfinite(e))
+			{
+				if (e < my_e) my_e = e;
+				my_valid = 1u;
+			}
+			else
+				my_nf = 1u;
+		}
+	}
+
+	for (int off = 16; off > 0; off >>= 1)
+	{
+		const float od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
+		const float oe  = __shfl_down_sync(0xffffffffu, my_e, off);
+		if (od2 < my_d2) my_d2 = od2;
+		if (oe  < my_e)  my_e  = oe;
+	}
+	if ((tid & 31) == 0)
+	{
+		s_min_d2[tid >> 5] = my_d2;
+		s_min_e[tid >> 5]  = my_e;
+	}
+	if (my_valid) atomicOr(&s_valid, 1u);
+	if (my_nf)    atomicOr(&s_nf, 1u);
+	__syncthreads();
+
+	if (tid == 0)
+	{
+		float bd2 = s_min_d2[0], be = s_min_e[0];
+		for (int w = 1; w < kD10Threads / 32; w++)
+		{
+			if (s_min_d2[w] < bd2) bd2 = s_min_d2[w];
+			if (s_min_e[w]  < be)  be  = s_min_e[w];
+		}
+		if (isfinite(bd2)) atomicMinFloat(&out->min_diff2, bd2);
+		if (isfinite(be))  atomicMinFloat(&out->best_e, be);
+		if (s_valid) atomicOr(&out->valid_any, 1u);
+		if (s_nf)    atomicOr(&out->nonfinite, 1u);
+	}
+}
+
+static __global__ void __launch_bounds__(kD10Threads)
+d10_extract_cands_kernel(
+	const ClassSlice * __restrict__ slices,
+	const size_t * __restrict__ slice_offsets,
+	int n_slices,
+	size_t total_n,
+	size_t nr_trans,
+	size_t ori_base,
+	uint32_t iclass_min,
+	const float * __restrict__ pdf_ori,
+	const bool  * __restrict__ pdf_ori_zero,
+	const float * __restrict__ pdf_off,
+	const bool  * __restrict__ pdf_off_zero,
+	float best_e,
+	float win_W,
+	uint32_t cap,
+	uint32_t *d_cand_cnt,
+	CandPair *d_cands,
+	float    *d_cand_w)
+{
+	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
+	for (size_t g = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)threadIdx.x; g < total_n; g += stride)
+	{
+		int lo = 0, hi = n_slices - 1;
+		while (lo < hi)
+		{
+			const int mid = (lo + hi + 1) >> 1;
+			if (slice_offsets[mid] <= g) lo = mid;
+			else hi = mid - 1;
+		}
+		const ClassSlice &sl = slices[lo];
+		const size_t loc = g - slice_offsets[lo];
+		const size_t o = loc / nr_trans;
+		const size_t t = loc - o * nr_trans;
+		const size_t ioc = (size_t)sl.d_iorientclasses[o];
+		const size_t ori_idx = ioc - ori_base;
+		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
+		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
+		{
+			const float e = sl.d_allWeights[loc] - pdf_ori[ori_idx] - pdf_off[off_idx];
+			const float de = e - best_e;
+			if (de <= win_W)
+			{
+				const float a = 50.0f - de;
+				const float w = (a < -88.0f) ? 0.0f : expf(a);
+				if (w > 0.0f)
+				{
+					const uint32_t pos = atomicAdd(d_cand_cnt, 1u);
+					if (pos < cap)
+					{
+						d_cands[pos].iorientclass = (uint32_t)ioc;
+						d_cands[pos].itrans = (uint32_t)t;
+						d_cand_w[pos] = w;
+					}
+				}
+			}
+		}
+	}
+}
+
+static __global__ void __launch_bounds__(kD10Threads)
+d10_compact_sig_kernel(
+	const CandPair * __restrict__ d_cands,
+	const float    * __restrict__ d_cand_w,
+	uint32_t n_cands,
+	float sig_weight,
+	uint32_t *d_sig_cnt,
+	CandPair *d_sig_out)
+{
+	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
+	for (size_t i = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)threadIdx.x; i < (size_t)n_cands; i += stride)
+	{
+		if (d_cand_w[i] >= sig_weight)
+		{
+			const uint32_t pos = atomicAdd(d_sig_cnt, 1u);
+			d_sig_out[pos] = d_cands[i];
+		}
+	}
+}
+
+inline SparseCoarseResult runCoarseSparse(
+	const std::vector<ClassSlice> &h_slices,
+	size_t nr_dir,
+	size_t nr_psi,
+	size_t nr_trans,
+	uint32_t iclass_min,
+	AccPtr<float> &pdf_ori,
+	AccPtr<bool>  &pdf_ori_zero,
+	AccPtr<float> &pdf_off,
+	AccPtr<bool>  &pdf_off_zero,
+	double adaptive_fraction,
+	long int maximum_significants,
+	AccPtrFactory &ptrFactory)
+{
+	SparseCoarseResult res;
+	if (h_slices.empty() || nr_trans == 0 || adaptive_fraction >= 1.0)
+		return res;
+
+	const int n_slices = (int)h_slices.size();
+	std::vector<size_t> h_offs((size_t)n_slices + 1, 0);
+	for (int s = 0; s < n_slices; s++)
+		h_offs[(size_t)s + 1] = h_offs[(size_t)s] + h_slices[(size_t)s].ori_num * nr_trans;
+	const size_t total_n = h_offs[(size_t)n_slices];
+	if (total_n <= 1)
+		return res;
+
+	cudaStream_t stream = pdf_ori.getStream();
+	CudaCustomAllocator *alloc = pdf_ori.getAllocator();
+	int cur_dev = 0;
+	cudaGetDevice(&cur_dev);
+	D10HostScratch &sc = tlsScratch();
+	sc.ensure(cur_dev);
+	if (!sc.h_min || !sc.h_cnt)
+		return res;
+
+	const size_t ori_base = (size_t)iclass_min * nr_dir * nr_psi;
+	const float win_W = window();
+
+	// Upload slice descriptors + offsets + min_state in one small device allocation
+	const size_t meta_bytes = sizeof(ClassSlice) * (size_t)n_slices +
+	                          sizeof(size_t) * ((size_t)n_slices + 1) +
+	                          sizeof(D10MinState) + sizeof(uint32_t) + 64;
+	CudaCustomAllocator::Alloc *meta_a = alloc->alloc(meta_bytes, stream, true);
+	char *p = reinterpret_cast<char *>(meta_a->getPtr());
+	ClassSlice *d_slices = reinterpret_cast<ClassSlice *>(p);
+	p += ((sizeof(ClassSlice) * (size_t)n_slices + 15) & ~size_t(15));
+	size_t *d_offs = reinterpret_cast<size_t *>(p);
+	p += ((sizeof(size_t) * ((size_t)n_slices + 1) + 15) & ~size_t(15));
+	D10MinState *d_min = reinterpret_cast<D10MinState *>(p);
+	p += ((sizeof(D10MinState) + 15) & ~size_t(15));
+	uint32_t *d_cnt = reinterpret_cast<uint32_t *>(p);
+
+	D10MinState init_min;
+	init_min.min_diff2 = std::numeric_limits<float>::infinity();
+	init_min.best_e = std::numeric_limits<float>::infinity();
+	init_min.valid_any = 0u;
+	init_min.nonfinite = 0u;
+
+	cudaMemcpyAsync(d_slices, h_slices.data(), sizeof(ClassSlice) * (size_t)n_slices, cudaMemcpyHostToDevice, stream);
+	cudaMemcpyAsync(d_offs, h_offs.data(), sizeof(size_t) * ((size_t)n_slices + 1), cudaMemcpyHostToDevice, stream);
+	cudaMemcpyAsync(d_min, &init_min, sizeof(D10MinState), cudaMemcpyHostToDevice, stream);
+
+	const int grid = (int)std::min<size_t>((size_t)kD10MaxBlocks, (total_n + kD10Threads - 1) / kD10Threads);
+	d10_find_min_e_kernel<<<grid, kD10Threads, 0, stream>>>(
+		d_slices, d_offs, n_slices, total_n, nr_trans, ori_base, iclass_min,
+		~pdf_ori, ~pdf_ori_zero, ~pdf_off, ~pdf_off_zero, d_min);
+	cudaMemcpyAsync(sc.h_min, d_min, sizeof(D10MinState), cudaMemcpyDeviceToHost, stream);
+	cudaStreamSynchronize(stream);
+
+	if (sc.h_min->nonfinite || !sc.h_min->valid_any || !std::isfinite(sc.h_min->min_diff2) || !std::isfinite(sc.h_min->best_e))
+	{
+		alloc->free(meta_a);
+		return res;
+	}
+	res.min_diff2 = sc.h_min->min_diff2;
+	const float best_e = sc.h_min->best_e;
+
+	// Compact candidate buffer cap (auto-fallback to dense if a flat early iteration exceeds cap)
+	const uint32_t cap = (uint32_t)std::min<size_t>(total_n, std::max<size_t>(65536ul, total_n / 8ul));
+	AccPtr<CandPair> d_cands = ptrFactory.make<CandPair>((size_t)cap);
+	AccPtr<float>    d_cand_w = ptrFactory.make<float>((size_t)cap);
+	d_cands.deviceAlloc();
+	d_cand_w.deviceAlloc();
+
+	uint32_t zero_u = 0u;
+	cudaMemcpyAsync(d_cnt, &zero_u, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+	d10_extract_cands_kernel<<<grid, kD10Threads, 0, stream>>>(
+		d_slices, d_offs, n_slices, total_n, nr_trans, ori_base, iclass_min,
+		~pdf_ori, ~pdf_ori_zero, ~pdf_off, ~pdf_off_zero,
+		best_e, win_W, cap, d_cnt, ~d_cands, ~d_cand_w);
+	cudaMemcpyAsync(sc.h_cnt, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+	cudaStreamSynchronize(stream);
+
+	const uint32_t cand_cnt = *sc.h_cnt;
+	if (cand_cnt == 0u || cand_cnt > cap)
+	{
+		alloc->free(meta_a);
+		return res;
+	}
+
+	d_cand_w.setSize((size_t)cand_cnt);
+	d8hist::D8Result d8 = d8hist::computeThresholdAndArgMax(d_cand_w, /*filter_gt_zero=*/true, adaptive_fraction, maximum_significants);
+	if (!d8.ok || d8.filtered_size == 0 || d8.nr_significant == 0)
+	{
+		alloc->free(meta_a);
+		return res;
+	}
+
+	// Lossless tail-mass guard: verify omitted tail mass cannot shift the adaptive_fraction cutoff
+	const double omitted_max_mass = (double)(total_n - (size_t)cand_cnt) * std::exp(50.0 - (double)win_W);
+	if (omitted_max_mass >= 0.01 * (1.0 - adaptive_fraction) * d8.sum_weight)
+	{
+		alloc->free(meta_a);
+		return res;
+	}
+
+	// Read best candidate's (iorientclass, itrans) for max_index.coarseIdx
+	CandPair best_pair;
+	cudaMemcpyAsync(&best_pair, (~d_cands) + d8.max_idx, sizeof(CandPair), cudaMemcpyDeviceToHost, stream);
+
+	// Compact significant (iorientclass, itrans) pairs on device (at most cand_cnt)
+	AccPtr<CandPair> d_sig = ptrFactory.make<CandPair>((size_t)cand_cnt);
+	d_sig.deviceAlloc();
+	cudaMemcpyAsync(d_cnt, &zero_u, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+	const int sgrid = (int)std::min<size_t>((size_t)kD10MaxBlocks, ((size_t)cand_cnt + kD10Threads - 1) / kD10Threads);
+	d10_compact_sig_kernel<<<sgrid, kD10Threads, 0, stream>>>(~d_cands, ~d_cand_w, cand_cnt, d8.significant_weight, d_cnt, ~d_sig);
+	cudaMemcpyAsync(sc.h_cnt, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+	cudaStreamSynchronize(stream);
+
+	const uint32_t sig_cnt = *sc.h_cnt;
+	if (sig_cnt == 0u)
+	{
+		alloc->free(meta_a);
+		return res;
+	}
+
+	res.sig_pairs.resize((size_t)sig_cnt);
+	cudaMemcpyAsync(res.sig_pairs.data(), ~d_sig, sizeof(CandPair) * (size_t)sig_cnt, cudaMemcpyDeviceToHost, stream);
+	cudaStreamSynchronize(stream);
+	alloc->free(meta_a);
+
+	std::sort(res.sig_pairs.begin(), res.sig_pairs.end());
+
+	res.sum_weight = d8.sum_weight;
+	res.significant_weight = d8.significant_weight;
+	res.max_weight = d8.max_val;
+	// Match unsorted_ipart offset (0-based from sp.iclass_min * nr_dir * nr_psi)
+	res.max_coarse_idx = ((size_t)best_pair.iorientclass - ori_base) * nr_trans + (size_t)best_pair.itrans;
+	res.nr_significant = (long int)d8.nr_significant;
+	res.ok = true;
+	return res;
+}
+
+} // namespace d10cand
+
+#endif // D10_SPARSE_CAND_CUH_

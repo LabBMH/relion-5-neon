@@ -121,6 +121,8 @@ public:
 	void setSyclDevice(deviceStream_t dev);
 #endif
 
+	void setupSharingEulers(AccProjectorPlan &src, unsigned long iorientclass_offset);
+
 	void printTo(std::ostream &os); // print
 
 	void clear();

@@ -33,6 +33,8 @@
 #include <sstream>
 #include <vector>
 #include <iterator>
+#include <cmath>
+#include <atomic>
 #include "src/ml_model.h"
 #include "src/parallel.h"
 #include "src/exp_model.h"
@@ -43,6 +45,7 @@
 #include "src/helix.h"
 #include "src/local_symmetry.h"
 #include "src/acc/settings.h"
+#include "src/pool_prefetch.h"
 #include <src/jaz/tomography/optimisation_set.h>
 
 #define ML_SIGNIFICANT_WEIGHT 1.e-8
@@ -95,6 +98,15 @@
 
 // for profiling
 //#define TIMING
+
+struct FocusedConsensusPose
+{
+	float rot;
+	float tilt;
+	float psi;
+	float xoff_A;
+	float yoff_A;
+};
 
 class MlOptimiser;
 
@@ -236,6 +248,20 @@ public:
 
 	// Flag whether to do group-wise intensity bfactor correction
 	bool do_scale_correction;
+
+	// Opt-in Empirical-Bayes per-particle intensity scaling via _rlnCtfScalefactor (EMDL_CTF_SCALEFACTOR)
+	bool do_per_particle_scale;
+	RFLOAT per_particle_scale_min;
+	RFLOAT per_particle_scale_max;
+	RFLOAT per_particle_scale_prior;
+	int per_particle_scale_start_iter;
+	int per_particle_scale_freeze_after_iter;
+	bool do_per_particle_scale_consensus_init;
+	bool do_reset_per_particle_scale;
+	bool do_pps_exp_coarse;
+	bool do_pps_exp_laplace;
+	double pps_gauge_scale[3];
+	bool did_deep_joint_pps_this_iter;
 
 	// Flag whether to use the auto-refine procedure
 	bool do_auto_refine;
@@ -451,6 +477,7 @@ public:
 	// Available memory (in Gigabyte)
 	size_t available_gpu_memory;
 	size_t requested_free_gpu_memory;
+	bool explicit_free_gpu_memory = false;
 
 	// Perform combination of weight through files written on disc
 	bool combine_weights_thru_disc;
@@ -463,6 +490,8 @@ public:
 
 	// Use gpu resources?
 	bool do_gpu;
+	bool do_gpu_skip_align = false;
+	bool bpref_needs_overwrite = false;
 	bool anticipate_oom;
 
 	// Use SYCL resources
@@ -702,8 +731,67 @@ public:
 	long int exp_my_first_part_id, exp_my_last_part_id;
 	MultidimArray<RFLOAT> exp_metadata, exp_imagedata;
 	std::string exp_fn_img, exp_fn_ctf, exp_fn_recimg;
+	std::vector<FileName> exp_fn_img_vec, exp_fn_ctf_vec, exp_fn_recimg_vec;
 	std::vector<MultidimArray<RFLOAT> > exp_imgs;
+	bool exp_imgs_preloaded = false;
+	bool is_mpi_leader = false;
+	bool is_mpi_run = false;
+
+	struct SolventMaskCache
+	{
+		bool valid = false;
+		FileName fn_mask, fn_mask2, fn_lowpass_mask;
+		RFLOAT particle_diameter = 0., width_mask_edge = 0., pixel_size = 0.;
+		RFLOAT helical_tube_inner_diameter = 0., helical_tube_outer_diameter = 0.;
+		long int xdim = 0, ydim = 0, zdim = 0;
+		int ref_dim = 0;
+		bool do_helical_refine = false, ignore_helical_symmetry = false;
+		MultidimArray<RFLOAT> mask1, mask2, lowpass_mask;
+	};
+	SolventMaskCache solvent_mask_cache;
 	std::vector<int> exp_random_class_some_particles;
+
+	// Per-thread reusable FFTW transformers (explicitly cleared before fftw_cleanup_threads!)
+	std::vector<FourierTransformer> exp_thread_transformers;
+	// Per-iteration cached per-optics-group constants
+	std::vector<RFLOAT> cached_logsigma2_per_image;
+	std::vector<MultidimArray<RFLOAT> > cached_remapped_sigma_noise;
+	// Per-class/body BPref locks (sized dynamically to wsum_model.BPref.size())
+	std::vector<omp_lock_t> class_bpref_locks;
+
+	// Persistent MRCS file-descriptor cache and async pool loader across iterations
+	MrcsFastReader::MrcsFdCache mrcs_fd_cache;
+	PoolPrefetch::AsyncPoolLoader persistent_async_loader;
+
+	// Cached resolution pointer table sizes to avoid redundant Mresol_fine/coarse rebuilds
+	std::vector<int> cached_mresol_fine_size;
+	std::vector<int> cached_mresol_coarse_size;
+	int cached_mresol_data_dim = -1;
+
+	// VDAM non-MPI GPU bundle persistence & GPU-direct PPref / GPU-resident M-step state (Wave F-C)
+	bool persist_gpu_bundles = false;
+	std::vector<bool> gpu_direct_ppref_uploaded;
+	bool gpu_direct_ppref_all_bundles = false;
+	bool vdam_gpu_mstep_ingested_this_iter = false;
+	bool vdam_host_bpref_downloaded_this_iter = false;
+	bool vdam_gpu_mstep_ran_this_iter = false;
+	int vdam_direct_ppref_verify_count = 0;
+	int vdam_gpu_mstep_verify_count = 0;
+	bool vdam_part_prep_logged = false;
+#ifdef _CUDA_ENABLED
+	void *vdam_gpu_state = NULL; // opaque vdam_mstep::VdamGpuState*
+	bool canUseVdamGpuMstepThisIter() const;
+	void syncVdamGpuStateToHost(bool include_grads);
+	void releaseVdamGpuState(bool sync_first);
+	bool runVdamGpuMstepPipeline(bool &out_gpu_mutated);
+#endif
+
+	// I85 (adapted from genisvalentin/relion): per-E-step inverse-noise grid cache
+	std::vector<std::vector<RFLOAT> > i85_noise_grids;
+	size_t i85_noise_bytes = 0, i85_noise_count = 0;
+	std::atomic<bool> i85_noise_used{false};
+	void i85PrepareNoiseGrids();
+	void i85FinishNoiseGrids(int rank);
 
 	// Calculate translated images on-the-fly
 	bool do_shifts_onthefly;
@@ -747,6 +835,43 @@ public:
 
 	// Do not call makeGoodHelixForEachRef
     bool skip_realspace_helical_sym;
+
+	// Opt-in Class3D early stopping (Track B4a-1)
+	RFLOAT class3d_early_stop_pct;
+	int class3d_early_stop_min_iter;
+	int class3d_early_stop_patience;
+	int class3d_early_stop_streak;
+
+	// Opt-in conservative Gold-Standard-pure dynamic auto-masking in Refine3D (Track B4a-1)
+	bool do_dynamic_automask;
+	bool user_supplied_solvent_mask;
+	RFLOAT dynamic_automask_min_res;
+	int dynamic_automask_min_iter;
+	RFLOAT dynamic_automask_lowpass;
+	RFLOAT dynamic_automask_extend;
+	RFLOAT dynamic_automask_edge;
+	RFLOAT dynamic_automask_thresh;
+	FileName fn_dynamic_automask_envelope;
+	MultidimArray<RFLOAT> dynamic_automask_envelope_vol;
+
+	// Opt-in true focused Refine3D/Class3D (COM pivot + on-the-fly in-memory subtraction, Track B4a-1)
+	bool do_focused_mask;
+	bool do_focused_center_pivot;
+	bool do_focused_subtract;
+	bool continued_was_focused;
+	FileName fn_focused_mask;
+	FileName fn_focused_subtract_ref;
+	FileName fn_focused_subtract_ref_half1;
+	FileName fn_focused_subtract_ref_half2;
+	FileName fn_focused_consensus_poses;
+	FileName fn_out_before_continue;
+	FileName fn_continue_in;
+	MultidimArray<RFLOAT> focused_mask;
+	Matrix1D<RFLOAT> focused_com;
+	RFLOAT focused_radius;
+	Projector PPref_subtract;
+	bool has_PPref_subtract;
+	std::vector<FocusedConsensusPose> focused_consensus_poses;
 
 #ifdef TIMING
 	Timer timer;
@@ -824,6 +949,18 @@ public:
             has_fine_enough_angular_sampling(0),
             sum_changes_optimal_offsets(0),
             do_scale_correction(0),
+            do_per_particle_scale(false),
+            per_particle_scale_min(0.1),
+            per_particle_scale_max(4.0),
+            per_particle_scale_prior(4.0),
+            per_particle_scale_start_iter(2),
+            per_particle_scale_freeze_after_iter(-1),
+            do_per_particle_scale_consensus_init(false),
+            do_reset_per_particle_scale(false),
+            do_pps_exp_coarse(true),
+            do_pps_exp_laplace(false),
+            pps_gauge_scale{1.0, 1.0, 1.0},
+            did_deep_joint_pps_this_iter(false),
             ctf_phase_flipped(0),
             nr_iter_wo_large_hidden_variable_changes(0),
             do_external_reconstruct(false),
@@ -926,16 +1063,48 @@ public:
 #endif
             failsafe_threshold(40),
             do_trust_ref_size(0),
-            minimum_nr_particles_sigma2_noise(1000)
+            minimum_nr_particles_sigma2_noise(1000),
+            class3d_early_stop_pct(-1.),
+            class3d_early_stop_min_iter(10),
+            class3d_early_stop_patience(2),
+            class3d_early_stop_streak(0),
+            do_dynamic_automask(false),
+            user_supplied_solvent_mask(false),
+            dynamic_automask_min_res(12.0),
+            dynamic_automask_min_iter(3),
+            dynamic_automask_lowpass(15.0),
+            dynamic_automask_extend(6.0),
+            dynamic_automask_edge(12.0),
+            dynamic_automask_thresh(-1.0),
+            fn_dynamic_automask_envelope(""),
+            do_focused_mask(false),
+            do_focused_center_pivot(false),
+            do_focused_subtract(false),
+            continued_was_focused(false),
+            focused_radius(0.),
+            has_PPref_subtract(false)
 	{
 #ifdef ALTCPU
 		tbbCpuOptimiser = CpuOptimiserType((void*)NULL);
 #endif
 	};
 
-#ifdef _SYCL_ENABLED
 	~MlOptimiser();
-#endif
+
+	void teardownGpuBundles();
+	void trimPersistentGpuBundles();
+
+	inline bool canParalleliseClasses2D() const
+	{
+		return (mymodel.ref_dim == 2 &&
+		        mymodel.nr_classes > 1 &&
+		        mymodel.nr_bodies == 1 &&
+		        !do_split_random_halves &&
+		        !do_external_reconstruct &&
+		        !do_blush &&
+		        !do_sequential_halves_recons &&
+		        fn_local_symmetry_masks.empty());
+	}
 
 	/** ========================== I/O operations  =========================== */
 	/// Print help message
@@ -1020,10 +1189,41 @@ public:
 	/* Check whether everything fits into memory, possibly adjust nr_pool and setup thread task managers */
 	void expectationSetupCheckMemory(int myverb = 1);
 
+	// RELION-5 Neon Version E (E2): Gold-Standard-pure prior-bucket sort of sorted_idx
+	long getCoarsePixelsMin() const
+	{
+		const std::vector<int> &sizes = (strict_highres_exp > 0. || adaptive_oversampling > 0)
+				? image_coarse_size
+				: image_current_size;
+		long min_p = 0;
+		for (size_t og = 0; og < sizes.size(); og++)
+		{
+			const long sz = (long)sizes[og];
+			if (sz <= 0) continue;
+			const long p = (sz / 2 + 1) * sz;
+			if (min_p == 0 || p < min_p) min_p = p;
+		}
+		return min_p;
+	}
+	struct E2HalfSortParams
+	{
+		int healpix_order = 0;
+		int orientational_prior_mode = 0;
+		int is_relax = 0;
+		double sigma2_rot = 0.;
+		double sigma2_tilt = 0.;
+		double sigma2_psi = 0.;
+		long coarse_pixels_min = 0;
+	};
+	bool sortParticlesByPriorBucket(const E2HalfSortParams *h1_override = NULL,
+	                                const E2HalfSortParams *h2_override = NULL);
+
 	/* Perform the expectation integration over all k, phi and series elements for a number (some) of pooled particles
 	 * The number of pooled particles is determined by max_nr_pool and some memory checks in expectationSetup()
 	 */
 	void expectationSomeParticles(long int my_first_particle, long int my_last_particle);
+
+	bool canRunGpuSkipAlignThisIter() const;
 
 	/* Perform expectation step for some particles using threads */
 	void doThreadExpectationSomeParticles(int thread_id);
@@ -1034,7 +1234,7 @@ public:
 	/* Function to call symmetrise of BackProjector helical objects for each class or body
 	 * Do rise and twist for all asymmetrical units in Fourier space
 	 * */
-	void symmetriseReconstructions();
+	virtual void symmetriseReconstructions();
 
 	/* Apply local symmetry according to a list of masks and their operators
 	 * */
@@ -1149,7 +1349,11 @@ public:
 			MultidimArray<RFLOAT> &exp_local_Minvsigma2,
 			std::vector<MultidimArray<RFLOAT> > &exp_local_Fctf,
 			std::vector<RFLOAT> &exp_local_sqrtXi,
-			MultidimArray<RFLOAT> &exp_STweight);
+			MultidimArray<RFLOAT> &exp_STweight,
+			std::vector<MultidimArray<Complex > > *cached_Fref = NULL,
+			Matrix2D<RFLOAT> *cached_A = NULL,
+			std::vector<double> *pps_xa_out = NULL,
+			std::vector<double> *pps_aa_out = NULL);
 
 	// Convert all squared difference terms to weights.
 	// Also calculates exp_sum_weight and, for adaptive approach, also exp_significant_weight
@@ -1188,7 +1392,9 @@ public:
 			MultidimArray<RFLOAT> &exp_local_Minvsigma2,
 			std::vector<MultidimArray<RFLOAT> > &exp_local_Fctf,
 			std::vector<RFLOAT> &exp_local_sqrtXi2,
-			MultidimArray<RFLOAT> &exp_STweight);
+			MultidimArray<RFLOAT> &exp_STweight,
+			const std::vector<MultidimArray<Complex > > *cached_Fref = NULL,
+			const Matrix2D<RFLOAT> *cached_A = NULL);
 
 	/** Monitor the changes in the optimal translations, orientations and class assignments for some particles */
 	void monitorHiddenVariableChanges(long int my_first_part_id, long int my_last_part_id);
@@ -1218,6 +1424,81 @@ public:
 
 	// Set metadata of a subset of particles to the experimental model
 	void setMetaDataSubset(long int my_first_part_id, long int my_last_part_id);
+
+	// Opt-in per-particle scale helpers (active ONLY when --per_particle_scale is passed)
+	inline bool shouldUpdatePerParticleScale() const
+	{
+		return do_per_particle_scale && do_ctf_correction && refs_are_ctf_corrected
+		    && mymodel.nr_bodies == 1 && !mydata.is_tomo && mymodel.data_dim == 2
+		    && !do_skip_maximization && !do_grad && do_map
+		    && (subset_size <= 0 || subset_size >= (long int)mydata.particles.size())
+		    && iter >= per_particle_scale_start_iter
+		    && (per_particle_scale_freeze_after_iter < 0 || iter <= per_particle_scale_freeze_after_iter)
+		    && !((iter == 1 && do_firstiter_cc) || do_always_cc);
+	}
+
+	// Experimental deep joint pose+scale helper (defined in ml_optimiser.cpp; false unless RELION_PPS_EXP)
+	bool shouldUseDeepJointPPS() const;
+
+	inline RFLOAT computeUpdatedPerParticleScale(RFLOAT old_kfac, double xa_w, double aa_w) const
+	{
+		const double safe_old = (std::isfinite((double)old_kfac) && old_kfac > 1e-6) ? (double)old_kfac : 1.0;
+		const double xa_unscaled = xa_w / safe_old;
+		const double aa_unscaled = aa_w / (safe_old * safe_old);
+		if (!std::isfinite(xa_unscaled) || !std::isfinite(aa_unscaled) || aa_unscaled <= 0.0)
+			return (RFLOAT)safe_old;
+		const double tau = (per_particle_scale_prior > 0.) ? (double)per_particle_scale_prior : 0.0;
+		double new_kfac = (xa_unscaled + tau) / (aa_unscaled + tau);
+		if (!std::isfinite(new_kfac))
+			new_kfac = 1.0;
+		if (new_kfac < (double)per_particle_scale_min) new_kfac = (double)per_particle_scale_min;
+		if (new_kfac > (double)per_particle_scale_max) new_kfac = (double)per_particle_scale_max;
+		return (RFLOAT)new_kfac;
+	}
+
+	void normalisePerParticleScales(bool force = false);
+	void validateConsensusScaleInit() const;
+	void runConsensusScaleInitRange(long int first_idx, long int last_idx, std::vector<double> &out_scales);
+	void runConsensusScaleInit();
+	void applyDeepJointPpsGaugeLock(double s_h);
+
+	// Track B4a-1 helpers (dynamic automask & true focused Refine3D/Class3D)
+	static inline bool isDynamicMaskFileName(const FileName &fn)
+	{
+		static const std::string suffix = "_dynamic_mask.mrc";
+		return (fn.size() >= suffix.size() &&
+		        fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) == 0);
+	}
+
+	inline bool focusedComIsNonZero() const
+	{
+		return (focused_com.size() >= 3) &&
+		       (XX(focused_com) != (RFLOAT)0. || YY(focused_com) != (RFLOAT)0. || ZZ(focused_com) != (RFLOAT)0.);
+	}
+
+	inline void computeFocusedComShift2D(RFLOAT rot, RFLOAT tilt, RFLOAT psi, RFLOAT my_pixel_size,
+	                                     RFLOAT &shift_x, RFLOAT &shift_y) const
+	{
+		if (focused_com.size() < 3)
+		{
+			shift_x = (RFLOAT)0.;
+			shift_y = (RFLOAT)0.;
+			return;
+		}
+		Matrix2D<RFLOAT> A;
+		Euler_angles2matrix(rot, tilt, psi, A, false);
+		const RFLOAT cx = XX(focused_com);
+		const RFLOAT cy = YY(focused_com);
+		const RFLOAT cz = ZZ(focused_com);
+		const RFLOAT scale = (my_pixel_size > (RFLOAT)0.) ? (mymodel.pixel_size / my_pixel_size) : (RFLOAT)1.;
+		shift_x = scale * (A(0, 0) * cx + A(0, 1) * cy + A(0, 2) * cz);
+		shift_y = scale * (A(1, 0) * cx + A(1, 1) * cy + A(1, 2) * cz);
+	}
+
+	static void softMaskOutsideMapZeroBg(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine_width);
+	void initialiseFocusedMode(int rank);
+	void saveFocusedConsensusPoses(const FileName &fn) const;
+	bool loadFocusedConsensusPoses(const FileName &fn, long int expected_n);
 
 	// Get metadata array of a subset of particles from the experimental model
 	void getMetaAndImageDataSubset(long int my_first_part_id, long int my_last_part_id, bool do_also_imagedata = true);

@@ -68,7 +68,7 @@ endif()
 set(RELION_FLAGS_RELWITHDEBINFO "-O2 -DDEBUG" CACHE STRING "")
 # -- Compiler flags -------------------------------------------------
 if(CUDA)
-    set(RELION_NVCC_FLAGS_RELWITHDEBINFO "${RELION_NVCC_FLAGS}" CACHE STRING "")
+    set(RELION_NVCC_FLAGS_RELWITHDEBINFO "${RELION_NVCC_FLAGS} -O2 -Xcompiler -O2" CACHE STRING "")
 elseif(HIP)
     set(RELION_HIPCC_FLAGS_RELWITHDEBINFO "${RELION_HIPCC_FLAGS} -g -ggdb" CACHE STRING "Compiler flags for HIPCC with RELWITHDEBINFO configuration")
 endif()
@@ -114,9 +114,15 @@ endif()
 #     --restrict         Programmer assertion that all kernel pointer parameters are restrict pointers.
 
 # -- Compiler flags -------------------------------------------------
-set(RELION_FLAGS_RELEASE " " CACHE STRING "")
+if("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang")
+    set(RELION_FLAGS_RELEASE "-fno-math-errno" CACHE STRING "")
+    set(RELION_NVCC_HOST_OPT_RELEASE "-O3 -DNDEBUG -Xcompiler -O3 -Xcompiler -fno-math-errno")
+else()
+    set(RELION_FLAGS_RELEASE " " CACHE STRING "")
+    set(RELION_NVCC_HOST_OPT_RELEASE "-O3 -DNDEBUG -Xcompiler -O3")
+endif()
 if(CUDA)
-    set(RELION_NVCC_FLAGS_RELEASE "${RELION_NVCC_FLAGS} --disable-warnings" CACHE STRING "")
+    set(RELION_NVCC_FLAGS_RELEASE "${RELION_NVCC_FLAGS} ${RELION_NVCC_HOST_OPT_RELEASE} --disable-warnings" CACHE STRING "")
 elseif(HIP)
     set(RELION_HIPCC_FLAGS_RELEASE "${RELION_HIPCC_FLAGS} -w" CACHE STRING "Compiler flags for HIPCC with RELEASE configuration")
 endif()
@@ -157,13 +163,13 @@ if(CUDA)
 
     # -- Compiler flags -------------------------------------------------
     set(RELION_FLAGS_PROFILING "" CACHE STRING "")
-    set(RELION_NVCC_FLAGS_PROFILING "${RELION_NVCC_FLAGS} -lineinfo" CACHE STRING "")
+    set(RELION_NVCC_FLAGS_PROFILING "${RELION_NVCC_FLAGS} ${RELION_NVCC_HOST_OPT_RELEASE} -lineinfo" CACHE STRING "")
     # -- Linker flags ---------------------------------------------------
     set(RELION_LINKER_FLAGS_PROFILING  "")
 
     # -- Append compiler and linker flags -------------------------------
     set(CMAKE_CXX_FLAGS_PROFILING        "${CMAKE_CXX_FLAGS_RELEASE} ${RELION_FLAGS_PROFILING}"               CACHE STRING "")
-    set(CMAKE_C_FLAGS_PROFILING          "${CMAKE_C_FLAGS_RELEASE} ${RELION_FALAGS_PROFILING}"                 CACHE STRING "")
+    set(CMAKE_C_FLAGS_PROFILING          "${CMAKE_C_FLAGS_RELEASE} ${RELION_FLAGS_PROFILING}"                 CACHE STRING "")
     set(CMAKE_EXE_LINKER_FLAGS_PROFILING "${CMAKE_EXE_LINKER_FLAGS_RELEASE} ${RELION_LINKER_FLAGS_PROFILING}" CACHE STRING "")
     set(CMAKE_CUDA_FLAGS_PROFILING       "${RELION_NVCC_FLAGS_PROFILING}"                                     CACHE STRING "" FORCE)
 
@@ -210,7 +216,7 @@ endif()
 # -- Compiler flags -------------------------------------------------
 set(RELION_FLAGS_BENCHMARKING "" CACHE STRING "")
 if(CUDA)
-    set(RELION_NVCC_FLAGS_BENCHMARKING "${RELION_NVCC_FLAGS} " CACHE STRING "")
+    set(RELION_NVCC_FLAGS_BENCHMARKING "${RELION_NVCC_FLAGS} ${RELION_NVCC_HOST_OPT_RELEASE}" CACHE STRING "")
 elseif(HIP)
     set(RELION_HIPCC_FLAGS_BENCHMARKING "${RELION_HIPCC_FLAGS} " CACHE STRING "Semicolon delimited flags for HIPCC with Benchmarking configuration")
 endif()

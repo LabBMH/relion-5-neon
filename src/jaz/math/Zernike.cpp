@@ -6,6 +6,48 @@
 std::vector<std::vector<std::vector<double>>> Zernike::R_coeffs 
 	= std::vector<std::vector<std::vector<double>>>(0);
 
+namespace
+{
+	constexpr int kZernikePrecomputedMaxN = 20;
+
+	double zernikeFactorialLocal(int k)
+	{
+		double out = 1.0;
+		for (int i = 2; i <= k; i++)
+		{
+			out *= (double)i;
+		}
+		return out;
+	}
+
+	const std::vector<std::vector<std::vector<double>>>& getPrecomputedRCoeffs()
+	{
+		// Thread-safe C++11 magic static: eliminates per-pixel omp critical and vector copies
+		static const std::vector<std::vector<std::vector<double>>> table = []() {
+			std::vector<std::vector<std::vector<double>>> t(kZernikePrecomputedMaxN + 1);
+			for (int nn = 0; nn <= kZernikePrecomputedMaxN; nn++)
+			{
+				t[nn].resize(nn + 1);
+				for (int m = 0; m <= nn; m++)
+				{
+					if ((nn - m) % 2 == 1) continue;
+					const int kmax = (nn - m) / 2;
+					t[nn][m].resize(kmax + 1);
+					for (int k = 0; k <= kmax; k++)
+					{
+						t[nn][m][k] =
+							(1 - 2 * (k % 2)) * zernikeFactorialLocal(nn - k)
+							/ (zernikeFactorialLocal(k) * zernikeFactorialLocal((nn + m) / 2 - k)
+							   * zernikeFactorialLocal((nn - m) / 2 - k));
+					}
+				}
+			}
+			return t;
+		}();
+		return table;
+	}
+}
+
 double Zernike::Z(int m, int n, double rho, double phi)
 {
 	if (m >= 0)
@@ -38,11 +80,23 @@ double Zernike::R(int m, int n, double rho)
 	}
 	
 	if ((n - m) % 2 == 1) return 0.0;
+
+	if (n >= 0 && m >= 0 && n <= kZernikePrecomputedMaxN)
+	{
+		const std::vector<double>& coeffs_row = getPrecomputedRCoeffs()[n][m];
+		double out = 0.0;
+		const int kmax = (n - m) / 2;
+		for (int k = 0; k <= kmax; k++)
+		{
+			out += coeffs_row[k] * pow(rho, n - 2*k);
+		}
+		return out;
+	}
 	
 	std::vector<double> coeffs_row;
 	#pragma omp critical(Zernike_R_coeffs)
 	{
-		if (R_coeffs.size() <= n)
+		if (R_coeffs.size() <= (size_t)n)
 		{
 			prepCoeffs(n);
 		}

@@ -43,6 +43,25 @@ foreach(GUI_SRC_FILE ${REL_GUI_SRC})
 	list(REMOVE_ITEM REL_SRC "${GUI_SRC_FILE}")
 endforeach()
 
+# Split refine optimiser translation units so relion_refine_pps_exp can reuse base
+# objects without duplicating compilation or linking relion_lib (zero ODR conflict).
+set(REL_REFINE_TUS
+	"${CMAKE_SOURCE_DIR}/src/ml_optimiser.cpp"
+	"${CMAKE_SOURCE_DIR}/src/ml_optimiser_mpi.cpp"
+)
+set(REL_BASE_SRC ${REL_SRC})
+list(REMOVE_ITEM REL_BASE_SRC ${REL_REFINE_TUS})
+
+if(TIFF_FOUND)
+	include_directories(${TIFF_INCLUDE_DIRS})
+endif()
+if(PNG_FOUND)
+	include_directories(${PNG_INCLUDE_DIRS})
+endif()
+if(JPEG_FOUND)
+	include_directories(${JPEG_INCLUDE_DIRS})
+endif()
+
 file(GLOB REL_JAZ_MATH_SRC "${CMAKE_SOURCE_DIR}/src/jaz/math/*.cpp")
 file(GLOB REL_JAZ_MATH_H "${CMAKE_SOURCE_DIR}/src/jaz/math/*.h")
 file(GLOB REL_JAZ_IMG_PROC_SRC "${CMAKE_SOURCE_DIR}/src/jaz/image/*.cpp")
@@ -134,43 +153,49 @@ if(NOT RELION_TEST)
 	endforeach()
 endif(NOT RELION_TEST)
 
+# Shared base object library (PIC-safe for both BUILD_SHARED_LIBS=ON and OFF)
+add_library(relion_base_objs OBJECT
+	${REL_BASE_SRC} ${REL_SRC_H} ${REL_HP}
+	${REL_JAZ_MATH_SRC} ${REL_JAZ_MATH_H}
+	${REL_JAZ_IMG_PROC_SRC} ${REL_JAZ_IMG_PROC_H}
+	${REL_JAZ_MESH_PROC_SRC} ${REL_JAZ_MESH_PROC_H}
+	${REL_JAZ_UTIL_SRC} ${REL_JAZ_UTIL_H}
+	${REL_JAZ_TOMO_SRC} ${REL_JAZ_TOMO_H}
+	${REL_JAZ_TOMO_PROJ_SRC} ${REL_JAZ_TOMO_PROJ_H}
+	${REL_JAZ_TOMO_MEMBRANE_SRC} ${REL_JAZ_TOMO_MEMBRANE_H}
+	${REL_JAZ_TOMO_FILAMENT_SRC} ${REL_JAZ_TOMO_FILAMENT_H}
+	${REL_JAZ_TOMO_MOTION_SRC} ${REL_JAZ_TOMO_MOTION_H}
+	${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_SRC} ${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_H}
+	${REL_JAZ_TOMO_MANIFOLD_SRC} ${REL_JAZ_TOMO_MANIFOLD_H}
+	${REL_JAZ_TOMO_LATTICE_SRC} ${REL_JAZ_TOMO_LATTICE_H}
+	${REL_JAZ_OPTIM_SRC} ${REL_JAZ_OPTIM_H}
+	${REL_JAZ_OPTICS_SRC} ${REL_JAZ_OPTICS_H}
+	${REL_JAZ_OPTICS_DUAL_CONTRAST_SRC} ${REL_JAZ_OPTICS_DUAL_CONTRAST_H}
+	${REL_JAZ_SEGMENTATION_SRC} ${REL_JAZ_SEGMENTATION_H}
+	${REL_JAZ_ATOMIC_SRC} ${REL_JAZ_ATOMIC_H}
+	${REL_JAZ_PROGRAMS_SRC} ${REL_JAZ_PROGRAMS_H}
+	${REL_JAZ_DYNAMO_SRC} ${REL_JAZ_DYNAMO_H}
+	${REL_JAZ_SPA_SRC} ${REL_JAZ_SPA_H}
+	${REL_JAZ_SPA_OPT_SRC} ${REL_JAZ_SPA_OPT_H}
+	${REL_JAZ_SPA_CTF_SRC} ${REL_JAZ_SPA_CTF_H}
+	${REL_JAZ_SPA_MOTION_SRC} ${REL_JAZ_SPA_MOTION_H}
+	${REL_JAZ_SPA_MATH_SRC} ${REL_JAZ_SPA_MATH_H}
+	${REL_JAZ_SPA_IMG_PROC_SRC} ${REL_JAZ_SPA_IMG_PROC_H}
+	${REL_JAZ_SPA_TOMO_SRC} ${REL_JAZ_SPA_TOMO_H}
+	${REL_JAZ_SPA_IO_SRC} ${REL_JAZ_SPA_IO_H}
+	${REL_JAZ_SPA_PROGRAMS_SRC} ${REL_JAZ_SPA_PROGRAMS_H}
+	${REL_D3x3_SRC} ${REL_D3x3_H}
+	${REL_LBFGS_SRC} ${REL_LBFGS_H}
+	${REL_SPHERICAL_HARMONICS_SRC} ${REL_SPHERICAL_HARMONICS_H})
+set_target_properties(relion_base_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # relion_lib is STATIC or SHARED type based on BUILD_SHARED_LIBS=ON/OFF
 # relion_lib only contains non-X11 parts
 # relion_gui_lib is where the X11 code is placed
 if(BUILD_SHARED_LIBS)
 	add_library(relion_lib SHARED
-		${REL_SRC} ${REL_SRC_H} ${REL_HP}
-		${REL_JAZ_MATH_SRC} ${REL_JAZ_MATH_H}
-		${REL_JAZ_IMG_PROC_SRC} ${REL_JAZ_IMG_PROC_H}
-		${REL_JAZ_MESH_PROC_SRC} ${REL_JAZ_MESH_PROC_H}
-		${REL_JAZ_UTIL_SRC} ${REL_JAZ_UTIL_H}
-		${REL_JAZ_TOMO_SRC} ${REL_JAZ_TOMO_H}
-		${REL_JAZ_TOMO_PROJ_SRC} ${REL_JAZ_TOMO_PROJ_H}
-		${REL_JAZ_TOMO_MEMBRANE_SRC} ${REL_JAZ_TOMO_MEMBRANE_H}
-		${REL_JAZ_TOMO_FILAMENT_SRC} ${REL_JAZ_TOMO_FILAMENT_H}
-		${REL_JAZ_TOMO_MOTION_SRC} ${REL_JAZ_TOMO_MOTION_H}
-		${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_SRC} ${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_H}
-		${REL_JAZ_TOMO_MANIFOLD_SRC} ${REL_JAZ_TOMO_MANIFOLD_H}
-		${REL_JAZ_TOMO_LATTICE_SRC} ${REL_JAZ_TOMO_LATTICE_H}
-		${REL_JAZ_OPTIM_SRC} ${REL_JAZ_OPTIM_H}
-		${REL_JAZ_OPTICS_SRC} ${REL_JAZ_OPTICS_H}
-		${REL_JAZ_OPTICS_DUAL_CONTRAST_SRC} ${REL_JAZ_OPTICS_DUAL_CONTRAST_H}
-		${REL_JAZ_SEGMENTATION_SRC} ${REL_JAZ_SEGMENTATION_H}
-		${REL_JAZ_ATOMIC_SRC} ${REL_JAZ_ATOMIC_H}
-		${REL_JAZ_PROGRAMS_SRC} ${REL_JAZ_PROGRAMS_H}
-		${REL_JAZ_DYNAMO_SRC} ${REL_JAZ_DYNAMO_H}
-		${REL_JAZ_SPA_SRC} ${REL_JAZ_SPA_H}
-		${REL_JAZ_SPA_OPT_SRC} ${REL_JAZ_SPA_OPT_H}
-		${REL_JAZ_SPA_CTF_SRC} ${REL_JAZ_SPA_CTF_H}
-		${REL_JAZ_SPA_MOTION_SRC} ${REL_JAZ_SPA_MOTION_H}
-		${REL_JAZ_SPA_MATH_SRC} ${REL_JAZ_SPA_MATH_H}
-		${REL_JAZ_SPA_IMG_PROC_SRC} ${REL_JAZ_SPA_IMG_PROC_H}
-		${REL_JAZ_SPA_TOMO_SRC} ${REL_JAZ_SPA_TOMO_H}
-		${REL_JAZ_SPA_IO_SRC} ${REL_JAZ_SPA_IO_H}
-		${REL_JAZ_SPA_PROGRAMS_SRC} ${REL_JAZ_SPA_PROGRAMS_H}
-		${REL_D3x3_SRC} ${REL_D3x3_H}
-		${REL_LBFGS_SRC} ${REL_LBFGS_H}
-		${REL_SPHERICAL_HARMONICS_SRC} ${REL_SPHERICAL_HARMONICS_H})
+		$<TARGET_OBJECTS:relion_base_objs>
+		${REL_REFINE_TUS})
 
 	install(TARGETS relion_lib LIBRARY DESTINATION lib)
 	if(GUI)
@@ -179,38 +204,8 @@ if(BUILD_SHARED_LIBS)
 	endif(GUI)
 else()
 	add_library(relion_lib STATIC
-		${REL_SRC} ${REL_SRC_H} ${REL_HP}
-		${REL_JAZ_MATH_SRC} ${REL_JAZ_MATH_H}
-		${REL_JAZ_IMG_PROC_SRC} ${REL_JAZ_IMG_PROC_H}
-		${REL_JAZ_MESH_PROC_SRC} ${REL_JAZ_MESH_PROC_H}
-		${REL_JAZ_UTIL_SRC} ${REL_JAZ_UTIL_H}
-		${REL_JAZ_TOMO_SRC} ${REL_JAZ_TOMO_H}
-		${REL_JAZ_TOMO_PROJ_SRC} ${REL_JAZ_TOMO_PROJ_H}
-		${REL_JAZ_TOMO_MEMBRANE_SRC} ${REL_JAZ_TOMO_MEMBRANE_H}
-		${REL_JAZ_TOMO_FILAMENT_SRC} ${REL_JAZ_TOMO_FILAMENT_H}
-		${REL_JAZ_TOMO_MOTION_SRC} ${REL_JAZ_TOMO_MOTION_H}
-		${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_SRC} ${REL_JAZ_TOMO_MOTION_MODULAR_ALIGNMENT_H}
-		${REL_JAZ_TOMO_MANIFOLD_SRC} ${REL_JAZ_TOMO_MANIFOLD_H}
-		${REL_JAZ_TOMO_LATTICE_SRC} ${REL_JAZ_TOMO_LATTICE_H}
-		${REL_JAZ_OPTIM_SRC} ${REL_JAZ_OPTIM_H}
-		${REL_JAZ_OPTICS_SRC} ${REL_JAZ_OPTICS_H}
-		${REL_JAZ_OPTICS_DUAL_CONTRAST_SRC} ${REL_JAZ_OPTICS_DUAL_CONTRAST_H}
-		${REL_JAZ_SEGMENTATION_SRC} ${REL_JAZ_SEGMENTATION_H}
-		${REL_JAZ_ATOMIC_SRC} ${REL_JAZ_ATOMIC_H}
-		${REL_JAZ_PROGRAMS_SRC} ${REL_JAZ_PROGRAMS_H}
-		${REL_JAZ_DYNAMO_SRC} ${REL_JAZ_DYNAMO_H}
-		${REL_JAZ_SPA_SRC} ${REL_JAZ_SPA_H}
-		${REL_JAZ_SPA_OPT_SRC} ${REL_JAZ_SPA_OPT_H}
-		${REL_JAZ_SPA_CTF_SRC} ${REL_JAZ_SPA_CTF_H}
-		${REL_JAZ_SPA_MOTION_SRC} ${REL_JAZ_SPA_MOTION_H}
-		${REL_JAZ_SPA_MATH_SRC} ${REL_JAZ_SPA_MATH_H}
-		${REL_JAZ_SPA_IMG_PROC_SRC} ${REL_JAZ_SPA_IMG_PROC_H}
-		${REL_JAZ_SPA_TOMO_SRC} ${REL_JAZ_SPA_TOMO_H}
-		${REL_JAZ_SPA_IO_SRC} ${REL_JAZ_SPA_IO_H}
-		${REL_JAZ_SPA_PROGRAMS_SRC} ${REL_JAZ_SPA_PROGRAMS_H}
-		${REL_D3x3_SRC} ${REL_D3x3_H}
-		${REL_LBFGS_SRC} ${REL_LBFGS_H}
-		${REL_SPHERICAL_HARMONICS_SRC} ${REL_SPHERICAL_HARMONICS_H})
+		$<TARGET_OBJECTS:relion_base_objs>
+		${REL_REFINE_TUS})
 
 	if(GUI)
 		add_library(relion_gui_lib STATIC ${REL_GUI_SRC} ${REL_SRC_H} ${REL_HP})
@@ -223,16 +218,23 @@ endif()
 target_link_libraries(relion_lib PUBLIC ${FFTW_LIBRARIES})
 if(NOT MKLFFT)
 	if(BUILD_OWN_FFTW)
+		add_dependencies(relion_base_objs own_fftw_lib)
 		add_dependencies(relion_lib own_fftw_lib)
 	endif()
 	if(BUILD_OWN_FFTWF)
+		add_dependencies(relion_base_objs own_fftwf_lib)
 		add_dependencies(relion_lib own_fftwf_lib)
 	endif()
 endif(NOT MKLFFT)
 
 if(GUI)
-	include_directories("${FLTK_INCLUDE_DIR}")
-	target_link_libraries(relion_gui_lib PUBLIC relion_lib ${FLTK_LIBRARIES})
+	if(FLTK_INCLUDE_DIR)
+		include_directories("${FLTK_INCLUDE_DIR}")
+	endif()
+	if(FLTK_INCLUDE_DIRS)
+		include_directories("${FLTK_INCLUDE_DIRS}")
+	endif()
+	target_link_libraries(relion_gui_lib PUBLIC relion_lib ${FLTK_LIBRARIES} ${X11_LIBRARIES})
 	if(BUILD_OWN_FLTK)
 		add_dependencies(relion_gui_lib OWN_FLTK)
 	endif()
@@ -240,7 +242,19 @@ endif(GUI)
 
 if (CUDAToolkit_FOUND)
 	file(GLOB REL_CUDA_SRC "${CMAKE_SOURCE_DIR}/src/acc/cuda/*.cu" "${CMAKE_SOURCE_DIR}/src/acc/cuda/cuda_kernels/*.cu" )
-	add_library(relion_gpu_util ${REL_CUDA_SRC})
+	set(REL_CUDA_REFINE_TUS
+		"${CMAKE_SOURCE_DIR}/src/acc/cuda/cuda_ml_optimiser.cu"
+		"${CMAKE_SOURCE_DIR}/src/acc/cuda/cuda_helper_functions.cu"
+	)
+	set(REL_CUDA_BASE_SRC ${REL_CUDA_SRC})
+	list(REMOVE_ITEM REL_CUDA_BASE_SRC ${REL_CUDA_REFINE_TUS})
+
+	add_library(relion_gpu_base_objs OBJECT ${REL_CUDA_BASE_SRC})
+	set_target_properties(relion_gpu_base_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+	target_link_libraries(relion_gpu_base_objs PRIVATE CUDA::cudart CUDA::cufft CUDA::curand)
+	target_link_libraries(relion_base_objs PRIVATE CUDA::cudart CUDA::cufft CUDA::curand)
+
+	add_library(relion_gpu_util $<TARGET_OBJECTS:relion_gpu_base_objs> ${REL_CUDA_REFINE_TUS})
 
 	if (${CMAKE_BUILD_TYPE_LOWER} STREQUAL "profiling")
 		find_library(NV_TOOLS_LIBRARIES NAMES nvToolsExt PATHS ${CUDA_TOOLKIT_ROOT_DIR}/lib ${CUDA_TOOLKIT_ROOT_DIR}/lib64)
@@ -278,6 +292,10 @@ if (CUDAToolkit_FOUND)
 
 	target_link_libraries(relion_lib PUBLIC relion_gpu_util relion_jaz_gpu_util)
 	target_link_libraries(relion_lib PUBLIC CUDA::cudart CUDA::cufft CUDA::curand)
+	if (RELION_A2_BATCH_ENABLED)
+		target_link_libraries(relion_gpu_util PUBLIC CUDA::cublas CUDA::cublasLt)
+		target_link_libraries(relion_lib PUBLIC CUDA::cublas CUDA::cublasLt)
+	endif()
 
 elseif (HIP_FOUND)
 	file(GLOB REL_HIP_SRC "${CMAKE_SOURCE_DIR}/src/acc/hip/*.cpp" "${CMAKE_SOURCE_DIR}/src/acc/hip/hip_kernels/*.cpp" )
@@ -371,17 +389,14 @@ elseif(SYCL)
 endif()
 
 if(TIFF_FOUND)
-	include_directories(${TIFF_INCLUDE_DIRS})
 	target_link_libraries(relion_lib PUBLIC ${TIFF_LIBRARIES})
 endif()
 
 if(PNG_FOUND)
-	include_directories(${PNG_INCLUDE_DIRS})
 	target_link_libraries(relion_lib PUBLIC ${PNG_LIBRARY})
 endif()
 
 if(JPEG_FOUND)
-	include_directories(${JPEG_INCLUDE_DIRS})
 	target_link_libraries(relion_lib PUBLIC ${JPEG_LIBRARY})
 endif()
 
@@ -389,6 +404,7 @@ endif()
 #message(STATUS "relion_lib links to: ${RELION_LIB_LINKS}")
 
 if(BUILD_OWN_TBB)
+	add_dependencies(relion_base_objs OWN_TBB)
 	add_dependencies(relion_lib OWN_TBB)
 endif()
 
@@ -434,13 +450,13 @@ foreach (_target ${RELION_TARGETS})
 	endif(ALTCPU)
 
 	set_target_properties(${_target} PROPERTIES
-	                      XX_EXTENSIONS OFF
+	                      CXX_EXTENSIONS OFF
 	)
 
 	list(FIND GUI_TARGETS ${_target} IS_GUI_TARGET)
 	if((NOT ${IS_GUI_TARGET} LESS 0) OR (${_target} STREQUAL "relion"))
 		add_dependencies(${_target} relion_gui_lib)
-		target_link_libraries(${_target} PUBLIC relion_gui_lib ${FLTK_LIBRARIES} ${X11})
+		target_link_libraries(${_target} PUBLIC relion_gui_lib ${FLTK_LIBRARIES} ${X11_LIBRARIES})
 	endif()
 
 	install(TARGETS ${_target} RUNTIME DESTINATION bin)
@@ -487,6 +503,102 @@ endforeach()
 
 if (NOT SYCL)
 	target_link_libraries(relion_lib PUBLIC ${OpenMP_omp_LIBRARY})
+endif()
+
+# Experimental deep joint pose+scale refinement binaries (relion_refine_pps_exp / _mpi).
+# Reuses relion_base_objs / relion_gpu_base_objs via internal STATIC archives and
+# compiles ONLY the 4 refine TUs with -DRELION_PPS_EXP — never linking relion_lib,
+# relion_gpu_util, or relion_jaz_gpu_util (strict zero-ODR isolation for both
+# BUILD_SHARED_LIBS=ON and OFF).
+option(BUILD_PPS_EXP "Build experimental deep joint pose+scale relion_refine_pps_exp binaries" ON)
+if(BUILD_PPS_EXP AND NOT HIP AND NOT SYCL AND NOT ALTCPU)
+	add_library(relion_base_static STATIC $<TARGET_OBJECTS:relion_base_objs>)
+	target_link_libraries(relion_base_static PUBLIC ${FFTW_LIBRARIES})
+	if(TIFF_FOUND)
+		target_link_libraries(relion_base_static PUBLIC ${TIFF_LIBRARIES})
+	endif()
+	if(PNG_FOUND)
+		target_link_libraries(relion_base_static PUBLIC ${PNG_LIBRARY})
+	endif()
+	if(JPEG_FOUND)
+		target_link_libraries(relion_base_static PUBLIC ${JPEG_LIBRARY})
+	endif()
+	target_link_libraries(relion_base_static PUBLIC ${OpenMP_omp_LIBRARY})
+
+	if(CUDAToolkit_FOUND)
+		add_library(relion_gpu_base_static STATIC $<TARGET_OBJECTS:relion_gpu_base_objs>)
+		if(${CMAKE_BUILD_TYPE_LOWER} STREQUAL "profiling")
+			target_link_libraries(relion_gpu_base_static PUBLIC ${NV_TOOLS_LIBRARIES})
+		endif()
+
+		add_library(relion_pps_exp_lib STATIC ${REL_REFINE_TUS} ${REL_CUDA_REFINE_TUS})
+		set_target_properties(relion_pps_exp_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+		target_compile_definitions(relion_pps_exp_lib PRIVATE RELION_PPS_EXP)
+		target_link_libraries(relion_pps_exp_lib PUBLIC
+			relion_base_static
+			relion_gpu_base_static
+			CUDA::cudart CUDA::cufft CUDA::curand)
+		target_link_libraries(relion_gpu_base_static PUBLIC
+			relion_base_static
+			relion_pps_exp_lib
+			CUDA::cudart CUDA::cufft CUDA::curand)
+		target_link_libraries(relion_base_static PUBLIC
+			relion_gpu_base_static
+			CUDA::cudart CUDA::cufft CUDA::curand)
+		if (RELION_A2_BATCH_ENABLED)
+			target_link_libraries(relion_pps_exp_lib PUBLIC CUDA::cublas CUDA::cublasLt)
+			target_link_libraries(relion_gpu_base_static PUBLIC CUDA::cublas CUDA::cublasLt)
+			target_link_libraries(relion_base_static PUBLIC CUDA::cublas CUDA::cublasLt)
+		endif()
+	else()
+		add_library(relion_pps_exp_lib STATIC ${REL_REFINE_TUS})
+		set_target_properties(relion_pps_exp_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+		target_compile_definitions(relion_pps_exp_lib PRIVATE RELION_PPS_EXP)
+		target_link_libraries(relion_pps_exp_lib PUBLIC relion_base_static)
+		target_link_libraries(relion_base_static PUBLIC relion_pps_exp_lib)
+	endif()
+
+	if(NOT MKLFFT)
+		if(BUILD_OWN_FFTW)
+			add_dependencies(relion_pps_exp_lib own_fftw_lib)
+		endif()
+		if(BUILD_OWN_FFTWF)
+			add_dependencies(relion_pps_exp_lib own_fftwf_lib)
+		endif()
+	endif()
+	if(BUILD_OWN_TBB)
+		add_dependencies(relion_pps_exp_lib OWN_TBB)
+	endif()
+
+	add_executable(refine_pps_exp "${CMAKE_CURRENT_SOURCE_DIR}/refine.cpp")
+	set_target_properties(refine_pps_exp PROPERTIES
+		PREFIX "relion_"
+		CXX_EXTENSIONS OFF)
+	if(NOT MKLFFT)
+		target_link_libraries(refine_pps_exp PUBLIC relion_pps_exp_lib relion_base_static ${EXTRA_LIBS} ${MPI_LIBRARIES} ${CMAKE_DL_LIBS})
+	else()
+		target_link_libraries(refine_pps_exp PUBLIC relion_pps_exp_lib relion_base_static ${FFTW_LIBRARIES} ${EXTRA_LIBS} ${MPI_LIBRARIES} ${CMAKE_DL_LIBS})
+	endif()
+	if(CUDAToolkit_FOUND)
+		target_link_libraries(refine_pps_exp PUBLIC relion_gpu_base_static)
+	endif()
+	install(TARGETS refine_pps_exp RUNTIME DESTINATION bin)
+
+	if(MPI_FOUND)
+		add_executable(refine_pps_exp_mpi "${CMAKE_CURRENT_SOURCE_DIR}/refine_mpi.cpp")
+		set_target_properties(refine_pps_exp_mpi PROPERTIES
+			PREFIX "relion_"
+			CXX_EXTENSIONS OFF)
+		if(NOT MKLFFT)
+			target_link_libraries(refine_pps_exp_mpi PUBLIC relion_pps_exp_lib relion_base_static ${EXTRA_LIBS} ${MPI_LIBRARIES} ${CMAKE_DL_LIBS})
+		else()
+			target_link_libraries(refine_pps_exp_mpi PUBLIC relion_pps_exp_lib relion_base_static ${FFTW_LIBRARIES} ${EXTRA_LIBS} ${MPI_LIBRARIES} ${CMAKE_DL_LIBS})
+		endif()
+		if(CUDAToolkit_FOUND)
+			target_link_libraries(refine_pps_exp_mpi PUBLIC relion_gpu_base_static)
+		endif()
+		install(TARGETS refine_pps_exp_mpi RUNTIME DESTINATION bin)
+	endif()
 endif()
 
 # Set this flag to activate bounds checking in stl-vectors (incl. strings)

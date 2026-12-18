@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Adapted from genisvalentin/relion (Genis Valentin & contributors, GPL-2.0-or-later)
+// Modified 2026 by RELION-5 Neon contributors (LabBMH).
+#ifndef I72_OBODY_CUH_
+#define I72_OBODY_CUH_
+// I72-G1: GPU producer of the multi-body other-body sum.
+//
+// For a target body, the stock code (acc_ml_optimiser_impl.h, getFourierTransformsAndCtfs) projects every other body
+// on the host (Projector::project, double trilinear interpolation of PPref[pointer_body_overlap(ibody,obody)]),
+// phase-shifts it (shiftImageInFourierTransform, double sincos per pixel) and sums the results in body order. Here
+// one kernel does the same per pixel, in double, from the device copy of the same projector (the K1 interleaved copy,
+// or else its real and imaginary arrays, read with point filtering so every voxel value is exact; the host interpolates
+// the double map, so the only input
+// difference is the float rounding of the map, about 6e-8 relative). Coordinates, bounds, the r_max test, the
+// conjugate rule, the interpolation order, the shift formula and the summation order follow the host code. The
+// sum is downloaded into Fsum_obody (double); CTF, the masked FFT pair and the subtraction stay on the host.
+//
+// RELION_I72_GPU: 0 = host projection (stock), 1 = GPU (default), 2 = GPU plus the host sum for comparison
+// (statistics on stderr; the GPU sum is used, so outputs equal mode 1).
+
+#include <cuda_runtime.h>
+#include <cufft.h>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
+namespace i72g
+{
+
+inline int mode()
+{
+	static const int m = [] { const char *e = std::getenv("RELION_I72_GPU"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
+	return m;
+}
+
+const int MAXB = 15;   // other bodies per target handled on the GPU; more falls back to the host
+
+struct Body
+{
+	double a00, a01, a10, a11, a20, a21;   // first two columns of Ainv = A.inv() * padding_factor (as in project())
+	double xs, ys;                         // shift / (-oridim), as in shiftImageInFourierTransform
+	double rmax2;                          // r_max_ref_2 of project() (an int there)
+	cudaTextureObject_t re, im;            // point-filtered real / imaginary arrays of the device projector
+	cudaTextureObject_t cplx;              // point-filtered K1 interleaved copy (same values); used when non-zero
+	int xdim, ydim, zdim, yinit, zinit;
+	int noshift;
+};
+
+struct Bodies
+{
+	Body b[MAXB];
+	int n;
+};
+
+// One thread per output pixel of a (Y rows, X = Y/2+1 cols) half transform.
+// The host code (Projector::project, shiftImageInFourierTransform; -O3 -march=x86-64-v3) has no fused multiply-adds,
+// so every operation here is an explicitly rounded __d*_rn in the host's evaluation order: the coordinates, the
+// r_max test, floor and the bounds checks then decide exactly as on the host (a contracted r^2 flipped pixels on the
+// r_max circle in the first build).
+#define I72_M(a, b) __dmul_rn((a), (b))
+#define I72_A(a, b) __dadd_rn((a), (b))
+#define I72_S(a, b) __dsub_rn((a), (b))
+#define I72_LI(a, l, h) I72_A((l), I72_M(I72_S((h), (l)), (a)))   // LIN_INTERP(a, l, h) = l + (h - l) * a
+// One thread per output pixel of a (Y rows, X = Y/2+1 cols) half transform.
+static __global__ void obody_sum(double *__restrict__ out, int Y, int X, Bodies B)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X, j = n - (n / X) * X;
+	const int r_max_out = X - 1;
+	const int y = (i <= r_max_out) ? i : i - Y;
+	const int x = j;
+	const double xd = x, yd = y;
+	// project(): x <= FLOOR(sqrt(r_max_out^2 - y^2)), i.e. x^2 + y^2 <= r_max_out^2 for integers
+	const bool inside = (x * x + y * y <= r_max_out * r_max_out);
+	double sr = 0., si = 0.;
+	for (int k = 0; k < B.n; k++)
+	{
+		const Body &b = B.b[k];
+		double vr = 0., vi = 0.;
+		if (inside)
+		{
+			// Match host Projector::project / projectAndPhaseShiftAdd evaluation order (FMA-contracted on -march=native)
+			double xp = fma(b.a00, xd, b.a01 * yd);
+			double yp = fma(b.a10, xd, b.a11 * yd);
+			double zp = fma(b.a20, xd, b.a21 * yd);
+			const double r2 = fma(zp, zp, fma(yp, yp, xp * xp));
+			if (!(r2 > b.rmax2))
+			{
+				const bool neg = (xp < 0);
+				if (neg) { xp = -xp; yp = -yp; zp = -zp; }
+				const int x0 = (int)floor(xp);
+				const double fx = I72_S(xp, (double)x0);
+				int y0 = (int)floor(yp);
+				const double fy = I72_S(yp, (double)y0);
+				y0 -= b.yinit;
+				int z0 = (int)floor(zp);
+				const double fz = I72_S(zp, (double)z0);
+				z0 -= b.zinit;
+				if (!(x0 < 0 || x0 + 1 >= b.xdim || y0 < 0 || y0 + 1 >= b.ydim || z0 < 0 || z0 + 1 >= b.zdim))
+				{
+					const float X0 = x0 + 0.5f, X1 = x0 + 1.5f, Y0 = y0 + 0.5f, Y1 = y0 + 1.5f, Z0 = z0 + 0.5f, Z1 = z0 + 1.5f;
+#define I72_V(X, Y, Z) (b.cplx ? tex3D<float2>(b.cplx, X, Y, Z) : make_float2(tex3D<float>(b.re, X, Y, Z), tex3D<float>(b.im, X, Y, Z)))
+					const float2 d000 = I72_V(X0, Y0, Z0), d001 = I72_V(X1, Y0, Z0);
+					const float2 d010 = I72_V(X0, Y1, Z0), d011 = I72_V(X1, Y1, Z0);
+					const float2 d100 = I72_V(X0, Y0, Z1), d101 = I72_V(X1, Y0, Z1);
+					const float2 d110 = I72_V(X0, Y1, Z1), d111 = I72_V(X1, Y1, Z1);
+#undef I72_V
+					const double x00r = I72_LI(fx, (double)d000.x, (double)d001.x), x00i = I72_LI(fx, (double)d000.y, (double)d001.y);
+					const double x01r = I72_LI(fx, (double)d100.x, (double)d101.x), x01i = I72_LI(fx, (double)d100.y, (double)d101.y);
+					const double x10r = I72_LI(fx, (double)d010.x, (double)d011.x), x10i = I72_LI(fx, (double)d010.y, (double)d011.y);
+					const double x11r = I72_LI(fx, (double)d110.x, (double)d111.x), x11i = I72_LI(fx, (double)d110.y, (double)d111.y);
+					const double xy0r = I72_LI(fy, x00r, x10r), xy0i = I72_LI(fy, x00i, x10i);
+					const double xy1r = I72_LI(fy, x01r, x11r), xy1i = I72_LI(fy, x01i, x11i);
+					vr = I72_LI(fz, xy0r, xy1r);
+					vi = I72_LI(fz, xy0i, xy1i);
+					if (neg)
+						vi = -vi;
+				}
+			}
+		}
+		if (!b.noshift)
+		{
+			double sb, ca;
+			// dotp = 2 * PI * (x * xshift + y * yshift)
+			sincos(I72_M(2. * 3.14159265358979323846, I72_A(I72_M(xd, b.xs), I72_M(yd, b.ys))), &sb, &ca);
+			const double ac = I72_M(ca, vr), bd = I72_M(sb, vi), abcd = I72_M(I72_A(ca, sb), I72_A(vr, vi));
+			vr = I72_S(ac, bd);
+			vi = I72_S(I72_S(abcd, ac), bd);
+		}
+		sr = I72_A(sr, vr);
+		si = I72_A(si, vi);
+	}
+	out[2 * (size_t)n] = sr;
+	out[2 * (size_t)n + 1] = si;
+}
+#undef I72_LI
+#undef I72_S
+#undef I72_A
+#undef I72_M
+
+// Engagement: GPU sums and host fallbacks, one stderr line per power-of-two count.
+inline void count(bool gpu)
+{
+	static std::atomic<long> ng(0), nf(0);
+	const long q = gpu ? ++ng : ++nf;
+	if ((q & (q - 1)) == 0)
+		std::fprintf(stderr, gpu ? " I72_GPU sums %ld\n" : " I72_GPU fallbacks %ld\n", q);
+}
+
+// Comparison statistics for mode 2 (one line per power-of-two call count).
+struct Stats
+{
+	std::mutex m;
+	long calls = 0, support = 0, boundary_flips = 0;
+	double maxrel = 0., maxabs = 0.;
+};
+inline Stats &stats() { static Stats s; return s; }
+
+// host = stock sum, dev = GPU sum, Y*X complex values. Relative error is per call: max |dev - host| / max |host|.
+// Pixels strictly inside x^2+y^2 < (X-1)^2 must match to <1e-5 with zero support mismatch; exact Pythagorean
+// boundary pixels (x^2+y^2 == (X-1)^2, where r_ref_2 == r_max_ref^2 to 1 ULP under FMA) are tracked separately.
+inline void compare(const double *host, const double *dev, int Y, int X)
+{
+	const size_t n = (size_t)Y * (size_t)X;
+	const int r_max_out = X - 1;
+	const int r_max_out_2 = r_max_out * r_max_out;
+	double mh = 0., md_int = 0.;
+	long sup_int = 0, sup_bnd = 0;
+	for (size_t p = 0; p < n; p++)
+	{
+		const int i = (int)(p / (size_t)X), j = (int)(p % (size_t)X);
+		const int y = (i <= r_max_out) ? i : i - Y;
+		const bool on_boundary = (j * j + y * y == r_max_out_2);
+		for (int c = 0; c < 2; c++)
+		{
+			const size_t k = 2 * p + (size_t)c;
+			mh = std::fmax(mh, std::fabs(host[k]));
+			const bool sm = ((host[k] == 0.) != (dev[k] == 0.));
+			if (on_boundary && sm)
+			{
+				sup_bnd++;
+			}
+			else
+			{
+				md_int = std::fmax(md_int, std::fabs(dev[k] - host[k]));
+				if (sm) sup_int++;
+			}
+		}
+	}
+	const double rel = (mh > 0.) ? md_int / mh : md_int;
+	if ((!(rel < 1e-5) || sup_int > 0) && mode() == 2)
+	{
+		std::fprintf(stderr, " I72_GPU_CHECK FAIL rel=%.3e abs=%.3e interior_support=%ld boundary_flips=%ld\n",
+		             rel, md_int, sup_int, sup_bnd);
+		std::abort();
+	}
+	Stats &s = stats();
+	std::lock_guard<std::mutex> g(s.m);
+	s.calls++;
+	s.support += sup_int;
+	s.boundary_flips += sup_bnd;
+	s.maxrel = std::fmax(s.maxrel, rel);
+	s.maxabs = std::fmax(s.maxabs, md_int);
+	if ((s.calls & (s.calls - 1)) == 0)
+		std::fprintf(stderr, " I72_GPU_CHECK calls=%ld maxrel=%.3e maxabs=%.3e interior_support=%ld boundary_flips=%ld\n",
+		             s.calls, s.maxrel, s.maxabs, s.support, s.boundary_flips);
+}
+
+// Mode 3 (diagnosis only): one body's projection without shift on the GPU against the host's FTo, worst pixel printed
+// for the first 24 calls per process.
+inline void debugOne(Body b, int Y, int X, const double *host, cudaStream_t s)
+{
+	static std::atomic<int> nd(0);
+	if (nd++ >= 24)
+		return;
+	b.noshift = 1;
+	Bodies B;
+	B.n = 1;
+	B.b[0] = b;
+	double *d = NULL;
+	std::vector<double> h((size_t)2 * Y * X);
+	cudaMalloc(&d, h.size() * sizeof(double));
+	obody_sum<<<(Y * X + 127) / 128, 128, 0, s>>>(d, Y, X, B);
+	cudaMemcpyAsync(h.data(), d, h.size() * sizeof(double), cudaMemcpyDeviceToHost, s);
+	cudaStreamSynchronize(s);
+	cudaFree(d);
+	double mh = 0., md = 0.;
+	size_t at = 0;
+	for (size_t k = 0; k < h.size(); k++)
+	{
+		mh = std::fmax(mh, std::fabs(host[k]));
+		if (std::fabs(h[k] - host[k]) > md) { md = std::fabs(h[k] - host[k]); at = k; }
+	}
+	const size_t n = at / 2;
+	const int i = (int)(n / X), j = (int)(n % X);
+	std::fprintf(stderr, " I72_GPU_DEBUG Y=%d X=%d maxhost=%.4e maxdiff=%.4e at i=%d j=%d host=(%.6e,%.6e) dev=(%.6e,%.6e) dims=%d,%d,%d init=%d,%d rmax2=%.1f a=%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+	             Y, X, mh, md, i, j, host[2 * n], host[2 * n + 1], h[2 * n], h[2 * n + 1], b.xdim, b.ydim, b.zdim, b.yinit, b.zinit,
+	             b.rmax2, b.a00, b.a01, b.a10, b.a11, b.a20, b.a21);
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// I72-G2: the rest of the subtraction on the device, after the G1 sum (stock order, all double):
+//   Fsum *= Fctf; Fimg_nomask -= Fsum (if reconstructing subtracted bodies);
+//   CenterFFTbySign(Fsum); window to the full size; inverse FFT; softMaskOutsideMap(radius, edge) (stock background
+//   fill); forward FFT (/ size); window to the current size; CenterFFTbySign; Fimg -= result;
+//   shift Fimg and Fimg_nomask by the refined body offset (shiftImageInFourierTransform).
+// Eligible when the phase demodulation and MTF calls are no-ops (no odd Zernikes, a single MTF). cuFFT replaces FFTW
+// and the background sum is a fixed-order block reduction, so results differ from the host at double rounding only.
+// RELION_I72_DEV: 0 = host tail (G1 sum downloaded; default), 1 = device tail, 2 = both, compare, continue with device.
+// Default 0: on the RTX 2000 Ada (FP64 at 1/64 rate) the double device tail is neutral against the host tail
+// (runs/I72/g2-r4: U7 +0.55 s, U1 -0.15 s against G1 only), so it is not a default there; FP64-strong devices unmeasured.
+inline int devMode()
+{
+	static const int m = [] { const char *e = std::getenv("RELION_I72_DEV"); return (e != NULL && *e) ? std::atoi(e) : 0; }();
+	return m;
+}
+
+#define I72_PI 3.14159265358979323846
+
+// Fsum *= ctf (in place, kept for Fimg_nomask), then sign and window up into full (zeroed): windowFourierTransform
+// copies FFTW-logical (ip, j) with ip^2 + j^2 <= (X-1)^2 when growing, everything when the size is unchanged.
+static __global__ void dev_ctf_window_up(double *__restrict__ F, const double *__restrict__ ctf, double *__restrict__ full,
+                                         int Y, int X, int Yf, int Xf, int par)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X, j = n - (n / X) * X;
+	double vr = F[2 * (size_t)n], vi = F[2 * (size_t)n + 1];
+	if (ctf != NULL)
+	{
+		const double c = ctf[n];
+		vr *= c;
+		vi *= c;
+		F[2 * (size_t)n] = vr;
+		F[2 * (size_t)n + 1] = vi;
+	}
+	if (((i + j + par) & 1) != 0) { vr = -vr; vi = -vi; }
+	const int ip = (i < X) ? i : i - Y;
+	if (Yf == Y || ip * ip + j * j <= (X - 1) * (X - 1))
+	{
+		const size_t o = (size_t)((ip < 0) ? ip + Yf : ip) * Xf + j;
+		full[2 * o] = vr;
+		full[2 * o + 1] = vi;
+	}
+}
+
+// Soft-mask geometry for the device tail, per worker thread and (size, radius, width): the pixels with r >= radius in
+// raster order, their weights (1 beyond radius + width, else the stock raised cosine, computed on the host with the
+// stock expressions) and the stock weight sum in raster order. Replaces the per-call sqrt/cos of dev_mask_sum/apply,
+// whose former single-block double reduction (dev_mask_sum) cost about 1.5 ms per call on a GPU with 1/64-rate FP64 (r3: the device tail
+// was slower than the host tail at U1 and U7).
+struct MaskTab
+{
+	int N = 0, n = 0;
+	double radius = -1., width = -1., sum_rc = 0.;
+	int *idx = NULL;
+	double *rc = NULL, *part = NULL;
+};
+static const int MASK_NB = 64;   // blocks of the partial reduction (fixed: the summation order must not vary)
+inline MaskTab *maskTab(int N, double radius, double width)
+{
+	thread_local MaskTab t[4];
+	thread_local int next = 0;
+	for (MaskTab &q : t)
+		if (q.N == N && q.radius == radius && q.width == width)
+			return &q;
+	MaskTab &q = t[next];
+	next = (next + 1) % 4;
+	if (q.idx) { cudaFree(q.idx); cudaFree(q.rc); cudaFree(q.part); q.idx = NULL; q.rc = q.part = NULL; }
+	std::vector<int> idx;
+	std::vector<double> rc;
+	double sum = 0.;
+	const double radius_p = radius + width;
+	const int h = N / 2;
+	for (int p = 0; p < N * N; p++)
+	{
+		const int li = p / N - h, lj = p % N - h;
+		const double r = std::sqrt((double)(li * li + lj * lj));
+		if (r < radius)
+			continue;
+		double w = 1.;
+		if (!(r > radius_p))
+			w = 0.5 + 0.5 * std::cos(I72_PI * (radius_p - r) / width);
+		sum += w;
+		idx.push_back(p);
+		rc.push_back(w);
+	}
+	q.n = (int)idx.size();
+	q.sum_rc = sum;
+	if (q.n > 0)
+	{
+		if (cudaMalloc(&q.idx, q.n * sizeof(int)) != cudaSuccess || cudaMalloc(&q.rc, q.n * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&q.part, MASK_NB * sizeof(double)) != cudaSuccess)
+			return NULL;
+		cudaMemcpy(q.idx, idx.data(), q.n * sizeof(int), cudaMemcpyHostToDevice);
+		cudaMemcpy(q.rc, rc.data(), q.n * sizeof(double), cudaMemcpyHostToDevice);
+	}
+	q.N = N; q.radius = radius; q.width = width;
+	return &q;
+}
+
+// background sum: fixed grid (MASK_NB x 256), fixed per-thread stride and tree order, then one block over the partials
+static __global__ void dev_mask_partial(const double *__restrict__ img, const int *__restrict__ idx, const double *__restrict__ rc,
+                                        int n, double *__restrict__ part)
+{
+	__shared__ double s[256];
+	double b = 0.;
+	for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x)
+		b = __dadd_rn(b, __dmul_rn(rc[e], img[idx[e]]));
+	s[threadIdx.x] = b;
+	__syncthreads();
+	for (int w = blockDim.x / 2; w > 0; w >>= 1)
+	{
+		if (threadIdx.x < w)
+			s[threadIdx.x] = __dadd_rn(s[threadIdx.x], s[threadIdx.x + w]);
+		__syncthreads();
+	}
+	if (threadIdx.x == 0)
+		part[blockIdx.x] = s[0];
+}
+
+static __global__ void dev_mask_final(const double *__restrict__ part, double sum_rc, double *__restrict__ bg)
+{
+	__shared__ double s[MASK_NB];
+	s[threadIdx.x] = part[threadIdx.x];
+	__syncthreads();
+	for (int w = MASK_NB / 2; w > 0; w >>= 1)
+	{
+		if (threadIdx.x < w)
+			s[threadIdx.x] = __dadd_rn(s[threadIdx.x], s[threadIdx.x + w]);
+		__syncthreads();
+	}
+	if (threadIdx.x == 0)
+		bg[0] = s[0] / sum_rc;
+}
+
+// stock blend (1 - rc) * v + rc * bg without contraction; rc = 1 gives bg exactly
+static __global__ void dev_mask_apply_tab(double *__restrict__ img, const int *__restrict__ idx, const double *__restrict__ rc,
+                                          int n, const double *__restrict__ bg)
+{
+	const int e = blockIdx.x * blockDim.x + threadIdx.x;
+	if (e >= n)
+		return;
+	const double w = rc[e];
+	const int p = idx[e];
+	img[p] = __dadd_rn(__dmul_rn(__dsub_rn(1., w), img[p]), __dmul_rn(w, bg[0]));
+}
+
+static __device__ __forceinline__ void dev_shift(double &vr, double &vi, int x, int y, double xs, double ys)
+{
+	double sb, ca;
+	sincos(__dmul_rn(2. * I72_PI, __dadd_rn(__dmul_rn((double)x, xs), __dmul_rn((double)y, ys))), &sb, &ca);
+	const double ac = __dmul_rn(ca, vr), bd = __dmul_rn(sb, vi), abcd = __dmul_rn(__dadd_rn(ca, sb), __dadd_rn(vr, vi));
+	vr = __dsub_rn(ac, bd);
+	vi = __dsub_rn(__dsub_rn(abcd, ac), bd);
+}
+
+// forward result / size, window down, sign, Fimg -= ; Fimg_nomask -= Fsum*ctf (optional); both shifted
+static __global__ void dev_window_down_subtract(const double *__restrict__ full, int Yf, int Xf, double size,
+                                                const double *__restrict__ F, double *__restrict__ img, double *__restrict__ nomask,
+                                                int Y, int X, int par, int do_nomask, double xs, double ys, int noshift)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X, j = n - (n / X) * X;
+	const int ip = (i < X) ? i : i - Y;
+	const size_t o = (size_t)((ip < 0) ? ip + Yf : ip) * Xf + j;
+	double mr = full[2 * o] / size, mi = full[2 * o + 1] / size;
+	if (((i + j + par) & 1) != 0) { mr = -mr; mi = -mi; }
+	double ar = img[2 * (size_t)n] - mr, ai = img[2 * (size_t)n + 1] - mi;
+	double br = nomask[2 * (size_t)n], bi = nomask[2 * (size_t)n + 1];
+	if (do_nomask) { br -= F[2 * (size_t)n]; bi -= F[2 * (size_t)n + 1]; }
+	if (!noshift)
+	{
+		// shiftImageInFourierTransform rows: i < X -> y = i, else y = i - Y
+		const int y = (i < X) ? i : i - Y;
+		dev_shift(ar, ai, j, y, xs, ys);
+		dev_shift(br, bi, j, y, xs, ys);
+	}
+	img[2 * (size_t)n] = ar;
+	img[2 * (size_t)n + 1] = ai;
+	nomask[2 * (size_t)n] = br;
+	nomask[2 * (size_t)n + 1] = bi;
+}
+
+struct FftPair
+{
+	int n = 0;
+	cufftHandle inv = 0, fwd = 0;
+	~FftPair()
+	{
+		if (n) { cufftDestroy(inv); cufftDestroy(fwd); }
+	}
+};
+
+// cuFFT plans per worker thread and full size (a worker sees one or two sizes per E-step)
+inline FftPair *plans(int N)
+{
+	thread_local FftPair p[2];
+	thread_local int next = 0;
+	for (FftPair &q : p)
+		if (q.n == N)
+			return &q;
+	FftPair &q = p[next];
+	next = (next + 1) % 2;
+	if (q.n) { cufftDestroy(q.inv); cufftDestroy(q.fwd); q.n = 0; }
+	if (cufftPlan2d(&q.inv, N, N, CUFFT_Z2D) != CUFFT_SUCCESS)
+		return NULL;
+	if (cufftPlan2d(&q.fwd, N, N, CUFFT_D2Z) != CUFFT_SUCCESS)
+	{
+		cufftDestroy(q.inv);
+		return NULL;
+	}
+	q.n = N;
+	return &q;
+}
+
+// Engagement of the device tail (one stderr line per power-of-two count)
+inline void countDev(bool dev)
+{
+	static std::atomic<long> nd(0), nh(0);
+	const long q = dev ? ++nd : ++nh;
+	if ((q & (q - 1)) == 0)
+		std::fprintf(stderr, dev ? " I72_DEV tails %ld\n" : " I72_DEV host_tails %ld\n", q);
+}
+
+// Statistics of mode 2 (per call: max |device - host| / max |host| over Fimg and Fimg_nomask)
+inline void compareTail(const double *hi, const double *di, const double *hn, const double *dn, size_t n2)
+{
+	double m = 0., d = 0.;
+	for (size_t k = 0; k < n2; k++)
+	{
+		m = std::fmax(m, std::fmax(std::fabs(hi[k]), std::fabs(hn[k])));
+		d = std::fmax(d, std::fmax(std::fabs(di[k] - hi[k]), std::fabs(dn[k] - hn[k])));
+	}
+	const double rel = (m > 0.) ? d / m : d;
+	static std::mutex mu;
+	static long calls = 0;
+	static double maxrel = 0.;
+	std::lock_guard<std::mutex> g(mu);
+	calls++;
+	maxrel = std::fmax(maxrel, rel);
+	if (!(rel < 1e-9))
+	{
+		std::fprintf(stderr, " I72_DEV_CHECK FAIL rel=%.3e\n", rel);
+		std::abort();
+	}
+	if ((calls & (calls - 1)) == 0)
+		std::fprintf(stderr, " I72_DEV_CHECK calls=%ld maxrel=%.3e\n", calls, maxrel);
+}
+
+} // namespace i72g
+
+#endif

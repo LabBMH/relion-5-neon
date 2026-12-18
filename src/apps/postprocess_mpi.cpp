@@ -34,19 +34,21 @@ int main(int argc, char *argv[])
 		MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
 
 		prm.read(argc, argv);
+		relionInitCpuThreading(prm.nr_threads);
 
 		// Don't put any output to screen for mpi followers
-		prm.verb = (rank == 0) ? 1 : 0;
+		prm.verb = (rank == 0) ? prm.verb : 0;
 
 		if (prm.do_locres)
 			prm.run_locres(rank, size);
-		else
+		else if (rank == 0)
 			prm.run();
 	}
 	catch (RelionError XE)
 	{
 		//prm.usage();
 		std::cerr << XE;
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 		return RELION_EXIT_FAILURE;
 	}
 

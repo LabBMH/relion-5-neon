@@ -32,6 +32,7 @@
 
 class Projector;
 class ObservationModel;
+namespace MrcsFastReader { class MrcsFdCache; }
 
 class StackHelper
 {
@@ -49,6 +50,22 @@ class StackHelper
 		static std::vector<Image<Complex> > loadStackFS(
 				const MetaDataTable& mdt, 
 				std::string path = "",
+				int threads = 1,
+				bool centerParticle = false,
+				ObservationModel* obs = 0);
+
+		static std::vector<Image<Complex> > loadStackFS(
+				const MetaDataTable& mdt,
+				std::string path,
+				int threads,
+				bool centerParticle,
+				ObservationModel* obs,
+				MrcsFastReader::MrcsFdCache *fd_cache,
+				bool advise_dontneed = false);
+
+		static std::vector<Image<Complex> > transformLoadedStackFS(
+				std::vector<MultidimArray<RFLOAT> >& realImgs,
+				const MetaDataTable& mdt,
 				int threads = 1,
 				bool centerParticle = false,
 				ObservationModel* obs = 0);
@@ -78,6 +95,10 @@ class StackHelper
 		
 		static std::vector<double> powerSpectrum(
 					const std::vector<std::vector<Image<Complex>>>& stack);
+
+		static std::vector<double> powerSpectrum(
+					const std::vector<std::vector<Image<Complex>>>& stack,
+					int threads);
 		
 		static std::vector<double> varSpectrum(
 					const std::vector<std::vector<Image<Complex>>>& stack);

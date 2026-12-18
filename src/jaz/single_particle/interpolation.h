@@ -21,6 +21,8 @@
 #ifndef JAZ_INTERPOLATION_H
 #define JAZ_INTERPOLATION_H
 
+#include <cmath>
+#include <limits>
 #include <src/image.h>
 #include <src/fftw.h>
 #include <src/jaz/gravis/t2Vector.h>
@@ -149,165 +151,222 @@ class Interpolation
 
         static double cubic1D(double y0, double y1, double y2, double y3, double t);
 
+        static inline int wrapIndexSafe(long long i, int n)
+        {
+            long long r = i % (long long)n;
+            return (int)(r < 0 ? r + n : r);
+        }
+
+        static inline int clampIndexSafe(long long i, int n)
+        {
+            if (i < 0) return 0;
+            if (i >= n) return n - 1;
+            return (int)i;
+        }
+
         template<typename T>
         static T cubicXY(const Image<T>& img, double x, double y, int z = 0, int n = 0, bool wrap = false)
         {
-            int xi    = (int)std::floor(x);
-            int yi    = (int)std::floor(y);
-            int xi_n1 = xi-1;
-            int yi_n1 = yi-1;
-            int xi_p1 = xi+1;
-            int yi_p1 = yi+1;
-            int xi_p2 = xi+2;
-            int yi_p2 = yi+2;
+            if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1e15 || std::abs(y) > 1e15)
+            {
+                return (T)std::numeric_limits<double>::quiet_NaN();
+            }
 
-            const double xf = x - xi;
-            const double yf = y - yi;
+            const int w = img.data.xdim;
+            const int h = img.data.ydim;
+
+            const double fx_fl = std::floor(x);
+            const double fy_fl = std::floor(y);
+            const long long xi_ll = (long long)fx_fl;
+            const long long yi_ll = (long long)fy_fl;
+
+            const double xf = x - fx_fl;
+            const double yf = y - fy_fl;
+
+            int xi_n1, xi, xi_p1, xi_p2;
+            int yi_n1, yi, yi_p1, yi_p2;
 
             if (wrap)
             {
-				xi_n1 = INTERPOL_WRAP(xi_n1, img.data.xdim);
-                yi_n1 = INTERPOL_WRAP(yi_n1, img.data.ydim);
-				xi    = INTERPOL_WRAP(xi,    img.data.xdim);
-                yi    = INTERPOL_WRAP(yi,    img.data.ydim);
-                xi_p1 = INTERPOL_WRAP(xi_p1, img.data.xdim);
-                yi_p1 = INTERPOL_WRAP(yi_p1, img.data.ydim);
-                xi_p2 = INTERPOL_WRAP(xi_p2, img.data.xdim);
-                yi_p2 = INTERPOL_WRAP(yi_p2, img.data.ydim);
+                xi_n1 = wrapIndexSafe(xi_ll - 1, w);
+                xi    = wrapIndexSafe(xi_ll,     w);
+                xi_p1 = wrapIndexSafe(xi_ll + 1, w);
+                xi_p2 = wrapIndexSafe(xi_ll + 2, w);
+
+                yi_n1 = wrapIndexSafe(yi_ll - 1, h);
+                yi    = wrapIndexSafe(yi_ll,     h);
+                yi_p1 = wrapIndexSafe(yi_ll + 1, h);
+                yi_p2 = wrapIndexSafe(yi_ll + 2, h);
             }
             else
             {
-                xi    = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi));
-                yi    = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi));
-                xi_n1 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_n1));
-                yi_n1 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_n1));
-                xi_p1 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_p1));
-                yi_p1 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_p1));
-                xi_p2 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_p2));
-                yi_p2 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_p2));
+                xi_n1 = clampIndexSafe(xi_ll - 1, w);
+                xi    = clampIndexSafe(xi_ll,     w);
+                xi_p1 = clampIndexSafe(xi_ll + 1, w);
+                xi_p2 = clampIndexSafe(xi_ll + 2, w);
+
+                yi_n1 = clampIndexSafe(yi_ll - 1, h);
+                yi    = clampIndexSafe(yi_ll,     h);
+                yi_p1 = clampIndexSafe(yi_ll + 1, h);
+                yi_p2 = clampIndexSafe(yi_ll + 2, h);
             }
 
+            // Separable Catmull-Rom cubic basis weights (exact algebraically with A * V * A^T)
+            const double xf2 = xf * xf;
+            const double xf3 = xf2 * xf;
+            const double wx0 = -0.5 * xf3 +       xf2 - 0.5 * xf;
+            const double wx1 =  1.5 * xf3 - 2.5 * xf2 + 1.0;
+            const double wx2 = -1.5 * xf3 + 2.0 * xf2 + 0.5 * xf;
+            const double wx3 =  0.5 * xf3 - 0.5 * xf2;
 
-            const T f00 = DIRECT_NZYX_ELEM(img.data, n, z, yi_n1,   xi_n1);
-            const T f01 = DIRECT_NZYX_ELEM(img.data, n, z, yi_n1,   xi);
-            const T f02 = DIRECT_NZYX_ELEM(img.data, n, z, yi_n1,   xi_p1);
-            const T f03 = DIRECT_NZYX_ELEM(img.data, n, z, yi_n1,   xi_p2);
+            const double yf2 = yf * yf;
+            const double yf3 = yf2 * yf;
+            const double wy0 = -0.5 * yf3 +       yf2 - 0.5 * yf;
+            const double wy1 =  1.5 * yf3 - 2.5 * yf2 + 1.0;
+            const double wy2 = -1.5 * yf3 + 2.0 * yf2 + 0.5 * yf;
+            const double wy3 =  0.5 * yf3 - 0.5 * yf2;
 
-            const T f10 = DIRECT_NZYX_ELEM(img.data, n, z, yi,     xi_n1);
-            const T f11 = DIRECT_NZYX_ELEM(img.data, n, z, yi,     xi);
-            const T f12 = DIRECT_NZYX_ELEM(img.data, n, z, yi,     xi_p1);
-            const T f13 = DIRECT_NZYX_ELEM(img.data, n, z, yi,     xi_p2);
+            const double r0 = wx0 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_n1)
+                            + wx1 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi)
+                            + wx2 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_p1)
+                            + wx3 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_p2);
 
-            const T f20 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p1,   xi_n1);
-            const T f21 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p1,   xi);
-            const T f22 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p1,   xi_p1);
-            const T f23 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p1,   xi_p2);
+            const double r1 = wx0 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_n1)
+                            + wx1 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi)
+                            + wx2 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_p1)
+                            + wx3 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_p2);
 
-            const T f30 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p2,   xi_n1);
-            const T f31 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p2,   xi);
-            const T f32 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p2,   xi_p1);
-            const T f33 = DIRECT_NZYX_ELEM(img.data, n, z, yi_p2,   xi_p2);
+            const double r2 = wx0 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_n1)
+                            + wx1 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi)
+                            + wx2 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_p1)
+                            + wx3 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_p2);
 
-            const gravis::d4Matrix A(  -1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,
-                                1.0,     -5.0/2.0,  2.0,     -1.0/2.0,
-                               -1.0/2.0,  0.0,      1.0/2.0,  0.0,
-                                0.0,      1.0,      0.0,      0.0);
+            const double r3 = wx0 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_n1)
+                            + wx1 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi)
+                            + wx2 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_p1)
+                            + wx3 * (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_p2);
 
-            const gravis::d4Matrix V(  f00, f10, f20, f30,
-                               f01, f11, f21, f31,
-                               f02, f12, f22, f32,
-                               f03, f13, f23, f33);
-
-            gravis::d4Matrix At = A;
-            At.transpose();
-
-            gravis::d4Matrix AVA = A * V * At;
-
-            const gravis::d4Vector xx(xf*xf*xf, xf*xf, xf, 1.0);
-            const gravis::d4Vector yy(yf*yf*yf, yf*yf, yf, 1.0);
-
-            return (T)(xx.dot(AVA * yy));
+            return (T)(wy0 * r0 + wy1 * r1 + wy2 * r2 + wy3 * r3);
         }
 
         template<typename T>
         static gravis::t2Vector<T> cubicXYgrad(const Image<T>& img, double x, double y, int z = 0, int n = 0, bool wrap = false)
         {
-			int xi    = (int)std::floor(x);
-            int yi    = (int)std::floor(y);
-            int xi_n1 = xi-1;
-            int yi_n1 = yi-1;
-            int xi_p1 = xi+1;
-            int yi_p1 = yi+1;
-            int xi_p2 = xi+2;
-            int yi_p2 = yi+2;
+            double val_unused = 0.0;
+            gravis::d2Vector g;
+            cubicXYValAndGrad(img, x, y, val_unused, g, z, n, wrap);
+            return gravis::t2Vector<T>((T)g.x, (T)g.y);
+        }
 
-            const double xf = x - xi;
-            const double yf = y - yi;
+        template<typename T>
+        static void cubicXYValAndGrad(
+                const Image<T>& img, double x, double y,
+                double& outVal, gravis::d2Vector& outGrad,
+                int z = 0, int n = 0, bool wrap = false)
+        {
+            if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1e15 || std::abs(y) > 1e15)
+            {
+                const double nan_v = std::numeric_limits<double>::quiet_NaN();
+                outVal = nan_v;
+                outGrad.x = nan_v;
+                outGrad.y = nan_v;
+                return;
+            }
+
+            const int w = img.data.xdim;
+            const int h = img.data.ydim;
+
+            const double fx_fl = std::floor(x);
+            const double fy_fl = std::floor(y);
+            const long long xi_ll = (long long)fx_fl;
+            const long long yi_ll = (long long)fy_fl;
+
+            const double xf = x - fx_fl;
+            const double yf = y - fy_fl;
+
+            int xi_n1, xi, xi_p1, xi_p2;
+            int yi_n1, yi, yi_p1, yi_p2;
 
             if (wrap)
             {
-				xi_n1 = INTERPOL_WRAP(xi_n1, img.data.xdim);
-                yi_n1 = INTERPOL_WRAP(yi_n1, img.data.ydim);
-				xi    = INTERPOL_WRAP(xi,    img.data.xdim);
-                yi    = INTERPOL_WRAP(yi,    img.data.ydim);
-                xi_p1 = INTERPOL_WRAP(xi_p1, img.data.xdim);
-                yi_p1 = INTERPOL_WRAP(yi_p1, img.data.ydim);
-                xi_p2 = INTERPOL_WRAP(xi_p2, img.data.xdim);
-                yi_p2 = INTERPOL_WRAP(yi_p2, img.data.ydim);
+                xi_n1 = wrapIndexSafe(xi_ll - 1, w);
+                xi    = wrapIndexSafe(xi_ll,     w);
+                xi_p1 = wrapIndexSafe(xi_ll + 1, w);
+                xi_p2 = wrapIndexSafe(xi_ll + 2, w);
+
+                yi_n1 = wrapIndexSafe(yi_ll - 1, h);
+                yi    = wrapIndexSafe(yi_ll,     h);
+                yi_p1 = wrapIndexSafe(yi_ll + 1, h);
+                yi_p2 = wrapIndexSafe(yi_ll + 2, h);
             }
             else
             {
-                xi    = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi));
-                yi    = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi));
-                xi_n1 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_n1));
-                yi_n1 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_n1));
-                xi_p1 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_p1));
-                yi_p1 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_p1));
-                xi_p2 = XMIPP_MAX(0, XMIPP_MIN(img.data.xdim - 1, xi_p2));
-                yi_p2 = XMIPP_MAX(0, XMIPP_MIN(img.data.ydim - 1, yi_p2));
+                xi_n1 = clampIndexSafe(xi_ll - 1, w);
+                xi    = clampIndexSafe(xi_ll,     w);
+                xi_p1 = clampIndexSafe(xi_ll + 1, w);
+                xi_p2 = clampIndexSafe(xi_ll + 2, w);
+
+                yi_n1 = clampIndexSafe(yi_ll - 1, h);
+                yi    = clampIndexSafe(yi_ll,     h);
+                yi_p1 = clampIndexSafe(yi_ll + 1, h);
+                yi_p2 = clampIndexSafe(yi_ll + 2, h);
             }
 
-            const T f00 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_n1,   xi_n1);
-            const T f01 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_n1,   xi);
-            const T f02 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_n1,   xi_p1);
-            const T f03 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_n1,   xi_p2);
+            const double xf2 = xf * xf;
+            const double xf3 = xf2 * xf;
+            const double wx0  = -0.5 * xf3 +       xf2 - 0.5 * xf;
+            const double wx1  =  1.5 * xf3 - 2.5 * xf2 + 1.0;
+            const double wx2  = -1.5 * xf3 + 2.0 * xf2 + 0.5 * xf;
+            const double wx3  =  0.5 * xf3 - 0.5 * xf2;
+            const double dwx0 = -1.5 * xf2 + 2.0 * xf - 0.5;
+            const double dwx1 =  4.5 * xf2 - 5.0 * xf;
+            const double dwx2 = -4.5 * xf2 + 4.0 * xf + 0.5;
+            const double dwx3 =  1.5 * xf2 -       xf;
 
-            const T f10 = DIRECT_NZYX_ELEM(img.data, n, 0, yi,     xi_n1);
-            const T f11 = DIRECT_NZYX_ELEM(img.data, n, 0, yi,     xi);
-            const T f12 = DIRECT_NZYX_ELEM(img.data, n, 0, yi,     xi_p1);
-            const T f13 = DIRECT_NZYX_ELEM(img.data, n, 0, yi,     xi_p2);
+            const double yf2 = yf * yf;
+            const double yf3 = yf2 * yf;
+            const double wy0  = -0.5 * yf3 +       yf2 - 0.5 * yf;
+            const double wy1  =  1.5 * yf3 - 2.5 * yf2 + 1.0;
+            const double wy2  = -1.5 * yf3 + 2.0 * yf2 + 0.5 * yf;
+            const double wy3  =  0.5 * yf3 - 0.5 * yf2;
+            const double dwy0 = -1.5 * yf2 + 2.0 * yf - 0.5;
+            const double dwy1 =  4.5 * yf2 - 5.0 * yf;
+            const double dwy2 = -4.5 * yf2 + 4.0 * yf + 0.5;
+            const double dwy3 =  1.5 * yf2 -       yf;
 
-            const T f20 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p1,   xi_n1);
-            const T f21 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p1,   xi);
-            const T f22 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p1,   xi_p1);
-            const T f23 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p1,   xi_p2);
+            const double f00 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_n1);
+            const double f01 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi);
+            const double f02 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_p1);
+            const double f03 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_n1, xi_p2);
 
-            const T f30 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p2,   xi_n1);
-            const T f31 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p2,   xi);
-            const T f32 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p2,   xi_p1);
-            const T f33 = DIRECT_NZYX_ELEM(img.data, n, 0, yi_p2,   xi_p2);
+            const double f10 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_n1);
+            const double f11 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi);
+            const double f12 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_p1);
+            const double f13 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi,    xi_p2);
 
-            const gravis::d4Matrix A(  -1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,
-                                1.0,     -5.0/2.0,  2.0,     -1.0/2.0,
-                               -1.0/2.0,  0.0,      1.0/2.0,  0.0,
-                                0.0,      1.0,      0.0,      0.0);
+            const double f20 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_n1);
+            const double f21 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi);
+            const double f22 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_p1);
+            const double f23 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p1, xi_p2);
 
-            const gravis::d4Matrix V(  f00, f10, f20, f30,
-                               f01, f11, f21, f31,
-                               f02, f12, f22, f32,
-                               f03, f13, f23, f33);
+            const double f30 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_n1);
+            const double f31 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi);
+            const double f32 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_p1);
+            const double f33 = (double)DIRECT_NZYX_ELEM(img.data, n, z, yi_p2, xi_p2);
 
-            gravis::d4Matrix At = A;
-            At.transpose();
+            const double r0  = wx0  * f00 + wx1  * f01 + wx2  * f02 + wx3  * f03;
+            const double r1  = wx0  * f10 + wx1  * f11 + wx2  * f12 + wx3  * f13;
+            const double r2  = wx0  * f20 + wx1  * f21 + wx2  * f22 + wx3  * f23;
+            const double r3  = wx0  * f30 + wx1  * f31 + wx2  * f32 + wx3  * f33;
 
-            gravis::d4Matrix AVA = A * V * At;
+            const double dr0 = dwx0 * f00 + dwx1 * f01 + dwx2 * f02 + dwx3 * f03;
+            const double dr1 = dwx0 * f10 + dwx1 * f11 + dwx2 * f12 + dwx3 * f13;
+            const double dr2 = dwx0 * f20 + dwx1 * f21 + dwx2 * f22 + dwx3 * f23;
+            const double dr3 = dwx0 * f30 + dwx1 * f31 + dwx2 * f32 + dwx3 * f33;
 
-            const gravis::d4Vector xx(xf*xf*xf, xf*xf, xf, 1.0);
-            const gravis::d4Vector yy(yf*yf*yf, yf*yf, yf, 1.0);
-            const gravis::d4Vector xxd(3.0*xf*xf, 2.0*xf, 1.0, 0.0);
-            const gravis::d4Vector yyd(3.0*yf*yf, 2.0*yf, 1.0, 0.0);
-
-            return gravis::t2Vector<T>(xxd.dot(AVA * yy), xx.dot(AVA * yyd));
+            outVal    = wy0  * r0  + wy1  * r1  + wy2  * r2  + wy3  * r3;
+            outGrad.x = wy0  * dr0 + wy1  * dr1 + wy2  * dr2 + wy3  * dr3;
+            outGrad.y = dwy0 * r0  + dwy1 * r1  + dwy2 * r2  + dwy3 * r3;
         }
 
         static void test2D();

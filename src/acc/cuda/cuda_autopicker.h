@@ -28,6 +28,9 @@ private:
 
 	MpiNode *node;
 
+	void initDeviceAndAllocator();
+	void initPersistentGpuResources(size_t maxVramBytes);
+
 public:
 
 	AutoPicker *basePckr;
@@ -37,6 +40,12 @@ public:
 	CudaFFT cudaTransformer1;
 	CudaFFT cudaTransformer2;
 
+	// Hoisted once-per-job GPU mask FFTs and reusable PREP_CALCS center-crop buffer
+	AccPtr<ACCCOMPLEX> d_Fmsk;
+	AccPtr<ACCCOMPLEX> d_Fmsk2;
+	AccPtr<XFLOAT> d_crop;
+	bool gpu_resources_ready;
+
 	std::vector< AccProjector > projectors;
 
    //Class streams ( for concurrent scheduling of class-specific kernels)
@@ -45,8 +54,6 @@ public:
 	int device_id;
 
 	bool have_warned_batching;
-
-	//MlDeviceBundle *devBundle;
 
 #ifdef TIMING_FILES
 	relion_timer timer;
@@ -59,7 +66,7 @@ public:
 
 	void run();
 
-	void autoPickOneMicrograph(FileName &fn_mic, long int imic);
+	void autoPickOneMicrograph(FileName &fn_mic, long int imic, Image<RFLOAT> *prefetched_img = NULL);
 
 	void calculateStddevAndMeanUnderMask(AccPtr< ACCCOMPLEX > &d_Fmic, 
 			AccPtr< ACCCOMPLEX > &d_Fmic2, 
@@ -70,30 +77,22 @@ public:
 
 	~AutoPickerCuda()
 	{
-		for (int i = 0; i < classStreams.size(); i++)
+		if (device_id >= 0)
+			cudaSetDevice(device_id);
+		// Free ALL AccPtrs, CudaFFTs, and projectors BEFORE deleting allocator (prevents UAF!)
+		d_Fmsk.freeIfSet();
+		d_Fmsk2.freeIfSet();
+		d_crop.freeIfSet();
+		micTransformer.clear();
+		cudaTransformer1.clear();
+		cudaTransformer2.clear();
+		projectors.clear();
+		for (size_t i = 0; i < classStreams.size(); i++)
 			HANDLE_ERROR(cudaStreamDestroy(classStreams[i]));
+		classStreams.clear();
+		delete allocator;
+		allocator = NULL;
 	}
-
-//private:
-
-//	// Uses Roseman2003 formulae to calculate stddev under the mask through FFTs
-//	// The FFTs of the micrograph (Fmic), micrograph-squared (Fmic2) and the mask (Fmsk) need to be provided at downsize_mic
-//	// The putput (Mstddev) will be at (binned) micrograph_size
-//	void calculateStddevAndMeanUnderMask(const MultidimArray<Complex > &Fmic, const MultidimArray<Complex > &Fmic2,
-//			MultidimArray<Complex > &Fmsk, int nr_nonzero_pixels_mask, MultidimArray<RFLOAT> &Mstddev, MultidimArray<RFLOAT> &Mmean);
-//
-//	// Peak search for all pixels above a given threshold in the map
-//	void peakSearch(const MultidimArray<RFLOAT> &Mccf, const MultidimArray<RFLOAT> &Mpsi, const MultidimArray<RFLOAT> &Mstddev, int iref, int skip_side, std::vector<Peak> &peaks);
-//
-//	// Now prune the coordinates: within min_particle_distance: all peaks are the same cluster
-//	// From each cluster, take the single peaks with the highest ccf
-//	// If then, there is another peaks at a distance of at least min_particle_distance: take that one as well, and so forth...
-//	void prunePeakClusters(std::vector<Peak> &peaks, int min_distance);
-//
-//
-//	// Only keep those peaks that are at the given distance apart from each other
-//	void removeTooCloselyNeighbouringPeaks(std::vector<Peak> &peaks, int min_distance);
-
 };
 
 #endif /* CUDA_AUTOPICKER_H_ */

@@ -20,16 +20,6 @@
 
 
 #include "src/gui_mainwindow.h"
-#include "src/gui_background.xpm"
-
-/*
- gui_background.xpm is the header image.
- To make this, prepare an image of size 598 x 332 px in 8-bit indexed color mode.
- Convert it to the XPM format by GIMP.
- Change the variable name to:
-    static const char *gui_background[]
- Don't forget to update the image description in the [About] dialog box.
- */
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
@@ -38,70 +28,67 @@ bool show_expand_stdout;
 // The StdOutDisplay allows looking at the entire stdout or stderr file
 int StdOutDisplay::handle(int ev)
 {
-
-	if (ev==FL_PUSH && Fl::event_clicks())
+	if (ev == FL_PUSH && Fl::event_clicks())
 	{
-		// double-click
-		if (Fl::event_clicks())
+		if (current_job < 0 || current_job >= (int)pipeline.processList.size())
+			return 0;
+		current_browse_directory = pipeline.processList[current_job].name;
+		FileName fn = current_browse_directory + fn_file;
+		if (exists(fn))
 		{
-			if (current_job < 0) return 0;
-			current_browse_directory = pipeline.processList[current_job].name;
-			FileName fn = current_browse_directory + fn_file;
-			std::string command;
-			if (exists(fn))
+			int w = relion_neon::scaled(860);
+			int h = relion_neon::scaled(480);
+			relion_neon::clampWindowToWorkArea(w, h);
+			if (fn_file == "run.out")
 			{
-				if (fn_file == "run.out")
-				{
-					if (maingui_do_read_only)
-					{
-						NoteEditorWindow* w = new NoteEditorWindow(800, 400, fn.c_str(), fn.c_str(), false); // false means dont_allow_save
-						w->show();
-						return 1;
-					}
-					else
-					{
-						std::string command = "awk -F\"\r\" '{if (NF>1) {print $NF} else {print}}' < " + fn + " > .gui_tmpstd";
-						int res = system(command.c_str());
-						NoteEditorWindow* w = new NoteEditorWindow(800, 400, fn.c_str(), ".gui_tmpstd", false); //false means dont_allow_save, as its temp file anyway
-						w->show();
-						return 1;
-					}
-				}
-				else
-				{
-					NoteEditorWindow* w = new NoteEditorWindow(800, 400, fn.c_str(), fn, true); // true means allow_save, this is useful to remove past errors
-					w->show();
-					return 1;
-				}
-
+				// Strip '\r' in memory (zero shell spawns, zero .gui_tmpstd on NAS)
+				NoteEditorWindow* win = new NoteEditorWindow(w, h, fn.c_str(), fn.c_str(), false, true);
+				win->show();
+				return 1;
 			}
-		} // end if double click
-	} // end if FL_PUSH
+			else
+			{
+				NoteEditorWindow* win = new NoteEditorWindow(w, h, fn.c_str(), fn, !maingui_do_read_only, false);
+				win->show();
+				return 1;
+			}
+		}
+	}
 
-	return 0;
+	return Fl_Text_Display::handle(ev);
 }
 
 int SchedulerWindow::fill(FileName _pipeline_name, std::vector<FileName> _scheduled_jobs)
 {
-	//color(GUI_BACKGROUND_COLOR);
-	int current_y = 2, max_y = 2;
-	int ystep = 35;
-	int xcol = w()-120;
+	this->color(GUI_BACKGROUND_COLOR);
+	this->begin();
 
-	// Scroll bars
-	Fl_Scroll scroll(0, current_y, w(), h());
-	scroll.type(Fl_Scroll::VERTICAL);
+	const int font_sz = relion_neon::scaledFont(ENTRY_FONTSIZE);
+	const int ystep = relion_neon::scaled(32);
+	const int btn_bar_h = relion_neon::scaled(44);
+	int current_y = 8, max_y = 8;
+	int xcol = w() - relion_neon::scaled(130);
+
+	// Heap-allocated Fl_Scroll owned by SchedulerWindow (fixes stack-object UAF)
+	scroll = new Fl_Scroll(0, 0, w(), h() - btn_bar_h);
+	scroll->type(Fl_Scroll::VERTICAL);
+	scroll->color(GUI_BACKGROUND_COLOR);
+	scroll->begin();
 
 	my_jobs.clear();
+	check_buttons.clear();
 	pipeline_name = _pipeline_name;
-	for (int ijob = 0; ijob < _scheduled_jobs.size(); ijob++)
+	for (size_t ijob = 0; ijob < _scheduled_jobs.size(); ijob++)
 	{
 		my_jobs.push_back(_scheduled_jobs[ijob]);
-		int xcoor = (ijob < 1+_scheduled_jobs.size()/2) ? 20 : w()-170;
-		if (ijob == 1+_scheduled_jobs.size()/2)
-			current_y = 2;
-		Fl_Check_Button *mycheck = new Fl_Check_Button(xcoor, current_y, ystep-8, ystep-8, _scheduled_jobs[ijob].c_str());
-		mycheck->labelsize(ENTRY_FONTSIZE);
+		int xcoor = (ijob < 1 + _scheduled_jobs.size() / 2) ? 20 : w() / 2;
+		if (ijob == 1 + _scheduled_jobs.size() / 2)
+			current_y = 8;
+		Fl_Check_Button *mycheck = new Fl_Check_Button(xcoor, current_y, w() / 2 - 36, ystep - 8, NULL);
+		mycheck->copy_label(_scheduled_jobs[ijob].c_str());
+		mycheck->labelsize(font_sz);
+		mycheck->labelcolor(NEON_FG_TEXT);
+		mycheck->selection_color(NEON_CYAN);
 		check_buttons.push_back(mycheck);
 		mycheck->value(1);
 		current_y += ystep;
@@ -109,69 +96,68 @@ int SchedulerWindow::fill(FileName _pipeline_name, std::vector<FileName> _schedu
 			max_y = current_y;
 	}
 
-	current_y = max_y;
-	schedule_name = new Fl_Input(xcol, current_y, 100, ystep-8, "Provide a name for this schedule: ");
+	current_y = max_y + 6;
+	const int in_w = relion_neon::scaled(105);
+	schedule_name = new Fl_Input(xcol, current_y, in_w, ystep - 8, "Provide a name for this schedule: ");
 	current_y += ystep;
-	wait_before = new Fl_Input(xcol, current_y, 100, ystep-8, "Wait this many minutes before starting?");
+	wait_before = new Fl_Input(xcol, current_y, in_w, ystep - 8, "Wait this many minutes before starting?");
 	current_y += ystep;
-	repeat = new Fl_Input(xcol, current_y, 100, ystep-8, "Run the jobs how many times?");
+	repeat = new Fl_Input(xcol, current_y, in_w, ystep - 8, "Run the jobs how many times?");
 	current_y += ystep;
-	wait = new Fl_Input(xcol, current_y, 100, ystep-8, "Wait at least in between (in minutes)?");
+	wait = new Fl_Input(xcol, current_y, in_w, ystep - 8, "Wait at least in between (in minutes)?");
 	current_y += ystep;
-	wait_after = new Fl_Input(xcol, current_y, 100, ystep-8, "Wait at least after each job (in seconds)?");
-	current_y += ystep;
+	wait_after = new Fl_Input(xcol, current_y, in_w, ystep - 8, "Wait at least after each job (in seconds)?");
 
-	// Set the input value
-	schedule_name->value("schedule1");
-	schedule_name->color(GUI_INPUT_COLOR);
-	schedule_name->textsize(ENTRY_FONTSIZE);
-	schedule_name->labelsize(ENTRY_FONTSIZE);
-	repeat->value("1");
-	repeat->color(GUI_INPUT_COLOR);
-	repeat->textsize(ENTRY_FONTSIZE);
-	repeat->labelsize(ENTRY_FONTSIZE);
-	wait->value("15");
-	wait->color(GUI_INPUT_COLOR);
-	wait->textsize(ENTRY_FONTSIZE);
-	wait->labelsize(ENTRY_FONTSIZE);
-	wait_before->value("0");
-	wait_before->color(GUI_INPUT_COLOR);
-	wait_before->textsize(ENTRY_FONTSIZE);
-	wait_before->labelsize(ENTRY_FONTSIZE);
-	wait_after->value("10");
-	wait_after->color(GUI_INPUT_COLOR);
-	wait_after->textsize(ENTRY_FONTSIZE);
-	wait_after->labelsize(ENTRY_FONTSIZE);
+	Fl_Input *inps[5] = {schedule_name, wait_before, repeat, wait, wait_after};
+	const char *defs[5] = {"schedule1", "0", "1", "15", "10"};
+	for (int k = 0; k < 5; k++)
+	{
+		inps[k]->value(defs[k]);
+		inps[k]->color(GUI_INPUT_COLOR);
+		inps[k]->textcolor(NEON_FG_TEXT);
+		inps[k]->labelcolor(NEON_FG_TEXT);
+		inps[k]->textsize(font_sz);
+		inps[k]->labelsize(font_sz);
+	}
+	scroll->end();
 
-	// Button to execute
-	Fl_Button *execute_button = new Fl_Button(w()-200, current_y, 80, 30, "Execute");
+	const int btn_w = relion_neon::scaled(90);
+	const int btn_h = relion_neon::scaled(30);
+	const int btn_y = h() - btn_bar_h + (btn_bar_h - btn_h) / 2;
+
+	Fl_Button *execute_button = new Fl_Button(w() - 2 * btn_w - 24, btn_y, btn_w, btn_h, "Execute");
 	execute_button->color(GUI_RUNBUTTON_COLOR);
-	execute_button->labelsize(12);
+	execute_button->labelcolor(NEON_FG_TEXT);
+	execute_button->labelsize(font_sz);
 	execute_button->callback(cb_execute, this);
 
-	// Button to cancel
-	Fl_Button *cancel_button = new Fl_Button(w()-100, current_y, 80, 30, "Cancel");
-	cancel_button->color(GUI_RUNBUTTON_COLOR);
-	cancel_button->labelsize(12);
+	Fl_Button *cancel_button = new Fl_Button(w() - btn_w - 12, btn_y, btn_w, btn_h, "Cancel");
+	cancel_button->color(GUI_BUTTON_DARK_COLOR);
+	cancel_button->labelcolor(NEON_FG_TEXT);
+	cancel_button->labelsize(font_sz);
 	cancel_button->callback(cb_cancel, this);
 
-	resizable(*this);
-	show();
-
-	return Fl::run();
+	this->end();
+	this->resizable(scroll);
+	this->size_range(relion_neon::scaled(420), relion_neon::scaled(280));
+	this->callback(cb_cancel, this);
+	this->show();
+	return 0;
 }
 
 void SchedulerWindow::cb_cancel(Fl_Widget*, void* v)
 {
-	SchedulerWindow* T=(SchedulerWindow*)v;
+	SchedulerWindow* T = (SchedulerWindow*)v;
 	T->hide();
+	Fl::delete_widget(T);
 }
 
 void SchedulerWindow::cb_execute(Fl_Widget*, void* v)
 {
-	SchedulerWindow* T=(SchedulerWindow*)v;
+	SchedulerWindow* T = (SchedulerWindow*)v;
 	T->cb_execute_i();
 	T->hide();
+	Fl::delete_widget(T);
 }
 
 void SchedulerWindow::cb_execute_i()
@@ -240,50 +226,98 @@ void SchedulerWindow::cb_execute_i()
 	}
 }
 
-NoteEditorWindow::NoteEditorWindow(int w, int h, const char* title, FileName _fn_note, bool _allow_save):Fl_Window(w,h,title)
+NoteEditorWindow::NoteEditorWindow(int w, int h, const char* title, FileName _fn_note, bool _allow_save, bool _strip_cr)
+	: Fl_Double_Window(w, h, NULL), editor(NULL), textbuff_note(NULL), allow_save(_allow_save)
 {
-	allow_save = _allow_save;
-	editor = new Fl_Text_Editor(0, 0, w, h-50);
-	editor->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,10);
+	if (title != NULL)
+		this->copy_label(title);
+	this->color(GUI_BACKGROUND_COLOR);
+	const int btn_bar_h = relion_neon::scaled(46);
+	const int font_sz = relion_neon::scaledFont(13);
+
+	editor = new Fl_Text_Editor(8, 8, w - 16, h - btn_bar_h - 12);
+	editor->color(NEON_BG_DEEP);
+	editor->textcolor(NEON_FG_TEXT);
+	editor->cursor_color(NEON_CYAN);
+	editor->textfont(_strip_cr ? FL_COURIER : FL_HELVETICA);
+	editor->textsize(font_sz);
+	editor->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 	textbuff_note = new Fl_Text_Buffer;
 	editor->buffer(textbuff_note);
-	textbuff_note->transcoding_warning_action=NULL;
+	textbuff_note->transcoding_warning_action = NULL;
 	fn_note = _fn_note;
 	if (exists(fn_note))
-		int err = textbuff_note->loadfile(fn_note.c_str());
+	{
+		if (_strip_cr)
+		{
+			std::ifstream in(fn_note.c_str(), std::ios::in | std::ios::binary);
+			if (in.good())
+			{
+				std::ostringstream ss;
+				ss << in.rdbuf();
+				std::string cleaned = relion_neon::stripCarriageReturnsText(ss.str());
+				textbuff_note->text(cleaned.c_str());
+			}
+		}
+		else
+		{
+			int err = textbuff_note->loadfile(fn_note.c_str());
+			(void)err;
+		}
+	}
 	else
+	{
 		textbuff_note->text("Describe what this job or project is about here...");
+	}
 	editor->insert_position(editor->buffer()->length());
 	editor->show_insert_position();
 
+	const int btn_w = relion_neon::scaled(90);
+	const int btn_h = relion_neon::scaled(30);
+	const int btn_y = h - btn_bar_h + (btn_bar_h - btn_h) / 2;
+
 	if (allow_save)
 	{
-		// Button to save and exit
-		Fl_Button *save_button = new Fl_Button(w-200, h-40, 80, 30, "Save");
+		Fl_Button *save_button = new Fl_Button(w - 2 * btn_w - 20, btn_y, btn_w, btn_h, "Save");
 		save_button->color(GUI_RUNBUTTON_COLOR);
-		save_button->labelsize(12);
+		save_button->labelcolor(NEON_FG_TEXT);
+		save_button->labelsize(font_sz);
 		save_button->callback(cb_save, this);
 	}
 
-	// Button to exit
-	Fl_Button *cancel_button = new Fl_Button(w-100, h-40, 80, 30, "Cancel");
-	cancel_button->color(GUI_RUNBUTTON_COLOR);
-	cancel_button->labelsize(12);
+	Fl_Button *cancel_button = new Fl_Button(w - btn_w - 10, btn_y, btn_w, btn_h, allow_save ? "Cancel" : "Close");
+	cancel_button->color(GUI_BUTTON_DARK_COLOR);
+	cancel_button->labelcolor(NEON_FG_TEXT);
+	cancel_button->labelsize(font_sz);
 	cancel_button->callback(cb_cancel, this);
-	resizable(*this);
+
+	this->end();
+	this->resizable(editor);
+	this->size_range(relion_neon::scaled(400), relion_neon::scaled(240));
+	this->callback(cb_cancel, this);
+}
+
+NoteEditorWindow::~NoteEditorWindow()
+{
+	if (editor != NULL)
+		editor->buffer(NULL);
+	delete textbuff_note;
+	textbuff_note = NULL;
 }
 
 void NoteEditorWindow::cb_cancel(Fl_Widget*, void* v)
 {
-	NoteEditorWindow* T=(NoteEditorWindow*)v;
+	NoteEditorWindow* T = (NoteEditorWindow*)v;
 	T->hide();
+	Fl::delete_widget(T);
 }
 
 void NoteEditorWindow::cb_save(Fl_Widget*, void* v)
 {
-	NoteEditorWindow* T=(NoteEditorWindow*)v;
+	NoteEditorWindow* T = (NoteEditorWindow*)v;
 	T->cb_save_i();
 	T->hide();
+	Fl::delete_widget(T);
 }
 
 void NoteEditorWindow::cb_save_i()
@@ -293,8 +327,20 @@ void NoteEditorWindow::cb_save_i()
 
 GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 		int _update_every_sec, int _exit_after_sec, bool _do_read_only, bool _do_tomo,
-		bool _use_ccpem_pipeliner, bool _do_projdir):Fl_Window(w,h,title)
+		bool _use_ccpem_pipeliner, bool _do_projdir)
+	: Fl_Double_Window(w, h, title),
+	  menubar(NULL), menubar2(NULL), stdoutbox(NULL), stderrbox(NULL),
+	  ui_scale(relion_neon::getUiScale()), splitter_ratio(0.56),
+	  is_showing_initial_screen(true), welcome_box(NULL), log_splitter(NULL),
+	  hdr_finished(NULL), hdr_running(NULL), hdr_scheduled(NULL),
+	  hdr_input(NULL), hdr_output(NULL), finished_filter_input(NULL)
 {
+	const int win_w = w;
+	const int win_h = h;
+
+	// Clean window-manager close without letting Escape accidentally close the GUI
+	this->callback(cb_window_close, this);
+
 	// Set initial Timer
 	tickTimeLastChanged();
 
@@ -323,6 +369,7 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 				// make the runfile temp dir for the ccpem pipeliner
 				std::string dircom = "mkdir -p .TMP_runfiles";
 				int res = system(dircom.c_str());
+				(void)res;
 			}
 			else
 			{
@@ -335,15 +382,13 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	// First setup the old part of the GUI
 	h = GUIHEIGHT_OLD;
 
-	// TODO: control file location and use better figure
-	background_grp = new Fl_Group(WCOL0-10, 0 ,w-WCOL0, h-55);
-
-	// Initial screen picture with some explanation on how to use the GUI
-        //image_box = new Fl_Box(WCOL0-8, 0 ,w-WCOL0, h-35); // widget that will contain image
-	image_box = new Fl_Box(WCOL0-8, 50 ,w-WCOL0, h-120); // widget that will contain image
-	xpm_image = new Fl_Pixmap(gui_background);
-	image_box->image(xpm_image); // attach xpm image to box
-
+	// Pure vector-drawn RELION-5 Neon welcome screen (zero XPM pixel upload over ssh -X)
+	background_grp = new Fl_Group(WCOL0, 2, GUIWIDTH - WCOL0 - 4, h - 96);
+	background_grp->begin();
+	welcome_box = new relion_neon::NeonWelcomeBox(WCOL0 + 4, 4, GUIWIDTH - WCOL0 - 12, h - 100);
+	image_box = NULL;
+	xpm_image = NULL;
+	background_grp->resizable(welcome_box);
 	background_grp->end();
 
 	// Read in the pipeline STAR file if it exists
@@ -360,15 +405,15 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 		pipeline.write();
 	}
 
- 	if (use_ccpem_pipeliner)
- 	{
- 		color((fl_rgb_color(255,240,240)));
- 	}
- 	else
- 	{
- 		color(GUI_BACKGROUND_COLOR);
- 	}
- 	menubar = new Fl_Menu_Bar(-3, 0, WCOL0-7, MENUHEIGHT);
+	if (use_ccpem_pipeliner)
+		color(NEON_CCPEM_BG);
+	else
+		color(GUI_BACKGROUND_COLOR);
+
+	menubar = new Fl_Menu_Bar(0, 0, WCOL0 - 4, MENUHEIGHT);
+	menubar->color(NEON_BG_PANEL);
+	menubar->textcolor(NEON_FG_TEXT);
+	menubar->selection_color(FL_SELECTION_COLOR);
 	menubar->add("File/Re-read pipeline",  FL_ALT+'r', cb_reread_pipeline, this);
 	menubar->add("File/Edit project note",  FL_ALT+'e', cb_edit_project_note, this);
 	if (!maingui_do_read_only)
@@ -389,19 +434,54 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar->add("Jobs/Order alphabetically",  FL_ALT+'a', cb_order_jobs_alphabetically, this);
 	menubar->add("Jobs/_Order chronologically",  FL_ALT+'c', cb_order_jobs_chronologically, this);
 	if (!maingui_do_read_only)
-	{	menubar->add("Jobs/Undelete job(s)",  FL_ALT+'u', cb_undelete_job, this);
-                menubar->add("Jobs/_Toggle overwrite button", FL_ALT+'o', cb_toggle_overwrite_continue, this);
+	{
+		menubar->add("Jobs/Undelete job(s)",  FL_ALT+'u', cb_undelete_job, this);
+		menubar->add("Jobs/_Toggle overwrite button", FL_ALT+'o', cb_toggle_overwrite_continue, this);
 		menubar->add("Jobs/Run scheduled jobs", 0, cb_start_pipeliner, this);
 		menubar->add("Jobs/_Stop running scheduled jobs", 0, cb_stop_pipeliner, this);
 		menubar->add("Jobs/Gently clean all jobs",  FL_ALT+'g', cb_gently_clean_all_jobs, this);
 		menubar->add("Jobs/Harshly clean all jobs",  FL_ALT+'h', cb_harshly_clean_all_jobs, this);
-
 	}
+
+	// RELION-5 Neon ergonomic controls (env vars + standard other_args flags + UI scale)
+	menubar->add("Neon/Blush/Persistent GPU Daemon (Default: On)", 0, cb_neon_toggle_blush_daemon, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Blush/Keep Blush Temp Files (Debug)", 0, cb_neon_toggle_blush_keep_files, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Blush/torch.compile (Experimental)", 0, cb_neon_toggle_blush_compile, this, FL_MENU_TOGGLE | FL_MENU_DIVIDER);
+	menubar->add("Neon/Blush/Precision: FP32 Lossless (Default)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
+	menubar->add("Neon/Blush/Precision: BF16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
+	menubar->add("Neon/Blush/Precision: FP16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
+	menubar->add("Neon/Blush/Set Batch Size...", 0, cb_neon_set_blush_batch, this);
+
+	menubar->add("Neon/Current Job Flags/Set Free GPU Memory (--free_gpu_memory)...", 0, cb_neon_set_free_gpu_mem, this);
+	menubar->add("Neon/Current Job Flags/Toggle Keep Scratch (--keep_scratch)", 0, cb_neon_toggle_keep_scratch, this);
+	menubar->add("Neon/Current Job Flags/Toggle Reuse Scratch (--reuse_scratch)", 0, cb_neon_toggle_reuse_scratch, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Current Job Flags/Toggle Blush Skip Spectral Trailing (Unsafe)...", 0, cb_neon_toggle_blush_skip_spectral, this);
+
+	menubar->add("Neon/Version B Tools/RECOVAR Continuous Heterogeneity...", 0, cb_neon_preset_recovar, this);
+	menubar->add("Neon/Version B Tools/Orientation Rebalance (orient --rebalance)...", 0, cb_neon_preset_rebalance, this);
+	menubar->add("Neon/Version B Tools/Post-Hoc spIsoNet Anisotropy Restore...", 0, cb_neon_preset_posthoc_spisonet, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Version B Tools/Diagnostics: 3DFSC and Orientation Audit...", 0, cb_neon_preset_diag_orient, this);
+	menubar->add("Neon/Version B Tools/Diagnostics: Class3D Convergence Audit...", 0, cb_neon_preset_diag_class3d, this);
+	menubar->add("Neon/Version B Tools/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Version B Tools/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
+
+	menubar->add("Neon/UI Scale/100% (Compact)", 0, cb_neon_set_scale_100, this, FL_MENU_RADIO);
+	menubar->add("Neon/UI Scale/120% (Comfortable)", 0, cb_neon_set_scale_120, this, FL_MENU_RADIO);
+	menubar->add("Neon/UI Scale/140% (Large, HiDPI)", 0, cb_neon_set_scale_140, this, FL_MENU_RADIO);
+
+	menubar->add("Neon/Refresh Rate/2 seconds (Default)", 0, cb_neon_set_refresh_2, this, FL_MENU_RADIO);
+	menubar->add("Neon/Refresh Rate/5 seconds (Low-bandwidth SSH)", 0, cb_neon_set_refresh_5, this, FL_MENU_RADIO);
+	menubar->add("Neon/Refresh Rate/Paused (Manual refresh)", 0, cb_neon_set_refresh_pause, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
+
+	menubar->add("Neon/Show Active Neon Settings...", 0, cb_neon_show_settings, this);
+
 	current_y = MENUHEIGHT + 10;
 
 	// Fill browser in the right order
-	browser = new Fl_Hold_Browser(10,MENUHEIGHT+5,WCOL0-20,h-MENUHEIGHT-60);
-	browser->textsize(RLN_FONTSIZE-1);
+	browser = new Fl_Hold_Browser(10, MENUHEIGHT + 5, WCOL0 - 20, h - MENUHEIGHT - 60);
+	browser->color(NEON_BG_DEEP);
+	browser->textcolor(NEON_FG_TEXT);
+	browser->textsize(RLN_FONTSIZE - 1);
 	current_job = -1;
 
 	nr_browse_tabs = 0;
@@ -665,41 +745,51 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	browser->end();
 	browser->select(1); // just start from the beginning
 
-	// Add run buttons on the menubar as well
+	// Normalize browse_grp[t] bounds and disable automatic FLTK child stretching
+	for (int t = 0; t < nr_browse_tabs; t++)
+	{
+		browse_grp[t]->resizable(NULL);
+		browse_grp[t]->resize(WCOL0, 2, GUIWIDTH - WCOL0 - 4, h - 92);
+	}
 
-	print_CL_button = new Fl_Button(GUIWIDTH - 215, h-90, 100, 32, "Check command");
-	print_CL_button->color(GUI_RUNBUTTON_COLOR);
-	print_CL_button->labelsize(11);
-	print_CL_button->callback(cb_print_cl, this);
-
-	expand_stdout_button = new Fl_Button(XJOBCOL1, GUIHEIGHT_EXT_START , 85, MENUHEIGHT, "I/O view");
-	expand_stdout_button->color(GUI_BUTTON_COLOR);
-	expand_stdout_button->callback(cb_toggle_expand_stdout, this);
-
-
-	// A) Pipeliner part of the GUI
-	pipeliner_grp = new Fl_Group(0, 0, 2*w, 2*h);
-	pipeliner_grp->begin();
-
-	run_button = new Fl_Button(GUIWIDTH - 110 , h-90, 100, 32, "Run!");
-	run_button->color(GUI_RUNBUTTON_COLOR);
-	run_button->labelfont(FL_ITALIC);
-	run_button->labelsize(14);
-	run_button->callback(cb_run, this);
-	if (maingui_do_read_only)
-		run_button->deactivate();
-
-	schedule_button = new Fl_Button(GUIWIDTH - 320 , h-90, 100, 32, "Schedule");
-	schedule_button->color(GUI_RUNBUTTON_COLOR);
-	schedule_button->labelfont(FL_ITALIC);
-	schedule_button->labelsize(14);
+	// Top action buttons live directly on GuiMainWindow (outside pipeliner_grp)
+	schedule_button = new Fl_Button(GUIWIDTH - 320, h - 90, 100, 32, "Schedule");
+	schedule_button->color(GUI_BUTTON_DARK_COLOR);
+	schedule_button->labelcolor(NEON_FG_TEXT);
+	schedule_button->labelfont(FL_HELVETICA_BOLD);
+	schedule_button->labelsize(13);
 	schedule_button->callback(cb_schedule, this);
 	if (maingui_do_read_only)
 		schedule_button->deactivate();
 
+	print_CL_button = new Fl_Button(GUIWIDTH - 215, h - 90, 100, 32, "Check command");
+	print_CL_button->color(GUI_BUTTON_DARK_COLOR);
+	print_CL_button->labelcolor(NEON_FG_TEXT);
+	print_CL_button->labelsize(11);
+	print_CL_button->callback(cb_print_cl, this);
 
-	menubar2 = new Fl_Menu_Bar(XJOBCOL1+87, GUIHEIGHT_EXT_START, 95, MENUHEIGHT);
+	run_button = new Fl_Button(GUIWIDTH - 110, h - 90, 100, 32, "Run!");
+	run_button->color(GUI_RUNBUTTON_COLOR);
+	run_button->labelcolor(NEON_FG_TEXT);
+	run_button->labelfont(FL_HELVETICA_BOLD);
+	run_button->labelsize(15);
+	run_button->callback(cb_run, this);
+	if (maingui_do_read_only)
+		run_button->deactivate();
+
+	// A) Pipeliner part of the GUI (strictly bounded to y >= GUIHEIGHT_EXT_START)
+	pipeliner_grp = new Fl_Group(0, GUIHEIGHT_EXT_START, win_w, std::max(200, win_h - GUIHEIGHT_EXT_START));
+	pipeliner_grp->resizable(NULL);
+	pipeliner_grp->begin();
+
+	expand_stdout_button = new Fl_Button(XJOBCOL1, GUIHEIGHT_EXT_START, 85, MENUHEIGHT, "I/O view");
+	expand_stdout_button->color(GUI_BUTTON_COLOR);
+	expand_stdout_button->labelcolor(NEON_FG_TEXT);
+	expand_stdout_button->callback(cb_toggle_expand_stdout, this);
+
+	menubar2 = new Fl_Menu_Bar(XJOBCOL1 + 87, GUIHEIGHT_EXT_START, 95, MENUHEIGHT);
 	menubar2->color(GUI_BUTTON_COLOR);
+	menubar2->textcolor(NEON_FG_TEXT);
 	menubar2->add("Job actions/Edit Note", 0, cb_edit_note, this);
 	if (!maingui_do_read_only)
 	{
@@ -714,84 +804,111 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	}
 
 	// Fl_input with the alias of the new job (or the name of an existing one)
-	alias_current_job = new Fl_Input(XJOBCOL2 , GUIHEIGHT_EXT_START+3, JOBCOLWIDTH, MENUHEIGHT-6, "Current:");
+	alias_current_job = new Fl_Input(XJOBCOL2, GUIHEIGHT_EXT_START + 3, JOBCOLWIDTH, MENUHEIGHT - 6, "Current:");
+	alias_current_job->color(GUI_INPUT_COLOR);
+	alias_current_job->textcolor(NEON_FG_TEXT);
+	alias_current_job->labelcolor(NEON_FG_MUTED);
 
-	// Left-hand side browsers for input/output nodes and processes
-	display_io_node  = new Fl_Choice(XJOBCOL3+50, GUIHEIGHT_EXT_START+3, 200, MENUHEIGHT-6);
+	// Choice dropdown for displaying input/output nodes
+	display_io_node = new Fl_Choice(XJOBCOL3 + 50, GUIHEIGHT_EXT_START + 3, 200, MENUHEIGHT - 6);
 	display_io_node->label("Display:");
+	display_io_node->labelcolor(NEON_FG_MUTED);
 	display_io_node->color(GUI_BUTTON_COLOR);
+	display_io_node->textcolor(NEON_FG_TEXT);
 	display_io_node->callback(cb_display_io_node, this);
 
-	pipeliner_jobs_grp = new Fl_Group(0, 0, 2*w, 2*h);
+	pipeliner_jobs_grp = new Fl_Group(0, GUIHEIGHT_EXT_START2, win_w, std::max(160, win_h - GUIHEIGHT_EXT_START2));
+	pipeliner_jobs_grp->resizable(NULL);
 	pipeliner_jobs_grp->begin();
 
-	// Add browsers for finished and running jobs
-	Fl_Text_Buffer *textbuff1 = new Fl_Text_Buffer();
-	textbuff1->text("Finished jobs");
-	Fl_Text_Display* textdisp1 = new Fl_Text_Display(XJOBCOL1, GUIHEIGHT_EXT_START2, JOBCOLWIDTH, 25);
-	textdisp1->buffer(textbuff1);
-	textdisp1->color(GUI_BACKGROUND_COLOR);
-	finished_job_browser  = new Fl_Select_Browser(XJOBCOL1, GUIHEIGHT_EXT_START2 + 25, JOBCOLWIDTH, JOBHEIGHT+25);
+	// Crisp Fl_Box headers (replaces 5 leaked Fl_Text_Buffer + Fl_Text_Display widgets)
+	hdr_finished = new Fl_Box(XJOBCOL1, GUIHEIGHT_EXT_START2, JOBCOLWIDTH / 2, 22, "Finished jobs");
+	hdr_finished->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+	hdr_finished->labelfont(FL_HELVETICA_BOLD);
+	hdr_finished->labelcolor(NEON_CYAN);
+
+	finished_filter_input = new Fl_Input(XJOBCOL1 + JOBCOLWIDTH / 2 + 4, GUIHEIGHT_EXT_START2, JOBCOLWIDTH / 2 - 4, 22, "Filter:");
+	finished_filter_input->color(NEON_BG_DEEP);
+	finished_filter_input->textcolor(NEON_FG_TEXT);
+	finished_filter_input->labelcolor(NEON_FG_MUTED);
+	finished_filter_input->when(FL_WHEN_CHANGED);
+	finished_filter_input->tooltip("Filter finished jobs by job number, type, or alias");
+	finished_filter_input->callback(cb_finished_filter, this);
+
+	finished_job_browser = new Fl_Select_Browser(XJOBCOL1, GUIHEIGHT_EXT_START2 + 24, JOBCOLWIDTH, JOBHEIGHT + 25);
+	finished_job_browser->color(NEON_BG_DEEP);
+	finished_job_browser->textcolor(NEON_FG_TEXT);
 	finished_job_browser->callback(cb_select_finished_job, this);
-	finished_job_browser->textsize(RLN_FONTSIZE-1);
+	finished_job_browser->textsize(RLN_FONTSIZE - 1);
 	finished_job_browser->end();
 
-	Fl_Text_Buffer *textbuff2 = new Fl_Text_Buffer();
-	textbuff2->text("Running jobs");
-	Fl_Text_Display* textdisp2 = new Fl_Text_Display(XJOBCOL2, GUIHEIGHT_EXT_START2, JOBCOLWIDTH, 25);
-	textdisp2->buffer(textbuff2);
-	textdisp2->color(GUI_BACKGROUND_COLOR);
-	running_job_browser   = new Fl_Select_Browser(XJOBCOL2, GUIHEIGHT_EXT_START2 + 25, JOBCOLWIDTH, JOBHALFHEIGHT);
+	hdr_running = new Fl_Box(XJOBCOL2, GUIHEIGHT_EXT_START2, JOBCOLWIDTH, 22, "Running jobs");
+	hdr_running->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+	hdr_running->labelfont(FL_HELVETICA_BOLD);
+	hdr_running->labelcolor(NEON_MAGENTA);
+	running_job_browser = new Fl_Select_Browser(XJOBCOL2, GUIHEIGHT_EXT_START2 + 24, JOBCOLWIDTH, JOBHALFHEIGHT);
+	running_job_browser->color(NEON_BG_DEEP);
+	running_job_browser->textcolor(NEON_FG_TEXT);
 	running_job_browser->callback(cb_select_running_job, this);
-	running_job_browser->textsize(RLN_FONTSIZE-1);
+	running_job_browser->textsize(RLN_FONTSIZE - 1);
 	running_job_browser->end();
 
-	Fl_Text_Buffer *textbuff3 = new Fl_Text_Buffer();
-	textbuff3->text("Scheduled jobs");
-	Fl_Text_Display* textdisp3 = new Fl_Text_Display(XJOBCOL2, GUIHEIGHT_EXT_START2 + JOBHALFHEIGHT + 25, JOBCOLWIDTH, 25);
-	textdisp3->buffer(textbuff3);
-	textdisp3->color(GUI_BACKGROUND_COLOR);
-	scheduled_job_browser = new Fl_Select_Browser(XJOBCOL2, GUIHEIGHT_EXT_START2 + 25 + JOBHALFHEIGHT + 25, JOBCOLWIDTH, JOBHALFHEIGHT);
+	hdr_scheduled = new Fl_Box(XJOBCOL2, GUIHEIGHT_EXT_START2 + JOBHALFHEIGHT + 24, JOBCOLWIDTH, 22, "Scheduled jobs");
+	hdr_scheduled->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+	hdr_scheduled->labelfont(FL_HELVETICA_BOLD);
+	hdr_scheduled->labelcolor(NEON_FG_MUTED);
+	scheduled_job_browser = new Fl_Select_Browser(XJOBCOL2, GUIHEIGHT_EXT_START2 + 24 + JOBHALFHEIGHT + 24, JOBCOLWIDTH, JOBHALFHEIGHT);
+	scheduled_job_browser->color(NEON_BG_DEEP);
+	scheduled_job_browser->textcolor(NEON_FG_TEXT);
 	scheduled_job_browser->callback(cb_select_scheduled_job, this);
-	scheduled_job_browser->textsize(RLN_FONTSIZE-1);
+	scheduled_job_browser->textsize(RLN_FONTSIZE - 1);
 
-	Fl_Text_Buffer *textbuff4 = new Fl_Text_Buffer();
-	textbuff4->text("Input to this job");
-	Fl_Text_Display* textdisp4 = new Fl_Text_Display(XJOBCOL3, GUIHEIGHT_EXT_START2, JOBCOLWIDTH, 25);
-	textdisp4->buffer(textbuff4);
-	textdisp4->color(GUI_BACKGROUND_COLOR);
-	input_job_browser    = new Fl_Select_Browser(XJOBCOL3,  GUIHEIGHT_EXT_START2 + 25, JOBCOLWIDTH, JOBHALFHEIGHT);
+	hdr_input = new Fl_Box(XJOBCOL3, GUIHEIGHT_EXT_START2, JOBCOLWIDTH, 22, "Input to this job");
+	hdr_input->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+	hdr_input->labelfont(FL_HELVETICA_BOLD);
+	hdr_input->labelcolor(NEON_FG_MUTED);
+	input_job_browser = new Fl_Select_Browser(XJOBCOL3, GUIHEIGHT_EXT_START2 + 24, JOBCOLWIDTH, JOBHALFHEIGHT);
+	input_job_browser->color(NEON_BG_DEEP);
+	input_job_browser->textcolor(NEON_FG_TEXT);
 	input_job_browser->callback(cb_select_input_job, this);
-	input_job_browser->textsize(RLN_FONTSIZE-1);
+	input_job_browser->textsize(RLN_FONTSIZE - 1);
 
-	Fl_Text_Buffer *textbuff5 = new Fl_Text_Buffer();
-	textbuff5->text("Output from this job");
-	Fl_Text_Display* textdisp5 = new Fl_Text_Display(XJOBCOL3, GUIHEIGHT_EXT_START2 + JOBHALFHEIGHT + 25, JOBCOLWIDTH, 25);
-	textdisp5->buffer(textbuff5);
-	textdisp5->color(GUI_BACKGROUND_COLOR);
-	output_job_browser   = new Fl_Select_Browser(XJOBCOL3,  GUIHEIGHT_EXT_START2 + 25 + JOBHALFHEIGHT + 25, JOBCOLWIDTH, JOBHALFHEIGHT);
+	hdr_output = new Fl_Box(XJOBCOL3, GUIHEIGHT_EXT_START2 + JOBHALFHEIGHT + 24, JOBCOLWIDTH, 22, "Output from this job");
+	hdr_output->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+	hdr_output->labelfont(FL_HELVETICA_BOLD);
+	hdr_output->labelcolor(NEON_FG_MUTED);
+	output_job_browser = new Fl_Select_Browser(XJOBCOL3, GUIHEIGHT_EXT_START2 + 24 + JOBHALFHEIGHT + 24, JOBCOLWIDTH, JOBHALFHEIGHT);
+	output_job_browser->color(NEON_BG_DEEP);
+	output_job_browser->textcolor(NEON_FG_TEXT);
 	output_job_browser->callback(cb_select_output_job, this);
-	output_job_browser->textsize(RLN_FONTSIZE-1);
+	output_job_browser->textsize(RLN_FONTSIZE - 1);
+
+	// Draggable splitter between job lists and stdout/stderr logs
+	log_splitter = new relion_neon::NeonSplitter(XJOBCOL1, GUIHEIGHT_EXT_START2 + JOBHEIGHT + 46, win_w - 20, 8, cb_splitter_drag, this);
 
 	// Display stdout and stderr of jobs
 	textbuff_stdout = new Fl_Text_Buffer();
 	textbuff_stderr = new Fl_Text_Buffer();
-	// Disable warning message about UTF-8 transcoding
-	textbuff_stdout->transcoding_warning_action=NULL;
-	textbuff_stderr->transcoding_warning_action=NULL;
-	disp_stdout = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 + JOBHEIGHT + STDOUT_Y-5, w-20, 105);
-	disp_stderr = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 + JOBHEIGHT + STDERR_Y-5, w-20, 50);
+	textbuff_stdout->transcoding_warning_action = NULL;
+	textbuff_stderr->transcoding_warning_action = NULL;
+	disp_stdout = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 + JOBHEIGHT + STDOUT_Y - 5, win_w - 20, 105);
+	disp_stderr = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 + JOBHEIGHT + STDERR_Y - 5, win_w - 20, 50);
 	disp_stdout->fn_file = "run.out";
 	disp_stderr->fn_file = "run.err";
 	textbuff_stdout->text("stdout will go here; double-click this window to open stdout in a separate window");
 	textbuff_stderr->text("stderr will go here; double-click this window to open stderr in a separate window");
 	disp_stdout->buffer(textbuff_stdout);
 	disp_stderr->buffer(textbuff_stderr);
-	disp_stderr->textcolor(FL_RED);
-	disp_stdout->textsize(RLN_FONTSIZE-1);
-	disp_stderr->textsize(RLN_FONTSIZE-1);
-	disp_stdout->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,0);
-	disp_stderr->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,0);
+	disp_stdout->color(NEON_BG_DEEP);
+	disp_stderr->color(NEON_BG_DEEP);
+	disp_stdout->textcolor(NEON_FG_TEXT);
+	disp_stderr->textcolor(NEON_ERR_CORAL);
+	disp_stdout->textfont(FL_COURIER);
+	disp_stderr->textfont(FL_COURIER);
+	disp_stdout->textsize(RLN_FONTSIZE - 1);
+	disp_stderr->textsize(RLN_FONTSIZE - 1);
+	disp_stdout->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+	disp_stderr->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 	disp_stdout->scrollbar_width(0);
 	disp_stderr->scrollbar_width(0);
 
@@ -800,28 +917,35 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 
 	pipeliner_grp->show();
 
-	expand_stdout_grp = new Fl_Group(0, 0, 4*w, 4*h);
+	expand_stdout_grp = new Fl_Group(0, GUIHEIGHT_EXT_START2, win_w, std::max(160, win_h - GUIHEIGHT_EXT_START2));
+	expand_stdout_grp->resizable(NULL);
 	expand_stdout_grp->begin();
 
-	disp_expand_stdout = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2-5, w-20, 300);
-	disp_expand_stderr = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2-5 + 305, w-20, 85);
+	disp_expand_stdout = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 - 5, win_w - 20, 300);
+	disp_expand_stderr = new StdOutDisplay(XJOBCOL1, GUIHEIGHT_EXT_START2 - 5 + 305, win_w - 20, 85);
 	disp_expand_stdout->fn_file = "run.out";
 	disp_expand_stderr->fn_file = "run.err";
-	textbuff_stdout->text("stdout will go here; double-click this window to open stdout in a separate window");
-	textbuff_stderr->text("stderr will go here; double-click this window to open stderr in a separate window");
 	disp_expand_stdout->buffer(textbuff_stdout);
 	disp_expand_stderr->buffer(textbuff_stderr);
-	disp_expand_stderr->textcolor(FL_RED);
-	disp_expand_stdout->textsize(RLN_FONTSIZE-1);
-	disp_expand_stderr->textsize(RLN_FONTSIZE-1);
-	disp_expand_stdout->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,0);
-	disp_expand_stderr->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS,0);
+	disp_expand_stdout->color(NEON_BG_DEEP);
+	disp_expand_stderr->color(NEON_BG_DEEP);
+	disp_expand_stdout->textcolor(NEON_FG_TEXT);
+	disp_expand_stderr->textcolor(NEON_ERR_CORAL);
+	disp_expand_stdout->textfont(FL_COURIER);
+	disp_expand_stderr->textfont(FL_COURIER);
+	disp_expand_stdout->textsize(RLN_FONTSIZE - 1);
+	disp_expand_stderr->textsize(RLN_FONTSIZE - 1);
+	disp_expand_stdout->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+	disp_expand_stderr->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 	disp_expand_stdout->scrollbar_width(0);
 	disp_expand_stderr->scrollbar_width(0);
 
 	expand_stdout_grp->end();
 
 	if (!show_expand_stdout) expand_stdout_grp->hide();
+
+	this->end();
+	this->resizable(this);
 
 	// Fill the actual browsers
 	fillRunningJobLists();
@@ -839,6 +963,276 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	// Set and activate current selection from side-browser
 	cb_select_browsegroup_i(true); // make default active; true is used to show_initial_screen
 	is_main_continue = false; // default is a new run
+
+	// Apply initial scale & responsive layout
+	applyScale(ui_scale, false);
+	syncNeonMenuState();
+}
+
+void GuiMainWindow::resize(int X, int Y, int W, int H)
+{
+	Fl_Widget *saved_r = this->resizable();
+	this->resizable(NULL);
+	Fl_Double_Window::resize(X, Y, W, H);
+	this->resizable(saved_r);
+	layoutWidgets(W, H);
+}
+
+void GuiMainWindow::layoutWidgets(int W, int H)
+{
+	const double s = ui_scale;
+	const int pad = 10;
+	const int left_w = relion_neon::scaled(WCOL0);
+	const int menu_h = relion_neon::scaled(MENUHEIGHT);
+	const int btn_h = relion_neon::scaled(32);
+	const int top_h = relion_neon::scaled(GUIHEIGHT_EXT_START);
+	const int form_h = std::max(140, top_h - btn_h - 10);
+	const int right_x = left_w;
+	const int right_w = std::max(360, W - left_w - 4);
+
+	if (menubar)
+		menubar->resize(0, 0, left_w - 4, menu_h);
+	if (browser)
+		browser->resize(pad, menu_h + 5, left_w - 2 * pad, std::max(120, top_h - menu_h - 11));
+
+	if (background_grp)
+	{
+		background_grp->resize(right_x, 2, right_w, form_h);
+		if (welcome_box)
+			welcome_box->resize(right_x + 4, 4, std::max(100, right_w - 8), std::max(80, form_h - 4));
+		background_grp->init_sizes();
+	}
+
+	for (int t = 0; t < nr_browse_tabs; t++)
+	{
+		if (browse_grp[t])
+		{
+			browse_grp[t]->resize(right_x, 2, right_w, form_h);
+			browse_grp[t]->init_sizes();
+		}
+		if (gui_jobwindows[t])
+			gui_jobwindows[t]->rescaleLayout(right_x, 2, right_w, form_h, s);
+	}
+
+	// Action buttons right-aligned along the bottom of the top job panel
+	const int act_y = top_h - btn_h - 5;
+	const int run_w = relion_neon::scaled(106);
+	const int chk_w = relion_neon::scaled(114);
+	const int sch_w = relion_neon::scaled(100);
+	if (run_button)
+		run_button->resize(W - pad - run_w, act_y, run_w, btn_h);
+	if (print_CL_button)
+		print_CL_button->resize(W - pad - run_w - 6 - chk_w, act_y, chk_w, btn_h);
+	if (schedule_button)
+		schedule_button->resize(W - pad - run_w - 6 - chk_w - 6 - sch_w, act_y, sch_w, btn_h);
+
+	// Bottom section: pipeliner toolbar + (browsers + splitter + logs) or expanded logs
+	const int bar_y = top_h;
+	const int bar_h = menu_h;
+	const int bot_h = std::max(160, H - bar_y);
+	if (pipeliner_grp)
+		pipeliner_grp->resize(0, bar_y, W, bot_h);
+
+	const int io_btn_w = relion_neon::scaled(88);
+	const int act_menu_w = relion_neon::scaled(104);
+	const int disp_w = relion_neon::scaled(210);
+	const int cur_lbl_w = relion_neon::scaled(64);
+	const int disp_lbl_w = relion_neon::scaled(62);
+	if (expand_stdout_button)
+		expand_stdout_button->resize(pad, bar_y, io_btn_w, bar_h);
+	if (menubar2)
+		menubar2->resize(pad + io_btn_w + 4, bar_y, act_menu_w, bar_h);
+
+	int cur_x = pad + io_btn_w + 4 + act_menu_w + cur_lbl_w;
+	int disp_x = W - pad - disp_w;
+	int cur_w = std::max(100, disp_x - disp_lbl_w - 8 - cur_x);
+	if (alias_current_job)
+		alias_current_job->resize(cur_x, bar_y + 3, cur_w, bar_h - 6);
+	if (display_io_node)
+		display_io_node->resize(disp_x, bar_y + 3, disp_w, bar_h - 6);
+
+	const int content_y = bar_y + bar_h + 6;
+	const int content_h = std::max(120, H - content_y - 6);
+
+	if (pipeliner_jobs_grp)
+		pipeliner_jobs_grp->resize(0, content_y, W, content_h);
+
+	const int split_h = 8;
+	int min_jobs_h = relion_neon::scaled(110);
+	int min_logs_h = relion_neon::scaled(84);
+	if (content_h < min_jobs_h + min_logs_h + split_h)
+	{
+		int avail = std::max(40, content_h - split_h);
+		min_jobs_h = (avail * 56) / 100;
+		min_logs_h = avail - min_jobs_h;
+	}
+	int jobs_h = (int)std::lround((double)content_h * splitter_ratio);
+	int max_jobs_h = std::max(min_jobs_h, content_h - min_logs_h - split_h);
+	if (jobs_h < min_jobs_h) jobs_h = min_jobs_h;
+	if (jobs_h > max_jobs_h) jobs_h = max_jobs_h;
+
+	const int col_gap = 10;
+	const int col_w = std::max(160, (W - 2 * pad - 2 * col_gap) / 3);
+	const int col1_x = pad;
+	const int col2_x = col1_x + col_w + col_gap;
+	const int col3_x = col2_x + col_w + col_gap;
+	const int col3_w = std::max(160, W - pad - col3_x);
+	const int hdr_h = relion_neon::scaled(22);
+
+	// Col 1: Finished jobs + Filter input
+	const int flt_lbl_w = relion_neon::scaled(42);
+	const int hdr1_w = std::max(relion_neon::scaled(88), col_w / 2 - 14);
+	const int flt_x = col1_x + hdr1_w + flt_lbl_w;
+	const int flt_w = std::max(60, col1_x + col_w - flt_x);
+	if (hdr_finished)
+		hdr_finished->resize(col1_x, content_y, hdr1_w, hdr_h);
+	if (finished_filter_input)
+		finished_filter_input->resize(flt_x, content_y, flt_w, hdr_h);
+	if (finished_job_browser)
+		finished_job_browser->resize(col1_x, content_y + hdr_h + 2, col_w, std::max(50, jobs_h - hdr_h - 4));
+
+	// Col 2 & 3: Upper/lower split
+	const int half_total = std::max(40, jobs_h - 2 * hdr_h - 8);
+	const int upper_h = half_total / 2;
+	const int lower_h = half_total - upper_h;
+	const int lower_hdr_y = content_y + hdr_h + 2 + upper_h + 4;
+
+	if (hdr_running)
+		hdr_running->resize(col2_x, content_y, col_w, hdr_h);
+	if (running_job_browser)
+		running_job_browser->resize(col2_x, content_y + hdr_h + 2, col_w, upper_h);
+	if (hdr_scheduled)
+		hdr_scheduled->resize(col2_x, lower_hdr_y, col_w, hdr_h);
+	if (scheduled_job_browser)
+		scheduled_job_browser->resize(col2_x, lower_hdr_y + hdr_h + 2, col_w, lower_h);
+
+	if (hdr_input)
+		hdr_input->resize(col3_x, content_y, col3_w, hdr_h);
+	if (input_job_browser)
+		input_job_browser->resize(col3_x, content_y + hdr_h + 2, col3_w, upper_h);
+	if (hdr_output)
+		hdr_output->resize(col3_x, lower_hdr_y, col3_w, hdr_h);
+	if (output_job_browser)
+		output_job_browser->resize(col3_x, lower_hdr_y + hdr_h + 2, col3_w, lower_h);
+
+	// Draggable horizontal splitter
+	const int split_y = content_y + jobs_h;
+	if (log_splitter)
+		log_splitter->resize(pad, split_y, W - 2 * pad, split_h);
+
+	// Stdout & stderr logs below splitter
+	const int logs_y = split_y + split_h + 2;
+	const int logs_h = std::max(50, content_y + content_h - logs_y);
+	const int out_h = std::max(26, (logs_h * 66) / 100);
+	const int err_h = std::max(20, logs_h - out_h - 4);
+	if (disp_stdout)
+		disp_stdout->resize(pad, logs_y, W - 2 * pad, out_h);
+	if (disp_stderr)
+		disp_stderr->resize(pad, logs_y + out_h + 4, W - 2 * pad, err_h);
+
+	if (pipeliner_jobs_grp) pipeliner_jobs_grp->init_sizes();
+	if (pipeliner_grp) pipeliner_grp->init_sizes();
+
+	// Expanded I/O view
+	if (expand_stdout_grp)
+	{
+		expand_stdout_grp->resize(0, content_y, W, content_h);
+		const int exp_out_h = std::max(40, (content_h * 74) / 100);
+		const int exp_err_h = std::max(24, content_h - exp_out_h - 6);
+		if (disp_expand_stdout)
+			disp_expand_stdout->resize(pad, content_y, W - 2 * pad, exp_out_h);
+		if (disp_expand_stderr)
+			disp_expand_stderr->resize(pad, content_y + exp_out_h + 6, W - 2 * pad, exp_err_h);
+		expand_stdout_grp->init_sizes();
+	}
+}
+
+void GuiMainWindow::applyScale(double new_scale, bool resize_win)
+{
+	ui_scale = relion_neon::clampUiScale(new_scale);
+	relion_neon::setGlobalFontScale(ui_scale);
+	fl_message_font(FL_HELVETICA, relion_neon::scaledFont(13));
+
+	const int f_std = relion_neon::scaledFont(RLN_FONTSIZE);
+	const int f_sm  = relion_neon::scaledFont(RLN_FONTSIZE - 1);
+	const int f_xs  = relion_neon::scaledFont(11);
+
+	if (menubar)  { menubar->textsize(f_std); menubar->labelsize(f_std); }
+	if (menubar2) { menubar2->textsize(f_sm); menubar2->labelsize(f_sm); }
+	if (browser)  browser->textsize(f_sm);
+
+	if (schedule_button) schedule_button->labelsize(f_std);
+	if (print_CL_button) print_CL_button->labelsize(f_xs);
+	if (expand_stdout_button) expand_stdout_button->labelsize(f_sm);
+	if (alias_current_job) { alias_current_job->textsize(f_sm); alias_current_job->labelsize(f_sm); }
+	if (display_io_node) { display_io_node->textsize(f_sm); display_io_node->labelsize(f_sm); }
+	if (finished_filter_input) { finished_filter_input->textsize(f_sm); finished_filter_input->labelsize(f_xs); }
+
+	Fl_Box *hdrs[5] = {hdr_finished, hdr_running, hdr_scheduled, hdr_input, hdr_output};
+	for (int i = 0; i < 5; i++)
+		if (hdrs[i]) hdrs[i]->labelsize(f_sm);
+
+	Fl_Select_Browser *brs[5] = {finished_job_browser, running_job_browser, scheduled_job_browser, input_job_browser, output_job_browser};
+	for (int i = 0; i < 5; i++)
+		if (brs[i]) brs[i]->textsize(f_sm);
+
+	StdOutDisplay *disps[4] = {disp_stdout, disp_stderr, disp_expand_stdout, disp_expand_stderr};
+	for (int i = 0; i < 4; i++)
+		if (disps[i]) disps[i]->textsize(f_sm);
+
+	if (run_button)
+		run_button->labelsize((is_main_continue || do_overwrite_continue) ? relion_neon::scaledFont(13) : relion_neon::scaledFont(15));
+
+	int min_w = relion_neon::scaled(760);
+	int min_h = relion_neon::scaled(620);
+	relion_neon::clampWindowToWorkArea(min_w, min_h);
+	this->size_range(min_w, min_h);
+
+	if (resize_win)
+	{
+		int target_w = std::max(min_w, relion_neon::scaled(960));
+		int target_h = std::max(min_h, relion_neon::scaled(GUIHEIGHT_EXT));
+		relion_neon::clampWindowToWorkArea(target_w, target_h);
+		this->size(target_w, target_h);
+	}
+	else
+	{
+		layoutWidgets(w(), h());
+	}
+	this->redraw();
+}
+
+void GuiMainWindow::syncNeonMenuState()
+{
+	if (menubar == NULL)
+		return;
+	auto setToggle = [&](const char *path, bool checked) {
+		const Fl_Menu_Item *item = menubar->find_item(path);
+		if (item != NULL)
+		{
+			Fl_Menu_Item *m = const_cast<Fl_Menu_Item*>(item);
+			if (checked) m->set(); else m->clear();
+		}
+	};
+
+	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"));
+	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"));
+	setToggle("Neon/Blush/torch.compile (Experimental)", relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"));
+
+	const char *prec_env = getenv("RELION_BLUSH_PRECISION");
+	std::string prec = (prec_env != NULL) ? std::string(prec_env) : "";
+	std::transform(prec.begin(), prec.end(), prec.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+	setToggle("Neon/Blush/Precision: FP32 Lossless (Default)", (prec.empty() || prec == "fp32" || prec == "float32"));
+	setToggle("Neon/Blush/Precision: BF16 (Experimental)", (prec == "bf16" || prec == "bfloat16"));
+	setToggle("Neon/Blush/Precision: FP16 (Experimental)", (prec == "fp16" || prec == "float16"));
+
+	setToggle("Neon/UI Scale/100% (Compact)", ui_scale < 1.10);
+	setToggle("Neon/UI Scale/120% (Comfortable)", ui_scale >= 1.10 && ui_scale < 1.30);
+	setToggle("Neon/UI Scale/140% (Large, HiDPI)", ui_scale >= 1.30);
+
+	setToggle("Neon/Refresh Rate/2 seconds (Default)", update_every_sec > 0 && update_every_sec <= 3);
+	setToggle("Neon/Refresh Rate/5 seconds (Low-bandwidth SSH)", update_every_sec > 3);
+	setToggle("Neon/Refresh Rate/Paused (Manual refresh)", update_every_sec <= 0);
 }
 
 static void Gui_Timer_CB(void *userdata)
@@ -865,8 +1259,9 @@ static void Gui_Timer_CB(void *userdata)
 	if (exists(PIPELINE_HAS_CHANGED))
 		o->updateJobLists();
 
-	// Refresh every so many seconds
-	Fl::repeat_timeout(o->update_every_sec, Gui_Timer_CB, userdata);
+	// Refresh every so many seconds (if not paused)
+	if (o->update_every_sec > 0)
+		Fl::repeat_timeout(o->update_every_sec, Gui_Timer_CB, userdata);
 }
 
 void GuiMainWindow::clear()
@@ -923,6 +1318,20 @@ void GuiMainWindow::fillRunningJobLists()
 	scheduled_job_browser->clear();
 	scheduled_processes.clear();
 
+	// Optional case-insensitive filter for finished jobs
+	std::string flt;
+	if (finished_filter_input != NULL && finished_filter_input->value() != NULL)
+	{
+		flt = finished_filter_input->value();
+		std::transform(flt.begin(), flt.end(), flt.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+	}
+	auto matchesFilter = [&](const Process &p, const std::string &disp) -> bool {
+		if (flt.empty()) return true;
+		std::string hay = disp + " " + p.name + " " + p.alias;
+		std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+		return hay.find(flt) != std::string::npos;
+	};
+
 	// Fill the finished Jobs browsers
 	if (do_order_alphabetically)
 	{
@@ -935,16 +1344,18 @@ void GuiMainWindow::fillRunningJobLists()
 			else
 				vp.push_back(std::make_pair(pipeline.processList[i].name, i));
 		}
-	        // Sort on the first elements of the pairs
-	        std::sort(vp.begin(), vp.end());
+		// Sort on the first elements of the pairs
+		std::sort(vp.begin(), vp.end());
 
-		for (long int ip = 0; ip < vp.size(); ip++)
+		for (long int ip = 0; ip < (long int)vp.size(); ip++)
 		{
 			long int i = vp[ip].second;
 			if (pipeline.processList[i].status == PROC_FINISHED_SUCCESS ||
 			    pipeline.processList[i].status == PROC_FINISHED_FAILURE ||
 			    pipeline.processList[i].status == PROC_FINISHED_ABORTED)
 			{
+				if (!matchesFilter(pipeline.processList[i], vp[ip].first))
+					continue;
 				finished_processes.push_back(i);
 				if (pipeline.processList[i].status == PROC_FINISHED_SUCCESS)
 					finished_job_browser->add(vp[ip].first.c_str());
@@ -964,13 +1375,16 @@ void GuiMainWindow::fillRunningJobLists()
 			    pipeline.processList[i].status == PROC_FINISHED_FAILURE ||
 			    pipeline.processList[i].status == PROC_FINISHED_ABORTED)
 			{
+				std::string disp = getJobNameForDisplay(pipeline.processList[i]);
+				if (!matchesFilter(pipeline.processList[i], disp))
+					continue;
 				finished_processes.push_back(i);
 				if (pipeline.processList[i].status == PROC_FINISHED_SUCCESS)
-					finished_job_browser->add((getJobNameForDisplay(pipeline.processList[i])).c_str());
+					finished_job_browser->add(disp.c_str());
 				else if (pipeline.processList[i].status == PROC_FINISHED_ABORTED)
-					finished_job_browser->add(("@C1@-@." + getJobNameForDisplay(pipeline.processList[i])).c_str());
+					finished_job_browser->add(("@C1@-@." + disp).c_str());
 				else
-					finished_job_browser->add(("@C1@." + getJobNameForDisplay(pipeline.processList[i])).c_str());
+					finished_job_browser->add(("@C1@." + disp).c_str());
 			}
 		}
 	}
@@ -1079,80 +1493,58 @@ void GuiMainWindow::fillToAndFromJobLists()
 			}
 		}
 	}
+	if (display_io_node)
+		display_io_node->textsize(relion_neon::scaledFont(RLN_FONTSIZE - 1));
 }
 
 void GuiMainWindow::fillStdOutAndErr()
 {
-	FileName fn_out = "";
-	FileName fn_err = "";
-	FileName fn_outtail, fn_errtail;
-	if (current_job >= 0)
+	std::string fn_out;
+	std::string fn_err;
+	if (current_job >= 0 && current_job < (int)pipeline.processList.size())
 	{
 		std::string myroot = pipeline.processList[current_job].name;
 		fn_out = myroot + "run.out";
 		fn_err = myroot + "run.err";
-		fn_outtail = myroot + ".run.out.tail";
-		fn_errtail = myroot + ".run.err.tail";
 	}
 
-	if (exists(fn_out))
+	// Pure C++ stat()-cached tail reader: zero system() shells, zero temp files on NAS,
+	// and zero X11 redraws when run.out/run.err have not changed!
+	std::string out_text;
+	bool out_exists = false;
+	if (relion_neon::readTailIfChanged(fn_out, 20, true, stdout_cache, out_text, out_exists))
 	{
-		if (maingui_do_read_only)
+		if (out_exists)
 		{
-			int err = textbuff_stdout->loadfile(fn_out.c_str());
+			textbuff_stdout->text(out_text.c_str());
+			disp_stdout->insert_position(textbuff_stdout->length());
+			disp_stdout->show_insert_position();
+			disp_expand_stdout->insert_position(textbuff_stdout->length());
+			disp_expand_stdout->show_insert_position();
 		}
 		else
 		{
-			// Remove annoying carriage returns
-			std::string command = "tail -n 20 < " + fn_out + " | awk -F\"\r\" '{if (NF>1) {print $NF} else {print}}' > " + fn_outtail;
-			int res = system(command.c_str());
-			std::ifstream in(fn_outtail.c_str(), std::ios_base::in);
-			if (!in.fail())
-                        {
-                            int err = textbuff_stdout->loadfile(fn_outtail.c_str());
-                            in.close();
-                            command = "rm -f " + fn_outtail;
-                            res = system(command.c_str());
-                        }
-
+			textbuff_stdout->text("stdout will go here; double-click this window to open stdout in a separate window");
 		}
-		// Scroll to the bottom
-		disp_stdout->insert_position(textbuff_stdout->length());
-		disp_stdout->show_insert_position();
-		disp_expand_stdout->insert_position(textbuff_stdout->length());
-		disp_expand_stdout->show_insert_position();
 	}
-	else
-		textbuff_stdout->text("stdout will go here; double-click this window to open stdout in a separate window");
 
-	if (exists(fn_err))
+	std::string err_text;
+	bool err_exists = false;
+	if (relion_neon::readTailIfChanged(fn_err, 10, false, stderr_cache, err_text, err_exists))
 	{
-		if (maingui_do_read_only)
+		if (err_exists)
 		{
-			int err = textbuff_stderr->loadfile(fn_err.c_str());
+			textbuff_stderr->text(err_text.c_str());
+			disp_stderr->insert_position(textbuff_stderr->length());
+			disp_stderr->show_insert_position();
+			disp_expand_stderr->insert_position(textbuff_stderr->length());
+			disp_expand_stderr->show_insert_position();
 		}
 		else
 		{
-			std::string command = "tail -10 " + fn_err + " > " + fn_errtail;
-			int res = system(command.c_str());
-			std::ifstream in(fn_errtail.c_str(), std::ios_base::in);
-			if (!in.fail())
-                        {
-                            int err = textbuff_stderr->loadfile(fn_errtail.c_str());
-                            in.close();
-                            command = "rm -f " + fn_errtail;
-                            res = system(command.c_str());
-                        }
-
-        }
-		// Scroll to the bottom
-		disp_stderr->insert_position(textbuff_stderr->length());
-		disp_stderr->show_insert_position();
-		disp_expand_stderr->insert_position(textbuff_stderr->length());
-		disp_expand_stderr->show_insert_position();
+			textbuff_stderr->text("stderr will go here; double-click this window to open stderr in a separate window");
+		}
 	}
-	else
-		textbuff_stderr->text("stderr will go here; double-click this window to open stderr in a separate window");
 }
 
 void GuiMainWindow::tickTimeLastChanged()
@@ -1235,6 +1627,7 @@ void GuiMainWindow::cb_select_browsegroup_i(bool show_initial_screen)
 	tickTimeLastChanged();
 
 	// Hide the initial screen
+	is_showing_initial_screen = show_initial_screen;
 	if (show_initial_screen)
 		background_grp->show();
 	else
@@ -1270,6 +1663,8 @@ void GuiMainWindow::cb_select_browsegroup_i(bool show_initial_screen)
 
 	alias_current_job->value("Give_alias_here");
 
+	stdout_cache.invalidate();
+	stderr_cache.invalidate();
 	textbuff_stdout->text("stdout will go here; double-click this window to open stdout in a separate window");
 	textbuff_stderr->text("stderr will go here; double-click this window to open stderr in a separate window");
 }
@@ -1581,6 +1976,7 @@ void GuiMainWindow::cb_toggle_continue_i()
 		{
 			if (current_job < 0) return;
 			run_button->label("Overwrite!");
+			run_button->color(NEON_BTN_OVERWRITE);
 			if (pipeline.processList[current_job].alias != "None")
 			{
 				FileName fn_alias = pipeline.processList[current_job].alias;
@@ -1597,18 +1993,20 @@ void GuiMainWindow::cb_toggle_continue_i()
 		else
 		{
 			run_button->label("Continue!");
+			run_button->color(NEON_BTN_CONTINUE);
 			alias_current_job->deactivate();
 		}
-		run_button->color(GUI_BUTTON_COLOR);
-		run_button->labelfont(FL_ITALIC);
-		run_button->labelsize(13);
+		run_button->labelcolor(NEON_FG_TEXT);
+		run_button->labelfont(FL_HELVETICA_BOLD);
+		run_button->labelsize(relion_neon::scaledFont(13));
 	}
 	else
 	{
 		run_button->label("Run!");
 		run_button->color(GUI_RUNBUTTON_COLOR);
-		run_button->labelfont(FL_ITALIC);
-		run_button->labelsize(16);
+		run_button->labelcolor(NEON_FG_TEXT);
+		run_button->labelfont(FL_HELVETICA_BOLD);
+		run_button->labelsize(relion_neon::scaledFont(15));
 		alias_current_job->activate();
 	}
 
@@ -2166,7 +2564,10 @@ void GuiMainWindow::cb_edit_note_i(bool is_project_note)
 		fn_note = pipeline.processList[current_job].name + "note.txt";
 		title = (pipeline.processList[current_job].alias == "None") ? pipeline.processList[current_job].name : pipeline.processList[current_job].alias;
 	}
-	NoteEditorWindow* w = new NoteEditorWindow(660, 400, title.c_str(), fn_note, !maingui_do_read_only);
+	int nw = relion_neon::scaled(680);
+	int nh = relion_neon::scaled(420);
+	relion_neon::clampWindowToWorkArea(nw, nh);
+	NoteEditorWindow* w = new NoteEditorWindow(nw, nh, title.c_str(), fn_note, !maingui_do_read_only);
 	w->show();
 }
 
@@ -2195,15 +2596,15 @@ void GuiMainWindow::cb_save_i()
 	else
 	{
 
-		Fl::scheme("gtk+");
-		Fl_File_Chooser * G_chooser = new Fl_File_Chooser(".", "job.star", Fl_File_Chooser::DIRECTORY, "Choose directory to save job.star file");
-		G_chooser->color(GUI_BACKGROUND_COLOR);
-		G_chooser->show();
-		while(G_chooser->shown()) Fl::wait();
-		if ( G_chooser->value() == NULL ) return;
+		Fl_File_Chooser chooser(".", "job.star", Fl_File_Chooser::DIRECTORY, "Choose directory to save job.star file");
+		chooser.color(GUI_BACKGROUND_COLOR);
+		chooser.textsize(relion_neon::scaledFont(13));
+		chooser.show();
+		while(chooser.shown()) Fl::wait();
+		if ( chooser.value() == NULL ) return;
 
 		char relname[FL_PATH_MAX];
-		fl_filename_relative(relname,sizeof(relname),G_chooser->value());
+		fl_filename_relative(relname,sizeof(relname),chooser.value());
 		FileName fn_dir = (std::string)relname;
 		if (fn_dir == "") fn_dir = ".";
 		gui_jobwindows[iwin]->myjob.write(fn_dir + "/job.star");
@@ -2223,15 +2624,15 @@ void GuiMainWindow::cb_load(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_load_i()
 {
-	Fl::scheme("gtk+");
-	Fl_File_Chooser * G_chooser = new Fl_File_Chooser(".", "job.star", Fl_File_Chooser::SINGLE, "Choose job.star file");
-	G_chooser->color(GUI_BACKGROUND_COLOR);
-	G_chooser->show();
-	while(G_chooser->shown()) Fl::wait();
-	if ( G_chooser->value() == NULL ) return;
+	Fl_File_Chooser chooser(".", "job.star", Fl_File_Chooser::SINGLE, "Choose job.star file");
+	chooser.color(GUI_BACKGROUND_COLOR);
+	chooser.textsize(relion_neon::scaledFont(13));
+	chooser.show();
+	while(chooser.shown()) Fl::wait();
+	if ( chooser.value() == NULL ) return;
 
 	char relname[FL_PATH_MAX];
-	fl_filename_relative(relname,sizeof(relname),G_chooser->value());
+	fl_filename_relative(relname,sizeof(relname),chooser.value());
 	FileName fn_job = relname;
 	RelionJob thisjob;
 	if (thisjob.read(fn_job, is_main_continue, true)) // true means initialise
@@ -2268,6 +2669,8 @@ void GuiMainWindow::cb_undelete_job_i()
 	std::string fn_dir = "./Trash/.";
 	std::string fn_filter = "Pipeline STAR files (job_pipeline.star)";
 	Fl_File_Chooser chooser(fn_dir.c_str(),  fn_filter.c_str(), Fl_File_Chooser::SINGLE, "Choose pipeline STAR file to import");
+	chooser.color(GUI_BACKGROUND_COLOR);
+	chooser.textsize(relion_neon::scaledFont(13));
 	chooser.show();
 	// Block until user picks something.
 	while(chooser.shown())
@@ -2457,7 +2860,10 @@ void GuiMainWindow::cb_start_pipeliner_i()
 		long int id = scheduled_processes[ii];
 		job_names.push_back(pipeline.processList[id].name);
 	}
-	SchedulerWindow* w = new SchedulerWindow(400, 300, "Select which jobs to execute");
+	int sw = relion_neon::scaled(460);
+	int sh = relion_neon::scaled(360);
+	relion_neon::clampWindowToWorkArea(sw, sh);
+	SchedulerWindow* w = new SchedulerWindow(sw, sh, "RELION-5 Neon — Select jobs to execute");
 	w->fill(pipeline.name, job_names);
 }
 
@@ -2471,6 +2877,8 @@ void GuiMainWindow::cb_stop_pipeliner_i()
 {
 	std::string fn_filter = "Pipeline scheduled file (RUNNING_PIPELINER_" + pipeline.name + "_*)";
 	Fl_File_Chooser chooser(".",  fn_filter.c_str(), Fl_File_Chooser::SINGLE, "Choose which scheduler to stop");
+	chooser.color(GUI_BACKGROUND_COLOR);
+	chooser.textsize(relion_neon::scaledFont(13));
 	chooser.show();
 	// Block until user picks something.
 	while(chooser.shown())
@@ -2517,7 +2925,9 @@ void GuiMainWindow::cb_about(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_about_i()
 {
-#define HELPTEXT ("RELION " RELION_SHORT_VERSION " \n\n\
+#define HELPTEXT ("RELION-5 Neon (based on RELION " RELION_SHORT_VERSION ")\n\n\
+RELION-5 Neon adds GPU/NAS performance optimizations and a dark, scalable, SSH-X11-friendly interface \
+while preserving 100% file and project compatibility with standard RELION 5.\n\n\
 RELION is mainly developed in the group of Sjors Scheres at the MRC Laboratory of Molecular Biology. They are grateful for contributions by other labs and companies. \n\
 \
 Note that RELION is completely free, open-source software. You can redistribute it and/or modify it for your own purposes, but please do make sure \
@@ -2573,13 +2983,474 @@ Please also cite relevant papers when you used external programs or their algori
     Bepler et al. (2019) Nature Methods (PMID: 31591578) \n\
 * Postscript plots are made using CPlot2D from http://www.amzsaki.com\n\n\
 \
-About the start up screen:\n\n\
-The image shown is a cryo-EM model of the dynein-dynactin complex on a microtubule resolved by \
-the Carter lab (MRC-LMB) using signal subtraction and local refinements in RELION: \
-Chaaban & Carter, 2022 (PMID: 36071160), Singh et al., 2024 (PMID: 38547289).\
+About RELION-5 Neon:\n\n\
+The RELION-5 Neon startup panel is rendered with lightweight vector graphics for instant, \
+flicker-free display over SSH X11 forwarding and XQuartz, while preserving full project \
+compatibility with upstream RELION 5.\
 ")
 
-	ShowHelpText *help = new ShowHelpText(HELPTEXT);
+	ShowHelpText help(HELPTEXT);
+}
+
+void GuiMainWindow::cb_window_close(Fl_Widget*, void* v)
+{
+	// Never let pressing Escape accidentally close the entire RELION GUI!
+	if (Fl::event() == FL_SHORTCUT && Fl::event_key() == FL_Escape)
+		return;
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	T->cb_quit_i();
+}
+
+void GuiMainWindow::cb_splitter_drag(int new_y, void *userdata)
+{
+	GuiMainWindow *T = (GuiMainWindow*)userdata;
+	if (T == NULL || pipeliner_jobs_grp == NULL)
+		return;
+	int content_y = pipeliner_jobs_grp->y();
+	int content_h = pipeliner_jobs_grp->h();
+	if (content_h <= 0)
+		return;
+	double r = (double)(new_y - content_y) / (double)content_h;
+	if (r < 0.25) r = 0.25;
+	if (r > 0.80) r = 0.80;
+	T->splitter_ratio = r;
+	T->layoutWidgets(T->w(), T->h());
+	T->redraw();
+}
+
+void GuiMainWindow::cb_finished_filter(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T != NULL)
+		T->fillRunningJobLists();
+}
+
+bool GuiMainWindow::getActiveRefineJobWindow(int &out_iwin, const char *action_name)
+{
+	if (is_showing_initial_screen)
+	{
+		fl_message("%s:\nPlease select a 3D auto-refine, 3D classification, 2D classification, 3D initial model, or 3D multi-body job first.", action_name);
+		return false;
+	}
+	int iwin = browser->value() - 1;
+	if (iwin < 0 || iwin >= nr_browse_tabs || gui_jobwindows[iwin] == NULL)
+		return false;
+	int jtype = gui_jobwindows[iwin]->myjob.type;
+	bool is_refine_job = (jtype == PROC_3DAUTO || jtype == PROC_3DCLASS ||
+	                      jtype == PROC_2DCLASS || jtype == PROC_INIMODEL ||
+	                      jtype == PROC_MULTIBODY);
+	if (!is_refine_job || gui_jobwindows[iwin]->guientries.find("other_args") == gui_jobwindows[iwin]->guientries.end())
+	{
+		fl_message("%s applies only to relion_refine-based jobs (3D auto-refine, 3D classification, 2D classification, 3D initial model, or 3D multi-body).", action_name);
+		return false;
+	}
+	out_iwin = iwin;
+	return true;
+}
+
+void GuiMainWindow::cb_neon_toggle_blush_daemon(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"))
+		unsetenv("RELION_BLUSH_NO_DAEMON");
+	else
+		setenv("RELION_BLUSH_NO_DAEMON", "1", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_blush_keep_files(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"))
+		unsetenv("RELION_BLUSH_KEEP_FILES");
+	else
+		setenv("RELION_BLUSH_KEEP_FILES", "1", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_blush_compile(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"))
+		unsetenv("RELION_BLUSH_COMPILE");
+	else
+		setenv("RELION_BLUSH_COMPILE", "1", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_blush_precision(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL)
+		return;
+	std::string lbl(T->menubar->mvalue()->label());
+	if (lbl.find("BF16") != std::string::npos)
+		setenv("RELION_BLUSH_PRECISION", "bf16", 1);
+	else if (lbl.find("FP16") != std::string::npos)
+		setenv("RELION_BLUSH_PRECISION", "fp16", 1);
+	else
+		unsetenv("RELION_BLUSH_PRECISION");
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_blush_batch(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	const char *cur = getenv("RELION_BLUSH_BATCH_SIZE");
+	const char *ans = fl_input("Blush GPU mini-batch size (leave empty for default):", cur ? cur : "");
+	if (ans == NULL)
+		return;
+	std::string s(ans);
+	size_t first = s.find_first_not_of(" \t");
+	if (first == std::string::npos)
+		s.clear();
+	else
+		s = s.substr(first, s.find_last_not_of(" \t") - first + 1);
+	if (s.empty() || s == "default")
+	{
+		unsetenv("RELION_BLUSH_BATCH_SIZE");
+	}
+	else
+	{
+		char *endp = NULL;
+		errno = 0;
+		long val = std::strtol(s.c_str(), &endp, 10);
+		if (errno != 0 || endp == s.c_str() || *endp != '\0' || val <= 0 || val > 256)
+		{
+			fl_message("Please enter a positive integer between 1 and 256 (or leave empty for default).");
+			return;
+		}
+		setenv("RELION_BLUSH_BATCH_SIZE", std::to_string(val).c_str(), 1);
+	}
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_free_gpu_mem(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	int iwin = -1;
+	if (!T->getActiveRefineJobWindow(iwin, "Set --free_gpu_memory"))
+		return;
+	GuiEntry &ent = gui_jobwindows[iwin]->guientries["other_args"];
+	std::string cur_args = ent.inp ? std::string(ent.inp->value()) : std::string("");
+	std::string cur_val = relion_neon::getFlagValueToken(cur_args, "--free_gpu_memory");
+	const char *ans = fl_input("Minimum free GPU memory to leave unallocated in MB (--free_gpu_memory).\nLeave empty to remove the flag (default):", cur_val.c_str());
+	if (ans == NULL)
+		return;
+	std::string s(ans);
+	size_t first = s.find_first_not_of(" \t");
+	if (first == std::string::npos)
+		s.clear();
+	else
+		s = s.substr(first, s.find_last_not_of(" \t") - first + 1);
+	if (!s.empty())
+	{
+		char *endp = NULL;
+		errno = 0;
+		long val = std::strtol(s.c_str(), &endp, 10);
+		if (errno != 0 || endp == s.c_str() || *endp != '\0' || val < 0 || val > 65536)
+		{
+			fl_message("Please enter a valid integer number of MB between 0 and 65536 (e.g. 2000), or leave empty to clear.");
+			return;
+		}
+		s = std::to_string(val);
+	}
+	std::string updated = relion_neon::setFlagValueToken(cur_args, "--free_gpu_memory", s);
+	ent.setValue(updated);
+	gui_jobwindows[iwin]->myjob.joboptions["other_args"].value = updated;
+}
+
+void GuiMainWindow::cb_neon_toggle_keep_scratch(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	int iwin = -1;
+	if (!T->getActiveRefineJobWindow(iwin, "Toggle --keep_scratch"))
+		return;
+	GuiEntry &ent = gui_jobwindows[iwin]->guientries["other_args"];
+	std::string cur_args = ent.inp ? std::string(ent.inp->value()) : std::string("");
+	bool now_on = false;
+	std::string updated = relion_neon::toggleFlagToken(cur_args, "--keep_scratch", now_on);
+	ent.setValue(updated);
+	gui_jobwindows[iwin]->myjob.joboptions["other_args"].value = updated;
+	fl_message("--keep_scratch is now %s in Additional arguments (Running tab).", now_on ? "ENABLED" : "DISABLED");
+}
+
+void GuiMainWindow::cb_neon_toggle_reuse_scratch(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	int iwin = -1;
+	if (!T->getActiveRefineJobWindow(iwin, "Toggle --reuse_scratch"))
+		return;
+	GuiEntry &ent = gui_jobwindows[iwin]->guientries["other_args"];
+	std::string cur_args = ent.inp ? std::string(ent.inp->value()) : std::string("");
+	bool now_on = false;
+	std::string updated = relion_neon::toggleFlagToken(cur_args, "--reuse_scratch", now_on);
+	ent.setValue(updated);
+	gui_jobwindows[iwin]->myjob.joboptions["other_args"].value = updated;
+	fl_message("--reuse_scratch is now %s in Additional arguments (Running tab).", now_on ? "ENABLED" : "DISABLED");
+}
+
+void GuiMainWindow::cb_neon_toggle_blush_skip_spectral(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	int iwin = -1;
+	if (!T->getActiveRefineJobWindow(iwin, "Toggle --blush_skip_spectral_trailing"))
+		return;
+	GuiEntry &ent = gui_jobwindows[iwin]->guientries["other_args"];
+	std::string cur_args = ent.inp ? std::string(ent.inp->value()) : std::string("");
+	bool already_on = relion_neon::hasFlagToken(cur_args, "--blush_skip_spectral_trailing");
+	if (!already_on)
+	{
+		int ok = fl_choice(
+			"WARNING: --blush_skip_spectral_trailing disables Blush spectral trailing.\n"
+			"This changes the regularization math and should only be used if explicitly intended.\n\n"
+			"Add --blush_skip_spectral_trailing to Additional arguments?",
+			"Cancel", "Add Flag", NULL);
+		if (ok != 1)
+			return;
+	}
+	bool now_on = false;
+	std::string updated = relion_neon::toggleFlagToken(cur_args, "--blush_skip_spectral_trailing", now_on);
+	ent.setValue(updated);
+	gui_jobwindows[iwin]->myjob.joboptions["other_args"].value = updated;
+}
+
+void GuiMainWindow::cb_neon_set_scale_100(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	relion_neon::savePersistedUiScale(1.0);
+	T->applyScale(1.0, true);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_scale_120(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	relion_neon::savePersistedUiScale(1.2);
+	T->applyScale(1.2, true);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_scale_140(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	relion_neon::savePersistedUiScale(1.4);
+	T->applyScale(1.4, true);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_refresh_2(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	T->update_every_sec = 2;
+	Fl::remove_timeout(Gui_Timer_CB, (void*)T);
+	Fl::add_timeout(T->update_every_sec, Gui_Timer_CB, (void*)T);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_refresh_5(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	T->update_every_sec = 5;
+	Fl::remove_timeout(Gui_Timer_CB, (void*)T);
+	Fl::add_timeout(T->update_every_sec, Gui_Timer_CB, (void*)T);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_refresh_pause(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	T->update_every_sec = 0;
+	Fl::remove_timeout(Gui_Timer_CB, (void*)T);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::ostringstream oss;
+	oss << "RELION-5 Neon — Active Performance & UI Settings\n";
+	oss << "================================================\n\n";
+	oss << "UI Scale:          " << (int)std::lround(T->ui_scale * 100.0) << "% (persisted in ~/.relion_neon_rc)\n";
+	oss << "Log Refresh Rate:  " << (T->update_every_sec > 0 ? (std::to_string(T->update_every_sec) + " s") : "Paused") << "\n\n";
+	oss << "Blush Environment (inherited by local & queued jobs):\n";
+	oss << "  Persistent GPU Daemon:  " << (relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON") ? "OFF (RELION_BLUSH_NO_DAEMON=1)" : "ON (default)") << "\n";
+	const char *prec = getenv("RELION_BLUSH_PRECISION");
+	oss << "  Precision:              " << ((prec && prec[0]) ? prec : "fp32 (lossless default)") << "\n";
+	const char *bsz = getenv("RELION_BLUSH_BATCH_SIZE");
+	oss << "  Batch Size:             " << ((bsz && bsz[0]) ? bsz : "default") << "\n";
+	oss << "  Keep Temp Files:        " << (relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES") ? "ON" : "OFF (default, /dev/shm auto-cleanup)") << "\n";
+	oss << "  torch.compile:          " << (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE") ? "ON" : "OFF (default)") << "\n\n";
+
+	int iwin = browser->value() - 1;
+	if (!T->is_showing_initial_screen && iwin >= 0 && iwin < T->nr_browse_tabs &&
+	    gui_jobwindows[iwin] != NULL &&
+	    gui_jobwindows[iwin]->guientries.find("other_args") != gui_jobwindows[iwin]->guientries.end())
+	{
+		GuiEntry &ent = gui_jobwindows[iwin]->guientries["other_args"];
+		std::string args = ent.inp ? std::string(ent.inp->value()) : "";
+		oss << "Current Job Additional Arguments (standard job.star):\n";
+		oss << "  " << (args.empty() ? "(none)" : args) << "\n";
+	}
+
+	ShowHelpText info(oss.str().c_str());
+}
+
+void GuiMainWindow::loadNeonExternalPreset(const char *preset_title, const char *tool_name,
+                                           const std::vector<std::pair<std::string, std::string> > &params,
+                                           const char *usage_hint)
+{
+	int ext_iwin = -1;
+	for (int t = 0; t < nr_browse_tabs; t++)
+	{
+		if (gui_jobwindows[t] != NULL && gui_jobwindows[t]->myjob.type == PROC_EXTERNAL)
+		{
+			ext_iwin = t;
+			break;
+		}
+	}
+	if (ext_iwin < 0)
+	{
+		fl_alert("External job tab is not available in this window.");
+		return;
+	}
+
+	current_job = -1;
+	browser->select(ext_iwin + 1);
+	cb_select_browsegroup_i(false);
+	if (!maingui_do_read_only && run_button != NULL)
+		run_button->activate();
+
+	JobWindow *jw = gui_jobwindows[ext_iwin];
+	jw->myjob.joboptions["fn_exe"].setString("relion_neon_gui_tool");
+	jw->myjob.joboptions["in_mov"].setString("");
+	jw->myjob.joboptions["in_mic"].setString("");
+	jw->myjob.joboptions["in_part"].setString("");
+	jw->myjob.joboptions["in_coords"].setString("");
+	jw->myjob.joboptions["in_3dref"].setString("");
+	jw->myjob.joboptions["in_mask"].setString("");
+	if (jw->myjob.joboptions.find("other_args") != jw->myjob.joboptions.end())
+		jw->myjob.joboptions["other_args"].setString("");
+
+	for (int p = 1; p <= 10; p++)
+	{
+		std::string kl = "param" + integerToString(p) + "_label";
+		std::string kv = "param" + integerToString(p) + "_value";
+		jw->myjob.joboptions[kl].setString("");
+		jw->myjob.joboptions[kv].setString("");
+	}
+
+	jw->myjob.joboptions["param1_label"].setString("tool");
+	jw->myjob.joboptions["param1_value"].setString(tool_name);
+	for (size_t i = 0; i < params.size() && (i + 2) <= 10; i++)
+	{
+		std::string kl = "param" + integerToString((int)(i + 2)) + "_label";
+		std::string kv = "param" + integerToString((int)(i + 2)) + "_value";
+		jw->myjob.joboptions[kl].setString(params[i].first);
+		jw->myjob.joboptions[kv].setString(params[i].second);
+	}
+
+	jw->updateMyGui();
+	jw->updateMyJob();
+	if (jw->tabs != NULL && jw->tab1 != NULL)
+		jw->tabs->value(jw->tab1);
+	redraw();
+
+	if (usage_hint != NULL && usage_hint[0] != '\0')
+		fl_message("Loaded RELION-5 Neon preset: %s\n\n%s", preset_title, usage_hint);
+}
+
+void GuiMainWindow::cb_neon_preset_recovar(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("zdim", "4"));
+	params.push_back(std::make_pair("gpu", "0"));
+	T->loadNeonExternalPreset(
+		"RECOVAR Continuous Heterogeneity", "recovar", params,
+		"1. On the Input tab, select Input particles (refined _data.star) and optional Input 3D mask (defaults to from_halfmaps if omitted).\n"
+		"2. On the Params tab, adjust zdim (>= 4 enforced automatically) and GPU ID (extra CLI flags can be placed in Running -> Additional arguments).\n"
+		"3. Click Run! Runs inside the isolated Python 3.11 recovar-neon JAX/CUDA environment.");
+}
+
+void GuiMainWindow::cb_neon_preset_rebalance(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("sym", "C1"));
+	params.push_back(std::make_pair("rank_by", "auto"));
+	params.push_back(std::make_pair("bins", "200"));
+	params.push_back(std::make_pair("cap_multiplier", "1.5"));
+	params.push_back(std::make_pair("target_n", "0"));
+	T->loadNeonExternalPreset(
+		"Orientation Rebalance (orient --rebalance)", "rebalance", params,
+		"1. On the Input tab, select Input particles (refined _data.star).\n"
+		"2. On the Params tab, set sym, cap_multiplier (default 1.5), and optional target_n (0 = auto).\n"
+		"3. Click Run! Outputs particles_rebalanced.star as a pipeline Particle node.");
+}
+
+void GuiMainWindow::cb_neon_preset_posthoc_spisonet(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("epochs", "5"));
+	params.push_back(std::make_pair("n_subvolume", "200"));
+	params.push_back(std::make_pair("gpu", "0"));
+	params.push_back(std::make_pair("angpix", "-1"));
+	T->loadNeonExternalPreset(
+		"Post-Hoc spIsoNet Anisotropy Restore", "posthoc_spisonet", params,
+		"1. On the Input tab, select Input 3D reference (*half1*.mrc — half2 is auto-paired!) and Input 3D mask.\n"
+		"2. On the Params tab, adjust epochs (default 5), n_subvolume (200), GPU ID, and optional calibrated angpix.\n"
+		"3. Click Run! Tip: you can also enable this directly inside any PostProcess job's Neon tab.");
+}
+
+void GuiMainWindow::cb_neon_preset_diag_orient(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("sym", "C1"));
+	params.push_back(std::make_pair("angpix", "-1"));
+	T->loadNeonExternalPreset(
+		"3DFSC and Orientation Diagnostics", "diag_orient", params,
+		"1. On the Input tab, select Input 3D reference (*half1*.mrc), Input 3D mask, and/or Input particles (_data.star).\n"
+		"2. On the Params tab, set point-group symmetry (sym) and optional angpix.\n"
+		"3. Click Run! Writes neon_orient_diag.json and neon_orient_diag.png.");
+}
+
+void GuiMainWindow::cb_neon_preset_diag_class3d(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("class3d_dir", ""));
+	T->loadNeonExternalPreset(
+		"Class3D Convergence Diagnostics", "diag_class3d", params,
+		"1. Select Input particles from a Class3D job (its directory is used automatically), OR fill class3d_dir on the Params tab.\n"
+		"2. Click Run! Computes per-iteration class switching, entropy, and P_max plots.");
+}
+
+void GuiMainWindow::cb_neon_preset_diag_scale(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	T->loadNeonExternalPreset(
+		"Per-Particle Scale Audit", "diag_scale", params,
+		"1. On the Input tab, select Input particles (_data.star from a per-particle-scale run).\n"
+		"2. Click Run! Audits _rlnCtfScalefactor distribution, clustering, and correlation with defocus/class.");
+}
+
+void GuiMainWindow::cb_neon_preset_csparc2star(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("cs_file", ""));
+	params.push_back(std::make_pair("passthrough", ""));
+	params.push_back(std::make_pair("copy_alpha", "No"));
+	params.push_back(std::make_pair("copy_anisomag", "No"));
+	T->loadNeonExternalPreset(
+		"CryoSPARC to STAR (pyem v0.69)", "csparc2star", params,
+		"1. On the Params tab, enter cs_file (path to CryoSPARC .cs file) and optional passthrough .cs file (leave blank if unused).\n"
+		"2. Set copy_alpha / copy_anisomag to Yes if converting CryoSPARC per-particle scales or anisotropic mag.\n"
+		"3. Click Run! Outputs particles_converted.star as a pipeline Particle node.");
 }
 
 void GuiMainWindow::cb_quit(Fl_Widget* o, void* v)
@@ -2590,5 +3461,9 @@ void GuiMainWindow::cb_quit(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_quit_i()
 {
+	Fl::remove_timeout(Gui_Timer_CB, (void*)this);
+	for (Fl_Window *win = Fl::first_window(); win != NULL; win = Fl::first_window())
+		win->hide();
+	Fl::flush();
 	exit(0);
 }

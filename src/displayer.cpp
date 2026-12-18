@@ -30,9 +30,9 @@
 const Fl_Menu_Item color_choices[] =
 {
 	// text, shortcut, callback, user_data, flags, type, font, size, color
-	{"Red (1)",     0, (Fl_Callback*)0, (void*)1, 0, 0, 0, 0, FL_RED},
+	{"Red (1)",     0, (Fl_Callback*)0, (void*)1, 0, 0, 0, 0, fl_rgb_color(255, 92, 118)},
 	{"Green (2)",   0, (Fl_Callback*)0, (void*)2, 0, 0, 0, 0, FL_GREEN},
-	{"Blue (3)",    0, (Fl_Callback*)0, (void*)3, 0, 0, 0, 0, FL_BLUE},
+	{"Blue (3)",    0, (Fl_Callback*)0, (void*)3, 0, 0, 0, 0, fl_rgb_color(96, 178, 255)},
 	{"Cyan (4)",    0, (Fl_Callback*)0, (void*)4, 0, 0, 0, 0, FL_CYAN},
 	{"Magenta (5)", 0, (Fl_Callback*)0, (void*)5, 0, 0, 0, 0, FL_MAGENTA},
 	{"Yellow (6)",  0, (Fl_Callback*)0, (void*)6, 0, 0, 0, 0, FL_YELLOW},
@@ -234,6 +234,12 @@ protected:
 
         metadata.addObject();
         resizable(display_box);
+        {
+            int cw = w(), ch = h();
+            relion_neon::clampWindowToWorkArea(cw, ch);
+            if (cw != w() || ch != h())
+                size(cw, ch);
+        }
     }
 };
 
@@ -302,13 +308,14 @@ public:
                             title, NULL),
           axis_choice(NULL)
     {
-        const int controls_y = canvasHeight(volume, scale) + 8;
+        const int controls_y = slice_slider->y();
         begin();
         axis_choice = new Fl_Choice(5, controls_y, 50, 25);
         axis_choice->add("X|Y|Z");
         axis_choice->value(AXIS_Z);
         axis_choice->callback(cb_axis, this);
         end();
+        init_sizes();
 
         configureSliceSlider(ZSIZE(image) / 2);
         showCurrentSlice();
@@ -3740,7 +3747,7 @@ void Displayer::initialise()
 {
 	if (!do_gui && fn_in=="")
 		REPORT_ERROR("Displayer::initialise ERROR: either provide --i or --gui");
-	Fl::visual(FL_RGB);
+	relion_neon::applyRelionNeonDisplayInit();
 	// initialise some static variables
 	has_dragged = false;
 	has_shift = false;
@@ -3847,7 +3854,7 @@ void Displayer::initialise()
 
 int Displayer::runGui()
 {
-	Fl::scheme("gtk+");
+	relion_neon::applyRelionNeonDisplayInit();
 
 	if (fn_in == "")
 	{

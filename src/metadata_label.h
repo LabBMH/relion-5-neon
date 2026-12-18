@@ -714,6 +714,29 @@ enum EMDLabel
 	EMDL_TOMO_TILT_MOVIE_INDEX,
 	EMDL_TOMO_TILT_MOVIE_FILE_NAME,
 
+	EMDL_OPTIMISER_DO_PER_PARTICLE_SCALE,
+	EMDL_OPTIMISER_PER_PARTICLE_SCALE_MIN,
+	EMDL_OPTIMISER_PER_PARTICLE_SCALE_MAX,
+	EMDL_OPTIMISER_PER_PARTICLE_SCALE_PRIOR,
+	EMDL_OPTIMISER_PER_PARTICLE_SCALE_START_ITER,
+	EMDL_OPTIMISER_PER_PARTICLE_SCALE_FREEZE_AFTER_ITER,
+
+	EMDL_OPTIMISER_DO_DYNAMIC_AUTOMASK,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_RES,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_ITER,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_LOWPASS,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EXTEND,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EDGE,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_THRESH,
+	EMDL_OPTIMISER_DYNAMIC_AUTOMASK_ENVELOPE,
+
+	EMDL_OPTIMISER_FOCUSED_MASK,
+	EMDL_OPTIMISER_DO_FOCUSED_CENTER_PIVOT,
+	EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF,
+	EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF1,
+	EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF2,
+	EMDL_OPTIMISER_FOCUSED_CONSENSUS_POSES,
+
 	EMDL_UNKNOWN_LABEL,
 
 	EMDL_LAST_LABEL // **** NOTE ****: Do keep this label always at the end
@@ -746,15 +769,51 @@ public:
 	static EMDLabel str2Label(const std::string &labelName);
 	static std::string label2Str(const EMDLabel &label);
 
-	static bool isInt(const EMDLabel &label);
-	static bool isBool(const EMDLabel &label);
-	static bool isString(const EMDLabel &label);
-	static bool isDouble(const EMDLabel &label);
-	static bool isNumber(const EMDLabel &label);
-    static bool isIntVector(const EMDLabel &label);
-    static bool isDoubleVector(const EMDLabel &label);
-	static bool isVector(const EMDLabel &label);
-	static bool isUnknown(const EMDLabel &label);
+	static inline bool isInt(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_INT);
+	}
+	static inline bool isBool(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_BOOL);
+	}
+	static inline bool isString(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_STRING);
+	}
+	static inline bool isDouble(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_DOUBLE);
+	}
+	static inline bool isNumber(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_DOUBLE || type_table[label] == EMDL_INT);
+	}
+	static inline bool isIntVector(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_INT_VECTOR);
+	}
+	static inline bool isDoubleVector(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_DOUBLE_VECTOR);
+	}
+	static inline bool isVector(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_DOUBLE_VECTOR || type_table[label] == EMDL_INT_VECTOR);
+	}
+	static inline bool isUnknown(const EMDLabel &label)
+	{
+		if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label]) return false;
+		return (type_table[label] == EMDL_UNKNOWN);
+	}
 
 	static bool isValidLabel(const EMDLabel &label);
 	static bool isValidLabel(const std::string &labelName);
@@ -765,6 +824,9 @@ private:
 	static std::map<EMDLabel, EMDLabelData> data;
 	static std::map<std::string, EMDLabel> names;
 	static std::map<std::string, std::string> definitions;
+	static EMDLabelType type_table[EMDL_LAST_LABEL];
+	static bool has_type[EMDL_LAST_LABEL];
+	static std::string str_table[EMDL_LAST_LABEL];
 	static StaticInitialization initialization; //Just for initialization
 
 	static void addLabel(EMDLabel label, EMDLabelType type, std::string name, std::string definition = "undocumented");
@@ -1455,6 +1517,29 @@ private:
 		EMDL::addLabel(EMDL_TOMO_TILT_MOVIE_FILE_NAME, EMDL_STRING, "rlnTomoTiltMovieFile", "Movie containing the frames of a tilt");
 		EMDL::addLabel(EMDL_MICROGRAPH_EVEN, EMDL_STRING, "rlnMicrographNameEven", "Micrograph summed from even frames of motion corrected movie");
 		EMDL::addLabel(EMDL_MICROGRAPH_ODD, EMDL_STRING, "rlnMicrographNameOdd", "Micrograph summed from odd frames of motion corrected movie");
+
+		EMDL::addLabel(EMDL_OPTIMISER_DO_PER_PARTICLE_SCALE, EMDL_BOOL, "rlnDoPerParticleScale", "Flag to indicate whether opt-in per-particle intensity scaling via rlnCtfScalefactor is enabled");
+		EMDL::addLabel(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MIN, EMDL_DOUBLE, "rlnPerParticleScaleMin", "Minimum allowed per-particle scale factor");
+		EMDL::addLabel(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MAX, EMDL_DOUBLE, "rlnPerParticleScaleMax", "Maximum allowed per-particle scale factor");
+		EMDL::addLabel(EMDL_OPTIMISER_PER_PARTICLE_SCALE_PRIOR, EMDL_DOUBLE, "rlnPerParticleScalePrior", "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0");
+		EMDL::addLabel(EMDL_OPTIMISER_PER_PARTICLE_SCALE_START_ITER, EMDL_INT, "rlnPerParticleScaleStartIter", "First iteration at which per-particle scale factors are updated");
+		EMDL::addLabel(EMDL_OPTIMISER_PER_PARTICLE_SCALE_FREEZE_AFTER_ITER, EMDL_INT, "rlnPerParticleScaleFreezeAfterIter", "Last iteration at which per-particle scale factors are updated (-1 = never freeze)");
+
+		EMDL::addLabel(EMDL_OPTIMISER_DO_DYNAMIC_AUTOMASK, EMDL_BOOL, "rlnDoDynamicAutomask", "Flag to indicate whether opt-in conservative Gold-Standard-pure dynamic auto-masking is enabled");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_RES, EMDL_DOUBLE, "rlnDynamicAutomaskMinRes", "Minimum resolution (in Angstrom) required before dynamic auto-masking activates");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_ITER, EMDL_INT, "rlnDynamicAutomaskMinIter", "Minimum iteration required before dynamic auto-masking activates");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_LOWPASS, EMDL_DOUBLE, "rlnDynamicAutomaskLowpass", "Low-pass filter cutoff (in Angstrom) applied independently to each half-map before dynamic mask generation");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EXTEND, EMDL_DOUBLE, "rlnDynamicAutomaskExtend", "Binary mask extension radius (in Angstrom) for dynamic auto-masking");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EDGE, EMDL_DOUBLE, "rlnDynamicAutomaskEdge", "Soft raised-cosine edge width (in Angstrom) for dynamic auto-masking");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_THRESH, EMDL_DOUBLE, "rlnDynamicAutomaskThresh", "Manual density threshold for dynamic auto-masking (-1 = auto)");
+		EMDL::addLabel(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_ENVELOPE, EMDL_STRING, "rlnDynamicAutomaskEnvelope", "Optional loose 3D envelope mask constraining dynamic auto-masking and used before activation");
+
+		EMDL::addLabel(EMDL_OPTIMISER_FOCUSED_MASK, EMDL_STRING, "rlnFocusedMaskName", "Filename of the 3D focused mask used for focused refinement or classification");
+		EMDL::addLabel(EMDL_OPTIMISER_DO_FOCUSED_CENTER_PIVOT, EMDL_BOOL, "rlnDoFocusedCenterPivot", "Flag to indicate whether COM center-of-mass pivoting is enabled for focused refinement or classification");
+		EMDL::addLabel(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF, EMDL_STRING, "rlnFocusedSubtractRefName", "Filename of the consensus 3D reference map for on-the-fly focused subtraction");
+		EMDL::addLabel(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF1, EMDL_STRING, "rlnFocusedSubtractRefHalf1Name", "Filename of the half-1 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction");
+		EMDL::addLabel(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF2, EMDL_STRING, "rlnFocusedSubtractRefHalf2Name", "Filename of the half-2 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction");
+		EMDL::addLabel(EMDL_OPTIMISER_FOCUSED_CONSENSUS_POSES, EMDL_STRING, "rlnFocusedConsensusPosesFile", "Filename of the persisted binary consensus poses snapshot for on-the-fly focused subtraction");
 
 		EMDL::addLabel(EMDL_UNKNOWN_LABEL, EMDL_UNKNOWN, "rlnUnknownLabel", "NON-RELION label: values will be ignored, yet maintained in the STAR file.");
 	 }

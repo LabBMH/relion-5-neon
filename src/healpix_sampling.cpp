@@ -17,6 +17,7 @@
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
+#include <algorithm>
 #include "src/healpix_sampling.h"
 //#define DEBUG_SAMPLING
 //#define DEBUG_CHECKSIZES
@@ -43,6 +44,10 @@ void HealpixSampling::clear()
 	R_repository.clear();
 	L_repository_relax.clear();
 	R_repository_relax.clear();
+	cached_dir_vecs.clear();
+	cached_dir_bbox.clear();
+	cached_ipix_to_idir.clear();
+	dir_cache_valid = false;
 	pgGroup = pgOrder = 0;
 	pgGroupRelaxSym = pgOrderRelaxSym = 0;
 
@@ -223,13 +228,19 @@ void HealpixSampling::read(FileName fn_in)
 		limit_tilt = 0.;
 		healpix_order = 0;
 	}
+	cached_dir_vecs.clear();
+	cached_dir_bbox.clear();
+	cached_ipix_to_idir.clear();
+	dir_cache_valid = false;
 
 }
 
 void HealpixSampling::write(FileName fn_out)
 {
 	MetaDataTable MD;
+	std::vector<char> io_buf(4ULL << 20);
 	std::ofstream  fh;
+	fh.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
 	FileName fn_tmp;
 
     fn_tmp = fn_out + "_sampling.star";
@@ -265,20 +276,47 @@ void HealpixSampling::write(FileName fn_out)
 	MD.write(fh);
 
 	// In the 3D case, also write a table with the sampled rot, tilt angles
-	if (is_3D)
+	if (is_3D && NrDirections() > 0)
 	{
-		MD.clear();
-		MD.setIsList(false);
-		MD.setName("sampling_directions");
+		const size_t flush_thresh = (4ULL << 20);
+		std::string out_buf;
+		out_buf.reserve(std::min<size_t>(flush_thresh + 65536, (size_t)NrDirections() * 28 + 256));
+		out_buf += "\n# version ";
+		out_buf += integerToString(MetaDataTable::getCurrentVersion());
+		out_buf += "\n\ndata_sampling_directions\n\nloop_ \n_";
+		out_buf += EMDL::label2Str(EMDL_ORIENT_ROT);
+		out_buf += " #1 \n_";
+		out_buf += EMDL::label2Str(EMDL_ORIENT_TILT);
+		out_buf += " #2 \n";
+
+		char num_buf[32];
+		auto appendDouble = [&](double v)
+		{
+			int n;
+			if ((ABS(v) > 0. && ABS(v) < 0.001) || ABS(v) > 100000.)
+				n = snprintf(num_buf, 13, (v < 0.) ? "%12.5e" : "%12.6e", v);
+			else
+				n = snprintf(num_buf, 13, (v < 0.) ? "%12.5f" : "%12.6f", v);
+			const size_t len = (n > 0) ? (size_t)std::min(n, 12) : 0;
+			out_buf.append(num_buf, len);
+			out_buf.push_back(' ');
+		};
+
 		for (long int idir = 0; idir < NrDirections(); idir++)
 		{
 			RFLOAT rot, tilt;
 			getDirection(idir, rot, tilt);
-			MD.addObject();
-			MD.setValue(EMDL_ORIENT_ROT, rot);
-			MD.setValue(EMDL_ORIENT_TILT, tilt);
+			appendDouble((double)rot);
+			appendDouble((double)tilt);
+			out_buf.push_back('\n');
+			if (out_buf.size() >= flush_thresh)
+			{
+				fh.write(out_buf.data(), (std::streamsize)out_buf.size());
+				out_buf.clear();
+			}
 		}
-		MD.write(fh);
+		out_buf += " \n";
+		fh.write(out_buf.data(), (std::streamsize)out_buf.size());
 	}
 
 	// Close the file
@@ -547,11 +585,72 @@ void HealpixSampling::setOrientations(int _order, RFLOAT _psi_step)
 		psi_angles.push_back(psi);
 	}
 
+	// Rebuild cached direction vectors & HEALPix ipix->idir lookup table
+	rebuildDirectionCache();
+
 //#define DEBUG_SAMPLING
 #ifdef  DEBUG_SAMPLING
 	writeAllOrientationsToBild("orients_final.bild", "1 0 0 ", 0.020);
 #endif
 
+}
+
+void HealpixSampling::rebuildDirectionCache()
+{
+	const size_t n = rot_angles.size();
+	cached_dir_vecs.resize(n);
+	for (size_t idir = 0; idir < n; idir++)
+	{
+		const RFLOAT alpha = DEG2RAD(rot_angles[idir]);
+		const RFLOAT beta  = DEG2RAD(tilt_angles[idir]);
+		RFLOAT sa, ca, sb, cb;
+#ifdef RELION_SINGLE_PRECISION
+		SINCOSF(alpha, &sa, &ca);
+		SINCOSF(beta,  &sb, &cb);
+#else
+		SINCOS(alpha, &sa, &ca);
+		SINCOS(beta,  &sb, &cb);
+#endif
+		cached_dir_vecs[idir] = { sb * ca, sb * sa, cb };
+	}
+
+	// Wave 14A (D4a, adapted from moritztng/tt-cryo relion5-nzp-bbox-fast):
+	// Precompute 64-direction axis-aligned bounding boxes on the unit sphere for O(N/64) block pruning.
+	const size_t nblk = (n + DIR_BBOX_BLOCK - 1) / DIR_BBOX_BLOCK;
+	cached_dir_bbox.resize(nblk);
+	for (size_t b = 0; b < nblk; b++)
+	{
+		const size_t i0 = b * DIR_BBOX_BLOCK;
+		const size_t i1 = std::min(i0 + DIR_BBOX_BLOCK, n);
+		RFLOAT x0 = cached_dir_vecs[i0].x, x1 = x0;
+		RFLOAT y0 = cached_dir_vecs[i0].y, y1 = y0;
+		RFLOAT z0 = cached_dir_vecs[i0].z, z1 = z0;
+		for (size_t i = i0 + 1; i < i1; i++)
+		{
+			const DirVec3 &v = cached_dir_vecs[i];
+			if (v.x < x0) x0 = v.x; else if (v.x > x1) x1 = v.x;
+			if (v.y < y0) y0 = v.y; else if (v.y > y1) y1 = v.y;
+			if (v.z < z0) z0 = v.z; else if (v.z > z1) z1 = v.z;
+		}
+		cached_dir_bbox[b] = { x0, x1, y0, y1, z0, z1 };
+	}
+
+	cached_ipix_to_idir.clear();
+	if (is_3D && !directions_ipix.empty() && directions_ipix[0] >= 0)
+	{
+		const long int npix = healpix_base.Npix();
+		if (npix > 0)
+		{
+			cached_ipix_to_idir.assign(npix, -1);
+			for (size_t idir = 0; idir < directions_ipix.size(); idir++)
+			{
+				const int ipix = directions_ipix[idir];
+				if (ipix >= 0 && ipix < npix)
+					cached_ipix_to_idir[ipix] = static_cast<int>(idir);
+			}
+		}
+	}
+	dir_cache_valid = true;
 }
 
 /* Set only a single orientation */
@@ -564,6 +663,10 @@ void HealpixSampling::addOneOrientation(RFLOAT rot, RFLOAT tilt, RFLOAT psi, boo
 		tilt_angles.clear();
 		psi_angles.clear();
 	}
+	dir_cache_valid = false;
+	cached_dir_vecs.clear();
+	cached_dir_bbox.clear();
+	cached_ipix_to_idir.clear();
 
 	// 3D directions
 	if (is_3D)
@@ -704,70 +807,185 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 
 	if (is_3D)
 	{
-		//std::cerr<<"sigma_rot "<<sigma_rot<<" sigma_tilt "<<sigma_tilt<<std::endl;
-		Matrix1D<RFLOAT> prior90_direction;
-		if (sigma_tilt_from_ninety > 0.)
+		// Precompute stack-friendly unit direction vectors (ensure cache is ready)
+		const size_t n_dirs = rot_angles.size();
+		const bool have_cache = dir_cache_valid && (cached_dir_vecs.size() == n_dirs);
+		std::vector<DirVec3> fallback_vecs;
+		const DirVec3* dir_vecs = NULL;
+		if (have_cache)
 		{
-			// pre-calculate original (0,90) direction
-			Euler_angles2direction(0., 90., prior90_direction);
+			dir_vecs = cached_dir_vecs.data();
+		}
+		else
+		{
+			fallback_vecs.resize(n_dirs);
+			for (size_t idir = 0; idir < n_dirs; idir++)
+			{
+				const RFLOAT alpha = DEG2RAD(rot_angles[idir]);
+				const RFLOAT beta  = DEG2RAD(tilt_angles[idir]);
+				RFLOAT sa, ca, sb, cb;
+#ifdef RELION_SINGLE_PRECISION
+				SINCOSF(alpha, &sa, &ca);
+				SINCOSF(beta,  &sb, &cb);
+#else
+				SINCOS(alpha, &sa, &ca);
+				SINCOS(beta,  &sb, &cb);
+#endif
+				fallback_vecs[idir] = { sb * ca, sb * sa, cb };
+			}
+			dir_vecs = fallback_vecs.data();
 		}
 
-		// Loop over all directions
+		// Helper: compute M_j^T * p = R_j * L_j^T * p, since p . (L_j * R_j^T * v) == (R_j * L_j^T * p) . v
+		// Note: R_repository[0] and L_repository[0] are always Identity (initialiseSymMats), so start at j = 1.
+		auto buildSymPriors = [&](const DirVec3 &p, bool include_sym, std::vector<DirVec3> &out_priors)
+		{
+			out_priors.clear();
+			out_priors.reserve(include_sym ? std::max<size_t>(1, R_repository.size()) : 1);
+			out_priors.push_back(p);
+			if (!include_sym) return;
+			for (size_t j = 1; j < R_repository.size(); j++)
+			{
+				const Matrix2D<RFLOAT> &L = L_repository[j];
+				const Matrix2D<RFLOAT> &R = R_repository[j];
+				// u = L^T * p
+				const RFLOAT ux = L(0,0)*p.x + L(1,0)*p.y + L(2,0)*p.z;
+				const RFLOAT uy = L(0,1)*p.x + L(1,1)*p.y + L(2,1)*p.z;
+				const RFLOAT uz = L(0,2)*p.x + L(1,2)*p.y + L(2,2)*p.z;
+				// q = R * u
+				const RFLOAT qx = R(0,0)*ux + R(0,1)*uy + R(0,2)*uz;
+				const RFLOAT qy = R(1,0)*ux + R(1,1)*uy + R(1,2)*uz;
+				const RFLOAT qz = R(2,0)*ux + R(2,1)*uy + R(2,2)*uz;
+				out_priors.push_back({ qx, qy, qz });
+			}
+		};
+
+		// Precompute M_j = L_j * R_j^T in flat 3x3 arrays for sigma_rot-only / sigma_tilt-only branches
+		struct SymMat3 { RFLOAT m[9]; };
+		std::vector<SymMat3> sym_mats;
+		if (((sigma_rot > 0.) != (sigma_tilt > 0.)) && !R_repository.empty())
+		{
+			sym_mats.resize(R_repository.size());
+			for (size_t j = 0; j < R_repository.size(); j++)
+			{
+				const Matrix2D<RFLOAT> &L = L_repository[j];
+				const Matrix2D<RFLOAT> &R = R_repository[j];
+				// M = L * R^T -> M(r, c) = sum_k L(r, k) * R(c, k)
+				for (int r = 0; r < 3; r++)
+					for (int c = 0; c < 3; c++)
+						sym_mats[j].m[r*3 + c] = L(r,0)*R(c,0) + L(r,1)*R(c,1) + L(r,2)*R(c,2);
+			}
+		}
+
+		// Precompute prior90 sym priors once if needed
+		std::vector<DirVec3> sym_priors90;
+		if (sigma_tilt_from_ninety > 0.)
+		{
+			const DirVec3 p90 = { 1.0, 0.0, 0.0 }; // Euler_angles2direction(0., 90.)
+			buildSymPriors(p90, true, sym_priors90);
+		}
+
 		RFLOAT sumprior = 0.;
 		RFLOAT sumprior_withsigmafromzero = 0.;
-		// Keep track of the closest distance to prevent 0 orientations
 		RFLOAT best_ang = 9999.;
 		long int best_idir = -999;
 
-		for (long int idir = 0; idir < rot_angles.size(); idir++)
+		auto applyTiltFromNinety = [&](long int idir)
 		{
-			// Check if this direction was met before as symmetry mate
-			if (idir_flag[idir] == true)
-					continue;
-
-			bool is_nonzero_pdf = false;
-
-			// Any prior involving BOTH rot and tilt.
-			if ( (sigma_rot > 0.) && (sigma_tilt > 0.) )
+			const DirVec3 &v = dir_vecs[idir];
+			RFLOAT best_dot = -2.0;
+			for (size_t j = 0; j < sym_priors90.size(); j++)
 			{
-				// Get the direction of the prior
-				Matrix1D<RFLOAT> prior_direction, my_direction, sym_direction, best_direction;
-				Euler_angles2direction(prior_rot, prior_tilt, prior_direction);
+				const RFLOAT dp = sym_priors90[j].x * v.x + sym_priors90[j].y * v.y + sym_priors90[j].z * v.z;
+				if (dp > best_dot) best_dot = dp;
+			}
+			if (best_dot > 1.0) best_dot = 1.0;
+			else if (best_dot < -1.0) best_dot = -1.0;
+			RFLOAT diffang = ACOSD(best_dot);
+			if (diffang < -180.)
+				diffang = ABS(diffang + 360.);
+			else if (diffang > 180.)
+				diffang = ABS(diffang - 360.);
+			diffang = ABS(diffang);
 
-				// Get the current direction in the loop
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-				best_direction = my_direction;
+			long int mypos = pointer_dir_nonzeroprior.size() - 1;
+			if (diffang > sigma_cutoff * sigma_tilt_from_ninety)
+			{
+				pointer_dir_nonzeroprior.pop_back();
+				directions_prior.pop_back();
+			}
+			else
+			{
+				RFLOAT prior = gaussian1D(diffang, sigma_tilt_from_ninety, 0.);
+				directions_prior[mypos] *= prior;
+				sumprior_withsigmafromzero += directions_prior[mypos];
+			}
+		};
 
-				// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior if no symmetry relaxation
-				if (!isRelax)
+		if ( (sigma_rot > 0.) && (sigma_tilt > 0.) )
+		{
+			// Precompute prior direction and symmetry-rotated priors ONCE
+			const RFLOAT pr_rad = DEG2RAD(prior_rot);
+			const RFLOAT pt_rad = DEG2RAD(prior_tilt);
+			RFLOAT spr, cpr, spt, cpt;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(pr_rad, &spr, &cpr);
+			SINCOSF(pt_rad, &spt, &cpt);
+#else
+			SINCOS(pr_rad, &spr, &cpr);
+			SINCOS(pt_rad, &spt, &cpt);
+#endif
+			const DirVec3 prior_dir = { spt * cpr, spt * spr, cpt };
+			std::vector<DirVec3> sym_priors;
+			buildSymPriors(prior_dir, !isRelax, sym_priors);
+
+			const RFLOAT biggest_sigma = XMIPP_MAX(sigma_rot, sigma_tilt);
+			const RFLOAT max_ang_deg = sigma_cutoff * biggest_sigma;
+			const RFLOAT max_ang_rad = DEG2RAD(max_ang_deg);
+
+			// Use O(accepted) HEALPix query_disc_inclusive when strictly safe (avoids Healpix pole/PI asserts)
+			bool use_query_disc = have_cache && !cached_ipix_to_idir.empty()
+				&& (n_dirs > 128) && !do_bimodal_search_psi;
+			const double disc_margin = 2.0 * healpix_base.max_pixrad();
+			const double query_rad = (double)max_ang_rad + disc_margin;
+			if (use_query_disc && query_rad >= 1.4)
+				use_query_disc = false;
+			if (use_query_disc)
+			{
+				for (size_t j = 0; j < sym_priors.size(); j++)
 				{
-					RFLOAT best_dotProduct = dotProduct(prior_direction, my_direction);
-					for (int j = 0; j < R_repository.size(); j++)
+					const double pz = std::max(-1.0, std::min(1.0, (double)sym_priors[j].z));
+					if (1.0 - pz * pz < 1e-6) // sin(theta) < 1e-3 -> unsafe near pole in Healpix_Base::query_disc
 					{
-						sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-						RFLOAT my_dotProduct = dotProduct(prior_direction, sym_direction);
-						if (my_dotProduct > best_dotProduct)
-						{
-							best_direction = sym_direction;
-							best_dotProduct = my_dotProduct;
-						}
+						use_query_disc = false;
+						break;
 					}
 				}
+			}
 
-				// Now that we have the best direction, find the corresponding prior probability
-				RFLOAT diffang = ACOSD( dotProduct(best_direction, prior_direction) );
+			auto evalCandidate = [&](long int idir)
+			{
+				if (idir_flag[idir])
+					return;
+				const DirVec3 &v = dir_vecs[idir];
+				RFLOAT best_dot = -2.0;
+				for (size_t j = 0; j < sym_priors.size(); j++)
+				{
+					const RFLOAT dp = sym_priors[j].x * v.x + sym_priors[j].y * v.y + sym_priors[j].z * v.z;
+					if (dp > best_dot) best_dot = dp;
+				}
+				if (best_dot > 1.0) best_dot = 1.0;
+				else if (best_dot < -1.0) best_dot = -1.0;
+
+				RFLOAT diffang = ACOSD(best_dot);
 				if (diffang > 180.)
 					diffang = ABS(diffang - 360.);
-				if (do_bimodal_search_psi && (diffang > 90.))  // KThurber
-					diffang = ABS(diffang - 180.);	// KThurber
+				if (do_bimodal_search_psi && (diffang > 90.))
+					diffang = ABS(diffang - 180.);
 
-				// Only consider differences within sigma_cutoff * sigma_rot
-				// TODO: If sigma_rot and sigma_tilt are not the same (NOT for helices)?
-				RFLOAT biggest_sigma = XMIPP_MAX(sigma_rot, sigma_tilt);
-				if (diffang < sigma_cutoff * biggest_sigma)
+				bool is_nonzero_pdf = false;
+				if (diffang < max_ang_deg)
 				{
-					// TODO!!! If tilt is zero then any rot will be OK!!!!!
-					//std::cerr<<"Best direction index: "<<idir<<std::endl;
 					pointer_dir_nonzeroprior.push_back(idir);
 					RFLOAT prior = gaussian1D(diffang, biggest_sigma, 0.);
 					sumprior += prior;
@@ -779,37 +997,273 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 						findSymmetryMate(idir, my_prior, pointer_dir_nonzeroprior, directions_prior, idir_flag);
 					}
 					else
+					{
 						directions_prior.push_back(prior);
+					}
 					is_nonzero_pdf = true;
 				}
 
-
-				// Keep track of the nearest direction
 				if (diffang < best_ang)
 				{
 					best_idir = idir;
 					best_ang = diffang;
 				}
-			}
-			else if (sigma_rot > 0.)
+
+				if (sigma_tilt_from_ninety > 0. && is_nonzero_pdf)
+					applyTiltFromNinety(idir);
+			};
+
+			if (use_query_disc)
 			{
-				Matrix1D<RFLOAT> my_direction, sym_direction;
-				RFLOAT sym_rot, sym_tilt;
-
-				// Get the current direction in the loop
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-				RFLOAT diffang = calculateDeltaRot(my_direction, prior_rot);
-				RFLOAT best_diffang = diffang;
-				for (int j = 0; j < R_repository.size(); j++)
+				std::vector<int> candidates;
+				std::vector<int> listpix;
+				try
 				{
-					sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-					diffang = calculateDeltaRot(sym_direction, prior_rot);
-
-					if (diffang < best_diffang)
-						best_diffang = diffang;
+					for (size_t j = 0; j < sym_priors.size(); j++)
+					{
+						const double px = sym_priors[j].x;
+						const double py = sym_priors[j].y;
+						const double pz = std::max(-1.0, std::min(1.0, (double)sym_priors[j].z));
+						const double theta = acos(pz);
+						double phi = atan2(py, px);
+						if (phi < 0.0) phi += 2.0 * PI;
+						listpix.clear();
+						healpix_base.query_disc_inclusive(pointing(theta, phi), query_rad, listpix);
+						for (size_t k = 0; k < listpix.size(); k++)
+						{
+							const int idir = cached_ipix_to_idir[listpix[k]];
+							if (idir >= 0)
+								candidates.push_back(idir);
+						}
+					}
+				}
+				catch (...)
+				{
+					// Healpix 2.15a query_disc can throw Message_error on rare near-pole/boundary rounding
+					use_query_disc = false;
+					candidates.clear();
 				}
 
-				// Only consider differences within sigma_cutoff * sigma_rot
+				if (use_query_disc)
+				{
+					std::sort(candidates.begin(), candidates.end());
+					candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+					for (size_t ci = 0; ci < candidates.size(); ci++)
+						evalCandidate(candidates[ci]);
+
+					// Exact fallback if no candidates survived (e.g. narrow sigma < pixrad or limit_tilt or sigma_tilt_from_ninety)
+					if (directions_prior.size() == 0)
+					{
+						best_ang = 9999.;
+						best_idir = -999;
+						for (long int idir = 0; idir < (long int)n_dirs; idir++)
+						{
+							const DirVec3 &v = dir_vecs[idir];
+							RFLOAT best_dot = -2.0;
+							for (size_t j = 0; j < sym_priors.size(); j++)
+							{
+								const RFLOAT dp = sym_priors[j].x * v.x + sym_priors[j].y * v.y + sym_priors[j].z * v.z;
+								if (dp > best_dot) best_dot = dp;
+							}
+							if (best_dot > 1.0) best_dot = 1.0;
+							else if (best_dot < -1.0) best_dot = -1.0;
+							RFLOAT diffang = ACOSD(best_dot);
+							if (diffang > 180.) diffang = ABS(diffang - 360.);
+							if (diffang < best_ang)
+							{
+								best_ang = diffang;
+								best_idir = idir;
+							}
+						}
+					}
+				}
+			}
+			if (!use_query_disc)
+			{
+				// Wave 14A (D4a): 64-dir AABB block pruning for linear/bimodal/near-pole/wide fallback
+				static const int d4_nzp_bbox_mode = []() {
+					const char *e = std::getenv("RELION_NZP_BBOX");
+					return (e && *e) ? std::atoi(e) : 1;
+				}();
+				const bool can_cos_prefilter = !do_bimodal_search_psi && (max_ang_deg < 179.9);
+				const bool can_aabb_prune = (d4_nzp_bbox_mode > 0) && have_cache &&
+					!cached_dir_bbox.empty() && (n_dirs > 128) &&
+					((!do_bimodal_search_psi && max_ang_deg < 179.9) ||
+					 (do_bimodal_search_psi && max_ang_deg < 89.9));
+				const RFLOAT cos_cutoff = (can_cos_prefilter || can_aabb_prune) ? (cos(max_ang_rad) - 1e-6) : -2.0;
+				RFLOAT global_best_dot = -2.0;
+
+				auto scanDirRange = [&](size_t i0, size_t i1,
+				                        std::vector<int> &out_ptr, std::vector<RFLOAT> &out_pri,
+				                        std::vector<bool> &flag_arr, RFLOAT &out_sum,
+				                        long int &out_best_idir, RFLOAT &out_best_ang, RFLOAT &out_best_dot,
+				                        bool apply_tilt90)
+				{
+					for (size_t idir_u = i0; idir_u < i1; idir_u++)
+					{
+						const long int idir = (long int)idir_u;
+						if (flag_arr[idir])
+							continue;
+						const DirVec3 &v = dir_vecs[idir];
+						RFLOAT best_dot = -2.0;
+						for (size_t j = 0; j < sym_priors.size(); j++)
+						{
+							const RFLOAT dp = sym_priors[j].x * v.x + sym_priors[j].y * v.y + sym_priors[j].z * v.z;
+							if (dp > best_dot) best_dot = dp;
+						}
+						if (best_dot > 1.0) best_dot = 1.0;
+						else if (best_dot < -1.0) best_dot = -1.0;
+
+						if (can_cos_prefilter && best_dot < cos_cutoff)
+						{
+							if (best_dot > out_best_dot)
+							{
+								out_best_dot = best_dot;
+								out_best_idir = idir;
+								out_best_ang = ACOSD(best_dot);
+							}
+							continue;
+						}
+
+						RFLOAT diffang = ACOSD(best_dot);
+						if (diffang > 180.)
+							diffang = ABS(diffang - 360.);
+						if (do_bimodal_search_psi && (diffang > 90.))
+							diffang = ABS(diffang - 180.);
+
+						bool is_nonzero_pdf = false;
+						if (diffang < max_ang_deg)
+						{
+							out_ptr.push_back(idir);
+							RFLOAT prior = gaussian1D(diffang, biggest_sigma, 0.);
+							out_sum += prior;
+							if (isRelax)
+							{
+								flag_arr[idir] = true;
+								RFLOAT my_prior = prior / R_repository_relax.size();
+								out_pri.push_back(my_prior);
+								findSymmetryMate(idir, my_prior, out_ptr, out_pri, flag_arr);
+							}
+							else
+							{
+								out_pri.push_back(prior);
+							}
+							is_nonzero_pdf = true;
+						}
+
+						if (diffang < out_best_ang)
+						{
+							out_best_idir = idir;
+							out_best_ang = diffang;
+							out_best_dot = best_dot;
+						}
+
+						if (apply_tilt90 && sigma_tilt_from_ninety > 0. && is_nonzero_pdf)
+							applyTiltFromNinety(idir);
+					}
+				};
+
+				if (can_aabb_prune)
+				{
+					const size_t nblk = cached_dir_bbox.size();
+					for (size_t b = 0; b < nblk; b++)
+					{
+						const DirBBox &bb = cached_dir_bbox[b];
+						RFLOAT ub = -2.0;
+						for (size_t j = 0; j < sym_priors.size(); j++)
+						{
+							const RFLOAT px = sym_priors[j].x, py = sym_priors[j].y, pz = sym_priors[j].z;
+							const RFLOAT bx = (px >= 0.) ? (px * bb.x1) : (px * bb.x0);
+							const RFLOAT by = (py >= 0.) ? (py * bb.y1) : (py * bb.y0);
+							const RFLOAT bz = (pz >= 0.) ? (pz * bb.z1) : (pz * bb.z0);
+							const RFLOAT dpos = bx + by + bz;
+							if (dpos > ub) ub = dpos;
+							if (do_bimodal_search_psi)
+							{
+								const RFLOAT bnx = (px >= 0.) ? (-px * bb.x0) : (-px * bb.x1);
+								const RFLOAT bny = (py >= 0.) ? (-py * bb.y0) : (-py * bb.y1);
+								const RFLOAT bnz = (pz >= 0.) ? (-pz * bb.z0) : (-pz * bb.z1);
+								const RFLOAT dneg = bnx + bny + bnz;
+								if (dneg > ub) ub = dneg;
+							}
+						}
+						if (ub < cos_cutoff)
+							continue;
+						const size_t i0 = b * DIR_BBOX_BLOCK;
+						const size_t i1 = std::min(i0 + DIR_BBOX_BLOCK, n_dirs);
+						scanDirRange(i0, i1, pointer_dir_nonzeroprior, directions_prior, idir_flag, sumprior, best_idir, best_ang, global_best_dot, true);
+					}
+
+					// Guarantee valid best_idir even if every block was pruned (0 directions within max_ang_deg)
+					if (pointer_dir_nonzeroprior.empty())
+					{
+						best_ang = 999.;
+						best_idir = -1;
+						for (long int idir = 0; idir < (long int)n_dirs; idir++)
+						{
+							const DirVec3 &v = dir_vecs[idir];
+							RFLOAT best_dot = -2.0;
+							for (size_t j = 0; j < sym_priors.size(); j++)
+							{
+								const RFLOAT dp = sym_priors[j].x * v.x + sym_priors[j].y * v.y + sym_priors[j].z * v.z;
+								if (dp > best_dot) best_dot = dp;
+							}
+							if (best_dot > 1.0) best_dot = 1.0;
+							else if (best_dot < -1.0) best_dot = -1.0;
+							RFLOAT diffang = ACOSD(best_dot);
+							if (diffang > 180.) diffang = ABS(diffang - 360.);
+							if (do_bimodal_search_psi && (diffang > 90.)) diffang = ABS(diffang - 180.);
+							if (diffang < best_ang)
+							{
+								best_ang = diffang;
+								best_idir = idir;
+							}
+						}
+					}
+
+					if (d4_nzp_bbox_mode == 2 && sigma_tilt_from_ninety <= 0.)
+					{
+						std::vector<int> ref_ptr;
+						std::vector<RFLOAT> ref_pri;
+						std::vector<bool> ref_flag(n_dirs, false);
+						RFLOAT ref_sum = 0., ref_best_ang = 999., ref_best_dot = -2.0;
+						long int ref_best_idir = -1;
+						scanDirRange(0, n_dirs, ref_ptr, ref_pri, ref_flag, ref_sum, ref_best_idir, ref_best_ang, ref_best_dot, false);
+						if (ref_ptr != pointer_dir_nonzeroprior || ref_pri.size() != directions_prior.size() ||
+						    (pointer_dir_nonzeroprior.empty() && ref_best_idir != best_idir))
+							REPORT_ERROR("RELION_NZP_BBOX=2 self-check mismatch against linear scan");
+					}
+				}
+				else
+				{
+					scanDirRange(0, n_dirs, pointer_dir_nonzeroprior, directions_prior, idir_flag, sumprior, best_idir, best_ang, global_best_dot, true);
+				}
+			}
+		}
+		else if (sigma_rot > 0.)
+		{
+			// Precompute A_inv row 1 for calculateDeltaRot: A = [[c, s], [-s, c]] or [[c, -s], [s, c]]
+			Matrix2D<RFLOAT> A_rot;
+			rotation2DMatrix(prior_rot, A_rot);
+			Matrix2D<RFLOAT> A_inv = A_rot.inv();
+			const RFLOAT r10 = A_inv(1, 0), r11 = A_inv(1, 1);
+
+			for (long int idir = 0; idir < (long int)n_dirs; idir++)
+			{
+				if (idir_flag[idir]) continue;
+				const DirVec3 &v = dir_vecs[idir];
+				RFLOAT diffang = fabs(ASIND(std::max((RFLOAT)-1.0, std::min((RFLOAT)1.0, r10 * v.x + r11 * v.y))));
+				RFLOAT best_diffang = diffang;
+				for (size_t j = 0; j < sym_mats.size(); j++)
+				{
+					const RFLOAT* m = sym_mats[j].m;
+					const RFLOAT sx = m[0]*v.x + m[1]*v.y + m[2]*v.z;
+					const RFLOAT sy = m[3]*v.x + m[4]*v.y + m[5]*v.z;
+					diffang = fabs(ASIND(std::max((RFLOAT)-1.0, std::min((RFLOAT)1.0, r10 * sx + r11 * sy))));
+					if (diffang < best_diffang) best_diffang = diffang;
+				}
+				bool is_nonzero_pdf = false;
 				if (best_diffang < sigma_cutoff * sigma_rot)
 				{
 					RFLOAT prior = gaussian1D(best_diffang, sigma_rot, 0.);
@@ -818,39 +1272,34 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 					sumprior += prior;
 					is_nonzero_pdf = true;
 				}
-
-				// Keep track of the nearest direction
 				if (best_diffang < best_ang)
 				{
 					best_idir = idir;
 					best_ang = diffang;
 				}
+				if (sigma_tilt_from_ninety > 0. && is_nonzero_pdf)
+					applyTiltFromNinety(idir);
 			}
-			else if (sigma_tilt > 0.)
+		}
+		else if (sigma_tilt > 0.)
+		{
+			for (long int idir = 0; idir < (long int)n_dirs; idir++)
 			{
-				Matrix1D<RFLOAT> my_direction, sym_direction;
-				RFLOAT sym_rot, sym_tilt;
-
-				// Get the current direction in the loop
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-
-				// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
+				if (idir_flag[idir]) continue;
+				const DirVec3 &v = dir_vecs[idir];
 				RFLOAT diffang = ABS(tilt_angles[idir] - prior_tilt);
-				if (diffang > 180.)
-					diffang = ABS(diffang - 360.);
+				if (diffang > 180.) diffang = ABS(diffang - 360.);
 				RFLOAT best_diffang = diffang;
-				for (int j = 0; j < R_repository.size(); j++)
+				for (size_t j = 0; j < sym_mats.size(); j++)
 				{
-					sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-					Euler_direction2angles(sym_direction, sym_rot, sym_tilt);
+					const RFLOAT* m = sym_mats[j].m;
+					const RFLOAT sz = std::max((RFLOAT)-1.0, std::min((RFLOAT)1.0, m[6]*v.x + m[7]*v.y + m[8]*v.z));
+					const RFLOAT sym_tilt = ACOSD(sz);
 					diffang = ABS(sym_tilt - prior_tilt);
-					if (diffang > 180.)
-						diffang = ABS(diffang - 360.);
-					if (diffang < best_diffang)
-						best_diffang = diffang;
+					if (diffang > 180.) diffang = ABS(diffang - 360.);
+					if (diffang < best_diffang) best_diffang = diffang;
 				}
-
-				// Only consider differences within sigma_cutoff * sigma_tilt
+				bool is_nonzero_pdf = false;
 				if (best_diffang < sigma_cutoff * sigma_tilt)
 				{
 					RFLOAT prior = gaussian1D(best_diffang, sigma_tilt, 0.);
@@ -859,69 +1308,27 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 					sumprior += prior;
 					is_nonzero_pdf = true;
 				}
-
-				// Keep track of the nearest direction
 				if (best_diffang < best_ang)
 				{
 					best_idir = idir;
 					best_ang = diffang;
 				}
-			} // end if any prior involving rot and/or tilt
-			else
+				if (sigma_tilt_from_ninety > 0. && is_nonzero_pdf)
+					applyTiltFromNinety(idir);
+			}
+		}
+		else
+		{
+			for (long int idir = 0; idir < (long int)n_dirs; idir++)
 			{
-				// If no prior on the directions: just add all of them
+				if (idir_flag[idir]) continue;
 				pointer_dir_nonzeroprior.push_back(idir);
 				directions_prior.push_back(1.);
 				sumprior += 1.;
-				is_nonzero_pdf = true;
+				if (sigma_tilt_from_ninety > 0.)
+					applyTiltFromNinety(idir);
 			}
-
-			// For priors on deviations from (0,90)-degree (rot,tilt) angles in multi-body refinement
-			if (sigma_tilt_from_ninety > 0. && is_nonzero_pdf)
-			{
-				// Get the current direction in the loop (re-do, as sometimes sigma_rot and sigma_tilt are both zero!
-				Matrix1D<RFLOAT> my_direction, best_direction, sym_direction;
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-
-				// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
-				RFLOAT best_dotProduct = dotProduct(prior90_direction, my_direction);
-				best_direction = my_direction;
-				for (int j = 0; j < R_repository.size(); j++)
-				{
-					sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-					RFLOAT my_dotProduct = dotProduct(prior90_direction, sym_direction);
-					if (my_dotProduct > best_dotProduct)
-					{
-						best_direction = sym_direction;
-						best_dotProduct = my_dotProduct;
-					}
-				}
-
-				// Now that we have the best direction, find the corresponding prior probability
-				RFLOAT diffang = ACOSD( dotProduct(best_direction, prior90_direction) );
-				if (diffang < -180.)
-					diffang = ABS(diffang + 360.);
-				else if (diffang > 180.)
-					diffang = ABS(diffang - 360.);
-				diffang = ABS(diffang);
-
-				long int mypos = pointer_dir_nonzeroprior.size() - 1;
-				// Check tilt angle is within 3*sigma_tilt_from_ninety
-				if (diffang > sigma_cutoff * sigma_tilt_from_ninety)
-				{
-					pointer_dir_nonzeroprior.pop_back();
-					directions_prior.pop_back();
-				}
-				else
-				{
-					RFLOAT prior = gaussian1D(diffang, sigma_tilt_from_ninety, 0.);
-					directions_prior[mypos] *= prior;
-					sumprior_withsigmafromzero += directions_prior[mypos];
-				}
-			}
-			// Here add the code for relax symmetry to find the symmetry mates
-
-		} // end for idir
+		}
 
 		//Normalise the prior probability distribution to have sum 1 over all psi-angles
 		for (long int idir = 0; idir < directions_prior.size(); idir++)
@@ -1874,8 +2281,32 @@ void HealpixSampling::getOrientations(long int idir, long int ipsi, int oversamp
 	}
 	else
 	{
-		// Set up oversampled grid for 3D sampling
-		Healpix_Base HealPixOver(oversampling_order + healpix_order, NEST);
+		// Wave 14A (D4b, adapted from moritztng/tt-cryo relion5-get-orient-fast):
+		// Cache Healpix_Base per thread & oversampled order to avoid reconstructing it on every orientation.
+		static const bool d4_get_orient_fast = []() {
+			const char *e = std::getenv("RELION_GET_ORIENT_FAST");
+			return !(e && *e && std::atoi(e) == 0);
+		}();
+		const int over_order = oversampling_order + healpix_order;
+		Healpix_Base *hp_over_ptr = NULL;
+		Healpix_Base local_hp_over;
+		if (d4_get_orient_fast)
+		{
+			static thread_local int tl_over_order = -1;
+			static thread_local Healpix_Base tl_hp_over(0, NEST);
+			if (tl_over_order != over_order)
+			{
+				tl_hp_over = Healpix_Base(over_order, NEST);
+				tl_over_order = over_order;
+			}
+			hp_over_ptr = &tl_hp_over;
+		}
+		else
+		{
+			local_hp_over = Healpix_Base(over_order, NEST);
+			hp_over_ptr = &local_hp_over;
+		}
+		Healpix_Base &HealPixOver = *hp_over_ptr;
 		int fact = HealPixOver.Nside()/healpix_base.Nside();
 		int x, y, face;
 		RFLOAT rot, tilt;
@@ -1906,26 +2337,88 @@ void HealpixSampling::getOrientations(long int idir, long int ipsi, int oversamp
 	// Random perturbation
 	if (ABS(random_perturbation) > 0.)
 	{
+		static const bool d4_get_orient_fast = []() {
+			const char *e = std::getenv("RELION_GET_ORIENT_FAST");
+			return !(e && *e && std::atoi(e) == 0);
+		}();
 		RFLOAT myperturb = random_perturbation * getAngularSampling();
-		for (int iover = 0; iover < my_rot.size(); iover++)
+		if (is_3D && d4_get_orient_fast)
 		{
-			if (is_3D)
+			// Hoist R(myperturb) outside the loop and factor A(rot, tilt, psi) * R = Z(psi) * (A(rot, tilt, 0) * R),
+			// computing B = A(rot, tilt, 0) * R once per distinct (rot, tilt) with gimbal-lock fallback.
+			static thread_local RFLOAT tl_perturb = 0.;
+			static thread_local bool tl_perturb_valid = false;
+			static thread_local Matrix2D<RFLOAT> tl_R(3, 3);
+			if (!tl_perturb_valid || tl_perturb != myperturb)
 			{
-				Matrix2D<RFLOAT> A(3,3), R(3,3);
-				Euler_angles2matrix(my_rot[iover],
-									my_tilt[iover],
-									my_psi[iover],
-									A);
-				Euler_angles2matrix(myperturb, myperturb, myperturb, R);
-				A = A * R;
-				Euler_matrix2angles(A,
-									my_rot[iover],
-									my_tilt[iover],
-									my_psi[iover]);
+				Euler_angles2matrix(myperturb, myperturb, myperturb, tl_R);
+				tl_perturb = myperturb;
+				tl_perturb_valid = true;
 			}
-			else
+			const Matrix2D<RFLOAT> &R = tl_R;
+
+			Matrix2D<RFLOAT> B(3, 3), A(3, 3);
+			RFLOAT prev_rot = 0., prev_tilt = 0.;
+			RFLOAT rot_B = 0., tilt_B = 0., psi_B = 0.;
+			bool have_B = false, gimbal_lock = false;
+
+			for (size_t iover = 0; iover < my_rot.size(); iover++)
 			{
-				my_psi[iover] += myperturb;
+				const RFLOAT r0 = my_rot[iover];
+				const RFLOAT t0 = my_tilt[iover];
+				const RFLOAT p0 = my_psi[iover];
+				if (!have_B || r0 != prev_rot || t0 != prev_tilt)
+				{
+					prev_rot = r0;
+					prev_tilt = t0;
+					Euler_angles2matrix(r0, t0, (RFLOAT)0., A);
+					B = A * R;
+					gimbal_lock = (std::fabs((double)B(2, 2)) > 0.99999);
+					if (!gimbal_lock)
+						Euler_matrix2angles(B, rot_B, tilt_B, psi_B);
+					have_B = true;
+				}
+				if (gimbal_lock)
+				{
+					Euler_angles2matrix(r0, t0, p0, A);
+					A = A * R;
+					Euler_matrix2angles(A, my_rot[iover], my_tilt[iover], my_psi[iover]);
+				}
+				else
+				{
+					my_rot[iover] = rot_B;
+					my_tilt[iover] = tilt_B;
+					RFLOAT p_out = psi_B + p0;
+					// Wrap into (-180, 180] matching Euler_matrix2angles() convention
+					p_out = std::fmod(p_out + (RFLOAT)180., (RFLOAT)360.);
+					if (p_out <= (RFLOAT)0.) p_out += (RFLOAT)360.;
+					p_out -= (RFLOAT)180.;
+					my_psi[iover] = p_out;
+				}
+			}
+		}
+		else
+		{
+			for (size_t iover = 0; iover < my_rot.size(); iover++)
+			{
+				if (is_3D)
+				{
+					Matrix2D<RFLOAT> A(3,3), R(3,3);
+					Euler_angles2matrix(my_rot[iover],
+										my_tilt[iover],
+										my_psi[iover],
+										A);
+					Euler_angles2matrix(myperturb, myperturb, myperturb, R);
+					A = A * R;
+					Euler_matrix2angles(A,
+										my_rot[iover],
+										my_tilt[iover],
+										my_psi[iover]);
+				}
+				else
+				{
+					my_psi[iover] += myperturb;
+				}
 			}
 		}
 	}
@@ -2027,22 +2520,39 @@ void HealpixSampling::writeBildFileOrientationalDistribution(MultidimArray<RFLOA
 	RFLOAT pdfmax, pdfmin, pdfmean, pdfsigma;
 	pdf_direction.computeStats(pdfmean, pdfsigma, pdfmin, pdfmax);
 
+	std::vector<char> io_buf(4ULL << 20);
 	std::ofstream fh_bild;
+	fh_bild.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
     fh_bild.open(fn_bild.c_str(), std::ios::out);
     if (!fh_bild)
     	REPORT_ERROR("HealpixSampling::writeBildFileOrientationalDistribution: cannot open " + fn_bild);
 
     // 2 * PI * R = 360 degrees, 2*radius should cover angular sampling at width_frac=1
-    RFLOAT width = width_frac * PI*R*(getAngularSampling()/360.);
-    Matrix1D<RFLOAT> v(3);
+    const double width = (double)(width_frac * PI * R * (getAngularSampling() / 360.));
 
-    //SHWS 31jul2024: writing of large STAR files on our ceph file system was very slow.
-    //SHWS 31jul2024: writing big data blocks (100,000 lines) in one go is much, much faster
-    std::ostringstream dataBlockStream;
-
-    for (long int iang = 0; iang < rot_angles.size(); iang++)
+    // Hoist invariant body orientation matrix and COM offset outside loop
+    double M[9] = {1., 0., 0., 0., 1., 0., 0., 0., 1.};
+    if (Aorient != NULL)
     {
-     	RFLOAT pdf = DIRECT_A1D_ELEM(pdf_direction, iang);
+        Matrix2D<RFLOAT> A;
+        rotation3DMatrix(-90., 'Y', A, false);
+        Matrix2D<RFLOAT> Mrot = (*Aorient).transpose() * A;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                M[r * 3 + c] = (double)Mrot(r, c);
+    }
+    const double ox = (Acom != NULL) ? (double)XX(*Acom) : 0.0;
+    const double oy = (Acom != NULL) ? (double)YY(*Acom) : 0.0;
+    const double oz = (Acom != NULL) ? (double)ZZ(*Acom) : 0.0;
+
+    const size_t flush_thresh = (4ULL << 20);
+    std::string out_buf;
+    out_buf.reserve(std::min<size_t>(flush_thresh + 65536, 1ULL << 20));
+    char line_buf[256];
+
+    for (long int iang = 0; iang < (long int)rot_angles.size(); iang++)
+    {
+     	const RFLOAT pdf = DIRECT_A1D_ELEM(pdf_direction, iang);
 
      	// Don't make a cylinder for pdf==0
      	if (pdf > 0.)
@@ -2055,68 +2565,52 @@ void HealpixSampling::writeBildFileOrientationalDistribution(MultidimArray<RFLOA
 			colscale += 1./6.; // colscale ranges from 0 (-5 sigma) to 1 (+5 sigma)
 
 			// The length of the cylinder will depend on the pdf_direction
-			RFLOAT Rp = R + Rmax_frac * R * pdf / pdfmax;
+			const double Rp = (double)(R + Rmax_frac * R * pdf / pdfmax);
 
-			Euler_angles2direction(rot_angles[iang], tilt_angles[iang], v);
+			const double rot_rad = DEG2RAD((double)rot_angles[iang]);
+			const double tilt_rad = DEG2RAD((double)tilt_angles[iang]);
+			const double st = sin(tilt_rad);
+			double vx = st * cos(rot_rad);
+			double vy = st * sin(rot_rad);
+			double vz = cos(tilt_rad);
 
 			if (Aorient != NULL)
 			{
-				// In multi-body refinement, the rotations are relative to (rot,tilt)=(0,90) to prevent problems with psi-prior!!!
-				Matrix2D<RFLOAT> A;
-                //SHWS 2feb2024: found bug in rotation around Y: reverse direction!
-                //rotation3DMatrix(90., 'Y', A, false);
-                rotation3DMatrix(-90., 'Y', A, false);
-				v = (*Aorient).transpose() * A * v;
+				const double nx = M[0] * vx + M[1] * vy + M[2] * vz;
+				const double ny = M[3] * vx + M[4] * vy + M[5] * vz;
+				const double nz = M[6] * vx + M[7] * vy + M[8] * vz;
+				vx = nx; vy = ny; vz = nz;
 			}
-
-			Matrix1D<RFLOAT> offsetp(3);
-			if (Acom != NULL)
-				offsetp = *Acom;
-			else
-				offsetp.initZeros();
-
 
 			// Don't include cylinders with zero length, as chimera will complain about that....
-			if (ABS((R - Rp) * XX(v)) > 0.01 ||
-					ABS((R - Rp) * YY(v)) > 0.01 ||
-					ABS((R - Rp) * ZZ(v)) > 0.01)
+			if (ABS(((double)R - Rp) * vx) > 0.01 ||
+				ABS(((double)R - Rp) * vy) > 0.01 ||
+				ABS(((double)R - Rp) * vz) > 0.01)
 			{
-				// The width of the cylinders will be determined by the sampling:
-				//fh_bild << ".color " << colscale << " 0 " << 1. - colscale << std::endl;
-				//fh_bild << ".cylinder "
-				//		<< R  * XX(v) + offset + XX(offsetp) << " "
-				//		<< R  * YY(v) + offset + YY(offsetp) << " "
-				//		<< R  * ZZ(v) + offset + ZZ(offsetp) << " "
-				//		<< Rp * XX(v) + offset + XX(offsetp) << " "
-				//		<< Rp * YY(v) + offset + YY(offsetp) << " "
-				//		<< Rp * ZZ(v) + offset + ZZ(offsetp) << " "
-				//		<< width
-				//		<<"\n";
-                dataBlockStream << ".color " << colscale << " 0 " << 1. - colscale << "\n";
-                dataBlockStream << ".cylinder "
-                        << R  * XX(v) + offset + XX(offsetp) << " "
-                        << R  * YY(v) + offset + YY(offsetp) << " "
-                        << R  * ZZ(v) + offset + ZZ(offsetp) << " "
-                        << Rp * XX(v) + offset + XX(offsetp) << " "
-                        << Rp * YY(v) + offset + YY(offsetp) << " "
-                        << Rp * ZZ(v) + offset + ZZ(offsetp) << " "
-                        << width
-                        <<"\n";
+				const int n = snprintf(line_buf, sizeof(line_buf),
+					".color %.6g 0 %.6g\n.cylinder %.6g %.6g %.6g %.6g %.6g %.6g %.6g\n",
+					(double)colscale, 1.0 - (double)colscale,
+					(double)R * vx + (double)offset + ox,
+					(double)R * vy + (double)offset + oy,
+					(double)R * vz + (double)offset + oz,
+					Rp * vx + (double)offset + ox,
+					Rp * vy + (double)offset + oy,
+					Rp * vz + (double)offset + oz,
+					width);
+				if (n > 0)
+					out_buf.append(line_buf, (size_t)std::min<int>(n, (int)sizeof(line_buf) - 1));
+
+				if (out_buf.size() >= flush_thresh)
+				{
+					fh_bild.write(out_buf.data(), (std::streamsize)out_buf.size());
+					out_buf.clear();
+				}
 			}
-
-            if ((iang+1)%100000 == 0)
-            {
-                fh_bild << dataBlockStream.str();
-                dataBlockStream.str("");
-                dataBlockStream.clear();
-            }
-
      	}
-
     }
 
-
-    fh_bild << dataBlockStream.str();
+    if (!out_buf.empty())
+        fh_bild.write(out_buf.data(), (std::streamsize)out_buf.size());
 
     // Close and write file to disc
     fh_bild.close();

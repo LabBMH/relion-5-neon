@@ -49,10 +49,15 @@
 #ifndef IMAGE_H
 #define IMAGE_H
 
+#include <algorithm>
 #include <cstdint>
 #include <typeinfo>
+#include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <tiffio.h>
@@ -208,6 +213,18 @@ public:
 	FileName  ext_name; // Filename extension
 	bool	  exist;    // Shows if the file exists
 	bool	  isTiff;   // Shows if this is a TIFF file
+	bool	  vbuf_set; // Tracks whether setvbuf has already been called on fimg
+
+	// Exact extension precedence matching Image::_write() so MRC/MRCS/MAP writes
+	// defer setvbuf to _write() where the payload size is known (avoiding C11 double-setvbuf UB
+	// and eliminating 4 MiB mmap/munmap churn on small per-micrograph MRC files).
+	static bool isMrcWriteExt(const FileName &ext)
+	{
+		if (ext.contains("spi") || ext.contains("xmp") ||
+		    ext.contains("stk") || ext.contains("vol"))
+			return false;
+		return ext.contains("mrcs") || ext.contains("mrc") || ext.contains("map");
+	}
 
 	/** Empty constructor
 	 */
@@ -219,6 +236,7 @@ public:
 		ext_name="";
 		exist=false;
 		isTiff=false;
+		vbuf_set=false;
 	}
 
 	/** Destructor: closes file (if it still open)
@@ -336,13 +354,20 @@ public:
 					{
 						//disabling buffered IO for mrcs stacks to improve random IO behavior
 						setvbuf(fimg, NULL, _IONBF, 0);
+						vbuf_set = true;
 					}
 					else
 					{
 						//set custom buffer size
 						setvbuf(fimg, NULL, _IOFBF, bufferSize);
+						vbuf_set = true;
 					}
 				}
+			}
+			else if (mode != WRITE_READONLY && !isMrcWriteExt(ext_name))
+			{
+				setvbuf(fimg, NULL, _IOFBF, 256 * 1024);
+				vbuf_set = true;
 			}
 		}
 
@@ -360,6 +385,7 @@ public:
 	{
 		ext_name="";
 		exist=false;
+		vbuf_set=false;
 
 		// Check whether the file was closed already
 		if (fimg == NULL && fhed == NULL && ftiff == NULL)
@@ -690,6 +716,12 @@ public:
 				else
 				{
 					float *ptr = (float *)page;
+					const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) if(use_omp)
 					for(size_t i = 0; i < pageSize; i++)
 						ptrDest[i] = (T)ptr[i];
 				}
@@ -704,6 +736,12 @@ public:
 				else
 				{
 					RFLOAT *ptr = (RFLOAT *)page;
+					const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) if(use_omp)
 					for(size_t i = 0; i < pageSize; i++)
 						ptrDest[i] = (T)ptr[i];
 				}
@@ -712,6 +750,12 @@ public:
 		case Float16:
 			{
 				float16 *ptr = (float16 *)page;
+				const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
 				for(size_t i = 0; i < pageSize; i++)
 					ptrDest[i] = (T)half2float(ptr[i]);
 				break;
@@ -757,6 +801,12 @@ public:
 				else
 				{
 					float *ptr = (float *)page;
+					const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) if(use_omp)
 					for (size_t i = 0; i < pageSize; i++)
 						ptr[i] = (float)srcPtr[i];
 				}
@@ -771,6 +821,12 @@ public:
 				else
 				{
 					RFLOAT *ptr = (RFLOAT *)page;
+					const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) if(use_omp)
 					for (size_t i = 0; i < pageSize; i++)
 						ptr[i] = (RFLOAT)srcPtr[i];
 				}
@@ -779,6 +835,12 @@ public:
 		case Float16:
 			{
 				float16 *ptr = (float16 *)page;
+				const bool use_omp = (pageSize >= 262144)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
 				for (size_t i = 0; i < pageSize; i++)
 					ptr[i] = float2half((float)srcPtr[i]);
 				break;
@@ -978,7 +1040,7 @@ public:
 		if ( !dont_seek && dataflag < 1 )
 			return 0;
 
-		size_t myoffset, readsize, readsize_n, pagemax = 1073741824; // 1 GB
+		size_t myoffset, readsize, readsize_n, pagemax = (16ULL << 20); // 16 MiB striped read staging (saves ~500 MiB RAM on 512^3)
 		size_t datatypesize; // bytes
 		size_t pagesize; // bytes
 		if (datatype == UHalf)
@@ -1034,8 +1096,6 @@ public:
 			if ( select_img < 0 )
 				select_img = 0;
 
-			char* page = NULL;
-
 			// Allocate memory for image data (Assume xdim, ydim, zdim and ndim are already set
 			// if memory already allocated use it (no resize allowed)
 			data.coreAllocateReuse();
@@ -1049,10 +1109,9 @@ public:
 			printf("DEBUG: myoffset = %d select_img= %d \n", myoffset, select_img);
 #endif
 
-			if (pagesize > pagemax)
-				page = (char *) askMemory(pagemax*sizeof(char));
-			else
-				page = (char *) askMemory(pagesize*sizeof(char));
+			const size_t alloc_bytes = (pagesize > pagemax) ? pagemax : pagesize;
+			std::vector<char> page_buf(alloc_bytes);
+			char *page = alloc_bytes > 0 ? page_buf.data() : NULL;
 
 			// Because we requested XYSIZE to be even for UHalf, this is always safe.
 			int error_fseek;
@@ -1102,10 +1161,6 @@ public:
 						return -1;
 				}
 			}
-			//if ( pad > 0 )
-			//	  freeMemory(padpage, pad*sizeof(char));
-			if ( page != NULL )
-				freeMemory(page, pagesize*sizeof(char));
 
 #ifdef DEBUG
 
@@ -1558,6 +1613,24 @@ private:
 						 + " opened in read-only mode. Cannot write.");
 		}
 
+		auto configureMrcWriteBuffer = [&]()
+		{
+			if (!hFile.vbuf_set && hFile.fimg != NULL)
+			{
+				size_t n_imgs_write = (size_t)Ndim;
+				if (mode == WRITE_APPEND || mode == WRITE_REPLACE || select_img != -1)
+					n_imgs_write = 1;
+				size_t elem_sz = 4;
+				if (datatype == SChar || datatype == UChar) elem_sz = 1;
+				else if (datatype == SShort || datatype == UShort || datatype == Float16) elem_sz = 2;
+				else if (datatype == Double) elem_sz = 8;
+				const size_t payload_bytes = n_imgs_write * (size_t)Xdim * (size_t)Ydim * (size_t)Zdim * elem_sz;
+				const size_t buf_sz = std::min<size_t>(4ULL << 20, std::max<size_t>(64ULL << 10, payload_bytes + 4096ULL));
+				setvbuf(hFile.fimg, NULL, _IOFBF, buf_sz);
+				hFile.vbuf_set = true;
+			}
+		};
+
 		/*
 		 * SELECT FORMAT
 		 */
@@ -1565,9 +1638,15 @@ private:
 		   ext_name.contains("stk") || ext_name.contains("vol"))
 			err = writeSPIDER(select_img, isStack, mode, datatype);
 		else if (ext_name.contains("mrcs"))
+		{
+			configureMrcWriteBuffer();
 			writeMRC(select_img, true, mode, datatype);
+		}
 		else if (ext_name.contains("mrc") || ext_name.contains("map"))
+		{
+			configureMrcWriteBuffer();
 			writeMRC(select_img, false, mode, datatype);
+		}
 		else if (ext_name.contains("img") || ext_name.contains("hed"))
 			writeIMAGIC(select_img, mode);
 		else
@@ -1724,7 +1803,7 @@ class CompressedMRCReader
 	~CompressedMRCReader()
 	{
 		if (pipe != NULL)
-			fclose(pipe);
+			pclose(pipe);
 	}
 
 	CompressedMRCReader(const CompressedMRCReader&) = delete;

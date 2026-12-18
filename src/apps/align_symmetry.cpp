@@ -18,6 +18,14 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <src/projector.h>
 #include <src/fftw.h>
 #include <src/args.h>
@@ -38,7 +46,7 @@ public:
 
 	FileName fn_in, fn_out, fn_sym;
 	RFLOAT angpix, maxres, search_step;
-	int nr_uniform, padding_factor, interpolator, r_min_nn, boxsize, search_range;
+	int nr_uniform, padding_factor, interpolator, r_min_nn, boxsize, search_range, nr_threads;
 	bool keep_centre, only_rot, do_apply_sym, do_select_size, do_select_resol;
 	// I/O Parser
 	IOParser parser;
@@ -70,6 +78,9 @@ public:
 		search_step = textToFloat(parser.getOption("--local_search_step", "Local search step (in degrees)", "2"));
 		padding_factor = textToInteger(parser.getOption("--pad", "Padding factor", "2"));
 		do_apply_sym = parser.checkOption("--apply_sym", "Also apply the symmetry to the map");
+		nr_threads = textToInteger(parser.getOption("--j", "Number of threads to run in parallel", "1"));
+		if (nr_threads < 1)
+			nr_threads = 1;
 
 		if (parser.checkOption("--NN", "Use nearest-neighbour instead of linear interpolation"))
 			interpolator = NEAREST_NEIGHBOUR;
@@ -84,55 +95,154 @@ public:
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
 
-	int search(MetaDataTable &MDang, Projector &projector, double &best_diff2)
+	int search(MetaDataTable &MDang, Projector &projector, const SymList &SL, double &best_diff2)
 	{
-		init_progress_bar(MDang.numberOfObjects());
+		const long int n_obj = MDang.numberOfObjects();
+		init_progress_bar(n_obj);
 		long int best_at = 0;
 		best_diff2 = 1E99;
-		RFLOAT rot, tilt, psi;
 
-		// TODO: parallelise?
-		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDang)
+		if (n_obj <= 0)
 		{
-			MDang.getValue(EMDL_ORIENT_ROT, rot);
-			MDang.getValue(EMDL_ORIENT_TILT, tilt);
-			MDang.getValue(EMDL_ORIENT_PSI, psi);
+			progress_bar(0);
+			return 0;
+		}
 
-			Euler_rotation3DMatrix(rot, tilt, psi, A3D);
-			F2D.initZeros();
-			projector.get2DFourierTransform(F2D, A3D);
+		std::vector<RFLOAT> rots(n_obj), tilts(n_obj), psis(n_obj);
+		for (long int idx = 0; idx < n_obj; idx++)
+		{
+			MDang.getValue(EMDL_ORIENT_ROT, rots[idx], idx);
+			MDang.getValue(EMDL_ORIENT_TILT, tilts[idx], idx);
+			MDang.getValue(EMDL_ORIENT_PSI, psis[idx], idx);
+		}
 
-			transformer.inverseFourierTransform();
-			CenterFFT(rotated, false);
-			symmetrised = rotated;
-			symmetriseMap(symmetrised, fn_sym);
+		std::vector<double> diff2_all(n_obj, 1E99);
+		std::atomic<long int> done_count(0);
 
-			// non-weighted real-space squared difference
-			double diff2 = 0;
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(rotated)
+		const bool do_parallel = (nr_threads > 1 && n_obj > 1);
+		struct FftwSingleThreadGuard
+		{
+			int saved_threads;
+			bool changed;
+			explicit FftwSingleThreadGuard(bool enable)
+				: saved_threads(FourierTransformer::getFftwPlanThreads()), changed(false)
 			{
-				diff2 += (DIRECT_MULTIDIM_ELEM(rotated, n) - DIRECT_MULTIDIM_ELEM(symmetrised, n)) *
-				         (DIRECT_MULTIDIM_ELEM(rotated, n) - DIRECT_MULTIDIM_ELEM(symmetrised, n));
+				if (enable && saved_threads > 1)
+				{
+					FourierTransformer::setFftwPlanThreads(1);
+					changed = true;
+				}
 			}
-			if (best_diff2 > diff2)
+			~FftwSingleThreadGuard()
+			{
+				if (changed)
+					FourierTransformer::setFftwPlanThreads(saved_threads);
+			}
+		} fftw_guard(do_parallel);
+
+		std::atomic<bool> failed(false);
+		std::exception_ptr first_exc = nullptr;
+
+		#pragma omp parallel num_threads(nr_threads) if(do_parallel)
+		{
+			Matrix2D<RFLOAT> thr_A3D;
+			MultidimArray<RFLOAT> thr_rotated, thr_symmetrised;
+			MultidimArray<Complex> thr_F2D;
+			FourierTransformer thr_transformer;
+			bool thr_ok = false;
+
+			try
+			{
+				thr_rotated.reshape(rotated);
+				thr_symmetrised.reshape(rotated);
+				thr_transformer.setReal(thr_rotated);
+				thr_transformer.getFourierAlias(thr_F2D);
+				thr_ok = true;
+			}
+			catch (...)
+			{
+				failed.store(true, std::memory_order_relaxed);
+				#pragma omp critical(align_symmetry_exc)
+				{
+					if (!first_exc)
+						first_exc = std::current_exception();
+				}
+			}
+
+			#pragma omp for schedule(dynamic, 1)
+			for (long int idx = 0; idx < n_obj; idx++)
+			{
+				if (!thr_ok || failed.load(std::memory_order_relaxed))
+					continue;
+				try
+				{
+					Euler_rotation3DMatrix(rots[idx], tilts[idx], psis[idx], thr_A3D);
+					thr_F2D.initZeros();
+					projector.get2DFourierTransform(thr_F2D, thr_A3D);
+
+					thr_transformer.inverseFourierTransform();
+					CenterFFT(thr_rotated, false);
+					thr_symmetrised = thr_rotated;
+					symmetriseMap(thr_symmetrised, SL);
+
+					// non-weighted real-space squared difference
+					double diff2 = 0.;
+					const RFLOAT *rot_p = MULTIDIM_ARRAY(thr_rotated);
+					const RFLOAT *sym_p = MULTIDIM_ARRAY(thr_symmetrised);
+					const long int nsz = NZYXSIZE(thr_rotated);
+					for (long int n = 0; n < nsz; n++)
+					{
+						const RFLOAT d = rot_p[n] - sym_p[n];
+						diff2 += d * d;
+					}
+					diff2_all[idx] = diff2;
+
+					const long int finished = done_count.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (finished % 30 == 0)
+					{
+						#pragma omp critical(align_symmetry_progress)
+						{
+							progress_bar(finished);
+						}
+					}
+				}
+				catch (...)
+				{
+					failed.store(true, std::memory_order_relaxed);
+					#pragma omp critical(align_symmetry_exc)
+					{
+						if (!first_exc)
+							first_exc = std::current_exception();
+					}
+				}
+			}
+		} // end parallel search
+
+		if (first_exc)
+			std::rethrow_exception(first_exc);
+
+		// Deterministic sequential reduction minimizing diff2 (exact first-minimum tie-breaking)
+		for (long int idx = 0; idx < n_obj; idx++)
+		{
+			const double diff2 = diff2_all[idx];
+			if (diff2 < best_diff2)
 			{
 				best_diff2 = diff2;
-				best_at = current_object;
+				best_at = idx;
 			}
-
-			if (current_object % 30 == 0) progress_bar(current_object);
 #ifdef DEBUG
-			std::cout << rot << " " << tilt << " " << psi << " " << diff2 << std::endl;
+			std::cout << rots[idx] << " " << tilts[idx] << " " << psis[idx] << " " << diff2 << std::endl;
 #endif
-		} // end search
+		}
 
-		progress_bar(MDang.numberOfObjects());
+		progress_bar(n_obj);
 
 		return best_at;
 	}
 
 	void project()
 	{
+		relionInitCpuThreading(nr_threads);
 
 		// When providing a model.star file, in C1 one cannot select class based on best diff2
 		if (fn_in.contains("model.star") && (fn_sym == "C1" || fn_sym == "c1"))
@@ -182,6 +292,19 @@ public:
 			fn_ins.push_back(fn_in);
 
 		}
+
+		// Pre-parse symmetry group ONCE before any OpenMP loops (read_sym_file uses non-reentrant strtok)
+		SymList SL;
+		if (!(fn_sym == "C1" || fn_sym == "c1"))
+		{
+			SL.read_sym_file(fn_sym);
+		}
+
+		// User Decision 2: fix upstream psi step bug (psi + k * search_step) by default;
+		// honor RELION_STOCK_PARITY=1 for exact stock A/B comparison (psi + k * search_range).
+		const char *stock_parity_env = std::getenv("RELION_STOCK_PARITY");
+		const bool use_stock_psi_formula = (stock_parity_env != NULL && std::strcmp(stock_parity_env, "1") == 0);
+		const RFLOAT psi_step = use_stock_psi_formula ? (RFLOAT)search_range : search_step;
 
 		double best_best_diff2 = 1.E99;
 		int best_imap = -1;
@@ -272,13 +395,13 @@ public:
 				// Set up the projector
 				int data_dim = 3;
 				Projector projector(boxsize, interpolator, padding_factor, r_min_nn, data_dim);
-				projector.computeFourierTransformMap(vol_work(), dummy, 2* r_max);
+				projector.computeFourierTransformMap(vol_work(), dummy, 2 * r_max, nr_threads);
 
 				// Global search
 				std::cout << " Searching globally ..." << std::endl;
 				double best_diff2;
 				int best_at;
-				best_at = search(MDang, projector, best_diff2);
+				best_at = search(MDang, projector, SL, best_diff2);
 
 				MDang.getValue(EMDL_ORIENT_ROT, rot, best_at);
 				MDang.getValue(EMDL_ORIENT_TILT, tilt, best_at);
@@ -302,11 +425,11 @@ public:
 							MDang.addObject();
 							MDang.setValue(EMDL_ORIENT_ROT, rot + i * search_step);
 							MDang.setValue(EMDL_ORIENT_TILT, tilt + j * search_step);
-							MDang.setValue(EMDL_ORIENT_PSI, psi + k * search_range);
+							MDang.setValue(EMDL_ORIENT_PSI, psi + k * psi_step);
 						}
 					}
 				}
-				best_at = search(MDang, projector, best_diff2);
+				best_at = search(MDang, projector, SL, best_diff2);
 
 				MDang.getValue(EMDL_ORIENT_ROT, rot, best_at);
 				MDang.getValue(EMDL_ORIENT_TILT, tilt, best_at);
@@ -321,7 +444,7 @@ public:
 					Image<RFLOAT> vol_out;
 					FourierTransformer final_transformer;
 
-					full_projector.computeFourierTransformMap(vol_in(), dummy, 2 * orig_size);
+					full_projector.computeFourierTransformMap(vol_in(), dummy, 2 * orig_size, nr_threads);
 					Euler_rotation3DMatrix(rot, tilt, psi, A3D);
 					F2D.initZeros(orig_size, orig_size, orig_size / 2 + 1);
 					vol_out().reshape(vol_in());
@@ -330,7 +453,7 @@ public:
 					transformer.inverseFourierTransform(F2D, vol_out());
 					CenterFFT(vol_out(), false);
 
-					if (do_apply_sym) symmetriseMap(vol_out(), fn_sym);
+					if (do_apply_sym) symmetriseMap(vol_out(), SL);
 
 					vol_out.setSamplingRateInHeader(angpix);
 					vol_out.write(fn_out);

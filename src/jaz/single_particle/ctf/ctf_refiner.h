@@ -36,6 +36,7 @@ class CtfRefiner
 	public:
 
 		CtfRefiner();
+		virtual ~CtfRefiner() {}
 
 
 		void read(int argc, char **argv);
@@ -67,12 +68,25 @@ class CtfRefiner
 		// Allow continuation of crashed jobs
 		bool only_do_unfinished;
 
+		// Disk-backed checkpoint mode (false = default RAM mode; true if --write_temp_files or --only_do_unfinished)
+		bool write_temp_files;
+
 		// Whether to estimate defoci, B-factors, antisymmetric aberrations (incl. beam tilt),
 		// symmetric aberrations and anisotropic magnification, respectively
 		bool do_defocus_fit, do_bfac_fit, do_tilt_fit, do_aberr_fit, do_mag_fit, do_ctf_padding;
 
 		bool debug,     // write out debugging info
 		     diag;      // write out diagnostic info
+
+		// Strictly opt-in GPU acceleration (--gpu) and optional local scratch directory (--scratch_dir)
+		bool do_gpu;
+		std::string gpu_ids;
+		std::string fn_scratch;
+		size_t min_free_gpu_bytes;
+		int gpu_dev_id;
+
+		// MPI rank/size (0/1 for non-MPI; populated by CtfRefinerMpi::read before init)
+		int mpi_rank, mpi_size;
 
 		long maxMG, minMG;
 
@@ -83,7 +97,13 @@ class CtfRefiner
 		MetaDataTable mdt0;
 		std::vector<MetaDataTable> allMdts, unfinishedMdts;
 
-		// Fit CTF parameters for all particles on a subset of the micrographs micrograph
+		// Abort hook (calls exit() in serial, MPI_Abort() in MPI)
+		virtual void abortJob();
+
+		// Fit CTF parameters for all particles on a list of micrograph indices
+		void processMicrographList(const std::vector<long>& mg_indices);
+
+		// Fit CTF parameters for all particles on a contiguous subset [g_start, g_end]
 		void processSubsetMicrographs(long g_start, long g_end);
 
 		// Combine all .stars and .eps files

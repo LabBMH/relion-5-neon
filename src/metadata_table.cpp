@@ -42,9 +42,295 @@
  *	e-mail address 'xmipp@cnb.csic.es'
  ***************************************************************************/
 
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <clocale>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <locale>
+#include <memory>
 #include <random>
+#include <sys/stat.h>
+#include <unordered_map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "src/metadata_table.h"
 #include "src/metadata_label.h"
+
+namespace
+{
+
+inline double parseDoubleToken(const char *p, size_t len)
+{
+	if (len == 0)
+		return 0.0;
+
+	const unsigned char c0 = static_cast<unsigned char>(p[0]);
+	const bool fast_cand = (c0 >= '0' && c0 <= '9') ||
+	                       (c0 == '-' && len > 1 &&
+	                        static_cast<unsigned char>(p[1]) >= '0' &&
+	                        static_cast<unsigned char>(p[1]) <= '9');
+	if (fast_cand)
+	{
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+		double v = 0.0;
+		std::from_chars_result res = std::from_chars(p, p + len, v);
+		if (res.ec == std::errc() && res.ptr == p + len && std::isfinite(v))
+			return v;
+#else
+		if (len < 63)
+		{
+			static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+			char tmp[64];
+			std::memcpy(tmp, p, len);
+			tmp[len] = '\0';
+			char *endp = nullptr;
+			errno = 0;
+			double v = strtod_l(tmp, &endp, c_loc);
+			if (errno == 0 && endp == tmp + len && std::isfinite(v))
+				return v;
+		}
+#endif
+	}
+
+	// Exact stock fallback for leading '+', leading '.', nan/inf (stock sets 0.0), overflow, etc.
+	std::istringstream iss(std::string(p, len));
+	iss.imbue(std::locale::classic());
+	double v = 0.0;
+	iss >> v;
+	return v;
+}
+
+inline long parseLongToken(const char *p, size_t len)
+{
+	if (len == 0)
+		return 0;
+
+	long v = 0;
+	std::from_chars_result res = std::from_chars(p, p + len, v);
+	if (res.ec == std::errc() && res.ptr == p + len)
+		return v;
+
+	std::istringstream iss(std::string(p, len));
+	iss.imbue(std::locale::classic());
+	v = 0;
+	iss >> v;
+	return v;
+}
+
+inline bool parseBoolToken(const char *p, size_t len)
+{
+	if (len == 1)
+	{
+		if (p[0] == '0') return false;
+		if (p[0] == '1') return true;
+	}
+	std::istringstream iss(std::string(p, len));
+	iss.imbue(std::locale::classic());
+	bool v = false;
+	iss >> v;
+	return v;
+}
+
+inline void parseIntVecToken(const char *p, size_t len, std::vector<int> &out)
+{
+	out.clear();
+	const char *cur = p;
+	const char *end = p + len;
+	while (cur < end)
+	{
+		while (cur < end && (*cur == '[' || *cur == ',' || *cur == ']'))
+			cur++;
+		if (cur >= end)
+			break;
+		const char *tok_start = cur;
+		while (cur < end && *cur != '[' && *cur != ',' && *cur != ']')
+			cur++;
+		int v = 0;
+		std::from_chars_result res = std::from_chars(tok_start, cur, v);
+		if (res.ec != std::errc() || res.ptr != cur)
+		{
+			std::istringstream iss(std::string(tok_start, static_cast<size_t>(cur - tok_start)));
+			iss.imbue(std::locale::classic());
+			v = 0;
+			iss >> v;
+		}
+		out.push_back(v);
+	}
+}
+
+inline void parseDoubleVecToken(const char *p, size_t len, std::vector<double> &out)
+{
+	out.clear();
+	const char *cur = p;
+	const char *end = p + len;
+	while (cur < end)
+	{
+		while (cur < end && (*cur == '[' || *cur == ',' || *cur == ']'))
+			cur++;
+		if (cur >= end)
+			break;
+		const char *tok_start = cur;
+		while (cur < end && *cur != '[' && *cur != ',' && *cur != ']')
+			cur++;
+		out.push_back(parseDoubleToken(tok_start, static_cast<size_t>(cur - tok_start)));
+	}
+}
+
+inline size_t chooseReadBufferSize(const std::string &path)
+{
+	constexpr size_t kMinBuf = 64ULL << 10;  // 64 KiB
+	constexpr size_t kMaxBuf = 4ULL << 20;   // 4 MiB
+	struct stat st;
+	if (::stat(path.c_str(), &st) == 0 && st.st_size > 0)
+	{
+		const size_t sz = static_cast<size_t>(st.st_size) + 4096ULL;
+		return std::max(kMinBuf, std::min(kMaxBuf, sz));
+	}
+	return 256ULL << 10;
+}
+
+inline uint64_t splitmix64(uint64_t x)
+{
+	x += 0x9e3779b97f4a7c15ULL;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+struct GridCellKey
+{
+	int64_t x, y, z;
+	bool operator==(const GridCellKey &o) const
+	{
+		return x == o.x && y == o.y && z == o.z;
+	}
+};
+
+struct GridCellKeyHash
+{
+	size_t operator()(const GridCellKey &k) const
+	{
+		uint64_t h = splitmix64(static_cast<uint64_t>(k.x));
+		h ^= splitmix64(static_cast<uint64_t>(k.y) + 0x9e3779b97f4a7c15ULL);
+		h ^= splitmix64(static_cast<uint64_t>(k.z) + 0xbf58476d1ce4e5b9ULL);
+		return static_cast<size_t>(h);
+	}
+};
+
+struct ExactDoubleTupleKey
+{
+	double x, y, z;
+	bool operator==(const ExactDoubleTupleKey &o) const
+	{
+		return x == o.x && y == o.y && z == o.z;
+	}
+};
+
+struct ExactDoubleTupleHash
+{
+	static inline uint64_t dblBits(double d)
+	{
+		if (d == 0.0) d = 0.0; // normalize -0.0 -> +0.0
+		uint64_t u = 0;
+		std::memcpy(&u, &d, sizeof(u));
+		return u;
+	}
+	size_t operator()(const ExactDoubleTupleKey &k) const
+	{
+		uint64_t h = splitmix64(dblBits(k.x));
+		h ^= splitmix64(dblBits(k.y) + 0x9e3779b97f4a7c15ULL);
+		h ^= splitmix64(dblBits(k.z) + 0xbf58476d1ce4e5b9ULL);
+		return static_cast<size_t>(h);
+	}
+};
+
+// Sparse-table Range Minimum Query (RMQ) over original MD2 indices.
+// O(N log N) build, O(1) query -> guarantees exact lowest-index first-match in O(1).
+class SparseTableMinLong
+{
+public:
+	void build(const std::vector<long> &vals)
+	{
+		const size_t n = vals.size();
+		lg_.assign(n + 1, 0);
+		for (size_t i = 2; i <= n; i++)
+			lg_[i] = lg_[i >> 1] + 1;
+		const size_t K = (n > 0) ? (static_cast<size_t>(lg_[n]) + 1) : 0;
+		st_.assign(K, std::vector<long>(n));
+		if (n == 0) return;
+		st_[0] = vals;
+		for (size_t k = 1; k < K; k++)
+		{
+			const size_t span = size_t(1) << (k - 1);
+			const size_t limit = n - (size_t(1) << k) + 1;
+			const std::vector<long> &prev = st_[k - 1];
+			std::vector<long> &cur = st_[k];
+			for (size_t i = 0; i < limit; i++)
+				cur[i] = std::min(prev[i], prev[i + span]);
+		}
+	}
+
+	inline long query(size_t l, size_t r_inclusive) const
+	{
+		const size_t len = r_inclusive - l + 1;
+		const int k = lg_[len];
+		return std::min(st_[k][l], st_[k][r_inclusive + 1 - (size_t(1) << k)]);
+	}
+
+private:
+	std::vector<int> lg_;
+	std::vector<std::vector<long>> st_;
+};
+
+} // namespace
+
+uint64_t MetaDataTable::nextSchemaId()
+{
+	static std::atomic<uint64_t> counter(1);
+	return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool MetaDataTable::hasSameStorageLayout(const MetaDataTable *other) const
+{
+	if (other == this) return true;
+	if (other == nullptr) return false;
+	if (cached_src_schema_id == other->schema_id && cached_my_schema_id == schema_id)
+		return cached_same_layout;
+
+	bool same = (doubleLabels == other->doubleLabels &&
+	             intLabels == other->intLabels &&
+	             boolLabels == other->boolLabels &&
+	             stringLabels == other->stringLabels &&
+	             intVectorLabels == other->intVectorLabels &&
+	             doubleVectorLabels == other->doubleVectorLabels &&
+	             unknownLabels == other->unknownLabels &&
+	             activeLabels == other->activeLabels &&
+	             unknownLabelNames == other->unknownLabelNames &&
+	             unknownLabelPosition2Offset == other->unknownLabelPosition2Offset);
+	if (same)
+	{
+		for (size_t i = 0; i < activeLabels.size(); i++)
+		{
+			const EMDLabel l = activeLabels[i];
+			if (l != EMDL_UNKNOWN_LABEL && label2offset[l] != other->label2offset[l])
+			{
+				same = false;
+				break;
+			}
+		}
+	}
+
+	cached_src_schema_id = other->schema_id;
+	cached_my_schema_id = schema_id;
+	cached_same_layout = same;
+	return same;
+}
 
 MetaDataTable::MetaDataTable()
 :	objects(0),
@@ -61,6 +347,10 @@ MetaDataTable::MetaDataTable()
 	name(""),
 	comment(""),
 	version(CURRENT_MDT_VERSION),
+	schema_id(nextSchemaId()),
+	cached_src_schema_id(0),
+	cached_my_schema_id(0),
+	cached_same_layout(false),
 	activeLabels(0)
 {
 }
@@ -82,6 +372,10 @@ MetaDataTable::MetaDataTable(const MetaDataTable &MD)
 	name(MD.name),
 	comment(MD.comment),
 	version(MD.version),
+	schema_id(nextSchemaId()),
+	cached_src_schema_id(0),
+	cached_my_schema_id(0),
+	cached_same_layout(false),
 	activeLabels(MD.activeLabels)
 {
 	for (size_t idx = 0; idx < MD.objects.size(); idx++)
@@ -114,6 +408,10 @@ MetaDataTable& MetaDataTable::operator = (const MetaDataTable &MD)
 		name = MD.name;
 		comment = MD.comment;
 		version = MD.version;
+		schema_id = nextSchemaId();
+		cached_src_schema_id = 0;
+		cached_my_schema_id = 0;
+		cached_same_layout = false;
 
 		activeLabels = MD.activeLabels;
 
@@ -167,12 +465,18 @@ void MetaDataTable::clear()
 	intLabels = 0;
 	boolLabels = 0;
 	stringLabels = 0;
+	intVectorLabels = 0;
+	doubleVectorLabels = 0;
 	unknownLabels = 0;
 
 	isList = false;
 	name = "";
 	comment = "";
 	version = CURRENT_MDT_VERSION;
+	schema_id = nextSchemaId();
+	cached_src_schema_id = 0;
+	cached_my_schema_id = 0;
+	cached_same_layout = false;
 
 	activeLabels.clear();
 }
@@ -431,76 +735,31 @@ bool MetaDataTable::setValueFromString(
 	{
 		return setValue(label, value, objectID);
 	}
-	else
+	else if (EMDL::isDouble(label))
 	{
-		std::istringstream i(value);
-
-		if (EMDL::isDouble(label))
-		{
-			double v;
-			i >> v;
-			return setValue(label, v, objectID);
-		}
-		else if (EMDL::isInt(label))
-		{
-			long v;
-			i >> v;
-			return setValue(label, v, objectID);
-		}
-		else if (EMDL::isBool(label))
-		{
-			bool v;
-			i >> v;
-			return setValue(label, v, objectID);
-		}
-		else if (EMDL::isIntVector(label))
-		{
-			std::vector<int> v;
-			v.reserve(32);
-
-			char* temp = new char[value.size()+1];
-			strcpy(temp, value.c_str());
-
-			char* token;
-			char* rest = temp;
-
-			while ((token = strtok_r(rest, "[,]", &rest)) != 0)
-			{
-				int d;
-				std::stringstream sts(token);
-				sts >> d;
-
-				v.push_back(d);
-			}
-
-			delete[] temp;
-
-			return setValue(label, v, objectID);
-		}
-		else if (EMDL::isDoubleVector(label))
-		{
-			std::vector<double> v;
-			v.reserve(32);
-
-			char* temp = new char[value.size()+1];
-			strcpy(temp, value.c_str());
-
-			char* token;
-			char* rest = temp;
-
-			while ((token = strtok_r(rest, "[,]", &rest)) != 0)
-			{
-				double d;
-				std::stringstream sts(token);
-				sts >> d;
-
-				v.push_back(d);
-			}
-
-			delete[] temp;
-
-			return setValue(label, v, objectID);
-		}
+		return setValue(label, parseDoubleToken(value.data(), value.size()), objectID);
+	}
+	else if (EMDL::isInt(label))
+	{
+		return setValue(label, parseLongToken(value.data(), value.size()), objectID);
+	}
+	else if (EMDL::isBool(label))
+	{
+		return setValue(label, parseBoolToken(value.data(), value.size()), objectID);
+	}
+	else if (EMDL::isIntVector(label))
+	{
+		std::vector<int> v;
+		v.reserve(32);
+		parseIntVecToken(value.data(), value.size(), v);
+		return setValue(label, v, objectID);
+	}
+	else if (EMDL::isDoubleVector(label))
+	{
+		std::vector<double> v;
+		v.reserve(32);
+		parseDoubleVecToken(value.data(), value.size(), v);
+		return setValue(label, v, objectID);
 	}
 
 	REPORT_ERROR("Logic error: should not happen");
@@ -695,10 +954,16 @@ bool MetaDataTable::labelExists(EMDLabel name) const
 
 bool MetaDataTable::containsLabel(const EMDLabel label, std::string unknownLabel) const
 {
-	for (int i = 0; i < activeLabels.size(); i++)
+	if (label != EMDL_UNKNOWN_LABEL)
 	{
-		if (activeLabels[i] == label &&
-		    (label != EMDL_UNKNOWN_LABEL || getUnknownLabelNameAt(i) == unknownLabel))
+		if (label < 0 || label >= EMDL_LAST_LABEL)
+			return false;
+		return (label2offset[label] >= 0);
+	}
+
+	for (size_t i = 0; i < activeLabels.size(); i++)
+	{
+		if (activeLabels[i] == EMDL_UNKNOWN_LABEL && getUnknownLabelNameAt(i) == unknownLabel)
 			return true;
 	}
 
@@ -712,6 +977,7 @@ std::vector<EMDLabel> MetaDataTable::getActiveLabels() const
 
 void MetaDataTable::deactivateLabel(EMDLabel label, std::string unknownLabel)
 {
+	bool modified = false;
 	for (int i = 0; i < activeLabels.size(); i++)
 	{
 		if (activeLabels[i] == label &&
@@ -722,7 +988,15 @@ void MetaDataTable::deactivateLabel(EMDLabel label, std::string unknownLabel)
 
 			if (label != EMDL_UNKNOWN_LABEL)
 				label2offset[label] = -1;
+			modified = true;
 		}
+	}
+	if (modified)
+	{
+		schema_id = nextSchemaId();
+		cached_src_schema_id = 0;
+		cached_my_schema_id = 0;
+		cached_same_layout = false;
 	}
 }
 
@@ -820,6 +1094,10 @@ void MetaDataTable::addLabel(EMDLabel label, std::string unknownLabel)
 		unknownLabelPosition2Offset.push_back(EMDL::isUnknown(label) ? id : -1);
 
 		label2offset[label] = id;
+		schema_id = nextSchemaId();
+		cached_src_schema_id = 0;
+		cached_my_schema_id = 0;
+		cached_same_layout = false;
 	}
 }
 
@@ -856,14 +1134,32 @@ void MetaDataTable::append(const MetaDataTable& mdt)
 			REPORT_ERROR("ERROR in appending metadata tables with not the same columns!");
 	}
 
-	// Now append
-	objects.reserve(objects.size() + mdt.numberOfObjects());
-	for (long i = 0; i < mdt.objects.size(); i++)
+	// Now append (use geometric capacity growth so repeated per-micrograph appends are O(N), not O(M*N))
+	const size_t needed = objects.size() + (size_t)mdt.numberOfObjects();
+	if (needed > objects.capacity())
 	{
-		objects.push_back(new MetaDataContainer(
-			this, doubleLabels, intLabels, boolLabels, stringLabels, intVectorLabels, doubleVectorLabels, unknownLabels));
+		const size_t grown = objects.capacity() * 2;
+		objects.reserve(needed > grown ? needed : grown);
+	}
+	const bool fast_same_layout = hasSameStorageLayout(&mdt);
+	if (fast_same_layout)
+	{
+		for (size_t i = 0; i < mdt.objects.size(); i++)
+		{
+			MetaDataContainer *copy = new MetaDataContainer(*(mdt.objects[i]));
+			copy->table = this;
+			objects.push_back(copy);
+		}
+	}
+	else
+	{
+		for (long i = 0; i < mdt.objects.size(); i++)
+		{
+			objects.push_back(new MetaDataContainer(
+				this, doubleLabels, intLabels, boolLabels, stringLabels, intVectorLabels, doubleVectorLabels, unknownLabels));
 
-		setObjectUnsafe(mdt.getObject(i), objects.size() - 1);
+			setObjectUnsafe(mdt.getObject(i), objects.size() - 1);
+		}
 	}
 
 	// reset pointer to the beginning of the table
@@ -885,6 +1181,21 @@ void MetaDataTable::setObject(MetaDataContainer* data, long objectID)
 	if (objectID < 0) objectID = current_objectID;
 
 	checkObjectID(objectID,  "MetaDataTable::setObject");
+	if (hasSameStorageLayout(data->table))
+	{
+		MetaDataContainer *obj = objects[objectID];
+		if (obj != data)
+		{
+			obj->doubles = data->doubles;
+			obj->ints = data->ints;
+			obj->bools = data->bools;
+			obj->strings = data->strings;
+			obj->intVectors = data->intVectors;
+			obj->doubleVectors = data->doubleVectors;
+			obj->unknowns = data->unknowns;
+		}
+		return;
+	}
 	addMissingLabels(data->table);
 
 	setObjectUnsafe(data, objectID);
@@ -977,6 +1288,15 @@ void MetaDataTable::addObject()
 
 void MetaDataTable::addObject(MetaDataContainer* data)
 {
+	if (hasSameStorageLayout(data->table))
+	{
+		MetaDataContainer *copy = new MetaDataContainer(*data);
+		copy->table = this;
+		objects.push_back(copy);
+		current_objectID = objects.size() - 1;
+		return;
+	}
+
 	objects.push_back(new MetaDataContainer(
 		this, doubleLabels, intLabels, boolLabels, stringLabels, intVectorLabels, doubleVectorLabels, unknownLabels));
 
@@ -1037,9 +1357,10 @@ long int MetaDataTable::readStarLoop(std::ifstream& in, bool do_only_count)
 {
 	setIsList(false);
 
-	//Read column labels
+	// Read column labels
 	int labelPosition = 0;
 	std::string line, token;
+	bool have_first_data_line = false;
 
 	// First read all the column labels
 	while (getline(in, line, '\n'))
@@ -1051,11 +1372,15 @@ long int MetaDataTable::readStarLoop(std::ifstream& in, bool do_only_count)
 
 		if (line[0] == '_') // label definition line
 		{
-			//Only take string from "_" until "#"
-			size_t pos0 = line.find("_");
-			size_t pos1 = line.find("#");
-
-			token = line.substr(pos0 + 1, pos1 - pos0 - 2);
+			// Only take string from "_" until "#" (or end of line if no "#N")
+			size_t pos0 = line.find('_');
+			size_t pos1 = line.find('#');
+			if (pos1 == std::string::npos)
+				token = line.substr(pos0 + 1);
+			else if (pos1 > pos0 + 1 && line[pos1 - 1] == ' ')
+				token = line.substr(pos0 + 1, pos1 - pos0 - 2);
+			else
+				token = line.substr(pos0 + 1, pos1 - pos0 - 1);
 
 			EMDLabel label = EMDL::str2Label(token);
 
@@ -1071,57 +1396,182 @@ long int MetaDataTable::readStarLoop(std::ifstream& in, bool do_only_count)
 		}
 		else // found first data line
 		{
+			have_first_data_line = true;
 			break;
 		}
 	}
 
-	// Then fill the table (dont read another line until the one from above has been handled)
+	if (!have_first_data_line)
+		return 0;
+
+	// Precompute column parsing plan once from the header
+	enum ReadColKind : uint8_t
+	{
+		RC_DOUBLE,
+		RC_INT,
+		RC_BOOL,
+		RC_STRING,
+		RC_INT_VEC,
+		RC_DOUBLE_VEC,
+		RC_UNKNOWN
+	};
+	struct ReadColPlan
+	{
+		ReadColKind kind;
+		long offset;
+	};
+
+	const int num_labels = static_cast<int>(activeLabels.size());
+	std::vector<ReadColPlan> plan;
+	plan.reserve(static_cast<size_t>(num_labels));
+	for (int c = 0; c < num_labels; c++)
+	{
+		const EMDLabel l = activeLabels[c];
+		if (l == EMDL_UNKNOWN_LABEL)
+			plan.push_back({RC_UNKNOWN, unknownLabelPosition2Offset[c]});
+		else if (EMDL::isDouble(l))
+			plan.push_back({RC_DOUBLE, label2offset[l]});
+		else if (EMDL::isInt(l))
+			plan.push_back({RC_INT, label2offset[l]});
+		else if (EMDL::isBool(l))
+			plan.push_back({RC_BOOL, label2offset[l]});
+		else if (EMDL::isString(l))
+			plan.push_back({RC_STRING, label2offset[l]});
+		else if (EMDL::isIntVector(l))
+			plan.push_back({RC_INT_VEC, label2offset[l]});
+		else if (EMDL::isDoubleVector(l))
+			plan.push_back({RC_DOUBLE_VEC, label2offset[l]});
+		else
+			REPORT_ERROR("MetaDataTable::readStarLoop: unexpected label type.");
+	}
+
+	auto assignToken = [](MetaDataContainer *obj, const ReadColPlan &cp, const char *p, size_t len)
+	{
+		switch (cp.kind)
+		{
+			case RC_DOUBLE:
+				obj->doubles[cp.offset] = parseDoubleToken(p, len);
+				break;
+			case RC_INT:
+				obj->ints[cp.offset] = parseLongToken(p, len);
+				break;
+			case RC_BOOL:
+				obj->bools[cp.offset] = parseBoolToken(p, len);
+				break;
+			case RC_STRING:
+				obj->strings[cp.offset].assign(p, len);
+				break;
+			case RC_INT_VEC:
+				parseIntVecToken(p, len, obj->intVectors[cp.offset]);
+				break;
+			case RC_DOUBLE_VEC:
+				parseDoubleVecToken(p, len, obj->doubleVectors[cp.offset]);
+				break;
+			case RC_UNKNOWN:
+				obj->unknowns[cp.offset].assign(p, len);
+				break;
+		}
+	};
+
+	if (!do_only_count && objects.empty())
+		objects.reserve(1024);
+
+	// Then fill the table (don't read another line until the one from above has been handled)
 	bool is_first = true;
 	long int nr_objects = 0;
-	const int num_labels = activeLabels.size();
+	std::string value_buf;
 
 	while (is_first || getline(in, line, '\n'))
 	{
 		is_first = false;
 
-		line = simplify(line);
-		// Stop at empty line
-		if (line[0] == '\0')
-			break;
-
-		nr_objects++;
-		if (!do_only_count)
+		// Fast path scan: if line has no quotes and no control chars other than '\t',
+		// direct pointer tokenization is 100% identical to simplify() + nextTokenInSTAR().
+		const char *data = line.data();
+		const size_t n = line.size();
+		bool needs_slow_norm = false;
+		bool has_non_ws = false;
+		for (size_t k = 0; k < n; k++)
 		{
-			// Add a new line to the table
-			addObject();
-
-			// Parse data values
-			int pos = 0;
-			std::string value;
-			labelPosition = 0;
-			while (nextTokenInSTAR(line, pos, value))
+			const unsigned char ch = static_cast<unsigned char>(data[k]);
+			if (ch == '\'' || ch == '"' || (ch < 0x20 && ch != '\t'))
 			{
-				if (labelPosition >= num_labels)
-				{
-					std::cerr << "Error in line: " << line << std::endl;
-					REPORT_ERROR("A line in the STAR file contains more columns than the number of labels.");
-				}
-				// Check whether this is an unknown label
-				if (activeLabels[labelPosition] == EMDL_UNKNOWN_LABEL)
-				{
-					setUnknownValue(labelPosition, value);
-				}
-				else
-				{
-					setValueFromString(activeLabels[labelPosition], value);
-				}
-				labelPosition++;
+				needs_slow_norm = true;
+				break;
 			}
-			if (labelPosition < num_labels && num_labels > 2)
+			if (ch != ' ' && ch != '\t')
+				has_non_ws = true;
+		}
+
+		if (!needs_slow_norm)
+		{
+			if (!has_non_ws)
+				break;
+
+			nr_objects++;
+			if (!do_only_count)
 			{
-				// For backward-compatibility for cases like "fn_mtf <empty>", don't die if num_labels == 2.
-				std::cerr << "Error in line: " << line << std::endl;
-				REPORT_ERROR("A line in the STAR file contains fewer columns than the number of labels. Expected = " + integerToString(num_labels) + " Found = " +  integerToString(labelPosition));
+				addObject();
+				MetaDataContainer *obj = objects[current_objectID];
+
+				size_t pos = 0;
+				labelPosition = 0;
+				while (pos < n)
+				{
+					while (pos < n && (data[pos] == ' ' || data[pos] == '\t'))
+						pos++;
+					if (pos >= n || data[pos] == '#')
+						break;
+					const size_t start = pos;
+					while (pos < n && data[pos] != ' ' && data[pos] != '\t')
+						pos++;
+					if (labelPosition >= num_labels)
+					{
+						std::cerr << "Error in line: " << simplify(line) << std::endl;
+						REPORT_ERROR("A line in the STAR file contains more columns than the number of labels.");
+					}
+					assignToken(obj, plan[labelPosition], data + start, pos - start);
+					labelPosition++;
+				}
+				if (labelPosition < num_labels && num_labels > 2)
+				{
+					// For backward-compatibility for cases like "fn_mtf <empty>", don't die if num_labels == 2.
+					std::cerr << "Error in line: " << simplify(line) << std::endl;
+					REPORT_ERROR("A line in the STAR file contains fewer columns than the number of labels. Expected = " + integerToString(num_labels) + " Found = " + integerToString(labelPosition));
+				}
+			}
+		}
+		else
+		{
+			// Exact stock normalization + quoted-string tokenization fallback
+			line = simplify(line);
+			if (line[0] == '\0')
+				break;
+
+			nr_objects++;
+			if (!do_only_count)
+			{
+				addObject();
+				MetaDataContainer *obj = objects[current_objectID];
+
+				int pos = 0;
+				labelPosition = 0;
+				while (nextTokenInSTAR(line, pos, value_buf))
+				{
+					if (labelPosition >= num_labels)
+					{
+						std::cerr << "Error in line: " << line << std::endl;
+						REPORT_ERROR("A line in the STAR file contains more columns than the number of labels.");
+					}
+					assignToken(obj, plan[labelPosition], value_buf.data(), value_buf.size());
+					labelPosition++;
+				}
+				if (labelPosition < num_labels && num_labels > 2)
+				{
+					// For backward-compatibility for cases like "fn_mtf <empty>", don't die if num_labels == 2.
+					std::cerr << "Error in line: " << line << std::endl;
+					REPORT_ERROR("A line in the STAR file contains fewer columns than the number of labels. Expected = " + integerToString(num_labels) + " Found = " + integerToString(labelPosition));
+				}
 			}
 		}
 	}
@@ -1270,7 +1720,11 @@ long int MetaDataTable::readStar(std::ifstream& in, const std::string &name, boo
 
 std::vector<MetaDataTable> MetaDataTable::readAll(const std::string &in, int expectedNumber, bool do_only_count)
 {
-	std::ifstream ifs(in);
+	const size_t buf_sz = chooseReadBufferSize(in);
+	std::unique_ptr<char[]> io_buf(new char[buf_sz]);
+	std::ifstream ifs;
+	ifs.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));
+	ifs.open(in, std::ios_base::in);
 	return readAll(ifs, expectedNumber, do_only_count);
 }
 
@@ -1346,7 +1800,11 @@ long int MetaDataTable::read(const FileName &filename, const std::string &name, 
 	// Check for an :star extension
 	FileName fn_read = filename.removeFileFormat();
 
-	std::ifstream in(fn_read.data(), std::ios_base::in);
+	const size_t buf_sz = chooseReadBufferSize(fn_read);
+	std::unique_ptr<char[]> io_buf(new char[buf_sz]);
+	std::ifstream in;
+	in.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));
+	in.open(fn_read.data(), std::ios_base::in);
 
 	if (in.fail())
 	{
@@ -1405,61 +1863,199 @@ void MetaDataTable::write(std::ostream& out) const
 			}
 		}
 
-		// Write actual data block
-        //SHWS 31jul2024: writing of large STAR files on our ceph file system was very slow.
-        //SHWS 31jul2024: writing big data blocks (10,000 lines) in one go is much, much faster
-        std::ostringstream dataBlockStream;
-		for (long int idx = 0; idx < objects.size(); idx++)
+		// Write actual data block using precomputed column plan & flat 4 MiB chunk buffer
+		enum ColKind { COL_DOUBLE, COL_INT, COL_BOOL, COL_STRING, COL_UNKNOWN, COL_OTHER, COL_COMMENT };
+		struct ColPlan
 		{
-			std::string entryComment = "";
-
-            for (long i = 0; i < activeLabels.size(); i++)
+			EMDLabel label;
+			ColKind kind;
+			long offset;
+		};
+		std::vector<ColPlan> plan;
+		plan.reserve(activeLabels.size());
+		long comment_offset = -1;
+		for (long i = 0; i < (long)activeLabels.size(); i++)
+		{
+			EMDLabel l = activeLabels[i];
+			if (l == EMDL_COMMENT)
 			{
-				EMDLabel l = activeLabels[i];
-
-				if (l == EMDL_UNKNOWN_LABEL)
-				{
-					std::string token, val;
-					long offset = unknownLabelPosition2Offset[i];
-					val = objects[idx]->unknowns[offset];
-					escapeStringForSTAR(val);
-					dataBlockStream << std::setw(10) << val << " ";
-                    //out.width(10);
-                    //out << val << " ";
-				}
-				else if (l != EMDL_COMMENT && l != EMDL_SORTED_IDX)
-				{
-					std::string val;
-					getValueToString(l, val, idx, true); // escape=true
-					dataBlockStream << std::setw(10) << val << " ";
-                    //out.width(10);
-                    //out << val << " ";
-				}
-				if (l == EMDL_COMMENT)
-				{
-					getValue(EMDL_COMMENT, entryComment, idx);
-				}
+				comment_offset = label2offset[l];
+				continue;
 			}
-			if (entryComment != std::string(""))
+			if (l == EMDL_SORTED_IDX)
+				continue;
+			if (l == EMDL_UNKNOWN_LABEL)
 			{
-				dataBlockStream << "# " << entryComment;
-                //out << "# " << entryComment;
+				plan.push_back({l, COL_UNKNOWN, unknownLabelPosition2Offset[i]});
 			}
-            dataBlockStream << "\n";
-			//out << "\n";
-
-            if ((idx+1)%100000 == 0)
-            {
-                out << dataBlockStream.str();
-                dataBlockStream.str("");
-                dataBlockStream.clear();
-            }
-
+			else if (EMDL::isDouble(l))
+			{
+				plan.push_back({l, COL_DOUBLE, label2offset[l]});
+			}
+			else if (EMDL::isInt(l))
+			{
+				plan.push_back({l, COL_INT, label2offset[l]});
+			}
+			else if (EMDL::isBool(l))
+			{
+				plan.push_back({l, COL_BOOL, label2offset[l]});
+			}
+			else if (EMDL::isString(l))
+			{
+				plan.push_back({l, COL_STRING, label2offset[l]});
+			}
+			else
+			{
+				plan.push_back({l, COL_OTHER, -1});
+			}
 		}
-		// Finish table with a white-line
-        dataBlockStream << " \n";
-        //out << " \n";
-        out << dataBlockStream.str();
+
+		auto formatRowRange = [&](long int row_begin, long int row_end, std::string &dst)
+		{
+			std::string tmp_str;
+			char num_buf[32];
+			auto appendPadded = [&](const char *s, size_t len)
+			{
+				if (len < 10)
+					dst.append(10 - len, ' ');
+				dst.append(s, len);
+				dst.push_back(' ');
+			};
+
+			for (long int idx = row_begin; idx < row_end; idx++)
+			{
+				const MetaDataContainer *obj = objects[idx];
+				for (size_t c = 0; c < plan.size(); c++)
+				{
+					const ColPlan &cp = plan[c];
+					switch (cp.kind)
+					{
+						case COL_DOUBLE:
+						{
+							const double v = obj->doubles[cp.offset];
+							int n;
+							if ((ABS(v) > 0. && ABS(v) < 0.001) || ABS(v) > 100000.)
+								n = snprintf(num_buf, 13, (v < 0.) ? "%12.5e" : "%12.6e", v);
+							else
+								n = snprintf(num_buf, 13, (v < 0.) ? "%12.5f" : "%12.6f", v);
+							const size_t len = (n > 0) ? (size_t)std::min(n, 12) : 0;
+							appendPadded(num_buf, len);
+							break;
+						}
+						case COL_INT:
+						{
+							const long v = obj->ints[cp.offset];
+							int n = snprintf(num_buf, 13, "%12ld", v);
+							const size_t len = (n > 0) ? (size_t)std::min(n, 12) : 0;
+							appendPadded(num_buf, len);
+							break;
+						}
+						case COL_BOOL:
+						{
+							const int v = obj->bools[cp.offset] ? 1 : 0;
+							int n = snprintf(num_buf, 13, "%12d", v);
+							const size_t len = (n > 0) ? (size_t)std::min(n, 12) : 0;
+							appendPadded(num_buf, len);
+							break;
+						}
+						case COL_STRING:
+						{
+							tmp_str = obj->strings[cp.offset];
+							escapeStringForSTAR(tmp_str);
+							appendPadded(tmp_str.data(), tmp_str.size());
+							break;
+						}
+						case COL_UNKNOWN:
+						{
+							tmp_str = obj->unknowns[cp.offset];
+							escapeStringForSTAR(tmp_str);
+							appendPadded(tmp_str.data(), tmp_str.size());
+							break;
+						}
+						case COL_OTHER:
+						{
+							tmp_str.clear();
+							getValueToString(cp.label, tmp_str, idx, true);
+							appendPadded(tmp_str.data(), tmp_str.size());
+							break;
+						}
+						default:
+							break;
+					}
+				}
+
+				if (comment_offset >= 0 && !obj->strings[comment_offset].empty())
+				{
+					dst.append("# ");
+					dst.append(obj->strings[comment_offset]);
+				}
+				dst.push_back('\n');
+			}
+		};
+
+		const long int n_rows = (long int)objects.size();
+		int par_threads = 1;
+#ifdef _OPENMP
+		if (n_rows >= 10000 && !omp_in_parallel())
+		{
+			par_threads = std::min(omp_get_max_threads(), 8);
+		}
+#endif
+
+		if (par_threads > 1)
+		{
+			// Bounded-wave parallel ASCII formatting: <= 8 threads * 8192 rows (~16 MiB transient RAM)
+			const long int chunk_rows = 8192;
+			const long int wave_rows = chunk_rows * par_threads;
+			std::vector<std::string> thr_bufs((size_t)par_threads);
+			const size_t est_chunk_bytes = std::max<size_t>(4096, (size_t)chunk_rows * std::max<size_t>(1, plan.size()) * 16);
+			for (int t = 0; t < par_threads; t++)
+				thr_bufs[t].reserve(est_chunk_bytes);
+
+			for (long int wave_start = 0; wave_start < n_rows; wave_start += wave_rows)
+			{
+				const long int wave_end = std::min(n_rows, wave_start + wave_rows);
+				const int active_chunks = (int)((wave_end - wave_start + chunk_rows - 1) / chunk_rows);
+
+				#pragma omp parallel for schedule(static, 1) num_threads(par_threads)
+				for (int c = 0; c < active_chunks; c++)
+				{
+					const long int r0 = wave_start + (long int)c * chunk_rows;
+					const long int r1 = std::min(wave_end, r0 + chunk_rows);
+					thr_bufs[c].clear();
+					formatRowRange(r0, r1, thr_bufs[c]);
+				}
+
+				for (int c = 0; c < active_chunks; c++)
+				{
+					if (!thr_bufs[c].empty())
+						out.write(thr_bufs[c].data(), (std::streamsize)thr_bufs[c].size());
+				}
+			}
+			// Finish table with a white-line
+			out.write(" \n", 2);
+		}
+		else
+		{
+			const size_t flush_thresh = (4ULL << 20);
+			std::string out_buf;
+			out_buf.reserve(std::min<size_t>(flush_thresh + 65536, std::max<size_t>(4096, objects.size() * plan.size() * 16)));
+
+			const long int batch_rows = 4096;
+			for (long int r0 = 0; r0 < n_rows; r0 += batch_rows)
+			{
+				const long int r1 = std::min(n_rows, r0 + batch_rows);
+				formatRowRange(r0, r1, out_buf);
+				if (out_buf.size() >= flush_thresh)
+				{
+					out.write(out_buf.data(), (std::streamsize)out_buf.size());
+					out_buf.clear();
+				}
+			}
+			// Finish table with a white-line
+			out_buf.append(" \n");
+			out.write(out_buf.data(), (std::streamsize)out_buf.size());
+		}
 
 	}
 	else // isList
@@ -1520,7 +2116,23 @@ void MetaDataTable::write(std::ostream& out) const
 
 void MetaDataTable::write(const FileName &fn_out) const
 {
+	constexpr size_t kMinBuf = 64ULL << 10; // 64 KiB
+	constexpr size_t kMaxBuf = 4ULL << 20;  // 4 MiB
+	const size_t n_obj = objects.size();
+	const size_t n_lbl = activeLabels.size();
+	size_t est_bytes = kMaxBuf;
+	if (n_obj == 0 || n_lbl == 0)
+	{
+		est_bytes = kMinBuf;
+	}
+	else if (n_obj <= kMaxBuf / 16ULL / n_lbl)
+	{
+		est_bytes = n_obj * n_lbl * 16ULL + 4096ULL;
+	}
+	const size_t buf_sz = std::max(kMinBuf, std::min(kMaxBuf, est_bytes));
+	std::unique_ptr<char[]> io_buf(new char[buf_sz]);
 	std::ofstream  fh;
+	fh.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));
 	FileName fn_tmp = fn_out + ".tmp";
 	fh.open((fn_tmp).c_str(), std::ios::out);
 	if (!fh)
@@ -1825,111 +2437,417 @@ void compareMetaDataTable(MetaDataTable &MD1, MetaDataTable &MD2,
 	MDboth.clear();
 	MDonly1.clear();
 	MDonly2.clear();
-    MDboth.setName(MD1.getName());
-    MDonly1.setName(MD1.getName());
-    MDonly2.setName(MD1.getName());
+	MDboth.setName(MD1.getName());
+	MDonly1.setName(MD1.getName());
+	MDonly2.setName(MD1.getName());
 
-	std::string mystr1, mystr2;
-	long int myint1, myint2;
-	double myd1, myd2, mydy1 = 0., mydy2 = 0., mydz1 = 0., mydz2 = 0.;
+	const long int N1 = static_cast<long int>(MD1.numberOfObjects());
+	const long int N2 = static_cast<long int>(MD2.numberOfObjects());
 
-	// loop over MD1
-	std::vector<long int> to_remove_from_only2;
-	for (long int current_object1 = MD1.firstObject();
-				  current_object1 != MetaDataTable::NO_MORE_OBJECTS && current_object1 != MetaDataTable::NO_OBJECTS_STORED;
-				  current_object1 = MD1.nextObject())
+	const bool is_str = EMDL::isString(label1);
+	const bool is_int = EMDL::isInt(label1);
+	const bool is_dbl = EMDL::isDouble(label1);
+	if (N1 > 0 && !is_str && !is_int && !is_dbl)
+		REPORT_ERROR("compareMetaDataTableEqualLabel ERROR: only implemented for strings, integers or doubles");
+
+	std::vector<uint8_t> removed2(static_cast<size_t>(N2), 0);
+
+	if (N1 == 0)
 	{
-		if (EMDL::isString(label1))
-			MD1.getValue(label1, mystr1);
-		else if (EMDL::isInt(label1))
-			MD1.getValue(label1, myint1);
-		else if (EMDL::isDouble(label1))
+		MDonly2.reserve(static_cast<size_t>(N2));
+		for (long int j = 0; j < N2; j++)
+			MDonly2.addObject(MD2.getObject(j));
+		return;
+	}
+	if (N2 == 0)
+	{
+		MDonly1.reserve(static_cast<size_t>(N1));
+		for (long int i = 0; i < N1; i++)
+			MDonly1.addObject(MD1.getObject(i));
+		return;
+	}
+
+	MDboth.reserve(static_cast<size_t>(std::min(N1, N2)));
+	MDonly1.reserve(static_cast<size_t>(N1));
+
+	if (is_str)
+	{
+		std::unordered_map<std::string, long int> first_idx;
+		first_idx.reserve(static_cast<size_t>(N2));
+		std::string s;
+		for (long int j = 0; j < N2; j++)
 		{
-			MD1.getValue(label1, myd1);
-			if (label2 != EMDL_UNDEFINED)
-				MD1.getValue(label2, mydy1);
-			if (label3 != EMDL_UNDEFINED)
-				MD1.getValue(label3, mydz1);
+			MD2.getValue(label1, s, j);
+			// emplace preserves the lowest index j on duplicate keys
+			first_idx.emplace(s, j);
+		}
+		for (long int i = 0; i < N1; i++)
+		{
+			MD1.getValue(label1, s, i);
+			auto it = first_idx.find(s);
+			if (it != first_idx.end())
+			{
+				removed2[static_cast<size_t>(it->second)] = 1;
+				MDboth.addObject(MD1.getObject(i));
+			}
+			else
+			{
+				MDonly1.addObject(MD1.getObject(i));
+			}
+		}
+	}
+	else if (is_int)
+	{
+		const long int max_diff = ROUND(eps);
+		if (max_diff < 0)
+		{
+			for (long int i = 0; i < N1; i++)
+				MDonly1.addObject(MD1.getObject(i));
+		}
+		else if (max_diff == 0)
+		{
+			std::unordered_map<long int, long int> first_idx;
+			first_idx.reserve(static_cast<size_t>(N2));
+			long int v = 0;
+			for (long int j = 0; j < N2; j++)
+			{
+				MD2.getValue(label1, v, j);
+				first_idx.emplace(v, j);
+			}
+			for (long int i = 0; i < N1; i++)
+			{
+				MD1.getValue(label1, v, i);
+				auto it = first_idx.find(v);
+				if (it != first_idx.end())
+				{
+					removed2[static_cast<size_t>(it->second)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
+				}
+			}
 		}
 		else
-			REPORT_ERROR("compareMetaDataTableEqualLabel ERROR: only implemented for strings, integers or doubles");
-
-		// loop over MD2
-		bool have_in_2 = false;
-		for (long int current_object2 = MD2.firstObject();
-					  current_object2 != MetaDataTable::NO_MORE_OBJECTS && current_object2 != MetaDataTable::NO_OBJECTS_STORED;
-					  current_object2 = MD2.nextObject())
 		{
-			if (EMDL::isString(label1))
+			std::vector<std::pair<long int, long int>> arr(static_cast<size_t>(N2));
+			for (long int j = 0; j < N2; j++)
 			{
-				MD2.getValue(label1, mystr2);
-				if (strcmp(mystr1.c_str(), mystr2.c_str()) == 0)
-				{
-					have_in_2 = true;
-					to_remove_from_only2.push_back(current_object2);
-					MDboth.addObject(MD1.getObject());
-					break;
-				}
+				long int v = 0;
+				MD2.getValue(label1, v, j);
+				arr[static_cast<size_t>(j)] = {v, j};
 			}
-			else if (EMDL::isInt(label1))
-			{
-				MD2.getValue(label1, myint2);
-				if ( ABS(myint2 - myint1) <= ROUND(eps) )
-				{
-					have_in_2 = true;
-					to_remove_from_only2.push_back(current_object2);
-					MDboth.addObject(MD1.getObject());
-					break;
-				}
-			}
-			else if (EMDL::isDouble(label1))
-			{
-				MD2.getValue(label1, myd2);
-				if (label2 != EMDL_UNDEFINED)
-					MD2.getValue(label2, mydy2);
-				if (label3 != EMDL_UNDEFINED)
-					MD2.getValue(label3, mydz2);
+			std::sort(arr.begin(), arr.end());
+			std::vector<long> orig_idx(static_cast<size_t>(N2));
+			for (size_t k = 0; k < arr.size(); k++)
+				orig_idx[k] = arr[k].second;
+			SparseTableMinLong rmq;
+			rmq.build(orig_idx);
 
-				double dist = sqrt( (myd1 - myd2) * (myd1 - myd2) +
-									(mydy1 - mydy2) * (mydy1 - mydy2) +
-									(mydz1 - mydz2) * (mydz1 - mydz2) );
-				if ( ABS(dist) <= eps )
+			for (long int i = 0; i < N1; i++)
+			{
+				long int v1 = 0;
+				MD1.getValue(label1, v1, i);
+				const long int lo = (v1 < std::numeric_limits<long int>::min() + max_diff)
+				                        ? std::numeric_limits<long int>::min()
+				                        : (v1 - max_diff);
+				const long int hi = (v1 > std::numeric_limits<long int>::max() - max_diff)
+				                        ? std::numeric_limits<long int>::max()
+				                        : (v1 + max_diff);
+				auto it_l = std::lower_bound(arr.begin(), arr.end(), std::make_pair(lo, std::numeric_limits<long int>::min()));
+				auto it_r = std::upper_bound(arr.begin(), arr.end(), std::make_pair(hi, std::numeric_limits<long int>::max()));
+				if (it_l < it_r)
 				{
-					have_in_2 = true;
-					to_remove_from_only2.push_back(current_object2);
-					//std::cerr << " current_object1= " << current_object1 << std::endl;
-					//std::cerr << " myd1= " << myd1 << " myd2= " << myd2 << " mydy1= " << mydy1 << " mydy2= " << mydy2 << " dist= "<<dist<<std::endl;
-					//std::cerr << " to be removed current_object2= " << current_object2 << std::endl;
-					MDboth.addObject(MD1.getObject());
-					break;
+					const long match_j = rmq.query(static_cast<size_t>(it_l - arr.begin()),
+					                               static_cast<size_t>(it_r - arr.begin()) - 1);
+					removed2[static_cast<size_t>(match_j)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
 				}
 			}
 		}
+	}
+	else // is_dbl
+	{
+		const bool has2 = (label2 != EMDL_UNDEFINED);
+		const bool has3 = (label3 != EMDL_UNDEFINED);
 
-		if (!have_in_2)
+		if (eps < 0.0 || std::isnan(eps))
 		{
-			MDonly1.addObject(MD1.getObject());
+			for (long int i = 0; i < N1; i++)
+				MDonly1.addObject(MD1.getObject(i));
+		}
+		else if (!std::isfinite(eps))
+		{
+			// eps == +Inf: exact linear scan fallback
+			for (long int i = 0; i < N1; i++)
+			{
+				double x1 = 0.0, y1 = 0.0, z1 = 0.0;
+				MD1.getValue(label1, x1, i);
+				if (has2) MD1.getValue(label2, y1, i);
+				if (has3) MD1.getValue(label3, z1, i);
+				long int match_j = -1;
+				for (long int j = 0; j < N2; j++)
+				{
+					double x2 = 0.0, y2 = 0.0, z2 = 0.0;
+					MD2.getValue(label1, x2, j);
+					if (has2) MD2.getValue(label2, y2, j);
+					if (has3) MD2.getValue(label3, z2, j);
+					double dist = std::sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2) + (z1 - z2) * (z1 - z2));
+					if (ABS(dist) <= eps)
+					{
+						match_j = j;
+						break;
+					}
+				}
+				if (match_j >= 0)
+				{
+					removed2[static_cast<size_t>(match_j)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
+				}
+			}
+		}
+		else if (eps == 0.0)
+		{
+			// Exact tuple map normalizing -0.0 -> +0.0, preserving lowest-index first-match
+			std::unordered_map<ExactDoubleTupleKey, long int, ExactDoubleTupleHash> first_idx;
+			first_idx.reserve(static_cast<size_t>(N2));
+			for (long int j = 0; j < N2; j++)
+			{
+				double x2 = 0.0, y2 = 0.0, z2 = 0.0;
+				MD2.getValue(label1, x2, j);
+				if (has2) MD2.getValue(label2, y2, j);
+				if (has3) MD2.getValue(label3, z2, j);
+				if (!std::isfinite(x2) || !std::isfinite(y2) || !std::isfinite(z2))
+					continue;
+				if (x2 == 0.0) x2 = 0.0;
+				if (y2 == 0.0) y2 = 0.0;
+				if (z2 == 0.0) z2 = 0.0;
+				first_idx.emplace(ExactDoubleTupleKey{x2, y2, z2}, j);
+			}
+			for (long int i = 0; i < N1; i++)
+			{
+				double x1 = 0.0, y1 = 0.0, z1 = 0.0;
+				MD1.getValue(label1, x1, i);
+				if (has2) MD1.getValue(label2, y1, i);
+				if (has3) MD1.getValue(label3, z1, i);
+				if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(z1))
+				{
+					MDonly1.addObject(MD1.getObject(i));
+					continue;
+				}
+				if (x1 == 0.0) x1 = 0.0;
+				if (y1 == 0.0) y1 = 0.0;
+				if (z1 == 0.0) z1 = 0.0;
+				auto it = first_idx.find(ExactDoubleTupleKey{x1, y1, z1});
+				if (it != first_idx.end())
+				{
+					removed2[static_cast<size_t>(it->second)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
+				}
+			}
+		}
+		else if (!has2 && !has3)
+		{
+			// 1D eps > 0: sorted range + Sparse-Table RMQ over original indices
+			std::vector<std::pair<double, long int>> arr;
+			arr.reserve(static_cast<size_t>(N2));
+			for (long int j = 0; j < N2; j++)
+			{
+				double x2 = 0.0;
+				MD2.getValue(label1, x2, j);
+				if (std::isfinite(x2))
+					arr.push_back({x2, j});
+			}
+			std::sort(arr.begin(), arr.end());
+			std::vector<long> orig_idx(arr.size());
+			for (size_t k = 0; k < arr.size(); k++)
+				orig_idx[k] = arr[k].second;
+			SparseTableMinLong rmq;
+			rmq.build(orig_idx);
+
+			for (long int i = 0; i < N1; i++)
+			{
+				double x1 = 0.0;
+				MD1.getValue(label1, x1, i);
+				if (!std::isfinite(x1) || arr.empty())
+				{
+					MDonly1.addObject(MD1.getObject(i));
+					continue;
+				}
+				const double lo_wide = std::nextafter(x1 - eps, -std::numeric_limits<double>::infinity());
+				const double hi_wide = std::nextafter(x1 + eps,  std::numeric_limits<double>::infinity());
+				size_t l = static_cast<size_t>(
+					std::lower_bound(arr.begin(), arr.end(), std::make_pair(lo_wide, std::numeric_limits<long int>::min())) - arr.begin());
+				size_t r = static_cast<size_t>(
+					std::upper_bound(arr.begin(), arr.end(), std::make_pair(hi_wide, std::numeric_limits<long int>::max())) - arr.begin());
+
+				auto matches1d = [&](double x2) -> bool {
+					double d = std::sqrt((x1 - x2) * (x1 - x2));
+					return (ABS(d) <= eps);
+				};
+				while (l < r && !matches1d(arr[l].first)) l++;
+				while (r > l && !matches1d(arr[r - 1].first)) r--;
+
+				if (l < r)
+				{
+					const long match_j = rmq.query(l, r - 1);
+					removed2[static_cast<size_t>(match_j)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
+				}
+			}
+		}
+		else
+		{
+			// 2D / 3D eps > 0: spatial hash storing ascending indices per cell + early break j >= best_idx
+			std::vector<double> x2s(static_cast<size_t>(N2), 0.0);
+			std::vector<double> y2s(static_cast<size_t>(N2), 0.0);
+			std::vector<double> z2s(static_cast<size_t>(N2), 0.0);
+			const double cell = eps * (1.0 + 1e-9);
+			constexpr double kMaxGridCoord = 1e12;
+			auto toCell = [&](double v, int64_t &c) -> bool {
+				if (!std::isfinite(v)) return false;
+				const double q = std::floor(v / cell);
+				if (!std::isfinite(q) || q < -kMaxGridCoord || q > kMaxGridCoord) return false;
+				c = static_cast<int64_t>(q);
+				return true;
+			};
+
+			std::unordered_map<GridCellKey, std::vector<long int>, GridCellKeyHash> grid;
+			grid.reserve(static_cast<size_t>(N2));
+			std::vector<long int> fallback2;
+
+			for (long int j = 0; j < N2; j++)
+			{
+				double x2 = 0.0, y2 = 0.0, z2 = 0.0;
+				MD2.getValue(label1, x2, j);
+				if (has2) MD2.getValue(label2, y2, j);
+				if (has3) MD2.getValue(label3, z2, j);
+				x2s[static_cast<size_t>(j)] = x2;
+				y2s[static_cast<size_t>(j)] = y2;
+				z2s[static_cast<size_t>(j)] = z2;
+
+				int64_t cx = 0, cy = 0, cz = 0;
+				if (std::isfinite(cell) && cell > 0.0 &&
+				    toCell(x2, cx) && (!has2 || toCell(y2, cy)) && (!has3 || toCell(z2, cz)))
+				{
+					grid[GridCellKey{cx, cy, cz}].push_back(j); // strictly ascending j
+				}
+				else if (std::isfinite(x2) && std::isfinite(y2) && std::isfinite(z2))
+				{
+					fallback2.push_back(j);
+				}
+			}
+
+			const int dy_min = has2 ? -1 : 0, dy_max = has2 ? 1 : 0;
+			const int dz_min = has3 ? -1 : 0, dz_max = has3 ? 1 : 0;
+
+			for (long int i = 0; i < N1; i++)
+			{
+				double x1 = 0.0, y1 = 0.0, z1 = 0.0;
+				MD1.getValue(label1, x1, i);
+				if (has2) MD1.getValue(label2, y1, i);
+				if (has3) MD1.getValue(label3, z1, i);
+
+				if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(z1))
+				{
+					MDonly1.addObject(MD1.getObject(i));
+					continue;
+				}
+
+				long int best_idx = N2;
+				int64_t cx = 0, cy = 0, cz = 0;
+				if (std::isfinite(cell) && cell > 0.0 &&
+				    toCell(x1, cx) && (!has2 || toCell(y1, cy)) && (!has3 || toCell(z1, cz)))
+				{
+					for (int dx = -1; dx <= 1; dx++)
+					for (int dy = dy_min; dy <= dy_max; dy++)
+					for (int dz = dz_min; dz <= dz_max; dz++)
+					{
+						auto it = grid.find(GridCellKey{cx + dx, cy + dy, cz + dz});
+						if (it == grid.end()) continue;
+						const std::vector<long int> &vec = it->second;
+						for (size_t k = 0; k < vec.size(); k++)
+						{
+							const long int j = vec[k];
+							if (j >= best_idx) break;
+							const double rx = x1 - x2s[static_cast<size_t>(j)];
+							const double ry = y1 - y2s[static_cast<size_t>(j)];
+							const double rz = z1 - z2s[static_cast<size_t>(j)];
+							const double dist = std::sqrt(rx * rx + ry * ry + rz * rz);
+							if (ABS(dist) <= eps)
+							{
+								best_idx = j;
+								break;
+							}
+						}
+					}
+					for (size_t k = 0; k < fallback2.size(); k++)
+					{
+						const long int j = fallback2[k];
+						if (j >= best_idx) break;
+						const double rx = x1 - x2s[static_cast<size_t>(j)];
+						const double ry = y1 - y2s[static_cast<size_t>(j)];
+						const double rz = z1 - z2s[static_cast<size_t>(j)];
+						const double dist = std::sqrt(rx * rx + ry * ry + rz * rz);
+						if (ABS(dist) <= eps)
+						{
+							best_idx = j;
+							break;
+						}
+					}
+				}
+				else
+				{
+					for (long int j = 0; j < N2; j++)
+					{
+						const double rx = x1 - x2s[static_cast<size_t>(j)];
+						const double ry = y1 - y2s[static_cast<size_t>(j)];
+						const double rz = z1 - z2s[static_cast<size_t>(j)];
+						const double dist = std::sqrt(rx * rx + ry * ry + rz * rz);
+						if (ABS(dist) <= eps)
+						{
+							best_idx = j;
+							break;
+						}
+					}
+				}
+
+				if (best_idx < N2)
+				{
+					removed2[static_cast<size_t>(best_idx)] = 1;
+					MDboth.addObject(MD1.getObject(i));
+				}
+				else
+				{
+					MDonly1.addObject(MD1.getObject(i));
+				}
+			}
 		}
 	}
 
-	for (long int current_object2 = MD2.firstObject();
-				current_object2 != MetaDataTable::NO_MORE_OBJECTS && current_object2 != MetaDataTable::NO_OBJECTS_STORED;
-				current_object2 = MD2.nextObject())
+	MDonly2.reserve(static_cast<size_t>(N2));
+	for (long int j = 0; j < N2; j++)
 	{
-
-		bool to_be_removed = false;
-		for (long int i = 0; i < to_remove_from_only2.size(); i++)
+		if (!removed2[static_cast<size_t>(j)])
 		{
-			if (to_remove_from_only2[i] == current_object2)
-			{
-				to_be_removed = true;
-				break;
-			}
-		}
-		if (!to_be_removed)
-		{
-			//std::cerr << " doNOT remove current_object2= " << current_object2 << std::endl;
-			MDonly2.addObject(MD2.getObject(current_object2));
+			MDonly2.addObject(MD2.getObject(j));
 		}
 	}
 }
@@ -2003,6 +2921,10 @@ MetaDataTable MetaDataTable::combineMetaDataTables(std::vector<MetaDataTable> &M
 		}
 
 		// Then we can just append entire tables
+		size_t total_rows = 0;
+		for (size_t j = 0; j < MDin.size(); j++)
+			total_rows += MDin[j].numberOfObjects();
+		MDc.reserve(total_rows);
 		for (size_t j = 0; j < MDin.size(); j++)
 		{
 			MDc.append(MDin[j]);
@@ -2042,7 +2964,8 @@ MetaDataTable subsetMetaDataTable(MetaDataTable &MDin, EMDLabel label, RFLOAT mi
 		REPORT_ERROR("subsetMetadataTable ERROR: input MetaDataTable does not contain label: " +  EMDL::label2Str(label));
 
 	MetaDataTable MDout;
-    MDout.setName(MDin.getName());
+	MDout.setName(MDin.getName());
+	MDout.reserve(MDin.numberOfObjects());
 	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 	{
 		bool do_include = false;
@@ -2080,7 +3003,8 @@ MetaDataTable subsetMetaDataTable(MetaDataTable &MDin, EMDLabel label, std::stri
 		REPORT_ERROR("subsetMetadataTable ERROR: input MetaDataTable does not contain label: " +  EMDL::label2Str(label));
 
 	MetaDataTable MDout;
-    MDout.setName(MDin.getName());
+	MDout.setName(MDin.getName());
+	MDout.reserve(MDin.numberOfObjects());
 	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 	{
 		std::string val;
@@ -2129,7 +3053,7 @@ MetaDataTable removeDuplicatedParticles(MetaDataTable &MDin, EMDLabel mic_label,
     RFLOAT threshold_sq = threshold * threshold;
 
 	// group by micrograph
-	std::map<std::string, std::vector<long> > grouped;
+	std::unordered_map<std::string, std::vector<long> > grouped;
 	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 	{
 		std::string mic_name;
@@ -2165,36 +3089,153 @@ MetaDataTable removeDuplicatedParticles(MetaDataTable &MDin, EMDLabel mic_label,
 		grouped[mic_name].push_back(current_object);
 	}
 
-	// find duplicate
-	for (std::map<std::string, std::vector<long> >::iterator it = grouped.begin(); it != grouped.end(); ++it)
+	// find duplicate (100% bit-exact pairwise-independent spatial grid hash)
+	if (threshold >= 0.0 && !std::isnan(threshold))
 	{
-		long n_particles = it->second.size();
+		const double cell = (threshold > 0.0) ? (static_cast<double>(threshold) * (1.0 + 1e-9)) : 1.0;
+		const bool use_grid_global = std::isfinite(cell) && cell > 0.0 && std::isfinite(threshold_sq);
+		constexpr double kMaxGridCoord = 1e12;
+		auto toCell = [&](RFLOAT v, int64_t &c) -> bool {
+			const double dv = static_cast<double>(v);
+			if (!std::isfinite(dv)) return false;
+			const double q = std::floor(dv / cell);
+			if (!std::isfinite(q) || q < -kMaxGridCoord || q > kMaxGridCoord) return false;
+			c = static_cast<int64_t>(q);
+			return true;
+		};
 
-		for (long i = 0; i < n_particles; i++)
+		const int dz_min = dataIs3D ? -1 : 0;
+		const int dz_max = dataIs3D ? 1 : 0;
+
+		for (auto it = grouped.begin(); it != grouped.end(); ++it)
 		{
-			long part_id1 = it->second[i];
+			const std::vector<long> &ids = it->second;
+			const long n_particles = static_cast<long>(ids.size());
 
-			for (long j = i + 1; j < n_particles; j++)
+			if (!use_grid_global || n_particles <= 32)
 			{
-				long part_id2 = it->second[j];
-				RFLOAT dist_sq = (xs[part_id1] - xs[part_id2]) * (xs[part_id1] - xs[part_id2]) + (ys[part_id1] - ys[part_id2]) * (ys[part_id1] - ys[part_id2]);
-				if (dataIs3D)
-                    dist_sq += (zs[part_id1] - zs[part_id2]) * (zs[part_id1] - zs[part_id2]);
-
-				if (dist_sq <= threshold_sq)
+				for (long i = 0; i < n_particles; i++)
 				{
-//					std::cout << it->first << " " << part_id1 << " " << part_id2 << " " << dist_sq << std::endl;
-					valid[part_id1] = false;
-					break;
+					const long part_id1 = ids[static_cast<size_t>(i)];
+					const RFLOAT x1 = xs[part_id1], y1 = ys[part_id1];
+					const RFLOAT z1 = dataIs3D ? zs[part_id1] : RFLOAT(0);
+					for (long j = i + 1; j < n_particles; j++)
+					{
+						const long part_id2 = ids[static_cast<size_t>(j)];
+						RFLOAT dist_sq = (x1 - xs[part_id2]) * (x1 - xs[part_id2]) +
+						                 (y1 - ys[part_id2]) * (y1 - ys[part_id2]);
+						if (dataIs3D)
+							dist_sq += (z1 - zs[part_id2]) * (z1 - zs[part_id2]);
+						if (dist_sq <= threshold_sq)
+						{
+							valid[part_id1] = false;
+							break;
+						}
+					}
+				}
+				continue;
+			}
+
+			std::unordered_map<GridCellKey, std::vector<long>, GridCellKeyHash> grid;
+			grid.reserve(static_cast<size_t>(n_particles));
+			std::vector<long> fallback_local;
+			std::vector<GridCellKey> keys(static_cast<size_t>(n_particles));
+			std::vector<uint8_t> in_grid(static_cast<size_t>(n_particles), 0);
+
+			for (long i = 0; i < n_particles; i++)
+			{
+				const long pid = ids[static_cast<size_t>(i)];
+				int64_t cx = 0, cy = 0, cz = 0;
+				if (toCell(xs[pid], cx) && toCell(ys[pid], cy) && (!dataIs3D || toCell(zs[pid], cz)))
+				{
+					GridCellKey k{cx, cy, cz};
+					keys[static_cast<size_t>(i)] = k;
+					in_grid[static_cast<size_t>(i)] = 1;
+					grid[k].push_back(i); // strictly ascending local index i
+				}
+				else
+				{
+					fallback_local.push_back(i);
+				}
+			}
+
+			for (long i = 0; i < n_particles; i++)
+			{
+				const long part_id1 = ids[static_cast<size_t>(i)];
+				const RFLOAT x1 = xs[part_id1], y1 = ys[part_id1];
+				const RFLOAT z1 = dataIs3D ? zs[part_id1] : RFLOAT(0);
+
+				if (!in_grid[static_cast<size_t>(i)])
+				{
+					for (long j = i + 1; j < n_particles; j++)
+					{
+						const long part_id2 = ids[static_cast<size_t>(j)];
+						RFLOAT dist_sq = (x1 - xs[part_id2]) * (x1 - xs[part_id2]) +
+						                 (y1 - ys[part_id2]) * (y1 - ys[part_id2]);
+						if (dataIs3D)
+							dist_sq += (z1 - zs[part_id2]) * (z1 - zs[part_id2]);
+						if (dist_sq <= threshold_sq)
+						{
+							valid[part_id1] = false;
+							break;
+						}
+					}
+					continue;
+				}
+
+				const GridCellKey &kc = keys[static_cast<size_t>(i)];
+				bool is_dup = false;
+				for (int dx = -1; dx <= 1 && !is_dup; dx++)
+				for (int dy = -1; dy <= 1 && !is_dup; dy++)
+				for (int dz = dz_min; dz <= dz_max && !is_dup; dz++)
+				{
+					auto git = grid.find(GridCellKey{kc.x + dx, kc.y + dy, kc.z + dz});
+					if (git == grid.end()) continue;
+					const std::vector<long> &vec = git->second;
+					// Scan backward while local index j > i
+					for (size_t k = vec.size(); k-- > 0; )
+					{
+						const long j = vec[k];
+						if (j <= i) break;
+						const long part_id2 = ids[static_cast<size_t>(j)];
+						RFLOAT dist_sq = (x1 - xs[part_id2]) * (x1 - xs[part_id2]) +
+						                 (y1 - ys[part_id2]) * (y1 - ys[part_id2]);
+						if (dataIs3D)
+							dist_sq += (z1 - zs[part_id2]) * (z1 - zs[part_id2]);
+						if (dist_sq <= threshold_sq)
+						{
+							valid[part_id1] = false;
+							is_dup = true;
+							break;
+						}
+					}
+				}
+				if (!is_dup && !fallback_local.empty())
+				{
+					for (size_t k = fallback_local.size(); k-- > 0; )
+					{
+						const long j = fallback_local[k];
+						if (j <= i) break;
+						const long part_id2 = ids[static_cast<size_t>(j)];
+						RFLOAT dist_sq = (x1 - xs[part_id2]) * (x1 - xs[part_id2]) +
+						                 (y1 - ys[part_id2]) * (y1 - ys[part_id2]);
+						if (dataIs3D)
+							dist_sq += (z1 - zs[part_id2]) * (z1 - zs[part_id2]);
+						if (dist_sq <= threshold_sq)
+						{
+							valid[part_id1] = false;
+							break;
+						}
+					}
 				}
 			}
 		}
 	}
 
-
 	MetaDataTable MDout, MDremoved;
     MDout.setName(MDin.getName());
     MDremoved.setName(MDin.getName());
+    MDout.reserve(MDin.numberOfObjects());
     long n_removed = 0;
 	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 	{
@@ -2219,11 +3260,36 @@ MetaDataTable removeDuplicatedParticles(MetaDataTable &MDin, EMDLabel mic_label,
 
 void writeMultipleTablesToStar(std::vector<MetaDataTable> &MDins, FileName fn_out)
 {
+    constexpr size_t kMinBuf = 64ULL << 10; // 64 KiB
+    constexpr size_t kMaxBuf = 4ULL << 20;  // 4 MiB
+    size_t est_bytes = 0;
+    for (size_t i = 0; i < MDins.size(); i++)
+    {
+        const size_t n_obj = MDins[i].numberOfObjects();
+        const size_t n_lbl = MDins[i].getActiveLabels().size();
+        if (n_obj > 0 && n_lbl > 0)
+        {
+            if (n_obj > kMaxBuf / 16ULL / n_lbl)
+            {
+                est_bytes = kMaxBuf;
+                break;
+            }
+            est_bytes += n_obj * n_lbl * 16ULL + 4096ULL;
+            if (est_bytes >= kMaxBuf)
+            {
+                est_bytes = kMaxBuf;
+                break;
+            }
+        }
+    }
+    const size_t buf_sz = std::max(kMinBuf, std::min(kMaxBuf, est_bytes));
+    std::unique_ptr<char[]> io_buf(new char[buf_sz]);
 
     // Write to temporary file first
     FileName fn_tmp = fn_out + ".tmp";
 
-    std::ofstream  fh;
+    std::ofstream fh;
+    fh.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));
     fh.open((fn_tmp).c_str(), std::ios::out);
     if (!fh)
         REPORT_ERROR( (std::string)"MetaDataTable::write: cannot write to file: " + fn_tmp);
@@ -2238,7 +3304,5 @@ void writeMultipleTablesToStar(std::vector<MetaDataTable> &MDins, FileName fn_ou
 
     // Rename to prevent errors with programs in pipeliner reading in incomplete STAR files
     std::rename(fn_tmp.c_str(), fn_out.c_str());
-
-
 }
 

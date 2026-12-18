@@ -22,9 +22,18 @@
 #include <src/metadata_table.h>
 #include <src/filename.h>
 #include <src/time.h>
+#include <src/mrcs_reader.h>
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/pipeline_jobs.h>
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 class star_handler_parameters
 {
@@ -273,39 +282,154 @@ class star_handler_parameters
 		MetaDataTable MDin, MDout;
 		read_check_ignore_optics(MDin, fn_in, tablename_in);
 
+		const long int n_obj = static_cast<long int>(MDin.numberOfObjects());
 		std::cout << " Calculating average and stddev for all images ... " << std::endl;
 		time_config();
-		init_progress_bar(MDin.numberOfObjects());
+		init_progress_bar(n_obj);
 
+		const EMDLabel lbl = EMDL::str2Label(discard_label);
+		std::vector<FileName> fn_imgs(static_cast<size_t>(n_obj));
+		std::vector<RFLOAT> avgs(static_cast<size_t>(n_obj), 0.0);
+		std::vector<RFLOAT> stddevs(static_cast<size_t>(n_obj), 0.0);
+		std::vector<uint8_t> computed(static_cast<size_t>(n_obj), 0);
 
-   		RFLOAT sum_avg = 0.;
+		struct StackGroup
+		{
+			FileName fn_stack;
+			std::vector<MrcsFastReader::SliceRequest> reqs;
+		};
+		std::vector<StackGroup> stack_groups;
+		std::unordered_map<std::string, size_t> stack_map;
+
+		for (long int idx = 0; idx < n_obj; idx++)
+		{
+			MDin.getValue(lbl, fn_imgs[static_cast<size_t>(idx)], idx);
+			long int imgno = 0;
+			FileName fn_stack;
+			fn_imgs[static_cast<size_t>(idx)].decompose(imgno, fn_stack);
+			if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+			{
+				auto it = stack_map.find(fn_stack);
+				size_t gidx;
+				if (it == stack_map.end())
+				{
+					gidx = stack_groups.size();
+					stack_map.emplace(fn_stack, gidx);
+					stack_groups.push_back(StackGroup{fn_stack, {}});
+				}
+				else
+				{
+					gidx = it->second;
+				}
+				stack_groups[gidx].reqs.push_back(MrcsFastReader::SliceRequest{imgno - 1, static_cast<size_t>(idx)});
+			}
+		}
+
+		for (size_t g = 0; g < stack_groups.size(); g++)
+		{
+			std::sort(stack_groups[g].reqs.begin(), stack_groups[g].reqs.end(),
+				[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+					return a.slice_idx < b.slice_idx;
+				});
+		}
+
+		std::atomic<long int> done_count(0);
+		int n_io_threads = 1;
+#ifdef _OPENMP
+		n_io_threads = std::min(omp_get_max_threads(), 8);
+#endif
+
+		#pragma omp parallel num_threads(n_io_threads) if(stack_groups.size() > 1 && n_io_threads > 1)
+		{
+			std::vector<uint8_t> raw_scratch;
+			std::vector<RFLOAT> pix_buf;
+
+			#pragma omp for schedule(dynamic, 1)
+			for (size_t g = 0; g < stack_groups.size(); g++)
+			{
+				const StackGroup &sg = stack_groups[g];
+				const bool ok = MrcsFastReader::readSortedStackRaw(
+					sg.fn_stack,
+					sg.reqs,
+					raw_scratch,
+					[&](size_t dst_idx, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+					{
+						const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+						if (npix == 0) return false;
+						if (pix_buf.size() < npix)
+							pix_buf.resize(npix);
+						MrcsFastReader::decodeSlice<RFLOAT>(raw_slice, npix, meta.mode, meta.swap, pix_buf.data());
+
+						// Exact match with MultidimArray::computeStats()
+						double s1 = 0.0, s2 = 0.0;
+						const RFLOAT *arr = pix_buf.data();
+						for (size_t p = 0; p < npix; p++)
+						{
+							const double val = static_cast<double>(arr[p]);
+							s1 += val;
+							s2 += val * val;
+						}
+						const double avg = s1 / static_cast<double>(npix);
+						double stddev = 0.0;
+						if (npix > 1)
+						{
+							stddev = s2 / static_cast<double>(npix) - avg * avg;
+							if (npix == 2) stddev *= 2.0;
+							stddev = std::sqrt(static_cast<RFLOAT>(ABS(stddev)));
+						}
+						avgs[dst_idx] = static_cast<RFLOAT>(avg);
+						stddevs[dst_idx] = static_cast<RFLOAT>(stddev);
+						computed[dst_idx] = 1;
+						return true;
+					});
+
+				if (ok)
+				{
+					const long int cur = done_count.fetch_add(static_cast<long int>(sg.reqs.size()), std::memory_order_relaxed)
+					                     + static_cast<long int>(sg.reqs.size());
+#ifdef _OPENMP
+					if (omp_get_thread_num() == 0)
+#endif
+						progress_bar(std::min(cur, n_obj));
+				}
+			}
+		}
+
+		// Serial fallback for non-MRCS images (e.g. single MRC micrographs, TIFF, SPI) or failed fast reads
+		long int cur_done = done_count.load(std::memory_order_relaxed);
+		for (long int idx = 0; idx < n_obj; idx++)
+		{
+			if (!computed[static_cast<size_t>(idx)])
+			{
+				Image<RFLOAT> img;
+				RFLOAT avg = 0., stddev = 0., minval = 0., maxval = 0.;
+				img.read(fn_imgs[static_cast<size_t>(idx)]);
+				img().computeStats(avg, stddev, minval, maxval);
+				avgs[static_cast<size_t>(idx)] = avg;
+				stddevs[static_cast<size_t>(idx)] = stddev;
+				cur_done++;
+				if (cur_done % 100 == 0) progress_bar(cur_done);
+			}
+		}
+
+		progress_bar(n_obj);
+
+		// Deterministic row-order ensemble reduction (bit-exact with stock)
+		RFLOAT sum_avg = 0.;
 		RFLOAT sum2_avg = 0.;
 		RFLOAT sum_stddev = 0.;
 		RFLOAT sum2_stddev = 0.;
 		RFLOAT sum_n = 0.;
-		std::vector<RFLOAT> avgs, stddevs;
-		long int ii = 0;
-		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
+		for (long int idx = 0; idx < n_obj; idx++)
 		{
-			Image<RFLOAT> img;
-			FileName fn_img;
-			RFLOAT avg, stddev, minval, maxval;
-			MDin.getValue(EMDL::str2Label(discard_label), fn_img);
-			img.read(fn_img);
-			img().computeStats(avg, stddev, minval, maxval);
+			const RFLOAT avg = avgs[static_cast<size_t>(idx)];
+			const RFLOAT stddev = stddevs[static_cast<size_t>(idx)];
 			sum_avg += avg;
 			sum2_avg += avg * avg;
 			sum_stddev += stddev;
 			sum2_stddev += stddev * stddev;
 			sum_n += 1.;
-			avgs.push_back(avg);
-			stddevs.push_back(stddev);
-
-			ii++;
-			if (ii%100 == 0) progress_bar(ii);
 		}
-
-		progress_bar(MDin.numberOfObjects());
 
 		sum_avg /= sum_n;
 		sum_stddev /= sum_n;
@@ -317,7 +441,8 @@ class star_handler_parameters
 
 		long int i = 0, nr_discard = 0;
 		MDout.setName(MDin.getName());
-        FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
+		MDout.reserve(static_cast<size_t>(n_obj));
+		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 		{
 			if (avgs[i] > sum_avg - discard_sigma * sum2_avg &&
 			    avgs[i] < sum_avg + discard_sigma * sum2_avg &&
@@ -379,31 +504,28 @@ class star_handler_parameters
         // Combine optics groups with the same EMDL_IMAGE_OPTICS_GROUP_NAME, make new ones for those with a different name
         if (!do_ignore_optics)
         {
-            std::vector<std::string> optics_group_uniq_names;
+            std::unordered_map<std::string, int> optics_group_name_to_id;
+            int next_optics_group_id = 1;
 
-            // Initialise optics_group_uniq_names with the first table
+            // Initialise optics_group_name_to_id with the first table (1-based IDs matching stock order)
             FOR_ALL_OBJECTS_IN_METADATA_TABLE(obsModel.opticsMdt)
             {
                 std::string myname;
                 obsModel.opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP_NAME, myname);
-                optics_group_uniq_names.push_back(myname);
+                optics_group_name_to_id.emplace(myname, next_optics_group_id);
+                next_optics_group_id++;
             }
 
-            // Now check uniqueness of the other tables
+            // Now check uniqueness of the other tables and remap in a single O(N) pass per file
             for (int MDs_id = 1; MDs_id < fns_in.size(); MDs_id++)
             {
                 const int obs_id = MDs_id - 1;
 
-                std::vector<int> new_optics_groups;
-                FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDsin[MDs_id])
-                {
-                    int tmp;
-                    MDsin[MDs_id].getValue(EMDL_IMAGE_OPTICS_GROUP, tmp);
-                    new_optics_groups.push_back(tmp);
-                }
-
                 MetaDataTable unique_opticsMdt;
                 unique_opticsMdt.addMissingLabels(&obsModels[obs_id].opticsMdt);
+
+                std::unordered_map<int, int> old_to_new_group;
+                old_to_new_group.reserve(obsModels[obs_id].opticsMdt.numberOfObjects() + 1);
 
                 FOR_ALL_OBJECTS_IN_METADATA_TABLE(obsModels[obs_id].opticsMdt)
                 {
@@ -412,24 +534,15 @@ class star_handler_parameters
                     obsModels[obs_id].opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP_NAME, myname);
                     obsModels[obs_id].opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP, my_optics_group);
 
-                    // Check whether this name is unique
-                    bool is_uniq = true;
+                    auto it = optics_group_name_to_id.find(myname);
+                    const bool is_uniq = (it == optics_group_name_to_id.end());
                     int new_group;
-                    for (new_group = 0; new_group < optics_group_uniq_names.size(); new_group++)
-                    {
-                        if (optics_group_uniq_names[new_group] == myname)
-                        {
-                            is_uniq = false;
-                            break;
-                        }
-                    }
-                    new_group ++; // start counting of groups at 1, not 0!
-
                     if (is_uniq)
                     {
+                        new_group = next_optics_group_id++;
                         std::cout << " + Adding new optics_group with name: " << myname << std::endl;
 
-                        optics_group_uniq_names.push_back(myname);
+                        optics_group_name_to_id.emplace(myname, new_group);
                         // Add the line to the global obsModel
                         obsModels[obs_id].opticsMdt.setValue(EMDL_IMAGE_OPTICS_GROUP, new_group);
 
@@ -438,6 +551,7 @@ class star_handler_parameters
                     }
                     else
                     {
+                        new_group = it->second;
                         std::cout << " + Joining optics_groups with the same name: " << myname << std::endl;
                         std::cerr << " + WARNING: if these are different data sets, you might want to rename optics groups instead of joining them!" << std::endl;
                         std::cerr << " + WARNING: if so, manually edit the rlnOpticsGroupName column in the optics_groups table of your input STAR files." << std::endl;
@@ -448,30 +562,30 @@ class star_handler_parameters
                         std::cout << " + Renumbering group " << myname << " from " << my_optics_group << " to " << new_group << std::endl;
                     }
 
-                    // Update the optics_group entry for all particles in the MDsin
-                    for (long int current_object2 = MDsin[MDs_id].firstObject();
-                         current_object2 < MDsin[MDs_id].numberOfObjects() && current_object2 >= 0;
-                         current_object2 = MDsin[MDs_id].nextObject())
-                    {
-                        int old_optics_group;
-                        MDsin[MDs_id].getValue(EMDL_IMAGE_OPTICS_GROUP, old_optics_group, current_object2);
-                        if (old_optics_group == my_optics_group)
-                            new_optics_groups[current_object2] = new_group;
-                    }
+                    old_to_new_group[my_optics_group] = new_group;
                 }
 
                 obsModels[obs_id].opticsMdt = unique_opticsMdt;
 
+                const bool has_group_name = MDsin[MDs_id].containsLabel(EMDL_MLMODEL_GROUP_NAME);
                 FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDsin[MDs_id])
                 {
-                    MDsin[MDs_id].setValue(EMDL_IMAGE_OPTICS_GROUP, new_optics_groups[current_object]);
+                    int cur_group = 0;
+                    MDsin[MDs_id].getValue(EMDL_IMAGE_OPTICS_GROUP, cur_group);
+                    auto git = old_to_new_group.find(cur_group);
+                    const int mapped_group = (git != old_to_new_group.end()) ? git->second : cur_group;
+                    if (mapped_group != cur_group)
+                        MDsin[MDs_id].setValue(EMDL_IMAGE_OPTICS_GROUP, mapped_group);
 
                     // Also rename the rlnGroupName to not have groups overlapping from different optics groups
-                    std::string name;
-                    if (MDsin[MDs_id].getValue(EMDL_MLMODEL_GROUP_NAME, name))
+                    if (has_group_name)
                     {
-                        name = "optics"+integerToString(new_optics_groups[current_object])+"_"+name;
-                        MDsin[MDs_id].setValue(EMDL_MLMODEL_GROUP_NAME, name);
+                        std::string name;
+                        if (MDsin[MDs_id].getValue(EMDL_MLMODEL_GROUP_NAME, name))
+                        {
+                            name = "optics"+integerToString(mapped_group)+"_"+name;
+                            MDsin[MDs_id].setValue(EMDL_MLMODEL_GROUP_NAME, name);
+                        }
                     }
                 }
             }
@@ -630,31 +744,25 @@ class star_handler_parameters
             if (!MDout.containsLabel(label))
                 REPORT_ERROR("ERROR: the output file does not contain the label to check for duplicates. Is it present in all input files?");
 
-            /// Don't want to mess up original order, so make a MDsort with only that label...
-            FileName fn_this, fn_prev = "";
-            MetaDataTable MDsort;
+            // O(N) hash-based duplicate detection without duplicating/sorting MetaDataTable
+            std::unordered_set<std::string> seen;
+            seen.reserve(MDout.numberOfObjects());
+            std::vector<std::string> duplicates;
+            FileName fn_this;
             FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDout)
             {
                 MDout.getValue(label, fn_this);
-                MDsort.addObject();
-                MDsort.setValue(label, fn_this);
-            }
-            // sort on the label
-            MDsort.newSort(label);
-            long int nr_duplicates = 0;
-            FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDsort)
-            {
-                MDsort.getValue(label, fn_this);
-                if (fn_this == fn_prev)
-                {
-                    nr_duplicates++;
-                    std::cerr << " WARNING: duplicate entry: " << fn_this << std::endl;
-                }
-                fn_prev = fn_this;
+                if (!seen.insert(fn_this).second)
+                    duplicates.push_back(fn_this);
             }
 
-            if (nr_duplicates > 0)
-                std::cerr << " WARNING: Total number of duplicate "<< fn_check << " entries: " << nr_duplicates << std::endl;
+            if (!duplicates.empty())
+            {
+                std::sort(duplicates.begin(), duplicates.end());
+                for (size_t d = 0; d < duplicates.size(); d++)
+                    std::cerr << " WARNING: duplicate entry: " << duplicates[d] << std::endl;
+                std::cerr << " WARNING: Total number of duplicate "<< fn_check << " entries: " << duplicates.size() << std::endl;
+            }
         }
 
         write_check_ignore_optics(MDout, fn_out, MDin0.getName());
@@ -675,10 +783,10 @@ class star_handler_parameters
 			fnt.globFiles(fns_in, false);
 		}
 
-		std::vector<MetaDataTable> MDsin;
 		// Read all the 2-column coordinate files, and
-		// get a list of all micrographs in all input pick files
+		// group coordinate file paths per micrograph in O(N) preserving discovery order
 		std::vector<FileName> fn_mics;
+		std::unordered_map<std::string, std::vector<FileName>> mic_to_coords;
 		for (int i = 0; i < fns_in.size(); i++)
 		{
 			MetaDataTable MDin; // define again, as reading from previous one may linger here...
@@ -686,69 +794,119 @@ class star_handler_parameters
 
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 			{
-				FileName fn_mic;
+				FileName fn_mic, fn_coord;
 				MDin.getValue(EMDL_MICROGRAPH_NAME, fn_mic);
-				if (std::find(fn_mics.begin(), fn_mics.end(), fn_mic) == fn_mics.end())
+				MDin.getValue(EMDL_MICROGRAPH_COORDINATES, fn_coord);
+				auto it = mic_to_coords.find(fn_mic);
+				if (it == mic_to_coords.end())
 				{
 					fn_mics.push_back(fn_mic);
+					mic_to_coords.emplace(fn_mic, std::vector<FileName>{fn_coord});
+				}
+				else
+				{
+					it->second.push_back(fn_coord);
 				}
 			}
-			MDsin.push_back(MDin);
 		}
 
 		std::cout << " Combining coordinate files for all micrographs ... " << std::endl;
 		time_config();
 		init_progress_bar(fn_mics.size());
 
+		struct PickCellKey
+		{
+			int64_t cx, cy;
+			bool operator==(const PickCellKey &o) const { return cx == o.cx && cy == o.cy; }
+		};
+		struct PickCellHash
+		{
+			size_t operator()(const PickCellKey &k) const
+			{
+				uint64_t h1 = static_cast<uint64_t>(k.cx) * 0x9e3779b97f4a7c15ULL;
+				uint64_t h2 = static_cast<uint64_t>(k.cy) * 0xbf58476d1ce4e5b9ULL;
+				return static_cast<size_t>(h1 ^ (h2 >> 17) ^ (h2 << 13));
+			}
+		};
+
 		MetaDataTable MDout;
-		std::vector<MetaDataTable> MDsoutpick;
+		MDout.reserve(fn_mics.size());
+		const double pick_eps = 0.1;
+		const double pick_cell = pick_eps * (1.0 + 1e-9);
 		for (size_t imic = 0; imic < fn_mics.size(); imic++)
 		{
 			MetaDataTable MDoutpick;
 			std::vector<RFLOAT> pick_x, pick_y;
-			for (int ipick = 0; ipick < fns_in.size(); ipick++)
+			std::unordered_map<PickCellKey, std::vector<size_t>, PickCellHash> pick_grid;
+
+			const std::vector<FileName> &coord_files = mic_to_coords[fn_mics[imic]];
+			for (size_t cf = 0; cf < coord_files.size(); cf++)
 			{
-				FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDsin[ipick])
+				MetaDataTable MDcoord;
+				MDcoord.read(coord_files[cf]);
+
+				for (long int current_object2 = MDcoord.firstObject();
+				     current_object2 < MDcoord.numberOfObjects() && current_object2 >= 0;
+				     current_object2 = MDcoord.nextObject())
 				{
-					FileName fn_mic, fn_coord;
-					MDsin[ipick].getValue(EMDL_MICROGRAPH_NAME, fn_mic);
+					RFLOAT x, y;
+					MDcoord.getValue(EMDL_IMAGE_COORD_X, x);
+					MDcoord.getValue(EMDL_IMAGE_COORD_Y, y);
 
-					if (fn_mics[imic] == fn_mic)
+					const double dx_cell = std::floor(static_cast<double>(x) / pick_cell);
+					const double dy_cell = std::floor(static_cast<double>(y) / pick_cell);
+					const bool cell_ok = std::isfinite(dx_cell) && std::isfinite(dy_cell) &&
+					                     dx_cell >= -4e15 && dx_cell <= 4e15 &&
+					                     dy_cell >= -4e15 && dy_cell <= 4e15;
+					bool found = false;
+					if (cell_ok)
 					{
-						// Read in the coordinate file and add to MDoutpick
-						MetaDataTable MDcoord;
-						MDsin[ipick].getValue(EMDL_MICROGRAPH_COORDINATES, fn_coord);
-						MDcoord.read(fn_coord);
-
-						for ( long int current_object2 = (MDcoord).firstObject(); \
-						    current_object2 < (MDcoord).numberOfObjects() \
-						    && current_object2 >= 0; \
-							current_object2 = (MDcoord).nextObject())
+						const int64_t cx = static_cast<int64_t>(dx_cell);
+						const int64_t cy = static_cast<int64_t>(dy_cell);
+						for (int dx = -1; dx <= 1 && !found; dx++)
+						for (int dy = -1; dy <= 1 && !found; dy++)
 						{
-							RFLOAT x, y;
-							MDcoord.getValue(EMDL_IMAGE_COORD_X, x);
-							MDcoord.getValue(EMDL_IMAGE_COORD_Y, y);
-							bool found = false;
-							for (size_t ii = 0; ii < pick_x.size(); ii++)
+							auto git = pick_grid.find(PickCellKey{cx + dx, cy + dy});
+							if (git == pick_grid.end()) continue;
+							const std::vector<size_t> &bucket = git->second;
+							for (size_t k = 0; k < bucket.size(); k++)
 							{
-								if (fabs(pick_x[ii] - x) < 0.1 && fabs(pick_y[ii] - y))
+								const size_t ii = bucket[k];
+								if (fabs(pick_x[ii] - x) < 0.1 && fabs(pick_y[ii] - y) < 0.1)
 								{
 									found = true;
 									break;
 								}
 							}
-							if (!found)
+						}
+						if (!found)
+						{
+							const size_t new_idx = pick_x.size();
+							pick_x.push_back(x);
+							pick_y.push_back(y);
+							pick_grid[PickCellKey{cx, cy}].push_back(new_idx);
+							MDoutpick.addObject(MDcoord.getObject());
+						}
+					}
+					else
+					{
+						for (size_t ii = 0; ii < pick_x.size(); ii++)
+						{
+							if (fabs(pick_x[ii] - x) < 0.1 && fabs(pick_y[ii] - y) < 0.1)
 							{
-								pick_x.push_back(x);
-								pick_y.push_back(y);
-								MDoutpick.addObject(MDcoord.getObject());
+								found = true;
+								break;
 							}
 						}
-					} // end if (fn_mics[imic] == fn_mic)
-
-				} // end loop objects in MDsin[ipick]
-
-			} // end for (int ipick = 0; ipick < fns_in.size(); ipick++)
+						if (!found)
+						{
+							pick_x.push_back(x);
+							pick_y.push_back(y);
+							MDoutpick.addObject(MDcoord.getObject());
+						}
+					}
+				}
+			}
 
 			// Write out coordinate file for this micrograph
 			FileName fn_outcoord;
@@ -810,6 +968,11 @@ class star_handler_parameters
 
 		std::vector<MetaDataTable > MDouts;
 		MDouts.resize(nr_split);
+		if (size_split > 0)
+		{
+			for (int isplit = 0; isplit < nr_split; isplit++)
+				MDouts[isplit].reserve(static_cast<size_t>(size_split));
+		}
 
 		long int n = 0;
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)

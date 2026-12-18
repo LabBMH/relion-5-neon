@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "obs_model.h"
+#include <mutex>
 #include "stack_helper.h"
 #include "img_proc/filter_helper.h"
 #include "Fourier_helper.h"
@@ -442,6 +443,75 @@ void ObservationModel::predictObservation(
 	}
 }
 
+void ObservationModel::predictObservationPair(
+		Projector& proj, const MetaDataTable& partMdt, long int particle,
+		MultidimArray<Complex>& destNT, MultidimArray<Complex>& destT,
+		double angpix_ref, bool applyMtf)
+{
+	const int s_ref = proj.ori_size;
+
+	int opticsGroup;
+	partMdt.getValue(EMDL_IMAGE_OPTICS_GROUP, opticsGroup, particle);
+	opticsGroup--;
+
+	if (!hasBoxSizes)
+	{
+		REPORT_ERROR_STR("ObservationModel::predictObservationPair: Unable to make a prediction without knowing the box size.\n");
+	}
+
+	const int s_out = boxSizes[opticsGroup];
+	const int sh_out = s_out/2 + 1;
+
+	double rot, tilt, psi;
+	Matrix2D<RFLOAT> A3D;
+	partMdt.getValue(EMDL_ORIENT_ROT, rot, particle);
+	partMdt.getValue(EMDL_ORIENT_TILT, tilt, particle);
+	partMdt.getValue(EMDL_ORIENT_PSI, psi, particle);
+
+	Euler_angles2matrix(rot, tilt, psi, A3D);
+
+	A3D = applyAnisoMag(A3D, opticsGroup);
+	A3D = applyScaleDifference(A3D, opticsGroup, s_ref, angpix_ref);
+
+	if (destNT.xdim != sh_out || destNT.ydim != s_out)
+	{
+		destNT.resize(s_out, sh_out);
+	}
+	if (destT.xdim != sh_out || destT.ydim != s_out)
+	{
+		destT.resize(s_out, sh_out);
+	}
+
+	destNT.initZeros();
+	proj.get2DFourierTransform(destNT, A3D);
+
+	const bool do_phase = (oddZernikeCoeffs.size() > (size_t)opticsGroup
+	                       && oddZernikeCoeffs[opticsGroup].size() > 0);
+	const bool do_mtf = (applyMtf && fnMtfs.size() > (size_t)opticsGroup);
+
+	const BufferedImage<Complex>* corr = do_phase ? &getPhaseCorrection(opticsGroup, s_out) : NULL;
+	const BufferedImage<RFLOAT>* mtf = do_mtf ? &getMtfImage(opticsGroup, s_out) : NULL;
+
+	for (int y = 0; y < s_out; y++)
+	{
+		Complex* rowNT = &DIRECT_A2D_ELEM(destNT, y, 0);
+		Complex* rowT  = &DIRECT_A2D_ELEM(destT,  y, 0);
+		for (int x = 0; x < sh_out; x++)
+		{
+			Complex raw = rowNT[x];
+			Complex valT = do_phase ? (raw * (*corr)(x, y)) : raw;
+			if (do_mtf)
+			{
+				const RFLOAT m = (*mtf)(x, y);
+				raw *= m;
+				valT *= m;
+			}
+			rowNT[x] = raw;
+			rowT[x] = valT;
+		}
+	}
+}
+
 Volume<t2Vector<Complex>> ObservationModel::predictComplexGradient(Projector &proj, const MetaDataTable &partMdt,
                                                                    long particle, double angpix_ref,
                                                                    bool applyCtf, bool shiftPhases, bool applyShift,
@@ -762,9 +832,18 @@ void ObservationModel::getBoxSizes(std::vector<int>& sDest, std::vector<int>& sh
 	}
 }
 
-Matrix2D<RFLOAT> ObservationModel::getMagMatrix(int opticsGroup) const
+const Matrix2D<RFLOAT>& ObservationModel::getMagMatrix(int opticsGroup) const
 {
-	return magMatrices[opticsGroup];
+	if (opticsGroup >= 0 && opticsGroup < static_cast<int>(magMatrices.size()))
+	{
+		return magMatrices[opticsGroup];
+	}
+	static const Matrix2D<RFLOAT> identity = []() {
+		Matrix2D<RFLOAT> I(2, 2);
+		I.initIdentity();
+		return I;
+	}();
+	return identity;
 }
 
 void ObservationModel::setMagMatrix(int opticsGroup, const Matrix2D<RFLOAT> &M)
@@ -1099,234 +1178,264 @@ std::vector<std::pair<int, std::vector<int>>> ObservationModel::splitParticlesBy
 
 const BufferedImage<RFLOAT>& ObservationModel::getMtfImage(int optGroup, int s)
 {
-	#pragma omp critical(ObservationModel_getMtfImage)
 	{
-		if (mtfImage[optGroup].find(s) == mtfImage[optGroup].end())
-		{
-			if (mtfImage[optGroup].size() > 100)
-			{
-				std::cerr << "Warning: " << (mtfImage[optGroup].size()+1)
-				          << " mtf images in cache for the same ObservationModel." << std::endl;
-			}
-
-			if (optGroup >= originalAngpix.size())
-			{
-				REPORT_ERROR("For MTF correction, the rlnMicrographOriginalPixelSize column is necessary in the optics table.");
-			}
-
-			MetaDataTable MDmtf;
-			MDmtf.read(fnMtfs[optGroup]);
-			const int mtfc = MDmtf.numberOfObjects();
-
-			std::vector<RFLOAT> mtf_resol(mtfc), mtf_value(mtfc);
-
-			for (int i = 0; i < mtfc; i++)
-			{
-				const RFLOAT resol_inv_pixel = MDmtf.getRfloat(EMDL_RESOLUTION_INVPIXEL, i);
-
-				mtf_resol[i] = resol_inv_pixel / originalAngpix[optGroup]; // resolution needs to be given in 1/Ang
-				mtf_value[i] = MDmtf.getRfloat(EMDL_POSTPROCESS_MTF_VALUE, i);
-
-				if (mtf_value[i] < 1e-10)
-				{
-					std::cerr << " i= " << i <<  " mtf_value[i]= " << mtf_value[i] << std::endl;
-					REPORT_ERROR("ERROR: zero or negative values encountered in MTF curve: " + fnMtfs[optGroup]);
-				}
-
-			}
-
-			// Calculate slope of resolution (in 1/A) per element in the MTF array, in order to interpolate below
-			RFLOAT res_per_elem = (mtf_resol[mtfc-1] - mtf_resol[0]) / (RFLOAT)(mtfc);
-
-			if (res_per_elem < 1e-10)
-			{
-				REPORT_ERROR(" ERROR: the resolution in the MTF star file does not go up....");
-			}
-
-			const int sh = s/2 + 1;
-			mtfImage[optGroup][s] = BufferedImage<RFLOAT>(sh,s);
-
-			BufferedImage<RFLOAT>& img = mtfImage[optGroup][s];
-			const double as = angpix[optGroup] * boxSizes[optGroup];
-
-			// @TODO: replace by scaled radial average (test)
-
-			for (int y = 0; y < s;  y++)
-			for (int x = 0; x < sh; x++)
-			{
-				const double xx = x/as;  // logical X-coordinate in 1/A
-				const double yy = y < sh-1? y/as : (y-s)/as; // logical Y-coordinate in 1/A
-
-				RFLOAT res = sqrt(xx*xx + yy*yy); // get resolution in 1/Ang
-				int i_0 = FLOOR(res / res_per_elem);
-				RFLOAT mtf;
-
-				// check boundaries of the array
-				if (i_0 >= mtfc-1)
-				{
-					mtf = mtf_value[mtfc-1];
-				}
-				else if (i_0 <= 0)
-				{
-					mtf = mtf_value[0];
-				}
-				else
-				{
-					// linear interpolation:
-					RFLOAT x_0 = mtf_resol[i_0];
-					RFLOAT y_0 = mtf_value[i_0];
-					RFLOAT x_1 = mtf_resol[i_0 + 1];
-					RFLOAT y_1 = mtf_value[i_0 + 1];
-
-					mtf = y_0 + (y_1 - y_0)*(res - x_0)/(x_1 - x_0);
-				}
-
-				img(x,y) = mtf;
-			}
-		}
+		std::shared_lock<std::shared_mutex> rlock(mtfCacheMutex.mtx);
+		auto it = mtfImage[optGroup].find(s);
+		if (it != mtfImage[optGroup].end())
+			return it->second;
 	}
 
-	return mtfImage[optGroup][s];
+	std::unique_lock<std::shared_mutex> wlock(mtfCacheMutex.mtx);
+	{
+		auto it = mtfImage[optGroup].find(s);
+		if (it != mtfImage[optGroup].end())
+			return it->second;
+
+		if (mtfImage[optGroup].size() > 100)
+		{
+			std::cerr << "Warning: " << (mtfImage[optGroup].size()+1)
+			          << " mtf images in cache for the same ObservationModel." << std::endl;
+		}
+
+		if (optGroup >= originalAngpix.size())
+		{
+			REPORT_ERROR("For MTF correction, the rlnMicrographOriginalPixelSize column is necessary in the optics table.");
+		}
+
+		MetaDataTable MDmtf;
+		MDmtf.read(fnMtfs[optGroup]);
+		const int mtfc = MDmtf.numberOfObjects();
+
+		std::vector<RFLOAT> mtf_resol(mtfc), mtf_value(mtfc);
+
+		for (int i = 0; i < mtfc; i++)
+		{
+			const RFLOAT resol_inv_pixel = MDmtf.getRfloat(EMDL_RESOLUTION_INVPIXEL, i);
+
+			mtf_resol[i] = resol_inv_pixel / originalAngpix[optGroup]; // resolution needs to be given in 1/Ang
+			mtf_value[i] = MDmtf.getRfloat(EMDL_POSTPROCESS_MTF_VALUE, i);
+
+			if (mtf_value[i] < 1e-10)
+			{
+				std::cerr << " i= " << i <<  " mtf_value[i]= " << mtf_value[i] << std::endl;
+				REPORT_ERROR("ERROR: zero or negative values encountered in MTF curve: " + fnMtfs[optGroup]);
+			}
+
+		}
+
+		// Calculate slope of resolution (in 1/A) per element in the MTF array, in order to interpolate below
+		RFLOAT res_per_elem = (mtf_resol[mtfc-1] - mtf_resol[0]) / (RFLOAT)(mtfc);
+
+		if (res_per_elem < 1e-10)
+		{
+			REPORT_ERROR(" ERROR: the resolution in the MTF star file does not go up....");
+		}
+
+		const int sh = s/2 + 1;
+		BufferedImage<RFLOAT>& img = mtfImage[optGroup][s];
+		img = BufferedImage<RFLOAT>(sh, s);
+		const double as = angpix[optGroup] * boxSizes[optGroup];
+
+		for (int y = 0; y < s;  y++)
+		for (int x = 0; x < sh; x++)
+		{
+			const double xx = x/as;  // logical X-coordinate in 1/A
+			const double yy = y < sh-1? y/as : (y-s)/as; // logical Y-coordinate in 1/A
+
+			RFLOAT res = sqrt(xx*xx + yy*yy); // get resolution in 1/Ang
+			int i_0 = FLOOR(res / res_per_elem);
+			RFLOAT mtf;
+
+			// check boundaries of the array
+			if (i_0 >= mtfc-1)
+			{
+				mtf = mtf_value[mtfc-1];
+			}
+			else if (i_0 <= 0)
+			{
+				mtf = mtf_value[0];
+			}
+			else
+			{
+				// linear interpolation:
+				RFLOAT x_0 = mtf_resol[i_0];
+				RFLOAT y_0 = mtf_value[i_0];
+				RFLOAT x_1 = mtf_resol[i_0 + 1];
+				RFLOAT y_1 = mtf_value[i_0 + 1];
+
+				mtf = y_0 + (y_1 - y_0)*(res - x_0)/(x_1 - x_0);
+			}
+
+			img(x,y) = mtf;
+		}
+		return img;
+	}
 }
 
 const BufferedImage<RFLOAT>& ObservationModel::getAverageMtfImage(int s)
 {
-	#pragma omp critical(ObservationModel_getAverageMtfImage)
 	{
-		if (avgMtfImage.find(s) == avgMtfImage.end())
-		{
-			// get first mtfImage
-			avgMtfImage[s] = getMtfImage(0, s);
-
-			// Then add rest of optics groups
-			for (int i = 1; i < mtfImage.size(); i++)
-			{
-				avgMtfImage[s] += getMtfImage(i, s);
-			}
-
-			avgMtfImage[s] /= (RFLOAT)mtfImage.size();
-		}
-
+		std::shared_lock<std::shared_mutex> rlock(avgMtfCacheMutex.mtx);
+		auto it = avgMtfImage.find(s);
+		if (it != avgMtfImage.end())
+			return it->second;
 	}
 
-	return avgMtfImage[s];
+	std::unique_lock<std::shared_mutex> wlock(avgMtfCacheMutex.mtx);
+	auto it = avgMtfImage.find(s);
+	if (it != avgMtfImage.end())
+		return it->second;
+
+	BufferedImage<RFLOAT> img = getMtfImage(0, s);
+	for (int i = 1; i < mtfImage.size(); i++)
+	{
+		img += getMtfImage(i, s);
+	}
+	img /= (RFLOAT)mtfImage.size();
+	auto res = avgMtfImage.emplace(s, std::move(img));
+	return res.first->second;
 }
 
 const BufferedImage<Complex>& ObservationModel::getPhaseCorrection(int optGroup, int s)
 {
-	#pragma omp critical(ObservationModel_getPhaseCorrection)
 	{
-		if (phaseCorr[optGroup].find(s) == phaseCorr[optGroup].end())
-		{
-			if (phaseCorr[optGroup].size() > 100)
-			{
-				std::cerr << "Warning: " << (phaseCorr[optGroup].size()+1)
-				          << " phase shift images in cache for the same ObservationModel." << std::endl;
-			}
-
-			const int sh = s/2 + 1;
-
-			phaseCorr[optGroup][s] = BufferedImage<Complex>(sh,s);
-
-			BufferedImage<Complex>& img = phaseCorr[optGroup][s];
-			const double as = angpix[optGroup] * boxSizes[optGroup];
-			const Matrix2D<RFLOAT>& M = magMatrices[optGroup];
-			
-			for (int y = 0; y < s;  y++)
-			for (int x = 0; x < sh; x++)
-			{
-				double phase = 0.0;
-
-				for (int i = 0; i < oddZernikeCoeffs[optGroup].size(); i++)
-				{
-					int m, n;
-					Zernike::oddIndexToMN(i, m, n);
-
-					const double xx0 = x/as;
-					const double yy0 = y < sh-1? y/as : (y-s)/as;
-					
-					const double xx = M(0,0) * xx0 + M(0,1) * yy0;
-					const double yy = M(1,0) * xx0 + M(1,1) * yy0;
-
-					phase += oddZernikeCoeffs[optGroup][i] * Zernike::Z_cart(m,n,xx,yy);
-				}
-
-				img(x,y).real = cos(phase);
-				img(x,y).imag = sin(phase);
-			}
-		}
+		std::shared_lock<std::shared_mutex> rlock(phaseCorrCacheMutex.mtx);
+		auto it = phaseCorr[optGroup].find(s);
+		if (it != phaseCorr[optGroup].end())
+			return it->second;
 	}
 
-	return phaseCorr[optGroup][s];
+	std::unique_lock<std::shared_mutex> wlock(phaseCorrCacheMutex.mtx);
+	auto it = phaseCorr[optGroup].find(s);
+	if (it != phaseCorr[optGroup].end())
+		return it->second;
+
+	if (phaseCorr[optGroup].size() > 100)
+	{
+		std::cerr << "Warning: " << (phaseCorr[optGroup].size()+1)
+		          << " phase shift images in cache for the same ObservationModel." << std::endl;
+	}
+
+	const int sh = s/2 + 1;
+	BufferedImage<Complex>& img = phaseCorr[optGroup][s];
+	img = BufferedImage<Complex>(sh, s);
+	const double as = angpix[optGroup] * boxSizes[optGroup];
+	const Matrix2D<RFLOAT>& M = magMatrices[optGroup];
+	const double m00 = M(0,0), m01 = M(0,1), m10 = M(1,0), m11 = M(1,1);
+
+	const size_t ncoeffs = oddZernikeCoeffs[optGroup].size();
+	std::vector<int> m_arr(ncoeffs), n_arr(ncoeffs);
+	for (size_t i = 0; i < ncoeffs; i++)
+	{
+		Zernike::oddIndexToMN((int)i, m_arr[i], n_arr[i]);
+	}
+	
+	for (int y = 0; y < s;  y++)
+	{
+		const double yy0 = y < sh-1? y/as : (y-s)/as;
+		for (int x = 0; x < sh; x++)
+		{
+			const double xx0 = x/as;
+			const double xx = m00 * xx0 + m01 * yy0;
+			const double yy = m10 * xx0 + m11 * yy0;
+
+			double phase = 0.0;
+
+			for (size_t i = 0; i < ncoeffs; i++)
+			{
+				phase += oddZernikeCoeffs[optGroup][i] * Zernike::Z_cart(m_arr[i], n_arr[i], xx, yy);
+			}
+
+			double sp, cp;
+			SINCOS(phase, &sp, &cp);
+			img(x,y).real = cp;
+			img(x,y).imag = sp;
+		}
+	}
+	return img;
 }
 
 const BufferedImage<RFLOAT>& ObservationModel::getGammaOffset(int optGroup, int s)
 {
-	#pragma omp critical(ObservationModel_getGammaOffset)
 	{
-		if (gammaOffset[optGroup].find(s) == gammaOffset[optGroup].end())
-		{
-			if (gammaOffset[optGroup].size() > 100)
-			{
-				std::cerr << "Warning: " << (gammaOffset[optGroup].size()+1)
-				          << " gamma offset images in cache for the same ObservationModel." << std::endl;
-			}
-
-			const int sh = s/2 + 1;
-			gammaOffset[optGroup][s] = BufferedImage<RFLOAT>(sh,s);
-			BufferedImage<RFLOAT>& img = gammaOffset[optGroup][s];
-
-			const double as = angpix[optGroup] * boxSizes[optGroup];
-			const Matrix2D<RFLOAT>& M = magMatrices[optGroup];
-
-			for (int y = 0; y < s;  y++)
-			for (int x = 0; x < sh; x++)
-			{
-				double phase = 0.0;
-
-				for (int i = 0; i < evenZernikeCoeffs[optGroup].size(); i++)
-				{
-					int m, n;
-					Zernike::evenIndexToMN(i, m, n);
-
-					const double xx0 = x/as;
-					const double yy0 = y < sh-1? y/as : (y-s)/as;
-					
-					const double xx = M(0,0) * xx0 + M(0,1) * yy0;
-					const double yy = M(1,0) * xx0 + M(1,1) * yy0;
-
-					phase += evenZernikeCoeffs[optGroup][i] * Zernike::Z_cart(m,n,xx,yy);
-				}
-
-				img(x,y) = phase;
-			}
-		}
+		std::shared_lock<std::shared_mutex> rlock(gammaOffsetCacheMutex.mtx);
+		auto it = gammaOffset[optGroup].find(s);
+		if (it != gammaOffset[optGroup].end())
+			return it->second;
 	}
 
-	return gammaOffset[optGroup][s];
+	std::unique_lock<std::shared_mutex> wlock(gammaOffsetCacheMutex.mtx);
+	auto it = gammaOffset[optGroup].find(s);
+	if (it != gammaOffset[optGroup].end())
+		return it->second;
+
+	if (gammaOffset[optGroup].size() > 100)
+	{
+		std::cerr << "Warning: " << (gammaOffset[optGroup].size()+1)
+		          << " gamma offset images in cache for the same ObservationModel." << std::endl;
+	}
+
+	const int sh = s/2 + 1;
+	BufferedImage<RFLOAT>& img = gammaOffset[optGroup][s];
+	img = BufferedImage<RFLOAT>(sh, s);
+
+	const double as = angpix[optGroup] * boxSizes[optGroup];
+	const Matrix2D<RFLOAT>& M = magMatrices[optGroup];
+	const double m00 = M(0,0), m01 = M(0,1), m10 = M(1,0), m11 = M(1,1);
+
+	const size_t ncoeffs = evenZernikeCoeffs[optGroup].size();
+	std::vector<int> m_arr(ncoeffs), n_arr(ncoeffs);
+	for (size_t i = 0; i < ncoeffs; i++)
+	{
+		Zernike::evenIndexToMN((int)i, m_arr[i], n_arr[i]);
+	}
+
+	for (int y = 0; y < s;  y++)
+	{
+		const double yy0 = y < sh-1? y/as : (y-s)/as;
+		for (int x = 0; x < sh; x++)
+		{
+			const double xx0 = x/as;
+			const double xx = m00 * xx0 + m01 * yy0;
+			const double yy = m10 * xx0 + m11 * yy0;
+
+			double phase = 0.0;
+
+			for (size_t i = 0; i < ncoeffs; i++)
+			{
+				phase += evenZernikeCoeffs[optGroup][i] * Zernike::Z_cart(m_arr[i], n_arr[i], xx, yy);
+			}
+
+			img(x,y) = phase;
+		}
+	}
+	return img;
 }
 
 Matrix2D<RFLOAT> ObservationModel::applyAnisoMag(Matrix2D<RFLOAT> A3D, int opticsGroup)
 {
-	Matrix2D<RFLOAT> out;
-
 	if (hasMagMatrices)
 	{
-		Matrix2D<RFLOAT> mag3D(3,3);
-		mag3D.initIdentity();
+		const Matrix2D<RFLOAT>& M = magMatrices[opticsGroup];
+		const RFLOAT m00 = M(0, 0), m01 = M(0, 1);
+		const RFLOAT m10 = M(1, 0), m11 = M(1, 1);
+		const RFLOAT inv_det = (RFLOAT)1.0 / (m00 * m11 - m01 * m10);
+		const RFLOAT inv00 =  m11 * inv_det;
+		const RFLOAT inv01 = -m01 * inv_det;
+		const RFLOAT inv10 = -m10 * inv_det;
+		const RFLOAT inv11 =  m00 * inv_det;
 
-		mag3D(0,0) = magMatrices[opticsGroup](0,0);
-		mag3D(0,1) = magMatrices[opticsGroup](0,1);
-		mag3D(1,0) = magMatrices[opticsGroup](1,0);
-		mag3D(1,1) = magMatrices[opticsGroup](1,1);
-		out = mag3D.inv() * A3D;
+		// Analytic product inv(diag(M, 1)) * A3D in-place (rows 0 and 1)
+		const int ncols = MAT_XSIZE(A3D);
+		for (int c = 0; c < ncols; c++)
+		{
+			const RFLOAT a0 = A3D(0, c);
+			const RFLOAT a1 = A3D(1, c);
+			A3D(0, c) = inv00 * a0 + inv01 * a1;
+			A3D(1, c) = inv10 * a0 + inv11 * a1;
+		}
 	}
-	else
-	{
-		out = A3D;
-	}
-
-	return out;
+	return A3D;
 }
 
 Matrix2D<RFLOAT> ObservationModel::applyScaleDifference(
@@ -1470,7 +1579,10 @@ void ObservationModel::saveNew(
 		std::string tablename)
 {
 	std::string tmpfilename = filename + ".tmp";
-	std::ofstream of(tmpfilename);
+	std::vector<char> io_buf(4ULL << 20);
+	std::ofstream of;
+	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+	of.open(tmpfilename);
 
 	if (generalMdt.numberOfObjects() > 0)
     {
@@ -1484,13 +1596,17 @@ void ObservationModel::saveNew(
 	particlesMdt.setName(tablename);
 	particlesMdt.write(of);
 
+	of.close();
 	std::rename(tmpfilename.c_str(), filename.c_str());
 }
 
 void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, std::string tablename)
 {
 	std::string tmpfilename = filename + ".tmp";
-	std::ofstream of(tmpfilename);
+	std::vector<char> io_buf(4ULL << 20);
+	std::ofstream of;
+	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+	of.open(tmpfilename);
 
     if (generalMdt.numberOfObjects() > 0)
     {
@@ -1504,6 +1620,7 @@ void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, s
 	particlesMdt.setName(tablename);
 	particlesMdt.write(of);
 
+	of.close();
 	std::rename(tmpfilename.c_str(), filename.c_str());
 }
 

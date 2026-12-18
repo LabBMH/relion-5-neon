@@ -7,6 +7,9 @@
 #ifdef ACC_DOUBLE_PRECISION
 __device__ inline double cuda_atomic_add(double* address, double val)
 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+	return atomicAdd(address, val);
+#else
 	unsigned long long int* address_as_ull = (unsigned long long int*)address;
 	unsigned long long int old = *address_as_ull, assumed;
 	do
@@ -16,6 +19,7 @@ __device__ inline double cuda_atomic_add(double* address, double val)
 	}
 	while (assumed != old); // Note: uses integer comparison to avoid hang in case of NaN (since NaN != NaN)
 	return __longlong_as_double(old);
+#endif
 }
 #else
 __device__ inline void cuda_atomic_add(float* address, float value)
@@ -41,18 +45,17 @@ template< typename T1, typename T2 >
 static inline
 __device__ int ceilfracf(T1 a, T2 b)
 {
-//	return __float2int_ru(__fdividef( (float)a, (float)b ) );
-	return (int)(a/b + 1);
+	return (a <= 0) ? 0 : (int)((a + b - 1) / b);
 }
 
 static inline
 __device__ XFLOAT no_tex2D(XFLOAT* mdl, XFLOAT xp, XFLOAT yp, int mdlX, int mdlInitY)
 {
-	int x0 = floorf(xp);
+	int x0 = (int)floor(xp);
 	XFLOAT fx = xp - x0;
 	int x1 = x0 + 1;
 
-	int y0 = floorf(yp);
+	int y0 = (int)floor(yp);
 	XFLOAT fy = yp - y0;
 	y0 -= mdlInitY;
 	int y1 = y0 + 1;
@@ -73,16 +76,16 @@ __device__ XFLOAT no_tex2D(XFLOAT* mdl, XFLOAT xp, XFLOAT yp, int mdlX, int mdlI
 static inline
 __device__ XFLOAT no_tex3D(XFLOAT* mdl, XFLOAT xp, XFLOAT yp, XFLOAT zp, int mdlX, int mdlXY, int mdlInitY, int mdlInitZ)
 {
-	int x0 = floorf(xp);
+	int x0 = (int)floor(xp);
 	XFLOAT fx = xp - x0;
 	int x1 = x0 + 1;
 
-	int y0 = floorf(yp);
+	int y0 = (int)floor(yp);
 	XFLOAT fy = yp - y0;
 	y0 -= mdlInitY;
 	int y1 = y0 + 1;
 
-	int z0 = floorf(zp);
+	int z0 = (int)floor(zp);
 	XFLOAT fz = zp - z0;
 	z0 -= mdlInitZ;
 	int z1 = z0 + 1;
@@ -112,8 +115,8 @@ __device__ __forceinline__ void translatePixel(
 		int y,
 		XFLOAT tx,
 		XFLOAT ty,
-		XFLOAT &real,
-		XFLOAT &imag,
+		XFLOAT real,
+		XFLOAT imag,
 		XFLOAT &tReal,
 		XFLOAT &tImag)
 {
@@ -135,8 +138,8 @@ __device__ __forceinline__ void translatePixel(
 		XFLOAT tx,
 		XFLOAT ty,
 		XFLOAT tz,
-		XFLOAT &real,
-		XFLOAT &imag,
+		XFLOAT real,
+		XFLOAT imag,
 		XFLOAT &tReal,
 		XFLOAT &tImag)
 {
@@ -206,17 +209,107 @@ __global__ void cuda_kernel_array_over_threshold(
 	}
 }
 
+// O(log N) binary search (single thread) preserving exact original boundary semantics:
+// returns first k in [1, size_m1] such that data[k-1] <= threshold < data[k], or 0 if none exists.
 template< typename T>
 __global__ void cuda_kernel_find_threshold_idx_in_cumulative(
-		T *data,
+		const T *data,
 		T threshold,
-		size_t size_m1, //data size minus 1
+		size_t size_m1, // data size minus 1
 		size_t *idx,
-        int block_size)
+		int block_size)
 {
-	size_t i = blockIdx.x * block_size + threadIdx.x;
-	if (i < size_m1 && data[i] <= threshold && threshold < data[i+1])
-		idx[0] = i+1;
+	if (threadIdx.x != 0 || blockIdx.x != 0)
+		return;
+	if (!(size_m1 > 0 && data[0] <= threshold && threshold < data[size_m1]))
+	{
+		idx[0] = 0;
+		return;
+	}
+	size_t lo = 0;
+	size_t hi = size_m1; // invariant: data[lo] <= threshold < data[hi]
+	while (lo + 1 < hi)
+	{
+		size_t mid = lo + ((hi - lo) >> 1);
+		if (data[mid] <= threshold)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	idx[0] = hi;
+}
+
+template <typename T>
+struct ThresholdSumResult
+{
+	T sum_weight;
+	T significant_weight;
+	size_t threshold_idx;
+	size_t nr_significant;
+};
+
+// Single-launch fused extraction of sum_weight, threshold_idx, nr_significant, and significant_weight
+// Computes threshold in double precision before casting to T, matching host (1 - adaptive_fraction) * op.sum_weight
+template< typename T>
+__global__ void cuda_kernel_extract_threshold_and_sum(
+		const T *sorted,
+		const T *cumulative_sum,
+		size_t n,
+		double one_minus_adaptive_fraction,
+		int maximum_significants,
+		ThresholdSumResult<T> *out)
+{
+	if (threadIdx.x != 0 || blockIdx.x != 0)
+		return;
+	if (n == 0)
+	{
+		out->sum_weight = (T)0;
+		out->significant_weight = (T)0;
+		out->threshold_idx = 0;
+		out->nr_significant = 0;
+		return;
+	}
+	const T sum_w = cumulative_sum[n - 1];
+	const T threshold = (T)(one_minus_adaptive_fraction * (double)sum_w);
+	size_t thresh_idx = 0;
+	if (n > 1 && cumulative_sum[0] <= threshold && threshold < sum_w)
+	{
+		size_t lo = 0;
+		size_t hi = n - 1;
+		while (lo + 1 < hi)
+		{
+			size_t mid = lo + ((hi - lo) >> 1);
+			if (cumulative_sum[mid] <= threshold)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		thresh_idx = hi;
+	}
+	size_t nr_sig = n - thresh_idx;
+	if (nr_sig > 0 && maximum_significants > 0 && nr_sig > (size_t)maximum_significants)
+	{
+		nr_sig = (size_t)maximum_significants;
+		thresh_idx = n - nr_sig;
+	}
+	out->sum_weight = sum_w;
+	out->threshold_idx = thresh_idx;
+	out->nr_significant = nr_sig;
+	out->significant_weight = (thresh_idx < n) ? sorted[thresh_idx] : (T)0;
+}
+
+// Scatter sparse fine-pass weights into dense sorted_weights on GPU
+__global__ inline void cuda_kernel_scatter_weights(
+		const XFLOAT * __restrict__ weights,
+		const size_t * __restrict__ rot_idx,
+		const size_t * __restrict__ trans_idx,
+		XFLOAT * __restrict__ sorted_weights,
+		size_t count,
+		size_t translation_num)
+{
+	size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i < count)
+		sorted_weights[rot_idx[i] * translation_num + trans_idx[i]] = weights[i];
 }
 
 template<bool check_max_r2>

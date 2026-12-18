@@ -28,12 +28,61 @@ JobWindow::JobWindow(int _x, int _y, int _w, int _h, const char* title ) : Fl_Bo
 void JobWindow::clear()
 {
 	tabs = NULL;
-	tab1 = tab2 = tab3 = tab4 = tab5 = tab6 = tab7 = runtab = NULL;
-	group1 = group2 = group3 = group4 = group5 = group6 = group7 = queue_group = NULL;
+	tab1 = tab2 = tab3 = tab4 = tab5 = tab6 = tab7 = tab8 = runtab = NULL;
+	group0 = group1 = group2 = group3 = group4 = group5 = group6 = group7 = group8 = group9 = queue_group = NULL;
+	sub_groups.clear();
 	current_y = start_y = 0;
 	is_continue = false;
 	is_tomo = false;
 	guientries.clear();
+}
+
+Fl_Group *JobWindow::makeSubGroup()
+{
+	Fl_Group *g = new Fl_Group(x, y + TABHEIGHT, w, h - MENUHEIGHT - TABHEIGHT, "");
+	g->resizable(NULL);
+	sub_groups.push_back(g);
+	return g;
+}
+
+void JobWindow::rescaleLayout(int gx, int gy, int gw, int gh, double scale)
+{
+	if (tabs == NULL)
+		return;
+	const int scaled_tab_h = relion_neon::scaled(TABHEIGHT);
+	const int tab_y = gy + scaled_tab_h;
+	const int tab_h = std::max(60, gh - scaled_tab_h);
+	const int tab_font = relion_neon::scaledFont(13);
+
+	tabs->resize(gx, gy, gw, gh);
+	tabs->labelsize(tab_font);
+	tabs->init_sizes();
+
+	Fl_Group *all_tabs[9] = {tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, runtab};
+	for (int i = 0; i < 9; i++)
+	{
+		if (all_tabs[i] != NULL)
+		{
+			all_tabs[i]->resize(gx, tab_y, gw, tab_h);
+			all_tabs[i]->labelsize(tab_font);
+			all_tabs[i]->init_sizes();
+		}
+	}
+	for (size_t i = 0; i < sub_groups.size(); i++)
+	{
+		if (sub_groups[i] != NULL)
+		{
+			sub_groups[i]->resize(gx, tab_y, gw, tab_h);
+			sub_groups[i]->init_sizes();
+		}
+	}
+
+	const int base_panel_w = (int)std::lround((double)(GUIWIDTH - WCOL0 - 10) * scale);
+	const int extra_w = gw - base_panel_w;
+	for (std::map<std::string, GuiEntry>::iterator it = guientries.begin(); it != guientries.end(); ++it)
+	{
+		it->second.applyScale(scale, gx, tab_y, extra_w);
+	}
 }
 
 void JobWindow::setupTabs(int nr_tabs)
@@ -55,63 +104,84 @@ void JobWindow::setupTabs(int nr_tabs)
 	if (nr_tabs >= 1) // there is always the running tab, which is not counted on the input nr_tabs!
 	{
 		tabs = new Fl_Tabs(x, current_y, w, h - MENUHEIGHT);
+		tabs->resizable(NULL);
+		tabs->color(GUI_BACKGROUND_COLOR);
+		tabs->selection_color(GUI_BACKGROUND_COLOR2);
 		current_y += TABHEIGHT;
+		const int tab_y = current_y;
+		const int tab_h = h - MENUHEIGHT - TABHEIGHT;
 		tabs->begin();
-		tab1 = new Fl_Group(x, current_y , w, h - MENUHEIGHT, "");
+		tab1 = new Fl_Group(x, tab_y, w, tab_h, "");
+		tab1->resizable(NULL);
 		tab1->end();
 		tab1->color(GUI_BACKGROUND_COLOR);
 		tab1->selection_color(GUI_BACKGROUND_COLOR2);
 		if (nr_tabs >= 2)
 		{
-			tab2 = new Fl_Group(x, current_y , w, h - MENUHEIGHT, "");
+			tab2 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab2->resizable(NULL);
 			tab2->end();
 			tab2->color(GUI_BACKGROUND_COLOR);
 			tab2->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 3)
 		{
-			tab3 = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+			tab3 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab3->resizable(NULL);
 			tab3->end();
 			tab3->color(GUI_BACKGROUND_COLOR);
 			tab3->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 4)
 		{
-			tab4 = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+			tab4 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab4->resizable(NULL);
 			tab4->end();
 			tab4->color(GUI_BACKGROUND_COLOR);
 			tab4->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 5)
 		{
-			tab5 = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+			tab5 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab5->resizable(NULL);
 			tab5->end();
 			tab5->color(GUI_BACKGROUND_COLOR);
 			tab5->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 6)
 		{
-			tab6 = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+			tab6 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab6->resizable(NULL);
 			tab6->end();
 			tab6->color(GUI_BACKGROUND_COLOR);
 			tab6->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 7)
 		{
-			tab7 = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+			tab7 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab7->resizable(NULL);
 			tab7->end();
 			tab7->color(GUI_BACKGROUND_COLOR);
 			tab7->selection_color(GUI_BACKGROUND_COLOR2);
 		}
 		if (nr_tabs >= 8)
 		{
-			std::cerr << "ERROR: only 7 job-specific tabs implemented..." << std::endl;
+			tab8 = new Fl_Group(x, tab_y, w, tab_h, "");
+			tab8->resizable(NULL);
+			tab8->end();
+			tab8->color(GUI_BACKGROUND_COLOR);
+			tab8->selection_color(GUI_BACKGROUND_COLOR2);
+		}
+		if (nr_tabs >= 9)
+		{
+			std::cerr << "ERROR: only 8 job-specific tabs implemented..." << std::endl;
 			exit(1);
 		}
 		current_y += 15;
 		start_y = current_y;
 
-		runtab = new Fl_Group(x, current_y, w, h - MENUHEIGHT, "");
+		runtab = new Fl_Group(x, tab_y, w, tab_h, "");
+		runtab->resizable(NULL);
 		runtab->label("Running");
 		// Fill this in later, when we have the joboptions
 		runtab->end();
@@ -148,7 +218,7 @@ void JobWindow::setupRunTab()
 		current_y += STEPY/4;
 
 	// Set up queue groups for running tab
-	queue_group = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	queue_group = makeSubGroup();
 	queue_group->end();
 
 	place("do_queue", TOGGLE_LEAVE_ACTIVE, queue_group);
@@ -495,7 +565,7 @@ void JobWindow::initialiseImportWindow()
 	tab1->label("Movies/mics");
 	resetHeight();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	place("do_raw", TOGGLE_DEACTIVATE, group1, false);
@@ -527,7 +597,7 @@ void JobWindow::initialiseImportWindow()
 	tab2->label("Others");
 	resetHeight();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_other", TOGGLE_DEACTIVATE, group2, false);
 	group2->begin();
@@ -551,7 +621,7 @@ void JobWindow::initialiseImportWindow()
 
 void JobWindow::initialiseMotioncorrWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -574,7 +644,7 @@ void JobWindow::initialiseMotioncorrWindow()
 	current_y += STEPY/2;
     if (!is_tomo)
     {
-        group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+        group1 = makeSubGroup();
         group1->end();
         place("do_dose_weighting", TOGGLE_DEACTIVATE, group1);
         group1->begin();
@@ -584,7 +654,7 @@ void JobWindow::initialiseMotioncorrWindow()
         guientries["do_dose_weighting"].cb_menu_i(); // make default active
     }
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_save_ps", TOGGLE_DEACTIVATE, group2);
 	group2->begin();
@@ -606,7 +676,7 @@ void JobWindow::initialiseMotioncorrWindow()
 	place("fn_defect", TOGGLE_DEACTIVATE);
 
 	current_y += STEPY/2;
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_own_motioncor", TOGGLE_DEACTIVATE, group4, true);
 	group4->begin();
@@ -618,11 +688,25 @@ void JobWindow::initialiseMotioncorrWindow()
 	guientries["do_own_motioncor"].cb_menu_i(); // make default active
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_mc_gpu = makeSubGroup();
+	grp_mc_gpu->end();
+	place("do_own_motioncor_gpu", TOGGLE_LEAVE_ACTIVE, grp_mc_gpu);
+	grp_mc_gpu->begin();
+	place("own_motioncor_gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_mc_gpu->end();
+	guientries["do_own_motioncor_gpu"].cb_menu_i();
+
+	tab3->end();
 }
 
 void JobWindow::initialiseCtffindWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -634,7 +718,7 @@ void JobWindow::initialiseCtffindWindow()
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	place("do_phaseshift", TOGGLE_DEACTIVATE, group1);
@@ -653,7 +737,7 @@ void JobWindow::initialiseCtffindWindow()
 	tab1->end();
 
 	tab2->begin();
-	tab2->label("CTFFIND-4.1");
+	tab2->label("CTFFIND-4.1/5.0");
 	resetHeight();
 
 	place("fn_ctffind_exe", TOGGLE_DEACTIVATE);
@@ -682,6 +766,28 @@ void JobWindow::initialiseCtffindWindow()
     }
 	tab2->end();
 
+	tab3->begin();
+	tab3->label("CTFFIND-5.0");
+	resetHeight();
+
+	place("do_tilt_search", TOGGLE_DEACTIVATE);
+
+	current_y += STEPY/2;
+	group2 = makeSubGroup();
+	group2->end();
+	place("do_thickness", TOGGLE_DEACTIVATE, group2);
+	group2->begin();
+	place("thickness_1d", TOGGLE_DEACTIVATE);
+	place("thickness_2d", TOGGLE_DEACTIVATE);
+	place("thickness_res_min", TOGGLE_DEACTIVATE);
+	place("thickness_res_max", TOGGLE_DEACTIVATE);
+	place("thickness_rounded_square", TOGGLE_DEACTIVATE);
+	place("thickness_downweight", TOGGLE_DEACTIVATE);
+	group2->end();
+	guientries["do_thickness"].cb_menu_i();
+
+	tab3->end();
+
 }
 
 void JobWindow::initialiseManualpickWindow()
@@ -700,7 +806,7 @@ void JobWindow::initialiseManualpickWindow()
 
 	current_y += STEPY/2;
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_fom_threshold", TOGGLE_DEACTIVATE, group1);
 	group1->begin();
@@ -731,7 +837,7 @@ void JobWindow::initialiseManualpickWindow()
 	tab3->begin();
 	tab3->label("Colors");
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 
 	resetHeight();
@@ -797,7 +903,7 @@ void JobWindow::initialiseAutopickWindow()
     // Add a little spacer
     current_y += STEPY/4;
 
-    group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group5 = makeSubGroup();
     group5->end();
     place("do_topaz_train", TOGGLE_DEACTIVATE, group5);
     group5->begin();
@@ -805,7 +911,7 @@ void JobWindow::initialiseAutopickWindow()
     place("topaz_nr_particles", TOGGLE_DEACTIVATE);
     place("topaz_train_picks", TOGGLE_DEACTIVATE);
 
-    group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group6 = makeSubGroup();
     group6->end();
 
     place("do_topaz_train_parts", TOGGLE_DEACTIVATE, group6);
@@ -821,7 +927,7 @@ void JobWindow::initialiseAutopickWindow()
     // Add a little spacer
     current_y += STEPY/4;
 
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 
 	place("do_topaz_pick", TOGGLE_DEACTIVATE, group7);
@@ -830,7 +936,7 @@ void JobWindow::initialiseAutopickWindow()
 	group7->begin();
 	place("topaz_model", TOGGLE_DEACTIVATE);
 
-    group8 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group8 = makeSubGroup();
     group8->end();
 
     place("do_topaz_filaments", TOGGLE_DEACTIVATE, group8);
@@ -855,7 +961,7 @@ void JobWindow::initialiseAutopickWindow()
 
 	place("fn_refs_autopick", TOGGLE_DEACTIVATE);
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_ref3d", TOGGLE_DEACTIVATE, group1);
 	group1->begin();
@@ -866,7 +972,7 @@ void JobWindow::initialiseAutopickWindow()
 	guientries["do_ref3d"].cb_menu_i();
 
 	//set up group
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 
 	// Add a little spacer
@@ -907,7 +1013,7 @@ void JobWindow::initialiseAutopickWindow()
 	// Set up queue groups for running tab
 	place("shrink", TOGGLE_DEACTIVATE);
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group3);
 
@@ -922,7 +1028,7 @@ void JobWindow::initialiseAutopickWindow()
 	tab6->label("Helix");
 	resetHeight();
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 
 	place("do_pick_helical_segments", TOGGLE_DEACTIVATE, group4);
@@ -952,7 +1058,7 @@ void JobWindow::initialiseAutopickWindow()
 
     current_y += STEPY/2;
 
-    group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group5 = makeSubGroup();
     group5->end();
 
     place("do_amyloid_tracing", TOGGLE_DEACTIVATE, group5);
@@ -966,7 +1072,7 @@ void JobWindow::initialiseAutopickWindow()
 
     current_y += STEPY/2;
 
-    group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group6 = makeSubGroup();
     group6->end();
 
     place("do_amyloid_carbon", TOGGLE_DEACTIVATE, group6);
@@ -987,7 +1093,7 @@ void JobWindow::initialiseAutopickWindow()
 
 void JobWindow::initialiseExtractWindow()
 {
-	setupTabs(3);
+	setupTabs(4);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -999,7 +1105,7 @@ void JobWindow::initialiseExtractWindow()
 	place("coords_suffix", TOGGLE_DEACTIVATE);
 	current_y += STEPY/2;
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	place("do_reextract", TOGGLE_DEACTIVATE, group1);
@@ -1008,7 +1114,7 @@ void JobWindow::initialiseExtractWindow()
 
 	place("fndata_reextract", TOGGLE_DEACTIVATE);
 	place("do_reset_offsets", TOGGLE_DEACTIVATE);
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 	place("do_recenter", TOGGLE_DEACTIVATE, group7);
 
@@ -1037,7 +1143,7 @@ void JobWindow::initialiseExtractWindow()
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_norm", TOGGLE_DEACTIVATE, group3);
 
@@ -1057,7 +1163,7 @@ Pixels values higher than this many times the image stddev will be replaced with
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_rescale", TOGGLE_DEACTIVATE, group4);
 	group4->begin();
@@ -1068,7 +1174,7 @@ Pixels values higher than this many times the image stddev will be replaced with
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 	place("do_fom_threshold", TOGGLE_DEACTIVATE, group7);
 	group7->begin();
@@ -1081,7 +1187,7 @@ Pixels values higher than this many times the image stddev will be replaced with
 	tab3->label("Helix");
 	resetHeight();
 
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 
 	place("do_extract_helix", TOGGLE_DEACTIVATE, group5);
@@ -1100,6 +1206,20 @@ Pixels values higher than this many times the image stddev will be replaced with
 	guientries["do_extract_helix"].cb_menu_i();
 
 	tab3->end();
+
+	tab4->begin();
+	tab4->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_ext_gpu = makeSubGroup();
+	grp_ext_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_ext_gpu);
+	grp_ext_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_ext_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab4->end();
 }
 
 void JobWindow::initialiseSelectWindow()
@@ -1120,7 +1240,7 @@ void JobWindow::initialiseSelectWindow()
 	tab2->label("Class options");
 	resetHeight();
 
-	group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group6 = makeSubGroup();
 	group6->end();
 
 
@@ -1136,7 +1256,7 @@ void JobWindow::initialiseSelectWindow()
 	current_y += STEPY/2;
 
 	place("do_recenter", TOGGLE_DEACTIVATE);
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_regroup", TOGGLE_DEACTIVATE, group1);
 	group1->begin();
@@ -1149,7 +1269,7 @@ void JobWindow::initialiseSelectWindow()
 	tab3->label("Subsets");
 	resetHeight();
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 
 	place("do_select_values", TOGGLE_DEACTIVATE, group3);
@@ -1160,7 +1280,7 @@ void JobWindow::initialiseSelectWindow()
 	group3->end();
 	guientries["do_select_values"].cb_menu_i();
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 
 	// Add a little spacer
@@ -1173,7 +1293,7 @@ void JobWindow::initialiseSelectWindow()
 	group4->end();
 	guientries["do_discard"].cb_menu_i();
 
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 
 	// Add a little spacer
@@ -1193,7 +1313,7 @@ void JobWindow::initialiseSelectWindow()
 	tab4->label("Duplicates");
 	resetHeight();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_remove_duplicates", TOGGLE_DEACTIVATE, group2);
 	group2->begin();
@@ -1207,7 +1327,7 @@ void JobWindow::initialiseSelectWindow()
 	tab5->label("Filaments");
 	resetHeight();
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_filaments", TOGGLE_DEACTIVATE, group3);
 	group3->begin();
@@ -1242,7 +1362,7 @@ void JobWindow::initialiseClass2DWindow()
 	tab2->begin();
 	tab2->label("CTF");
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	resetHeight();
@@ -1267,7 +1387,7 @@ void JobWindow::initialiseClass2DWindow()
 	current_y += STEPY/2;
 
 	//set up groups
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 
 	place("do_em", TOGGLE_DEACTIVATE, group2);
@@ -1282,7 +1402,7 @@ void JobWindow::initialiseClass2DWindow()
 
 
 	//set up groups
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 
 	place("do_grad", TOGGLE_DEACTIVATE, group5);
@@ -1318,7 +1438,7 @@ void JobWindow::initialiseClass2DWindow()
 	tab4->label("Sampling");
 
 	//set up groups
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 
 	resetHeight();
@@ -1342,7 +1462,7 @@ void JobWindow::initialiseClass2DWindow()
 	tab5->label("Helix");
 	resetHeight();
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 
 	place("do_helix", TOGGLE_DEACTIVATE, group4);
@@ -1353,7 +1473,7 @@ void JobWindow::initialiseClass2DWindow()
 	place("do_bimodal_psi");
 	place("range_psi");
 
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 	place("do_restrict_xoff", TOGGLE_LEAVE_ACTIVE, group7);
 
@@ -1374,7 +1494,7 @@ void JobWindow::initialiseClass2DWindow()
 
 	place("do_parallel_discio");
 	place("nr_pool");
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group5, true);
 	group5->begin();
@@ -1386,7 +1506,7 @@ void JobWindow::initialiseClass2DWindow()
 	current_y += STEPY/2;
 
 	// Set up queue groups for running tab
-	group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group6 = makeSubGroup();
 	group6->end();
 
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group6);
@@ -1421,7 +1541,7 @@ void JobWindow::initialiseInimodelWindow()
 	tab2->begin();
 	tab2->label("CTF");
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	resetHeight();
@@ -1468,7 +1588,7 @@ void JobWindow::initialiseInimodelWindow()
 
 	place("do_parallel_discio");
 	place("nr_pool");
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group5, true);
 	group5->begin();
@@ -1480,7 +1600,7 @@ void JobWindow::initialiseInimodelWindow()
 	current_y += STEPY/2;
 
 	// Set up queue groups for running tab
-	group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group6 = makeSubGroup();
 	group6->end();
 
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group6);
@@ -1496,7 +1616,7 @@ void JobWindow::initialiseInimodelWindow()
 
 void JobWindow::initialiseClass3DWindow()
 {
-	setupTabs(7);
+	setupTabs(is_tomo ? 7 : 8);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -1533,7 +1653,7 @@ void JobWindow::initialiseClass3DWindow()
 	tab3->begin();
 	tab3->label("CTF");
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	resetHeight();
@@ -1553,7 +1673,7 @@ void JobWindow::initialiseClass3DWindow()
 	resetHeight();
 
 	//set up groups
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 
 	place("nr_classes", TOGGLE_DEACTIVATE);
@@ -1581,7 +1701,7 @@ void JobWindow::initialiseClass3DWindow()
 	current_y += STEPY/2;
 
 	// Blush group
-	group9 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group9 = makeSubGroup();
 	group9->end();
 	place("do_blush", TOGGLE_DEACTIVATE, group9);
 	group9->begin();
@@ -1595,7 +1715,7 @@ void JobWindow::initialiseClass3DWindow()
 	tab5->label("Sampling");
 
 	//set up groups
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 
 	resetHeight();
@@ -1607,7 +1727,7 @@ void JobWindow::initialiseClass3DWindow()
 	place("offset_range");
 	place("offset_step");
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 
 	place("do_local_ang_searches", TOGGLE_LEAVE_ACTIVE, group4);
@@ -1636,7 +1756,7 @@ void JobWindow::initialiseClass3DWindow()
 	tab6->begin();
 	tab6->label("Helix");
 	resetHeight();
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 
 	//helix_text", TOGGLE_DEACTIVATE); //(current_y, "Nov 21, 2015");
@@ -1658,7 +1778,7 @@ void JobWindow::initialiseClass3DWindow()
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group6 = makeSubGroup();
 	group6->end();
 	place("do_local_search_helical_symmetry", TOGGLE_DEACTIVATE, group6);
 	group6->begin();
@@ -1678,7 +1798,7 @@ void JobWindow::initialiseClass3DWindow()
 	place("do_parallel_discio");
 	place("nr_pool");
 	place("do_pad1");
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group7, true);
 	group7->begin();
@@ -1689,7 +1809,7 @@ void JobWindow::initialiseClass3DWindow()
 	current_y += STEPY/2;
 
 	// Set up queue groups for running tab
-	group8 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group8 = makeSubGroup();
 	group8->end();
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group8);
 	group8->begin();
@@ -1698,11 +1818,46 @@ void JobWindow::initialiseClass3DWindow()
 	guientries["use_gpu"].cb_menu_i(); // This is to make the default effective
 
 	tab7->end();
+
+	if (!is_tomo)
+	{
+		tab8->begin();
+		tab8->label("Neon");
+		resetHeight();
+
+		place("neon_c3d_pps_mode", TOGGLE_DEACTIVATE);
+		place2("neon_pps_prior", "neon_pps_start_iter", "PPS prior precision, live start iter:", TOGGLE_DEACTIVATE);
+
+		current_y += STEPY / 2;
+
+		Fl_Group *grp_c3d_foc = makeSubGroup();
+		grp_c3d_foc->end();
+		place("do_neon_focused", TOGGLE_DEACTIVATE, grp_c3d_foc);
+		grp_c3d_foc->begin();
+		place("fn_neon_focused_mask", TOGGLE_DEACTIVATE);
+		place("fn_neon_sub_ref", TOGGLE_DEACTIVATE);
+		place("do_neon_focused_pivot", TOGGLE_DEACTIVATE);
+		grp_c3d_foc->end();
+		guientries["do_neon_focused"].cb_menu_i();
+
+		current_y += STEPY / 2;
+
+		Fl_Group *grp_c3d_es = makeSubGroup();
+		grp_c3d_es->end();
+		place("do_neon_early_stop", TOGGLE_LEAVE_ACTIVE, grp_c3d_es);
+		grp_c3d_es->begin();
+		place3("neon_early_stop_pct", "neon_early_stop_min_iter", "neon_early_stop_patience",
+		       "Early-stop pct (%), min iter, patience:", TOGGLE_LEAVE_ACTIVE);
+		grp_c3d_es->end();
+		guientries["do_neon_early_stop"].cb_menu_i();
+
+		tab8->end();
+	}
 }
 
 void JobWindow::initialiseAutorefineWindow()
 {
-	setupTabs(7);
+	setupTabs(is_tomo ? 7 : 8);
 	tab1->begin();
 	tab1->label("I/O");
 	resetHeight();
@@ -1737,7 +1892,7 @@ void JobWindow::initialiseAutorefineWindow()
 	tab3->begin();
 	tab3->label("CTF");
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	resetHeight();
@@ -1767,7 +1922,7 @@ void JobWindow::initialiseAutorefineWindow()
 	current_y += STEPY/2;
 
     // Blush group
-    group9 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group9 = makeSubGroup();
     group9->end();
     place("do_blush", TOGGLE_DEACTIVATE, group9);
     group9->begin();
@@ -1801,7 +1956,7 @@ void JobWindow::initialiseAutorefineWindow()
 	tab6->begin();
 	tab6->label("Helix");
 	resetHeight();
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 
 	place("do_helix", TOGGLE_DEACTIVATE, group2);
@@ -1821,7 +1976,7 @@ void JobWindow::initialiseAutorefineWindow()
 	// Add a little spacer
 	current_y += STEPY/2;
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_local_search_helical_symmetry", TOGGLE_DEACTIVATE, group3);
 	group3->begin();
@@ -1842,7 +1997,7 @@ void JobWindow::initialiseAutorefineWindow()
 	place("do_parallel_discio");
 	place("nr_pool");
 	place("do_pad1");
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group4, true);
 	group4->begin();
@@ -1854,7 +2009,7 @@ void JobWindow::initialiseAutorefineWindow()
 	current_y += STEPY/2;
 
 	// Set up queue groups for running tab
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group5);
 	group5->begin();
@@ -1863,6 +2018,54 @@ void JobWindow::initialiseAutorefineWindow()
 	guientries["use_gpu"].cb_menu_i(); // This is to make the default effective
 
 	tab7->end();
+
+	if (!is_tomo)
+	{
+		tab8->begin();
+		tab8->label("Neon");
+		resetHeight();
+
+		Fl_Group *grp_ref_pps = makeSubGroup();
+		grp_ref_pps->end();
+		place("do_neon_pps", TOGGLE_DEACTIVATE, grp_ref_pps);
+		grp_ref_pps->begin();
+		place("neon_pps_mode", TOGGLE_DEACTIVATE);
+		place3("neon_pps_prior", "neon_pps_start_iter", "neon_pps_freeze_iter",
+		       "PPS prior, start iter, freeze iter:", TOGGLE_DEACTIVATE);
+		place2("neon_pps_min", "neon_pps_max", "PPS scale clamp - min, max:", TOGGLE_DEACTIVATE);
+		grp_ref_pps->end();
+		guientries["do_neon_pps"].cb_menu_i();
+
+		current_y += STEPY / 3;
+
+		Fl_Group *grp_ref_dm = makeSubGroup();
+		grp_ref_dm->end();
+		place("do_neon_dynmask", TOGGLE_DEACTIVATE, grp_ref_dm);
+		grp_ref_dm->begin();
+		place("fn_neon_dynmask_env", TOGGLE_DEACTIVATE);
+		place3("neon_dynmask_min_res", "neon_dynmask_extend", "neon_dynmask_edge",
+		       "Auto-mask min res, ext, edge (A):", TOGGLE_DEACTIVATE);
+		grp_ref_dm->end();
+		guientries["do_neon_dynmask"].cb_menu_i();
+
+		current_y += STEPY / 3;
+
+		Fl_Group *grp_ref_foc = makeSubGroup();
+		grp_ref_foc->end();
+		place("do_neon_focused", TOGGLE_DEACTIVATE, grp_ref_foc);
+		grp_ref_foc->begin();
+		place("fn_neon_focused_mask", TOGGLE_DEACTIVATE);
+		place("fn_neon_sub_half1", TOGGLE_DEACTIVATE);
+		place("do_neon_focused_pivot", TOGGLE_DEACTIVATE);
+		grp_ref_foc->end();
+		guientries["do_neon_focused"].cb_menu_i();
+
+		current_y += STEPY / 3;
+
+		place("neon_ext_reg", TOGGLE_LEAVE_ACTIVE);
+
+		tab8->end();
+	}
 }
 
 void JobWindow::initialiseMultiBodyWindow()
@@ -1884,7 +2087,7 @@ void JobWindow::initialiseMultiBodyWindow()
 	current_y += STEPY/2;
 
     // Blush group
-    group9 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group9 = makeSubGroup();
     group9->end();
     place("do_blush", TOGGLE_DEACTIVATE, group9);
     group9->begin();
@@ -1907,7 +2110,7 @@ void JobWindow::initialiseMultiBodyWindow()
 	tab3->label("Analyse");
 	resetHeight();
 
-	group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group5 = makeSubGroup();
 	group5->end();
 
 	place("do_analyse", TOGGLE_LEAVE_ACTIVE, group5);
@@ -1915,7 +2118,7 @@ void JobWindow::initialiseMultiBodyWindow()
 
 	place("nr_movies");
 
-	group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group6 = makeSubGroup();
 	group6->end();
 
 	place("do_select", TOGGLE_LEAVE_ACTIVE, group6);
@@ -1939,7 +2142,7 @@ void JobWindow::initialiseMultiBodyWindow()
 	place("do_parallel_discio");
 	place("nr_pool");
 	place("do_pad1");
-	group7 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group7 = makeSubGroup();
 	group7->end();
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group7, true);
 	group7->begin();
@@ -1951,7 +2154,7 @@ void JobWindow::initialiseMultiBodyWindow()
 	current_y += STEPY/2;
 
 	// Set up queue groups for running tab
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, group4);
 	group4->begin();
@@ -1992,7 +2195,7 @@ void JobWindow::initialiseMaskcreateWindow()
 	tab3->label("Helix");
 	resetHeight();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	place("do_helix", TOGGLE_LEAVE_ACTIVE, group1);
@@ -2014,7 +2217,7 @@ void JobWindow::initialiseJoinstarWindow()
 	tab1->label("particles");
 	resetHeight();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_part", TOGGLE_DEACTIVATE, group1);
 	group1->begin();
@@ -2031,7 +2234,7 @@ void JobWindow::initialiseJoinstarWindow()
 	tab2->label("micrographs");
 	resetHeight();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_mic", TOGGLE_DEACTIVATE, group2);
 	group2->begin();
@@ -2048,7 +2251,7 @@ void JobWindow::initialiseJoinstarWindow()
 	tab3->label("movies");
 	resetHeight();
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_mov", TOGGLE_DEACTIVATE, group3); //(current_y, "Combine movie STAR files?", false, "", mov_group);
 	group3->begin();
@@ -2064,7 +2267,7 @@ void JobWindow::initialiseJoinstarWindow()
 
 void JobWindow::initialiseSubtractWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 	tab1->begin();
 	tab1->label("I/O");
 	resetHeight();
@@ -2072,7 +2275,7 @@ void JobWindow::initialiseSubtractWindow()
 	place("fn_opt", TOGGLE_DEACTIVATE);
 	place("fn_mask", TOGGLE_DEACTIVATE);
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_data", TOGGLE_DEACTIVATE, group1);
 
@@ -2084,7 +2287,7 @@ void JobWindow::initialiseSubtractWindow()
 
 	current_y += STEPY/2;
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_fliplabel", TOGGLE_DEACTIVATE, group2);
 
@@ -2099,13 +2302,13 @@ void JobWindow::initialiseSubtractWindow()
 	tab2->label("Centering");
 	resetHeight();
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_center_mask", TOGGLE_DEACTIVATE, group3, true);
 
 	group3->begin();
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_center_xyz", TOGGLE_DEACTIVATE, group4);
 
@@ -2122,11 +2325,25 @@ void JobWindow::initialiseSubtractWindow()
 	place("new_box", TOGGLE_DEACTIVATE);
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_sub_gpu = makeSubGroup();
+	grp_sub_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_sub_gpu);
+	grp_sub_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_sub_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab3->end();
 }
 
 void JobWindow::initialisePostprocessWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -2145,7 +2362,7 @@ void JobWindow::initialisePostprocessWindow()
 	tab2->label("Sharpen");
 	resetHeight();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_auto_bfac", TOGGLE_LEAVE_ACTIVE, group1);
 
@@ -2154,7 +2371,7 @@ void JobWindow::initialisePostprocessWindow()
 	group1->end();
 	guientries["do_auto_bfac"].cb_menu_i();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_adhoc_bfac", TOGGLE_LEAVE_ACTIVE, group2);
 
@@ -2165,7 +2382,7 @@ void JobWindow::initialisePostprocessWindow()
 
 	current_y += STEPY/2;
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 
 	place("do_skip_fsc_weighting", TOGGLE_LEAVE_ACTIVE, group3);
@@ -2181,6 +2398,41 @@ void JobWindow::initialisePostprocessWindow()
 	place("mtf_angpix");
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_pp_sp = makeSubGroup();
+	grp_pp_sp->end();
+	place("do_neon_posthoc_spisonet", TOGGLE_LEAVE_ACTIVE, grp_pp_sp);
+	grp_pp_sp->begin();
+	place3("neon_spisonet_epochs", "neon_spisonet_nsub", "neon_spisonet_gpu",
+	       "spIsoNet epochs, subvols, GPU ID:", TOGGLE_LEAVE_ACTIVE);
+	grp_pp_sp->end();
+	guientries["do_neon_posthoc_spisonet"].cb_menu_i();
+
+	current_y += STEPY / 2;
+
+	Fl_Group *grp_pp_diag = makeSubGroup();
+	grp_pp_diag->end();
+	place("do_neon_diag_orient", TOGGLE_LEAVE_ACTIVE, grp_pp_diag);
+	grp_pp_diag->begin();
+	place("fn_neon_diag_parts", TOGGLE_LEAVE_ACTIVE);
+	grp_pp_diag->end();
+	guientries["do_neon_diag_orient"].cb_menu_i();
+
+	current_y += STEPY / 2;
+
+	Fl_Group *grp_pp_gpu = makeSubGroup();
+	grp_pp_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_pp_gpu);
+	grp_pp_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_pp_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab3->end();
 }
 
 void JobWindow::initialiseLocresWindow()
@@ -2204,7 +2456,7 @@ void JobWindow::initialiseLocresWindow()
 	tab2->label("ResMap");
 	resetHeight();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 
 	place("do_resmap_locres", TOGGLE_DEACTIVATE, group1);
@@ -2229,7 +2481,7 @@ void JobWindow::initialiseLocresWindow()
 	tab3->label("Relion");
 	resetHeight();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 
 	place("do_relion_locres", TOGGLE_DEACTIVATE, group2);
@@ -2242,6 +2494,16 @@ void JobWindow::initialiseLocresWindow()
 	place("adhoc_bfac", TOGGLE_DEACTIVATE);
 	place("fn_mtf", TOGGLE_DEACTIVATE);
 
+	current_y += STEPY / 2;
+
+	Fl_Group *grp_lr_gpu = makeSubGroup();
+	grp_lr_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_lr_gpu);
+	grp_lr_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_lr_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
 	group2->end();
 	guientries["do_relion_locres"].cb_menu_i();
 
@@ -2250,7 +2512,7 @@ void JobWindow::initialiseLocresWindow()
 
 void JobWindow::initialiseMotionrefineWindow()
 {
-	setupTabs(3);
+	setupTabs(4);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -2283,7 +2545,7 @@ void JobWindow::initialiseMotionrefineWindow()
 	resetHeight();
 
 	// Train for optimal parameters
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_param_optim", TOGGLE_LEAVE_ACTIVE, group2);
 
@@ -2302,7 +2564,7 @@ void JobWindow::initialiseMotionrefineWindow()
 	resetHeight();
 
 	// Polishing
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_polish", TOGGLE_DEACTIVATE, group1);
 
@@ -2312,7 +2574,7 @@ void JobWindow::initialiseMotionrefineWindow()
 
 	place("opt_params", TOGGLE_DEACTIVATE);
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_own_params", TOGGLE_DEACTIVATE, group4);
 
@@ -2329,11 +2591,25 @@ void JobWindow::initialiseMotionrefineWindow()
 	place("maxres", TOGGLE_DEACTIVATE);
 
 	tab3->end();
+
+	tab4->begin();
+	tab4->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_mr_gpu = makeSubGroup();
+	grp_mr_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_mr_gpu);
+	grp_mr_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_mr_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab4->end();
 }
 
 void JobWindow::initialiseCtfrefineWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -2349,7 +2625,7 @@ void JobWindow::initialiseCtfrefineWindow()
 	tab2->label("Fit");
 	resetHeight();
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_aniso_mag", TOGGLE_LEAVE_ACTIVE, group3, true); //true means: activating aniso_mag will deactive higher-order aberrations
 
@@ -2357,7 +2633,7 @@ void JobWindow::initialiseCtfrefineWindow()
 
 	group3->begin();
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_ctf", TOGGLE_LEAVE_ACTIVE, group1);
 
@@ -2373,7 +2649,7 @@ void JobWindow::initialiseCtfrefineWindow()
 
 	current_y += STEPY /2 ;
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_tilt", TOGGLE_LEAVE_ACTIVE, group4);
 
@@ -2396,6 +2672,27 @@ void JobWindow::initialiseCtfrefineWindow()
 	place("minres", TOGGLE_DEACTIVATE);
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	place("neon_reg_defocus_mode", TOGGLE_LEAVE_ACTIVE);
+	place("neon_reg_defocus_sigma", TOGGLE_LEAVE_ACTIVE);
+	place("neon_reg_defocus_min_parts", TOGGLE_LEAVE_ACTIVE);
+	place("do_neon_tilt_prior", TOGGLE_LEAVE_ACTIVE);
+
+	current_y += STEPY / 2;
+
+	Fl_Group *grp_cr_gpu = makeSubGroup();
+	grp_cr_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_cr_gpu);
+	grp_cr_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_cr_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab3->end();
 }
 void JobWindow::initialiseDynaMightWindow()
 {
@@ -2433,7 +2730,7 @@ void JobWindow::initialiseDynaMightWindow()
     place("fn_checkpoint", TOGGLE_REACTIVATE);
     current_y += STEPY /2 ;
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
 
     place("do_visualize", TOGGLE_REACTIVATE, group1, false);
@@ -2443,7 +2740,7 @@ void JobWindow::initialiseDynaMightWindow()
 
     current_y += STEPY /2 ;
 
-    group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group2 = makeSubGroup();
     group2->end();
 
     place("do_inverse", TOGGLE_REACTIVATE, group2, false);
@@ -2454,7 +2751,7 @@ void JobWindow::initialiseDynaMightWindow()
 
     current_y += STEPY /2 ;
 
-    group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group3 = makeSubGroup();
     group3->end();
     place("do_reconstruct",TOGGLE_REACTIVATE, group3, false);
     group3->begin();
@@ -2493,7 +2790,7 @@ void JobWindow::initialiseModelAngeloWindow()
     tab2->label("Hmmer");
     resetHeight();
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
 
     place("do_hhmer", TOGGLE_LEAVE_ACTIVE, group1, false);
@@ -2561,7 +2858,7 @@ void JobWindow::placeTomoInput(bool has_tomograms, bool has_particles,
 
     place("in_optimisation", TOGGLE_DEACTIVATE);
 
-    group0 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group0 = makeSubGroup();
     group0->end();
     place("use_direct_entries", TOGGLE_DEACTIVATE, group0, false);
     group0->begin();
@@ -2621,7 +2918,7 @@ void JobWindow::initialiseTomoImportWindow()
     tab3->label("Coordinates");
     resetHeight();
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
 
     place("do_coords", TOGGLE_DEACTIVATE, group1, false);
@@ -2675,7 +2972,7 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
     // Add a little spacer
 	current_y += STEPY/2;
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
     place("do_imod_fiducials", TOGGLE_DEACTIVATE, group1, false);
     group1->begin();
@@ -2687,7 +2984,7 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
 	// Add a little spacer
 	current_y += STEPY/2;
 
-    group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group2 = makeSubGroup();
     group2->end();
     place("do_imod_patchtrack", TOGGLE_DEACTIVATE, group2, false);
     group2->begin();
@@ -2703,14 +3000,14 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
     tab3->label("AreTomo2");
     resetHeight();
 
-    group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group3 = makeSubGroup();
     group3->end();
     place("do_aretomo2", TOGGLE_DEACTIVATE, group3, false);
     group3->begin();
 
     // Add a little spacer
     current_y += STEPY/2;
-    group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group4 = makeSubGroup();
     group4->end();
     place("do_aretomo_tiltcorrect", TOGGLE_DEACTIVATE, group4, false);
     group4->begin();
@@ -2720,7 +3017,7 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
 
     // Add a little spacer
     current_y += STEPY/2;
-    group5 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group5 = makeSubGroup();
     group5->end();
     place("do_aretomo_ctf", TOGGLE_DEACTIVATE, group5, false);
     group5->begin();
@@ -2730,7 +3027,7 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
 
     // Add a little spacer
     current_y += STEPY/2;
-    group6 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group6 = makeSubGroup();
     group6->end();
     place("do_aretomo_reconstruct", TOGGLE_DEACTIVATE, group6, false);
     group6->begin();
@@ -2768,7 +3065,7 @@ void JobWindow::initialiseTomoReconstructTomogramsWindow()
 
     current_y += STEPY /2 ;
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
     place("do_proj", TOGGLE_DEACTIVATE, group1, false);
 
@@ -2799,7 +3096,7 @@ void JobWindow::initialiseTomoReconstructTomogramsWindow()
 
     current_y += STEPY /2 ;
 
-    group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group2 = makeSubGroup();
     group2->end();
     place("do_fourier", TOGGLE_DEACTIVATE, group2, false);
 
@@ -2832,7 +3129,7 @@ void JobWindow::initialiseTomoDenoiseTomogramsWindow()
     tab2->label("CryoCARE: Train");
     resetHeight();
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
     place("do_cryocare_train", TOGGLE_DEACTIVATE, group1, false);
 
@@ -2851,7 +3148,7 @@ void JobWindow::initialiseTomoDenoiseTomogramsWindow()
     tab3->label("CryoCARE: Predict");
     resetHeight();
 
-    group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group2 = makeSubGroup();
     group2->end();
     place("do_cryocare_predict", TOGGLE_DEACTIVATE, group2, false);
 
@@ -2959,7 +3256,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 	current_y += STEPY /2 ;
 
-	group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group1 = makeSubGroup();
 	group1->end();
 	place("do_defocus", TOGGLE_DEACTIVATE, group1);
 
@@ -2967,7 +3264,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 	place("focus_range", TOGGLE_DEACTIVATE);
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_reg_def", TOGGLE_DEACTIVATE, group2);
 
@@ -2982,7 +3279,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 	current_y += STEPY /2 ;
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_scale", TOGGLE_DEACTIVATE, group3);
 
@@ -3001,7 +3298,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 	tab3->label("Aberrations");
 	resetHeight();
 
-    group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group3 = makeSubGroup();
 	group3->end();
 	place("do_odd_aberr", TOGGLE_DEACTIVATE, group3);
 
@@ -3014,7 +3311,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 	current_y += STEPY /2 ;
 
-	group4 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group4 = makeSubGroup();
 	group4->end();
 	place("do_even_aberr", TOGGLE_DEACTIVATE, group4);
 
@@ -3054,7 +3351,7 @@ void JobWindow::initialiseTomoAlignWindow()
 
 	current_y += STEPY /2 ;
 
-	group3 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group3 = makeSubGroup();
 	group3->end();
 	place("do_shift_align", TOGGLE_DEACTIVATE, group3);
 	group3->begin();
@@ -3068,7 +3365,7 @@ void JobWindow::initialiseTomoAlignWindow()
 	tab3->label("Motion");
 	resetHeight();
 
-	group2 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+	group2 = makeSubGroup();
 	group2->end();
 	place("do_motion", TOGGLE_DEACTIVATE, group2);
 
@@ -3120,7 +3417,7 @@ void JobWindow::initialiseTomoReconParWindow()
 	tab3->label("Helix");
 	resetHeight();
 
-    group1 = new Fl_Group(WCOL0,  MENUHEIGHT, 550, 600-MENUHEIGHT, "");
+    group1 = makeSubGroup();
     group1->end();
     place("do_helix", TOGGLE_DEACTIVATE, group1);
 

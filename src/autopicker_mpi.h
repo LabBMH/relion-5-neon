@@ -32,8 +32,14 @@ public:
 	// Set device-affinity
 	void deviceInitialise();
 
+	// Parallelized Topaz training (MPI+OpenMP preprocessing + rank-0 training)
+	void trainTopaz();
+
 	// Parallelized run function
 	void run();
+
+	// Gather per-micrograph pick stats from all ranks to rank 0 for fast generatePDFLogfile()
+	void gatherPickStats();
 
 	int getRank()
 	{

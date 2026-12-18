@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+#
+# RELION-5 Neon: Isolated RECOVAR v1.0.0b1 CLI wrapper (`relion_recovar`).
+#
+# Resolves the dedicated Python 3.11 / JAX CUDA 12 `recovar-neon` interpreter
+# (strictly isolated from `relion-5.0`) and delegates to the VRAM- and
+# persistence-safe launcher (`neon_tools/recovar/launcher.py`).
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+set -euo pipefail
+
+# Locate this script directory (resolving symlinks) so installed layouts work.
+script_path="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    script_path="$(readlink -f "$script_path" 2>/dev/null || echo "$script_path")"
+fi
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+
+installed_recovar_dir="${script_dir}/../share/relion/neon_tools/recovar"
+source_recovar_dir="@NEON_RECOVAR_SOURCE_DIR@"
+repo_fallback_dir="${script_dir}/../neon_tools/recovar"
+
+recovar_tools_dir=""
+if [ -f "${installed_recovar_dir}/launcher.py" ]; then
+    recovar_tools_dir="${installed_recovar_dir}"
+elif [ -n "${source_recovar_dir}" ] && [[ "${source_recovar_dir}" != @*@ ]] && [ -f "${source_recovar_dir}/launcher.py" ]; then
+    recovar_tools_dir="${source_recovar_dir}"
+elif [ -n "${source_recovar_dir}" ] && [[ "${source_recovar_dir}" != @*@ ]] && [ -f "${source_recovar_dir}/recovar/launcher.py" ]; then
+    recovar_tools_dir="${source_recovar_dir}/recovar"
+elif [ -f "${repo_fallback_dir}/launcher.py" ]; then
+    recovar_tools_dir="${repo_fallback_dir}"
+fi
+
+install_hint_script="neon_tools/recovar/install_recovar_env.sh"
+if [ -n "${recovar_tools_dir}" ] && [ -f "${recovar_tools_dir}/install_recovar_env.sh" ]; then
+    install_hint_script="${recovar_tools_dir}/install_recovar_env.sh"
+fi
+
+print_env_error() {
+    echo "
+------------------------------- RECOVAR ENV ERROR -------------------------------
+   Could not locate the isolated Python 3.11 'recovar-neon' environment.
+   RECOVAR requires Python >= 3.11 and JAX CUDA 12, kept strictly separate
+   from the 'relion-5.0' conda environment.
+
+   To create the isolated environment and prebuild libcuda_backproject.so, run:
+     ${install_hint_script}
+
+   Or pass the interpreter explicitly via environment variable:
+     RECOVAR_PYTHON_PATH=/path/to/envs/recovar-neon/bin/python
+   or at CMake configure time via:
+     -DRECOVAR_PYTHON_PATH=/path/to/envs/recovar-neon/bin/python
+---------------------------------------------------------------------------------
+
+  ${1:+Details: $1}
+" >&2
+}
+
+if [ -z "${recovar_tools_dir}" ]; then
+    print_env_error "Could not locate launcher.py in '${installed_recovar_dir}', '${source_recovar_dir}', or '${repo_fallback_dir}'."
+    exit 1
+fi
+
+launcher_py="${recovar_tools_dir}/launcher.py"
+
+# Resolve isolated recovar-neon Python interpreter:
+#   1. Runtime override: RECOVAR_PYTHON_PATH
+#   2. CMake-configured: @RECOVAR_PYTHON_PATH@
+#   3. Sibling conda env next to @PYTHON_EXE_PATH@:
+#        $(dirname "@PYTHON_EXE_PATH@")/../../recovar-neon/bin/python
+#   4. Conda base / standard miniconda/miniforge/mambaforge/anaconda env locations
+recovar_python=""
+
+check_python_candidate() {
+    local cand="$1"
+    if [ -n "$cand" ] && [[ "$cand" != @*@ ]] && [ -x "$cand" ]; then
+        recovar_python="$cand"
+        return 0
+    fi
+    return 1
+}
+
+if ! check_python_candidate "${RECOVAR_PYTHON_PATH:-}"; then
+    if ! check_python_candidate "@RECOVAR_PYTHON_PATH@"; then
+        relion_python="@PYTHON_EXE_PATH@"
+        if [ -n "$relion_python" ] && [[ "$relion_python" != @*@ ]]; then
+            sibling_cand="$(dirname "$relion_python")/../../recovar-neon/bin/python"
+            check_python_candidate "$sibling_cand" || true
+        fi
+    fi
+fi
+
+if [ -z "$recovar_python" ]; then
+    conda_base_cand="${CONDA_BASE:-}"
+    if [ -z "$conda_base_cand" ] && command -v conda >/dev/null 2>&1; then
+        conda_base_cand="$(conda info --base 2>/dev/null || true)"
+    fi
+    for cand in \
+        "${conda_base_cand:+${conda_base_cand}/envs/recovar-neon/bin/python}" \
+        "${HOME}/miniconda3/envs/recovar-neon/bin/python" \
+        "${HOME}/miniforge3/envs/recovar-neon/bin/python" \
+        "${HOME}/mambaforge/envs/recovar-neon/bin/python" \
+        "${HOME}/anaconda3/envs/recovar-neon/bin/python"; do
+        if check_python_candidate "$cand"; then
+            break
+        fi
+    done
+fi
+
+if [ -z "$recovar_python" ]; then
+    print_env_error "No executable recovar-neon python interpreter found."
+    exit 1
+fi
+
+exec "$recovar_python" "$launcher_py" "$@"

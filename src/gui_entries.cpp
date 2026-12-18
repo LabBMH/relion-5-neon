@@ -40,18 +40,50 @@ float fltkTextToFloat(const char* str)
 // This allows CURRENT_ODIR browse buttons
 std::string current_browse_directory;
 
+namespace {
+struct HelpWinCleanup
+{
+	Fl_Text_Display *disp;
+	Fl_Text_Buffer *buff;
+};
+
+void cb_close_help_window(Fl_Widget *w, void *v)
+{
+	w->callback((Fl_Callback*)NULL, NULL);
+	HelpWinCleanup *c = static_cast<HelpWinCleanup*>(v);
+	if (c != NULL)
+	{
+		if (c->disp != NULL)
+			c->disp->buffer(NULL);
+		delete c->buff;
+		delete c;
+	}
+	w->hide();
+	Fl::delete_widget(w);
+}
+} // anonymous namespace
+
 ShowHelpText::ShowHelpText(const char *help)
 {
-	int w=640;
-	int h=480;
-	Fl_Window *win = new Fl_Window(w, h);
+	int w = relion_neon::scaled(660);
+	int h = relion_neon::scaled(480);
+	relion_neon::clampWindowToWorkArea(w, h);
+	Fl_Double_Window *win = new Fl_Double_Window(w, h, "RELION-5 Neon — Help");
+	win->color(NEON_BG_DARK);
 	Fl_Text_Buffer *buff = new Fl_Text_Buffer();
-	Fl_Text_Display *disp = new Fl_Text_Display(20, 20, w-40, h-40, "relion additional text.");
+	Fl_Text_Display *disp = new Fl_Text_Display(14, 14, w - 28, h - 28, "");
+	disp->color(NEON_BG_DEEP);
+	disp->textcolor(NEON_FG_TEXT);
+	disp->textsize(relion_neon::scaledFont(13));
 	disp->buffer(buff);
-	disp->wrap_mode(1,79);
-	win->resizable(*disp);
+	disp->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+	win->resizable(disp);
+	win->size_range(400, 260);
+	HelpWinCleanup *cleanup = new HelpWinCleanup{disp, buff};
+	win->callback(cb_close_help_window, cleanup);
+	win->end();
+	buff->text(help ? help : "");
 	win->show();
-	buff->text(help);
 }
 
 ShowHelpText::~ShowHelpText(){};
@@ -103,13 +135,22 @@ bool create_scheduler_gui;
 
 void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _actually_activate, int height, int wcol2, int wcol3)
 {
+	base_x = x;
+	base_y = y;
+	base_h = height;
+	base_wcol2 = wcol2;
+	base_wcol3 = wcol3;
+
+	const int font_sz = relion_neon::scaledFont(ENTRY_FONTSIZE);
 
 	// The input field
 	int mywidth = (joboption.joboption_type == JOBOPTION_SLIDER && !create_scheduler_gui) ? 50 : wcol2;
 	inp = new Fl_Input(x, y, mywidth, height, joboption.label_gui.c_str());
 	inp->color(GUI_INPUT_COLOR);
-	inp->textsize(ENTRY_FONTSIZE);
-	inp->labelsize(ENTRY_FONTSIZE);
+	inp->textcolor(NEON_FG_TEXT);
+	inp->labelcolor(NEON_FG_TEXT);
+	inp->textsize(font_sz);
+	inp->labelsize(font_sz);
 	inp->value(joboption.default_value.c_str());
 
 	// Display help button if needed
@@ -119,7 +160,8 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
     		help = new Fl_Button( XCOL3, y, wcol3, height, "?");
 	    	help->callback( cb_help, this );
 	    	help->color(GUI_BUTTON_COLOR);
-	    	help->labelsize(ENTRY_FONTSIZE);
+	    	help->labelcolor(NEON_FG_TEXT);
+	    	help->labelsize(font_sz);
 	}
 
 	if (joboption.joboption_type == JOBOPTION_FILENAME)
@@ -128,7 +170,8 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 		browse = new Fl_Button( XCOL4, y, WCOL4, height, "Browse");
 		browse->callback( cb_browse, this );
 		browse->color(GUI_BUTTON_COLOR);
-		browse->labelsize(ENTRY_FONTSIZE);
+		browse->labelcolor(NEON_FG_TEXT);
+		browse->labelsize(font_sz);
 	}
 	else if (joboption.joboption_type == JOBOPTION_INPUTNODE)
 	{
@@ -136,7 +179,8 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 		browse = new Fl_Button( XCOL4, y, WCOL4, height, "Browse");
 		browse->callback( cb_browse_node, this );
 		browse->color(GUI_BUTTON_COLOR);
-		browse->labelsize(ENTRY_FONTSIZE);
+		browse->labelcolor(NEON_FG_TEXT);
+		browse->labelsize(font_sz);
 	}
 	else if (joboption.joboption_type == JOBOPTION_RADIO || joboption.joboption_type == JOBOPTION_BOOLEAN)
 	{
@@ -168,12 +212,13 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 					choice->picked(&bool_options[1]);
 			}
 			choice->callback(cb_menu, this);
-			choice->textsize(ENTRY_FONTSIZE);
+			choice->textsize(font_sz);
+			choice->textcolor(NEON_FG_TEXT);
+			choice->labelcolor(NEON_FG_TEXT);
 
 			menu = choice;
-			//menu->color(GUI_BACKGROUND_COLOR);
 			menu->color(GUI_INPUT_COLOR);
-			menu->textsize(ENTRY_FONTSIZE);
+			menu->textsize(font_sz);
 		}
 	}
 	else if (joboption.joboption_type == JOBOPTION_SLIDER)
@@ -189,7 +234,8 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 			slider->maximum(joboption.max_value);
 			slider->step(joboption.step_value);
 			slider->type(FL_HOR_NICE_SLIDER);
-			slider->color(GUI_BACKGROUND_COLOR);
+			slider->color(NEON_BG_DEEP);
+			slider->selection_color(NEON_CYAN);
 			inp->callback(cb_input, this);
 			inp->when(FL_WHEN_ENTER_KEY|FL_WHEN_NOT_CHANGED);
 
@@ -197,6 +243,54 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 			inp->value(joboption.default_value.c_str());
 			slider->value(textToDouble(joboption.default_value));
 		}
+	}
+}
+
+void GuiEntry::applyScale(double scale, int tab_x, int tab_y, int extra_w)
+{
+	const int font_sz = relion_neon::scaledFont(ENTRY_FONTSIZE);
+	const int rx = tab_x + (int)std::lround((double)(base_x - WCOL0) * scale);
+	const int ry = tab_y + (int)std::lround((double)(base_y - (2 + TABHEIGHT)) * scale);
+	const int rh = (int)std::lround((double)base_h * scale);
+	const int grow = (base_x == XCOL2 && base_wcol2 == WCOL2)
+	                 ? std::max(0, std::min(extra_w, (int)std::lround(380.0 * scale)))
+	                 : 0;
+	const int rw2 = (int)std::lround((double)base_wcol2 * scale);
+	const int rw3 = (int)std::lround((double)base_wcol3 * scale);
+	const int rw4 = (int)std::lround((double)WCOL4 * scale);
+
+	if (inp != NULL)
+	{
+		if (slider != NULL)
+		{
+			int fw = (int)std::lround(50.0 * scale);
+			inp->resize(rx, ry, fw, rh);
+			slider->resize(rx + fw, ry, std::max(20, rw2 + grow - fw), rh);
+		}
+		else
+		{
+			inp->resize(rx, ry, rw2 + grow, rh);
+		}
+		inp->textsize(font_sz);
+		inp->labelsize(font_sz);
+	}
+	if (choice != NULL)
+	{
+		choice->resize(rx, ry, rw2 + grow, rh);
+		choice->textsize(font_sz);
+		choice->labelsize(font_sz);
+	}
+	if (help != NULL)
+	{
+		int hx = tab_x + (int)std::lround((double)(XCOL3 - WCOL0) * scale) + grow;
+		help->resize(hx, ry, rw3, rh);
+		help->labelsize(font_sz);
+	}
+	if (browse != NULL)
+	{
+		int bx = tab_x + (int)std::lround((double)(XCOL4 - WCOL0) * scale) + grow;
+		browse->resize(bx, ry, rw4, rh);
+		browse->labelsize(font_sz);
 	}
 }
 void GuiEntry::place(JobOption &_joboption, int &y, int _deactivate_option, Fl_Group * deactivate_this_group, bool actually_activate, int x, int h, int wcol2, int wcol3 )
@@ -289,9 +383,7 @@ void GuiEntry::cb_help(Fl_Widget* o, void* v)
 
 void GuiEntry::cb_help_i()
 {
-
-	ShowHelpText *help = new ShowHelpText(joboption.helptext.c_str());
-
+	ShowHelpText help(joboption.helptext.c_str());
 }
 
 void GuiEntry::cb_browse(Fl_Widget* o, void* v)
@@ -304,31 +396,26 @@ void GuiEntry::cb_browse(Fl_Widget* o, void* v)
 
 void GuiEntry::cb_browse_i()
 {
-
-	Fl::scheme("gtk+");
-	Fl_File_Chooser * G_chooser = new Fl_File_Chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "");
+	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon — Browse");
 
 	FileName mydir = joboption.directory;
-    mydir.replaceAllSubstrings("CURRENT_ODIR", current_browse_directory);
-    G_chooser->directory(mydir.c_str());
-	G_chooser->color(GUI_BACKGROUND_COLOR);
-	G_chooser->show();
+	mydir.replaceAllSubstrings("CURRENT_ODIR", current_browse_directory);
+	chooser.directory(mydir.c_str());
+	chooser.color(GUI_BACKGROUND_COLOR);
+	chooser.textsize(relion_neon::scaledFont(13));
+	chooser.show();
 
 	// Block until user picks something.
-	//     (The other way to do this is to use a callback())
-	//
-	while(G_chooser->shown()) {
+	while(chooser.shown()) {
 		Fl::wait();
 	}
 
-	// Print the results
-	if ( G_chooser->value() == NULL ) {
-		//fprintf(stderr, "(User hit 'Cancel')\n");
+	if ( chooser.value() == NULL ) {
 		return;
 	}
 
 	char relname[FL_PATH_MAX];
-	fl_filename_relative(relname,sizeof(relname),G_chooser->value());
+	fl_filename_relative(relname,sizeof(relname),chooser.value());
 
 	FileName fn_pre, fn_jobnr, fn_post, fn_out;
 	decomposePipelineSymlinkName(relname, fn_pre, fn_jobnr, fn_post);
@@ -345,38 +432,32 @@ void GuiEntry::cb_browse_node(Fl_Widget* o, void* v) {
 
 
 void GuiEntry::cb_browse_node_i() {
-	Fl::scheme("gtk+");
-	Fl_File_Chooser * G_chooser = new Fl_File_Chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "");
+	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon — Browse Node");
 
 	FileName mylabel = joboption.node_type;
-    std::string fn_dir = (joboption.node_type_depth == 1) ?
-        ".Nodes/" + mylabel.beforeFirstOf(".") : ".Nodes/" + mylabel.beforeNthOf('.', joboption.node_type_depth);
+	std::string fn_dir = (joboption.node_type_depth == 1) ?
+		".Nodes/" + mylabel.beforeFirstOf(".") : ".Nodes/" + mylabel.beforeNthOf('.', joboption.node_type_depth);
 
-	G_chooser->directory(fn_dir.c_str());
-	G_chooser->color(GUI_BACKGROUND_COLOR);
-	G_chooser->show();
+	chooser.directory(fn_dir.c_str());
+	chooser.color(GUI_BACKGROUND_COLOR);
+	chooser.textsize(relion_neon::scaledFont(13));
+	chooser.show();
 
 	// Block until user picks something.
-	//     (The other way to do this is to use a callback())
-	//
-	while(G_chooser->shown()) {
+	while(chooser.shown()) {
 		Fl::wait();
 	}
 
-	// Print the results
-	if ( G_chooser->value() == NULL ) {
-		//fprintf(stderr, "(User hit 'Cancel')\n");
+	if ( chooser.value() == NULL ) {
 		return;
 	}
 
 	char relname[FL_PATH_MAX];
-	fl_filename_relative(relname,sizeof(relname),G_chooser->value());
+	fl_filename_relative(relname,sizeof(relname),chooser.value());
 
 	// Get rid of the .Nodes/type/ directory-name again
 	std::string replace = std::string(relname);
 	std::string replace2 = (std::string::npos == replace.find(fn_dir.c_str())) ? replace : replace.substr(fn_dir.length()+1, replace.length());
-	char relname2[FL_PATH_MAX];
-	strcpy(relname2, replace2.c_str());
 
 	FileName fn_pre, fn_jobnr, fn_post, fn_out;
 	decomposePipelineSymlinkName(replace2, fn_pre, fn_jobnr, fn_post);

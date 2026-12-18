@@ -21,6 +21,7 @@
 #ifndef OBS_MODEL_H
 #define OBS_MODEL_H
 
+#include <shared_mutex>
 #include <src/image.h>
 #include <src/fftw.h>
 #include <src/complex.h>
@@ -67,6 +68,15 @@ class ObservationModel
 		std::vector<std::map<int,BufferedImage<RFLOAT> > > gammaOffset, mtfImage;
 		std::map<int,BufferedImage<RFLOAT> > avgMtfImage;
 
+		struct CopyableSharedMutex
+		{
+			mutable std::shared_mutex mtx;
+			CopyableSharedMutex() = default;
+			CopyableSharedMutex(const CopyableSharedMutex&) {}
+			CopyableSharedMutex& operator=(const CopyableSharedMutex&) { return *this; }
+		};
+		CopyableSharedMutex mtfCacheMutex, avgMtfCacheMutex, phaseCorrCacheMutex, gammaOffsetCacheMutex;
+
 
 	public:
 
@@ -92,6 +102,13 @@ class ObservationModel
 				MultidimArray<Complex>& dest, double angpix_ref,
 				bool applyCtf = true, bool shiftPhases = true, bool applyShift = true,
 				bool applyMtf = true, bool applyCtfPadding = false);
+
+		// Extract 3D slice once and produce both phase-unmodulated (destNT) and
+		// phase-modulated (destT) predictions (applyCtf=false, applyShift=false).
+		void predictObservationPair(
+				Projector &proj, const MetaDataTable &partMdt, long int particle,
+				MultidimArray<Complex>& destNT, MultidimArray<Complex>& destT,
+				double angpix_ref, bool applyMtf = true);
 
 
 		// Correction //
@@ -186,7 +203,7 @@ class ObservationModel
 		void setBoxSize(int opticsGroup, int newBoxSize);
 		void setPixelSize(int opticsGroup, RFLOAT newPixelSize);
 
-		Matrix2D<RFLOAT> getMagMatrix(int opticsGroup) const;
+		const Matrix2D<RFLOAT>& getMagMatrix(int opticsGroup) const;
 		std::vector<Matrix2D<RFLOAT> > getMagMatrices() const;
 		void setMagMatrix(int opticsGroup, const Matrix2D<RFLOAT>& M);
 
@@ -199,6 +216,19 @@ class ObservationModel
 		void setCtfCorrected(int og, bool val);
 
 		std::string getGroupName(int og);
+
+		inline bool hasOddZernikeForGroup(int og) const
+		{
+			return hasOddZernike && og >= 0 && og < (int)oddZernikeCoeffs.size() && !oddZernikeCoeffs[og].empty();
+		}
+		inline bool hasMtfForGroup(int og) const
+		{
+			return hasMultipleMtfs && og >= 0 && og < (int)fnMtfs.size();
+		}
+		inline bool hasMtfImageForGroup(int og) const
+		{
+			return og >= 0 && og < (int)fnMtfs.size();
+		}
 
 		bool allPixelAndBoxSizesIdentical(const MetaDataTable& mdt);
 		bool containsGroup(const MetaDataTable& mdt, int group);

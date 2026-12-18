@@ -193,30 +193,31 @@ public:
 	                           const MultidimArray<RFLOAT> *Mweight = NULL,
 	                           RFLOAT r_ewald_sphere = -1.,
 	                           bool is_positive_curvature = true,
-	                           Matrix2D<RFLOAT>* magMatrix = 0)
+	                           Matrix2D<RFLOAT>* magMatrix = 0,
+	                           bool thread_safe = false)
 	{
 		// Back-rotation of a 3D Fourier Transform
 		if (img_in.getDim() == 3)
 		{
 			if (ref_dim != 3)
 				REPORT_ERROR("Backprojector::set3DFourierTransform%%ERROR: Dimension of the data array should be 3");
-			backrotate3D(img_in, A, Mweight);
+			backrotate3D(img_in, A, Mweight, thread_safe);
 		}
 		else if (img_in.getDim() == 1)
 		{
 			if (ref_dim != 2)
 				REPORT_ERROR("Backprojector::set1DFourierTransform%%ERROR: Dimension of the data array should be 2");
-			backproject1Dto2D(img_in, A, Mweight);
+			backproject1Dto2D(img_in, A, Mweight, thread_safe);
 		}
 		else
 		{
 			switch (ref_dim)
 			{
 			case 2:
-				backrotate2D(img_in, A, Mweight, magMatrix);
+				backrotate2D(img_in, A, Mweight, magMatrix, thread_safe);
 				break;
 			case 3:
-				backproject2Dto3D(img_in, A, Mweight, r_ewald_sphere, is_positive_curvature, magMatrix);
+				backproject2Dto3D(img_in, A, Mweight, r_ewald_sphere, is_positive_curvature, magMatrix, thread_safe);
 				break;
 			default:
 				REPORT_ERROR("Backprojector::set2DSlice%%ERROR: Dimension of the data array should be 2 or 3");
@@ -231,7 +232,8 @@ public:
 	void backrotate2D(const MultidimArray<Complex > &img_in,
 	                  const Matrix2D<RFLOAT> &A,
 	                  const MultidimArray<RFLOAT> *Mweight = NULL,
-	                  Matrix2D<RFLOAT>* magMatrix = 0);
+	                  Matrix2D<RFLOAT>* magMatrix = 0,
+	                  bool thread_safe = false);
 
 	/*
 	* Set a 3D-rotated version of the 3D map into the data array (mere interpolation)
@@ -239,7 +241,8 @@ public:
 	*/
 	void backrotate3D(const MultidimArray<Complex > &img_in,
 	                  const Matrix2D<RFLOAT> &A,
-	                  const MultidimArray<RFLOAT> *Mweight = NULL);
+	                  const MultidimArray<RFLOAT> *Mweight = NULL,
+	                  bool thread_safe = false);
 
 	/*
 	* Set a 2D slice in the 3D map (backward projection)
@@ -250,7 +253,8 @@ public:
 	                       const MultidimArray<RFLOAT> *Mweight = NULL,
 	                       RFLOAT r_ewald_sphere = -1.,
 	                       bool is_positive_curvature = true,
-	                       Matrix2D<RFLOAT>* magMatrix = 0);
+	                       Matrix2D<RFLOAT>* magMatrix = 0,
+	                       bool thread_safe = false);
 
 	/*
 	* Set a 1D slice in the 2D map (backward projection)
@@ -258,7 +262,8 @@ public:
 	*/
 	void backproject1Dto2D(const MultidimArray<Complex > &img_in,
 	                       const Matrix2D<RFLOAT> &A,
-	                       const MultidimArray<RFLOAT> *Mweight = NULL);
+	                       const MultidimArray<RFLOAT> *Mweight = NULL,
+	                       bool thread_safe = false);
 
 	/*
 	 * Get only the lowest resolution components from the data and weight array
@@ -323,16 +328,21 @@ public:
 	                 RFLOAT normalise = 1.,
 	                 int minres_map = -1,
 	                 bool printTimes= false,
-	                 Image<RFLOAT>* weight_out = 0);
+	                 Image<RFLOAT>* weight_out = 0,
+	                 bool do_gpu = false,
+	                 int gpu_dev_id = 0,
+	                 size_t min_free_gpu_bytes = 0,
+	                 FourierTransformer *ext_transformer = NULL);
 
-	void reweightGrad();
+	void reweightGrad(int nr_threads = 1);
 
 	/*
 	 * Calculate the first moment of the gradient
 	 */
 	void getFristMoment(
 			MultidimArray<Complex> &mom,
-			RFLOAT lambda=0.9);
+			RFLOAT lambda=0.9,
+			int nr_threads = 1);
 
 	/*
 	 * Calculate the second moment of the gradient
@@ -340,7 +350,8 @@ public:
 	void getSecondMoment(
 			MultidimArray<Complex> &mom,
 			MultidimArray<Complex> &data_other,
-			RFLOAT lambda=0.999);
+			RFLOAT lambda=0.999,
+			int nr_threads = 1);
 
 	/*
 	 * Combine statistics from two half-set gradients with first and second moment
@@ -349,7 +360,8 @@ public:
 	void applyMomenta(
 			MultidimArray<Complex> &mom1_half1,
 			MultidimArray<Complex> &mom1_half2,
-			MultidimArray<Complex> &mom2);
+			MultidimArray<Complex> &mom2,
+			int nr_threads = 1);
 
 	void reconstructGrad(
 			MultidimArray<RFLOAT> &vol_out,
@@ -358,17 +370,23 @@ public:
 			RFLOAT tau2_fudge=2,
 			RFLOAT min_resol_shell=0,
 			bool use_fsc=true,
-			bool printTimes=false);
+			bool printTimes=false,
+			int nr_threads=1,
+			bool do_gpu=false,
+			int gpu_dev_id=0,
+			size_t min_free_gpu_bytes=0,
+			FourierTransformer *ext_transformer=NULL);
 
 	/*	Enforce Hermitian symmetry, apply helical symmetry as well as point-group symmetry
 	 */
-	void symmetrise(int nr_helical_asu = 1, RFLOAT helical_twist = 0., RFLOAT helical_rise = 0., int threads = 1);
+	void symmetrise(int nr_helical_asu = 1, RFLOAT helical_twist = 0., RFLOAT helical_rise = 0., int threads = 1,
+			bool use_gpu = false, int gpu_dev_id = 0, size_t min_free_gpu_bytes = 0);
 
 	/* Enforce hermitian symmetry on data and on weight (all points in the x==0 plane)
 	* Because the interpolations are numerical, hermitian symmetry may be broken.
 	* Repairing it here gives like a 2-fold averaging correction for interpolation errors...
 	*/
-	void enforceHermitianSymmetry();
+	void enforceHermitianSymmetry(int nr_threads = 1);
 
 	/* Applies helical symmetry. Note that helical_rise is in PIXELS here, as BackProjector doesn't know angpix
 	 */
@@ -376,7 +394,7 @@ public:
 
 	/* Applies the symmetry from the SymList object to the weight and the data array
 	 */
-	void applyPointGroupSymmetry(int threads = 1);
+	void applyPointGroupSymmetry(int threads = 1, bool use_gpu = false, int gpu_dev_id = 0, size_t min_free_gpu_bytes = 0);
 
 
 	/* Convolute in Fourier-space with the blob by multiplication in real-space

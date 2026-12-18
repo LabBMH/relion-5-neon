@@ -21,11 +21,12 @@
 
 #ifndef PREPROCESSING_H_
 #define PREPROCESSING_H_
-#include  <glob.h>
-#include  <vector>
-#include  <string>
-#include  <stdlib.h>
-#include  <stdio.h>
+#include <memory>
+#include <glob.h>
+#include <vector>
+#include <string>
+#include <stdlib.h>
+#include <stdio.h>
 #include "src/image.h"
 #include "src/ctf.h"
 #include "src/multidim_array.h"
@@ -36,15 +37,44 @@
 #include <src/fftw.h>
 #include <src/time.h>
 
+struct ReextractAhoCorasickIndex;
+
 class Preprocessing
 {
 public:
+	Preprocessing();
+	virtual ~Preprocessing();
 
 	// I/O Parser
 	IOParser parser;
 
 	// Verbosity
 	int verb;
+
+	// CPU threading & opt-in GPU options (Wave 8)
+	int nr_threads;
+	bool do_gpu;
+	std::string gpu_ids;
+	int gpu_dev_id;
+	size_t min_free_gpu_bytes;
+
+	// MPI context (populated by PreprocessingMpi; defaults to single-process)
+	bool is_mpi;
+	int mpi_rank;
+	int mpi_size;
+	int mpi_active_ranks;
+	bool is_idle_mpi_rank;
+
+	// Estimated 2D micrograph dimensions from header check in initialise()
+	int mic_xdim_est;
+	int mic_ydim_est;
+
+	// Cached Aho-Corasick re-extraction index (built once when fn_data != "")
+	std::shared_ptr<ReextractAhoCorasickIndex> reextract_index;
+
+	// Retained in-RAM per-micrograph output tables for non-MPI joinAllStarFiles()
+	std::vector<MetaDataTable> cached_mic_mdts;
+	std::vector<uint8_t> has_cached_mic_mdt;
 
 	// Name for directory of output Particle stacks and Particle STAR file
 	FileName fn_part_dir, fn_part_star, fn_pick_star;
@@ -264,6 +294,23 @@ public:
 	// Get the coordinate metadatatable from fn_data
 	MetaDataTable getCoordinateMetaDataTable(FileName fn_mic);
 	FileName getOutputFileNameRoot(FileName fn_mic);
+
+	// Wave 8 helpers (shared by standalone and MPI)
+	virtual void abortJob(int exit_code = RELION_EXIT_ABORTED);
+	void buildReextractIndex();
+	long int getReextractParticleCount(long int imic) const;
+	void extractAssignedMicrographs(
+		const std::vector<long int> &mic_indices,
+		bool retain_mdts_in_ram,
+		std::vector<uint8_t> *out_mic_used = NULL,
+		bool show_progress = true);
+	void readHelicalCoordinatesWithDims(
+		FileName fn_mic, FileName fn_coord, MetaDataTable &MD,
+		int xdim, int ydim, int zdim, long int ndim, RFLOAT mic_angpix);
+	MetaDataTable buildReextractTableForMic(
+		long int imic, FileName fn_mic, RFLOAT mic_angpix,
+		bool apply_recenter_bounds, int mic_xdim = 0, int mic_ydim = 0, int mic_zdim = 0);
+	void filterReextractBounds(MetaDataTable &MDresult, int mic_xdim, int mic_ydim, int mic_zdim) const;
 
 };
 

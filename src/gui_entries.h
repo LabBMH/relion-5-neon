@@ -46,6 +46,7 @@
 #include <FL/Fl_Text_Editor.H>
 #include <FL/Fl_Image.H>
 #include <FL/Fl_XPM_Image.H>
+#include "src/gui_neon_theme.h"
 #include "src/macros.h"
 #include "src/strings.h"
 #include "src/filename.h"
@@ -131,17 +132,14 @@ extern bool create_scheduler_gui;
 //version-4.0 #define GUI_RUNBUTTON_COLOR (fl_rgb_color(160, 30, 60))
 //version-5.0 #define GUI_BUTTON_COLOR (fl_rgb_color(120, 120, 255))
 //version-5.0 #define GUI_BUTTON_DARK_COLOR (fl_rgb_color(80, 80, 255))
-//version-5.1
-#define GUI_BUTTON_COLOR (fl_rgb_color(100, 178, 178))
-#define GUI_BUTTON_DARK_COLOR (fl_rgb_color(50, 128, 128))
-// Dont forget to change runbutton in src/displayer.h too!!
-#define GUI_RUNBUTTON_COLOR (fl_rgb_color(50, 128, 128))
-#define GUI_BACKGROUND_COLOR (fl_rgb_color(235,235,230)) // slightly yellow in relion-5.1
-#define GUI_BACKGROUND_COLOR2 (fl_rgb_color(185,185,180)) // slightly yellow in relion-5.1
-//possible?#define GUI_BUTTON_COLOR (fl_rgb_color(50, 200, 255))
-//devel-version
-//possible #define GUI_RUNBUTTON_COLOR (fl_rgb_color(205,0,155))
-#define GUI_INPUT_COLOR (fl_rgb_color(255,255,230))
+//version-5.1 Neon dark theme
+#define GUI_BUTTON_COLOR NEON_BTN_CYAN
+#define GUI_BUTTON_DARK_COLOR NEON_BTN_CYAN_DARK
+// Unified with src/displayer.h via src/gui_neon_theme.h
+#define GUI_RUNBUTTON_COLOR NEON_BTN_RUN
+#define GUI_BACKGROUND_COLOR NEON_BG_DARK
+#define GUI_BACKGROUND_COLOR2 NEON_BG_ALT
+#define GUI_INPUT_COLOR NEON_BG_DEEP
 
 #define TOGGLE_DEACTIVATE 0
 #define TOGGLE_REACTIVATE 1
@@ -206,6 +204,9 @@ public:
     // The slider
     Fl_Slider * slider;
 
+    // Logical unscaled (scale=1.0) geometry for lossless live UI scaling
+    int base_x, base_y, base_h, base_wcol2, base_wcol3;
+
     /** Constructor with x,y-position from top left
 	 *  wcol1, wcol2 and wcol3 are the widths of the three columns described above
 	 *  title is the value displayed in the first column
@@ -223,7 +224,14 @@ public:
 		my_deactivate_group = NULL;
 		actually_activate = false;
 		slider = NULL;
+		base_x = XCOL2;
+		base_y = 0;
+		base_h = STEPY;
+		base_wcol2 = WCOL2;
+		base_wcol3 = WCOL3;
     };
+
+    void applyScale(double scale, int tab_x, int tab_y, int extra_w = 0);
 
     /** Empty destructor
      */

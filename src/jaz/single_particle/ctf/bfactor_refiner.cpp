@@ -19,7 +19,7 @@
 using namespace gravis;
 
 BFactorRefiner::BFactorRefiner()
-	:	ready(false)
+	:	write_temp_files(true), ready(false)
 {}
 
 void BFactorRefiner::read(IOParser &parser, int argc, char *argv[])
@@ -43,13 +43,15 @@ void BFactorRefiner::read(IOParser &parser, int argc, char *argv[])
 void BFactorRefiner::init(
 		int verb, int nr_omp_threads,
 		bool debug, bool diag, std::string outPath,
-		ReferenceMap *reference, ObservationModel *obsModel)
+		ReferenceMap *reference, ObservationModel *obsModel,
+		bool write_temp_files)
 {
 	this->verb = verb;
-	this->nr_omp_threads = nr_omp_threads;
+	this->nr_omp_threads = (nr_omp_threads < 1) ? 1 : nr_omp_threads;
 
 	this->debug = debug;
 	this->diag = diag;
+	this->write_temp_files = write_temp_files;
 	this->outPath = outPath;
 
 	this->reference = reference;
@@ -58,12 +60,38 @@ void BFactorRefiner::init(
 	angpix = obsModel->getPixelSizes();
 	obsModel->getBoxSizes(s, sh);
 
-	freqWeights.resize(angpix.size());
+	const int ogc = static_cast<int>(angpix.size());
+	freqWeights.resize(ogc);
+	ri_lut.resize(ogc);
+	r_lut.resize(ogc);
 
-	for (int i = 0; i < angpix.size(); i++)
+	for (int i = 0; i < ogc; i++)
 	{
 		freqWeights[i] = reference->getHollowWeight(kmin, s[i], angpix[i]);
+
+		const int si = s[i];
+		const int shi = sh[i];
+		const size_t n2d = static_cast<size_t>(si) * static_cast<size_t>(shi);
+		ri_lut[i].resize(n2d);
+		r_lut[i].resize(n2d);
+
+		for (int y = 0; y < si; y++)
+		{
+			// Exact Nyquist convention preserved: (y + s/2) % s - s/2
+			const double yy = (y + si / 2) % si - si / 2;
+			const double yy2 = yy * yy;
+			for (int x = 0; x < shi; x++)
+			{
+				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(shi) + static_cast<size_t>(x);
+				const double r = sqrt(static_cast<double>(x) * static_cast<double>(x) + yy2);
+				r_lut[i][idx] = r;
+				const int ri = static_cast<int>(r + 0.5);
+				ri_lut[i][idx] = (ri < shi && freqWeights[i](y, x) != 0.0) ? ri : -1;
+			}
+		}
 	}
+
+	tl_ctfImg.resize(this->nr_omp_threads);
 
 	ready = true;
 }
@@ -80,11 +108,6 @@ void BFactorRefiner::processMicrograph(
 	}
 
 	long pc = obs.size();
-
-	std::stringstream stsg;
-	stsg << g;
-
-	std::vector<std::vector<std::pair<int,d2Vector>>> valsPerPart(nr_omp_threads);
 
 	const int ogc = obsModel->numberOfOpticsGroups();
 
@@ -112,7 +135,7 @@ void BFactorRefiner::processMicrograph(
 		int ogRef = pogs[0];
 		double angpixMin = angpix[pogs[0]];
 
-		for (int i = 1; i < pogs.size(); i++)
+		for (size_t i = 1; i < pogs.size(); i++)
 		{
 			const int og = pogs[i];
 
@@ -125,11 +148,12 @@ void BFactorRefiner::processMicrograph(
 
 		const int s_ref = s[ogRef];
 		const int sh_ref = sh[ogRef];
+		const double as_ref = s_ref * angpix[ogRef];
 
 		for (int t = 0; t < nr_omp_threads; t++)
 		{
-			t_rad[t] = std::vector<double>(sh_ref, 0.0);
-			s_rad[t] = std::vector<double>(sh_ref, 0.0);
+			t_rad[t].assign(sh_ref, 0.0);
+			s_rad[t].assign(sh_ref, 0.0);
 		}
 
 		// Parallel loop over all particles in this micrograph
@@ -137,33 +161,69 @@ void BFactorRefiner::processMicrograph(
 		for (long p = 0; p < pc; p++)
 		{
 			const int og = obsModel->getOpticsGroup(mdt, p);
-
-			const double as_ref = s_ref * angpix[ogRef];
-			const double as_p = s[og] * angpix[og];
+			const int sog = s[og];
+			const int shog = sh[og];
+			const double as_p = sog * angpix[og];
+			const bool same_scale = (og == ogRef || (as_ref == as_p && shog == sh_ref));
 
 			const int t = omp_get_thread_num();
+			Image<RFLOAT>& ctfImg = tl_ctfImg[t];
+			if (ctfImg.data.ydim != sog || ctfImg.data.xdim != shog)
+			{
+				ctfImg.data.resizeNoCp(1, 1, sog, shog);
+			}
 
 			CTF ctf;
 			ctf.readByGroup(mdt, obsModel, p);
-			Image<RFLOAT> ctfImg(sh[og],s[og]);
-			ctf.getFftwImage(ctfImg(), s[og], s[og], angpix[og], false, false, false, false, do_ctf_padding);
+			ctf.scale = 1.0;
+			ctf.getFftwImage(ctfImg(), sog, sog, angpix[og], false, false, false, false, do_ctf_padding);
 
-			for (int y = 0; y < s[og];  y++)
-			for (int x = 0; x < sh[og]; x++)
+			const size_t n2d = static_cast<size_t>(sog) * static_cast<size_t>(shog);
+			const Complex *obs_ptr = MULTIDIM_ARRAY(obs[p].data);
+			const Complex *prd_ptr = MULTIDIM_ARRAY(pred[p].data);
+			const RFLOAT *ctf_ptr = MULTIDIM_ARRAY(ctfImg.data);
+			const RFLOAT *fw_ptr = MULTIDIM_ARRAY(freqWeights[og].data);
+			double *t_acc = t_rad[t].data();
+			double *s_acc = s_rad[t].data();
+
+			if (same_scale)
 			{
-				const double xx = x;
-				const double yy = (y + s[og]/2) % s[og] - s[og]/2;
-
-				const int ri = (int)(as_ref * sqrt(xx*xx + yy*yy) / as_p + 0.5);
-
-				if (ri < sh_ref)
+				const int *ri_ptr = ri_lut[og].data();
+				for (size_t idx = 0; idx < n2d; idx++)
 				{
-					const Complex zobs = obs[p](y,x);
-					const Complex zpred = ctfImg(y,x) * pred[p](y,x);
-					const double wp = freqWeights[og](y,x);
+					const int ri = ri_ptr[idx];
+					if (ri < 0) continue;
 
-					t_rad[t][ri] += wp * (zpred.real * zpred.real + zpred.imag * zpred.imag);
-					s_rad[t][ri] += wp * (zpred.real * zobs.real + zpred.imag * zobs.imag);
+					const Complex zobs = obs_ptr[idx];
+					const double c = ctf_ptr[idx];
+					const double pr = c * prd_ptr[idx].real;
+					const double pi = c * prd_ptr[idx].imag;
+					const double wp = fw_ptr[idx];
+
+					t_acc[ri] += wp * (pr * pr + pi * pi);
+					s_acc[ri] += wp * (pr * zobs.real + pi * zobs.imag);
+				}
+			}
+			else
+			{
+				const double scale_ratio = as_ref / as_p;
+				const double *r_ptr = r_lut[og].data();
+				for (size_t idx = 0; idx < n2d; idx++)
+				{
+					const double wp = fw_ptr[idx];
+					if (wp == 0.0) continue;
+
+					const int ri = static_cast<int>(scale_ratio * r_ptr[idx] + 0.5);
+					if (ri < sh_ref)
+					{
+						const Complex zobs = obs_ptr[idx];
+						const double c = ctf_ptr[idx];
+						const double pr = c * prd_ptr[idx].real;
+						const double pi = c * prd_ptr[idx].imag;
+
+						t_acc[ri] += wp * (pr * pr + pi * pi);
+						s_acc[ri] += wp * (pr * zobs.real + pi * zobs.imag);
+					}
 				}
 			}
 		}
@@ -190,75 +250,80 @@ void BFactorRefiner::processMicrograph(
 	}
 	else
 	{
-		#pragma omp parallel for num_threads(nr_omp_threads)
+		std::vector<d2Vector> bk_per_part(pc);
+
+		#pragma omp parallel num_threads(nr_omp_threads)
+		{
+			const int t = omp_get_thread_num();
+			std::vector<double> t_rad, s_rad;
+
+			#pragma omp for schedule(static)
+			for (long p = 0; p < pc; p++)
+			{
+				const int og = obsModel->getOpticsGroup(mdt, p);
+				const int sog = s[og];
+				const int shog = sh[og];
+
+				Image<RFLOAT>& ctfImg = tl_ctfImg[t];
+				if (ctfImg.data.ydim != sog || ctfImg.data.xdim != shog)
+				{
+					ctfImg.data.resizeNoCp(1, 1, sog, shog);
+				}
+
+				CTF ctf;
+				ctf.readByGroup(mdt, obsModel, p);
+				ctf.scale = 1.0;
+				ctf.getFftwImage(ctfImg(), sog, sog, angpix[og], false, false, false, false, do_ctf_padding);
+
+				t_rad.assign(shog, 0.0);
+				s_rad.assign(shog, 0.0);
+
+				const size_t n2d = static_cast<size_t>(sog) * static_cast<size_t>(shog);
+				const Complex *obs_ptr = MULTIDIM_ARRAY(obs[p].data);
+				const Complex *prd_ptr = MULTIDIM_ARRAY(pred[p].data);
+				const RFLOAT *ctf_ptr = MULTIDIM_ARRAY(ctfImg.data);
+				const RFLOAT *fw_ptr = MULTIDIM_ARRAY(freqWeights[og].data);
+				const int *ri_ptr = ri_lut[og].data();
+
+				for (size_t idx = 0; idx < n2d; idx++)
+				{
+					const int ri = ri_ptr[idx];
+					if (ri < 0) continue;
+
+					const Complex zobs = obs_ptr[idx];
+					const double c = ctf_ptr[idx];
+					const double pr = c * prd_ptr[idx].real;
+					const double pi = c * prd_ptr[idx].imag;
+					const double wp = fw_ptr[idx];
+
+					t_rad[ri] += wp * (pr * pr + pi * pi);
+					s_rad[ri] += wp * (pr * zobs.real + pi * zobs.imag);
+				}
+
+				d2Vector BK = BFactorRefiner::findBKRec1D(
+							t_rad, s_rad, min_B_px[og], max_B_px[og], min_scale, stepsPerIter, numIters);
+
+				bk_per_part[p] = BK;
+
+				if (diag) writePerParticleDiagEPS(mdt, BK, s_rad, t_rad, p);
+			}
+		}
+
 		for (long p = 0; p < pc; p++)
 		{
+			const d2Vector &BK = bk_per_part[p];
 			const int og = obsModel->getOpticsGroup(mdt, p);
 
-			CTF ctf;
-			ctf.readByGroup(mdt, obsModel, p);
-			Image<RFLOAT> ctfImg(sh[og],s[og]);
-			ctf.getFftwImage(ctfImg(), s[og], s[og], angpix[og], false, false, false, false, do_ctf_padding);
-
-			std::vector<double> t_rad(sh[og], 0.0), s_rad(sh[og], 0.0);
-
-			for (int y = 0; y < s[og];  y++)
-			for (int x = 0; x < sh[og]; x++)
+			if (debug)
 			{
-				const double xx = x;
-				const double yy = (y + s[og]/2) % s[og] - s[og]/2;
-
-				const int ri = (int)(sqrt(xx*xx + yy*yy) + 0.5);
-
-				if (ri < sh[og])
-				{
-					const Complex zobs = obs[p](y,x);
-					const Complex zpred = ctfImg(y,x) * pred[p](y,x);
-					const double wp = freqWeights[og](y,x);
-
-					t_rad[ri] += wp * (zpred.real * zpred.real + zpred.imag * zpred.imag);
-					s_rad[ri] += wp * (zpred.real * zobs.real + zpred.imag * zobs.imag);
-				}
+				std::cout << p << ": " << as[og]*as[og]*BK[0] << " \t " << BK[1] << "\n";
 			}
 
-			// slower, but will be necessary for anisotropic B-factors:
-			/*
-				Image<Complex> predCTF;
-				ImageOp::multiply(ctfImg, pred[p], predCTF);
-
-				d2Vector sigmaK = BFactorRefiner::findBKRec2D(
-				obs[p], predCTF, freqWeight, min_B_px, max_B_px, min_scale, stepsPerIter, numIters);
-			*/
-
-			d2Vector BK = BFactorRefiner::findBKRec1D(
-						t_rad, s_rad, min_B_px[og], max_B_px[og], min_scale, stepsPerIter, numIters);
-
-			int threadnum = omp_get_thread_num();
-			valsPerPart[threadnum].push_back(std::make_pair(p, BK));
-
-			if (diag) writePerParticleDiagEPS(mdt, BK, s_rad, t_rad, p);
+			mdt.setValue(EMDL_CTF_BFACTOR, as[og]*as[og]*BK[0] - min_B, p);
+			mdt.setValue(EMDL_CTF_SCALEFACTOR, BK[1], p);
 		}
 
-		for (int t = 0; t < nr_omp_threads; t++)
-		{
-			for (int i = 0; i < valsPerPart[t].size(); i++)
-			{
-				int p = valsPerPart[t][i].first;
-				d2Vector BK = valsPerPart[t][i].second;
-
-				const int og = obsModel->getOpticsGroup(mdt, p);
-
-				if (debug)
-				{
-					std::cout << p << ": " << as[og]*as[og]*BK[0] << " \t " << BK[1] << "\n";
-				}
-
-				mdt.setValue(EMDL_CTF_BFACTOR, as[og]*as[og]*BK[0] - min_B, p);
-				mdt.setValue(EMDL_CTF_SCALEFACTOR, BK[1], p);
-			}
-		}
-
-		// Output a diagnostic Postscript file
+		// Output a diagnostic Postscript file (always written, needed for logfile.pdf)
 		writePerParticleEPS(mdt);
 
 		if (diag)
@@ -287,9 +352,12 @@ void BFactorRefiner::processMicrograph(
 		}
 	}
 
-	// Now write out STAR file with optimised values for this micrograph
-	std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
-	mdt.write(outRoot + "_bfactor_fit.star");
+	// Write out per-micrograph STAR file only when disk-backed mode is enabled
+	if (write_temp_files)
+	{
+		std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
+		mdt.write(outRoot + "_bfactor_fit.star");
+	}
 }
 
 void BFactorRefiner::writePerMicrographEPS(
@@ -500,83 +568,66 @@ d2Vector BFactorRefiner::findBKRec1D(
 		double B0, double B1, double min_scale,
 		int steps, int depth)
 {
-	double minErr = std::numeric_limits<double>::max();
+	const double eps = 1e-10;
+	const int sh = static_cast<int>(t_rad.size());
+	const double *tr_ptr = t_rad.data();
+	const double *sr_ptr = s_rad.data();
+
+	double curB0 = B0, curB1 = B1;
 	double bestB = B0;
 	double bestA = 1.0;
 
-	const double eps = 1e-10;
-
-	const int sh = t_rad.size();
-
-	std::vector<double> sigVals(sh);
-
-	for (int st = 0; st < steps; st++)
+	for (int d = depth; d >= 0; d--)
 	{
-		const double B = B0 + st*(B1 - B0)/(steps-1);
+		double minErr = std::numeric_limits<double>::max();
+		bestB = curB0;
+		bestA = 1.0;
 
-		for (int r = 0; r < sh; r++)
+		const double bStep = (curB1 - curB0) / (steps - 1);
+
+		for (int st = 0; st < steps; st++)
 		{
-			sigVals[r] = exp(-B * r * r / 4.0);
+			const double B = curB0 + st * bStep;
+			const double negB4 = -0.25 * B;
+
+			// Single pass computes num and denom without heap-allocating sigVals
+			double num = 0.0, denom = 0.0;
+			for (int r = 0; r < sh; r++)
+			{
+				const double br = exp(negB4 * static_cast<double>(r * r));
+				num   += sr_ptr[r] * br;
+				denom += tr_ptr[r] * br * br;
+			}
+
+			double a = denom > eps ? (num / denom) : (num / eps);
+			if (a < min_scale) a = min_scale;
+
+			// Exact algebraic identity: sum_r (tr * a^2 * br^2 - 2 * a * br * sr) = a^2 * denom - 2 * a * num
+			const double sum = a * a * denom - 2.0 * a * num;
+
+			if (sum < minErr)
+			{
+				minErr = sum;
+				bestB = B;
+				bestA = a;
+			}
 		}
 
-		// find optimal scale-factor for hypothetical B-factor
-		double num = 0.0, denom = 0.0;
-
-		for (int r = 0; r < sh; r++)
+		if (d > 0)
 		{
-			const double tr = t_rad[r];
-			const double sr = s_rad[r];
-			const double br = sigVals[r];
+			const double hrange = (curB1 - curB0) / (steps - 1.0);
+			double Bnext0 = bestB - hrange;
+			double Bnext1 = bestB + hrange;
 
-			num   += sr * br;
-			denom += tr * br * br;
+			if (Bnext0 < curB0) Bnext0 = curB0;
+			if (Bnext1 > curB1) Bnext1 = curB1;
+
+			curB0 = Bnext0;
+			curB1 = Bnext1;
 		}
-
-		double a = denom > eps? num / denom : num / eps;
-
-		if (a < min_scale) a = min_scale;
-
-		double sum = 0.0;
-
-		for (int r = 0; r < sh; r++)
-		{
-			const double tr = t_rad[r];
-			const double sr = s_rad[r];
-			const double br = sigVals[r];
-
-			// avoid the division by tr in:
-
-			// const double er = a * br - sr / tr;
-			// sum += tr * er * er;
-
-			// by dropping the constant-over-br offset sr²/tr²:
-
-			sum += tr * a * a * br * br - 2.0 * a * br * sr;
-		}
-
-		if (sum < minErr)
-		{
-			minErr = sum;
-			bestB = B;
-			bestA = a;
-		}
-	}
-
-	if (depth > 0)
-	{
-		const double hrange = (B1 - B0) / (steps - 1.0);
-		double Bnext0 = bestB - hrange;
-		double Bnext1 = bestB + hrange;
-
-		if (Bnext0 < B0) Bnext0 = B0;
-		if (Bnext1 > B1) Bnext1 = B1;
-
-		return findBKRec1D(
-			t_rad, s_rad, Bnext0, Bnext1, min_scale, steps, depth - 1);
 	}
 
 	return d2Vector(bestB, bestA);
-
 }
 
 d2Vector BFactorRefiner::findBKRec2D(

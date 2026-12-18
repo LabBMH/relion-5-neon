@@ -16,6 +16,7 @@ echo "
 # Set the Python executable path
 python_executable="@PYTHON_EXE_PATH@"
 torch_home="@TORCH_HOME_PATH@"
+blush_source_dir="@BLUSH_SOURCE_DIR@"
 
 # Check if the python executable exists
 if [ ! -x "$python_executable" ]; then
@@ -25,6 +26,23 @@ if [ ! -x "$python_executable" ]; then
     if [ -z "$python_executable" ]; then
         print_error "$python_executable"
         exit 1
+    fi
+fi
+
+# Prefer local optimized relion-blush checkout if configured (without modifying conda site-packages)
+if [ -n "$blush_source_dir" ] && [ -d "$blush_source_dir" ]; then
+    export PYTHONPATH="${blush_source_dir}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# Support persistent daemon mode via --daemon: MUST exec Python directly so PR_SET_PDEATHSIG,
+# ppid watchdog, child_pid ownership, and SIGTERM/SIGKILL target the Python daemon (not bash).
+if [ "$1" = "--daemon" ]; then
+    shift
+    py_entry="from relion_blush.daemon import main; exit(main())"
+    if [ -n "$torch_home" ]; then
+        exec env TORCH_HOME="$torch_home" "$python_executable" -c "$py_entry" "$@"
+    else
+        exec "$python_executable" -c "$py_entry" "$@"
     fi
 fi
 
@@ -43,4 +61,3 @@ fi
 
 # Exit
 exit 0
-

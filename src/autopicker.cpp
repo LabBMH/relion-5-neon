@@ -19,7 +19,308 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/autopicker.h"
+#include "src/topaz_daemon.h"
+#include "src/fftw_plan_cache.h"
 #include <src/jaz/single_particle/new_ft.h>
+#ifdef _CUDA_ENABLED
+#include "src/acc/cuda/cuda_reconstruct.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <limits.h>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <thread>
+#include <unistd.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace {
+
+// Intentionally leaked process-wide cache of reusable single-precision NewFFT::FloatPlan
+// instances (FFTW_UNALIGNED). NEVER a function-local static with destructor because
+// NewFFT::FloatPlan::Plan::~Plan() uses `#pragma omp critical(...)`, which crashes if run
+// during atexit after libgomp teardown.
+class TopazFloatPlanCache
+{
+public:
+	static TopazFloatPlanCache& instance()
+	{
+		static TopazFloatPlanCache *inst = new TopazFloatPlanCache();
+		return *inst;
+	}
+
+	NewFFT::FloatPlan get(int w, int h)
+	{
+		const std::pair<int, int> key(w, h);
+		std::lock_guard<std::mutex> lk(mu_);
+		auto it = plans_.find(key);
+		if (it != plans_.end())
+			return it->second;
+		NewFFT::FloatPlan plan(w, h, 1, FFTW_ESTIMATE);
+		plans_.emplace(key, plan);
+		return plan;
+	}
+
+private:
+	std::mutex mu_;
+	std::map<std::pair<int, int>, NewFFT::FloatPlan> plans_;
+};
+
+// Bit-exact per-thread Gaussian RNG matching stock RELION's init_random_generator() + rnd_gaus()
+// (glibc TYPE_3 31-word LFSR via initstate_r/random_r + local Box-Muller state).
+struct ThreadGausRng
+{
+#ifdef __GLIBC__
+	char statebuf[128];
+	struct random_data rdata;
+#else
+	std::mt19937 gen;
+#endif
+	float X1, X2;
+	int call;
+
+	explicit ThreadGausRng(unsigned int seed) : X1(0.f), X2(0.f), call(0)
+	{
+#ifdef __GLIBC__
+		std::memset(&rdata, 0, sizeof(rdata));
+		std::memset(statebuf, 0, sizeof(statebuf));
+		initstate_r(seed, statebuf, sizeof(statebuf), &rdata);
+#else
+		gen.seed(seed);
+#endif
+	}
+
+	inline int nextInt()
+	{
+#ifdef __GLIBC__
+		int32_t val = 0;
+		random_r(&rdata, &val);
+		return (int)val;
+#else
+		return (int)(gen() % ((unsigned)RAND_MAX + 1u));
+#endif
+	}
+
+	inline float gaus(float mu, float sigma)
+	{
+		if (sigma == 0.f)
+			return mu;
+		if (call == 1)
+		{
+			call = 0;
+			return (mu + sigma * (float)X2);
+		}
+		float U1, U2, W, mult;
+		do
+		{
+			U1 = -1 + ((float)nextInt() / RAND_MAX) * 2;
+			U2 = -1 + ((float)nextInt() / RAND_MAX) * 2;
+			W = pow(U1, 2) + pow(U2, 2);
+		}
+		while (W >= 1 || W == 0);
+
+		mult = sqrt((-2 * log(W)) / W);
+		X1 = U1 * mult;
+		X2 = U2 * mult;
+		call = 1;
+		return (mu + sigma * (float)X1);
+	}
+};
+
+struct LoGThreadFftContext
+{
+#ifndef RELION_SINGLE_PRECISION
+	relion_fftw::AlignedBuffer<double> mic_real;
+	relion_fftw::AlignedBuffer<fftw_complex> mic_fourier;
+	relion_fftw::AlignedBuffer<fftw_complex> work_fourier;
+	relion_fftw::AlignedBuffer<double> work_real;
+	fftw_plan plan_r2c;
+	fftw_plan plan_c2r;
+	int cached_mic_size;
+	int cached_work_size;
+
+	LoGThreadFftContext()
+		: plan_r2c(NULL), plan_c2r(NULL), cached_mic_size(0), cached_work_size(0) {}
+
+	void ensure(int mic_size, int work_size)
+	{
+		if (cached_mic_size != mic_size)
+		{
+			mic_real.ensure((size_t)mic_size * (size_t)mic_size);
+			mic_fourier.ensure((size_t)mic_size * (size_t)(mic_size / 2 + 1));
+			plan_r2c = relion_fftw::AlignedPlanCache2D::getR2C(mic_size, mic_size);
+			cached_mic_size = mic_size;
+		}
+		if (cached_work_size != work_size)
+		{
+			work_fourier.ensure((size_t)work_size * (size_t)(work_size / 2 + 1));
+			work_real.ensure((size_t)work_size * (size_t)work_size);
+			plan_c2r = relion_fftw::AlignedPlanCache2D::getC2R(work_size, work_size);
+			cached_work_size = work_size;
+		}
+	}
+#endif
+};
+
+// Recursively remove a directory tree (used for /dev/shm and $TMPDIR staging cleanup)
+void removeDirTree(const std::string &dir_path)
+{
+	if (dir_path.empty() || dir_path == "/" || dir_path == "/dev/shm" || dir_path == "/tmp")
+		return;
+	DIR *dp = opendir(dir_path.c_str());
+	if (dp == NULL)
+	{
+		unlink(dir_path.c_str());
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL)
+	{
+		if (std::strcmp(de->d_name, ".") == 0 || std::strcmp(de->d_name, "..") == 0)
+			continue;
+		std::string child = dir_path + "/" + de->d_name;
+		struct stat st;
+		if (lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+			removeDirTree(child);
+		else
+			unlink(child.c_str());
+	}
+	closedir(dp);
+	rmdir(dir_path.c_str());
+}
+
+// Signal-guarded cleanup for Topaz training /dev/shm or $TMPDIR staging directory
+static char g_train_stage_dir[PATH_MAX] = {0};
+static void (*g_prev_sigterm)(int) = SIG_DFL;
+static void (*g_prev_sigint)(int) = SIG_DFL;
+
+void topazTrainSignalHandler(int sig)
+{
+	if (g_train_stage_dir[0] != '\0')
+	{
+		// Best-effort cleanup of staged files on SIGTERM/SIGINT
+		DIR *dp = opendir(g_train_stage_dir);
+		if (dp != NULL)
+		{
+			struct dirent *de;
+			char child[PATH_MAX];
+			while ((de = readdir(dp)) != NULL)
+			{
+				if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+					continue;
+				int n = std::snprintf(child, sizeof(child), "%s/%s", g_train_stage_dir, de->d_name);
+				if (n > 0 && (size_t)n < sizeof(child))
+					unlink(child);
+			}
+			closedir(dp);
+		}
+		rmdir(g_train_stage_dir);
+		g_train_stage_dir[0] = '\0';
+	}
+	std::signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+struct TrainStageCleanupGuard
+{
+	std::string stage_dir;
+	bool own_stage;
+	bool active;
+
+	TrainStageCleanupGuard(const std::string &dir, bool own)
+		: stage_dir(dir), own_stage(own), active(false)
+	{
+		if (own_stage && !stage_dir.empty() && stage_dir.size() < sizeof(g_train_stage_dir))
+		{
+			std::strncpy(g_train_stage_dir, stage_dir.c_str(), sizeof(g_train_stage_dir) - 1);
+			g_train_stage_dir[sizeof(g_train_stage_dir) - 1] = '\0';
+			g_prev_sigterm = std::signal(SIGTERM, topazTrainSignalHandler);
+			g_prev_sigint = std::signal(SIGINT, topazTrainSignalHandler);
+			active = true;
+		}
+	}
+
+	void cleanupNow()
+	{
+		if (active)
+		{
+			g_train_stage_dir[0] = '\0';
+			std::signal(SIGTERM, g_prev_sigterm);
+			std::signal(SIGINT, g_prev_sigint);
+			active = false;
+		}
+		if (own_stage && !stage_dir.empty())
+		{
+			removeDirTree(stage_dir);
+			own_stage = false;
+		}
+	}
+
+	~TrainStageCleanupGuard()
+	{
+		cleanupNow();
+	}
+};
+
+// Parse GPU IDs without CUDA runtime (used for Topaz when RELION is compiled with -DCUDA=OFF)
+bool parseGpuIdsNoCuda(const std::string &gpu_ids, std::vector<int> &devices_out)
+{
+	devices_out.clear();
+	if (gpu_ids.empty() || gpu_ids == "default" || gpu_ids.rfind("--", 0) == 0)
+	{
+		devices_out.push_back(0);
+		return true;
+	}
+	size_t pos = 0;
+	while (pos < gpu_ids.size())
+	{
+		while (pos < gpu_ids.size() && (gpu_ids[pos] == ':' || gpu_ids[pos] == ',' || gpu_ids[pos] == ' ' || gpu_ids[pos] == '\t'))
+			pos++;
+		if (pos >= gpu_ids.size())
+			break;
+		size_t end = pos;
+		while (end < gpu_ids.size() && gpu_ids[end] != ':' && gpu_ids[end] != ',' && gpu_ids[end] != ' ' && gpu_ids[end] != '\t')
+			end++;
+		std::string tok = gpu_ids.substr(pos, end - pos);
+		char *eptr = NULL;
+		long val = std::strtol(tok.c_str(), &eptr, 10);
+		if (eptr != tok.c_str() && *eptr == '\0' && val >= 0)
+			devices_out.push_back((int)val);
+		pos = end;
+	}
+	return !devices_out.empty();
+}
+
+int getAutopickIoThreads(int nr_threads)
+{
+	int cap = 4;
+	const char *env = std::getenv("RELION_AUTOPICK_IO_THREADS");
+	if (env != NULL && env[0] != '\0')
+	{
+		int v = std::atoi(env);
+		if (v >= 1 && v <= 16)
+			cap = v;
+	}
+	return std::max(1, std::min(cap, std::max(1, nr_threads)));
+}
+
+} // anonymous namespace
 
 //#define DEBUG
 //#define DEBUG_HELIX
@@ -109,13 +410,13 @@ void AutoPicker::read(int argc, char **argv)
 	do_only_unfinished = parser.checkOption("--only_do_unfinished", "Only autopick those micrographs for which the coordinate file does not yet exist");
 	do_gpu = parser.checkOption("--gpu", "Use GPU acceleration when availiable");
 	gpu_ids = parser.getOption("--gpu", "Device ids for each MPI-thread","default");
-#if !defined _CUDA_ENABLED && !defined _HIP_ENABLED
-if(do_gpu)
-	{
-		std::cerr << "+ WARNING : Relion was compiled without CUDA >= 7.0 or HIP with ROCm >= 4.0 - you do NOT have support for GPUs" << std::endl;
-		do_gpu = false;
-	}
-#endif
+	double raw_free_gpu_mb = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+	if (raw_free_gpu_mb < 0.0)
+		REPORT_ERROR("Invalid --free_gpu_memory value.");
+	explicit_free_gpu_memory = (raw_free_gpu_mb > 0.0);
+	min_free_gpu_bytes = (size_t)(raw_free_gpu_mb * 1000.0 * 1000.0);
+	nr_threads = textToInteger(parser.getOption("--j", "Number of CPU threads to run in parallel (LoG picking, Topaz preprocessing, logfile generation)", "1"));
+	if (nr_threads < 1) nr_threads = 1;
 	int ref_section = parser.addSection("References options");
 	fn_ref = parser.getOption("--ref", "STAR file with the reference names, or an MRC stack with all references, or \"gauss\" for blob-picking","");
 	angpix_ref = textToFloat(parser.getOption("--angpix_ref", "Pixel size of the references in Angstroms (default is same as micrographs)", "-1"));
@@ -158,9 +459,18 @@ if(do_gpu)
 	topaz_model = parser.getOption("--topaz_model", "Saved model model from topaz train for topaz extract. Leave this empty to use the default (general) model.", "");
 	topaz_radius = textToInteger(parser.getOption("--topaz_radius", "Particle radius (in pix) for topaz extract (default is from particle diameter)", "-1"));
 	topaz_additional_args = parser.getOption("--topaz_args", "Additional arguments to be passed to topaz", "");
-	topaz_workers = textToInteger(parser.getOption("--topaz_workers", "Number of topaz workers for parallelized training", "1"));
+	topaz_workers = textToInteger(parser.getOption("--topaz_workers", "Number of topaz workers for parallelized training (default: min(8, --j))", "-1"));
+	if (topaz_workers < 1)
+		topaz_workers = std::min(8, std::max(1, nr_threads));
 	do_topaz_plot = parser.checkOption("--topaz_plot", "Plot intermediate information for helical picking in topaz (developmental)");
     fn_topaz_exe = parser.getOption("--fn_topaz_exe", "Topaz executable (default is using relion_python_topaz from conda install)", "relion_python_topaz");
+#if !defined _CUDA_ENABLED && !defined _HIP_ENABLED
+	if (do_gpu && !(do_topaz_train || do_topaz_extract))
+	{
+		std::cerr << "+ WARNING : Relion was compiled without CUDA >= 7.0 or HIP with ROCm >= 4.0 - you do NOT have support for GPUs" << std::endl;
+		do_gpu = false;
+	}
+#endif
 
 	int helix_section = parser.addSection("Helix options");
 	autopick_helical_segments = parser.checkOption("--helix", "Are the references 2D helical segments? If so, in-plane rotation angles (psi) are estimated for the references.");
@@ -243,11 +553,14 @@ void AutoPicker::initialise(int rank)
 	{
 		ObservationModel::loadSafely(fn_in, obsModel, MDmic, "micrographs", verb);
 		fn_micrographs.clear();
+		mic_to_md_idx.clear();
+		mic_to_md_idx.reserve(MDmic.numberOfObjects());
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDmic)
 		{
 			FileName fn_mic;
 			MDmic.getValue(EMDL_MICROGRAPH_NAME, fn_mic);
 			fn_micrographs.push_back(fn_mic);
+			mic_to_md_idx.emplace(std::string(fn_mic), current_object);
 		}
 
 		// Check all optics groups have the same pixel size (check for same micrograph size is performed while running through all of them)
@@ -275,6 +588,12 @@ void AutoPicker::initialise(int rank)
 	}
 
 	fn_ori_micrographs = fn_micrographs;
+	mic_to_ori_idx.clear();
+	mic_to_ori_idx.reserve(fn_ori_micrographs.size());
+	for (long int imic = 0; imic < (long int)fn_ori_micrographs.size(); imic++)
+		mic_to_ori_idx.emplace(std::string(fn_ori_micrographs[imic]), imic);
+	picked_stats.clear();
+	local_picked_stats.clear();
 	// If we're continuing an old run, see which micrographs have not been finished yet...
 	if (do_only_unfinished)
 	{
@@ -704,8 +1023,9 @@ void AutoPicker::initialise(int rank)
 
 	if ( (do_topaz_train || do_topaz_extract) )
 	{
-		// Make an proc directory inside the output directory
-		mktree(fn_odir + "/proc");
+		// Only create NAS proc/ directory if training or if Topaz daemon is disabled/bypassed
+		if (do_topaz_train || do_topaz_plot || TopazDaemonClient::envFlagTrue("RELION_TOPAZ_NO_DAEMON"))
+			mktree(fn_odir + "/proc");
 
 		// Get topaz_downscale from particle_diameter and micrograph pixel size
 		if (topaz_downscale < 0)
@@ -946,6 +1266,32 @@ void AutoPicker::initialise(int rank)
 			if (verb > 0)
 				progress_bar(Mrefs.size());
 		}
+		else if (do_LoG && !do_read_fom_maps)
+		{
+			// Precompute real 2D LoG filter weight arrays once for all micrographs
+			const int fx = workSize / 2 + 1;
+			const size_t fsize = (size_t)workSize * (size_t)fx;
+			LoG_weights.resize(diams_LoG.size());
+			for (size_t id = 0; id < diams_LoG.size(); id++)
+			{
+				const RFLOAT myd = diams_LoG[id];
+				RFLOAT isigma2 = (0.5 * (RFLOAT)micrograph_size * angpix) / myd;
+				isigma2 *= isigma2;
+				LoG_weights[id].resize(fsize);
+				RFLOAT *w = LoG_weights[id].data();
+				for (long int i = 0; i < workSize; i++)
+				{
+					const long int ip = (i < fx) ? i : (i - workSize);
+					const RFLOAT ip2 = (RFLOAT)ip * (RFLOAT)ip;
+					RFLOAT *wrow = w + (size_t)i * (size_t)fx;
+					for (long int j = 0; j < fx; j++)
+					{
+						const RFLOAT r2 = ip2 + (RFLOAT)j * (RFLOAT)j;
+						wrow[j] = r2 * exp(-0.5 * r2 / isigma2) / isigma2;
+					}
+				}
+			}
+		}
 	}
 
 #ifdef TIMING
@@ -957,30 +1303,702 @@ void AutoPicker::initialise(int rank)
 #endif
 }
 
-#if defined _CUDA_ENABLED || defined _HIP_ENABLED
 void AutoPicker::deviceInitialise()
 {
-	int devCount;
-	accGPUGetDeviceCount(&devCount);
+	resolved_gpu_devices.clear();
+	device_id = -1;
+	ranks_on_gpu = 1;
+	local_gpu_rank = 0;
 
-	std::vector < std::vector < std::string > > allThreadIDs;
-	untangleDeviceIDs(gpu_ids, allThreadIDs);
+	if (!do_gpu)
+		return;
 
-	// Sequential initialisation of GPUs on all ranks
-	if (!std::isdigit(*gpu_ids.begin()))
-		device_id = 0;
-	else
-		device_id = textToInteger((allThreadIDs[0][0]).c_str());
-
-	if (verb>0)
+#ifdef _CUDA_ENABLED
+	if (!cudaResolveGpuDevices(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
 	{
-		std::cout << " + Using GPU device " << device_id << std::endl;
+		if (verb > 0)
+			std::cerr << " + WARNING: No usable CUDA devices found for --gpu \"" << gpu_ids
+			          << "\"; falling back cleanly to CPU (zero silent GPU hijack)." << std::endl;
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+	// Deduplicate resolved devices preserving order
+	{
+		std::vector<int> uniq;
+		for (size_t i = 0; i < resolved_gpu_devices.size(); i++)
+		{
+			if (std::find(uniq.begin(), uniq.end(), resolved_gpu_devices[i]) == uniq.end())
+				uniq.push_back(resolved_gpu_devices[i]);
+		}
+		resolved_gpu_devices.swap(uniq);
+	}
+	device_id = resolved_gpu_devices[0];
+#elif defined _HIP_ENABLED
+	int devCount = 0;
+	accGPUGetDeviceCount(&devCount);
+	if (devCount <= 0)
+	{
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+	std::vector<int> parsed;
+	if (!parseGpuIdsNoCuda(gpu_ids, parsed))
+	{
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+	for (size_t i = 0; i < parsed.size(); i++)
+	{
+		if (parsed[i] >= 0 && parsed[i] < devCount &&
+		    std::find(resolved_gpu_devices.begin(), resolved_gpu_devices.end(), parsed[i]) == resolved_gpu_devices.end())
+			resolved_gpu_devices.push_back(parsed[i]);
+	}
+	if (resolved_gpu_devices.empty())
+	{
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+	device_id = resolved_gpu_devices[0];
+#else
+	if (do_topaz_train || do_topaz_extract)
+	{
+		if (parseGpuIdsNoCuda(gpu_ids, resolved_gpu_devices) && !resolved_gpu_devices.empty())
+			device_id = resolved_gpu_devices[0];
+		else
+		{
+			do_gpu = false;
+			device_id = -1;
+			return;
+		}
+	}
+	else
+	{
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+#endif
+
+	if (verb > 0)
+	{
+		if (do_topaz_extract && resolved_gpu_devices.size() > 1)
+		{
+			std::cout << " + Using GPU devices";
+			for (size_t i = 0; i < resolved_gpu_devices.size(); i++)
+				std::cout << (i == 0 ? " " : ",") << resolved_gpu_devices[i];
+			std::cout << " (multi-GPU Topaz sharding)" << std::endl;
+		}
+		else
+		{
+			std::cout << " + Using GPU device " << device_id << std::endl;
+		}
 	}
 }
-#endif
+
+void AutoPicker::ensureOutputDirsForMicrographs()
+{
+	std::set<std::string> dirs;
+	for (size_t imic = 0; imic < fn_micrographs.size(); imic++)
+	{
+		FileName fn_oroot = getOutputRootName(fn_micrographs[imic]);
+		FileName fn_dir = fn_oroot.beforeLastOf("/");
+		if (!fn_dir.empty())
+			dirs.insert(std::string(fn_dir));
+	}
+	for (std::set<std::string>::const_iterator it = dirs.begin(); it != dirs.end(); ++it)
+		mktree(FileName(*it));
+}
+
+void AutoPicker::recordLocalPickStat(const FileName &fn_mic, long int nr_picks, double sum_fom, bool has_file, bool has_fom)
+{
+	auto it = mic_to_ori_idx.find(std::string(fn_mic));
+	if (it == mic_to_ori_idx.end())
+		return;
+	PickStatRecord rec;
+	rec.ori_imic = it->second;
+	rec.nr_picks = nr_picks;
+	rec.sum_fom = sum_fom;
+	rec.has_file = has_file ? 1 : 0;
+	rec.has_fom = has_fom ? 1 : 0;
+	local_picked_stats.push_back(rec);
+}
+
+void AutoPicker::runTopazExtractSingleRank()
+{
+	const size_t n_mics = fn_micrographs.size();
+	if (n_mics == 0)
+		return;
+
+	ensureOutputDirsForMicrographs();
+
+	// Fall back cleanly from daemon when --topaz_plot is requested or RELION_TOPAZ_NO_DAEMON=1
+	if (do_topaz_plot || TopazDaemonClient::envFlagTrue("RELION_TOPAZ_NO_DAEMON"))
+	{
+		mktree(fn_odir + "/proc");
+		int barstep = XMIPP_MAX(1, (int)(n_mics / 60));
+		if (verb > 0)
+		{
+			std::cout << " Autopicking ..." << std::endl;
+			init_progress_bar(n_mics);
+		}
+		for (long int imic = 0; imic < (long int)n_mics; imic++)
+		{
+			if (pipeline_control_check_abort_job())
+				exit(RELION_EXIT_ABORTED);
+			if (verb > 0 && imic % barstep == 0)
+				progress_bar(imic);
+			autoPickTopazOneMicrograph(fn_micrographs[imic]);
+		}
+		if (verb > 0)
+			progress_bar(n_mics);
+		return;
+	}
+
+	// Determine daemon devices: single-rank supports multi-GPU sharding (--gpu 0,1 or 0:1)
+	std::vector<int> devs;
+	if (do_gpu && !resolved_gpu_devices.empty())
+		devs = resolved_gpu_devices;
+	else
+		devs.push_back(-1); // CPU daemon (zero silent GPU hijack!)
+
+	std::vector<std::unique_ptr<TopazDaemonClient> > daemons;
+	const std::string model_str = topaz_model.empty() ? std::string("resnet16") : std::string(topaz_model);
+	const std::string extra_str = std::string(topaz_additional_args);
+	for (size_t i = 0; i < devs.size(); i++)
+	{
+		std::unique_ptr<TopazDaemonClient> cli(new TopazDaemonClient());
+		const int py_threads = (devs[i] < 0) ? nr_threads : 0;
+		if (cli->start(std::string(fn_topaz_exe), devs[i], model_str, extra_str, py_threads, 1, verb))
+			daemons.push_back(std::move(cli));
+	}
+
+	if (daemons.empty())
+	{
+		if (verb > 0)
+			std::cerr << " + WARNING: Falling back to per-micrograph Topaz CLI extraction." << std::endl;
+		mktree(fn_odir + "/proc");
+		int barstep = XMIPP_MAX(1, (int)(n_mics / 60));
+		if (verb > 0)
+		{
+			std::cout << " Autopicking ..." << std::endl;
+			init_progress_bar(n_mics);
+		}
+		for (long int imic = 0; imic < (long int)n_mics; imic++)
+		{
+			if (pipeline_control_check_abort_job())
+				exit(RELION_EXIT_ABORTED);
+			if (verb > 0 && imic % barstep == 0)
+				progress_bar(imic);
+			autoPickTopazOneMicrograph(fn_micrographs[imic]);
+		}
+		if (verb > 0)
+			progress_bar(n_mics);
+		return;
+	}
+
+	const int filaments_length_pix = (autopick_helical_segments && helical_tube_length_min > 0)
+			? (int)ROUND(helical_tube_length_min / (topaz_downscale * angpix))
+			: -1;
+
+	// Bounded producer-consumer pipeline:
+	// - Up to 4 NAS reader + FFT-preprocess threads -> bounded queue -> consumer threads per daemon
+	struct PrefetchedTopazMic
+	{
+		long int imic;
+		int nx;
+		int ny;
+		std::vector<float> pixels;
+		std::string read_err;
+	};
+
+	const int n_daemons = (int)daemons.size();
+	const int n_producers = std::min((int)n_mics, std::min(4, std::max(1, std::max(nr_threads, n_daemons * 2))));
+	const size_t queue_cap = (size_t)std::max(4, n_daemons * 2);
+
+	std::mutex q_mu;
+	std::condition_variable q_not_empty;
+	std::condition_variable q_not_full;
+	std::deque<PrefetchedTopazMic> q;
+	std::atomic<long int> next_produce(0);
+	std::atomic<int> active_producers(n_producers);
+	std::atomic<bool> stop_flag(false);
+	std::atomic<bool> abort_flag(false);
+	std::atomic<long int> done_count(0);
+	std::mutex stats_mu;
+
+	int barstep = XMIPP_MAX(1, (int)(n_mics / 60));
+	if (verb > 0)
+	{
+		std::cout << " Autopicking ..." << std::endl;
+		init_progress_bar(n_mics);
+	}
+
+	std::vector<std::thread> producers;
+	producers.reserve((size_t)n_producers);
+	for (int p = 0; p < n_producers; p++)
+	{
+		producers.emplace_back([&]() {
+			while (!stop_flag.load(std::memory_order_relaxed))
+			{
+				long int imic = next_produce.fetch_add(1, std::memory_order_relaxed);
+				if (imic >= (long int)n_mics)
+					break;
+				if (pipeline_control_check_abort_job())
+				{
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						abort_flag.store(true, std::memory_order_relaxed);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+				PrefetchedTopazMic item;
+				item.imic = imic;
+				item.nx = 0;
+				item.ny = 0;
+				try
+				{
+					preprocessMicrographTopazToBuffer(fn_micrographs[imic], topaz_downscale, item.pixels, item.nx, item.ny);
+				}
+				catch (const std::exception &e)
+				{
+					item.read_err = e.what();
+				}
+				catch (RelionError &re)
+				{
+					item.read_err = re.msg;
+				}
+				catch (...)
+				{
+					item.read_err = "Unknown error preprocessing micrograph";
+				}
+				std::unique_lock<std::mutex> lk(q_mu);
+				q_not_full.wait(lk, [&]() { return q.size() < queue_cap || stop_flag.load(std::memory_order_relaxed); });
+				if (stop_flag.load(std::memory_order_relaxed))
+					break;
+				q.push_back(std::move(item));
+				lk.unlock();
+				q_not_empty.notify_one();
+			}
+			if (active_producers.fetch_sub(1, std::memory_order_acq_rel) == 1)
+			{
+				std::lock_guard<std::mutex> lk(q_mu);
+				q_not_empty.notify_all();
+			}
+		});
+	}
+
+	// Consumer workers: 2 concurrent request threads per GPU daemon (overlap GPU inference + nogil NMS),
+	// 1 thread per CPU daemon.
+	std::vector<std::thread> consumers;
+	for (int d = 0; d < n_daemons; d++)
+	{
+		TopazDaemonClient *cli = daemons[d].get();
+		const int workers_per_daemon = (cli->deviceId() >= 0 && n_mics > 1) ? 2 : 1;
+		for (int w = 0; w < workers_per_daemon; w++)
+		{
+			consumers.emplace_back([&, cli]() {
+				std::vector<TopazPick> picks;
+				std::string err;
+				while (true)
+				{
+					PrefetchedTopazMic item;
+					{
+						std::unique_lock<std::mutex> lk(q_mu);
+						q_not_empty.wait(lk, [&]() {
+							return !q.empty() || active_producers.load(std::memory_order_acquire) == 0 ||
+							       stop_flag.load(std::memory_order_relaxed);
+						});
+						if (stop_flag.load(std::memory_order_relaxed))
+							break;
+						if (q.empty())
+							break;
+						item = std::move(q.front());
+						q.pop_front();
+					}
+					q_not_full.notify_one();
+
+					if (pipeline_control_check_abort_job())
+					{
+						{
+							std::lock_guard<std::mutex> lk(q_mu);
+							abort_flag.store(true, std::memory_order_relaxed);
+							stop_flag.store(true, std::memory_order_relaxed);
+						}
+						q_not_full.notify_all();
+						q_not_empty.notify_all();
+						break;
+					}
+
+					const FileName &fn_mic = fn_micrographs[item.imic];
+					if (!item.read_err.empty())
+					{
+						std::cerr << "WARNING: Topaz preprocessing failed for " << fn_mic << ": " << item.read_err << std::endl;
+					}
+					else
+					{
+						picks.clear();
+						err.clear();
+						bool ok = cli->extractFromBuffer(
+								item.pixels.data(),
+								item.ny,
+								item.nx,
+								topaz_radius,
+								(double)topaz_threshold,
+								(double)topaz_downscale,
+								autopick_helical_segments,
+								filaments_length_pix,
+								"",
+								picks,
+								err);
+						if (!ok)
+						{
+							std::cerr << "WARNING: Topaz daemon error on " << fn_mic << ": " << err << std::endl;
+						}
+						else
+						{
+							bool wrote = false;
+							double sum_fom = 0.0;
+							if (!picks.empty())
+							{
+								if (verb > 1)
+									std::cerr << "Picked " << picks.size() << " of particles " << std::endl;
+								FileName fn_pick = getOutputRootName(fn_mic) + "_" + fn_out + ".star";
+								wrote = TopazDaemonClient::writeCoordsStarAtomic(fn_pick, picks);
+								if (!wrote)
+									std::cerr << "WARNING: Failed writing coordinate STAR file: " << fn_pick << std::endl;
+								for (size_t k = 0; k < picks.size(); k++)
+									sum_fom += picks[k].score;
+							}
+							std::lock_guard<std::mutex> slk(stats_mu);
+							recordLocalPickStat(fn_mic, (long int)picks.size(), sum_fom, wrote, wrote);
+						}
+					}
+
+					long int done = done_count.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (verb > 0 && done % barstep == 0)
+					{
+						std::lock_guard<std::mutex> slk(stats_mu);
+						progress_bar(done);
+					}
+				}
+			});
+		}
+	}
+
+	for (size_t i = 0; i < producers.size(); i++)
+		producers[i].join();
+	for (size_t i = 0; i < consumers.size(); i++)
+		consumers[i].join();
+
+	for (size_t i = 0; i < daemons.size(); i++)
+		daemons[i]->shutdown();
+	daemons.clear();
+
+	if (abort_flag.load(std::memory_order_relaxed))
+	{
+		TopazDaemonClient::shutdownAll();
+		exit(RELION_EXIT_ABORTED);
+	}
+
+	if (verb > 0)
+		progress_bar(n_mics);
+}
+
+void AutoPicker::runLoGSingleRank()
+{
+	const size_t n_mics = fn_micrographs.size();
+	if (n_mics == 0)
+		return;
+
+	ensureOutputDirsForMicrographs();
+
+	int barstep = XMIPP_MAX(1, (int)(n_mics / 60));
+	if (verb > 0)
+	{
+		std::cout << " Autopicking ..." << std::endl;
+		init_progress_bar(n_mics);
+	}
+
+	// Bounded 4-thread NAS prefetch pool feeding nr_threads compute workers
+	// (when do_read_fom_maps is true, skip raw micrograph prefetch and run directly)
+	if (do_read_fom_maps)
+	{
+		std::atomic<bool> abort_flag(false);
+		std::atomic<bool> has_error(false);
+		std::exception_ptr caught_ex;
+		std::atomic<long int> done_count(0);
+		std::mutex stats_mu;
+		#pragma omp parallel num_threads(nr_threads)
+		{
+			LoGThreadFftContext fft_ctx;
+			#pragma omp for schedule(dynamic, 1)
+			for (long int imic = 0; imic < (long int)n_mics; imic++)
+			{
+				if (abort_flag.load(std::memory_order_relaxed) || has_error.load(std::memory_order_relaxed))
+					continue;
+				if (pipeline_control_check_abort_job())
+				{
+					abort_flag.store(true, std::memory_order_relaxed);
+					continue;
+				}
+				try
+				{
+					PickStatRecord rec;
+					rec.ori_imic = -1;
+					autoPickLoGOneMicrographCore(fn_micrographs[imic], imic, NULL, &fft_ctx, &rec);
+					long int done = done_count.fetch_add(1, std::memory_order_relaxed) + 1;
+					{
+						std::lock_guard<std::mutex> lk(stats_mu);
+						if (rec.ori_imic >= 0)
+							local_picked_stats.push_back(rec);
+						if (verb > 0 && done % barstep == 0)
+							progress_bar(done);
+					}
+				}
+				catch (...)
+				{
+					std::lock_guard<std::mutex> lk(stats_mu);
+					if (!has_error.load(std::memory_order_relaxed))
+					{
+						caught_ex = std::current_exception();
+						has_error.store(true, std::memory_order_relaxed);
+					}
+				}
+			}
+		}
+		if (caught_ex)
+			std::rethrow_exception(caught_ex);
+		if (abort_flag.load(std::memory_order_relaxed))
+			exit(RELION_EXIT_ABORTED);
+		if (verb > 0)
+			progress_bar(n_mics);
+		return;
+	}
+
+	struct PrefetchedLoGMic
+	{
+		long int imic;
+		Image<RFLOAT> img;
+		std::string err;
+	};
+
+	const int n_io = std::min((int)n_mics, getAutopickIoThreads(std::max(nr_threads, 4)));
+	const int n_compute = std::min((int)n_mics, std::max(1, nr_threads));
+	const size_t queue_cap = (size_t)std::max(4, std::min(8, n_compute * 2));
+
+	std::mutex q_mu;
+	std::condition_variable q_not_empty;
+	std::condition_variable q_not_full;
+	std::deque<PrefetchedLoGMic> q;
+	std::atomic<long int> next_read(0);
+	std::atomic<int> active_readers(n_io);
+	std::atomic<bool> stop_flag(false);
+	std::atomic<bool> abort_flag(false);
+	std::atomic<long int> done_count(0);
+	std::mutex stats_mu;
+	std::string fatal_err;
+
+	std::vector<std::thread> readers;
+	readers.reserve((size_t)n_io);
+	for (int r = 0; r < n_io; r++)
+	{
+		readers.emplace_back([&]() {
+			while (!stop_flag.load(std::memory_order_relaxed))
+			{
+				long int imic = next_read.fetch_add(1, std::memory_order_relaxed);
+				if (imic >= (long int)n_mics)
+					break;
+				if (pipeline_control_check_abort_job())
+				{
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						abort_flag.store(true, std::memory_order_relaxed);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+				PrefetchedLoGMic item;
+				item.imic = imic;
+				try
+				{
+					item.img.read(fn_micrographs[imic]);
+				}
+				catch (RelionError &re)
+				{
+					item.err = re.msg;
+				}
+				catch (const std::exception &e)
+				{
+					item.err = e.what();
+				}
+				std::unique_lock<std::mutex> lk(q_mu);
+				q_not_full.wait(lk, [&]() { return q.size() < queue_cap || stop_flag.load(std::memory_order_relaxed); });
+				if (stop_flag.load(std::memory_order_relaxed))
+					break;
+				q.push_back(std::move(item));
+				lk.unlock();
+				q_not_empty.notify_one();
+			}
+			if (active_readers.fetch_sub(1, std::memory_order_acq_rel) == 1)
+			{
+				std::lock_guard<std::mutex> lk(q_mu);
+				q_not_empty.notify_all();
+			}
+		});
+	}
+
+	std::vector<std::thread> workers;
+	workers.reserve((size_t)n_compute);
+	for (int w = 0; w < n_compute; w++)
+	{
+		workers.emplace_back([&]() {
+			LoGThreadFftContext fft_ctx;
+			while (true)
+			{
+				PrefetchedLoGMic item;
+				{
+					std::unique_lock<std::mutex> lk(q_mu);
+					q_not_empty.wait(lk, [&]() {
+						return !q.empty() || active_readers.load(std::memory_order_acquire) == 0 ||
+						       stop_flag.load(std::memory_order_relaxed);
+					});
+					if (stop_flag.load(std::memory_order_relaxed))
+						break;
+					if (q.empty())
+						break;
+					item = std::move(q.front());
+					q.pop_front();
+				}
+				q_not_full.notify_one();
+
+				if (pipeline_control_check_abort_job())
+				{
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						abort_flag.store(true, std::memory_order_relaxed);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+
+				if (!item.err.empty())
+				{
+					{
+						std::lock_guard<std::mutex> lk(stats_mu);
+						if (fatal_err.empty())
+							fatal_err = item.err;
+					}
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+
+				PickStatRecord rec;
+				rec.ori_imic = -1;
+				try
+				{
+					autoPickLoGOneMicrographCore(fn_micrographs[item.imic], item.imic, &item.img, &fft_ctx, &rec);
+				}
+				catch (RelionError &re)
+				{
+					{
+						std::lock_guard<std::mutex> lk(stats_mu);
+						if (fatal_err.empty())
+							fatal_err = re.msg;
+					}
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+				catch (const std::exception &e)
+				{
+					{
+						std::lock_guard<std::mutex> lk(stats_mu);
+						if (fatal_err.empty())
+							fatal_err = e.what();
+					}
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+				catch (...)
+				{
+					{
+						std::lock_guard<std::mutex> lk(stats_mu);
+						if (fatal_err.empty())
+							fatal_err = "Unknown exception in AutoPicker::runLoGSingleRank";
+					}
+					{
+						std::lock_guard<std::mutex> lk(q_mu);
+						stop_flag.store(true, std::memory_order_relaxed);
+					}
+					q_not_full.notify_all();
+					q_not_empty.notify_all();
+					break;
+				}
+
+				long int done = done_count.fetch_add(1, std::memory_order_relaxed) + 1;
+				{
+					std::lock_guard<std::mutex> lk(stats_mu);
+					if (rec.ori_imic >= 0)
+						local_picked_stats.push_back(rec);
+					if (verb > 0 && done % barstep == 0)
+						progress_bar(done);
+				}
+			}
+		});
+	}
+
+	for (size_t i = 0; i < readers.size(); i++)
+		readers[i].join();
+	for (size_t i = 0; i < workers.size(); i++)
+		workers[i].join();
+
+	if (abort_flag.load(std::memory_order_relaxed))
+		exit(RELION_EXIT_ABORTED);
+	if (!fatal_err.empty())
+		REPORT_ERROR(fatal_err);
+
+	if (verb > 0)
+		progress_bar(n_mics);
+}
 
 void AutoPicker::run()
 {
+	if (do_topaz_extract)
+	{
+		runTopazExtractSingleRank();
+		return;
+	}
+	if (do_LoG)
+	{
+		runLoGSingleRank();
+		return;
+	}
+
 	int barstep;
 	if (verb > 0)
 	{
@@ -1012,12 +2030,7 @@ void AutoPicker::run()
 #ifdef TIMING
 		timer.tic(TIMING_A5);
 #endif
-		if (do_topaz_extract)
-			autoPickTopazOneMicrograph(fn_micrographs[imic]);
-		else if (do_LoG)
-			autoPickLoGOneMicrograph(fn_micrographs[imic], imic);
-		else
-			autoPickOneMicrograph(fn_micrographs[imic], imic);
+		autoPickOneMicrograph(fn_micrographs[imic], imic);
 
 #ifdef TIMING
 		timer.toc(TIMING_A5);
@@ -1026,58 +2039,115 @@ void AutoPicker::run()
 
 	if (verb > 0)
 		progress_bar(fn_micrographs.size());
-
-
 }
 
 void AutoPicker::generatePDFLogfile()
 {
-
-	long int barstep = XMIPP_MAX(1, fn_ori_micrographs.size() / 60);
+	const size_t n_ori = fn_ori_micrographs.size();
+	long int barstep = XMIPP_MAX(1, (long int)(n_ori / 60));
 	if (verb > 0)
 	{
 		std::cout << " Generating  output list of coordinate files ... " << std::endl;
-		init_progress_bar(fn_ori_micrographs.size());
+		init_progress_bar(n_ori);
+	}
+
+	// Merge any single-rank local_picked_stats into picked_stats (indexed by ori_imic)
+	std::vector<PickStatRecord> stats(n_ori);
+	std::vector<uint8_t> has_cached(n_ori, 0);
+	for (size_t i = 0; i < picked_stats.size(); i++)
+	{
+		long int idx = picked_stats[i].ori_imic;
+		if (idx >= 0 && (size_t)idx < n_ori)
+		{
+			stats[(size_t)idx] = picked_stats[i];
+			has_cached[(size_t)idx] = 1;
+		}
+	}
+	for (size_t i = 0; i < local_picked_stats.size(); i++)
+	{
+		long int idx = local_picked_stats[i].ori_imic;
+		if (idx >= 0 && (size_t)idx < n_ori)
+		{
+			stats[(size_t)idx] = local_picked_stats[i];
+			has_cached[(size_t)idx] = 1;
+		}
+	}
+
+	// Identify micrographs whose coordinate STAR files need disk inspection
+	// (e.g. --only_do_unfinished skipped files or non-cached paths)
+	std::vector<size_t> missing_idx;
+	for (size_t imic = 0; imic < n_ori; imic++)
+	{
+		if (!has_cached[imic])
+			missing_idx.push_back(imic);
+	}
+
+	if (!missing_idx.empty())
+	{
+		const int n_io = std::min((int)missing_idx.size(), getAutopickIoThreads(std::max(nr_threads, 4)));
+		#pragma omp parallel for schedule(dynamic, 4) num_threads(n_io)
+		for (size_t k = 0; k < missing_idx.size(); k++)
+		{
+			const size_t imic = missing_idx[k];
+			PickStatRecord rec;
+			rec.ori_imic = (long int)imic;
+			rec.nr_picks = 0;
+			rec.sum_fom = 0.0;
+			rec.has_file = 0;
+			rec.has_fom = 0;
+
+			FileName fn_pick = getOutputRootName(fn_ori_micrographs[imic]) + "_" + fn_out + ".star";
+			if (exists(fn_pick))
+			{
+				rec.has_file = 1;
+				MetaDataTable MD;
+				MD.read(fn_pick);
+				rec.nr_picks = MD.numberOfObjects();
+				if (MD.containsLabel(EMDL_PARTICLE_AUTOPICK_FOM))
+				{
+					rec.has_fom = 1;
+					double sum_fom = 0.0;
+					RFLOAT fom = 0.0;
+					FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)
+					{
+						MD.getValue(EMDL_PARTICLE_AUTOPICK_FOM, fom);
+						sum_fom += fom;
+					}
+					rec.sum_fom = sum_fom;
+				}
+			}
+			stats[imic] = rec;
+		}
 	}
 
 	MetaDataTable MDcoords;
 	MetaDataTable MDresult;
 	long total_nr_picked = 0;
 	int nr_coord_files = 0;
-	for (long int imic = 0; imic < fn_ori_micrographs.size(); imic++)
+	for (size_t imic = 0; imic < n_ori; imic++)
 	{
-		MetaDataTable MD;
-		FileName fn_pick = getOutputRootName(fn_ori_micrographs[imic]) + "_" + fn_out + ".star";
-		if (exists(fn_pick))
+		const PickStatRecord &rec = stats[imic];
+		if (rec.has_file)
 		{
-
+			FileName fn_pick = getOutputRootName(fn_ori_micrographs[imic]) + "_" + fn_out + ".star";
 			MDcoords.addObject();
 			MDcoords.setValue(EMDL_MICROGRAPH_NAME, fn_ori_micrographs[imic]);
 			MDcoords.setValue(EMDL_MICROGRAPH_COORDINATES, fn_pick);
 			nr_coord_files++;
 
-			MD.read(fn_pick);
-			long nr_pick = MD.numberOfObjects();
-			total_nr_picked += nr_pick;
-			if (MD.containsLabel(EMDL_PARTICLE_AUTOPICK_FOM))
+			total_nr_picked += rec.nr_picks;
+			if (rec.has_fom)
 			{
-				RFLOAT fom, avg_fom = 0.;
-				FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)
-				{
-					MD.getValue(EMDL_PARTICLE_AUTOPICK_FOM, fom);
-					avg_fom += fom;
-				}
-				avg_fom /= nr_pick;
+				RFLOAT avg_fom = (rec.nr_picks > 0) ? (RFLOAT)(rec.sum_fom / (double)rec.nr_picks) : (RFLOAT)0.;
 				// mis-use MetadataTable to conveniently make histograms and value-plots
 				MDresult.addObject();
 				MDresult.setValue(EMDL_MICROGRAPH_NAME, fn_ori_micrographs[imic]);
 				MDresult.setValue(EMDL_PARTICLE_AUTOPICK_FOM, avg_fom);
-				MDresult.setValue(EMDL_MLMODEL_GROUP_NR_PARTICLES, nr_pick);
+				MDresult.setValue(EMDL_MLMODEL_GROUP_NR_PARTICLES, rec.nr_picks);
 			}
 		}
 
-		if (verb > 0 && imic % 60 == 0) progress_bar(imic);
-
+		if (verb > 0 && (long int)imic % barstep == 0) progress_bar(imic);
 	}
 
 
@@ -2792,151 +3862,228 @@ MetaDataTable AutoPicker::readTopazCoordinates(FileName fn_coord,  int _topaz_do
 
 	return MDcoord;
 }
-void AutoPicker::preprocessMicrographTopaz(FileName fn_in, FileName fn_out, int bin_factor)
+void AutoPicker::preprocessMicrographTopazToBuffer(
+		const FileName &fn_in,
+		int bin_factor,
+		std::vector<float> &out_buf,
+		int &out_nx,
+		int &out_ny)
 {
 	Image<float> Iwork;
 	Iwork.read(fn_in);
 
 	const int nx = XSIZE(Iwork()), ny = YSIZE(Iwork());
-	int new_nx = nx / bin_factor, new_ny = ny / bin_factor;
+	const int new_nx = nx / bin_factor, new_ny = ny / bin_factor;
 
 	MultidimArray<fComplex> Fref(ny, nx / 2 + 1), Fbinned(new_ny, new_nx / 2 + 1);
-	NewFFT::FourierTransform(Iwork(), Fref);
+	NewFFT::FloatPlan plan_fwd = TopazFloatPlanCache::instance().get(nx, ny);
+	NewFFT::FloatPlan plan_inv = TopazFloatPlanCache::instance().get(new_nx, new_ny);
+
+	NewFFT::FourierTransform(Iwork(), Fref, plan_fwd, NewFFT::FwdOnly);
 
 	cropInFourierSpace(Fref, Fbinned);
 
 	Iwork().reshape(new_ny, new_nx);
-	NewFFT::inverseFourierTransform(Fbinned, Iwork());
+	// Fbinned is disposable -> preserveInput = false avoids full complex array copy
+	NewFFT::inverseFourierTransform(Fbinned, Iwork(), plan_inv, NewFFT::FwdOnly, false);
 
-	// Calculate avg and stddev ; use double-pass for increased numerical stability?
-	float avg=0, stddev=0;
-    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Iwork())
-    {
-    	avg += DIRECT_MULTIDIM_ELEM(Iwork(), n);
-    }
-    avg /= NZYXSIZE(Iwork());
+	// Calculate avg and stddev (exact match with stock two-pass float statistics)
+	float avg = 0.0f, stddev = 0.0f;
+	const long int npix = NZYXSIZE(Iwork());
+	float *data = MULTIDIM_ARRAY(Iwork());
+	for (long int n = 0; n < npix; n++)
+		avg += data[n];
+	avg /= (float)npix;
 
-    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Iwork())
-    {
-    	stddev += (DIRECT_MULTIDIM_ELEM(Iwork(), n) - avg) * (DIRECT_MULTIDIM_ELEM(Iwork(), n) - avg);
-    }
-    stddev = sqrt (stddev / NZYXSIZE(Iwork()));
+	for (long int n = 0; n < npix; n++)
+	{
+		float d = data[n] - avg;
+		stddev += d * d;
+	}
+	stddev = sqrtf(stddev / (float)npix);
 
-	if (stddev < 1e-10)
+	if (stddev < 1e-10f)
 	{
 		std::cerr << " WARNING! Stddev of image " << fn_in << " is zero after downscaling! Skipping normalisation..." << std::endl;
 	}
 	else
 	{
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Iwork())
-		{
-			DIRECT_MULTIDIM_ELEM(Iwork(), n) = (DIRECT_MULTIDIM_ELEM(Iwork(), n) - avg) / stddev;
-		}
+		for (long int n = 0; n < npix; n++)
+			data[n] = (data[n] - avg) / stddev;
 	}
 
+	out_nx = new_nx;
+	out_ny = new_ny;
+	out_buf.assign(data, data + npix);
+}
+
+void AutoPicker::preprocessMicrographTopaz(FileName fn_in, FileName fn_out, int bin_factor)
+{
+	std::vector<float> buf;
+	int new_nx = 0, new_ny = 0;
+	preprocessMicrographTopazToBuffer(fn_in, bin_factor, buf, new_nx, new_ny);
+
+	Image<float> Iwork;
+	Iwork().resizeNoCp(1, 1, new_ny, new_nx);
+	std::memcpy(MULTIDIM_ARRAY(Iwork()), buf.data(), buf.size() * sizeof(float));
 	Iwork.write(fn_out);
 }
 
-void AutoPicker::trainTopaz()
+std::string AutoPicker::prepareTopazTrainStaging(
+		std::vector<FileName> &mic_paths_out,
+		std::vector<FileName> &staged_paths_out,
+		bool &is_local_stage_out)
 {
+	mic_paths_out.clear();
+	staged_paths_out.clear();
+	is_local_stage_out = false;
 
 	// Let's randomise the order of the input micrographs
 	MDtrain.randomiseOrder();
+
+	const long int n_train_mics = MDtrain.numberOfObjects();
+	mktree(fn_odir + "/proc");
+
+	// Estimate staged .mrc footprint from first micrograph header
+	uint64_t total_est_bytes = 0;
+	if (n_train_mics > 0)
+	{
+		FileName fn_first;
+		MDtrain.getValue(EMDL_MICROGRAPH_NAME, fn_first, 0);
+		Image<float> Ihdr;
+		Ihdr.read(fn_first, false);
+		const uint64_t nx = (uint64_t)std::max(1L, XSIZE(Ihdr())) / (uint64_t)std::max(1, topaz_downscale);
+		const uint64_t ny = (uint64_t)std::max(1L, YSIZE(Ihdr())) / (uint64_t)std::max(1, topaz_downscale);
+		total_est_bytes = (uint64_t)n_train_mics * (nx * ny * sizeof(float) + 4096ULL);
+	}
+
+	// Stage preprocessed training micrographs in /dev/shm if < 25% of /dev/shm free space,
+	// else fall back to $TMPDIR (if < 50% free), else NAS fn_odir + "proc".
+	std::string stage_dir;
+	struct statvfs st;
+	if (access("/dev/shm", W_OK | X_OK) == 0 && statvfs("/dev/shm", &st) == 0)
+	{
+		const uint64_t avail = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+		if (total_est_bytes > 0 && total_est_bytes * 4ULL < avail)
+		{
+			std::ostringstream oss;
+			oss << "/dev/shm/rtopaz_train_" << (unsigned long)getuid() << "_" << (unsigned long)getpid();
+			stage_dir = oss.str();
+			is_local_stage_out = true;
+		}
+	}
+	if (stage_dir.empty())
+	{
+		const char *tmpdir = std::getenv("TMPDIR");
+		if (tmpdir != NULL && tmpdir[0] != '\0' && access(tmpdir, W_OK | X_OK) == 0 && statvfs(tmpdir, &st) == 0)
+		{
+			const uint64_t avail = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+			if (total_est_bytes > 0 && total_est_bytes * 2ULL < avail)
+			{
+				std::ostringstream oss;
+				oss << tmpdir << "/rtopaz_train_" << (unsigned long)getuid() << "_" << (unsigned long)getpid();
+				stage_dir = oss.str();
+				is_local_stage_out = true;
+			}
+		}
+	}
+	if (stage_dir.empty())
+	{
+		stage_dir = std::string(fn_odir) + "proc";
+		is_local_stage_out = false;
+	}
+	else
+	{
+		mktree(FileName(stage_dir));
+		if (verb > 0)
+			std::cout << " + Staging preprocessed Topaz training micrographs in: " << stage_dir << std::endl;
+	}
+
+	// Single-pass read of all training coordinate STAR tables (eliminates duplicate NAS reads)
+	std::vector<MetaDataTable> pick_tables((size_t)n_train_mics);
+	mic_paths_out.resize((size_t)n_train_mics);
+	staged_paths_out.resize((size_t)n_train_mics);
+	std::vector<FileName> pick_files((size_t)n_train_mics);
+	for (long int imic = 0; imic < n_train_mics; imic++)
+	{
+		MDtrain.getValue(EMDL_MICROGRAPH_NAME, mic_paths_out[(size_t)imic], imic);
+		MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, pick_files[(size_t)imic], imic);
+		FileName fn_staged;
+		fn_staged.compose(stage_dir + "/mic", imic, "mrc");
+		staged_paths_out[(size_t)imic] = fn_staged;
+	}
+
+	const int n_io = std::min((int)n_train_mics, getAutopickIoThreads(std::max(nr_threads, 4)));
+	#pragma omp parallel for schedule(dynamic, 4) num_threads(n_io)
+	for (long int imic = 0; imic < n_train_mics; imic++)
+		pick_tables[(size_t)imic].read(pick_files[(size_t)imic]);
+
+	long int total_nr_pick = 0;
+	for (long int imic = 0; imic < n_train_mics; imic++)
+		total_nr_pick += pick_tables[(size_t)imic].numberOfObjects();
 
 	FileName fn_mic_list_train = fn_odir + "proc/image_list_train.txt";
 	FileName fn_mic_list_test  = fn_odir + "proc/image_list_test.txt";
 	FileName fn_pick_list_train = fn_odir + "proc/target_list_train.txt";
 	FileName fn_pick_list_test = fn_odir + "proc/target_list_test.txt";
-	std::ofstream fh_mic_list_train, fh_mic_list_test, fh_pick_list_train, fh_pick_list_test;
-	fh_mic_list_train.open((fn_mic_list_train).c_str(), std::ios::out);
+	std::ofstream fh_mic_list_train(fn_mic_list_train.c_str(), std::ios::out);
 	if (!fh_mic_list_train)
-	 REPORT_ERROR( (std::string)"AutoPicker::autoPickTopazOneMicrograph cannot create file: " + fn_mic_list_train);
-	fh_mic_list_test.open((fn_mic_list_test).c_str(), std::ios::out);
+		REPORT_ERROR((std::string)"AutoPicker::trainTopaz cannot create file: " + fn_mic_list_train);
+	std::ofstream fh_mic_list_test(fn_mic_list_test.c_str(), std::ios::out);
 	if (!fh_mic_list_test)
-	 REPORT_ERROR( (std::string)"AutoPicker::autoPickTopazOneMicrograph cannot create file: " + fn_mic_list_test);
-	fh_pick_list_train.open((fn_pick_list_train).c_str(), std::ios::out);
+		REPORT_ERROR((std::string)"AutoPicker::trainTopaz cannot create file: " + fn_mic_list_test);
+	std::ofstream fh_pick_list_train(fn_pick_list_train.c_str(), std::ios::out);
 	if (!fh_pick_list_train)
-	 REPORT_ERROR( (std::string)"AutoPicker::autoPickTopazOneMicrograph cannot create file: " + fn_pick_list_train);
-	fh_pick_list_test.open((fn_pick_list_test).c_str(), std::ios::out);
+		REPORT_ERROR((std::string)"AutoPicker::trainTopaz cannot create file: " + fn_pick_list_train);
+	std::ofstream fh_pick_list_test(fn_pick_list_test.c_str(), std::ios::out);
 	if (!fh_pick_list_test)
-	 REPORT_ERROR( (std::string)"AutoPicker::autoPickTopazOneMicrograph cannot create file: " + fn_pick_list_test);
+		REPORT_ERROR((std::string)"AutoPicker::trainTopaz cannot create file: " + fn_pick_list_test);
 
-	fh_mic_list_train  << "image_name" << '\t' << "path" << std::endl;
-	fh_mic_list_test   << "image_name" << '\t' << "path" << std::endl;
-	fh_pick_list_train << "image_name" << '\t' << "x_coord" << '\t' << "y_coord" << std::endl;
-	fh_pick_list_test  << "image_name" << '\t' << "x_coord" << '\t' << "y_coord" << std::endl;
-
-	long int total_nr_pick = 0;
-	std::vector<int> nr_picks;
-	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDtrain)
-	{
-		FileName fn_pick;
-		MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, fn_pick);
-		MetaDataTable MDpick;
-		MDpick.read(fn_pick);
-		int nr_pick = MDpick.numberOfObjects();
-		total_nr_pick+= nr_pick;
-		nr_picks.push_back(nr_pick);
-	}
+	fh_mic_list_train  << "image_name\tpath\n";
+	fh_mic_list_test   << "image_name\tpath\n";
+	fh_pick_list_train << "image_name\tx_coord\ty_coord\n";
+	fh_pick_list_test  << "image_name\tx_coord\ty_coord\n";
 
 	long int total_nr_test = 0, total_nr_train = 0, nr_test_micrographs = 0;
 	bool have_enough_test = false;
-	for (int imic = 0; imic < MDtrain.numberOfObjects(); imic++)
+	for (long int imic = 0; imic < n_train_mics; imic++)
 	{
+		const FileName &fn_local_mic_proc = staged_paths_out[(size_t)imic];
+		FileName abspath = realpath(fn_local_mic_proc, true); // allow non-existing path before staging
+		std::string img_name = std::string(fn_local_mic_proc.withoutExtension().afterLastOf("/"));
+		MetaDataTable &MDpick = pick_tables[(size_t)imic];
 
-		FileName fn_mic, fn_pick;
-		MDtrain.getValue(EMDL_MICROGRAPH_NAME, fn_mic, imic);
-		MDtrain.getValue(EMDL_MICROGRAPH_COORDINATES, fn_pick, imic);
-
-		MetaDataTable MDpick;
-		MDpick.read(fn_pick);
-
-		// Use RELION code to preprocess the micrograph, analogous to --afine preprocess option in topaz
-		FileName fn_local_mic_proc;
-		fn_local_mic_proc.compose(fn_odir + "proc/mic", imic, "mrc");
-		preprocessMicrographTopaz(fn_mic, fn_local_mic_proc, topaz_downscale);
-		FileName abspath = realpath(fn_local_mic_proc, true); // true means allow non-existing path
-
-		// start with filling the training set
-		if (imic%2==0 || have_enough_test)
+		if (imic % 2 == 0 || have_enough_test)
 		{
-			// Add micrograph to mic_list_train
-			fh_mic_list_train << fn_local_mic_proc.withoutExtension().afterLastOf("/")
-					<< '\t' << abspath<< std::endl;
-
-			// Add all picks to the pick_list_train
+			fh_mic_list_train << img_name << '\t' << abspath << '\n';
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDpick)
 			{
 				RFLOAT xcoord, ycoord;
 				MDpick.getValue(EMDL_IMAGE_COORD_X, xcoord);
 				MDpick.getValue(EMDL_IMAGE_COORD_Y, ycoord);
-				fh_pick_list_train << fn_local_mic_proc.withoutExtension().afterLastOf("/")
-							<< '\t' << integerToString(ROUND(xcoord/topaz_downscale))
-							<< '\t' << integerToString(ROUND(ycoord/topaz_downscale)) << std::endl;
+				fh_pick_list_train << img_name
+				                   << '\t' << integerToString(ROUND(xcoord / topaz_downscale))
+				                   << '\t' << integerToString(ROUND(ycoord / topaz_downscale)) << '\n';
 				total_nr_train++;
 			}
 		}
 		else
 		{
-			fh_mic_list_test << fn_local_mic_proc.withoutExtension().afterLastOf("/")
-					<< '\t' << abspath<< std::endl;
-
-			// Add all picks to the pick_list_test
+			fh_mic_list_test << img_name << '\t' << abspath << '\n';
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDpick)
 			{
 				RFLOAT xcoord, ycoord;
 				MDpick.getValue(EMDL_IMAGE_COORD_X, xcoord);
 				MDpick.getValue(EMDL_IMAGE_COORD_Y, ycoord);
-				fh_pick_list_test << fn_local_mic_proc.withoutExtension().afterLastOf("/")
-							<< '\t' << integerToString(ROUND(xcoord/topaz_downscale))
-							<< '\t' << integerToString(ROUND(ycoord/topaz_downscale)) << std::endl;
+				fh_pick_list_test << img_name
+				                  << '\t' << integerToString(ROUND(xcoord / topaz_downscale))
+				                  << '\t' << integerToString(ROUND(ycoord / topaz_downscale)) << '\n';
 				total_nr_test++;
 			}
 			nr_test_micrographs++;
-
-			if ((float)(total_nr_test)/(float)(total_nr_pick) > topaz_test_ratio) have_enough_test = true;
+			if ((float)(total_nr_test) / (float)(total_nr_pick) > topaz_test_ratio)
+				have_enough_test = true;
 		}
-
 	}
 
 	if (total_nr_test == 0)
@@ -2955,26 +4102,31 @@ void AutoPicker::trainTopaz()
 	fh_pick_list_train.close();
 	fh_pick_list_test.close();
 
-	// Now generate the topaz bash script
-	FileName fn_script = fn_odir+"topaz_train.bash";
-	FileName fn_log    = fn_odir+"run.out";
-	std::ofstream  fh;
-	fh.open((fn_script).c_str(), std::ios::out);
-	if (!fh)
-	 REPORT_ERROR( (std::string)"AutoPicker::trainTopaz cannot create file: " + fn_script);
+	return stage_dir;
+}
 
-	fh << "#!" << fn_shell  << std::endl;
+void AutoPicker::executeTopazTrainScript(const std::string &stage_dir, bool own_stage)
+{
+	TrainStageCleanupGuard stage_guard(stage_dir, own_stage);
+
+	// Now generate the topaz bash script
+	FileName fn_script = fn_odir + "topaz_train.bash";
+	FileName fn_log    = fn_odir + "run.out";
+	std::ofstream fh(fn_script.c_str(), std::ios::out);
+	if (!fh)
+		REPORT_ERROR((std::string)"AutoPicker::trainTopaz cannot create file: " + fn_script);
+
+	fh << "#!" << fn_shell << std::endl;
 
 	// Call Topaz to train the network
+	// Always pass explicit -d <device_id> (including -d -1 on CPU -> zero silent GPU hijack!)
 	fh << fn_topaz_exe << " train ";
 	fh << " -n " << integerToString(topaz_nr_particles);
-	// Let's use 25% of particle_radius (set in initialise()) for training...
 	fh << " -r " << integerToString(topaz_radius);
-	if (device_id >= 0)
-		fh << " -d " << integerToString(device_id);
+	fh << " -d " << integerToString(do_gpu ? device_id : -1);
 	fh << " -o " << fn_odir << "model_training.txt";
-	fh << " --num-threads=" << integerToString(topaz_workers); // pyTorch threads
-	fh << " --num-workers=" << integerToString(topaz_workers); // parallelize data augmentation
+	fh << " --num-threads=" << integerToString(topaz_workers);
+	fh << " --num-workers=" << integerToString(topaz_workers);
 	fh << " --train-images=" << fn_odir << "proc/image_list_train.txt";
 	fh << " --test-images=" << fn_odir << "proc/image_list_test.txt";
 	fh << " --train-targets=" << fn_odir << "proc/target_list_train.txt";
@@ -2985,13 +4137,73 @@ void AutoPicker::trainTopaz()
 	fh.close();
 
 	std::string command = fn_shell + " " + fn_script + " >> " + fn_log + " 2>&1";
-	if (system(command.c_str())) std::cerr << "WARNING: there was an error in executing: " << command << std::endl;
+	if (system(command.c_str()))
+		std::cerr << "WARNING: there was an error in executing: " << command << std::endl;
 
-	// Now remove raw and proc directories
+	// Clean up staged directory and NAS proc directory
+	stage_guard.cleanupNow();
 	command = "rm -rf " + fn_odir + "proc/";
-	if (system(command.c_str())) std::cerr << "WARNING: there was an error in executing: " << command << std::endl;
+	if (system(command.c_str()))
+		std::cerr << "WARNING: there was an error in executing: " << command << std::endl;
 
 	std::cout << " Done with training! Launch another Auto-picking job to use the model for picking coordinates. " << std::endl;
+}
+
+void AutoPicker::trainTopaz()
+{
+	std::vector<FileName> mic_paths, staged_paths;
+	bool is_local_stage = false;
+	std::string stage_dir = prepareTopazTrainStaging(mic_paths, staged_paths, is_local_stage);
+	TrainStageCleanupGuard stage_guard(stage_dir, is_local_stage);
+
+	const size_t n_mics = mic_paths.size();
+	const int n_io = std::min((int)n_mics, getAutopickIoThreads(std::max(nr_threads, 4)));
+	std::atomic<bool> abort_flag(false);
+	std::string err_msg;
+	std::mutex err_mu;
+
+	#pragma omp parallel for schedule(dynamic, 1) num_threads(n_io)
+	for (long int imic = 0; imic < (long int)n_mics; imic++)
+	{
+		if (abort_flag.load(std::memory_order_relaxed))
+			continue;
+		if (pipeline_control_check_abort_job())
+		{
+			abort_flag.store(true, std::memory_order_relaxed);
+			continue;
+		}
+		try
+		{
+			preprocessMicrographTopaz(mic_paths[(size_t)imic], staged_paths[(size_t)imic], topaz_downscale);
+		}
+		catch (RelionError &re)
+		{
+			std::lock_guard<std::mutex> lk(err_mu);
+			if (err_msg.empty()) err_msg = re.msg;
+			abort_flag.store(true, std::memory_order_relaxed);
+		}
+		catch (const std::exception &e)
+		{
+			std::lock_guard<std::mutex> lk(err_mu);
+			if (err_msg.empty()) err_msg = e.what();
+			abort_flag.store(true, std::memory_order_relaxed);
+		}
+	}
+
+	if (!err_msg.empty())
+	{
+		stage_guard.cleanupNow();
+		REPORT_ERROR(err_msg);
+	}
+	if (abort_flag.load(std::memory_order_relaxed))
+	{
+		stage_guard.cleanupNow();
+		exit(RELION_EXIT_ABORTED);
+	}
+
+	// Hand ownership of stage_dir cleanup to executeTopazTrainScript
+	stage_guard.own_stage = false;
+	executeTopazTrainScript(stage_dir, is_local_stage);
 }
 
 void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
@@ -3008,6 +4220,7 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	// that's necessary as topaz cannot have this directory existing already when outputing to it in preprocess...
 
 	// Preprocess analogous to --afine option in topaz, but use RELION code
+	mktree(fn_odir + "/proc");
 	preprocessMicrographTopaz(fn_mic, fn_local_mic, topaz_downscale);
 
 	// Then call Topaz to predict coordinates
@@ -3034,7 +4247,7 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	}
 	fh << " -t " << floatToString(topaz_threshold);
 	fh << " -r " << integerToString(topaz_radius);
-	fh << " -d " << integerToString(device_id);
+	fh << " -d " << integerToString(do_gpu ? device_id : -1);
 	fh << " -x " << integerToString(topaz_downscale);
 	if (topaz_model != "")
 		fh << " -m " << topaz_model;
@@ -3072,35 +4285,60 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 
 }
 
+void* AutoPicker::createLoGThreadContext()
+{
+	return static_cast<void*>(new LoGThreadFftContext());
+}
+
+void AutoPicker::destroyLoGThreadContext(void *ctx)
+{
+	delete static_cast<LoGThreadFftContext*>(ctx);
+}
+
 void AutoPicker::autoPickLoGOneMicrograph(FileName &fn_mic, long int imic)
 {
-	Image<RFLOAT> Imic;
-	MultidimArray<Complex > Fmic, Faux;
-	FourierTransformer transformer;
+	LoGThreadFftContext fft_ctx;
+	PickStatRecord rec;
+	rec.ori_imic = -1;
+	autoPickLoGOneMicrographCore(fn_mic, imic, NULL, &fft_ctx, &rec);
+	if (rec.ori_imic >= 0)
+		local_picked_stats.push_back(rec);
+}
+
+void AutoPicker::autoPickLoGOneMicrographCore(
+		FileName &fn_mic,
+		long int imic,
+		Image<RFLOAT> *prefetched_img,
+		void *thread_fft_ctx_ptr,
+		PickStatRecord *stat_out)
+{
+	Image<RFLOAT> Imic_local;
+	Image<RFLOAT> &Imic = (prefetched_img != NULL) ? *prefetched_img : Imic_local;
+	MultidimArray<Complex> Fmic;
 	MultidimArray<float> Mbest_size, Mbest_fom;
-	float scale = (float)workSize / (float)micrograph_size;
+	const float scale = (float)workSize / (float)micrograph_size;
+	const long int work_npix = (long int)workSize * (long int)workSize;
+	const int work_fx = workSize / 2 + 1;
+	const long int work_fsize = (long int)workSize * (long int)work_fx;
 
 	Mbest_size.resize(workSize, workSize);
-	Mbest_size.initConstant(-999.);
+	Mbest_size.initConstant(-999.f);
 	Mbest_size.setXmippOrigin();
 	Mbest_fom.resize(workSize, workSize);
-	Mbest_fom.initConstant(-999.);
+	Mbest_fom.initConstant(-999.f);
 	Mbest_fom.setXmippOrigin();
 
 	if (!do_read_fom_maps)
 	{
-		// Always use the same random seed
-		init_random_generator(random_seed + imic);
-
-		// Read in the micrograph
-		Imic.read(fn_mic);
+		// Read in the micrograph if not prefetched
+		if (prefetched_img == NULL)
+			Imic.read(fn_mic);
 		Imic().setXmippOrigin();
 
-		// Let's just check the square size again....
-		RFLOAT my_size, my_xsize, my_ysize;
-		my_xsize = XSIZE(Imic());
-		my_ysize = YSIZE(Imic());
-		my_size = (my_xsize != my_ysize) ? XMIPP_MAX(my_xsize, my_ysize) : my_xsize;
+		// Verify micrograph dimensions
+		const RFLOAT my_xsize = XSIZE(Imic());
+		const RFLOAT my_ysize = YSIZE(Imic());
+		const RFLOAT my_size = (my_xsize != my_ysize) ? XMIPP_MAX(my_xsize, my_ysize) : my_xsize;
 
 		if (my_size != micrograph_size || my_xsize != micrograph_xsize || my_ysize != micrograph_ysize)
 		{
@@ -3109,124 +4347,206 @@ void AutoPicker::autoPickLoGOneMicrograph(FileName &fn_mic, long int imic)
 			REPORT_ERROR("AutoPicker::autoPickOneMicrograph ERROR: No differently sized micrographs are allowed in one run, sorry you will have to run separately for each size...");
 		}
 
-		// Set mean to zero and stddev to 1 to prevent numerical problems with one-sweep stddev calculations....
+		// Set mean to zero and stddev to 1 (exact match with stock)
 		RFLOAT avg0, stddev0, minval0, maxval0;
 		Imic().computeStats(avg0, stddev0, minval0, maxval0);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Imic())
+		RFLOAT *im_data = MULTIDIM_ARRAY(Imic());
+		const long int im_npix = NZYXSIZE(Imic());
+		for (long int n = 0; n < im_npix; n++)
 		{
-			// Remove pixel values that are too far away from the mean
-			if ( ABS(DIRECT_MULTIDIM_ELEM(Imic(), n) - avg0) / stddev0 > outlier_removal_zscore)
-				DIRECT_MULTIDIM_ELEM(Imic(), n) = avg0;
-
-			DIRECT_MULTIDIM_ELEM(Imic(), n) = (DIRECT_MULTIDIM_ELEM(Imic(), n) - avg0) / stddev0;
+			RFLOAT v = im_data[n];
+			if (ABS(v - avg0) / stddev0 > outlier_removal_zscore)
+				v = avg0;
+			im_data[n] = (v - avg0) / stddev0;
 		}
 
 		// Have positive LoG maps
 		if (!LoG_invert)
-			Imic() *= -1.;
+		{
+			for (long int n = 0; n < im_npix; n++)
+				im_data[n] = -im_data[n];
+		}
 
 		if (micrograph_xsize != micrograph_size || micrograph_ysize != micrograph_size)
 		{
 			// Window non-square micrographs to be a square with the largest side
 			rewindow(Imic, micrograph_size);
 
-			// Fill region outside the original window with white Gaussian noise to prevent all-zeros in Mstddev
+			// Fill region outside the original window with bit-exact per-thread white Gaussian noise
+			ThreadGausRng rng(static_cast<unsigned int>(random_seed + imic));
+			const long int y_lo = FIRST_XMIPP_INDEX(micrograph_ysize);
+			const long int y_hi = LAST_XMIPP_INDEX(micrograph_ysize);
+			const long int x_lo = FIRST_XMIPP_INDEX(micrograph_xsize);
+			const long int x_hi = LAST_XMIPP_INDEX(micrograph_xsize);
 			FOR_ALL_ELEMENTS_IN_ARRAY2D(Imic())
 			{
-				if (i < FIRST_XMIPP_INDEX(micrograph_ysize)
-						|| i > LAST_XMIPP_INDEX(micrograph_ysize)
-						|| j < FIRST_XMIPP_INDEX(micrograph_xsize)
-						|| j > LAST_XMIPP_INDEX(micrograph_xsize) )
-					A2D_ELEM(Imic(), i, j) = rnd_gaus(0.,1.);
+				if (i < y_lo || i > y_hi || j < x_lo || j > x_hi)
+					A2D_ELEM(Imic(), i, j) = rng.gaus(0.f, 1.f);
 			}
 		}
 
-		// Fourier Transform (and downscale) Imic()
-		transformer.FourierTransform(Imic(), Faux);
+		// Forward FFT of micrograph + fused normalization & windowFourierTransform to workSize
+		Fmic.resizeNoCp(1, 1, workSize, work_fx);
+#ifndef RELION_SINGLE_PRECISION
+		LoGThreadFftContext local_ctx;
+		LoGThreadFftContext *ctx = (thread_fft_ctx_ptr != NULL)
+				? static_cast<LoGThreadFftContext*>(thread_fft_ctx_ptr)
+				: &local_ctx;
+		ctx->ensure(micrograph_size, workSize);
 
-		// Use downsized FFTs
+		const size_t mic_npix = (size_t)micrograph_size * (size_t)micrograph_size;
+		std::memcpy(ctx->mic_real.data(), MULTIDIM_ARRAY(Imic()), mic_npix * sizeof(double));
+		fftw_execute_dft_r2c(ctx->plan_r2c, ctx->mic_real.data(), ctx->mic_fourier.data());
+
+		const double inv_mic_size = 1.0 / (double)mic_npix;
+		const int mic_fx = micrograph_size / 2 + 1;
+		const fftw_complex *src_f = ctx->mic_fourier.data();
+		Complex *dst_f = MULTIDIM_ARRAY(Fmic);
+		for (int i = 0; i < workSize; i++)
+		{
+			const int ip = (i < work_fx) ? i : (i - workSize);
+			const int ii = (ip < 0) ? (ip + micrograph_size) : ip;
+			const fftw_complex *srow = src_f + (size_t)ii * (size_t)mic_fx;
+			Complex *drow = dst_f + (size_t)i * (size_t)work_fx;
+			for (int j = 0; j < work_fx; j++)
+			{
+				drow[j].real = srow[j][0] * inv_mic_size;
+				drow[j].imag = srow[j][1] * inv_mic_size;
+			}
+		}
+#else
+		FourierTransformer transformer;
+		MultidimArray<Complex> Faux;
+		transformer.FourierTransform(Imic(), Faux);
 		windowFourierTransform(Faux, Fmic, workSize);
+#endif
 
 		if (LoG_use_ctf)
 		{
-			MultidimArray<RFLOAT> Fctf(YSIZE(Fmic), XSIZE(Fmic));
+			MultidimArray<RFLOAT> Fctf(workSize, work_fx);
 			CTF ctf;
 
-			// Search for this micrograph in the metadata table
-			bool found = false;
-			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDmic)
-			{
-				FileName fn_tmp;
-				MDmic.getValue(EMDL_MICROGRAPH_NAME, fn_tmp);
-				if (fn_tmp == fn_mic)
-				{
-					ctf.readByGroup(MDmic, &obsModel);
-					found = true;
-					break;
-				}
-			}
-			if (!found) REPORT_ERROR("Logic error: failed to find CTF information for " + fn_mic);
+			auto it = mic_to_md_idx.find(std::string(fn_mic));
+			if (it == mic_to_md_idx.end())
+				REPORT_ERROR("Logic error: failed to find CTF information for " + fn_mic);
+			ctf.readByGroup(MDmic, &obsModel, it->second);
 
 			ctf.getFftwImage(Fctf, micrograph_size, micrograph_size, angpix, false, false, false, false, false, true);
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fmic)
-			{
-				// this is safe because getCTF does not return 0.
-				DIRECT_MULTIDIM_ELEM(Fmic, n) /= DIRECT_MULTIDIM_ELEM(Fctf, n);
-			}
+			Complex *fmic_ptr = MULTIDIM_ARRAY(Fmic);
+			const RFLOAT *fctf_ptr = MULTIDIM_ARRAY(Fctf);
+			for (long int n = 0; n < work_fsize; n++)
+				fmic_ptr[n] /= fctf_ptr[n];
 		}
 
-		Image<RFLOAT> Maux(workSize, workSize);
+		// Apply all precomputed LoG filters and accumulate Mbest_fom / Mbest_size
+		float *best_fom_ptr = MULTIDIM_ARRAY(Mbest_fom);
+		float *best_size_ptr = MULTIDIM_ARRAY(Mbest_size);
+		const Complex *fmic_ptr = MULTIDIM_ARRAY(Fmic);
 
-//		transformer.inverseFourierTransform(Fmic, Maux());
-//		Maux.write("LoG-ctf-filtered.mrc");
-//		REPORT_ERROR("stop");
-
-		// Make the diameter of the LoG filter larger in steps of LoG_incr_search (=1.5)
-		// Search sizes from LoG_min_diameter to LoG_max_search (=5) * LoG_max_diameter
-		for (int i = 0; i < diams_LoG.size(); i++)
+		for (size_t id = 0; id < diams_LoG.size(); id++)
 		{
-			RFLOAT myd = diams_LoG[i];
+			const RFLOAT myd = diams_LoG[id];
+			const float myd_f = (float)myd;
+			const RFLOAT *w = (id < LoG_weights.size() && (long int)LoG_weights[id].size() == work_fsize)
+					? LoG_weights[id].data()
+					: NULL;
 
-			Faux = Fmic;
-			LoGFilterMap(Faux, micrograph_size, myd, angpix);
+#ifndef RELION_SINGLE_PRECISION
+			fftw_complex *wf = ctx->work_fourier.data();
+			if (w != NULL)
+			{
+				for (long int n = 0; n < work_fsize; n++)
+				{
+					const double wt = w[n];
+					wf[n][0] = fmic_ptr[n].real * wt;
+					wf[n][1] = fmic_ptr[n].imag * wt;
+				}
+			}
+			else
+			{
+				MultidimArray<Complex> Faux = Fmic;
+				LoGFilterMap(Faux, micrograph_size, myd, angpix);
+				const Complex *fp = MULTIDIM_ARRAY(Faux);
+				for (long int n = 0; n < work_fsize; n++)
+				{
+					wf[n][0] = fp[n].real;
+					wf[n][1] = fp[n].imag;
+				}
+			}
+			fftw_execute_dft_c2r(ctx->plan_c2r, wf, ctx->work_real.data());
+			const double *maux_ptr = ctx->work_real.data();
+
+			if (do_write_fom_maps)
+			{
+				Image<RFLOAT> Maux(workSize, workSize);
+				std::memcpy(MULTIDIM_ARRAY(Maux()), maux_ptr, (size_t)work_npix * sizeof(double));
+				FileName fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_LoG" + integerToString(ROUND(myd)) + ".spi";
+				Maux.write(fn_tmp);
+			}
+
+			for (long int n = 0; n < work_npix; n++)
+			{
+				if (maux_ptr[n] > best_fom_ptr[n])
+				{
+					best_fom_ptr[n] = (float)maux_ptr[n];
+					best_size_ptr[n] = myd_f;
+				}
+			}
+#else
+			Image<RFLOAT> Maux(workSize, workSize);
+			MultidimArray<Complex> Faux = Fmic;
+			if (w != NULL)
+			{
+				Complex *fp = MULTIDIM_ARRAY(Faux);
+				for (long int n = 0; n < work_fsize; n++)
+					fp[n] *= w[n];
+			}
+			else
+			{
+				LoGFilterMap(Faux, micrograph_size, myd, angpix);
+			}
 			transformer.inverseFourierTransform(Faux, Maux());
 
 			if (do_write_fom_maps)
 			{
-				FileName fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_LoG"+integerToString(ROUND(myd))+".spi";
+				FileName fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_LoG" + integerToString(ROUND(myd)) + ".spi";
 				Maux.write(fn_tmp);
 			}
 
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Maux())
+			const RFLOAT *maux_ptr = MULTIDIM_ARRAY(Maux());
+			for (long int n = 0; n < work_npix; n++)
 			{
-				if (DIRECT_MULTIDIM_ELEM(Maux(), n) > DIRECT_MULTIDIM_ELEM(Mbest_fom, n))
+				if (maux_ptr[n] > best_fom_ptr[n])
 				{
-					DIRECT_MULTIDIM_ELEM(Mbest_fom, n) = DIRECT_MULTIDIM_ELEM(Maux(), n);
-					DIRECT_MULTIDIM_ELEM(Mbest_size, n) = myd;
+					best_fom_ptr[n] = (float)maux_ptr[n];
+					best_size_ptr[n] = myd_f;
 				}
 			}
-
+#endif
 		}
-
 	} // end if !do_read_fom_maps
 	else
 	{
 		Image<RFLOAT> Maux;
+		float *best_fom_ptr = MULTIDIM_ARRAY(Mbest_fom);
+		float *best_size_ptr = MULTIDIM_ARRAY(Mbest_size);
 
 		// Read back in pre-calculated LoG maps
-		for (int i = 0; i < diams_LoG.size(); i++)
+		for (size_t id = 0; id < diams_LoG.size(); id++)
 		{
-			RFLOAT myd = diams_LoG[i];
+			const RFLOAT myd = diams_LoG[id];
+			const float myd_f = (float)myd;
 
-			FileName fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_LoG"+integerToString(ROUND(myd))+".spi";
+			FileName fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_LoG" + integerToString(ROUND(myd)) + ".spi";
 			Maux.read(fn_tmp);
 
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Maux())
+			const RFLOAT *maux_ptr = MULTIDIM_ARRAY(Maux());
+			for (long int n = 0; n < work_npix; n++)
 			{
-				if (DIRECT_MULTIDIM_ELEM(Maux(), n) > DIRECT_MULTIDIM_ELEM(Mbest_fom, n))
+				if (maux_ptr[n] > best_fom_ptr[n])
 				{
-					DIRECT_MULTIDIM_ELEM(Mbest_fom, n) = DIRECT_MULTIDIM_ELEM(Maux(), n);
-					DIRECT_MULTIDIM_ELEM(Mbest_size, n) = myd;
+					best_fom_ptr[n] = (float)maux_ptr[n];
+					best_size_ptr[n] = myd_f;
 				}
 			}
 		}
@@ -3237,60 +4557,79 @@ void AutoPicker::autoPickLoGOneMicrograph(FileName &fn_mic, long int imic)
 	if (do_write_fom_maps)
 	{
 		Maux2() = Mbest_fom;
-		fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_bestLoG.spi";
+		fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_bestLoG.spi";
 		Maux2.write(fn_tmp);
 		Maux2() = Mbest_size;
-		fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_bestSize.spi";
+		fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_bestSize.spi";
 		Maux2.write(fn_tmp);
 	}
 
-	// Skip the sides if necessary
-	int my_skip_side = (int)((float)autopick_skip_side*scale);
+	// In-place 4-strip border masking (bit-exact with stock zero-copy replacement, zero extra allocation)
+	const int my_skip_side = (int)((float)autopick_skip_side * scale);
 	if (my_skip_side > 0)
 	{
-		MultidimArray<float> Mbest_fom_new(Mbest_fom);
-		Mbest_fom_new.initZeros();
-		for (int i = FIRST_XMIPP_INDEX((int)((float)micrograph_ysize*scale)) + my_skip_side; i <= LAST_XMIPP_INDEX((int)((float)micrograph_ysize*scale)) - my_skip_side; i++)
-		{
-			for (int j = FIRST_XMIPP_INDEX((int)((float)micrograph_xsize*scale)) + my_skip_side; j <= LAST_XMIPP_INDEX((int)((float)micrograph_xsize*scale)) - my_skip_side; j++)
-			{
-				A2D_ELEM(Mbest_fom_new, i, j) = A2D_ELEM(Mbest_fom, i, j);
-			}
-		}
-		Mbest_fom = Mbest_fom_new;
-	}
+		const int keep_y0 = std::max(0, (int)(FIRST_XMIPP_INDEX((int)((float)micrograph_ysize * scale)) + my_skip_side - STARTINGY(Mbest_fom)));
+		const int keep_y1 = std::min(workSize - 1, (int)(LAST_XMIPP_INDEX((int)((float)micrograph_ysize * scale)) - my_skip_side - STARTINGY(Mbest_fom)));
+		const int keep_x0 = std::max(0, (int)(FIRST_XMIPP_INDEX((int)((float)micrograph_xsize * scale)) + my_skip_side - STARTINGX(Mbest_fom)));
+		const int keep_x1 = std::min(workSize - 1, (int)(LAST_XMIPP_INDEX((int)((float)micrograph_xsize * scale)) - my_skip_side - STARTINGX(Mbest_fom)));
 
-	// See which pixels have the best diameters within the desired diameter range
-	// Also store average and stddev of FOMs outside that range, in order to idea of the noise in the FOMs
-	RFLOAT sum_fom_low = 0.;
-	RFLOAT sum_fom_high = 0.;
-	RFLOAT sum_fom_ok = 0.;
-	RFLOAT sum2_fom_low = 0.;
-	RFLOAT sum2_fom_high = 0.;
-	RFLOAT sum2_fom_ok = 0.;
-	RFLOAT count_low = 0.;
-	RFLOAT count_high = 0.;
-	RFLOAT count_ok = 0.;
-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mbest_size)
-	{
-		if (DIRECT_MULTIDIM_ELEM(Mbest_size, n) > LoG_max_diameter)
+		float *fom_ptr = MULTIDIM_ARRAY(Mbest_fom);
+		if (keep_y0 > keep_y1 || keep_x0 > keep_x1)
 		{
-			sum_fom_high += DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
-			sum2_fom_high += DIRECT_MULTIDIM_ELEM(Mbest_fom, n) * DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
-			count_high += 1.;
-			DIRECT_MULTIDIM_ELEM(Mbest_fom, n) = 0.;
-		}
-		else if (DIRECT_MULTIDIM_ELEM(Mbest_size, n) < LoG_min_diameter)
-		{
-			sum_fom_low += DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
-			sum2_fom_low += DIRECT_MULTIDIM_ELEM(Mbest_fom, n) * DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
-			count_low += 1.;
-			DIRECT_MULTIDIM_ELEM(Mbest_fom, n) = 0.;
+			std::memset(fom_ptr, 0, (size_t)work_npix * sizeof(float));
 		}
 		else
 		{
-			sum_fom_ok += DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
-			sum2_fom_ok += DIRECT_MULTIDIM_ELEM(Mbest_fom, n) * DIRECT_MULTIDIM_ELEM(Mbest_fom, n);
+			if (keep_y0 > 0)
+				std::memset(fom_ptr, 0, (size_t)keep_y0 * (size_t)workSize * sizeof(float));
+			if (keep_y1 + 1 < workSize)
+				std::memset(fom_ptr + (size_t)(keep_y1 + 1) * (size_t)workSize, 0,
+				            (size_t)(workSize - 1 - keep_y1) * (size_t)workSize * sizeof(float));
+			if (keep_x0 > 0 || keep_x1 + 1 < workSize)
+			{
+				const size_t left_bytes = (size_t)keep_x0 * sizeof(float);
+				const size_t right_off = (size_t)(keep_x1 + 1);
+				const size_t right_bytes = (size_t)(workSize - 1 - keep_x1) * sizeof(float);
+				for (int r = keep_y0; r <= keep_y1; r++)
+				{
+					float *row = fom_ptr + (size_t)r * (size_t)workSize;
+					if (left_bytes > 0)
+						std::memset(row, 0, left_bytes);
+					if (right_bytes > 0)
+						std::memset(row + right_off, 0, right_bytes);
+				}
+			}
+		}
+	}
+
+	// See which pixels have the best diameters within the desired diameter range
+	RFLOAT sum_fom_low = 0., sum_fom_high = 0., sum_fom_ok = 0.;
+	RFLOAT sum2_fom_low = 0., sum2_fom_high = 0., sum2_fom_ok = 0.;
+	RFLOAT count_low = 0., count_high = 0., count_ok = 0.;
+	float *fom_ptr = MULTIDIM_ARRAY(Mbest_fom);
+	const float *size_ptr = MULTIDIM_ARRAY(Mbest_size);
+	for (long int n = 0; n < work_npix; n++)
+	{
+		const float sz = size_ptr[n];
+		const float fm = fom_ptr[n];
+		if (sz > LoG_max_diameter)
+		{
+			sum_fom_high += fm;
+			sum2_fom_high += fm * fm;
+			count_high += 1.;
+			fom_ptr[n] = 0.f;
+		}
+		else if (sz < LoG_min_diameter)
+		{
+			sum_fom_low += fm;
+			sum2_fom_low += fm * fm;
+			count_low += 1.;
+			fom_ptr[n] = 0.f;
+		}
+		else
+		{
+			sum_fom_ok += fm;
+			sum2_fom_ok += fm * fm;
 			count_ok += 1.;
 		}
 	}
@@ -3298,87 +4637,139 @@ void AutoPicker::autoPickLoGOneMicrograph(FileName &fn_mic, long int imic)
 	if (do_write_fom_maps)
 	{
 		Maux2() = Mbest_fom;
-		fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_bestLoGb.spi";
+		fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_bestLoGb.spi";
 		Maux2.write(fn_tmp);
 	}
 
-	// Average of FOMs outside desired diameter range
-	RFLOAT sum_fom_outside = (sum_fom_low + sum_fom_high) / (count_low +  count_high);
+	RFLOAT sum_fom_outside = (sum_fom_low + sum_fom_high) / (count_low + count_high);
 	sum_fom_low /= count_low;
 	sum_fom_high /= count_high;
 	sum_fom_ok /= count_ok;
-	// Variance of FOMs outside desired diameter range
-	sum2_fom_low = sum2_fom_low/count_low - sum_fom_low*sum_fom_low;
-	sum2_fom_high = sum2_fom_high/count_high - sum_fom_high*sum_fom_high;
-	sum2_fom_ok = sum2_fom_ok/count_ok - sum_fom_ok*sum_fom_ok;
-	//float my_threshold =  sum_fom_low + LoG_adjust_threshold * sqrt(sum2_fom_low);
-	//Sjors 25May2018: better have threshold only depend on fom_ok, as in some cases fom_low/high are on very different scale...
-	float my_threshold =  sum_fom_ok + LoG_adjust_threshold * sqrt(sum2_fom_ok);
-	float my_upper_limit = sum_fom_ok + LoG_upper_limit * sqrt(sum2_fom_ok);
+	sum2_fom_low = sum2_fom_low / count_low - sum_fom_low * sum_fom_low;
+	sum2_fom_high = sum2_fom_high / count_high - sum_fom_high * sum_fom_high;
+	sum2_fom_ok = sum2_fom_ok / count_ok - sum_fom_ok * sum_fom_ok;
+	(void)sum_fom_outside;
+	const float my_threshold = (float)(sum_fom_ok + LoG_adjust_threshold * sqrt(sum2_fom_ok));
+	const float my_upper_limit = (float)(sum_fom_ok + LoG_upper_limit * sqrt(sum2_fom_ok));
 
-#ifdef DEBUG_LOG
-		std::cerr << " avg_fom_low= " << sum_fom_low << " stddev_fom_low= " << sqrt(sum2_fom_low) << " N= "<< count_low << std::endl;
-		std::cerr << " avg_fom_high= " << sum_fom_high<< " stddev_fom_high= " << sqrt(sum2_fom_high) << " N= "<< count_high << std::endl;
-		std::cerr << " avg_fom_ok= " << sum_fom_ok<< " stddev_fom_ok= " << sqrt(sum2_fom_ok) << " N= "<< count_ok<< std::endl;
-		std::cerr << " avg_fom_outside= " << sum_fom_outside << std::endl;
-		std::cerr << " my_threshold= " << my_threshold << " LoG_adjust_threshold= "<< LoG_adjust_threshold << std::endl;
-#endif
-
-	// Threshold the best_fom map
-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mbest_fom)
+	// Threshold the best_fom map and collect all strictly positive candidates in one pass
+	struct LoGCandidate
 	{
-		if (DIRECT_MULTIDIM_ELEM(Mbest_fom, n) < my_threshold)
+		float val;
+		long int idx;
+	};
+	std::vector<LoGCandidate> cands;
+	for (long int n = 0; n < work_npix; n++)
+	{
+		float v = fom_ptr[n];
+		if (v < my_threshold)
 		{
-			DIRECT_MULTIDIM_ELEM(Mbest_fom, n) = 0.;
+			fom_ptr[n] = 0.f;
+		}
+		else if (v > 0.f)
+		{
+			cands.push_back(LoGCandidate{v, n});
 		}
 	}
 
 	if (do_write_fom_maps)
 	{
 		Maux2() = Mbest_fom;
-		fn_tmp=getOutputRootName(fn_mic)+"_"+fn_out+"_bestLoGc.spi";
+		fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + "_bestLoGc.spi";
 		Maux2.write(fn_tmp);
 	}
 
-	// Now just start from the biggest peak: put a particle coordinate there, remove all neighbouring pixels within corresponding Mbest_size and loop
+	// Bit-exact sorted NMS: descending val, ascending linear idx (exact tie-break of maxIndex)
+	std::sort(cands.begin(), cands.end(), [](const LoGCandidate &a, const LoGCandidate &b) {
+		if (a.val != b.val) return a.val > b.val;
+		return a.idx < b.idx;
+	});
+
 	MetaDataTable MDout;
-	long int imax, jmax;
-	while (Mbest_fom.maxIndex(imax, jmax) > 0.)
+	const long int start_y = STARTINGY(Mbest_fom);
+	const long int start_x = STARTINGX(Mbest_fom);
+	const long int first_x_scaled = FIRST_XMIPP_INDEX((int)((float)micrograph_xsize * scale));
+	const long int first_y_scaled = FIRST_XMIPP_INDEX((int)((float)micrograph_ysize * scale));
+	double sum_picked_fom = 0.0;
+
+	for (size_t ic = 0; ic < cands.size(); ic++)
 	{
-		RFLOAT fom_here = A2D_ELEM(Mbest_fom, imax, jmax);
+		const long int idx = cands[ic].idx;
+		const float fom_here = fom_ptr[idx];
+		if (fom_here <= 0.f)
+			continue;
+
+		const long int row = idx / (long int)workSize;
+		const long int col = idx - row * (long int)workSize;
+		const long int imax = row + start_y;
+		const long int jmax = col + start_x;
+
 		if (fom_here < my_upper_limit)
 		{
 			MDout.addObject();
-			long int xx = jmax - FIRST_XMIPP_INDEX((int)((float)micrograph_xsize*scale));
-			long int yy = imax - FIRST_XMIPP_INDEX((int)((float)micrograph_ysize*scale));
+			const long int xx = jmax - first_x_scaled;
+			const long int yy = imax - first_y_scaled;
 			MDout.setValue(EMDL_IMAGE_COORD_X, (RFLOAT)(xx) / scale);
 			MDout.setValue(EMDL_IMAGE_COORD_Y, (RFLOAT)(yy) / scale);
-			MDout.setValue(EMDL_PARTICLE_AUTOPICK_FOM, A2D_ELEM(Mbest_fom, imax, jmax));
+			MDout.setValue(EMDL_PARTICLE_AUTOPICK_FOM, (RFLOAT)fom_here);
 			MDout.setValue(EMDL_PARTICLE_CLASS, 0); // Dummy values to avoid problems in JoinStar
-			MDout.setValue(EMDL_ORIENT_PSI, 0.0);
+			MDout.setValue(EMDL_ORIENT_PSI, (RFLOAT)0.0);
+			sum_picked_fom += (double)fom_here;
 		}
 
-		// Now set all pixels of Mbest_fom within a distance of 0.5* the corresponding Mbest_size to zero
-		// Exclude a bit more radius, such that no very close neighbours are allowed
-		long int myrad = ROUND(scale * (A2D_ELEM(Mbest_size, imax, jmax) + LoG_min_diameter) * LoG_neighbour_fudge / 2 / angpix);
-		long int myrad2 = myrad * myrad;
-//		std::cout << "scale = " << scale << " Mbest_size = " << A2D_ELEM(Mbest_size, imax, jmax) << " myrad " << myrad << std::endl;
-		for (long int ii = imax - myrad; ii <= imax + myrad; ii++)
+		// Suppress pixels within r2 < myrad2 (and always suppress self for safety if myrad == 0)
+		fom_ptr[idx] = 0.f;
+		const long int myrad = ROUND(scale * ((RFLOAT)size_ptr[idx] + LoG_min_diameter) * LoG_neighbour_fudge / 2. / angpix);
+		if (myrad > 0)
 		{
-			for (long int jj = jmax - myrad; jj <= jmax + myrad; jj++)
+			const long int myrad2 = myrad * myrad;
+			const long int r0 = std::max(0L, row - myrad);
+			const long int r1 = std::min((long int)workSize - 1, row + myrad);
+			for (long int r = r0; r <= r1; r++)
 			{
-				long int r2 = (imax - ii) * (imax - ii) + (jmax - jj) * (jmax - jj);
-				if (r2 < myrad2 && ii >= STARTINGY(Mbest_fom) && jj >= STARTINGX(Mbest_fom) &&
-				    ii <= FINISHINGY(Mbest_fom) && jj <= FINISHINGX(Mbest_fom))
-					A2D_ELEM(Mbest_fom, ii, jj) = 0.;
+				const long int dy = r - row;
+				const long int rem = myrad2 - dy * dy;
+				if (rem <= 0)
+					continue;
+				// Strict r2 < myrad2 => dx^2 <= rem - 1
+				long int dxmax = (long int)std::sqrt((double)(rem - 1));
+				while ((dxmax + 1) * (dxmax + 1) < rem) dxmax++;
+				while (dxmax >= 0 && dxmax * dxmax >= rem) dxmax--;
+				if (dxmax < 0)
+					continue;
+				const long int c0 = std::max(0L, col - dxmax);
+				const long int c1 = std::min((long int)workSize - 1, col + dxmax);
+				std::memset(fom_ptr + r * (long int)workSize + c0, 0, (size_t)(c1 - c0 + 1) * sizeof(float));
 			}
 		}
 	}
 
+	const long int nr_picked = MDout.numberOfObjects();
 	if (verb > 1)
-		std::cerr << "Picked " << MDout.numberOfObjects() << " of particles " << std::endl;
+		std::cerr << "Picked " << nr_picked << " of particles " << std::endl;
+
+	// Atomic temp+rename STAR write (zero partial writes on NAS)
 	fn_tmp = getOutputRootName(fn_mic) + "_" + fn_out + ".star";
-	MDout.write(fn_tmp);
+	static std::atomic<unsigned long long> g_log_tmp_seq(0);
+	std::ostringstream tss;
+	tss << fn_tmp << ".tmp." << (unsigned long)getpid() << "." << g_log_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+	const FileName fn_atomic_tmp(tss.str());
+	MDout.write(fn_atomic_tmp);
+	if (rename(fn_atomic_tmp.c_str(), fn_tmp.c_str()) != 0)
+	{
+		unlink(fn_atomic_tmp.c_str());
+		MDout.write(fn_tmp);
+	}
+
+	if (stat_out != NULL)
+	{
+		auto it = mic_to_ori_idx.find(std::string(fn_mic));
+		stat_out->ori_imic = (it != mic_to_ori_idx.end()) ? it->second : -1;
+		stat_out->nr_picks = nr_picked;
+		stat_out->sum_fom = sum_picked_fom;
+		stat_out->has_file = 1;
+		stat_out->has_fom = (nr_picked > 0) ? 1 : 0;
+	}
 }
 
 void AutoPicker::autoPickOneMicrograph(FileName &fn_mic, long int imic)
@@ -3462,25 +4853,15 @@ void AutoPicker::autoPickOneMicrograph(FileName &fn_mic, long int imic)
 #ifdef TIMING
 	timer.tic(TIMING_A8);
 #endif
-	// Read in the CTF information if needed
+	// Read in the CTF information if needed (O(1) lookup via mic_to_md_idx)
 	if (do_ctf)
 	{
-		// Search for this micrograph in the metadata table
-		bool found = false;
-		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDmic)
-		{
-			FileName fn_tmp;
-			MDmic.getValue(EMDL_MICROGRAPH_NAME, fn_tmp);
-			if (fn_tmp==fn_mic)
-			{
-				ctf.readByGroup(MDmic, &obsModel);
-				Fctf.resize(downsize_mic, downsize_mic/2 + 1);
-				ctf.getFftwImage(Fctf, micrograph_size, micrograph_size, angpix, false, false, intact_ctf_first_peak, true);
-				found = true;
-				break;
-			}
-		}
-		if (!found) REPORT_ERROR("Logic error: failed to find CTF information for " + fn_mic);
+		auto it = mic_to_md_idx.find(std::string(fn_mic));
+		if (it == mic_to_md_idx.end())
+			REPORT_ERROR("Logic error: failed to find CTF information for " + fn_mic);
+		ctf.readByGroup(MDmic, &obsModel, it->second);
+		Fctf.resize(downsize_mic, downsize_mic/2 + 1);
+		ctf.getFftwImage(Fctf, micrograph_size, micrograph_size, angpix, false, false, intact_ctf_first_peak, true);
 
 #ifdef DEBUG
 		std::cerr << " Read CTF info from" << fn_mic.withoutExtension()<<"_ctf.star" << std::endl;
@@ -4156,102 +5537,199 @@ void AutoPicker::peakSearch(const MultidimArray<RFLOAT> &Mfom, const MultidimArr
 
 void AutoPicker::prunePeakClusters(std::vector<Peak> &peaks, int min_distance, float scale)
 {
-	float mind2 = ((float)min_distance*(float)min_distance)*scale*scale;
-	int nclus = 0;
+	const size_t N = peaks.size();
+	if (N == 0)
+		return;
 
-	std::vector<Peak> pruned_peaks;
-	while (peaks.size() > 0)
+	const float mind2 = ((float)min_distance * (float)min_distance) * scale * scale;
+	const float prad2 = (float)(particle_radius2) * scale * scale;
+	const double cell = (prad2 > 0.f) ? (std::max(1.0, std::sqrt(static_cast<double>(prad2))) * (1.0 + 1e-6)) : 1.0;
+
+	// Build spatial hash grid storing peak indices in ascending original index order
+	auto makeCellKey = [](int64_t cx, int64_t cy) -> uint64_t {
+		return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32) |
+		        static_cast<uint64_t>(static_cast<uint32_t>(cy));
+	};
+
+	std::unordered_map<uint64_t, std::vector<int> > grid;
+	if (prad2 > 0.f)
 	{
-		nclus++;
-		std::vector<Peak> cluster;
-		cluster.push_back(peaks[0]);
-		peaks.erase(peaks.begin());
-		for (int iclus = 0; iclus < cluster.size(); iclus++)
+		grid.reserve(N);
+		for (size_t i = 0; i < N; i++)
 		{
-			int my_x = cluster[iclus].x;
-			int my_y = cluster[iclus].y;
-			for (int ipeakp = 0; ipeakp < peaks.size(); ipeakp++)
+			const int64_t cx = static_cast<int64_t>(std::floor(static_cast<double>(peaks[i].x) / cell));
+			const int64_t cy = static_cast<int64_t>(std::floor(static_cast<double>(peaks[i].y) / cell));
+			grid[makeCellKey(cx, cy)].push_back((int)i);
+		}
+	}
+
+	std::vector<uint8_t> visited(N, 0);
+	std::vector<Peak> pruned_peaks;
+	pruned_peaks.reserve(N);
+	std::vector<int> cluster_idx;
+	std::vector<int> neighbors;
+	std::vector<Peak> cluster;
+
+	// Start BFS in ascending unvisited original index, sorting each vertex's newly discovered
+	// neighbors by original index before pushing to cluster (100% bit-exact tie-breaking!).
+	for (size_t seed = 0; seed < N; seed++)
+	{
+		if (visited[seed])
+			continue;
+		visited[seed] = 1;
+		cluster_idx.clear();
+		cluster_idx.push_back((int)seed);
+
+		if (prad2 > 0.f)
+		{
+			for (size_t qpos = 0; qpos < cluster_idx.size(); qpos++)
 			{
-				float dx = (float)(my_x - peaks[ipeakp].x);
-				float dy = (float)(my_y - peaks[ipeakp].y);
-				if (dx*dx + dy*dy < ( (float)(particle_radius2)*scale*scale ))
+				const int u = cluster_idx[qpos];
+				const int my_x = peaks[(size_t)u].x;
+				const int my_y = peaks[(size_t)u].y;
+				const int64_t cx = static_cast<int64_t>(std::floor(static_cast<double>(my_x) / cell));
+				const int64_t cy = static_cast<int64_t>(std::floor(static_cast<double>(my_y) / cell));
+
+				neighbors.clear();
+				for (int64_t oy = -1; oy <= 1; oy++)
 				{
-					// Put ipeakp in the cluster, and remove from the peaks list
-					cluster.push_back(peaks[ipeakp]);
-					peaks.erase(peaks.begin()+ipeakp);
-					ipeakp--;
+					for (int64_t ox = -1; ox <= 1; ox++)
+					{
+						auto it = grid.find(makeCellKey(cx + ox, cy + oy));
+						if (it == grid.end())
+							continue;
+						const std::vector<int> &bucket = it->second;
+						for (size_t b = 0; b < bucket.size(); b++)
+						{
+							const int v = bucket[b];
+							if (visited[(size_t)v])
+								continue;
+							const float dx = (float)(my_x - peaks[(size_t)v].x);
+							const float dy = (float)(my_y - peaks[(size_t)v].y);
+							if (dx * dx + dy * dy < prad2)
+							{
+								visited[(size_t)v] = 1;
+								neighbors.push_back(v);
+							}
+						}
+					}
 				}
+				if (neighbors.size() > 1)
+					std::sort(neighbors.begin(), neighbors.end());
+				cluster_idx.insert(cluster_idx.end(), neighbors.begin(), neighbors.end());
 			}
 		}
 
-		// Now search for the peak from the cluster with the best ccf.
-		// Then search again if there are any other peaks in the cluster that are further than particle_diameter apart from the selected peak
-		// If so, again search for the maximum
-		int ipass = 0;
-		while (cluster.size() > 0)
+		cluster.resize(cluster_idx.size());
+		for (size_t k = 0; k < cluster_idx.size(); k++)
+			cluster[k] = peaks[(size_t)cluster_idx[k]];
+
+		// Repeatedly extract highest-relative_fom peak and compact remaining in-place
+		while (!cluster.empty())
 		{
-			RFLOAT best_relative_fom=-1.;
-			Peak bestpeak;
-			for (int iclus = 0; iclus < cluster.size(); iclus++)
+			RFLOAT best_relative_fom = -1.;
+			Peak bestpeak = cluster[0];
+			for (size_t iclus = 0; iclus < cluster.size(); iclus++)
 			{
-				if ( cluster[iclus].relative_fom > best_relative_fom)
+				if (cluster[iclus].relative_fom > best_relative_fom)
 				{
 					best_relative_fom = cluster[iclus].relative_fom;
 					bestpeak = cluster[iclus];
 				}
 			}
 
-			// Store this peak as pruned
 			pruned_peaks.push_back(bestpeak);
 
-			// Remove all peaks within mind2 from the clusters
-			for (int iclus = 0; iclus < cluster.size(); iclus++)
+			// In-place compaction preserving exact relative order
+			size_t write = 0;
+			for (size_t iclus = 0; iclus < cluster.size(); iclus++)
 			{
-				float dx = (float)(cluster[iclus].x - bestpeak.x);
-				float dy = (float)(cluster[iclus].y - bestpeak.y);
-				if (dx*dx + dy*dy < mind2)
+				const float dx = (float)(cluster[iclus].x - bestpeak.x);
+				const float dy = (float)(cluster[iclus].y - bestpeak.y);
+				if (!(dx * dx + dy * dy < mind2))
 				{
-					cluster.erase(cluster.begin()+iclus);
-					iclus--;
+					if (write != iclus)
+						cluster[write] = cluster[iclus];
+					write++;
 				}
 			}
-			ipass++;
+			cluster.resize(write);
 		}
-	} // end while peaks.size > 0
+	}
 
-	// Set the pruned peaks back into the input vector
-	peaks = pruned_peaks;
-
+	peaks.swap(pruned_peaks);
 }
 
 void AutoPicker::removeTooCloselyNeighbouringPeaks(std::vector<Peak> &peaks, int min_distance, float scale)
 {
-	// Now only keep those peaks that are at least min_particle_distance number of pixels from any other peak
-	std::vector<Peak> pruned_peaks;
-	float mind2 = ((float)min_distance*(float)min_distance)*scale*scale;
-	for (int ipeak = 0; ipeak < peaks.size(); ipeak++)
+	const size_t N = peaks.size();
+	if (N == 0)
+		return;
+
+	const float mind2 = ((float)min_distance * (float)min_distance) * scale * scale;
+	if (!(9999999999.f > mind2))
 	{
-		int my_x = peaks[ipeak].x;
-		int my_y = peaks[ipeak].y;
-		float my_mind2 = 9999999999.;
-		for (int ipeakp = 0; ipeakp < peaks.size(); ipeakp++)
-		{
-			if (ipeakp != ipeak)
-			{
-				int dx = peaks[ipeakp].x - my_x;
-				int dy = peaks[ipeakp].y - my_y;
-				int d2 = dx*dx + dy*dy;
-				if ( d2 < my_mind2 )
-					my_mind2 = d2;
-			}
-		}
-		if (my_mind2 > mind2)
-			pruned_peaks.push_back(peaks[ipeak]);
+		peaks.clear();
+		return;
+	}
+	if (N == 1 || mind2 < 0.f)
+		return;
+
+	const double cell = std::max(1.0, std::sqrt(static_cast<double>(mind2))) * (1.0 + 1e-6);
+
+	auto makeCellKey = [](int64_t cx, int64_t cy) -> uint64_t {
+		return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32) |
+		        static_cast<uint64_t>(static_cast<uint32_t>(cy));
+	};
+
+	std::unordered_map<uint64_t, std::vector<int> > grid;
+	grid.reserve(N);
+	for (size_t i = 0; i < N; i++)
+	{
+		const int64_t cx = static_cast<int64_t>(std::floor(static_cast<double>(peaks[i].x) / cell));
+		const int64_t cy = static_cast<int64_t>(std::floor(static_cast<double>(peaks[i].y) / cell));
+		grid[makeCellKey(cx, cy)].push_back((int)i);
 	}
 
-	// Set the pruned peaks back into the input vector
-	peaks = pruned_peaks;
+	// Non-cascading check: keep peak i iff NO other peak j != i has (float)(dx^2 + dy^2) <= mind2
+	std::vector<Peak> pruned_peaks;
+	pruned_peaks.reserve(N);
+	for (size_t i = 0; i < N; i++)
+	{
+		const int my_x = peaks[i].x;
+		const int my_y = peaks[i].y;
+		const int64_t cx = static_cast<int64_t>(std::floor(static_cast<double>(my_x) / cell));
+		const int64_t cy = static_cast<int64_t>(std::floor(static_cast<double>(my_y) / cell));
+		bool has_close = false;
+		for (int64_t oy = -1; oy <= 1 && !has_close; oy++)
+		{
+			for (int64_t ox = -1; ox <= 1 && !has_close; ox++)
+			{
+				auto it = grid.find(makeCellKey(cx + ox, cy + oy));
+				if (it == grid.end())
+					continue;
+				const std::vector<int> &bucket = it->second;
+				for (size_t b = 0; b < bucket.size(); b++)
+				{
+					const int j = bucket[b];
+					if (j == (int)i)
+						continue;
+					const int dx = peaks[(size_t)j].x - my_x;
+					const int dy = peaks[(size_t)j].y - my_y;
+					const int d2 = dx * dx + dy * dy;
+					if ((float)d2 <= mind2)
+					{
+						has_close = true;
+						break;
+					}
+				}
+			}
+		}
+		if (!has_close)
+			pruned_peaks.push_back(peaks[i]);
+	}
 
+	peaks.swap(pruned_peaks);
 }
 
 int AutoPicker::largestPrime(int query)

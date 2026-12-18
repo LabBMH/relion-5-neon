@@ -92,8 +92,31 @@ protected:
 	size_t size; //Size used when copying data from and to device
 	T *hPtr, *dPtr; //Host and device pointers
 	bool doFreeDevice; //True if host or device needs to be freed
+#ifdef _CUDA_ENABLED
+	bool hostIsPinned;
+	size_t hostAllocBytes;
+#endif
 #ifdef _SYCL_ENABLED
 	bool isHostSYCL;    // Check if host pointer is from sycl::malloc_host
+#endif
+
+#ifdef _CUDA_ENABLED
+	inline void _allocHostMem(size_t nElems)
+	{
+		hostIsPinned = false;
+		hostAllocBytes = 0;
+		if (accType == accCUDA && allocator != NULL && nElems > 0)
+		{
+			void *p = allocator->hostAlloc(nElems * sizeof(T), hostIsPinned, hostAllocBytes);
+			if (p != NULL)
+			{
+				hPtr = (T*)p;
+				return;
+			}
+		}
+		if (posix_memalign((void **)&hPtr, MEM_ALIGN, sizeof(T) * nElems))
+			CRITICAL(RAMERR);
+	}
 #endif
 
 public:
@@ -107,6 +130,7 @@ public:
 		size(0), hPtr(NULL), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(allocator), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -122,6 +146,7 @@ public:
 		size(0), hPtr(NULL), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(allocator), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -134,6 +159,7 @@ public:
 		size(size), dPtr(NULL), doFreeHost(true),
 		doFreeDevice(false), allocator(allocator), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -144,14 +170,19 @@ public:
 		accType(accCPU)
 #endif
 	{
+#ifdef _CUDA_ENABLED
+		_allocHostMem(size);
+#else
 		if(posix_memalign((void **)&hPtr, MEM_ALIGN, sizeof(T) * size))
 			CRITICAL(RAMERR);
+#endif
 	}
 
 	AccPtr(size_t size, StreamType stream, AllocatorType *allocator):
 		size(size), dPtr(NULL), doFreeHost(true),
 		doFreeDevice(false), allocator(allocator), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -159,14 +190,19 @@ public:
 		accType(accCPU)
 #endif
 	{
+#ifdef _CUDA_ENABLED
+		_allocHostMem(size);
+#else
 		if(posix_memalign((void **)&hPtr, MEM_ALIGN, sizeof(T) * size))
 			CRITICAL(RAMERR);
+#endif
 	}
 
 	AccPtr(T * h_start, size_t size, AllocatorType *allocator):
 		size(size), hPtr(h_start), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(allocator), alloc(NULL), 
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif  _HIP_ENABLED
@@ -180,15 +216,13 @@ public:
 
 	AccPtr(T * h_start, size_t size, StreamType stream, AllocatorType *allocator):
 		size(size), hPtr(h_start), dPtr(NULL), doFreeHost(false),
-		doFreeDevice(false), allocator(allocator), alloc(NULL), 
+		doFreeDevice(false), allocator(allocator), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
-		stream(cudaStreamPerThread),
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
-		stream(hipStreamPerThread),
 		accType(accHIP)
 #else
-		stream(cudaStreamPerThread),
 		accType(accCPU)
 #endif
 	{}
@@ -197,6 +231,7 @@ public:
 		size(size), hPtr(h_start), dPtr(d_start), doFreeHost(false),
 		doFreeDevice(false), allocator(allocator), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -212,6 +247,7 @@ public:
 		size(size), hPtr(h_start), dPtr(d_start), doFreeHost(false),
 		doFreeDevice(false), allocator(allocator), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -228,6 +264,7 @@ public:
 		size(0), hPtr(NULL), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(NULL), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -243,6 +280,7 @@ public:
 		size(0), hPtr(NULL), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(NULL), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -257,6 +295,7 @@ public:
 		size(size), dPtr(NULL), doFreeHost(true),
 		doFreeDevice(false), allocator(NULL), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -275,6 +314,7 @@ public:
 		size(size), dPtr(NULL), doFreeHost(true),
 		doFreeDevice(false), allocator(NULL), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -290,6 +330,7 @@ public:
 		size(size), hPtr(h_start), dPtr(NULL), doFreeHost(false),
 		doFreeDevice(false), allocator(NULL), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -303,15 +344,13 @@ public:
 
 	AccPtr(T * h_start, size_t size, StreamType stream):
 		size(size), hPtr(h_start), dPtr(NULL), doFreeHost(false),
-		doFreeDevice(false), allocator(NULL), alloc(NULL),
+		doFreeDevice(false), allocator(NULL), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
-		stream(cudaStreamPerThread),
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
-		stream(hipStreamPerThread),
 		accType(accHIP)
 #else
-		stream(cudaStreamPerThread),
 		accType(accCPU)
 #endif
 	{}
@@ -320,6 +359,7 @@ public:
 		size(size), hPtr(h_start), dPtr(d_start), doFreeHost(false),
 		doFreeDevice(false), allocator(NULL), alloc(NULL),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		stream(cudaStreamPerThread),
 		accType(accCUDA)
 #elif _HIP_ENABLED
@@ -335,6 +375,7 @@ public:
 		size(size), hPtr(h_start), dPtr(d_start), doFreeHost(false),
 		doFreeDevice(false), allocator(NULL), alloc(NULL), stream(stream),
 #ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
 		accType(accCUDA)
 #elif _HIP_ENABLED
 		accType(accHIP)
@@ -350,12 +391,49 @@ public:
 	AccPtr(const AccPtr &ptr):
 		size(ptr.size), hPtr(ptr.hPtr), dPtr(ptr.dPtr), doFreeHost(false),
 		doFreeDevice(false), allocator(ptr.allocator), alloc(NULL), stream(ptr.stream),
+#ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
+#endif
+#ifdef _SYCL_ENABLED
+		isHostSYCL(false),
+#endif
 		accType(ptr.accType)
 	{}
 
+	AccPtr &operator=(const AccPtr &ptr)
+	{
+		if (this != &ptr)
+		{
+			freeIfSet();
+			size = ptr.size;
+			hPtr = ptr.hPtr;
+			dPtr = ptr.dPtr;
+			doFreeHost = false;
+			doFreeDevice = false;
+			allocator = ptr.allocator;
+			alloc = NULL;
+			stream = ptr.stream;
+#ifdef _CUDA_ENABLED
+			hostIsPinned = false;
+			hostAllocBytes = 0;
+#endif
+#ifdef _SYCL_ENABLED
+			isHostSYCL = false;
+#endif
+			accType = ptr.accType;
+		}
+		return *this;
+	}
+
 	AccPtr(const AccPtr<T> &ptr, size_t start_idx, size_t size):
-		size(size), hPtr(&ptr.hPtr[start_idx]), dPtr(&ptr.dPtr[start_idx]), doFreeHost(false),
+		size(size),
+		hPtr(ptr.hPtr != NULL ? &ptr.hPtr[start_idx] : NULL),
+		dPtr(ptr.dPtr != NULL ? &ptr.dPtr[start_idx] : NULL),
+		doFreeHost(false),
 		doFreeDevice(false), allocator(ptr.allocator), alloc(NULL), stream(ptr.stream),
+#ifdef _CUDA_ENABLED
+		hostIsPinned(false), hostAllocBytes(0),
+#endif
 		accType(ptr.accType)
 	{}
 
@@ -386,7 +464,10 @@ public:
 			if (alloc == NULL)
 				ACC_PTR_DEBUG_FATAL("markReadyEvent called on null allocation.\n");
 	#endif
-			alloc->markReadyEvent(stream);
+			if (allocator != NULL)
+				allocator->markReadyEvent(alloc, stream);
+			else
+				alloc->markReadyEvent(stream);
 		}
 #elif _HIP_ENABLED
 		if (accType == accHIP)
@@ -414,10 +495,9 @@ public:
 			if (doFreeDevice)
 				ACC_PTR_DEBUG_FATAL("Device double allocation.\n");
 	#endif
-				doFreeDevice = true;
-
-				alloc = allocator->alloc(size * sizeof(T));
+				alloc = allocator->allocCached(size * sizeof(T), stream);
 				dPtr = (T*) alloc->getPtr();
+				doFreeDevice = true;
 		}
 #elif _HIP_ENABLED
 		if (accType == accHIP)
@@ -472,7 +552,6 @@ public:
 		if (doFreeHost)
 			ACC_PTR_DEBUG_FATAL("Host double allocation.\n");
 #endif
-		doFreeHost = true;
 #ifdef _SYCL_ENABLED
 		if(accType == accSYCL)
 		{
@@ -493,11 +572,14 @@ public:
 				CRITICAL(RAMERR);
 			isHostSYCL = false;
 		}
+#elif defined(_CUDA_ENABLED)
+		_allocHostMem(size);
 #else
 		// TODO - alternatively, this could be aligned std::vector
 		if(posix_memalign((void **)&hPtr, MEM_ALIGN, sizeof(T) * size))
 			CRITICAL(RAMERR);
 #endif
+		doFreeHost = true;
 	}
 
 	/**
@@ -578,6 +660,10 @@ public:
 		freeHostIfSet();	
 	    setSize(newSize);
 	    setHostPtr(newArr);
+#ifdef _CUDA_ENABLED
+		hostIsPinned = false;
+		hostAllocBytes = 0;
+#endif
 #ifdef _SYCL_ENABLED
 		if(accType == accSYCL)
 			isHostSYCL = true;
@@ -629,7 +715,7 @@ public:
 			if (newSize > size)
 			{
 				size_t theRest = sizeof(T) * (newSize - size);
-				memset( newArr, 0x0, theRest);
+				memset( newArr + size, 0x0, theRest);
 			}
 		}
 		
@@ -648,6 +734,10 @@ public:
 		freeHostIfSet();
 	    setSize(newSize);
 	    setHostPtr(newArr);
+#ifdef _CUDA_ENABLED
+		hostIsPinned = false;
+		hostAllocBytes = 0;
+#endif
 #ifdef _SYCL_ENABLED
 		if(accType == accSYCL)
 			isHostSYCL = true;
@@ -1192,7 +1282,7 @@ public:
 #ifdef _CUDA_ENABLED
 		if (accType == accCUDA)
 		{
-			CudaShortcuts::cpyHostToDevice<T>(&value, &dPtr[idx], sizeof(T), stream);
+			CudaShortcuts::cpyHostToDevice<T>(&value, &dPtr[idx], 1, stream);
 			streamSync();
 		}
 		else
@@ -1304,9 +1394,14 @@ public:
 	#endif
 			doFreeDevice = false;
 
-			if (alloc->getReadyEvent() == 0)
-				alloc->markReadyEvent(stream);
-			alloc->doFreeWhenReady();
+			if (allocator != NULL)
+				allocator->deferFreeCached(alloc, stream, true);
+			else
+			{
+				if (alloc->getReadyEvent() == 0)
+					alloc->markReadyEvent(stream);
+				alloc->doFreeWhenReady();
+			}
 			alloc = NULL;
 
 //			DEBUG_HANDLE_ERROR(cudaFree(dPtr));
@@ -1361,6 +1456,19 @@ public:
 				stream->syclFree(hPtr);
 			else
 				free(hPtr);
+		}
+#elif defined(_CUDA_ENABLED)
+		{
+			if (hostIsPinned && allocator != NULL)
+			{
+				allocator->hostFreeWhenReady(hPtr, hostAllocBytes, stream);
+				hostIsPinned = false;
+				hostAllocBytes = 0;
+			}
+			else
+			{
+				free(hPtr);
+			}
 		}
 #else
 			free(hPtr);
@@ -1457,6 +1565,10 @@ public:
 	void setAllocator(AllocatorType *a)
 	{
 		freeDeviceIfSet();
+#ifdef _CUDA_ENABLED
+		if (hostIsPinned)
+			freeHostIfSet();
+#endif
 		allocator = a;
 	};
 

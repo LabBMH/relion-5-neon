@@ -62,7 +62,7 @@ void cb_viewctf(Fl_Widget* w, void* data);
 void cb_selectmic(Fl_Widget* w, void* data);
 
 // This class only puts scrollbars around the resizable canvas
-class manualpickerGuiWindow : public Fl_Window
+class manualpickerGuiWindow : public Fl_Double_Window
 {
 public:
 
@@ -85,7 +85,7 @@ public:
 	ObservationModel obsModel;
 
 	// Constructor with w x h size of the window and a title
-	manualpickerGuiWindow(int W, int H, const char* title=0): Fl_Window(W, H, title){}
+	manualpickerGuiWindow(int W, int H, const char* title=0): Fl_Double_Window(W, H, title){}
 
 	// Fill the window with all entries
 	int fill();

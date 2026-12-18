@@ -13,11 +13,13 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * This complete copyright notice must be included in any revised version of the
- * source code. Additional authorship citations may be added, but existing
+ * This complete copyright notice must be included in any revised version of
+ * the source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
+#include <memory>
 #include <src/autopicker.h>
+#include <src/topaz_daemon.h>
 #ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_autopicker.h>
 #elif _HIP_ENABLED
@@ -34,18 +36,18 @@ int main(int argc, char *argv[])
 
 		prm.initialise();
 
-#if defined _CUDA_ENABLED || defined _HIP_ENABLED
-		std::stringstream didSs;
 		if (prm.do_gpu)
-		{
-			didSs << "AP";
 			prm.deviceInitialise();
-		}
 
-		if (prm.do_gpu && !(prm.do_topaz_train || prm.do_topaz_extract))
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+		if (prm.do_gpu && !(prm.do_topaz_train || prm.do_topaz_extract || prm.do_LoG))
 		{
-			prm.gpuPicker = (void*) new AutoPickerAccGPU((AutoPicker*)&prm, didSs.str().c_str());
-			((AutoPickerAccGPU*)prm.gpuPicker)->run();
+			std::stringstream didSs;
+			didSs << "AP";
+			std::unique_ptr<AutoPickerAccGPU> gpu_picker(new AutoPickerAccGPU((AutoPicker*)&prm, didSs.str().c_str()));
+			prm.gpuPicker = (void*)gpu_picker.get();
+			gpu_picker->run();
+			prm.gpuPicker = NULL;
 		}
 		else
 #endif
@@ -64,6 +66,7 @@ int main(int argc, char *argv[])
 	}
 	catch (RelionError XE)
 	{
+		TopazDaemonClient::shutdownAll();
 		//prm.usage();
 		std::cerr << XE;
 
@@ -72,4 +75,3 @@ int main(int argc, char *argv[])
 
 	return RELION_EXIT_SUCCESS;
 }
-

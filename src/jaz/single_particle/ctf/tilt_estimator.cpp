@@ -44,7 +44,7 @@ using namespace gravis;
 
 
 TiltEstimator::TiltEstimator()
-	:	ready(false)
+	:	write_temp_files(true), ready(false)
 {}
 
 void TiltEstimator::read(IOParser &parser, int argc, char *argv[])
@@ -68,13 +68,15 @@ void TiltEstimator::read(IOParser &parser, int argc, char *argv[])
 void TiltEstimator::init(
 		int verb, int nr_omp_threads,
 		bool debug, bool diag, std::string outPath,
-		ReferenceMap* reference, ObservationModel* obsModel)
+		ReferenceMap* reference, ObservationModel* obsModel,
+		bool write_temp_files)
 {
 	this->verb = verb;
-	this->nr_omp_threads = nr_omp_threads;
+	this->nr_omp_threads = std::max(1, nr_omp_threads);
 
 	this->debug = debug;
 	this->diag = diag;
+	this->write_temp_files = write_temp_files;
 	this->outPath = outPath;
 
 	this->reference = reference;
@@ -83,7 +85,70 @@ void TiltEstimator::init(
 	angpix = obsModel->getPixelSizes();
 	obsModel->getBoxSizes(s, sh);
 
+	tl_xyAcc.resize(this->nr_omp_threads);
+	tl_wAcc.resize(this->nr_omp_threads);
+	tl_ctfImg.resize(this->nr_omp_threads);
+
+	const int ogc = obsModel->numberOfOpticsGroups();
+	if (!this->write_temp_files)
+	{
+		xyAcc_ram.resize(ogc);
+		wAcc_ram.resize(ogc);
+		groupUsed_ram.assign(ogc, 0);
+		for (int og = 0; og < ogc; og++)
+		{
+			xyAcc_ram[og] = Image<Complex>(sh[og], s[og]);
+			xyAcc_ram[og].data.initZeros();
+			wAcc_ram[og] = Image<RFLOAT>(sh[og], s[og]);
+			wAcc_ram[og].data.initZeros();
+		}
+	}
+	else
+	{
+		xyAcc_ram.clear();
+		wAcc_ram.clear();
+		groupUsed_ram.clear();
+	}
+
 	ready = true;
+}
+
+void TiltEstimator::getRamBuffers(int og, Complex*& xyPtr, RFLOAT*& wPtr, size_t& count)
+{
+	static_assert(sizeof(Complex) == 2 * sizeof(RFLOAT),
+	              "Complex must be two contiguous RFLOATs");
+	if (og < 0 || og >= static_cast<int>(xyAcc_ram.size()))
+	{
+		xyPtr = nullptr;
+		wPtr = nullptr;
+		count = 0;
+		return;
+	}
+	xyPtr = MULTIDIM_ARRAY(xyAcc_ram[og].data);
+	wPtr = MULTIDIM_ARRAY(wAcc_ram[og].data);
+	count = static_cast<size_t>(s[og]) * static_cast<size_t>(sh[og]);
+}
+
+void TiltEstimator::markRamGroupUsed(int og)
+{
+	if (og >= 0 && og < static_cast<int>(groupUsed_ram.size()))
+	{
+		groupUsed_ram[og] = 1;
+	}
+}
+
+void TiltEstimator::writeMicrographResults(
+		const MetaDataTable& mdt, int og,
+		const Image<Complex>& xyAccSum,
+		Image<RFLOAT>& wAccSum) const
+{
+	std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
+
+	std::stringstream sts;
+	sts << (og+1);
+
+	ComplexIO::write(xyAccSum(), outRoot + "_xyAcc_optics-group_" + sts.str(), ".mrc");
+	wAccSum.write(outRoot + "_wAcc_optics-group_" + sts.str() + ".mrc");
 }
 
 void TiltEstimator::processMicrograph(
@@ -110,55 +175,94 @@ void TiltEstimator::processMicrograph(
 			std::cerr << "TODO: check tilt estimation with CTF-premultiplied data!!" << std::endl;
 
 		const int pc = partIndices.size();
+		const int so = s[og];
+		const int sho = sh[og];
+		const size_t nPix = static_cast<size_t>(so) * static_cast<size_t>(sho);
+		const int nt = nr_omp_threads;
+		int actual_nt = 1;
 
-		std::vector<Image<Complex>> xyAcc(nr_omp_threads);
-		std::vector<Image<RFLOAT>> wAcc(nr_omp_threads);
-
-		for (int i = 0; i < nr_omp_threads; i++)
+		#pragma omp parallel num_threads(nt)
 		{
-			xyAcc[i] = Image<Complex>(sh[og],s[og]);
-			xyAcc[i].data.initZeros();
+#ifdef _OPENMP
+			#pragma omp single
+			{
+				actual_nt = omp_get_num_threads();
+			}
+			const int threadnum = omp_get_thread_num();
+#else
+			const int threadnum = 0;
+#endif
 
-			wAcc[i] = Image<RFLOAT>(sh[og],s[og]);
-			wAcc[i].data.initZeros();
+			if (tl_xyAcc[threadnum].data.ydim != so || tl_xyAcc[threadnum].data.xdim != sho)
+				tl_xyAcc[threadnum].data.resizeNoCp(1, 1, so, sho);
+			tl_xyAcc[threadnum].data.initZeros();
+
+			if (tl_wAcc[threadnum].data.ydim != so || tl_wAcc[threadnum].data.xdim != sho)
+				tl_wAcc[threadnum].data.resizeNoCp(1, 1, so, sho);
+			tl_wAcc[threadnum].data.initZeros();
+
+			#pragma omp for
+			for (long pp = 0; pp < pc; pp++)
+			{
+				const int p = partIndices[pp];
+
+				CTF ctf;
+				ctf.readByGroup(mdt, obsModel, p);
+
+				TiltHelper::updateTiltShift(
+					pred[p], obs[p], ctf, angpix[og],
+					tl_xyAcc[threadnum], tl_wAcc[threadnum], tl_ctfImg[threadnum], do_ctf_padding);
+			}
 		}
 
-		#pragma omp parallel for num_threads(nr_omp_threads)
-		for (long pp = 0; pp < pc; pp++)
+		if (!write_temp_files)
 		{
-			const int p = partIndices[pp];
+			// Accumulate deterministically in ascending thread order into RAM buffer
+			Complex* dstXy = MULTIDIM_ARRAY(xyAcc_ram[og].data);
+			RFLOAT*  dstW  = MULTIDIM_ARRAY(wAcc_ram[og].data);
 
-			CTF ctf;
-			ctf.readByGroup(mdt, obsModel, p);
-
-			int threadnum = omp_get_thread_num();
-
-			TiltHelper::updateTiltShift(
-				pred[p], obs[p], ctf, angpix[og],
-				xyAcc[threadnum], wAcc[threadnum], do_ctf_padding);
+			#pragma omp parallel for num_threads(nt)
+			for (size_t i = 0; i < nPix; i++)
+			{
+				Complex sxy = dstXy[i];
+				RFLOAT  sw  = dstW[i];
+				for (int t = 0; t < actual_nt; t++)
+				{
+					sxy += MULTIDIM_ARRAY(tl_xyAcc[t].data)[i];
+					sw  += MULTIDIM_ARRAY(tl_wAcc[t].data)[i];
+				}
+				dstXy[i] = sxy;
+				dstW[i]  = sw;
+			}
+			groupUsed_ram[og] = 1;
 		}
-
-		// Combine the accumulated weights from all threads for this subset,
-		// store weighted sums in xyAccSum and wAccSum
-
-		Image<Complex> xyAccSum(sh[og], s[og]);
-		Image<RFLOAT> wAccSum(sh[og], s[og]);
-
-		for (int threadnum = 0; threadnum < nr_omp_threads; threadnum++)
+		else
 		{
-			ImageOp::linearCombination(xyAccSum, xyAcc[threadnum], 1.0, 1.0, xyAccSum);
-			ImageOp::linearCombination(wAccSum, wAcc[threadnum], 1.0, 1.0, wAccSum);
+			// Combine the accumulated weights from all threads for this subset,
+			// store weighted sums in xyAccSum and wAccSum
+			Image<Complex> xyAccSum(sho, so);
+			Image<RFLOAT> wAccSum(sho, so);
+
+			Complex* dstXy = MULTIDIM_ARRAY(xyAccSum.data);
+			RFLOAT*  dstW  = MULTIDIM_ARRAY(wAccSum.data);
+
+			#pragma omp parallel for num_threads(nt)
+			for (size_t i = 0; i < nPix; i++)
+			{
+				Complex sxy(0.0, 0.0);
+				RFLOAT  sw = 0.0;
+				for (int t = 0; t < actual_nt; t++)
+				{
+					sxy += MULTIDIM_ARRAY(tl_xyAcc[t].data)[i];
+					sw  += MULTIDIM_ARRAY(tl_wAcc[t].data)[i];
+				}
+				dstXy[i] = sxy;
+				dstW[i]  = sw;
+			}
+
+			// Write out the intermediate results for this micrograph:
+			writeMicrographResults(mdt, og, xyAccSum, wAccSum);
 		}
-
-		// Write out the intermediate results for this micrograph:
-
-		std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
-
-		std::stringstream sts;
-		sts << (og+1);
-
-		ComplexIO::write(xyAccSum(), outRoot + "_xyAcc_optics-group_" + sts.str(), ".mrc");
-		wAccSum.write(outRoot+"_wAcc_optics-group_" + sts.str() + ".mrc");
 	}
 }
 
@@ -197,27 +301,39 @@ void TiltEstimator::parametricFit(
 		Image<Complex> xyAccSum(sh[og], s[og]);
 		Image<RFLOAT> wAccSum(sh[og], s[og]);
 
-		xyAccSum.data.initZeros();
-		wAccSum.data.initZeros();
-
-		for (long g = 0; g < gc; g++)
+		if (!write_temp_files)
 		{
-			std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdts[g], outPath);
-
-			if (   exists(outRoot+"_xyAcc_optics-group_"+ogstr+"_real.mrc")
-				&& exists(outRoot+"_xyAcc_optics-group_"+ogstr+"_imag.mrc")
-				&& exists(outRoot+ "_wAcc_optics-group_"+ogstr+".mrc"))
+			if (og < static_cast<int>(groupUsed_ram.size()) && groupUsed_ram[og])
 			{
-				Image<Complex> xyAcc;
-				Image<RFLOAT> wAcc;
-
-				wAcc.read(outRoot+"_wAcc_optics-group_"+ogstr+".mrc");
-				ComplexIO::read(xyAcc, outRoot+"_xyAcc_optics-group_"+ogstr, ".mrc");
-
-				xyAccSum() += xyAcc();
-				wAccSum()  +=  wAcc();
-
+				xyAccSum = xyAcc_ram[og];
+				wAccSum = wAcc_ram[og];
 				groupUsed[og] = true;
+			}
+		}
+		else
+		{
+			xyAccSum.data.initZeros();
+			wAccSum.data.initZeros();
+
+			for (long g = 0; g < gc; g++)
+			{
+				std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdts[g], outPath);
+
+				if (   exists(outRoot+"_xyAcc_optics-group_"+ogstr+"_real.mrc")
+					&& exists(outRoot+"_xyAcc_optics-group_"+ogstr+"_imag.mrc")
+					&& exists(outRoot+ "_wAcc_optics-group_"+ogstr+".mrc"))
+				{
+					Image<Complex> xyAcc;
+					Image<RFLOAT> wAcc;
+
+					wAcc.read(outRoot+"_wAcc_optics-group_"+ogstr+".mrc");
+					ComplexIO::read(xyAcc, outRoot+"_xyAcc_optics-group_"+ogstr, ".mrc");
+
+					xyAccSum() += xyAcc();
+					wAccSum()  +=  wAcc();
+
+					groupUsed[og] = true;
+				}
 			}
 		}
 
@@ -375,7 +491,10 @@ void TiltEstimator::parametricFit(
 
 		FileName fn_root = outPath + "asymmetric_aberrations_optics-group_"+ ogstr;
 		ColorHelper::writeSignedToEPS(fn_root, 2, imgs_for_eps, scales, labels);
-		fn_eps.push_back(fn_root+".eps");
+		#pragma omp critical
+		{
+			fn_eps.push_back(fn_root+".eps");
+		}
 
 	}
 }

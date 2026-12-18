@@ -38,7 +38,9 @@ ReferenceMap::ReferenceMap()
 	maskFn(""),
 	fscFn(""),
 	paddingFactor(2.0),
-	hasMask(false)
+	hasMask(false),
+	metadataLoaded(false),
+	projectorsLoaded(false)
 {
 }
 
@@ -55,6 +57,12 @@ void ReferenceMap::read(IOParser& parser, int argc, char* argv[])
 }
 
 void ReferenceMap::load(int verb, bool debug)
+{
+	loadMetadataAndFsc(verb, debug);
+	loadProjectors(verb, debug);
+}
+
+void ReferenceMap::loadMetadataAndFsc(int verb, bool debug)
 {
 	if (reconFn0 == "" || reconFn1 == "")
 	{
@@ -85,67 +93,23 @@ void ReferenceMap::load(int verb, bool debug)
 		}
 	}
 
-	Image<RFLOAT> maps[2], powSpec[2];
+	// Header-only read of reconFn0 to obtain s, sh, and angpix without loading full 3D volumes
+	Image<RFLOAT> hdr0;
+	hdr0.read(reconFn0, false);
 
-	if (debug) std::cout << "reading: " << reconFn0 << "\n";
-
-	maps[0].read(reconFn0);
-
-	if ( maps[0].data.xdim != maps[0].data.ydim
-	  || maps[0].data.ydim != maps[0].data.zdim)
+	if ( hdr0.data.xdim != hdr0.data.ydim
+	  || hdr0.data.ydim != hdr0.data.zdim)
 	{
 		REPORT_ERROR(reconFn0 + " is not cubical.\n");
 	}
 
-	if (debug) std::cout << "reading: " << reconFn1 << "\n";
-
-	maps[1].read(reconFn1);
-
-	if ( maps[1].data.xdim != maps[1].data.ydim
-	  || maps[1].data.ydim != maps[1].data.zdim)
-	{
-		REPORT_ERROR(reconFn1 + " is not cubical.\n");
-	}
-
-	if ( maps[0].data.xdim != maps[1].data.xdim
-	  || maps[0].data.ydim != maps[1].data.ydim
-	  || maps[0].data.zdim != maps[1].data.zdim)
-	{
-		REPORT_ERROR(reconFn0 + " and " + reconFn1 + " are of unequal size.\n");
-	}
-
 	if (angpix < 0)
 	{
-		angpix = maps[0].samplingRateX();
+		angpix = hdr0.samplingRateX();
 		std::cerr << "WARNING: You did not specify --angpix_ref. The pixel size in the image header of " << reconFn0 << ", " << angpix << " A/px, is used." << std::endl;
 	}
-	s = maps[0].data.ydim;
+	s = hdr0.data.ydim;
 	sh = s/2 + 1;
-
-	if (maskFn != "")
-	{
-		if (verb > 0) std::cout << " + Masking references ...\n";
-
-		Image<RFLOAT> maskedRef;
-
-		mask.read(maskFn);
-
-		ImageOp::multiply(mask, maps[0], maskedRef);
-		maps[0] = maskedRef;
-
-		ImageOp::multiply(mask, maps[1], maskedRef);
-		maps[1] = maskedRef;
-
-		hasMask = true;
-	}
-
-	if (verb > 0) std::cout << " + Transforming references ...\n";
-
-	projectors[0] = Projector(s, TRILINEAR, paddingFactor, 10, 2);
-	projectors[0].computeFourierTransformMap(maps[0].data, powSpec[0].data, maps[0].data.xdim);
-
-	projectors[1] = Projector(s, TRILINEAR, paddingFactor, 10, 2);
-	projectors[1].computeFourierTransformMap(maps[1].data, powSpec[1].data, maps[1].data.xdim);
 
 	if (fscFn != "")
 	{
@@ -183,6 +147,98 @@ void ReferenceMap::load(int verb, bool debug)
 			break;
 		}
 	}
+
+	metadataLoaded = true;
+}
+
+void ReferenceMap::loadProjectors(
+		int verb, bool debug,
+		int nr_threads,
+		bool do_gpu,
+		int gpu_dev,
+		size_t min_free_gpu_bytes)
+{
+	if (!metadataLoaded)
+	{
+		loadMetadataAndFsc(verb, debug);
+	}
+
+	if (nr_threads < 1) nr_threads = 1;
+
+	Image<RFLOAT> maps[2], powSpec[2];
+
+	if (debug) std::cout << "reading: " << reconFn0 << "\n";
+
+	maps[0].read(reconFn0);
+
+	if ( maps[0].data.xdim != maps[0].data.ydim
+	  || maps[0].data.ydim != maps[0].data.zdim)
+	{
+		REPORT_ERROR(reconFn0 + " is not cubical.\n");
+	}
+
+	if (debug) std::cout << "reading: " << reconFn1 << "\n";
+
+	maps[1].read(reconFn1);
+
+	if ( maps[1].data.xdim != maps[1].data.ydim
+	  || maps[1].data.ydim != maps[1].data.zdim)
+	{
+		REPORT_ERROR(reconFn1 + " is not cubical.\n");
+	}
+
+	if ( maps[0].data.xdim != maps[1].data.xdim
+	  || maps[0].data.ydim != maps[1].data.ydim
+	  || maps[0].data.zdim != maps[1].data.zdim)
+	{
+		REPORT_ERROR(reconFn0 + " and " + reconFn1 + " are of unequal size.\n");
+	}
+
+	if (maskFn != "")
+	{
+		if (verb > 0) std::cout << " + Masking references ...\n";
+
+		mask.read(maskFn);
+
+		if ( mask.data.xdim != maps[0].data.xdim
+		  || mask.data.ydim != maps[0].data.ydim
+		  || mask.data.zdim != maps[0].data.zdim)
+		{
+			REPORT_ERROR(maskFn + " and " + reconFn0 + " are of unequal size.\n");
+		}
+
+		// Multi-threaded in-place masking (avoids temporary full-volume copy)
+		const long int n_vox = NZYXSIZE(maps[0].data);
+		const RFLOAT *m_ptr = MULTIDIM_ARRAY(mask.data);
+		RFLOAT *p0 = MULTIDIM_ARRAY(maps[0].data);
+		RFLOAT *p1 = MULTIDIM_ARRAY(maps[1].data);
+
+		#pragma omp parallel for schedule(static) num_threads(nr_threads)
+		for (long int i = 0; i < n_vox; i++)
+		{
+			const RFLOAT mv = m_ptr[i];
+			p0[i] *= mv;
+			p1[i] *= mv;
+		}
+
+		hasMask = true;
+	}
+
+	if (verb > 0) std::cout << " + Transforming references ...\n";
+
+	projectors[0] = Projector(s, TRILINEAR, paddingFactor, 10, 2);
+	projectors[0].computeFourierTransformMap(
+		maps[0].data, powSpec[0].data, maps[0].data.xdim,
+		nr_threads, true, true, -1, NULL,
+		do_gpu, min_free_gpu_bytes, gpu_dev);
+
+	projectors[1] = Projector(s, TRILINEAR, paddingFactor, 10, 2);
+	projectors[1].computeFourierTransformMap(
+		maps[1].data, powSpec[1].data, maps[1].data.xdim,
+		nr_threads, true, true, -1, NULL,
+		do_gpu, min_free_gpu_bytes, gpu_dev);
+
+	projectorsLoaded = true;
 }
 
 Image<RFLOAT> ReferenceMap::getHollowWeight(
@@ -243,6 +299,34 @@ std::vector<Image<Complex>> ReferenceMap::predictAll(
 	}
 
 	return out;
+}
+
+void ReferenceMap::predictAllPair(
+		const MetaDataTable& mdt,
+		ObservationModel& obs,
+		HalfSet hs, int threads,
+		std::vector<Image<Complex>>& predNT,
+		std::vector<Image<Complex>>& predT,
+		bool applyMtf)
+{
+	const int pc = mdt.numberOfObjects();
+	predNT.resize(pc);
+	predT.resize(pc);
+
+	#pragma omp parallel for num_threads(threads)
+	for (int p = 0; p < pc; p++)
+	{
+		int randSubset;
+		mdt.getValue(EMDL_PARTICLE_RANDOM_SUBSET, randSubset, p);
+		randSubset -= 1;
+
+		const int pi = (hs == Own) ? randSubset : (1 - randSubset);
+
+		obs.predictObservationPair(
+			projectors[pi], mdt, p,
+			predNT[p](), predT[p](),
+			angpix, applyMtf);
+	}
 }
 
 Image<Complex> ReferenceMap::predict(

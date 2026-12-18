@@ -20,6 +20,7 @@
 #ifndef EXP_MODEL_H_
 #define EXP_MODEL_H_
 #include <fstream>
+#include <memory>
 #include "src/matrix2d.h"
 #include "src/image.h"
 #include "src/multidim_array.h"
@@ -260,6 +261,7 @@ public:
 
 	void clear()
 	{
+		resetLazyScratch();
 		groups.clear();
 		groups.reserve(MAX_NR_GROUPS);
 		particles.clear(); // reserve upon reading
@@ -378,19 +380,32 @@ public:
 	// in that case, stop copying, and keep reading particles from where they were...
 	void copyParticlesToScratch(int verb, bool do_copy = true, bool also_do_ctf_image = false, RFLOAT free_scratch_Gb = 10);
 
+	// Safe lazy on-demand NVMe scratch caching (2D single-particle stacks only; non-reusable filename)
+	bool enableLazyScratch(FileName _fn_scratch, RFLOAT free_space_Gb = 10, int verb = 0);
+	bool ensureParticleCachedOnScratch(long int part_id, FileName &fn_out);
+	bool isLazyScratchEnabled() const;
+
+	// Preread all particle images into RAM using sorted sequential MRC stack reads
+	void prereadImages(int verb = 0, int nr_reader_threads = 1);
+
     // Read from file
 	bool read(
 		FileName fn_in, FileName fn_tomo, FileName fn_motion,
 		bool do_ignore_particle_name = false,
 		bool do_ignore_group_name = false, bool do_preread_images = false,
 		bool need_tiltpsipriors_for_helical_refine = false,
-        bool set_offset_priors_to_offsets = false, int verb = 0);
+        bool set_offset_priors_to_offsets = false, int verb = 0,
+		int nr_preread_threads = 1);
 
 	// Write
 	void write(FileName fn_root, bool remove_offset_priors = false);
 
 
 private:
+
+	struct LazyScratchState;
+	std::shared_ptr<LazyScratchState> lazy_scratch;
+	void resetLazyScratch();
 
 	struct compareOpticsGroupsParticles
 	{

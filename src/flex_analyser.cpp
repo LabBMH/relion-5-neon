@@ -19,6 +19,9 @@
  ***************************************************************************/
 
 #include "flex_analyser.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 void FlexAnalyser::read(int argc, char **argv)
 {
@@ -117,12 +120,47 @@ void FlexAnalyser::initialise()
 		std::cout << " Normalisation weights for PCA columns are written to " << fn_weights << std::endl;
 		f_weights << "body rot tilt psi offset" << std::endl;
 		f_weights << std::scientific;
+		auto compute_diff_norm = [](const MultidimArray<RFLOAT> &a, const MultidimArray<RFLOAT> &b) -> double {
+			const long int nsz = (long int)MULTIDIM_SIZE(a);
+			const RFLOAT *ap = MULTIDIM_ARRAY(a);
+			const RFLOAT *bp = MULTIDIM_ARRAY(b);
+			double s2 = 0.0;
+			const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+				&& !omp_in_parallel()
+#endif
+				;
+			#pragma omp parallel for schedule(static) reduction(+:s2) if(use_omp)
+			for (long int n = 0; n < nsz; n++)
+			{
+				const double d = (double)ap[n] - (double)bp[n];
+				s2 += d * d;
+			}
+			return sqrt(s2);
+		};
+
 		for (int ibody = 0; ibody < model.nr_bodies; ibody++)
 		{
-			MultidimArray<RFLOAT> Mbody, Irefp;
-			Irefp = model.Iref[ibody] * model.masks_bodies[ibody];
+			MultidimArray<RFLOAT> Mbody, Irefp, Iref_masked;
+			{
+				Iref_masked.reshape(model.Iref[ibody]);
+				const long int nsz = (long int)MULTIDIM_SIZE(model.Iref[ibody]);
+				const RFLOAT *rp = MULTIDIM_ARRAY(model.Iref[ibody]);
+				const RFLOAT *mp = MULTIDIM_ARRAY(model.masks_bodies[ibody]);
+				RFLOAT *dp = MULTIDIM_ARRAY(Iref_masked);
+				const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int n = 0; n < nsz; n++)
+					dp[n] = rp[n] * mp[n];
+			}
 			// Place each body with its center-of-mass in the center of the box
-			selfTranslate(Irefp, -model.com_bodies[ibody], DONT_WRAP);
+			Irefp.reshape(Iref_masked);
+			translate(Iref_masked, Irefp, -model.com_bodies[ibody], DONT_WRAP);
+			Iref_masked.clear();
 
 			f_weights << ibody + 1;
 			Matrix2D<RFLOAT> Aresi,  Abody;
@@ -132,27 +170,27 @@ void FlexAnalyser::initialise()
 			Abody.resize(4,4);
 			MAT_ELEM(Abody, 3, 3) = 1.;
 			applyGeometry(Irefp, Mbody, Abody, IS_NOT_INV, DONT_WRAP);
-			Mbody -= Irefp;
-			norm_pca.push_back(sqrt(Mbody.sum2()));
-			f_weights << " " << sqrt(Mbody.sum2());
+			double nrm = compute_diff_norm(Mbody, Irefp);
+			norm_pca.push_back(nrm);
+			f_weights << " " << nrm;
 			// tilt
 			Euler_angles2matrix(0., 91., 0., Aresi);
 			Abody = (model.orient_bodies[ibody]).transpose() * A_rot90 * Aresi * model.orient_bodies[ibody];
 			Abody.resize(4,4);
 			MAT_ELEM(Abody, 3, 3) = 1.;
 			applyGeometry(Irefp, Mbody, Abody, IS_NOT_INV, DONT_WRAP);
-			Mbody -= Irefp;
-			norm_pca.push_back(sqrt(Mbody.sum2()));
-			f_weights << " " << sqrt(Mbody.sum2());
+			nrm = compute_diff_norm(Mbody, Irefp);
+			norm_pca.push_back(nrm);
+			f_weights << " " << nrm;
 			// psi
 			Euler_angles2matrix(0., 90., 1., Aresi);
 			Abody = (model.orient_bodies[ibody]).transpose() * A_rot90 * Aresi * model.orient_bodies[ibody];
 			Abody.resize(4,4);
 			MAT_ELEM(Abody, 3, 3) = 1.;
 			applyGeometry(Irefp, Mbody, Abody, IS_NOT_INV, DONT_WRAP);
-			Mbody -= Irefp;
-			norm_pca.push_back(sqrt(Mbody.sum2()));
-			f_weights << " " << sqrt(Mbody.sum2());
+			nrm = compute_diff_norm(Mbody, Irefp);
+			norm_pca.push_back(nrm);
+			f_weights << " " << nrm;
 			// translation x & y (considered the same)
 			Euler_angles2matrix(0., 90., 0., Aresi);
 			Abody = (model.orient_bodies[ibody]).transpose() * A_rot90 * Aresi * model.orient_bodies[ibody];
@@ -160,9 +198,9 @@ void FlexAnalyser::initialise()
 			MAT_ELEM(Abody, 0, 3) = 1.;
 			MAT_ELEM(Abody, 3, 3) = 1.;
 			applyGeometry(Irefp, Mbody, Abody, IS_NOT_INV, DONT_WRAP);
-			Mbody -= Irefp;
-			norm_pca.push_back(sqrt(Mbody.sum2()));
-			f_weights << " " << sqrt(Mbody.sum2()) << std::endl;
+			nrm = compute_diff_norm(Mbody, Irefp);
+			norm_pca.push_back(nrm);
+			f_weights << " " << nrm << std::endl;
 		}
 		f_weights.close();
 	}
@@ -391,7 +429,7 @@ void FlexAnalyser::make3DModelOneParticle(long int part_id, long int imgno, std:
 		// Because one direction is ill-defined, this may not be such a good idea?
 		// But anyway, this should bring it closer to truth than not doing anything at all...
 		Anew = Aori * Abody;
-		body_offset_3d = Anew.inv() * (-body_offset);
+		body_offset_3d = Anew.transpose() * (-body_offset);
 
 		if (do_PCA_orient)
 		{
@@ -419,8 +457,25 @@ void FlexAnalyser::make3DModelOneParticle(long int part_id, long int imgno, std:
 			applyGeometry(model.Iref[ibody], Mbody, Abody, IS_NOT_INV, DONT_WRAP);
 			applyGeometry(model.masks_bodies[ibody], Mmask, Abody, IS_NOT_INV, DONT_WRAP);
 
-			img() += Mbody;
-			sumw += Mmask;
+			// Note: model.Iref[ibody] was already premultiplied by masks_bodies[ibody] in setup3DModels()
+			{
+				const long int nsz = (long int)MULTIDIM_SIZE(img());
+				RFLOAT *ip = MULTIDIM_ARRAY(img());
+				RFLOAT *sp = MULTIDIM_ARRAY(sumw);
+				const RFLOAT *bp = MULTIDIM_ARRAY(Mbody);
+				const RFLOAT *mp = MULTIDIM_ARRAY(Mmask);
+				const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int n = 0; n < nsz; n++)
+				{
+					ip[n] += bp[n];
+					sp[n] += mp[n];
+				}
+			}
 		}
 
 	} // end for ibody
@@ -428,10 +483,21 @@ void FlexAnalyser::make3DModelOneParticle(long int part_id, long int imgno, std:
 	if (do_3dmodels)
 	{
 		// Divide the img by sumw to deal with overlapping bodies: just take average
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(img())
 		{
-			if (DIRECT_MULTIDIM_ELEM(sumw, n) > 1.)
-				DIRECT_MULTIDIM_ELEM(img(), n) /= DIRECT_MULTIDIM_ELEM(sumw, n);
+			const long int nsz = (long int)MULTIDIM_SIZE(img());
+			RFLOAT *ip = MULTIDIM_ARRAY(img());
+			const RFLOAT *sp = MULTIDIM_ARRAY(sumw);
+			const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+				&& !omp_in_parallel()
+#endif
+				;
+			#pragma omp parallel for schedule(static) if(use_omp)
+			for (long int n = 0; n < nsz; n++)
+			{
+				if (sp[n] > 1.)
+					ip[n] /= sp[n];
+			}
 		}
 		// Write the image to disk
 		FileName fn_img;
@@ -636,8 +702,24 @@ void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector
 				applyGeometry(model.Iref[ibody], Mbody, Abody, IS_NOT_INV, DONT_WRAP);
 				applyGeometry(model.masks_bodies[ibody], Mmask, Abody, IS_NOT_INV, DONT_WRAP);
 
-				img() += Mbody * Mmask;
-				sumw += Mmask;
+				{
+					const long int nsz = (long int)MULTIDIM_SIZE(img());
+					RFLOAT *ip = MULTIDIM_ARRAY(img());
+					RFLOAT *sp = MULTIDIM_ARRAY(sumw);
+					const RFLOAT *bp = MULTIDIM_ARRAY(Mbody);
+					const RFLOAT *mp = MULTIDIM_ARRAY(Mmask);
+					const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) if(use_omp)
+					for (long int n = 0; n < nsz; n++)
+					{
+						ip[n] += bp[n] * mp[n];
+						sp[n] += mp[n];
+					}
+				}
 
                 // Just for comvenience in output
                 RFLOAT rot, tilt, psi;
@@ -649,10 +731,21 @@ void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector
 			}
 
 			// Divide the img by sumw to deal with overlapping bodies: just take average
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(img())
 			{
-				if (DIRECT_MULTIDIM_ELEM(sumw, n) > 1.)
-					DIRECT_MULTIDIM_ELEM(img(), n) /= DIRECT_MULTIDIM_ELEM(sumw, n);
+				const long int nsz = (long int)MULTIDIM_SIZE(img());
+				RFLOAT *ip = MULTIDIM_ARRAY(img());
+				const RFLOAT *sp = MULTIDIM_ARRAY(sumw);
+				const bool use_omp = (nsz > 65536)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int n = 0; n < nsz; n++)
+				{
+					if (sp[n] > 1.)
+						ip[n] /= sp[n];
+				}
 			}
 
 			// Write the image to disk

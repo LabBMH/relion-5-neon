@@ -1338,7 +1338,7 @@ void cutZCentralPartOfSoftMask(
 {
 	int dim = mask.getDim();
 	int Zdim = ZSIZE(mask);
-	RFLOAT idz_s, idz_s_w, idz_e, idz_e_w, idz, val;
+	RFLOAT idz_s, idz_s_w, idz_e, idz_e_w;
 	if (dim != 3)
 		REPORT_ERROR("helix.cpp::cutZCentralPartOfSoftMask(): Input mask should have a dimension of 3!");
 	if (Zdim < 5)
@@ -1356,21 +1356,41 @@ void cutZCentralPartOfSoftMask(
 	//std::cout << "z_len, z_percentage, cosine_width = " << Zdim << ", " << z_percentage << ", " << cosine_width << std::endl;
 	//std::cout << "idz_s_w, idz_s, idz_e, idz_e_w = " << idz_s_w << ", " << idz_s << ", " << idz_e << ", " << idz_e_w << std::endl;
 	mask.setXmippOrigin();
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(mask)
+
+	const long int z0 = STARTINGZ(mask);
+	const long int z1 = FINISHINGZ(mask);
+	const long int slice_size = YXSIZE(mask);
+	const bool use_omp = (NZYXSIZE(mask) >= 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = z0; k <= z1; k++)
 	{
-		idz = ((RFLOAT)(k));
+		const RFLOAT idz = ((RFLOAT)(k));
 		if ( (idz > idz_s) && (idz < idz_e) )
-		{}
-		else if ( (idz < idz_s_w) || (idz > idz_e_w) )
-			A3D_ELEM(mask, k, i, j) = 0.;
+			continue;
+
+		RFLOAT *slice_ptr = &DIRECT_A3D_ELEM(mask, k - z0, 0, 0);
+		if ( (idz < idz_s_w) || (idz > idz_e_w) )
+		{
+			if (slice_size > 0)
+				memset(slice_ptr, 0, (size_t)slice_size * sizeof(RFLOAT));
+		}
 		else
 		{
-			val = 1.;
+			RFLOAT val = 1.;
 			if (idz < idz_s)
 				val = 0.5 + 0.5 * cos(PI * (idz_s - idz) / cosine_width);
 			else if (idz > idz_e)
 				val = 0.5 + 0.5 * cos(PI * (idz - idz_e) / cosine_width);
-			A3D_ELEM(mask, k, i, j) *= val;
+			if (val != 1.)
+			{
+				for (long int idx = 0; idx < slice_size; idx++)
+					slice_ptr[idx] *= val;
+			}
 		}
 	}
 	return;

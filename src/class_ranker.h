@@ -393,6 +393,7 @@ public:
 
     // Save some time by limiting calculations
 	int only_use_this_class;
+	int nr_threads;
 	bool do_skip_angular_errors, do_granularity_features, do_save_masks, do_save_mask_c;
 
 	bool do_ctf_correction, ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak;
@@ -405,7 +406,9 @@ public:
 
 public:
 
-	ClassRanker(): do_3d_class_ranking(false), nr_3d_projections(192), have_average_ctf(false) {}
+	struct FftWork2D;
+
+	ClassRanker(): do_3d_class_ranking(false), nr_3d_projections(192), nr_threads(-1), have_average_ctf(false) {}
 
 	/** Destructor
 	  *
@@ -433,7 +436,7 @@ private:
 	int getClassIndex(FileName &name);
 
 	MultidimArray<RFLOAT> getSubimages(MultidimArray<RFLOAT> &img, int boxsize = 16,
-			int nr_images = 25, MultidimArray<int> *mask = NULL);
+			int nr_images = 25, MultidimArray<int> *mask = NULL, FftWork2D *work = NULL);
 
 	moments calculateMoments(MultidimArray<RFLOAT> &img,
 			RFLOAT inner_radius, RFLOAT outer_radius, MultidimArray<int> *mask = NULL);
@@ -448,15 +451,15 @@ private:
 
 	RFLOAT getClassScoreFromJobScore(classFeatures &cf, RFLOAT minRes);
 
-	void makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, MultidimArray<RFLOAT> &lpf, MultidimArray<int> &p_mask, MultidimArray<int> &s_mask,
-				RFLOAT &scattered_signal, long &protein_area, long &solvent_area);
+	void makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> &lpf, MultidimArray<int> &p_mask, MultidimArray<int> &s_mask,
+				RFLOAT &scattered_signal, long &protein_area, long &solvent_area, RFLOAT local_circular_mask_radius);
 
 	void saveMasks(Image<RFLOAT> &img, MultidimArray<RFLOAT> &lpf, MultidimArray<int> &p_mask,
 			MultidimArray<int> &s_mask, classFeatures &cf);
 
 	void maskCircumference(MultidimArray<int> p_mask, RFLOAT &protein_C, classFeatures cf, bool do_save_mask_c);
 
-	void correctCtfUntilFirstPeak(MultidimArray<RFLOAT> &in, CTF ctf);
+	void correctCtfUntilFirstPeak(MultidimArray<RFLOAT> &in, CTF ctf, FftWork2D *work = NULL);
 
 	void localNormalisation(std::vector<classFeatures> &features_all_classes);
 
@@ -466,9 +469,9 @@ private:
 
 	void get3DProjectionDirections(std::vector<RFLOAT> &rots, std::vector<RFLOAT> &tilts);
 
-	MultidimArray<RFLOAT> project3DClass(int iclass, RFLOAT rot, RFLOAT tilt);
+	MultidimArray<RFLOAT> project3DClass(int iclass, RFLOAT rot, RFLOAT tilt, FftWork2D *work = NULL);
 
-	void calculateImageFeatures(MultidimArray<RFLOAT> input_image, classFeatures &features_this_class);
+	void calculateImageFeatures(MultidimArray<RFLOAT> input_image, classFeatures &features_this_class, FftWork2D *work = NULL);
 
 	void readFeatures();
 

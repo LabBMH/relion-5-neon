@@ -27,6 +27,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
 #include <src/time.h>
 #include "src/metadata_table.h"
 #include "src/image.h"
@@ -34,9 +37,15 @@
 #include <src/jaz/single_particle/obs_model.h>
 #include "src/jaz/tomography/tomogram_set.h"
 
+#ifdef _CUDA_ENABLED
+class CudaMotionCorrEngine;
+#endif
+
 class MotioncorrRunner
 {
 public:
+	MotioncorrRunner();
+	virtual ~MotioncorrRunner();
 
 	// I/O Parser
 	IOParser parser;
@@ -165,6 +174,33 @@ public:
 	std::string gpu_ids;
 	std::vector < std::vector < std::string > > allThreadIDs;
 
+	// Opt-in GPU acceleration for --use_own (strictly opt-in; never affects --use_motioncor2)
+	bool do_gpu_own;
+	bool gpu_flag_present;
+	int gpu_dev_id;
+	size_t min_free_gpu_bytes;
+	int mpi_rank;
+	int local_mpi_ranks;
+	int ranks_on_this_gpu;
+	int *shared_gpu_alloc_counter;
+	uint64_t last_movie_frame_bytes;
+
+	// Index mapping from fn_micrographs[imic] -> fn_ori_micrographs[ori_imic] and per-todo pre-exposure
+	std::vector<long int> ori_index_for_micrographs;
+	std::vector<RFLOAT> pre_exposure_todo;
+
+	struct MicMotionStats
+	{
+		long int ori_imic;
+		RFLOAT sum_total;
+		RFLOAT sum_early;
+		RFLOAT sum_late;
+	};
+	std::unordered_map<long int, MicMotionStats> cached_motion_stats;
+
+	static void computeMicMotionStats(const Micrograph &mic, RFLOAT dose_cutoff,
+	                                  RFLOAT &sum_total, RFLOAT &sum_early, RFLOAT &sum_late);
+
 	// Read command line arguments
 	void read(int argc, char **argv, int rank = 0);
 
@@ -172,7 +208,7 @@ public:
 	void usage();
 
 	// Initialise some stuff after reading
-	void initialise();
+	virtual void initialise();
 
 	void prepareGainReference(bool write_gain);
 
@@ -209,11 +245,47 @@ public:
 	// Check if fn_defect is Serial EM's defect file
 	static bool detectSerialEMDefectText(FileName fn_defect);
 
+protected:
+	void initialiseCommonPreScan(std::vector<FileName> &fn_mic_given_all,
+	                             std::vector<int> &optics_group_given_all,
+	                             std::vector<RFLOAT> &pre_exp_given_all);
+	void buildWorkListsFromFlags(const std::vector<FileName> &fn_mic_given_all,
+	                             const std::vector<int> &optics_group_given_all,
+	                             const std::vector<RFLOAT> &pre_exp_given_all,
+	                             const std::vector<uint8_t> &flags);
+	void initialiseResolveOwnGpu();
+	void printInitialiseSummary();
+	bool executeOwnMotionCorrectionWithPrefetch(const FileName &fn_mic, Micrograph &mic,
+	                                            void *prefetched_payload = NULL);
+	void releaseGpuEngine();
+
 private:
+	struct GainDefectCache
+	{
+		bool valid = false;
+		std::string fn_gain;
+		std::string fn_defect;
+		int nx = 0, ny = 0;
+		bool is_eer = false;
+		int eer_upsampling = -1;
+		Image<float> Igain;
+		MultidimArray<bool> bBad_static;
+		std::vector<unsigned char> static_bad_u8;
+		bool has_static_bad = false;
+	};
+	GainDefectCache gain_defect_cache_;
+
+#ifdef _CUDA_ENABLED
+	std::unique_ptr<CudaMotionCorrEngine> gpu_engine_;
+#endif
+	bool gpu_fallback_warned_;
+
+	void ensureGainDefectCache(int nx, int ny, bool isEER, void *eer_renderer_ptr, const FileName &fn_mic);
+
 	// shiftx, shifty is relative to the (real space) image size
 	void shiftNonSquareImageInFourierTransform(MultidimArray<fComplex> &frame, RFLOAT shiftx, RFLOAT shifty);
 
-	bool alignPatch(std::vector<MultidimArray<fComplex> > &Fframes, const int pnx, const int pny, const RFLOAT scaled_B, std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts, std::ostream &logfile);
+	bool alignPatch(std::vector<MultidimArray<fComplex> > &Fframes, const int pnx, const int pny, const RFLOAT scaled_B, std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts, std::ostream &logfile, int omp_threads = -1);
 
 	void binNonSquareImage(Image<float> &Iwork, RFLOAT bin_factor);
 
@@ -228,6 +300,11 @@ private:
 	void realSpaceInterpolation_withoutsum(std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes, MotionModel *model, std::ostream &logfile);
 
 	void realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes, ThirdOrderPolynomialModel &model, std::ostream &logfile);
+
+	void realSpaceInterpolationIntoSum(Image<float> &Isum, Image<float> *Ieven, Image<float> *Iodd,
+	                                   const std::vector<const float*> &frame_ptrs, int f0,
+	                                   int nx, int ny, MotionModel *model, bool is_noDW,
+	                                   std::ostream *logfile);
 
 	void interpolateShifts(std::vector<int> &group_start, std::vector<int> &group_size,
 	                       std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,

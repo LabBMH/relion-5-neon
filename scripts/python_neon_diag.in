@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+#
+# RELION-5 Neon: Unified diagnostics and curation CLI launcher (`relion_neon_diag`).
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+set -e
+
+print_error() {
+    echo "
+---------------------------------- PYTHON ERROR ---------------------------------
+   Has RELION been provided a Python interpreter with the correct environment?
+   The interpreter can be passed to RELION either during CMake configuration by
+     using the CMake flag -DPYTHON_EXE_PATH=<path/to/python/interpreter>.
+---------------------------------------------------------------------------------
+
+  Using python executable: $1
+  ${2:+Details: $2}
+" >&2
+}
+
+# Resolve Python executable configured by CMake, falling back to PATH
+python_executable="@PYTHON_EXE_PATH@"
+if [ ! -x "$python_executable" ]; then
+    python_executable="$(command -v python || command -v python3 || true)"
+    if [ -z "$python_executable" ] || [ ! -x "$python_executable" ]; then
+        print_error "${python_executable:-<not found>}" "No executable python found."
+        exit 1
+    fi
+fi
+
+# Always run headless for report plots on clusters and batch nodes
+export MPLBACKEND=Agg
+
+# Prefer installed package directory, falling back to build-time source tree
+script_path="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    script_path="$(readlink -f "$script_path" 2>/dev/null || echo "$script_path")"
+fi
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+installed_tools_dir="${script_dir}/../share/relion/neon_tools"
+source_tools_dir="@NEON_DIAG_SOURCE_DIR@"
+
+neon_tools_dir=""
+if [ -f "${installed_tools_dir}/neon_diag/__main__.py" ]; then
+    neon_tools_dir="${installed_tools_dir}"
+elif [ -n "${source_tools_dir}" ] && [ -f "${source_tools_dir}/neon_diag/__main__.py" ]; then
+    neon_tools_dir="${source_tools_dir}"
+elif [ -n "${source_tools_dir}" ] && [ -f "${source_tools_dir}/__main__.py" ] && [ "$(basename "${source_tools_dir}")" = "neon_diag" ]; then
+    neon_tools_dir="$(dirname "${source_tools_dir}")"
+else
+    print_error "$python_executable" "Could not locate neon_diag package in '${installed_tools_dir}' or '${source_tools_dir}'."
+    exit 1
+fi
+
+export PYTHONPATH="${neon_tools_dir}${PYTHONPATH:+:$PYTHONPATH}"
+
+exec "$python_executable" -m neon_diag "$@"

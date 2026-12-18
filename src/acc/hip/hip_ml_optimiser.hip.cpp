@@ -7,6 +7,7 @@
 #include <time.h>
 #include <math.h>
 #include <ctime>
+#include <algorithm>
 #include <vector>
 #include <iostream>
 #include "src/ml_optimiser.h"
@@ -98,12 +99,14 @@ void MlDeviceBundle::setupFixedSizedObjects()
 		HANDLE_ERROR(hipSetDevice(device_id));
 
 	//Can we pre-generate projector plan and corresponding euler matrices for all particles
-	if (baseMLO->do_skip_align || baseMLO->do_skip_rotate || baseMLO->do_auto_refine || baseMLO->mymodel.orientational_prior_mode != NOPRIOR || baseMLO->mydata.is_tomo)
+	if (baseMLO->do_skip_align || baseMLO->do_skip_rotate || baseMLO->do_auto_refine || baseMLO->mymodel.orientational_prior_mode != NOPRIOR || baseMLO->mydata.is_tomo || baseMLO->mymodel.nr_bodies > 1)
 		generateProjectionPlanOnTheFly = true;
 	else
 		generateProjectionPlanOnTheFly = false;
 
-	unsigned nr_proj = baseMLO->mymodel.PPref.size();
+	unsigned nr_proj = (baseMLO->mymodel.nr_bodies > 1)
+			? std::min((unsigned)baseMLO->mymodel.nr_bodies, (unsigned)baseMLO->mymodel.PPref.size())
+			: (unsigned)baseMLO->mymodel.PPref.size();
 	unsigned nr_bproj = baseMLO->wsum_model.BPref.size();
 
 	projectors.resize(nr_proj);

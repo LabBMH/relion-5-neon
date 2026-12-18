@@ -53,10 +53,14 @@ public:
 
 	// Tabs
 	Fl_Tabs *tabs;
-	Fl_Group *tab1, *tab2, *tab3, *tab4, *tab5, *tab6, *tab7, *runtab;
+	Fl_Group *tab1, *tab2, *tab3, *tab4, *tab5, *tab6, *tab7, *tab8, *runtab;
 
 	// Groups
 	Fl_Group *group0, *group1, *group2, *group3, *group4, *group5, *group6, *group7, *group8, *group9, *queue_group;
+	std::vector<Fl_Group*> sub_groups;
+
+	Fl_Group *makeSubGroup();
+	void rescaleLayout(int gx, int gy, int gw, int gh, double scale);
 
 public:
 	// Constructor with x, y, w, h and a title

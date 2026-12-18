@@ -97,6 +97,16 @@ public:
     /** vector with the X,Y(,Z)-translations (as of v3.1 in Angstroms!) */
     std::vector<RFLOAT> translations_x, translations_y, translations_z;
 
+    /** Precomputed unit direction vectors, 64-dir AABB blocks & ipix->idir map for fast prior selection */
+    struct DirVec3 { RFLOAT x, y, z; };
+    struct DirBBox { RFLOAT x0, x1, y0, y1, z0, z1; };
+    static constexpr size_t DIR_BBOX_BLOCK = 64;
+    std::vector<DirVec3> cached_dir_vecs;
+    std::vector<DirBBox> cached_dir_bbox;
+    std::vector<int> cached_ipix_to_idir;
+    bool dir_cache_valid;
+    void rebuildDirectionCache();
+
 
 public:
 
@@ -114,7 +124,8 @@ public:
 		limit_tilt(0),
 		healpix_order(0),
 		pgOrder(0),
-		pgOrderRelaxSym(0)
+		pgOrderRelaxSym(0),
+		dir_cache_valid(false)
     {}
 
     // Destructor

@@ -37,6 +37,7 @@ int main(int argc, char *argv[])
 	try
 	{
 		prm.read(argc, argv);
+		relion_neon::applyRelionNeonDisplayInit(argv[0]);
 
 		if (prm.do_gui)
 		{

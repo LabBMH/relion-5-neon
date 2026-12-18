@@ -25,6 +25,62 @@
  */
 
 #include "src/backprojector.h"
+#include "src/blush_daemon.h"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#ifdef _CUDA_ENABLED
+#include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/cuda/vdam_gpu_mstep.h"
+#endif
+
+namespace
+{
+typedef uint64_t __attribute__((may_alias)) aliased_u64;
+typedef uint32_t __attribute__((may_alias)) aliased_u32;
+
+inline void atomicAddRfloat(double *addr, double val)
+{
+	if (val == 0.0) return;
+	aliased_u64 *uaddr = reinterpret_cast<aliased_u64 *>(addr);
+	uint64_t expected = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
+	for (;;)
+	{
+		double cur;
+		std::memcpy(&cur, &expected, sizeof(double));
+		double next = cur + val;
+		uint64_t desired;
+		std::memcpy(&desired, &next, sizeof(double));
+		if (__atomic_compare_exchange_n(uaddr, &expected, desired,
+		                                true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return;
+	}
+}
+
+inline void atomicAddRfloat(float *addr, float val)
+{
+	if (val == 0.0f) return;
+	aliased_u32 *uaddr = reinterpret_cast<aliased_u32 *>(addr);
+	uint32_t expected = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
+	for (;;)
+	{
+		float cur;
+		std::memcpy(&cur, &expected, sizeof(float));
+		float next = cur + val;
+		uint32_t desired;
+		std::memcpy(&desired, &next, sizeof(float));
+		if (__atomic_compare_exchange_n(uaddr, &expected, desired,
+		                                true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return;
+	}
+}
+
+inline void atomicAddComplex(Complex &dst, const Complex &val)
+{
+	atomicAddRfloat(&dst.real, val.real);
+	atomicAddRfloat(&dst.imag, val.imag);
+}
+} // anonymous namespace
 
 #ifdef TIMING
 	#define RCTIC(timer,label) (timer.tic(label))
@@ -40,7 +96,10 @@ void BackProjector::initialiseDataAndWeight(int current_size)
 {
 
 	initialiseData(current_size);
-	weight.resize(data);
+	weight.resizeNoCp(data.ndim, data.zdim, data.ydim, data.xdim);
+	weight.xinit = data.xinit;
+	weight.yinit = data.yinit;
+	weight.zinit = data.zinit;
 
 }
 
@@ -56,7 +115,8 @@ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
   	                              const Matrix2D<RFLOAT> &A,
                                       const MultidimArray<RFLOAT> *Mweight,
                                       RFLOAT r_ewald_sphere, bool is_positive_curvature,
-                                      Matrix2D<RFLOAT>* magMatrix)
+                                      Matrix2D<RFLOAT>* magMatrix,
+                                      bool thread_safe)
 {
 	RFLOAT m00, m10, m01, m11;
 
@@ -284,24 +344,46 @@ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
 					my_val = conj(my_val);
 				}
 
-				// Store slice in 3D weighted sum
-				DIRECT_A3D_ELEM(data, z0, y0, x0) += dd000 * my_val;
-				DIRECT_A3D_ELEM(data, z0, y0, x1) += dd001 * my_val;
-				DIRECT_A3D_ELEM(data, z0, y1, x0) += dd010 * my_val;
-				DIRECT_A3D_ELEM(data, z0, y1, x1) += dd011 * my_val;
-				DIRECT_A3D_ELEM(data, z1, y0, x0) += dd100 * my_val;
-				DIRECT_A3D_ELEM(data, z1, y0, x1) += dd101 * my_val;
-				DIRECT_A3D_ELEM(data, z1, y1, x0) += dd110 * my_val;
-				DIRECT_A3D_ELEM(data, z1, y1, x1) += dd111 * my_val;
-				// Store corresponding weights
-				DIRECT_A3D_ELEM(weight, z0, y0, x0) += dd000 * my_weight;
-				DIRECT_A3D_ELEM(weight, z0, y0, x1) += dd001 * my_weight;
-				DIRECT_A3D_ELEM(weight, z0, y1, x0) += dd010 * my_weight;
-				DIRECT_A3D_ELEM(weight, z0, y1, x1) += dd011 * my_weight;
-				DIRECT_A3D_ELEM(weight, z1, y0, x0) += dd100 * my_weight;
-				DIRECT_A3D_ELEM(weight, z1, y0, x1) += dd101 * my_weight;
-				DIRECT_A3D_ELEM(weight, z1, y1, x0) += dd110 * my_weight;
-				DIRECT_A3D_ELEM(weight, z1, y1, x1) += dd111 * my_weight;
+				if (thread_safe)
+				{
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y0, x0), dd000 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y0, x1), dd001 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y1, x0), dd010 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y1, x1), dd011 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y0, x0), dd100 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y0, x1), dd101 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y1, x0), dd110 * my_val);
+					atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y1, x1), dd111 * my_val);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y0, x0), dd000 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y0, x1), dd001 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y1, x0), dd010 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y1, x1), dd011 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y0, x0), dd100 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y0, x1), dd101 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y1, x0), dd110 * my_weight);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y1, x1), dd111 * my_weight);
+				}
+				else
+				{
+					// Store slice in 3D weighted sum
+					DIRECT_A3D_ELEM(data, z0, y0, x0) += dd000 * my_val;
+					DIRECT_A3D_ELEM(data, z0, y0, x1) += dd001 * my_val;
+					DIRECT_A3D_ELEM(data, z0, y1, x0) += dd010 * my_val;
+					DIRECT_A3D_ELEM(data, z0, y1, x1) += dd011 * my_val;
+					DIRECT_A3D_ELEM(data, z1, y0, x0) += dd100 * my_val;
+					DIRECT_A3D_ELEM(data, z1, y0, x1) += dd101 * my_val;
+					DIRECT_A3D_ELEM(data, z1, y1, x0) += dd110 * my_val;
+					DIRECT_A3D_ELEM(data, z1, y1, x1) += dd111 * my_val;
+					// Store corresponding weights
+					DIRECT_A3D_ELEM(weight, z0, y0, x0) += dd000 * my_weight;
+					DIRECT_A3D_ELEM(weight, z0, y0, x1) += dd001 * my_weight;
+					DIRECT_A3D_ELEM(weight, z0, y1, x0) += dd010 * my_weight;
+					DIRECT_A3D_ELEM(weight, z0, y1, x1) += dd011 * my_weight;
+					DIRECT_A3D_ELEM(weight, z1, y0, x0) += dd100 * my_weight;
+					DIRECT_A3D_ELEM(weight, z1, y0, x1) += dd101 * my_weight;
+					DIRECT_A3D_ELEM(weight, z1, y1, x0) += dd110 * my_weight;
+					DIRECT_A3D_ELEM(weight, z1, y1, x1) += dd111 * my_weight;
+				}
 
 			} // endif TRILINEAR
 			else if (interpolator == NEAREST_NEIGHBOUR )
@@ -336,14 +418,15 @@ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
 					continue;
 				}
 
-				if (is_neg_x)
+				const Complex add_val = is_neg_x ? conj(my_val) : my_val;
+				if (thread_safe)
 				{
-					DIRECT_A3D_ELEM(data, zr, yr, xr) += conj(my_val);
-					DIRECT_A3D_ELEM(weight, zr, yr, xr) += my_weight;
+					atomicAddComplex(DIRECT_A3D_ELEM(data, zr, yr, xr), add_val);
+					atomicAddRfloat(&DIRECT_A3D_ELEM(weight, zr, yr, xr), my_weight);
 				}
 				else
 				{
-					DIRECT_A3D_ELEM(data, zr, yr, xr) += my_val;
+					DIRECT_A3D_ELEM(data, zr, yr, xr) += add_val;
 					DIRECT_A3D_ELEM(weight, zr, yr, xr) += my_weight;
 				}
 			} // endif NEAREST_NEIGHBOUR
@@ -357,7 +440,8 @@ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
 
 void BackProjector::backproject1Dto2D(const MultidimArray<Complex > &f1d,
                                       const Matrix2D<RFLOAT> &A,
-                                      const MultidimArray<RFLOAT> *Mweight)
+                                      const MultidimArray<RFLOAT> *Mweight,
+                                      bool thread_safe)
 {
 	Matrix2D<RFLOAT> Ainv = A.inv();
 	Ainv *= (RFLOAT)padding_factor;  // take scaling into account directly
@@ -432,17 +516,31 @@ void BackProjector::backproject1Dto2D(const MultidimArray<Complex > &f1d,
 				my_val = conj(my_val);
 			}
 
-			// Store slice in 3D weighted sum
-			DIRECT_A2D_ELEM(data, y0, x0) += dd00 * my_val;
-			DIRECT_A2D_ELEM(data, y0, x1) += dd01 * my_val;
-			DIRECT_A2D_ELEM(data, y1, x0) += dd10 * my_val;
-			DIRECT_A2D_ELEM(data, y1, x1) += dd11 * my_val;
+			if (thread_safe)
+			{
+				atomicAddComplex(DIRECT_A2D_ELEM(data, y0, x0), dd00 * my_val);
+				atomicAddComplex(DIRECT_A2D_ELEM(data, y0, x1), dd01 * my_val);
+				atomicAddComplex(DIRECT_A2D_ELEM(data, y1, x0), dd10 * my_val);
+				atomicAddComplex(DIRECT_A2D_ELEM(data, y1, x1), dd11 * my_val);
+				atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y0, x0), dd00 * my_weight);
+				atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y0, x1), dd01 * my_weight);
+				atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y1, x0), dd10 * my_weight);
+				atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y1, x1), dd11 * my_weight);
+			}
+			else
+			{
+				// Store slice in 3D weighted sum
+				DIRECT_A2D_ELEM(data, y0, x0) += dd00 * my_val;
+				DIRECT_A2D_ELEM(data, y0, x1) += dd01 * my_val;
+				DIRECT_A2D_ELEM(data, y1, x0) += dd10 * my_val;
+				DIRECT_A2D_ELEM(data, y1, x1) += dd11 * my_val;
 
-			// Store corresponding weights
-			DIRECT_A2D_ELEM(weight, y0, x0) += dd00 * my_weight;
-			DIRECT_A2D_ELEM(weight, y0, x1) += dd01 * my_weight;
-			DIRECT_A2D_ELEM(weight, y1, x0) += dd10 * my_weight;
-			DIRECT_A2D_ELEM(weight, y1, x1) += dd11 * my_weight;
+				// Store corresponding weights
+				DIRECT_A2D_ELEM(weight, y0, x0) += dd00 * my_weight;
+				DIRECT_A2D_ELEM(weight, y0, x1) += dd01 * my_weight;
+				DIRECT_A2D_ELEM(weight, y1, x0) += dd10 * my_weight;
+				DIRECT_A2D_ELEM(weight, y1, x1) += dd11 * my_weight;
+			}
 
 		} // endif TRILINEAR
 		else if (interpolator == NEAREST_NEIGHBOUR )
@@ -452,13 +550,29 @@ void BackProjector::backproject1Dto2D(const MultidimArray<Complex > &f1d,
 
 			if (x0 < 0)
 			{
-				A2D_ELEM(data, -y0, -x0) += conj(my_val);
-				A2D_ELEM(weight, -y0, -x0) += my_weight;
+				if (thread_safe)
+				{
+					atomicAddComplex(A2D_ELEM(data, -y0, -x0), conj(my_val));
+					atomicAddRfloat(&A2D_ELEM(weight, -y0, -x0), my_weight);
+				}
+				else
+				{
+					A2D_ELEM(data, -y0, -x0) += conj(my_val);
+					A2D_ELEM(weight, -y0, -x0) += my_weight;
+				}
 			}
 			else
 			{
-				A2D_ELEM(data, y0, x0) += my_val;
-				A2D_ELEM(weight, y0, x0) += my_weight;
+				if (thread_safe)
+				{
+					atomicAddComplex(A2D_ELEM(data, y0, x0), my_val);
+					atomicAddRfloat(&A2D_ELEM(weight, y0, x0), my_weight);
+				}
+				else
+				{
+					A2D_ELEM(data, y0, x0) += my_val;
+					A2D_ELEM(weight, y0, x0) += my_weight;
+				}
 			}
 		} // endif NEAREST_NEIGHBOUR
 		else
@@ -471,7 +585,8 @@ void BackProjector::backproject1Dto2D(const MultidimArray<Complex > &f1d,
 void BackProjector::backrotate2D(const MultidimArray<Complex > &f2d,
                                  const Matrix2D<RFLOAT> &A,
                                  const MultidimArray<RFLOAT> *Mweight,
-                                 Matrix2D<RFLOAT>* magMatrix)
+                                 Matrix2D<RFLOAT>* magMatrix,
+                                 bool thread_safe)
 {
 	Matrix2D<RFLOAT> Ainv = A.inv();
 	Ainv *= (RFLOAT)padding_factor;  // take scaling into account directly
@@ -630,17 +745,31 @@ void BackProjector::backrotate2D(const MultidimArray<Complex > &f2d,
 					my_val = conj(my_val);
 				}
 
-				// Store slice in 3D weighted sum
-				DIRECT_A2D_ELEM(data, y0, x0) += dd00 * my_val;
-				DIRECT_A2D_ELEM(data, y0, x1) += dd01 * my_val;
-				DIRECT_A2D_ELEM(data, y1, x0) += dd10 * my_val;
-				DIRECT_A2D_ELEM(data, y1, x1) += dd11 * my_val;
+				if (thread_safe)
+				{
+					atomicAddComplex(DIRECT_A2D_ELEM(data, y0, x0), dd00 * my_val);
+					atomicAddComplex(DIRECT_A2D_ELEM(data, y0, x1), dd01 * my_val);
+					atomicAddComplex(DIRECT_A2D_ELEM(data, y1, x0), dd10 * my_val);
+					atomicAddComplex(DIRECT_A2D_ELEM(data, y1, x1), dd11 * my_val);
+					atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y0, x0), dd00 * my_weight);
+					atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y0, x1), dd01 * my_weight);
+					atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y1, x0), dd10 * my_weight);
+					atomicAddRfloat(&DIRECT_A2D_ELEM(weight, y1, x1), dd11 * my_weight);
+				}
+				else
+				{
+					// Store slice in 3D weighted sum
+					DIRECT_A2D_ELEM(data, y0, x0) += dd00 * my_val;
+					DIRECT_A2D_ELEM(data, y0, x1) += dd01 * my_val;
+					DIRECT_A2D_ELEM(data, y1, x0) += dd10 * my_val;
+					DIRECT_A2D_ELEM(data, y1, x1) += dd11 * my_val;
 
-				// Store corresponding weights
-				DIRECT_A2D_ELEM(weight, y0, x0) += dd00 * my_weight;
-				DIRECT_A2D_ELEM(weight, y0, x1) += dd01 * my_weight;
-				DIRECT_A2D_ELEM(weight, y1, x0) += dd10 * my_weight;
-				DIRECT_A2D_ELEM(weight, y1, x1) += dd11 * my_weight;
+					// Store corresponding weights
+					DIRECT_A2D_ELEM(weight, y0, x0) += dd00 * my_weight;
+					DIRECT_A2D_ELEM(weight, y0, x1) += dd01 * my_weight;
+					DIRECT_A2D_ELEM(weight, y1, x0) += dd10 * my_weight;
+					DIRECT_A2D_ELEM(weight, y1, x1) += dd11 * my_weight;
+				}
 
 			} // endif TRILINEAR
 			else if (interpolator == NEAREST_NEIGHBOUR )
@@ -650,13 +779,29 @@ void BackProjector::backrotate2D(const MultidimArray<Complex > &f2d,
 
 				if (x0 < 0)
 				{
-					A2D_ELEM(data, -y0, -x0) += conj(my_val);
-					A2D_ELEM(weight, -y0, -x0) += my_weight;
+					if (thread_safe)
+					{
+						atomicAddComplex(A2D_ELEM(data, -y0, -x0), conj(my_val));
+						atomicAddRfloat(&A2D_ELEM(weight, -y0, -x0), my_weight);
+					}
+					else
+					{
+						A2D_ELEM(data, -y0, -x0) += conj(my_val);
+						A2D_ELEM(weight, -y0, -x0) += my_weight;
+					}
 				}
 				else
 				{
-					A2D_ELEM(data, y0, x0) += my_val;
-					A2D_ELEM(weight, y0, x0) += my_weight;
+					if (thread_safe)
+					{
+						atomicAddComplex(A2D_ELEM(data, y0, x0), my_val);
+						atomicAddRfloat(&A2D_ELEM(weight, y0, x0), my_weight);
+					}
+					else
+					{
+						A2D_ELEM(data, y0, x0) += my_val;
+						A2D_ELEM(weight, y0, x0) += my_weight;
+					}
 				}
 			} // endif NEAREST_NEIGHBOUR
 			else
@@ -669,7 +814,8 @@ void BackProjector::backrotate2D(const MultidimArray<Complex > &f2d,
 
 void BackProjector::backrotate3D(const MultidimArray<Complex > &f3d,
                                  const Matrix2D<RFLOAT> &A,
-                                 const MultidimArray<RFLOAT> *Mweight)
+                                 const MultidimArray<RFLOAT> *Mweight,
+                                 bool thread_safe)
 {
 	// f3d should already be in the right size (ori_size,orihalfdim)
 	// AND the points outside max_r should already be zero.
@@ -805,25 +951,47 @@ void BackProjector::backrotate3D(const MultidimArray<Complex > &f3d,
 						my_val = conj(my_val);
 					}
 
-					// Store slice in 3D weighted sum
-					DIRECT_A3D_ELEM(data, z0, y0, x0) += dd000 * my_val;
-					DIRECT_A3D_ELEM(data, z0, y0, x1) += dd001 * my_val;
-					DIRECT_A3D_ELEM(data, z0, y1, x0) += dd010 * my_val;
-					DIRECT_A3D_ELEM(data, z0, y1, x1) += dd011 * my_val;
-					DIRECT_A3D_ELEM(data, z1, y0, x0) += dd100 * my_val;
-					DIRECT_A3D_ELEM(data, z1, y0, x1) += dd101 * my_val;
-					DIRECT_A3D_ELEM(data, z1, y1, x0) += dd110 * my_val;
-					DIRECT_A3D_ELEM(data, z1, y1, x1) += dd111 * my_val;
+					if (thread_safe)
+					{
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y0, x0), dd000 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y0, x1), dd001 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y1, x0), dd010 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z0, y1, x1), dd011 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y0, x0), dd100 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y0, x1), dd101 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y1, x0), dd110 * my_val);
+						atomicAddComplex(DIRECT_A3D_ELEM(data, z1, y1, x1), dd111 * my_val);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y0, x0), dd000 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y0, x1), dd001 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y1, x0), dd010 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z0, y1, x1), dd011 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y0, x0), dd100 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y0, x1), dd101 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y1, x0), dd110 * my_weight);
+						atomicAddRfloat(&DIRECT_A3D_ELEM(weight, z1, y1, x1), dd111 * my_weight);
+					}
+					else
+					{
+						// Store slice in 3D weighted sum
+						DIRECT_A3D_ELEM(data, z0, y0, x0) += dd000 * my_val;
+						DIRECT_A3D_ELEM(data, z0, y0, x1) += dd001 * my_val;
+						DIRECT_A3D_ELEM(data, z0, y1, x0) += dd010 * my_val;
+						DIRECT_A3D_ELEM(data, z0, y1, x1) += dd011 * my_val;
+						DIRECT_A3D_ELEM(data, z1, y0, x0) += dd100 * my_val;
+						DIRECT_A3D_ELEM(data, z1, y0, x1) += dd101 * my_val;
+						DIRECT_A3D_ELEM(data, z1, y1, x0) += dd110 * my_val;
+						DIRECT_A3D_ELEM(data, z1, y1, x1) += dd111 * my_val;
 
-					// Store corresponding weights
-					DIRECT_A3D_ELEM(weight, z0, y0, x0) += dd000 * my_weight;
-					DIRECT_A3D_ELEM(weight, z0, y0, x1) += dd001 * my_weight;
-					DIRECT_A3D_ELEM(weight, z0, y1, x0) += dd010 * my_weight;
-					DIRECT_A3D_ELEM(weight, z0, y1, x1) += dd011 * my_weight;
-					DIRECT_A3D_ELEM(weight, z1, y0, x0) += dd100 * my_weight;
-					DIRECT_A3D_ELEM(weight, z1, y0, x1) += dd101 * my_weight;
-					DIRECT_A3D_ELEM(weight, z1, y1, x0) += dd110 * my_weight;
-					DIRECT_A3D_ELEM(weight, z1, y1, x1) += dd111 * my_weight;
+						// Store corresponding weights
+						DIRECT_A3D_ELEM(weight, z0, y0, x0) += dd000 * my_weight;
+						DIRECT_A3D_ELEM(weight, z0, y0, x1) += dd001 * my_weight;
+						DIRECT_A3D_ELEM(weight, z0, y1, x0) += dd010 * my_weight;
+						DIRECT_A3D_ELEM(weight, z0, y1, x1) += dd011 * my_weight;
+						DIRECT_A3D_ELEM(weight, z1, y0, x0) += dd100 * my_weight;
+						DIRECT_A3D_ELEM(weight, z1, y0, x1) += dd101 * my_weight;
+						DIRECT_A3D_ELEM(weight, z1, y1, x0) += dd110 * my_weight;
+						DIRECT_A3D_ELEM(weight, z1, y1, x1) += dd111 * my_weight;
+					}
 
 				} // endif TRILINEAR
 				else if (interpolator == NEAREST_NEIGHBOUR )
@@ -834,13 +1002,29 @@ void BackProjector::backrotate3D(const MultidimArray<Complex > &f3d,
 
 					if (x0 < 0)
 					{
-						A3D_ELEM(data, -z0, -y0, -x0) += conj(my_val);
-						A3D_ELEM(weight, -z0, -y0, -x0) += my_weight;
+						if (thread_safe)
+						{
+							atomicAddComplex(A3D_ELEM(data, -z0, -y0, -x0), conj(my_val));
+							atomicAddRfloat(&A3D_ELEM(weight, -z0, -y0, -x0), my_weight);
+						}
+						else
+						{
+							A3D_ELEM(data, -z0, -y0, -x0) += conj(my_val);
+							A3D_ELEM(weight, -z0, -y0, -x0) += my_weight;
+						}
 					}
 					else
 					{
-						A3D_ELEM(data, z0, y0, x0) += my_val;
-						A3D_ELEM(weight, z0, y0, x0) += my_weight;
+						if (thread_safe)
+						{
+							atomicAddComplex(A3D_ELEM(data, z0, y0, x0), my_val);
+							atomicAddRfloat(&A3D_ELEM(weight, z0, y0, x0), my_weight);
+						}
+						else
+						{
+							A3D_ELEM(data, z0, y0, x0) += my_val;
+							A3D_ELEM(weight, z0, y0, x0) += my_weight;
+						}
 					}
 
 				} // endif NEAREST_NEIGHBOUR
@@ -955,40 +1139,75 @@ void BackProjector::getDownsampledAverage(MultidimArray<Complex>& avg, bool divi
 	// Resize down_weight the same as down_data
 	down_weight.initZeros(avg);
 
-	// Now calculate the down-sized sum
-	int kp, ip, jp;
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
-	{
-		kp = ROUND((RFLOAT)k/padding_factor);
-		ip = ROUND((RFLOAT)i/padding_factor);
-		jp = ROUND((RFLOAT)j/padding_factor);
+	// Now calculate the down-sized sum (parallelized over output kp to avoid any write race)
+	const RFLOAT inv_pad = (RFLOAT)1.0 / (RFLOAT)padding_factor;
+	const long int dz0 = STARTINGZ(data), dz1 = FINISHINGZ(data);
+	const long int dy0 = STARTINGY(data), dy1 = FINISHINGY(data);
+	const long int dx0 = STARTINGX(data), dx1 = FINISHINGX(data);
+	const long int az0 = STARTINGZ(avg),  az1 = FINISHINGZ(avg);
 
-// TMP
-//#define CHECK_SIZE
-#ifdef CHECK_SIZE
-		if (kp > FINISHINGZ(avg) || ip > FINISHINGY(avg) || jp > FINISHINGX(avg) ||
-		    kp < STARTINGZ(avg) || ip < STARTINGY(avg) || jp < STARTINGX(avg))
-		{
-			std::cerr << " kp= " << kp << " ip= " << ip << " jp= " << jp << std::endl;
-			avg.printShape();
-			REPORT_ERROR("BackProjector::getDownsampledAverage: indices out of range");
-		}
+	// Precompute j -> jp and i -> ip lookup tables
+	std::vector<int> jp_lut(dx1 - dx0 + 1);
+	for (long int j = dx0; j <= dx1; j++)
+		jp_lut[j - dx0] = ROUND((RFLOAT)j * inv_pad);
+	std::vector<int> ip_lut(dy1 - dy0 + 1);
+	for (long int i = dy0; i <= dy1; i++)
+		ip_lut[i - dy0] = ROUND((RFLOAT)i * inv_pad);
+
+	// Group input k indices by output kp
+	std::vector<std::vector<long int>> kp_to_ks(az1 - az0 + 1);
+	for (long int k = dz0; k <= dz1; k++)
+	{
+		int kp = ROUND((RFLOAT)k * inv_pad);
+		kp_to_ks[kp - az0].push_back(k);
+	}
+
+	const bool use_omp = (ref_dim == 3 && NZYXSIZE(data) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
 #endif
-		A3D_ELEM(avg, kp, ip, jp) += A3D_ELEM(data, k , i, j);
-		A3D_ELEM(down_weight, kp, ip, jp) += (divide? A3D_ELEM(weight, k , i, j) : 1.0);
+		;
+
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int kp = az0; kp <= az1; kp++)
+	{
+		const std::vector<long int>& ks = kp_to_ks[kp - az0];
+		for (size_t ki = 0; ki < ks.size(); ki++)
+		{
+			const long int k = ks[ki];
+			for (long int i = dy0; i <= dy1; i++)
+			{
+				const int ip = ip_lut[i - dy0];
+				const Complex* d_row = &A3D_ELEM(data, k, i, 0);
+				const RFLOAT*  w_row = divide ? &A3D_ELEM(weight, k, i, 0) : NULL;
+				Complex* a_row = &A3D_ELEM(avg, kp, ip, 0);
+				RFLOAT* dw_row = &A3D_ELEM(down_weight, kp, ip, 0);
+				for (long int j = dx0; j <= dx1; j++)
+				{
+					const int jp = jp_lut[j - dx0];
+					a_row[jp] += d_row[j];
+					dw_row[jp] += divide ? w_row[j] : (RFLOAT)1.0;
+				}
+			}
+		}
 	}
 
 	// Calculate the straightforward average in the downsampled arrays
-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(avg)
+	const long int avg_sz = NZYXSIZE(avg);
+	Complex* avg_p = MULTIDIM_ARRAY(avg);
+	const RFLOAT* dw_p = MULTIDIM_ARRAY(down_weight);
+	const bool use_omp_avg = (avg_sz > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	#pragma omp parallel for schedule(static) if(use_omp_avg)
+	for (long int n = 0; n < avg_sz; n++)
 	{
-		if (DIRECT_MULTIDIM_ELEM(down_weight, n) > 0.)
-		{
-			DIRECT_MULTIDIM_ELEM(avg, n) /= DIRECT_MULTIDIM_ELEM(down_weight, n);
-		}
+		if (dw_p[n] > 0.)
+			avg_p[n] /= dw_p[n];
 		else
-		{
-			DIRECT_MULTIDIM_ELEM(avg, n) = 0.;
-		}
+			avg_p[n] = 0.;
 	}
 }
 
@@ -1005,23 +1224,71 @@ void BackProjector::calculateDownSampledFourierShellCorrelation(const MultidimAr
 	den2.initZeros(num);
 	fsc.initZeros(num);
 
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(avg1)
+	const int spec_sz = ori_size / 2 + 1;
+	const long int az0 = STARTINGZ(avg1), az1 = FINISHINGZ(avg1);
+	const long int ay0 = STARTINGY(avg1), ay1 = FINISHINGY(avg1);
+	const long int ax0 = STARTINGX(avg1), ax1 = FINISHINGX(avg1);
+	const long int rmax2 = (long int)r_max * (long int)r_max;
+	const bool use_omp = (ZSIZE(avg1) > 1 && NZYXSIZE(avg1) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	const int nthr = use_omp ?
+#ifdef _OPENMP
+		omp_get_max_threads()
+#else
+		1
+#endif
+		: 1;
+	std::vector<std::vector<RFLOAT>> t_num(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+	std::vector<std::vector<RFLOAT>> t_den1(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+	std::vector<std::vector<RFLOAT>> t_den2(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+
+	#pragma omp parallel num_threads(nthr) if(use_omp)
 	{
-		const RFLOAT R = sqrt(k*k + i*i + j*j);
-
-		if (R > r_max) continue;
-
-		int idx = ROUND(R);
-
-		Complex z1 = A3D_ELEM(avg1, k, i, j);
-		Complex z2 = A3D_ELEM(avg2, k, i, j);
-
-		RFLOAT nrmz1 = z1.norm();
-		RFLOAT nrmz2 = z2.norm();
-
-		num(idx) += z1.real * z2.real + z1.imag * z2.imag;
-		den1(idx) += nrmz1;
-		den2(idx) += nrmz2;
+		const int tid =
+#ifdef _OPENMP
+			use_omp ? omp_get_thread_num() : 0;
+#else
+			0;
+#endif
+		RFLOAT* ln = t_num[tid].data();
+		RFLOAT* ld1 = t_den1[tid].data();
+		RFLOAT* ld2 = t_den2[tid].data();
+		#pragma omp for schedule(dynamic, 2)
+		for (long int k = az0; k <= az1; k++)
+		{
+			const long int k2 = k * k;
+			if (k2 > rmax2) continue;
+			for (long int i = ay0; i <= ay1; i++)
+			{
+				const long int ki2 = k2 + i * i;
+				if (ki2 > rmax2) continue;
+				const Complex* r1 = &A3D_ELEM(avg1, k, i, 0);
+				const Complex* r2p = &A3D_ELEM(avg2, k, i, 0);
+				for (long int j = ax0; j <= ax1; j++)
+				{
+					const long int r2 = ki2 + j * j;
+					if (r2 > rmax2) continue;
+					const int idx = ROUND(sqrt((RFLOAT)r2));
+					const Complex& z1 = r1[j];
+					const Complex& z2 = r2p[j];
+					ln[idx]  += z1.real * z2.real + z1.imag * z2.imag;
+					ld1[idx] += z1.norm();
+					ld2[idx] += z2.norm();
+				}
+			}
+		}
+	}
+	for (int t = 0; t < nthr; t++)
+	{
+		for (int s = 0; s < spec_sz; s++)
+		{
+			num(s)  += t_num[t][s];
+			den1(s) += t_den1[t][s];
+			den2(s) += t_den2[t][s];
+		}
 	}
 
 	FOR_ALL_ELEMENTS_IN_ARRAY1D(fsc)
@@ -1061,18 +1328,66 @@ void BackProjector::updateSSNRarrays(RFLOAT tau2_fudge,
 	// This is the left-hand side term in the nominator of the Wiener-filter-like update formula
 	// and it is stored inside the weight vector
 	// Then, if (do_map) add the inverse of tau2-spectrum values to the weight
-	sigma2.initZeros(ori_size/2 + 1);
-	counter.initZeros(ori_size/2 + 1);
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(weight)
+	const int spec_sz = ori_size / 2 + 1;
+	const RFLOAT inv_pad = (RFLOAT)1.0 / (RFLOAT)padding_factor;
+	const long int wz0 = STARTINGZ(weight), wz1 = FINISHINGZ(weight);
+	const long int wy0 = STARTINGY(weight), wy1 = FINISHINGY(weight);
+	const long int wx0 = STARTINGX(weight), wx1 = FINISHINGX(weight);
+	const bool use_omp = (ref_dim == 3 && NZYXSIZE(weight) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	const int nthr = use_omp ?
+#ifdef _OPENMP
+		omp_get_max_threads()
+#else
+		1
+#endif
+		: 1;
+
+	sigma2.initZeros(spec_sz);
+	counter.initZeros(spec_sz);
 	{
-		const int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
+		std::vector<std::vector<RFLOAT>> t_sig(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+		std::vector<std::vector<RFLOAT>> t_cnt(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+		#pragma omp parallel num_threads(nthr) if(use_omp)
 		{
-			int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
-			RFLOAT invw = oversampling_correction * A3D_ELEM(weight, k, i, j);
-			DIRECT_A1D_ELEM(sigma2, ires) += invw;
-			DIRECT_A1D_ELEM(counter, ires) += 1.;
+			const int tid =
+#ifdef _OPENMP
+				use_omp ? omp_get_thread_num() : 0;
+#else
+				0;
+#endif
+			RFLOAT* ls = t_sig[tid].data();
+			RFLOAT* lc = t_cnt[tid].data();
+			#pragma omp for schedule(dynamic, 2)
+			for (long int k = wz0; k <= wz1; k++)
+			{
+				const long int k2 = k * k;
+				if (k2 >= max_r2) continue;
+				for (long int i = wy0; i <= wy1; i++)
+				{
+					const long int ki2 = k2 + i * i;
+					if (ki2 >= max_r2) continue;
+					const RFLOAT* wrow = &A3D_ELEM(weight, k, i, 0);
+					for (long int j = wx0; j <= wx1; j++)
+					{
+						const long int r2 = ki2 + j * j;
+						if (r2 >= max_r2) continue;
+						const int ires = ROUND(sqrt((RFLOAT)r2) * inv_pad);
+						ls[ires] += oversampling_correction * wrow[j];
+						lc[ires] += 1.;
+					}
+				}
+			}
 		}
+		for (int t = 0; t < nthr; t++)
+			for (int s = 0; s < spec_sz; s++)
+			{
+				DIRECT_A1D_ELEM(sigma2, s)  += t_sig[t][s];
+				DIRECT_A1D_ELEM(counter, s) += t_cnt[t][s];
+			}
 	}
 
 	// Average (inverse of) sigma2 in reconstruction
@@ -1124,55 +1439,85 @@ void BackProjector::updateSSNRarrays(RFLOAT tau2_fudge,
 		}
 	}
 
+	// Validate tau2 spectrum and precompute invtau2 LUT BEFORE entering OpenMP parallel region
+	std::vector<RFLOAT> invtau2_lut(spec_sz, 0.0);
+	std::vector<char> tau2_is_zero(spec_sz, 0);
+	const int max_ires_check = XMIPP_MIN(spec_sz - 1, r_max);
+	for (int s = 0; s <= max_ires_check; s++)
+	{
+		const RFLOAT tv = DIRECT_A1D_ELEM(tau2, s);
+		if (tv > 0.)
+		{
+			RFLOAT itv = 1. / (oversampling_correction * tau2_fudge * tv);
+			if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, s) > 0.)
+				itv *= 1. / DIRECT_A1D_ELEM(avgctf2, s);
+			invtau2_lut[s] = itv;
+		}
+		else if (tv == 0.)
+		{
+			tau2_is_zero[s] = 1;
+		}
+		else
+		{
+			std::cerr << " sigma2= " << sigma2 << std::endl;
+			std::cerr << " fsc= " << fsc << std::endl;
+			std::cerr << " tau2= " << tau2 << std::endl;
+			REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
+		}
+	}
+
 	// Now accumulate data_vs_prior if (!update_tau2_with_fsc)
 	// Also accumulate fourier_coverage
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(weight)
 	{
-		int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
+		std::vector<std::vector<RFLOAT>> t_dvp(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+		std::vector<std::vector<RFLOAT>> t_cov(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+		std::vector<std::vector<RFLOAT>> t_cnt(nthr, std::vector<RFLOAT>(spec_sz, 0.0));
+		#pragma omp parallel num_threads(nthr) if(use_omp)
 		{
-			int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
-			RFLOAT invw = A3D_ELEM(weight, k, i, j);
-
-			RFLOAT invtau2;
-			if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
+			const int tid =
+#ifdef _OPENMP
+				use_omp ? omp_get_thread_num() : 0;
+#else
+				0;
+#endif
+			RFLOAT* ldvp = t_dvp[tid].data();
+			RFLOAT* lcov = t_cov[tid].data();
+			RFLOAT* lcnt = t_cnt[tid].data();
+			#pragma omp for schedule(dynamic, 2)
+			for (long int k = wz0; k <= wz1; k++)
 			{
-				// Calculate inverse of tau2
-				invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
-
-				// Correct tau2 estimate by avgctf2 (for ctf_premultiplied images)
-				if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, ires) > 0.)
-					invtau2 *= 1. / DIRECT_A1D_ELEM(avgctf2, ires);
-
+				const long int k2 = k * k;
+				if (k2 >= max_r2) continue;
+				for (long int i = wy0; i <= wy1; i++)
+				{
+					const long int ki2 = k2 + i * i;
+					if (ki2 >= max_r2) continue;
+					const RFLOAT* wrow = &A3D_ELEM(weight, k, i, 0);
+					for (long int j = wx0; j <= wx1; j++)
+					{
+						const long int r2 = ki2 + j * j;
+						if (r2 >= max_r2) continue;
+						const int ires = ROUND(sqrt((RFLOAT)r2) * inv_pad);
+						const RFLOAT invw = wrow[j];
+						const RFLOAT invtau2 = tau2_is_zero[ires] ? (1. / (0.001 * invw)) : invtau2_lut[ires];
+						const RFLOAT ratio = invw / invtau2;
+						if (!update_tau2_with_fsc)
+							ldvp[ires] += ratio;
+						if (ratio >= 1.)
+							lcov[ires] += 1.;
+						lcnt[ires] += 1.;
+					}
+				}
 			}
-			else if (DIRECT_A1D_ELEM(tau2, ires) == 0.)
-			{
-				// If tau2 is zero, use small value instead
-				invtau2 = 1./ ( 0.001 * invw);
-			}
-			else
-			{
-				std::cerr << " sigma2= " << sigma2 << std::endl;
-				std::cerr << " fsc= " << fsc << std::endl;
-				std::cerr << " tau2= " << tau2 << std::endl;
-				REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
-			}
-
-			// Keep track of spectral evidence-to-prior ratio and remaining noise in the reconstruction
-			if (!update_tau2_with_fsc)
-			{
-				DIRECT_A1D_ELEM(data_vs_prior, ires) += invw / invtau2;
-			}
-
-			// Keep track of the coverage in Fourier space
-			if (invw / invtau2 >= 1.)
-			{
-				DIRECT_A1D_ELEM(fourier_coverage, ires) += 1.;
-			}
-
-			DIRECT_A1D_ELEM(counter, ires) += 1.;
-
 		}
+		for (int t = 0; t < nthr; t++)
+			for (int s = 0; s < spec_sz; s++)
+			{
+				if (!update_tau2_with_fsc)
+					DIRECT_A1D_ELEM(data_vs_prior, s) += t_dvp[t][s];
+				DIRECT_A1D_ELEM(fourier_coverage, s) += t_cov[t][s];
+				DIRECT_A1D_ELEM(counter, s) += t_cnt[t][s];
+			}
 	}
 
 	// Average data_vs_prior
@@ -1223,6 +1568,26 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 	FileName fn_out_star = fn_out+"_external_reconstruct_out.star";
 	MultidimArray<RFLOAT> fsc_halves = fsc_halves_io;
 	MultidimArray<RFLOAT> tau2 = tau2_io;
+
+	// Fast path for Blush: persistent per-host daemon + compact /dev/shm float32 transfer
+	// (Leaves non-Blush --external_reconstruct 100% untouched; falls back cleanly on tight /dev/shm or RELION_BLUSH_KEEP_FILES=1)
+	if (do_blush && BlushDaemonClient::instance().isActive())
+	{
+		bool fatal_err = false;
+		std::string daemon_err;
+		if (BlushDaemonClient::instance().runCompactShm(
+				data, weight, vol_out, fn_out, fsc_halves, tau2,
+				ori_size, r_max, padding_factor, ref_dim,
+				pixel_size, particle_diameter, tau2_fudge,
+				blush_args, fatal_err, daemon_err))
+		{
+			return;
+		}
+		if (fatal_err)
+		{
+			REPORT_ERROR("ERROR: Blush daemon call failed: " + daemon_err);
+		}
+	}
 
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 	int padoridim = ROUND(padding_factor * ori_size);
@@ -1280,36 +1645,49 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 	MDtau.write(fh);
 	fh.close();
 
+	bool vol_out_loaded_from_shm = false;
 	if (do_blush)
 	{
-		//run python wrapper command
-		std::string cmd = "relion_python_blush " + fn_star;
-
-		cmd += " " + blush_args;
-
-        // The typical command will look something like this:
-        // relion_python_blush Refine3D/job024/run_it006_half2_class001_external_reconstruct.star  -m v1.0 --gpu 1
-        
-		FILE* pipe = popen(cmd.c_str(), "r");
-		if (!pipe)
-			throw std::runtime_error("Failed to dispatch command: " + cmd);
-
-		char buffer[128];
-		std::string result;
-
-		// read till end of process
-		while (!feof(pipe))
-			if (fgets(buffer, 128, pipe) != nullptr)
-				result += buffer;
-
-		pclose(pipe);
-
-		if (trim2(result) != "success")
+		if (BlushDaemonClient::instance().isActive())
 		{
-			std::cerr << std::endl << "Something went wrong in the external Python call..." << std::endl;
-			std::cerr << "Command: " << cmd << std::endl;
-			std::cerr << result << std::endl;
-			exit(1);
+			std::string daemon_err;
+			if (!BlushDaemonClient::instance().runStarFileWithShmOut(
+					fn_star, blush_args, ori_size, ref_dim, vol_out, vol_out_loaded_from_shm, daemon_err))
+			{
+				REPORT_ERROR("ERROR: Blush daemon call failed for " + std::string(fn_star) + ": " + daemon_err);
+			}
+		}
+		else
+		{
+			//run python wrapper command
+			std::string cmd = "relion_python_blush " + fn_star;
+
+			cmd += " " + blush_args;
+
+			// The typical command will look something like this:
+			// relion_python_blush Refine3D/job024/run_it006_half2_class001_external_reconstruct.star  -m v1.0 --gpu 1
+        
+			FILE* pipe = popen(cmd.c_str(), "r");
+			if (!pipe)
+				throw std::runtime_error("Failed to dispatch command: " + cmd);
+
+			char buffer[128];
+			std::string result;
+
+			// read till end of process
+			while (!feof(pipe))
+				if (fgets(buffer, 128, pipe) != nullptr)
+					result += buffer;
+
+			pclose(pipe);
+
+			if (trim2(result) != "success")
+			{
+				std::cerr << std::endl << "Something went wrong in the external Python call..." << std::endl;
+				std::cerr << "Command: " << cmd << std::endl;
+				std::cerr << result << std::endl;
+				exit(1);
+			}
 		}
 	}
 	else
@@ -1328,10 +1706,13 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 			std::cout << " + External reconstruction finished successfully, reading result back in ... " << std::endl;
 	}
 
-	// Read the resulting map back into memory
-	Iweight.read(fn_recons);
-	vol_out = Iweight();
-	vol_out.setXmippOrigin();
+	// Read the resulting map back into memory (unless already read from /dev/shm)
+	if (!vol_out_loaded_from_shm)
+	{
+		Iweight.read(fn_recons);
+		vol_out = Iweight();
+		vol_out.setXmippOrigin();
+	}
 
 	if (exists(fn_out_star))
 	{
@@ -1387,7 +1768,11 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
                                 RFLOAT normalise,
                                 int minres_map,
                                 bool printTimes,
-                                Image<RFLOAT>* weight_out)
+                                Image<RFLOAT>* weight_out,
+                                bool do_gpu,
+                                int gpu_dev_id,
+                                size_t min_free_gpu_bytes,
+                                FourierTransformer *ext_transformer)
 {
 #ifdef TIMING
 	Timer ReconTimer;
@@ -1440,18 +1825,15 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
     std::cerr << "DEBUG_RECONSTRUCT: Written out reconstruct_initial_weight.spi and reconstruct_initial_data.spi" << std::endl;
 #endif
 
-	// Set Fconv to the right size
-	if (ref_dim == 2)
-		vol_out.setDimensions(pad_size, pad_size, 1, 1);
-	else
-        // Too costly to actually allocate the space
-        // Trick transformer with the right dimensions
-        vol_out.setDimensions(pad_size, pad_size, pad_size, 1);
-
-	FourierTransformer transformer;
-	transformer.setReal(vol_out); // Fake set real. 1. Allocate space for Fconv 2. calculate plans.
+	// Allocate Fconv directly without creating throwaway FFTW plans on dummy vol_out
+	FourierTransformer local_transformer;
+	FourierTransformer &transformer = (ext_transformer != NULL) ? *ext_transformer : local_transformer;
 	MultidimArray<Complex>& Fconv = transformer.getFourierReference();
-	vol_out.clear(); // Reset dimensions to 0
+	if (ref_dim == 2)
+		Fconv.reshape(1, pad_size, pad_size / 2 + 1);
+	else
+		Fconv.reshape(pad_size, pad_size, pad_size / 2 + 1);
+	vol_out.clear();
 
 	RCTOC(ReconTimer,ReconS_1);
 	RCTIC(ReconTimer,ReconS_2);
@@ -1461,46 +1843,69 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 	Fweight.reshape(Fconv);
 	Projector::decenter(weight, Fweight, max_r2);
 
+	const long int fzdim = ZSIZE(Fconv);
+	const long int fydim = YSIZE(Fconv);
+	const long int fxdim = XSIZE(Fconv);
+	const RFLOAT inv_pad = (RFLOAT)1.0 / (RFLOAT)padding_factor;
+	const bool use_omp = (ref_dim == 3 && NZYXSIZE(Fconv) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
 	RCTOC(ReconTimer,ReconS_2);
 	RCTIC(ReconTimer,ReconS_2_5);
 	// Apply MAP-additional term to the Fweight array
 	// This will regularise the actual reconstruction
 	if (do_map)
 	{
-		// Then, add the inverse of tau2-spectrum values to the weight
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Fconv)
- 		{
-			int r2 = kp * kp + ip * ip + jp * jp;
-			if (r2 < max_r2)
+		// Precompute invtau2 LUT and validate tau2 BEFORE OpenMP region (only up to r_max)
+		const int tau_sz = XSIZE(tau2);
+		const int max_s = XMIPP_MIN(tau_sz - 1, r_max);
+		std::vector<RFLOAT> invtau2_lut(tau_sz, 0.0);
+		std::vector<char> tau2_is_small(tau_sz, 0);
+		for (int s = 0; s <= max_s; s++)
+		{
+			const RFLOAT tv = DIRECT_A1D_ELEM(tau2, s);
+			if (tv > 0.)
+				invtau2_lut[s] = 1. / (oversampling_correction * tau2_fudge * tv);
+			else if (tv < 1e-20)
+				tau2_is_small[s] = 1;
+			else
 			{
-				int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
-				RFLOAT invw = DIRECT_A3D_ELEM(Fweight, k, i, j);
+				std::cerr << " tau2= " << tau2 << std::endl;
+				REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
+			}
+		}
 
-				RFLOAT invtau2;
-				if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
+		// Then, add the inverse of tau2-spectrum values to the weight
+		#pragma omp parallel for schedule(dynamic, 2) if(use_omp)
+		for (long int k = 0; k < fzdim; k++)
+		{
+			const long int kp = (k < fxdim) ? k : (k - fzdim);
+			const long int kp2 = kp * kp;
+			if (kp2 >= max_r2) continue;
+			for (long int i = 0; i < fydim; i++)
+			{
+				const long int ip = (i < fxdim) ? i : (i - fydim);
+				const long int ki2 = kp2 + ip * ip;
+				if (ki2 >= max_r2) continue;
+				RFLOAT* fw_row = &DIRECT_A3D_ELEM(Fweight, k, i, 0);
+				for (long int j = 0; j < fxdim; j++)
 				{
-					// Calculate inverse of tau2
-					invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
-				}
-				else if (DIRECT_A1D_ELEM(tau2, ires) < 1e-20)
-				{
-					// If tau2 is zero, use small value instead
-					if (invw > 1e-20) invtau2 = 1./ ( 0.001 * invw);
-					else invtau2 = 0.;
-				}
-				else
-				{
-					std::cerr << " tau2= " << tau2 << std::endl;
-					REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
-				}
-
-				// Only for (ires >= minres_map) add Wiener-filter like term
-				if (ires >= minres_map)
-				{
-					// Now add the inverse-of-tau2_class term
-					invw += invtau2;
-					// Store the new weight again in Fweight
-					DIRECT_A3D_ELEM(Fweight, k, i, j) = invw;
+					const long int r2 = ki2 + j * j;
+					if (r2 >= max_r2) break;
+					const int ires = ROUND(sqrt((RFLOAT)r2) * inv_pad);
+					if (ires >= minres_map)
+					{
+						RFLOAT invw = fw_row[j];
+						RFLOAT invtau2;
+						if (tau2_is_small[ires])
+							invtau2 = (invw > 1e-20) ? (1. / (0.001 * invw)) : 0.;
+						else
+							invtau2 = invtau2_lut[ires];
+						fw_row[j] = invw + invtau2;
+					}
 				}
 			}
 		}
@@ -1510,32 +1915,69 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 	if (skip_gridding || max_iter_preweight <= 0)
 	{
 		RCTIC(ReconTimer,ReconS_3);
-		Fconv.initZeros(); // to remove any stuff from the input volume
 		Projector::decenter(data, Fconv, max_r2);
 
 		// Prevent divisions by zero: set Fweight to at least 1/1000th of the radially averaged weight at that resolution
 		// beyond r_max, set Fweight to at least 1/1000th of the radially averaged weight at r_max;
 		MultidimArray<RFLOAT> radavg_weight(r_max), counter(r_max);
 		const int round_max_r2 = ROUND(r_max * padding_factor * r_max * padding_factor);
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Fweight)
+		const int nthr = use_omp ?
+#ifdef _OPENMP
+			omp_get_max_threads()
+#else
+			1
+#endif
+			: 1;
+		std::vector<std::vector<RFLOAT>> t_rad(nthr, std::vector<RFLOAT>(r_max, 0.0));
+		std::vector<std::vector<RFLOAT>> t_cnt(nthr, std::vector<RFLOAT>(r_max, 0.0));
+		std::atomic<bool> ires_oob(false);
+
+		#pragma omp parallel num_threads(nthr) if(use_omp)
 		{
-			const int r2 = kp * kp + ip * ip + jp * jp;
-			// Note that (r < ires) != (r2 < max_r2), because max_r2 = ROUND(r_max * padding_factor)^2.
-			// We have to use round_max_r2 = ROUND((r_max * padding_factor)^2).
-			// e.g. k = 0, i = 7, j = 28, max_r2 = 841, r_max = 16, padding_factor = 18.
-			if (r2 < round_max_r2)
+			const int tid =
+#ifdef _OPENMP
+				use_omp ? omp_get_thread_num() : 0;
+#else
+				0;
+#endif
+			RFLOAT* lrad = t_rad[tid].data();
+			RFLOAT* lcnt = t_cnt[tid].data();
+			#pragma omp for schedule(dynamic, 2)
+			for (long int k = 0; k < fzdim; k++)
 			{
-				const int ires = FLOOR(sqrt((RFLOAT)r2) / padding_factor);
-				if (ires >= XSIZE(radavg_weight))
+				const long int kp = (k < fxdim) ? k : (k - fzdim);
+				const long int kp2 = kp * kp;
+				if (kp2 >= round_max_r2) continue;
+				for (long int i = 0; i < fydim; i++)
 				{
-					std::cerr << " k= " << k << " i= " << i << " j= " << j << std::endl;
-					std::cerr << " ires= " << ires << " XSIZE(radavg_weight)= " << XSIZE(radavg_weight) << std::endl;
-					REPORT_ERROR("BUG: ires >=XSIZE(radavg_weight) ");
+					const long int ip = (i < fxdim) ? i : (i - fydim);
+					const long int ki2 = kp2 + ip * ip;
+					if (ki2 >= round_max_r2) continue;
+					const RFLOAT* fw_row = &DIRECT_A3D_ELEM(Fweight, k, i, 0);
+					for (long int j = 0; j < fxdim; j++)
+					{
+						const long int r2 = ki2 + j * j;
+						if (r2 >= round_max_r2) break;
+						const int ires = FLOOR(sqrt((RFLOAT)r2) * inv_pad);
+						if (ires >= r_max)
+						{
+							ires_oob.store(true, std::memory_order_relaxed);
+							continue;
+						}
+						lrad[ires] += fw_row[j];
+						lcnt[ires] += 1.;
+					}
 				}
-				DIRECT_A1D_ELEM(radavg_weight, ires) += DIRECT_A3D_ELEM(Fweight, k, i, j);
-				DIRECT_A1D_ELEM(counter, ires) += 1.;
 			}
 		}
+		if (ires_oob.load())
+			REPORT_ERROR("BUG: ires >=XSIZE(radavg_weight) ");
+		for (int t = 0; t < nthr; t++)
+			for (int s = 0; s < r_max; s++)
+			{
+				DIRECT_A1D_ELEM(radavg_weight, s) += t_rad[t][s];
+				DIRECT_A1D_ELEM(counter, s) += t_cnt[t][s];
+			}
 
 		// Calculate 1/1000th of radial averaged weight
 		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(radavg_weight)
@@ -1552,27 +1994,46 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 			}
 		}
 
-		bool have_warned = false;
-		// perform XMIPP_MAX on all weight elements, and do division of data/weight
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Fweight)
+		std::atomic<bool> have_warned(false);
+		const RFLOAT* rad_p = MULTIDIM_ARRAY(radavg_weight);
+		// perform XMIPP_MAX on all weight elements inside max_r2 (outside max_r2, Fconv is 0 from decenter)
+		#pragma omp parallel for schedule(dynamic, 2) if(use_omp)
+		for (long int k = 0; k < fzdim; k++)
 		{
-			const int r2 = kp * kp + ip * ip + jp * jp;
-			const int ires = FLOOR(sqrt((RFLOAT)r2) / padding_factor);
-			const RFLOAT weight =  XMIPP_MAX(DIRECT_A3D_ELEM(Fweight, k, i, j), DIRECT_A1D_ELEM(radavg_weight, (ires < r_max) ? ires : (r_max - 1)));
-			if (weight == 0.)
+			const long int kp = (k < fxdim) ? k : (k - fzdim);
+			const long int kp2 = kp * kp;
+			if (kp2 > max_r2) continue;
+			for (long int i = 0; i < fydim; i++)
 			{
-				if (!have_warned && abs(DIRECT_A3D_ELEM(Fconv, k, i, j)) > 0.)
+				const long int ip = (i < fxdim) ? i : (i - fydim);
+				const long int ki2 = kp2 + ip * ip;
+				if (ki2 > max_r2) continue;
+				const RFLOAT* fw_row = &DIRECT_A3D_ELEM(Fweight, k, i, 0);
+				Complex* fc_row = &DIRECT_A3D_ELEM(Fconv, k, i, 0);
+				for (long int j = 0; j < fxdim; j++)
 				{
-					std::cerr << " WARNING: ignoring divide by zero in skip_gridding: ires = " << ires << " kp = " << kp << " ip = " << ip << " jp = " << jp << std::endl;
-                    std::cerr << " Fconv= " << DIRECT_A3D_ELEM(Fconv, k, i, j) << " Fweight= " << DIRECT_A3D_ELEM(Fweight, k, i, j) << " radavg_weight=" <<DIRECT_A1D_ELEM(radavg_weight, (ires < r_max) ? ires : (r_max - 1)) << std::endl;
-					std::cerr << " max_r2 = " << max_r2 << " r_max = " << r_max << " padding_factor = " << padding_factor
-					           << " ROUND(sqrt(max_r2)) = " << ROUND(sqrt(max_r2)) << " ROUND(r_max * padding_factor) = " << ROUND(r_max * padding_factor) << std::endl;
-					have_warned = true;
+					const long int r2 = ki2 + j * j;
+					if (r2 > max_r2) break;
+					const int ires = FLOOR(sqrt((RFLOAT)r2) * inv_pad);
+					const RFLOAT w = XMIPP_MAX(fw_row[j], rad_p[(ires < r_max) ? ires : (r_max - 1)]);
+					if (w == 0.)
+					{
+						if (abs(fc_row[j]) > 0. && !have_warned.exchange(true))
+						{
+							#pragma omp critical(skip_gridding_warn)
+							{
+								std::cerr << " WARNING: ignoring divide by zero in skip_gridding: ires = " << ires << " kp = " << kp << " ip = " << ip << " jp = " << j << std::endl;
+								std::cerr << " Fconv= " << fc_row[j] << " Fweight= " << fw_row[j] << " radavg_weight=" << rad_p[(ires < r_max) ? ires : (r_max - 1)] << std::endl;
+								std::cerr << " max_r2 = " << max_r2 << " r_max = " << r_max << " padding_factor = " << padding_factor
+								          << " ROUND(sqrt(max_r2)) = " << ROUND(sqrt(max_r2)) << " ROUND(r_max * padding_factor) = " << ROUND(r_max * padding_factor) << std::endl;
+							}
+						}
+					}
+					else
+					{
+						fc_row[j] /= w;
+					}
 				}
-			}
-			else
-			{
-				DIRECT_A3D_ELEM(Fconv, k, i, j) /= weight;
 			}
 		}
 	}
@@ -1584,82 +2045,178 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 #ifdef DEBUG_RECONSTRUCT
 		std::cerr << " normalise= " << normalise << std::endl;
 #endif
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fweight)
+		const RFLOAT inv_norm = (RFLOAT)1.0 / normalise;
 		{
-			DIRECT_MULTIDIM_ELEM(Fweight, n) /= normalise;
-		}
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(data)
-		{
-			DIRECT_MULTIDIM_ELEM(data, n) /= normalise;
+			const long int fwsz = NZYXSIZE(Fweight);
+			RFLOAT* fwp = MULTIDIM_ARRAY(Fweight);
+			#pragma omp parallel for schedule(static) if(use_omp)
+			for (long int n = 0; n < fwsz; n++)
+				fwp[n] *= inv_norm;
+
+			const long int dsz = NZYXSIZE(data);
+			Complex* dp = MULTIDIM_ARRAY(data);
+			#pragma omp parallel for schedule(static) if(use_omp)
+			for (long int n = 0; n < dsz; n++)
+			{
+				dp[n].real *= inv_norm;
+				dp[n].imag *= inv_norm;
+			}
 		}
 
 		RCTOC(ReconTimer,ReconS_4);
 		RCTIC(ReconTimer,ReconS_5);
 
-		// Initialise Fnewweight with 1's and 0's. (also see comments below)
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(weight)
-		{
-			if (k * k + i * i + j * j < max_r2)
-				A3D_ELEM(weight, k, i, j) = 1.;
-			else
-				A3D_ELEM(weight, k, i, j) = 0.;
-		}
 		// Fnewweight can become too large for a float: always keep this one in double-precision
 		MultidimArray<double> Fnewweight;
 		Fnewweight.reshape(Fconv);
-		decenter(weight, Fnewweight, max_r2);
 
-		RCTOC(ReconTimer,ReconS_5);
-		// Iterative algorithm as in  Eq. [14] in Pipe & Menon (1999)
-		// or Eq. (4) in Matej (2001)
-		for (int iter = 0; iter < max_iter_preweight; iter++)
+		const int padhdim = pad_size / 2;
+		const long int max_coord = std::max<long int>(padhdim, pad_size - padhdim);
+		const long int max_r2_blob = (ref_dim == 3 ? 3L : 2L) * max_coord * max_coord;
+		const RFLOAT normftblob = tab_ftblob(0.);
+		const RFLOAT inv_normftblob = (RFLOAT)1.0 / normftblob;
+		const RFLOAT inv_oripad = (RFLOAT)1.0 / (RFLOAT)(ori_size * padding_factor);
+		std::vector<double> blob_lut(max_r2_blob + 1);
+		#pragma omp parallel for schedule(static) if(max_r2_blob > 4096 && use_omp)
+		for (long int r2 = 0; r2 <= max_r2_blob; r2++)
+			blob_lut[r2] = static_cast<double>(tab_ftblob(sqrt((RFLOAT)r2) * inv_oripad) * inv_normftblob);
+
+		const long int fcsz = NZYXSIZE(Fconv);
+
+		bool preweight_done_on_gpu = false;
+#if defined(_CUDA_ENABLED) && !defined(DEBUG_RECONSTRUCT)
+		if (do_gpu && ref_dim == 3)
 		{
-			//std::cout << "    iteration " << (iter+1) << "/" << max_iter_preweight << "\n";
-			RCTIC(ReconTimer,ReconS_6);
-			// Set Fnewweight * Fweight in the transformer
-			// In Matej et al (2001), weights w_P^i are convoluted with the kernel,
-			// and the initial w_P^0 are 1 at each sampling point
-			// Here the initial weights are also 1 (see initialisation Fnewweight above),
-			// but each "sampling point" counts "Fweight" times!
-			// That is why Fnewweight is multiplied by Fweight prior to the convolution
+			preweight_done_on_gpu = cudaReconstructPreweight3D(
+				MULTIDIM_ARRAY(Fweight), pad_size, max_r2, max_iter_preweight,
+				blob_lut.data(), blob_lut.size(),
+				MULTIDIM_ARRAY(Fnewweight),
+				gpu_dev_id, min_free_gpu_bytes);
+		}
+#endif
 
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fconv)
+		if (!preweight_done_on_gpu)
+		{
+			// Initialise Fnewweight with 1's and 0's. (also see comments below)
 			{
-				DIRECT_MULTIDIM_ELEM(Fconv, n) = DIRECT_MULTIDIM_ELEM(Fnewweight, n) * DIRECT_MULTIDIM_ELEM(Fweight, n);
-			}
-
-			// convolute through Fourier-transform (as both grids are rectangular)
-			// Note that convoluteRealSpace acts on the complex array inside the transformer
-			convoluteBlobRealSpace(transformer, false);
-
-			RFLOAT w, corr_min = LARGE_NUMBER, corr_max = -LARGE_NUMBER, corr_avg=0., corr_nn=0.;
-
-			FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Fconv)
-			{
-				if (kp * kp + ip * ip + jp * jp < max_r2)
+				const long int wz0 = STARTINGZ(weight), wz1 = FINISHINGZ(weight);
+				const long int wy0 = STARTINGY(weight), wy1 = FINISHINGY(weight);
+				const long int wx0 = STARTINGX(weight), wx1 = FINISHINGX(weight);
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int k = wz0; k <= wz1; k++)
 				{
-
-					// Make sure no division by zero can occur....
-					w = XMIPP_MAX(1e-6, abs(DIRECT_A3D_ELEM(Fconv, k, i, j)));
-					// Monitor min, max and avg conv_weight
-					corr_min = XMIPP_MIN(corr_min, w);
-					corr_max = XMIPP_MAX(corr_max, w);
-					corr_avg += w;
-					corr_nn += 1.;
-					// Apply division of Eq. [14] in Pipe & Menon (1999)
-					DIRECT_A3D_ELEM(Fnewweight, k, i, j) /= w;
+					const long int k2 = k * k;
+					for (long int i = wy0; i <= wy1; i++)
+					{
+						const long int ki2 = k2 + i * i;
+						RFLOAT* wrow = &A3D_ELEM(weight, k, i, 0);
+						for (long int j = wx0; j <= wx1; j++)
+							wrow[j] = (ki2 + j * j < max_r2) ? (RFLOAT)1. : (RFLOAT)0.;
+					}
 				}
 			}
+			decenter(weight, Fnewweight, max_r2);
 
-            RCTOC(ReconTimer,ReconS_6);
+			// Allocate Mconv and reuse FFTW plans across all max_iter_preweight iterations
+			MultidimArray<RFLOAT> Mconv;
+			if (ref_dim == 2)
+				Mconv.reshape(pad_size, pad_size);
+			else
+				Mconv.reshape(pad_size, pad_size, pad_size);
+			transformer.setReal(Mconv);
+
+			const long int mz = ZSIZE(Mconv), my = YSIZE(Mconv), mx = XSIZE(Mconv);
+
+			RCTOC(ReconTimer,ReconS_5);
+			// Iterative algorithm as in  Eq. [14] in Pipe & Menon (1999)
+			// or Eq. (4) in Matej (2001)
+			for (int iter = 0; iter < max_iter_preweight; iter++)
+			{
+				RCTIC(ReconTimer,ReconS_6);
+				{
+					Complex* fcp = MULTIDIM_ARRAY(Fconv);
+					const double* fnwp = MULTIDIM_ARRAY(Fnewweight);
+					const RFLOAT* fwp = MULTIDIM_ARRAY(Fweight);
+					#pragma omp parallel for schedule(static) if(use_omp)
+					for (long int n = 0; n < fcsz; n++)
+						fcp[n] = Complex((RFLOAT)(fnwp[n] * (double)fwp[n]), (RFLOAT)0.0);
+				}
+
+				// Convolute through Fourier-transform reusing Mconv & FFTW plans
+				transformer.inverseFourierTransform();
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int k = 0; k < mz; k++)
+				{
+					const long int kp = (k < padhdim) ? k : (k - pad_size);
+					const long int kp2 = kp * kp;
+					for (long int i = 0; i < my; i++)
+					{
+						const long int ip = (i < padhdim) ? i : (i - pad_size);
+						const long int ki2 = kp2 + ip * ip;
+						RFLOAT* mrow = &DIRECT_A3D_ELEM(Mconv, k, i, 0);
+						for (long int j = 0; j < mx; j++)
+						{
+							const long int jp = (j < padhdim) ? j : (j - pad_size);
+							mrow[j] *= static_cast<RFLOAT>(blob_lut[ki2 + jp * jp]);
+						}
+					}
+				}
+				transformer.FourierTransform();
 
 #ifdef DEBUG_RECONSTRUCT
-			std::cerr << " PREWEIGHTING ITERATION: "<< iter + 1 << " OF " << max_iter_preweight << std::endl;
-			// report of maximum and minimum values of current conv_weight
-			std::cerr << " corr_avg= " << corr_avg / corr_nn << std::endl;
-			std::cerr << " corr_min= " << corr_min << std::endl;
-			std::cerr << " corr_max= " << corr_max << std::endl;
+				RFLOAT corr_min = LARGE_NUMBER, corr_max = -LARGE_NUMBER, corr_avg = 0., corr_nn = 0.;
 #endif
+#ifdef DEBUG_RECONSTRUCT
+				#pragma omp parallel for schedule(dynamic, 2) reduction(min:corr_min) reduction(max:corr_max) reduction(+:corr_avg, corr_nn) if(use_omp)
+#else
+				#pragma omp parallel for schedule(dynamic, 2) if(use_omp)
+#endif
+				for (long int k = 0; k < fzdim; k++)
+				{
+					const long int kp = (k < fxdim) ? k : (k - fzdim);
+					const long int kp2 = kp * kp;
+					if (kp2 >= max_r2) continue;
+					for (long int i = 0; i < fydim; i++)
+					{
+						const long int ip = (i < fxdim) ? i : (i - fydim);
+						const long int ki2 = kp2 + ip * ip;
+						if (ki2 >= max_r2) continue;
+						const Complex* fc_row = &DIRECT_A3D_ELEM(Fconv, k, i, 0);
+						double* fnw_row = &DIRECT_A3D_ELEM(Fnewweight, k, i, 0);
+						for (long int j = 0; j < fxdim; j++)
+						{
+							if (ki2 + j * j >= max_r2) break;
+							const RFLOAT w = XMIPP_MAX((RFLOAT)1e-6, abs(fc_row[j]));
+							fnw_row[j] /= w;
+#ifdef DEBUG_RECONSTRUCT
+							corr_avg += w;
+							corr_nn += 1.;
+							if (w < corr_min) corr_min = w;
+							if (w > corr_max) corr_max = w;
+#endif
+						}
+					}
+				}
+
+				RCTOC(ReconTimer,ReconS_6);
+
+#ifdef DEBUG_RECONSTRUCT
+				std::cerr << " PREWEIGHTING ITERATION: "<< iter + 1 << " OF " << max_iter_preweight << std::endl;
+				// report of maximum and minimum values of current conv_weight
+				std::cerr << " corr_avg= " << corr_avg / corr_nn << std::endl;
+				std::cerr << " corr_min= " << corr_min << std::endl;
+				std::cerr << " corr_max= " << corr_max << std::endl;
+#endif
+			}
+
+			// Free Mconv before windowToOridimRealSpace allocates padoridim^3, and clear fReal pointer safely
+			Mconv.clear();
+			transformer.fReal = NULL;
+			transformer.dataPtr = NULL;
+		}
+		else
+		{
+			RCTOC(ReconTimer,ReconS_5);
 		}
 
 		RCTIC(ReconTimer,ReconS_7);
@@ -1683,16 +2240,20 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 
 		// Now do the actual reconstruction with the data array
 		// Apply the iteratively determined weight
-		Fconv.initZeros(); // to remove any stuff from the input volume
 		Projector::decenter(data, Fconv, max_r2);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fconv)
 		{
+			Complex* fcp = MULTIDIM_ARRAY(Fconv);
+			double* fnwp = MULTIDIM_ARRAY(Fnewweight);
+			#pragma omp parallel for schedule(static) if(use_omp)
+			for (long int n = 0; n < fcsz; n++)
+			{
 #ifdef  RELION_SINGLE_PRECISION
-			// Prevent numerical instabilities in single-precision reconstruction with very unevenly sampled orientations
-			if (DIRECT_MULTIDIM_ELEM(Fnewweight, n) > 1e20)
-				DIRECT_MULTIDIM_ELEM(Fnewweight, n) = 1e20;
+				if (fnwp[n] > 1e20)
+					fnwp[n] = 1e20;
 #endif
-			DIRECT_MULTIDIM_ELEM(Fconv, n) *= DIRECT_MULTIDIM_ELEM(Fnewweight, n);
+				fcp[n].real *= fnwp[n];
+				fcp[n].imag *= fnwp[n];
+			}
 		}
 
 		// Clear memory
@@ -1705,6 +2266,7 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 // and then do the inverse transform and divide by the FT of the blob (i.e. do the gridding correction)
 // In practice, this gives all types of artefacts (perhaps I never found the right implementation?!)
 // Therefore, window the Fourier transform and then do the inverse transform
+	bool phase_b_done_on_gpu = false;
 //#define RECONSTRUCT_CONVOLUTE_BLOB
 #ifdef RECONSTRUCT_CONVOLUTE_BLOB
 
@@ -1782,30 +2344,74 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 	//	std::cout << " r= " << r << " sinc= " << sinc << " blob= " << blob_val(r, blob) << std::endl;
 	//}
 
-	// Now do inverse FFT and window to original size in real-space
-	// Pass the transformer to prevent making and clearing a new one before clearing the one declared above....
-	// The latter may give memory problems as detected by electric fence....
-	RCTIC(ReconTimer,ReconS_17);
-	windowToOridimRealSpace(transformer, vol_out, printTimes);
-	RCTOC(ReconTimer,ReconS_17);
+	// Now do inverse FFT, window to original size, softMaskOutsideMap, and griddingCorrect
+#if defined(_CUDA_ENABLED) && !defined(DEBUG_RECONSTRUCT)
+	if (do_gpu && ref_dim == 3)
+	{
+		const bool is_nn = (interpolator == NEAREST_NEIGHBOUR && r_min_nn == 0);
+		const bool is_tri = (interpolator == TRILINEAR || (interpolator == NEAREST_NEIGHBOUR && r_min_nn > 0));
+		if (is_nn || is_tri)
+		{
+			int padoridim = ROUND(padding_factor * ori_size);
+			padoridim += padoridim % 2;
+			const double normfft = (data_dim == 3)
+				? (double)(padding_factor * padding_factor * padding_factor)
+				: (double)(padding_factor * padding_factor * padding_factor * ori_size);
 
+			RCTIC(ReconTimer,ReconS_17);
+			vol_out.reshape(ori_size, ori_size, ori_size);
+			phase_b_done_on_gpu = cudaReconstructWindowToRealSpace3D(
+				MULTIDIM_ARRAY(Fconv), pad_size, padoridim, ori_size,
+				(double)padding_factor, normfft, is_nn,
+				MULTIDIM_ARRAY(vol_out), gpu_dev_id, min_free_gpu_bytes);
+			if (phase_b_done_on_gpu)
+			{
+				vol_out.setXmippOrigin();
+			}
+			else
+			{
+				vol_out.clear();
+			}
+			RCTOC(ReconTimer,ReconS_17);
+		}
+	}
 #endif
 
+	if (!phase_b_done_on_gpu)
+	{
+		RCTIC(ReconTimer,ReconS_17);
+		windowToOridimRealSpace(transformer, vol_out, printTimes);
+		RCTOC(ReconTimer,ReconS_17);
+	}
+#endif
+
+	if (!phase_b_done_on_gpu)
+	{
 #ifdef DEBUG_RECONSTRUCT
-	ttt()=vol_out;
-	ttt.write("reconstruct_before_gridding_correction.spi");
+		ttt()=vol_out;
+		ttt.write("reconstruct_before_gridding_correction.spi");
 #endif
 
-	// Correct for the linear/nearest-neighbour interpolation that led to the data array
-	RCTIC(ReconTimer,ReconS_18);
+		// Correct for the linear/nearest-neighbour interpolation that led to the data array
+		RCTIC(ReconTimer,ReconS_18);
+		griddingCorrect(vol_out);
+		RCTOC(ReconTimer,ReconS_18);
+	}
 
-	griddingCorrect(vol_out);
-
-	RCTOC(ReconTimer,ReconS_18);
 	RCTIC(ReconTimer,ReconS_23);
 
-	// Completely empty the transformer object
-	transformer.cleanup();
+	if (ext_transformer == NULL)
+	{
+		// Clear local transformer plans without calling global fftw_cleanup() (which destroys FFTW thread pool/wisdom!)
+		transformer.clear();
+	}
+	else
+	{
+		// Release Fourier buffer while preserving cached FFTW plans in *ext_transformer for reuse
+		transformer.fFourier.clear();
+		transformer.fReal = NULL;
+		transformer.dataPtr = NULL;
+	}
 	// Now can use extra mem to move data into smaller array space
 	vol_out.shrinkToFit();
 
@@ -1874,43 +2480,118 @@ void BackProjector::reconstruct(MultidimArray<RFLOAT> &vol_out,
 	}
 }
 
-void BackProjector::reweightGrad() {
-
+void BackProjector::reweightGrad(int nr_threads)
+{
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data) {
-		const int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
-			A3D_ELEM(data, k, i, j) = A3D_ELEM(data, k, i, j) / XMIPP_MAX(1., A3D_ELEM(weight, k, i, j));
+	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
+	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
+	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	#pragma omp parallel for schedule(dynamic, 2) num_threads(nr_threads) if(use_omp)
+	for (long int k = z0; k <= z1; k++)
+	{
+		const long int k2 = k * k;
+		if (k2 >= max_r2) continue;
+		for (long int i = y0; i <= y1; i++)
+		{
+			const long int ki2 = k2 + i * i;
+			if (ki2 >= max_r2) continue;
+			for (long int j = x0; j <= x1; j++)
+			{
+				const long int r2 = ki2 + j * j;
+				if (r2 < max_r2)
+					A3D_ELEM(data, k, i, j) = A3D_ELEM(data, k, i, j) / XMIPP_MAX((RFLOAT)1., A3D_ELEM(weight, k, i, j));
+				else if (j >= 0)
+					break;
+			}
+		}
 	}
 }
 
 void BackProjector::getFristMoment(
 		MultidimArray<Complex> &mom,
-		RFLOAT lambda)
+		RFLOAT lambda,
+		int nr_threads)
 {
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 
 	mom.setXmippOrigin();
 	mom.xinit = 0;
 
-	if (mom.sum() == 0.)
+	const long int msz = NZYXSIZE(mom);
+	const Complex *mp = MULTIDIM_ARRAY(mom);
+	const bool use_omp_sum = (nr_threads > 1 && msz > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	double sum_re = 0., sum_im = 0.;
+	#pragma omp parallel for schedule(static) reduction(+:sum_re, sum_im) num_threads(nr_threads) if(use_omp_sum)
+	for (long int n = 0; n < msz; n++)
 	{
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
+		sum_re += (double)mp[n].real;
+		sum_im += (double)mp[n].imag;
+	}
+
+	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
+	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
+	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	if (sum_re == 0. && sum_im == 0.)
+	{
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(nr_threads) if(use_omp)
+		for (long int k = z0; k <= z1; k++)
 		{
-			const int r2 = k * k + i * i + j * j;
-			if (r2 < max_r2)
-				A3D_ELEM(mom, k, i, j) = A3D_ELEM(data, k, i, j);
+			const long int k2 = k * k;
+			if (k2 >= max_r2) continue;
+			for (long int i = y0; i <= y1; i++)
+			{
+				const long int ki2 = k2 + i * i;
+				if (ki2 >= max_r2) continue;
+				for (long int j = x0; j <= x1; j++)
+				{
+					const long int r2 = ki2 + j * j;
+					if (r2 < max_r2)
+						A3D_ELEM(mom, k, i, j) = A3D_ELEM(data, k, i, j);
+					else if (j >= 0)
+						break;
+				}
+			}
 		}
 	}
 	else
 	{
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
+		const RFLOAT one_minus_lambda = (RFLOAT)1. - lambda;
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(nr_threads) if(use_omp)
+		for (long int k = z0; k <= z1; k++)
 		{
-			const int r2 = k * k + i * i + j * j;
-			if (r2 < max_r2)
+			const long int k2 = k * k;
+			if (k2 >= max_r2) continue;
+			for (long int i = y0; i <= y1; i++)
 			{
-				Complex m = lambda * A3D_ELEM(mom, k, i, j) + (1 - lambda) * A3D_ELEM(data, k, i, j);
-				A3D_ELEM(mom, k, i, j) = m;
+				const long int ki2 = k2 + i * i;
+				if (ki2 >= max_r2) continue;
+				for (long int j = x0; j <= x1; j++)
+				{
+					const long int r2 = ki2 + j * j;
+					if (r2 < max_r2)
+					{
+						Complex m = lambda * A3D_ELEM(mom, k, i, j) + one_minus_lambda * A3D_ELEM(data, k, i, j);
+						A3D_ELEM(mom, k, i, j) = m;
+					}
+					else if (j >= 0)
+						break;
+				}
 			}
 		}
 	}
@@ -1919,24 +2600,50 @@ void BackProjector::getFristMoment(
 void BackProjector::getSecondMoment(
 		MultidimArray<Complex> &mom,
 		MultidimArray<Complex> &data_other,
-		RFLOAT lambda)
+		RFLOAT lambda,
+		int nr_threads)
 {
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 
 	mom.setXmippOrigin();
 	mom.xinit = 0;
 
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
-	{
-		const int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
-		{
-			Complex n = A3D_ELEM(data_other, k, i, j) - A3D_ELEM(data, k, i, j);
-			Complex s = (A3D_ELEM(data_other, k, i, j) + A3D_ELEM(data, k, i, j)) / 2;
+	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
+	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
+	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
+	const RFLOAT one_minus_lambda = (RFLOAT)1. - lambda;
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 
-			A3D_ELEM(mom, k, i, j).real = lambda * A3D_ELEM(mom, k, i, j).real +
-			                              (1 - lambda) * (norm(n)/(norm(s) + 1e-12));
-			A3D_ELEM(mom, k, i, j).imag = 0.;
+	#pragma omp parallel for schedule(dynamic, 2) num_threads(nr_threads) if(use_omp)
+	for (long int k = z0; k <= z1; k++)
+	{
+		const long int k2 = k * k;
+		if (k2 >= max_r2) continue;
+		for (long int i = y0; i <= y1; i++)
+		{
+			const long int ki2 = k2 + i * i;
+			if (ki2 >= max_r2) continue;
+			for (long int j = x0; j <= x1; j++)
+			{
+				const long int r2 = ki2 + j * j;
+				if (r2 < max_r2)
+				{
+					const Complex d_val = A3D_ELEM(data, k, i, j);
+					const Complex do_val = A3D_ELEM(data_other, k, i, j);
+					Complex n = do_val - d_val;
+					Complex s = (do_val + d_val) / 2;
+
+					A3D_ELEM(mom, k, i, j).real = lambda * A3D_ELEM(mom, k, i, j).real +
+					                              one_minus_lambda * (norm(n) / (norm(s) + 1e-12));
+					A3D_ELEM(mom, k, i, j).imag = 0.;
+				}
+				else if (j >= 0)
+					break;
+			}
 		}
 	}
 }
@@ -1944,53 +2651,119 @@ void BackProjector::getSecondMoment(
 void BackProjector::applyMomenta(
 		MultidimArray<Complex> &mom1_half1,
 		MultidimArray<Complex> &mom1_half2,
-		MultidimArray<Complex> &mom2)
+		MultidimArray<Complex> &mom2,
+		int nr_threads)
 {
-	bool do_half = mom1_half2.nzyxdim == mom1_half1.nzyxdim;
+	const bool do_half = (mom1_half2.nzyxdim == mom1_half1.nzyxdim);
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
+	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
+	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
+	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 
-	// Momentum application --------------------------------------------------------------------
-
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
-	{
-		const int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
-		{
-			// First moment
-			Complex g = A3D_ELEM(mom1_half1, k, i, j);
-			if (do_half)
-				g = (g + A3D_ELEM(mom1_half2, k, i, j)) / 2.;
-
-
-			// Second moment
-			g /= sqrt(A3D_ELEM(mom2, k, i, j).real) + 1e-12;
-
-			A3D_ELEM(data, k, i, j) = g;
-		}
-	}
-
-	// FSC estimation -----------------------------------------------------------------------
+	// Momentum application + optional FSC noise power estimation -------------------------------
 	if (do_half)
 	{
-		mom1_noise_power.initZeros(ori_size / 2 + 1);
+		const int spec_sz = ori_size / 2 + 1;
+		mom1_noise_power.initZeros(spec_sz);
 
 		MultidimArray<RFLOAT> counter;
-		counter.initZeros(ori_size / 2 + 1);
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
+		counter.initZeros(spec_sz);
+
+		const int nthr = use_omp ? nr_threads : 1;
+		std::vector<std::vector<RFLOAT>> thr_noise(nthr, std::vector<RFLOAT>(spec_sz, 0.));
+		std::vector<std::vector<RFLOAT>> thr_cnt(nthr, std::vector<RFLOAT>(spec_sz, 0.));
+
+		#pragma omp parallel num_threads(nthr) if(use_omp)
+		{
+			const int tid =
+#ifdef _OPENMP
+				use_omp ? omp_get_thread_num() : 0;
+#else
+				0;
+#endif
+			RFLOAT *l_noise = thr_noise[tid].data();
+			RFLOAT *l_cnt = thr_cnt[tid].data();
+
+			#pragma omp for schedule(static, 2)
+			for (long int k = z0; k <= z1; k++)
+			{
+				const long int k2 = k * k;
+				if (k2 >= max_r2) continue;
+				for (long int i = y0; i <= y1; i++)
 				{
-					const int r2 = k * k + i * i + j * j;
-					if (r2 < max_r2)
+					const long int ki2 = k2 + i * i;
+					if (ki2 >= max_r2) continue;
+					for (long int j = x0; j <= x1; j++)
 					{
-						int ires = ROUND(sqrt((RFLOAT) r2) / padding_factor);
-						Complex diff = A3D_ELEM(mom1_half1, k, i, j) - A3D_ELEM(mom1_half2, k, i, j);
-						DIRECT_A1D_ELEM(mom1_noise_power, ires) += sqrt(norm(diff));
-						DIRECT_A1D_ELEM(counter, ires) += 1;
+						const long int r2 = ki2 + j * j;
+						if (r2 < max_r2)
+						{
+							const Complex m1 = A3D_ELEM(mom1_half1, k, i, j);
+							const Complex m2 = A3D_ELEM(mom1_half2, k, i, j);
+
+							// First and second moment
+							Complex g = (m1 + m2) / 2.;
+							g /= sqrt(A3D_ELEM(mom2, k, i, j).real) + 1e-12;
+							A3D_ELEM(data, k, i, j) = g;
+
+							// Thread-local radial shell histogram for FSC noise power
+							const int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+							const Complex diff = m1 - m2;
+							l_noise[ires] += sqrt(norm(diff));
+							l_cnt[ires] += 1;
+						}
+						else if (j >= 0)
+							break;
 					}
 				}
+			}
+		}
+
+		// Deterministic sequential shell reduction across threads
+		for (int t = 0; t < nthr; t++)
+		{
+			for (int s = 0; s < spec_sz; s++)
+			{
+				DIRECT_A1D_ELEM(mom1_noise_power, s) += thr_noise[t][s];
+				DIRECT_A1D_ELEM(counter, s) += thr_cnt[t][s];
+			}
+		}
+
 		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(counter)
 		{
 			if (DIRECT_A1D_ELEM(counter, i) > 0.)
 				DIRECT_A1D_ELEM(mom1_noise_power, i) /= DIRECT_A1D_ELEM(counter, i);
+		}
+	}
+	else
+	{
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(nr_threads) if(use_omp)
+		for (long int k = z0; k <= z1; k++)
+		{
+			const long int k2 = k * k;
+			if (k2 >= max_r2) continue;
+			for (long int i = y0; i <= y1; i++)
+			{
+				const long int ki2 = k2 + i * i;
+				if (ki2 >= max_r2) continue;
+				for (long int j = x0; j <= x1; j++)
+				{
+					const long int r2 = ki2 + j * j;
+					if (r2 < max_r2)
+					{
+						Complex g = A3D_ELEM(mom1_half1, k, i, j);
+						g /= sqrt(A3D_ELEM(mom2, k, i, j).real) + 1e-12;
+						A3D_ELEM(data, k, i, j) = g;
+					}
+					else if (j >= 0)
+						break;
+				}
+			}
 		}
 	}
 }
@@ -2002,15 +2775,110 @@ void BackProjector::reconstructGrad(
 		RFLOAT tau2_fudge,
 		RFLOAT min_resol_shell,
 		bool use_fsc,
-		bool printTimes)
+		bool printTimes,
+		int nr_threads,
+		bool do_gpu,
+		int gpu_dev_id,
+		size_t min_free_gpu_bytes,
+		FourierTransformer *ext_transformer)
 {
+	(void)min_resol_shell;
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 	RFLOAT oversampling_correction = (ref_dim == 3) ? (padding_factor * padding_factor * padding_factor) : (padding_factor * padding_factor);
+	(void)oversampling_correction;
+
+#ifdef _CUDA_ENABLED
+	if (do_gpu && ref_dim == 3)
+	{
+		int padoridim = ROUND(padding_factor * ori_size);
+		padoridim += padoridim % 2;
+		const double eff_pad = (double)((float)padoridim / (float)ori_size);
+		const int ppref_r_max = XMIPP_MIN(r_max, ori_size / 2);
+		const int expected_pad_size = 2 * (ROUND(eff_pad * ppref_r_max) + 1) + 1;
+
+		if (XSIZE(vol_out) == ori_size && YSIZE(vol_out) == ori_size && ZSIZE(vol_out) == ori_size &&
+		    MULTIDIM_ARRAY(vol_out) != NULL && MULTIDIM_ARRAY(data) != NULL &&
+		    ZSIZE(data) == pad_size && YSIZE(data) == pad_size && XSIZE(data) == pad_size / 2 + 1 &&
+		    pad_size == expected_pad_size &&
+		    std::fabs(eff_pad - (double)padding_factor) < 1e-6)
+		{
+			const double normfft = (data_dim == 3)
+				? (double)(padding_factor * padding_factor * padding_factor)
+				: (double)(padding_factor * padding_factor * padding_factor * ori_size);
+
+			MultidimArray<RFLOAT> gpu_vol_out;
+			gpu_vol_out.reshape(ori_size, ori_size, ori_size);
+
+			const RFLOAT *h_fsc = (XSIZE(fsc_spectrum) > 0) ? MULTIDIM_ARRAY(fsc_spectrum) : NULL;
+			const int fsc_len = (int)XSIZE(fsc_spectrum);
+			const RFLOAT *h_mom1_noise = (mom1_noise_power.nzyxdim > 0) ? MULTIDIM_ARRAY(mom1_noise_power) : NULL;
+			const int mom1_noise_len = (int)XSIZE(mom1_noise_power);
+
+			bool grad_gpu_ok = false;
+			if (vdam_mstep::vdamGpuMstepMode() > 0)
+			{
+				grad_gpu_ok = vdam_mstep::cudaReconstructGrad3DPersistent(
+					MULTIDIM_ARRAY(vol_out),
+					MULTIDIM_ARRAY(data),
+					ori_size,
+					pad_size,
+					padoridim,
+					(double)padding_factor,
+					normfft,
+					max_r2,
+					r_max,
+					(double)grad_stepsize,
+					(double)tau2_fudge,
+					use_fsc,
+					h_fsc,
+					fsc_len,
+					h_mom1_noise,
+					mom1_noise_len,
+					MULTIDIM_ARRAY(gpu_vol_out),
+					gpu_dev_id,
+					min_free_gpu_bytes);
+			}
+			if (!grad_gpu_ok)
+			{
+				grad_gpu_ok = cudaReconstructGrad3D(
+					MULTIDIM_ARRAY(vol_out),
+					MULTIDIM_ARRAY(data),
+					ori_size,
+					pad_size,
+					padoridim,
+					(double)padding_factor,
+					normfft,
+					max_r2,
+					r_max,
+					(double)grad_stepsize,
+					(double)tau2_fudge,
+					use_fsc,
+					h_fsc,
+					fsc_len,
+					h_mom1_noise,
+					mom1_noise_len,
+					MULTIDIM_ARRAY(gpu_vol_out),
+					gpu_dev_id,
+					min_free_gpu_bytes);
+			}
+			if (grad_gpu_ok)
+			{
+				vol_out.moveFrom(gpu_vol_out);
+				vol_out.setXmippOrigin();
+				return;
+			}
+		}
+	}
+#else
+	(void)do_gpu;
+	(void)gpu_dev_id;
+	(void)min_free_gpu_bytes;
+#endif
 
 	// Calculate Fourier transform of the current reference in the same way as done in the E-step
 	MultidimArray<RFLOAT> dummy;
 	Projector PPref(ori_size, interpolator, padding_factor, r_min_nn, data_dim);
-	PPref.computeFourierTransformMap(vol_out, dummy, r_max*2, 1, false); // false means no gridding correction
+	PPref.computeFourierTransformMap(vol_out, dummy, r_max * 2, nr_threads, false, true, -1, NULL, false, 0, -1, ext_transformer); // false means no gridding correction
 
 //#define DEBUG_NGD
 #ifdef DEBUG_NGD
@@ -2029,32 +2897,84 @@ void BackProjector::reconstructGrad(
 	MultidimArray<Complex> Fdiff_cen(PPref.data);
 #endif
 
+	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
+	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
+	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	const int nthr = use_omp ? nr_threads : 1;
+
     //---------------------- FSC estimate ----------------------//
 
 	MultidimArray<RFLOAT> fsc_estimate;
 
-	if (!use_fsc) {
+	if (!use_fsc)
+	{
+		const int spec_sz = ori_size / 2 + 1;
 		MultidimArray<RFLOAT> prev_power;
 		MultidimArray<RFLOAT> counter;
-		prev_power.initZeros(ori_size / 2 + 1);
-		counter.initZeros(ori_size / 2 + 1);
-		fsc_estimate.initZeros(ori_size / 2 + 1);
+		prev_power.initZeros(spec_sz);
+		counter.initZeros(spec_sz);
+		fsc_estimate.initZeros(spec_sz);
+
+		std::vector<std::vector<RFLOAT>> thr_prev(nthr, std::vector<RFLOAT>(spec_sz, 0.));
+		std::vector<std::vector<RFLOAT>> thr_cnt(nthr, std::vector<RFLOAT>(spec_sz, 0.));
 
 		// First get average Delta^2 from the accumulated gradient in data and weight
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(data) {
-			const int r2 = k * k + i * i + j * j;
-			if (r2 < max_r2) {
-				int ires = ROUND(sqrt((RFLOAT) r2) / padding_factor);
-				DIRECT_A1D_ELEM(prev_power, ires) += sqrt(norm(A3D_ELEM(PPref.data, k, i, j)));
-				DIRECT_A1D_ELEM(counter, ires) += 1;
+		#pragma omp parallel num_threads(nthr) if(use_omp)
+		{
+			const int tid =
+#ifdef _OPENMP
+				use_omp ? omp_get_thread_num() : 0;
+#else
+				0;
+#endif
+			RFLOAT *l_prev = thr_prev[tid].data();
+			RFLOAT *l_cnt = thr_cnt[tid].data();
+
+			#pragma omp for schedule(static, 2)
+			for (long int k = z0; k <= z1; k++)
+			{
+				const long int k2 = k * k;
+				if (k2 >= max_r2) continue;
+				for (long int i = y0; i <= y1; i++)
+				{
+					const long int ki2 = k2 + i * i;
+					if (ki2 >= max_r2) continue;
+					for (long int j = x0; j <= x1; j++)
+					{
+						const long int r2 = ki2 + j * j;
+						if (r2 < max_r2)
+						{
+							const int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+							l_prev[ires] += sqrt(norm(A3D_ELEM(PPref.data, k, i, j)));
+							l_cnt[ires] += 1;
+						}
+						else if (j >= 0)
+							break;
+					}
+				}
+			}
+		}
+
+		for (int t = 0; t < nthr; t++)
+		{
+			for (int s = 0; s < spec_sz; s++)
+			{
+				DIRECT_A1D_ELEM(prev_power, s) += thr_prev[t][s];
+				DIRECT_A1D_ELEM(counter, s) += thr_cnt[t][s];
 			}
 		}
 
 		RFLOAT threshold(0);
+		(void)threshold;
 
 		if (mom1_noise_power.nzyxdim > 0)
 		{
-			//Average power spectra and calculate FSC estimate
+			// Average power spectra and calculate FSC estimate
 			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(counter)
 			{
 				RFLOAT prev = 0.;
@@ -2083,51 +3003,71 @@ void BackProjector::reconstructGrad(
 
     //---------------------- Make gradient update ----------------------//
 
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
+	const RFLOAT *fsc_p = MULTIDIM_ARRAY(fsc_estimate);
+	#pragma omp parallel for schedule(dynamic, 2) num_threads(nthr) if(use_omp)
+	for (long int k = z0; k <= z1; k++)
 	{
-		const int r2 = k * k + i * i + j * j;
-		if (r2 < max_r2)
+		const long int k2 = k * k;
+		if (k2 >= max_r2) continue;
+		for (long int i = y0; i <= y1; i++)
 		{
-			int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
-			RFLOAT fsc = DIRECT_A1D_ELEM(fsc_estimate, ires);
+			const long int ki2 = k2 + i * i;
+			if (ki2 >= max_r2) continue;
+			for (long int j = x0; j <= x1; j++)
+			{
+				const long int r2 = ki2 + j * j;
+				if (r2 < max_r2)
+				{
+					const int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+					const RFLOAT fsc = fsc_p[ires];
 
-			Complex Fgrad = fsc * A3D_ELEM(data, k, i, j) - (1. - fsc) / tau2_fudge * A3D_ELEM(PPref.data, k, i, j);
-			A3D_ELEM(PPref.data, k, i, j) += grad_stepsize * Fgrad;
+					Complex Fgrad = fsc * A3D_ELEM(data, k, i, j) - (1. - fsc) / tau2_fudge * A3D_ELEM(PPref.data, k, i, j);
+					A3D_ELEM(PPref.data, k, i, j) += grad_stepsize * Fgrad;
+				}
+				else if (j >= 0)
+					break;
+			}
 		}
 	}
 #ifdef WRITE_DIFF
 	{
-		FourierTransformer transformer;
-		transformer.setReal(vol_out);
-		MultidimArray<Complex>& Ftmp = transformer.getFourierReference();
+		FourierTransformer diff_transformer;
+		diff_transformer.setReal(vol_out);
+		MultidimArray<Complex>& Ftmp = diff_transformer.getFourierReference();
 		Projector::decenter(data, Ftmp, max_r2);
 		Image<RFLOAT> Idiff;
-		windowToOridimRealSpace(transformer, Idiff(), printTimes);
+		windowToOridimRealSpace(diff_transformer, Idiff(), printTimes);
 		Idiff.write("diff.mrc");
 	}
 #endif
 
-	// Set Fconv to the right size
-	if (ref_dim == 2) {
-		vol_out.setDimensions(pad_size, pad_size, 1, 1);
-	}
-	else {
-		// Too costly to actually allocate the space
-		// Trick transformer with the right dimensions
-		vol_out.setDimensions(pad_size, pad_size, pad_size, 1);
-	}
-
-	FourierTransformer transformer;
-	transformer.setReal(vol_out); // Fake set real. 1. Allocate space for Fconv 2. calculate plans.
+	// Allocate Fconv directly without fake setReal(vol_out) so cached padoridim FFTW plans
+	// in *ext_transformer remain intact across computeFourierTransformMap & windowToOridimRealSpace!
+	FourierTransformer local_transformer;
+	FourierTransformer &transformer = (ext_transformer != NULL) ? *ext_transformer : local_transformer;
 	MultidimArray<Complex>& Fconv = transformer.getFourierReference();
+	if (ref_dim == 2)
+		Fconv.reshape(1, pad_size, pad_size / 2 + 1);
+	else
+		Fconv.reshape(pad_size, pad_size, pad_size / 2 + 1);
+	vol_out.clear();
 
-	// Now do inverse FFT and window to original size in real-space
-	// Pass the transformer to prevent making and clearing a new one before clearing the one declared above....
-	// The latter may give memory problems as detected by electric fence....
 	Projector::decenter(PPref.data, Fconv, max_r2);
+	PPref.data.clear();
 //	RCTIC(ReconTimer,ReconS_17);
 	windowToOridimRealSpace(transformer, vol_out, printTimes);
 //	RCTOC(ReconTimer,ReconS_17);
+
+	if (ext_transformer == NULL)
+	{
+		transformer.clear();
+	}
+	else
+	{
+		transformer.fFourier.clear();
+		transformer.fReal = NULL;
+		transformer.dataPtr = NULL;
+	}
 
 #ifdef DEBUG_NGD
 	Image<RFLOAT> Itmp;
@@ -2136,25 +3076,37 @@ void BackProjector::reconstructGrad(
 #endif
 }
 
-void BackProjector::symmetrise(int nr_helical_asu, RFLOAT helical_twist, RFLOAT helical_rise, int threads)
+void BackProjector::symmetrise(int nr_helical_asu, RFLOAT helical_twist, RFLOAT helical_rise, int threads,
+		bool use_gpu, int gpu_dev_id, size_t min_free_gpu_bytes)
 {
 	// First make sure the input arrays are obeying Hermitian symmetry,
 	// which is assumed in the rotation operators of both helical and point group symmetry
-	enforceHermitianSymmetry();
+	enforceHermitianSymmetry(threads);
 
 	// Then apply helical and point group symmetry (order irrelevant?)
 	applyHelicalSymmetry(nr_helical_asu, helical_twist, helical_rise, threads);
 
-	applyPointGroupSymmetry(threads);
+	applyPointGroupSymmetry(threads, use_gpu, gpu_dev_id, min_free_gpu_bytes);
 }
 
-void BackProjector::enforceHermitianSymmetry()
+void BackProjector::enforceHermitianSymmetry(int nr_threads)
 {
-	for (int iz = STARTINGZ(data); iz <=FINISHINGZ(data); iz++)
+	const int z0 = STARTINGZ(data);
+	const int z1 = FINISHINGZ(data);
+	const int y1 = FINISHINGY(data);
+	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && ((long int)(z1 - z0 + 1) * (long int)(y1 + 1)) > 4096)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	// S = {(iz, iy) : iy >= (iz<0 ? 0 : 1)} and -S are strictly disjoint bijective pairs -> race-free!
+	#pragma omp parallel for schedule(static) num_threads(nr_threads) if(use_omp)
+	for (int iz = z0; iz <= z1; iz++)
 	{
 		// Make sure all points are only included once.
 		int starty = (iz < 0) ? 0 : 1;
-		for (int iy = starty; iy <= FINISHINGY(data); iy++)
+		for (int iy = starty; iy <= y1; iy++)
 		{
 			// I just need to sum the two points, not divide by 2!
 			Complex fsum = (A3D_ELEM(data, iz, iy, 0) + conj(A3D_ELEM(data, -iz, -iy, 0)));
@@ -2189,132 +3141,101 @@ void BackProjector::applyHelicalSymmetry(int nr_helical_asu, RFLOAT helical_twis
 		rotation3DMatrix(rot_ang, 'Z', R);
 		R.setSmallValuesToZero(); // TODO: invert rotation matrix?
 
-		//Only the positive half of the z-range has to be calculated.
-		//The other half is calculated by the x<0 part of the x-loop.
-		#pragma omp parallel for schedule(dynamic) num_threads(threads) default(none) shared(data,weight,sum_data,sum_weight,rmax2,helical_twist,helical_rise,ori_size,padding_factor) firstprivate(hh,R)
-		for (long int k=STARTINGZ(sum_weight); k<=FINISHINGZ(sum_weight); k++)
+		const RFLOAT r00 = R(0, 0), r01 = R(0, 1);
+		const RFLOAT r10 = R(1, 0), r11 = R(1, 1);
+		const bool do_zshift = (ABS(helical_rise) > 0.);
+		const RFLOAT twopi_zshift = do_zshift ? (2.0 * PI * (hh * helical_rise) / (-ori_size * (RFLOAT)padding_factor)) : 0.;
+
+		// Each k slice of sum_data / sum_weight is strictly thread-exclusive -> zero critical section needed!
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(threads)
+		for (long int k = STARTINGZ(sum_weight); k <= FINISHINGZ(sum_weight); k++)
 		{
-			// Allocate minimal 2D slices per thread instead of full 3D arrays
-			MultidimArray<RFLOAT> slice_weight(YSIZE(data), XSIZE(data));
-			MultidimArray<Complex> slice_data(YSIZE(data), XSIZE(data));
-			slice_weight.xdim = sum_weight.xdim;
-			slice_weight.ydim = sum_weight.ydim;
-			slice_weight.yxdim = sum_weight.yxdim;
-			slice_weight.xinit = sum_weight.xinit;
-			slice_weight.yinit = sum_weight.yinit;
-			slice_data.xdim = sum_data.xdim;
-			slice_data.ydim = sum_data.ydim;
-			slice_data.yxdim = sum_data.yxdim;
-			slice_data.xinit = sum_data.xinit;
-			slice_data.yinit = sum_data.yinit;
+			const RFLOAT z = (RFLOAT)k;
+			const RFLOAT z2 = z * z;
+			if (z2 > rmax2) continue;
 
-			slice_weight.initZeros(weight.ydim,weight.xdim);
-			slice_data.initZeros(data.ydim,data.xdim);
-
-			for (long int i=STARTINGY(sum_weight); i<=FINISHINGY(sum_weight); i++)
-			for (long int j=STARTINGX(sum_weight); j<=FINISHINGX(sum_weight); j++)
+			RFLOAT phase_sin = 0., phase_cos = 1.;
+			if (do_zshift)
 			{
-				RFLOAT x = (RFLOAT)j; // STARTINGX(sum_weight) is zero!
-				RFLOAT y = (RFLOAT)i;
-				RFLOAT z = (RFLOAT)k;
-				RFLOAT r2 = x*x + y*y + z*z;
-
-				if (r2 <= rmax2)
-				{
-					// coords_output(x,y) = A * coords_input (xp,yp)
-					RFLOAT xp = x * R(0, 0) + y * R(0, 1);
-					RFLOAT yp = x * R(1, 0) + y * R(1, 1);
-					RFLOAT zp = z;  // Z remains unchanged
-
-					// Only asymmetric half is stored
-					bool is_neg_x = xp < 0;
-					if (is_neg_x)
-					{
-						xp = -xp;
-						yp = -yp;
-						zp = -zp;
-					}
-
-					// Trilinear interpolation (with physical coords)
-					// Subtract STARTINGY and STARTINGZ to accelerate access to data (STARTINGX=0)
-					// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
-					int x0 = FLOOR(xp);
-					RFLOAT fx = xp - x0;
-					int x1 = x0 + 1;
-
-					int y0 = FLOOR(yp);
-					RFLOAT fy = yp - y0;
-					y0 -= STARTINGY(data);
-					int y1 = y0 + 1;
-
-					int z0 = FLOOR(zp);
-					z0 -= STARTINGZ(data);
-
-					// First interpolate (complex) data
-					Complex d00 = DIRECT_A3D_ELEM(data, z0, y0, x0);
-					Complex d01 = DIRECT_A3D_ELEM(data, z0, y0, x1);
-					Complex d10 = DIRECT_A3D_ELEM(data, z0, y1, x0);
-					Complex d11 = DIRECT_A3D_ELEM(data, z0, y1, x1);
-                    Complex dx00 = LIN_INTERP(fx ,d00, d01);
-					Complex dx10 = LIN_INTERP(fx ,d10, d11);
-
-					// Take complex conjugated for half with negative x
-					Complex ddd = LIN_INTERP(fy, dx00, dx10);
-
-					if (is_neg_x) ddd = conj(ddd);
-
-					if (ABS(helical_rise) > 0.)
-					{
-						RFLOAT zshift = hh * helical_rise;
-						zshift /= - ori_size * (RFLOAT)padding_factor;
-						RFLOAT dotp = 2 * PI * (z * zshift);
-						RFLOAT a = cos(dotp);
-						RFLOAT b = sin(dotp);
-						RFLOAT c = ddd.real;
-						RFLOAT d = ddd.imag;
-						RFLOAT ac = a * c;
-						RFLOAT bd = b * d;
-						RFLOAT ab_cd = (a + b) * (c + d);
-						ddd = Complex(ac - bd, ab_cd - ac - bd);
-					}
-					// Accumulated sum of the data term
-					A2D_ELEM(slice_data,i,j) += ddd;
-
-					// Then interpolate (real) weight
-					RFLOAT dd00 = DIRECT_A3D_ELEM(weight, z0, y0, x0);
-					RFLOAT dd01 = DIRECT_A3D_ELEM(weight, z0, y0, x1);
-					RFLOAT dd10 = DIRECT_A3D_ELEM(weight, z0, y1, x0);
-					RFLOAT dd11 = DIRECT_A3D_ELEM(weight, z0, y1, x1);
-					RFLOAT ddx00 = LIN_INTERP(fx, dd00, dd01);
-					RFLOAT ddx10 = LIN_INTERP(fx, dd10, dd11);
-
-					A2D_ELEM(slice_weight,i,j) += LIN_INTERP(fy, ddx00, ddx10);
-				}
+				const RFLOAT dotp = twopi_zshift * z;
+#ifdef RELION_SINGLE_PRECISION
+				SINCOSF(dotp, &phase_sin, &phase_cos);
+#else
+				SINCOS(dotp, &phase_sin, &phase_cos);
+#endif
 			}
-			#pragma omp critical
+
+			for (long int i = STARTINGY(sum_weight); i <= FINISHINGY(sum_weight); i++)
 			{
-				for (long int i=STARTINGY(sum_weight); i<=FINISHINGY(sum_weight); i++)
-				for (long int j=STARTINGX(sum_weight); j<=FINISHINGX(sum_weight); j++)
+				const RFLOAT y = (RFLOAT)i;
+				const RFLOAT yz2 = z2 + y * y;
+				if (yz2 > rmax2) continue;
+				for (long int j = STARTINGX(sum_weight); j <= FINISHINGX(sum_weight); j++)
 				{
-					RFLOAT x = (RFLOAT)j; // STARTINGX(sum_weight) is zero!
-					RFLOAT y = (RFLOAT)i;
-					RFLOAT z = (RFLOAT)k;
-					RFLOAT r2 = x*x + y*y + z*z;
-					if (r2 <= rmax2)
+					const RFLOAT x = (RFLOAT)j;
+					if (yz2 + x * x <= rmax2)
 					{
-						A3D_ELEM(sum_data,k,i,j) += A2D_ELEM(slice_data,i,j);
-						A3D_ELEM(sum_weight,k,i,j) += A2D_ELEM(slice_weight,i,j);
+						RFLOAT xp = x * r00 + y * r01;
+						RFLOAT yp = x * r10 + y * r11;
+						RFLOAT zp = z;
+
+						bool is_neg_x = xp < 0;
+						if (is_neg_x)
+						{
+							xp = -xp;
+							yp = -yp;
+							zp = -zp;
+						}
+
+						int x0 = FLOOR(xp);
+						RFLOAT fx = xp - x0;
+						int x1 = x0 + 1;
+
+						int y0 = FLOOR(yp);
+						RFLOAT fy = yp - y0;
+						y0 -= STARTINGY(data);
+						int y1 = y0 + 1;
+
+						int z0 = FLOOR(zp);
+						z0 -= STARTINGZ(data);
+
+						Complex d00 = DIRECT_A3D_ELEM(data, z0, y0, x0);
+						Complex d01 = DIRECT_A3D_ELEM(data, z0, y0, x1);
+						Complex d10 = DIRECT_A3D_ELEM(data, z0, y1, x0);
+						Complex d11 = DIRECT_A3D_ELEM(data, z0, y1, x1);
+						Complex dx00 = LIN_INTERP(fx, d00, d01);
+						Complex dx10 = LIN_INTERP(fx, d10, d11);
+						Complex ddd = LIN_INTERP(fy, dx00, dx10);
+
+						if (is_neg_x) ddd = conj(ddd);
+
+						if (do_zshift)
+						{
+							const RFLOAT c = ddd.real;
+							const RFLOAT d = ddd.imag;
+							ddd = Complex(phase_cos * c - phase_sin * d, phase_cos * d + phase_sin * c);
+						}
+						A3D_ELEM(sum_data, k, i, j) += ddd;
+
+						RFLOAT dd00 = DIRECT_A3D_ELEM(weight, z0, y0, x0);
+						RFLOAT dd01 = DIRECT_A3D_ELEM(weight, z0, y0, x1);
+						RFLOAT dd10 = DIRECT_A3D_ELEM(weight, z0, y1, x0);
+						RFLOAT dd11 = DIRECT_A3D_ELEM(weight, z0, y1, x1);
+						RFLOAT ddx00 = LIN_INTERP(fx, dd00, dd01);
+						RFLOAT ddx10 = LIN_INTERP(fx, dd10, dd11);
+
+						A3D_ELEM(sum_weight, k, i, j) += LIN_INTERP(fy, ddx00, ddx10);
 					}
 				}
 			}
 		}
 	}
 
-	data = sum_data;
-	weight = sum_weight;
+	data.moveFrom(sum_data);
+	weight.moveFrom(sum_weight);
 }
 
-void BackProjector::applyPointGroupSymmetry(int threads)
+void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_dev_id, size_t min_free_gpu_bytes)
 {
 
 //#define DEBUG_SYMM
@@ -2323,201 +3244,253 @@ void BackProjector::applyPointGroupSymmetry(int threads)
 	std::cerr << " SL.true_symNo= " << SL.true_symNo << std::endl;
 #endif
 
-	int rmax2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
-	if (SL.SymsNo() > 0 && ref_dim == 3)
+	const int rmax2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
+	const int nsym = SL.SymsNo();
+	if (nsym > 0 && ref_dim == 3)
 	{
-		Matrix2D<RFLOAT> L(4, 4), R(4, 4); // A matrix from the list
+		Matrix2D<RFLOAT> L(4, 4), R(4, 4);
+		struct SymR3 { RFLOAT r00, r01, r02, r10, r11, r12, r20, r21, r22; };
+		std::vector<SymR3> R_mats(nsym);
+		for (int isym = 0; isym < nsym; isym++)
+		{
+			SL.get_matrices(isym, L, R);
+			R_mats[isym] = { R(0,0), R(0,1), R(0,2), R(1,0), R(1,1), R(1,2), R(2,0), R(2,1), R(2,2) };
+		}
+
+#ifdef _CUDA_ENABLED
+		// I49-S3 (adapted from genisvalentin/relion): exact FP64 GPU point-group symmetrisation.
+		// RELION_I49_SYMM: 0 = CPU, 1 = GPU (default), 2 = run both and compare.
+		static const int i49_symm_mode = [] {
+			const char *e = std::getenv("RELION_I49_SYMM");
+			return (e == NULL || e[0] == '\0') ? 1 : std::atoi(e);
+		}();
+		MultidimArray<Complex> symm_gpu_data;
+		MultidimArray<RFLOAT> symm_gpu_weight;
+		bool symm_gpu_chk = false;
+		if (use_gpu && i49_symm_mode > 0 && STARTINGX(data) == 0 && STARTINGX(weight) == 0 &&
+		    ZSIZE(data) == ZSIZE(weight) && YSIZE(data) == YSIZE(weight) && XSIZE(data) == XSIZE(weight) &&
+		    STARTINGY(data) == STARTINGY(weight) && STARTINGZ(data) == STARTINGZ(weight) &&
+		    NSIZE(data) == 1 && NSIZE(weight) == 1)
+		{
+			std::vector<double> Rs((size_t)nsym * 9);
+			for (int isym = 0; isym < nsym; isym++)
+			{
+				const SymR3 &m = R_mats[isym];
+				Rs[9 * isym + 0] = (double)m.r00; Rs[9 * isym + 1] = (double)m.r01; Rs[9 * isym + 2] = (double)m.r02;
+				Rs[9 * isym + 3] = (double)m.r10; Rs[9 * isym + 4] = (double)m.r11; Rs[9 * isym + 5] = (double)m.r12;
+				Rs[9 * isym + 6] = (double)m.r20; Rs[9 * isym + 7] = (double)m.r21; Rs[9 * isym + 8] = (double)m.r22;
+			}
+			if (i49_symm_mode == 1)
+			{
+				if (cudaApplyPointGroupSymmetry3D(
+						MULTIDIM_ARRAY(data), MULTIDIM_ARRAY(weight),
+						(int)XSIZE(data), (int)YSIZE(data), (int)ZSIZE(data),
+						STARTINGY(data), STARTINGZ(data), rmax2,
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes))
+					return;
+			}
+			else if (i49_symm_mode == 2)
+			{
+				symm_gpu_data = data;
+				symm_gpu_weight = weight;
+				symm_gpu_chk = cudaApplyPointGroupSymmetry3D(
+						MULTIDIM_ARRAY(symm_gpu_data), MULTIDIM_ARRAY(symm_gpu_weight),
+						(int)XSIZE(symm_gpu_data), (int)YSIZE(symm_gpu_data), (int)ZSIZE(symm_gpu_data),
+						STARTINGY(symm_gpu_data), STARTINGZ(symm_gpu_data), rmax2,
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes);
+			}
+		}
+#else
+		(void)use_gpu;
+		(void)gpu_dev_id;
+		(void)min_free_gpu_bytes;
+#endif
+
 		MultidimArray<RFLOAT> sum_weight;
 		MultidimArray<Complex > sum_data;
 
 		// First symmetry operator (not stored in SL) is the identity matrix
 		sum_weight = weight;
 		sum_data = data;
-		// Loop over all other symmetry operators
-		for (int isym = 0; isym < SL.SymsNo(); isym++)
+
+		const long int sz0 = STARTINGZ(sum_weight), sz1 = FINISHINGZ(sum_weight);
+		const long int sy0 = STARTINGY(sum_weight), sy1 = FINISHINGY(sum_weight);
+		const long int sx0 = STARTINGX(sum_weight), sx1 = FINISHINGX(sum_weight);
+		const long int data_sy = STARTINGY(data);
+		const long int data_sz = STARTINGZ(data);
+
+		// Accumulate all symmetry operators per voxel in registers (1 volume sweep instead of nsym sweeps!)
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(threads)
+		for (long int k = sz0; k <= sz1; k++)
 		{
-			SL.get_matrices(isym, L, R);
-#ifdef DEBUG_SYMM
-			std::cerr << " isym= " << isym << " R= " << R << std::endl;
-#endif
-			// Loop over all points in the output (i.e. rotated, or summed) array
-
-			#pragma omp parallel for num_threads(threads)
-			for (long int k=STARTINGZ(sum_weight); k<=FINISHINGZ(sum_weight); k++)
-			for (long int i=STARTINGY(sum_weight); i<=FINISHINGY(sum_weight); i++)
-			for (long int j=STARTINGX(sum_weight); j<=FINISHINGX(sum_weight); j++)
+			const RFLOAT z = (RFLOAT)k;
+			const RFLOAT z2 = z * z;
+			if (z2 > rmax2) continue;
+			for (long int i = sy0; i <= sy1; i++)
 			{
-	        	RFLOAT x = (RFLOAT)j; // STARTINGX(sum_weight) is zero!
-	        	RFLOAT y = (RFLOAT)i;
-	        	RFLOAT z = (RFLOAT)k;
-	        	RFLOAT r2 = x*x + y*y + z*z;
+				const RFLOAT y = (RFLOAT)i;
+				const RFLOAT yz2 = z2 + y * y;
+				if (yz2 > rmax2) continue;
+				Complex* sd_row = &A3D_ELEM(sum_data, k, i, 0);
+				RFLOAT*  sw_row = &A3D_ELEM(sum_weight, k, i, 0);
+				for (long int j = sx0; j <= sx1; j++)
+				{
+					const RFLOAT x = (RFLOAT)j;
+					if (yz2 + x * x > rmax2) continue;
 
-	        	if (r2 <= rmax2)
-	        	{
-	        		// coords_output(x,y) = A * coords_input (xp,yp)
-					RFLOAT xp = x * R(0, 0) + y * R(0, 1) + z * R(0, 2);
-					RFLOAT yp = x * R(1, 0) + y * R(1, 1) + z * R(1, 2);
-					RFLOAT zp = x * R(2, 0) + y * R(2, 1) + z * R(2, 2);
+					Complex acc_d = sd_row[j];
+					RFLOAT  acc_w = sw_row[j];
 
-					bool is_neg_x;
-
-					// Only asymmetric half is stored
-					if (xp < 0)
+					for (int isym = 0; isym < nsym; isym++)
 					{
-						// Get complex conjugated hermitian symmetry pair
-						xp = -xp;
-						yp = -yp;
-						zp = -zp;
-						is_neg_x = true;
+						const SymR3& Rm = R_mats[isym];
+						RFLOAT xp = x * Rm.r00 + y * Rm.r01 + z * Rm.r02;
+						RFLOAT yp = x * Rm.r10 + y * Rm.r11 + z * Rm.r12;
+						RFLOAT zp = x * Rm.r20 + y * Rm.r21 + z * Rm.r22;
+
+						const bool is_neg_x = (xp < 0);
+						if (is_neg_x)
+						{
+							xp = -xp;
+							yp = -yp;
+							zp = -zp;
+						}
+
+						const int x0 = FLOOR(xp);
+						const RFLOAT fx = xp - x0;
+						const int x1 = x0 + 1;
+
+						int y0 = FLOOR(yp);
+						const RFLOAT fy = yp - y0;
+						y0 -= data_sy;
+						const int y1 = y0 + 1;
+
+						int z0 = FLOOR(zp);
+						const RFLOAT fz = zp - z0;
+						z0 -= data_sz;
+						const int z1 = z0 + 1;
+
+						const Complex d000 = DIRECT_A3D_ELEM(data, z0, y0, x0);
+						const Complex d001 = DIRECT_A3D_ELEM(data, z0, y0, x1);
+						const Complex d010 = DIRECT_A3D_ELEM(data, z0, y1, x0);
+						const Complex d011 = DIRECT_A3D_ELEM(data, z0, y1, x1);
+						const Complex d100 = DIRECT_A3D_ELEM(data, z1, y0, x0);
+						const Complex d101 = DIRECT_A3D_ELEM(data, z1, y0, x1);
+						const Complex d110 = DIRECT_A3D_ELEM(data, z1, y1, x0);
+						const Complex d111 = DIRECT_A3D_ELEM(data, z1, y1, x1);
+
+						const Complex dx00 = LIN_INTERP(fx, d000, d001);
+						const Complex dx01 = LIN_INTERP(fx, d100, d101);
+						const Complex dx10 = LIN_INTERP(fx, d010, d011);
+						const Complex dx11 = LIN_INTERP(fx, d110, d111);
+
+						const Complex dxy0 = LIN_INTERP(fy, dx00, dx10);
+						const Complex dxy1 = LIN_INTERP(fy, dx01, dx11);
+						const Complex val_d = LIN_INTERP(fz, dxy0, dxy1);
+						if (is_neg_x)
+							acc_d += conj(val_d);
+						else
+							acc_d += val_d;
+
+						const RFLOAT dd000 = DIRECT_A3D_ELEM(weight, z0, y0, x0);
+						const RFLOAT dd001 = DIRECT_A3D_ELEM(weight, z0, y0, x1);
+						const RFLOAT dd010 = DIRECT_A3D_ELEM(weight, z0, y1, x0);
+						const RFLOAT dd011 = DIRECT_A3D_ELEM(weight, z0, y1, x1);
+						const RFLOAT dd100 = DIRECT_A3D_ELEM(weight, z1, y0, x0);
+						const RFLOAT dd101 = DIRECT_A3D_ELEM(weight, z1, y0, x1);
+						const RFLOAT dd110 = DIRECT_A3D_ELEM(weight, z1, y1, x0);
+						const RFLOAT dd111 = DIRECT_A3D_ELEM(weight, z1, y1, x1);
+
+						const RFLOAT ddx00 = LIN_INTERP(fx, dd000, dd001);
+						const RFLOAT ddx01 = LIN_INTERP(fx, dd100, dd101);
+						const RFLOAT ddx10 = LIN_INTERP(fx, dd010, dd011);
+						const RFLOAT ddx11 = LIN_INTERP(fx, dd110, dd111);
+
+						const RFLOAT ddxy0 = LIN_INTERP(fy, ddx00, ddx10);
+						const RFLOAT ddxy1 = LIN_INTERP(fy, ddx01, ddx11);
+						acc_w += LIN_INTERP(fz, ddxy0, ddxy1);
 					}
-					else
-					{
-						is_neg_x = false;
-					}
 
-					// Trilinear interpolation (with physical coords)
-					// Subtract STARTINGY and STARTINGZ to accelerate access to data (STARTINGX=0)
-					// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
-					int x0 = FLOOR(xp);
-					RFLOAT fx = xp - x0;
-					int x1 = x0 + 1;
+					sd_row[j] = acc_d;
+					sw_row[j] = acc_w;
+				}
+			}
+		}
 
-					int y0 = FLOOR(yp);
-					RFLOAT fy = yp - y0;
-					y0 -=  STARTINGY(data);
-					int y1 = y0 + 1;
-
-					int z0 = FLOOR(zp);
-					RFLOAT fz = zp - z0;
-					z0 -= STARTINGZ(data);
-					int z1 = z0 + 1;
-
-#ifdef CHECK_SIZE
-					if (x0 < 0 || y0 < 0 || z0 < 0 ||
-						x1 < 0 || y1 < 0 || z1 < 0 ||
-						x0 >= XSIZE(data) || y0  >= YSIZE(data) || z0 >= ZSIZE(data) ||
-						x1 >= XSIZE(data) || y1  >= YSIZE(data)  || z1 >= ZSIZE(data) 	)
-					{
-						std::cerr << " x0= " << x0 << " y0= " << y0 << " z0= " << z0 << std::endl;
-						std::cerr << " x1= " << x1 << " y1= " << y1 << " z1= " << z1 << std::endl;
-						data.printShape();
-						REPORT_ERROR("BackProjector::applyPointGroupSymmetry: checksize!!!");
-					}
+		data.moveFrom(sum_data);
+		weight.moveFrom(sum_weight);
+#ifdef _CUDA_ENABLED
+		if (symm_gpu_chk)
+		{
+			double max_d = 0., max_w = 0., ref_d = 0., ref_w = 0.;
+			const size_t n = MULTIDIM_SIZE(data);
+			for (size_t i = 0; i < n; i++)
+			{
+				ref_d = std::max(ref_d, std::max(std::fabs((double)data.data[i].real), std::fabs((double)data.data[i].imag)));
+				max_d = std::max(max_d, std::max(std::fabs((double)data.data[i].real - (double)symm_gpu_data.data[i].real),
+				                                 std::fabs((double)data.data[i].imag - (double)symm_gpu_data.data[i].imag)));
+				ref_w = std::max(ref_w, std::fabs((double)weight.data[i]));
+				max_w = std::max(max_w, std::fabs((double)weight.data[i] - (double)symm_gpu_weight.data[i]));
+			}
+			const double rel_d = (ref_d > 0.) ? max_d / ref_d : max_d;
+			const double rel_w = (ref_w > 0.) ? max_w / ref_w : max_w;
+			std::fprintf(stderr, "I49_SYMM_CHECK nsym=%d n=%zu rel_data=%.3e rel_weight=%.3e\n", nsym, n, rel_d, rel_w);
+			if (rel_d > 1e-12 || rel_w > 1e-12)
+				REPORT_ERROR("I49_SYMM_CHECK: GPU point-group symmetry differs from CPU beyond 1e-12");
+		}
 #endif
-					// First interpolate (complex) data
-					Complex d000 = DIRECT_A3D_ELEM(data, z0, y0, x0);
-					Complex d001 = DIRECT_A3D_ELEM(data, z0, y0, x1);
-					Complex d010 = DIRECT_A3D_ELEM(data, z0, y1, x0);
-					Complex d011 = DIRECT_A3D_ELEM(data, z0, y1, x1);
-					Complex d100 = DIRECT_A3D_ELEM(data, z1, y0, x0);
-					Complex d101 = DIRECT_A3D_ELEM(data, z1, y0, x1);
-					Complex d110 = DIRECT_A3D_ELEM(data, z1, y1, x0);
-					Complex d111 = DIRECT_A3D_ELEM(data, z1, y1, x1);
-
-					Complex dx00 = LIN_INTERP(fx, d000, d001);
-					Complex dx01 = LIN_INTERP(fx, d100, d101);
-					Complex dx10 = LIN_INTERP(fx, d010, d011);
-					Complex dx11 = LIN_INTERP(fx, d110, d111);
-
-					Complex dxy0 = LIN_INTERP(fy, dx00, dx10);
-					Complex dxy1 = LIN_INTERP(fy, dx01, dx11);
-
-					// Take complex conjugated for half with negative x
-					if (is_neg_x)
-					{
-						A3D_ELEM(sum_data, k, i, j) += conj(LIN_INTERP(fz, dxy0, dxy1));
-					}
-					else
-					{
-						A3D_ELEM(sum_data, k, i, j) += LIN_INTERP(fz, dxy0, dxy1);
-					}
-
-					// Then interpolate (real) weight
-					RFLOAT dd000 = DIRECT_A3D_ELEM(weight, z0, y0, x0);
-					RFLOAT dd001 = DIRECT_A3D_ELEM(weight, z0, y0, x1);
-					RFLOAT dd010 = DIRECT_A3D_ELEM(weight, z0, y1, x0);
-					RFLOAT dd011 = DIRECT_A3D_ELEM(weight, z0, y1, x1);
-					RFLOAT dd100 = DIRECT_A3D_ELEM(weight, z1, y0, x0);
-					RFLOAT dd101 = DIRECT_A3D_ELEM(weight, z1, y0, x1);
-					RFLOAT dd110 = DIRECT_A3D_ELEM(weight, z1, y1, x0);
-					RFLOAT dd111 = DIRECT_A3D_ELEM(weight, z1, y1, x1);
-
-					RFLOAT ddx00 = LIN_INTERP(fx, dd000, dd001);
-					RFLOAT ddx01 = LIN_INTERP(fx, dd100, dd101);
-					RFLOAT ddx10 = LIN_INTERP(fx, dd010, dd011);
-					RFLOAT ddx11 = LIN_INTERP(fx, dd110, dd111);
-
-					RFLOAT ddxy0 = LIN_INTERP(fy, ddx00, ddx10);
-					RFLOAT ddxy1 = LIN_INTERP(fy, ddx01, ddx11);
-
-					A3D_ELEM(sum_weight, k, i, j) += LIN_INTERP(fz, ddxy0, ddxy1);
-
-	        	} // end if r2 <= rmax2
-
-	        } // end loop over all elements of sum_weight
-
-	    } // end loop over symmetry operators
-
-	    data = sum_data;
-	    weight = sum_weight;
-	    // Average
-	    // The division should only be done if we would search all (C1) directions, not if we restrict the angular search!
-	    /*
-	    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(data)
-	    {
-	    	DIRECT_MULTIDIM_ELEM(data, n) = DIRECT_MULTIDIM_ELEM(sum_data, n) / (RFLOAT)(SL.SymsNo() + 1);
-	    	DIRECT_MULTIDIM_ELEM(weight, n) = DIRECT_MULTIDIM_ELEM(sum_weight, n) / (RFLOAT)(SL.SymsNo() + 1);
-	    }
-	    */
 	}
-
 }
 
 void BackProjector::convoluteBlobRealSpace(FourierTransformer &transformer, bool do_mask)
 {
-
 	MultidimArray<RFLOAT> Mconv;
-	int padhdim = pad_size / 2;
+	const int padhdim = pad_size / 2;
 
-	// Set up right dimension of real-space array
-	// TODO: resize this according to r_max!!!
-	if (ref_dim==2)
+	if (ref_dim == 2)
 		Mconv.reshape(pad_size, pad_size);
 	else
 		Mconv.reshape(pad_size, pad_size, pad_size);
 
-	// inverse FFT
 	transformer.setReal(Mconv);
 	transformer.inverseFourierTransform();
 
-	// Blob normalisation in Fourier space
-	RFLOAT normftblob = tab_ftblob(0.);
+	const RFLOAT normftblob = tab_ftblob(0.);
+	const RFLOAT inv_normftblob = (RFLOAT)1.0 / normftblob;
+	const RFLOAT inv_oripad = (RFLOAT)1.0 / (RFLOAT)(ori_size * padding_factor);
+	const RFLOAT mask_rval = (RFLOAT)1.0 / ((RFLOAT)2.0 * (RFLOAT)padding_factor);
+	const long int mz = ZSIZE(Mconv), my = YSIZE(Mconv), mx = XSIZE(Mconv);
+	const bool use_omp = (ref_dim == 3 && NZYXSIZE(Mconv) > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 
-	// TMP DEBUGGING
-	//struct blobtype blob;
-	//blob.order = 0;
-	//blob.radius = 1.9 * padding_factor;
-	//blob.alpha = 15;
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = 0; k < mz; k++)
+	{
+		const long int kp = (k < padhdim) ? k : (k - pad_size);
+		const long int kp2 = kp * kp;
+		for (long int i = 0; i < my; i++)
+		{
+			const long int ip = (i < padhdim) ? i : (i - pad_size);
+			const long int ki2 = kp2 + ip * ip;
+			RFLOAT* mrow = &DIRECT_A3D_ELEM(Mconv, k, i, 0);
+			for (long int j = 0; j < mx; j++)
+			{
+				const long int jp = (j < padhdim) ? j : (j - pad_size);
+				const RFLOAT rval = sqrt((RFLOAT)(ki2 + jp * jp)) * inv_oripad;
+				if (do_mask && rval > mask_rval)
+					mrow[j] = 0.;
+				else
+					mrow[j] *= tab_ftblob(rval) * inv_normftblob;
+			}
+		}
+	}
 
-    // Multiply with FT of the blob kernel
-	FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(Mconv)
-    {
-		int kp = (k < padhdim) ? k : k - pad_size;
-		int ip = (i < padhdim) ? i : i - pad_size;
-		int jp = (j < padhdim) ? j : j - pad_size;
-    	RFLOAT rval = sqrt ( (RFLOAT)(kp * kp + ip * ip + jp * jp) ) / (ori_size * padding_factor);
-    	//if (kp==0 && ip==0 && jp > 0)
-		//	std::cerr << " jp= " << jp << " rval= " << rval << " tab_ftblob(rval) / normftblob= " << tab_ftblob(rval) / normftblob << " ori_size/2= " << ori_size/2 << std::endl;
-    	// In the final reconstruction: mask the real-space map beyond its original size to prevent aliasing ghosts
-    	// Note that rval goes until 1/2 in the oversampled map
-    	if (do_mask && rval > 1./(2. * padding_factor))
-    		DIRECT_A3D_ELEM(Mconv, k, i, j) = 0.;
-    	else
-    		DIRECT_A3D_ELEM(Mconv, k, i, j) *= (tab_ftblob(rval) / normftblob);
-    }
-
-    // forward FFT to go back to Fourier-space
-    transformer.FourierTransform();
+	transformer.FourierTransform();
+	transformer.fReal = NULL;
+	transformer.dataPtr = NULL;
 }
 
 void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes)
@@ -2546,6 +3519,227 @@ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, Mul
 	// make sure padoridim is even
 	padoridim += padoridim%2;
 	RFLOAT normfft;
+
+	// Wave 14B (D6b, adapted from moritztng/tt-cryo relion5-window-ifft-pruned):
+	// For 3D padded CPU reconstructions (e.g., 720^3 -> 360^3 or 1024^3 -> 512^3 on VRAM fallback),
+	// replace windowFourierTransform(padoridim) + CenterFFTbySign + full padoridim^3 iFFT + crop + scale
+	// with a pruned separable 3D iFFT that never allocates padoridim^3 arrays.
+#if !defined(MKLFFT)
+	static const int d6_win_pruned_mode = []() {
+		const char *e = std::getenv("RELION_WINDOW_PRUNED");
+		return (e && *e) ? std::atoi(e) : 1;
+	}();
+	const int Zin = (int)ZSIZE(Fin), Yin = (int)YSIZE(Fin), Xin = (int)XSIZE(Fin);
+	const bool can_pruned_win = (d6_win_pruned_mode > 0) &&
+		(ref_dim == 3) && (ori_size > 0) && (ori_size % 2 == 0) && (padoridim >= ori_size) && (padoridim % 2 == 0) &&
+		(padoridim > ori_size || Yin < padoridim) &&
+		(Zin == Yin) && (Yin / 2 + 1 == Xin) && (Xin <= padoridim / 2 + 1) && (Yin <= padoridim);
+	if (can_pruned_win)
+	{
+#ifdef RELION_SINGLE_PRECISION
+		typedef fftwf_complex d6_cplx;
+		typedef fftwf_plan d6_plan;
+#define D6_FFTW(fn) fftwf_##fn
+#else
+		typedef fftw_complex d6_cplx;
+		typedef fftw_plan d6_plan;
+#define D6_FFTW(fn) fftw_##fn
+#endif
+		const int P = padoridim, Ph = P / 2 + 1, N = ori_size, w0 = P / 2 - N / 2;
+		if (data_dim == 3)
+			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor);
+		else
+			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor * ori_size);
+		const RFLOAT inv_norm = (RFLOAT)1.0 / normfft;
+		const bool apply_sphere = (Ph > Xin);
+		const long int max_r2_in = (long int)(Xin - 1) * (long int)(Xin - 1);
+
+		MultidimArray<Complex> Fin_ref;
+		if (d6_win_pruned_mode == 2)
+			Fin_ref = Fin;
+
+		// Precompute logical frequencies and target indices in even P-grid for Fin's Z/Y axes
+		std::vector<int> f_in(Yin), o_idx(Yin);
+		for (int m = 0; m < Yin; m++)
+		{
+			const int f = (m < Xin) ? m : (m - Yin);
+			f_in[m] = f;
+			o_idx[m] = (f < 0) ? (f + P) : f;
+		}
+
+		// Create 1D plans inside shared FourierTransformer_fftw_plan lock with 1 thread
+		d6_plan pz = NULL, py = NULL, px = NULL;
+		d6_cplx *plan_a = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * P);
+		d6_cplx *plan_b = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * P);
+		RFLOAT *plan_r = (RFLOAT *)D6_FFTW(malloc)(sizeof(RFLOAT) * P);
+		if (!plan_a || !plan_b || !plan_r)
+			REPORT_ERROR("BackProjector::windowToOridimRealSpace(D6): out of memory for plan scratch");
+		#pragma omp critical(FourierTransformer_fftw_plan)
+		{
+#if defined(HAVE_FFTW_THREADS)
+			D6_FFTW(plan_with_nthreads)(1);
+#endif
+			pz = D6_FFTW(plan_dft_1d)(P, plan_a, plan_b, FFTW_BACKWARD, FFTW_ESTIMATE);
+			py = pz;
+			px = D6_FFTW(plan_dft_c2r_1d)(P, plan_a, plan_r, FFTW_ESTIMATE);
+#if defined(HAVE_FFTW_THREADS)
+			D6_FFTW(plan_with_nthreads)(FourierTransformer::getFftwPlanThreads());
+#endif
+		}
+		D6_FFTW(free)(plan_a); D6_FFTW(free)(plan_b); D6_FFTW(free)(plan_r);
+
+		const size_t t1_sz = (size_t)N * (size_t)Yin * (size_t)Xin;
+		const size_t t2_sz = (size_t)N * (size_t)N * (size_t)Xin;
+		std::vector<Complex> T1(t1_sz, Complex(0., 0.));
+		std::vector<Complex> T2(t2_sz);
+		Mout.resizeNoCp(1, N, N, N);
+
+		const bool use_omp =
+#ifdef _OPENMP
+			!omp_in_parallel()
+#else
+			false
+#endif
+			;
+
+		#pragma omp parallel if(use_omp)
+		{
+			d6_cplx *a = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * P);
+			d6_cplx *b = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * P);
+			RFLOAT *rout = (RFLOAT *)D6_FFTW(malloc)(sizeof(RFLOAT) * P);
+			if (!a || !b || !rout)
+				REPORT_ERROR("BackProjector D6 pruned 3D inverse FFT: fftw_malloc failed");
+
+			// Pass 1: Z inverse 1D FFTs for active (i_in, jp) pencils -> crop Z to [w0 .. w0+N-1]
+			#pragma omp for collapse(2) schedule(dynamic, 32)
+			for (int i_in = 0; i_in < Yin; i_in++)
+			{
+				for (int jp = 0; jp < Xin; jp++)
+				{
+					const long int ip = f_in[i_in];
+					const long int ip2_jp2 = ip * ip + (long int)jp * (long int)jp;
+					if (apply_sphere && ip2_jp2 > max_r2_in)
+						continue;
+					memset(a, 0, sizeof(d6_cplx) * P);
+					for (int k_in = 0; k_in < Zin; k_in++)
+					{
+						const long int kp = f_in[k_in];
+						if (apply_sphere && (kp * kp + ip2_jp2 > max_r2_in))
+							continue;
+						Complex v = DIRECT_A3D_ELEM(Fin, k_in, i_in, jp);
+						// CenterFFTbySign on even P-grid uses logical (kp ^ ip ^ jp) & 1
+						if (((kp ^ ip ^ (long int)jp) & 1L) != 0L)
+						{
+							v.real = -v.real;
+							v.imag = -v.imag;
+						}
+						const int ok = o_idx[k_in];
+						a[ok][0] = v.real;
+						a[ok][1] = v.imag;
+					}
+					D6_FFTW(execute_dft)(pz, a, b);
+					for (int z = 0; z < N; z++)
+					{
+						const d6_cplx &vz = b[w0 + z];
+						T1[((size_t)z * (size_t)Yin + (size_t)i_in) * (size_t)Xin + (size_t)jp] = Complex(vz[0], vz[1]);
+					}
+				}
+			}
+
+			// Pass 2: Y inverse 1D FFTs for each (z, jp) -> crop Y to [w0 .. w0+N-1]
+			#pragma omp for collapse(2) schedule(static)
+			for (int z = 0; z < N; z++)
+			{
+				for (int jp = 0; jp < Xin; jp++)
+				{
+					memset(a, 0, sizeof(d6_cplx) * P);
+					const Complex *src_z = &T1[(size_t)z * (size_t)Yin * (size_t)Xin + (size_t)jp];
+					for (int i_in = 0; i_in < Yin; i_in++)
+					{
+						const Complex &v = src_z[(size_t)i_in * (size_t)Xin];
+						const int oi = o_idx[i_in];
+						a[oi][0] = v.real;
+						a[oi][1] = v.imag;
+					}
+					D6_FFTW(execute_dft)(py, a, b);
+					Complex *dst_z = &T2[(size_t)z * (size_t)N * (size_t)Xin + (size_t)jp];
+					for (int y = 0; y < N; y++)
+					{
+						const d6_cplx &vy = b[w0 + y];
+						dst_z[(size_t)y * (size_t)Xin] = Complex(vy[0], vy[1]);
+					}
+				}
+			}
+
+			// Pass 3: X inverse 1D c2r FFTs for each (z, y) -> crop X to [w0 .. w0+N-1] and scale by 1/normfft
+			#pragma omp for collapse(2) schedule(static)
+			for (int z = 0; z < N; z++)
+			{
+				for (int y = 0; y < N; y++)
+				{
+					memset(a, 0, sizeof(d6_cplx) * Ph);
+					const Complex *src_zy = &T2[((size_t)z * (size_t)N + (size_t)y) * (size_t)Xin];
+					for (int jp = 0; jp < Xin; jp++)
+					{
+						a[jp][0] = src_zy[jp].real;
+						a[jp][1] = src_zy[jp].imag;
+					}
+					D6_FFTW(execute_dft_c2r)(px, a, rout);
+					RFLOAT *dst_zy = &DIRECT_A3D_ELEM(Mout, z, y, 0);
+					for (int x = 0; x < N; x++)
+						dst_zy[x] = rout[w0 + x] * inv_norm;
+				}
+			}
+
+			D6_FFTW(free)(a);
+			D6_FFTW(free)(b);
+			D6_FFTW(free)(rout);
+		}
+
+		#pragma omp critical(FourierTransformer_fftw_plan)
+		{
+			D6_FFTW(destroy_plan)(pz);
+			D6_FFTW(destroy_plan)(px);
+		}
+#undef D6_FFTW
+
+		Fin.clear();
+		transformer.fReal = NULL;
+		Mout.setXmippOrigin();
+		softMaskOutsideMap(Mout);
+
+		if (d6_win_pruned_mode == 2)
+		{
+			FourierTransformer ref_tr;
+			ref_tr.getFourierReference() = Fin_ref;
+			MultidimArray<Complex> &ref_fin = ref_tr.getFourierReference();
+			windowFourierTransform(ref_fin, padoridim);
+			MultidimArray<RFLOAT> Mref(padoridim, padoridim, padoridim);
+			Mref.setXmippOrigin();
+			CenterFFTbySign(ref_fin);
+			ref_tr.setReal(Mref);
+			ref_tr.inverseFourierTransform();
+			Mref.setXmippOrigin();
+			Mref.window(FIRST_XMIPP_INDEX(ori_size), FIRST_XMIPP_INDEX(ori_size), FIRST_XMIPP_INDEX(ori_size),
+			            LAST_XMIPP_INDEX(ori_size), LAST_XMIPP_INDEX(ori_size), LAST_XMIPP_INDEX(ori_size));
+			Mref.setXmippOrigin();
+			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mref)
+				DIRECT_MULTIDIM_ELEM(Mref, n) *= inv_norm;
+			softMaskOutsideMap(Mref);
+			double max_err = 0.0, max_mag = 1.0;
+			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mout)
+			{
+				const double rv = (double)DIRECT_MULTIDIM_ELEM(Mref, n);
+				const double gv = (double)DIRECT_MULTIDIM_ELEM(Mout, n);
+				max_mag = std::max(max_mag, std::fabs(rv));
+				max_err = std::max(max_err, std::fabs(gv - rv));
+			}
+			if (max_err > 1e-10 * max_mag)
+				REPORT_ERROR("RELION_WINDOW_PRUNED=2 self-check mismatch against stock 3D iFFT");
+		}
+		return;
+	}
+#endif
 
 //#define DEBUG_WINDOWORIDIMREALSPACE
 #ifdef DEBUG_WINDOWORIDIMREALSPACE
@@ -2633,7 +3827,19 @@ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, Mul
 	// Normalisation factor of FFTW
 	// The Fourier Transforms are all "normalised" for 2D transforms of size = ori_size x ori_size
 	RCTIC(OriDimTimer,OriDim8);
-	Mout /= normfft;
+	{
+		const RFLOAT inv_norm = (RFLOAT)1.0 / normfft;
+		const long int msz = NZYXSIZE(Mout);
+		RFLOAT* mp = MULTIDIM_ARRAY(Mout);
+		const bool use_omp = (msz > 65536)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int n = 0; n < msz; n++)
+			mp[n] *= inv_norm;
+	}
 	RCTOC(OriDimTimer,OriDim8);
 #ifdef DEBUG_WINDOWORIDIMREALSPACE
 	tt()=Mout;

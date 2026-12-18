@@ -128,22 +128,28 @@ void AccProjectorPlan::setup(
 
 	std::vector< RFLOAT > oversampled_rot, oversampled_tilt, oversampled_psi;
 
-	AccPtr<XFLOAT> alphas =  eulers.make<XFLOAT>(nr_dir * nr_psi * nr_oversampled_rot * 9);
-	AccPtr<XFLOAT> betas =   eulers.make<XFLOAT>(nr_dir * nr_psi * nr_oversampled_rot * 9);
-	AccPtr<XFLOAT> gammas =  eulers.make<XFLOAT>(nr_dir * nr_psi * nr_oversampled_rot * 9);
+	const size_t max_orient = nr_dir * nr_psi * nr_oversampled_rot;
+	AccPtr<XFLOAT> alphas  = eulers.make<XFLOAT>(max_orient);
+	AccPtr<XFLOAT> betas   = eulers.make<XFLOAT>(sampling.is_3D ? max_orient : 0);
+	AccPtr<XFLOAT> gammas  = eulers.make<XFLOAT>(sampling.is_3D ? max_orient : 0);
 	AccPtr<XFLOAT> adjustL = eulers.make<XFLOAT>((size_t)9);
 	AccPtr<XFLOAT> adjustR = eulers.make<XFLOAT>((size_t)9);
 
 	alphas.hostAlloc();
-	betas.hostAlloc();
-	gammas.hostAlloc();
+	if (sampling.is_3D)
+	{
+		betas.hostAlloc();
+		gammas.hostAlloc();
+	}
 
 	eulers.freeIfSet();
-	eulers.setSize(nr_dir * nr_psi * nr_oversampled_rot * 9);
+#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED)
+	eulers.setSize(max_orient * 9);
 	eulers.hostAlloc();
+#endif
 
 	iorientclasses.freeIfSet();
-	iorientclasses.setSize(nr_dir * nr_psi * nr_oversampled_rot);
+	iorientclasses.setSize(max_orient);
 	iorientclasses.hostAlloc();
 
 	orientation_num = 0;
@@ -264,23 +270,42 @@ void AccProjectorPlan::setup(
 	}
 	TIMING_TOC(TIMING_SAMPLING);
 
-	iorientclasses.resizeHostCopy(orientation_num);
+	if (orientation_num == 0)
+	{
+		iorientclasses.freeIfSet();
+		iorientclasses.setDevicePtr(NULL);
+		iorientclasses.setHostPtr(NULL);
+		iorientclasses.setSize(0);
+		eulers.freeIfSet();
+		eulers.setDevicePtr(NULL);
+		eulers.setHostPtr(NULL);
+		eulers.setSize(0);
+		TIMING_TOC(TIMING_TOP);
+		return;
+	}
+
+	iorientclasses.setSize(orientation_num);
 #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
 	iorientclasses.setStreamAccType(devAcc);
 #endif
 	iorientclasses.putOnDevice();
 
+#if defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+	eulers.setSize(orientation_num * 9);
+	eulers.deviceAlloc();
+#else
 	eulers.resizeHostCopy(orientation_num * 9);
 	eulers.deviceAlloc();
+#endif
 
-	alphas.resizeHostCopy(orientation_num);
+	alphas.setSize(orientation_num);
 	alphas.putOnDevice();
 
 	if(sampling.is_3D)
 	{
-		betas.resizeHostCopy(orientation_num);
+		betas.setSize(orientation_num);
 		betas.putOnDevice();
-		gammas.resizeHostCopy(orientation_num);
+		gammas.setSize(orientation_num);
 		gammas.putOnDevice();
 	}
 
@@ -414,6 +439,53 @@ void AccProjectorPlan::setup(
 	TIMING_TOC(TIMING_TOP);
 }
 
+void AccProjectorPlan::setupSharingEulers(AccProjectorPlan &src, unsigned long iorientclass_offset)
+{
+	orientation_num = src.orientation_num;
+
+	eulers.freeIfSet();
+	eulers.setDevicePtr(NULL);
+	eulers.setHostPtr(NULL);
+	iorientclasses.freeIfSet();
+	iorientclasses.setDevicePtr(NULL);
+	iorientclasses.setHostPtr(NULL);
+
+	if (orientation_num == 0)
+	{
+		eulers.setSize(0);
+		iorientclasses.setSize(0);
+		return;
+	}
+
+	eulers.setSize(src.eulers.getSize());
+	eulers.setDevicePtr(src.eulers.getDevicePtr());
+	eulers.setHostPtr(src.eulers.getHostPtr());
+
+	iorientclasses.setSize(orientation_num);
+
+#ifdef _CUDA_ENABLED
+	iorientclasses.deviceAlloc();
+	cudaCpyDeviceToDevice(src.iorientclasses.getDevicePtr(), iorientclasses.getDevicePtr(), orientation_num, iorientclasses.getStream());
+	if (iorientclass_offset != 0)
+		AccUtilities::add<long unsigned>(BLOCK_SIZE, iorientclasses.getStream(), ~iorientclasses, iorientclass_offset, orientation_num);
+#elif _HIP_ENABLED
+	iorientclasses.deviceAlloc();
+	hipCpyDeviceToDevice(src.iorientclasses.getDevicePtr(), iorientclasses.getDevicePtr(), orientation_num, iorientclasses.getStream());
+	if (iorientclass_offset != 0)
+		AccUtilities::add<long unsigned>(BLOCK_SIZE, iorientclasses.getStream(), ~iorientclasses, iorientclass_offset, orientation_num);
+#elif _SYCL_ENABLED
+	iorientclasses.setStreamAccType(src.iorientclasses.getStream(), src.iorientclasses.getAccType());
+	iorientclasses.allAlloc();
+	for (size_t i = 0; i < orientation_num; i++)
+		iorientclasses[i] = src.iorientclasses[i] + iorientclass_offset;
+	iorientclasses.cpToDevice();
+#else
+	iorientclasses.hostAlloc();
+	for (size_t i = 0; i < orientation_num; i++)
+		iorientclasses[i] = src.iorientclasses[i] + iorientclass_offset;
+#endif
+}
+
 void AccProjectorPlan::printTo(std::ostream &os) // print
 {
 	os << "orientation_num = " << orientation_num << std::endl;
@@ -433,8 +505,12 @@ void AccProjectorPlan::clear()
 {
 	orientation_num = 0;
 	iorientclasses.freeIfSet();
+	iorientclasses.setDevicePtr(NULL);
+	iorientclasses.setHostPtr(NULL);
 	iorientclasses.setSize(0);
 	eulers.freeIfSet();
+	eulers.setDevicePtr(NULL);
+	eulers.setHostPtr(NULL);
 	eulers.setSize(0);
 #ifdef PP_TIMING
 	timer.printTimes(false);

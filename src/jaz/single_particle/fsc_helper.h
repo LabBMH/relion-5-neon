@@ -83,6 +83,21 @@ class FscHelper
                 Image<RFLOAT>& weight0,
                 Image<RFLOAT>& weight1);
 
+        // Zero-copy fused Fourier shift (-tracks[f].x, -tracks[f].y with positive Nyquist)
+        // + clamped FSC table accumulation using a precomputed (s x sh) radial shell LUT.
+        static void buildFscShellLut(
+                int s, int sh, double scale, int max_w,
+                std::vector<int>& shell_lut);
+
+        static void updateFscTableShifted(
+                const std::vector<Image<Complex>>& frames,
+                const std::vector<gravis::d2Vector>& tracks,
+                const Image<Complex>& prediction,
+                const std::vector<int>& shell_lut,
+                Image<RFLOAT>& table,
+                Image<RFLOAT>& weight0,
+                Image<RFLOAT>& weight1);
+
         static void updateFscTableVelWgh(
                 const std::vector<Image<Complex> > &frames,
                 const std::vector<gravis::d2Vector> &velocities,

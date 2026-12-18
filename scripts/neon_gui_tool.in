@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+#
+# RELION-5 Neon Version B — Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
+#
+# Bridges RELION GUI jobs (PostProcess Neon tab & External job presets) cleanly to:
+#   - posthoc_spisonet : 3DFSC + spIsoNet AMP anisotropy restoration + PostProcess
+#   - diag_orient      : relion_neon_diag orient (3DFSC / cFAR / tFAR / SCF*)
+#   - rebalance        : relion_neon_diag orient --rebalance (smart orientation rebalancing)
+#   - diag_class3d     : relion_neon_diag class3d (switching / entropy / P_max)
+#   - diag_scale       : relion_neon_diag scale (per-particle scale audit)
+#   - recovar          : relion_recovar pipeline (isolated JAX/CUDA env, zdim >= 4 guard)
+#   - csparc2star      : relion_csparc2star (accelerated pyem v0.69)
+#
+# Handles standard RELION External job arguments (--o, --j, --pipeline_control, --in_parts,
+# --in_3dref, --in_mask), writes RELION_JOB_EXIT_SUCCESS / RELION_JOB_EXIT_FAILURE and
+# RELION_OUTPUT_NODES.star when invoked as an External job.
+
+set -euo pipefail
+
+python_executable="@PYTHON_EXE_PATH@"
+if [ ! -x "$python_executable" ]; then
+    python_executable="$(command -v python3 || command -v python || true)"
+fi
+if [ -z "$python_executable" ] || [ ! -x "$python_executable" ]; then
+    echo "ERROR: relion_neon_gui_tool could not find a working Python interpreter." >&2
+    exit 1
+fi
+
+script_path="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    script_path="$(readlink -f "$script_path" 2>/dev/null || echo "$script_path")"
+fi
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+export PATH="${script_dir}${PATH:+:$PATH}"
+export MPLBACKEND=Agg
+
+exec "$python_executable" - "$script_dir" "$@" <<'PYEOF'
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run_cmd(cmd, env=None):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    res = subprocess.run([str(c) for c in cmd], env=env)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed with exit code {res.returncode}: {' '.join(str(c) for c in cmd)}")
+
+
+def write_output_nodes(out_dir: Path, nodes):
+    if not nodes:
+        return
+    lines = [
+        "",
+        "# version 50001",
+        "",
+        "data_output_nodes",
+        "",
+        "loop_",
+        "_rlnPipeLineNodeName #1",
+        "_rlnPipeLineNodeTypeLabel #2",
+    ]
+    for path_str, ntype in nodes:
+        lines.append(f"{path_str} {ntype}")
+    lines.append("")
+    (out_dir / "RELION_OUTPUT_NODES.star").write_text("\n".join(lines))
+
+
+def derive_half2(h1: str) -> str:
+    if "half1" in h1:
+        idx = h1.rfind("half1")
+        return h1[:idx] + "half2" + h1[idx + 5:]
+    if "half2" in h1:
+        idx = h1.rfind("half2")
+        return h1[:idx] + "half1" + h1[idx + 5:]
+    return ""
+
+
+def extract_raw_flag(argv, flags):
+    for i, tok in enumerate(argv):
+        if tok in flags and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+            return argv[i + 1]
+        for fl in flags:
+            if tok.startswith(fl + "="):
+                return tok.split("=", 1)[1]
+    return ""
+
+
+def resolve_cuda_env(gpu_str: str):
+    """Map logical GPU ID(s) without clobbering a scheduler-assigned CUDA_VISIBLE_DEVICES."""
+    env = os.environ.copy()
+    gpu_str = str(gpu_str or "").strip()
+    existing = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if existing:
+        devs = [d.strip() for d in existing.split(",") if d.strip()]
+        if gpu_str.isdigit():
+            idx = int(gpu_str)
+            if 0 <= idx < len(devs):
+                env["CUDA_VISIBLE_DEVICES"] = devs[idx]
+                return env, "0"
+        return env, (gpu_str or "0")
+    if gpu_str and "," not in gpu_str and gpu_str.isdigit():
+        env["CUDA_VISIBLE_DEVICES"] = gpu_str
+        return env, "0"
+    return env, (gpu_str or "0")
+
+
+def main():
+    bin_dir = Path(sys.argv[1])
+    argv = sys.argv[2:]
+
+    ap = argparse.ArgumentParser(description="RELION-5 Neon GUI Tool Dispatcher", allow_abbrev=False)
+    ap.add_argument("--tool", required=True,
+                    choices=["posthoc_spisonet", "diag_orient", "rebalance",
+                             "diag_class3d", "diag_scale", "recovar", "csparc2star"])
+    ap.add_argument("--o", "--output", dest="out_dir", required=True)
+    ap.add_argument("--j", "--threads", dest="threads", type=int, default=4)
+    ap.add_argument("--pipeline_control", "--pipeline-control", dest="pipeline_control", nargs="?", const="", default="")
+    ap.add_argument("--external_job", action="store_true", help="Write RELION_JOB_EXIT_SUCCESS/FAILURE markers")
+
+    # Standard RELION External job inputs (nargs="?", const="" handles blank GUI params cleanly)
+    ap.add_argument("--in_movies", nargs="?", const="", default="")
+    ap.add_argument("--in_mics", nargs="?", const="", default="")
+    ap.add_argument("--in_parts", "--particles", dest="in_parts", nargs="?", const="", default="")
+    ap.add_argument("--in_coords", nargs="?", const="", default="")
+    ap.add_argument("--in_3dref", "--half1", dest="in_3dref", nargs="?", const="", default="")
+    ap.add_argument("--in_mask", "--mask", dest="in_mask", nargs="?", const="", default="")
+
+    # Tool-specific options (nargs="?", const="" so blank External param values never crash argparse)
+    ap.add_argument("--half2", nargs="?", const="", default="")
+    ap.add_argument("--angpix", nargs="?", const="-1", default="-1")
+    ap.add_argument("--gpu", nargs="?", const="0", default="0")
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--n_subvolume", type=int, default=200)
+    ap.add_argument("--sym", nargs="?", const="C1", default="C1")
+    ap.add_argument("--rank_by", nargs="?", const="auto", default="auto")
+    ap.add_argument("--bins", type=int, default=200)
+    ap.add_argument("--cap_multiplier", type=float, default=1.5)
+    ap.add_argument("--target_n", type=int, default=0)
+    ap.add_argument("--zdim", type=int, default=4)
+    ap.add_argument("--class3d_dir", nargs="?", const="", default="")
+    ap.add_argument("--cs_file", nargs="?", const="", default="")
+    ap.add_argument("--passthrough", nargs="?", const="", default="")
+    ap.add_argument("--copy_alpha", nargs="?", const="No", default="No")
+    ap.add_argument("--copy_anisomag", nargs="?", const="No", default="No")
+    ap.add_argument("--extra_args", nargs="?", const="", default="")
+
+    try:
+        args, unknown = ap.parse_known_args(argv)
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            raw_pc = extract_raw_flag(argv, ("--pipeline_control", "--pipeline-control"))
+            raw_out = extract_raw_flag(argv, ("--o", "--output"))
+            fail_target = raw_pc or raw_out
+            if fail_target:
+                fail_path = Path(fail_target)
+                fail_path.mkdir(parents=True, exist_ok=True)
+                (fail_path / "RELION_JOB_EXIT_FAILURE").write_text(
+                    f"relion_neon_gui_tool argument parsing failed (exit {exc.code})\n"
+                )
+        raise
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_external = args.external_job or (len(out_dir.parts) >= 2 and out_dir.parts[-2] == "External")
+    extra = shlex.split(args.extra_args) if (args.extra_args and args.extra_args.strip()) else []
+    extra.extend(unknown)
+
+    out_nodes = []
+    try:
+        if args.tool == "posthoc_spisonet":
+            h1 = args.in_3dref
+            h2 = args.half2 or derive_half2(h1)
+            mask = args.in_mask
+            if not h1 or not h2:
+                raise ValueError("posthoc_spisonet requires half-map 1 (with 'half1' in filename) or explicit --half2.")
+            if not mask:
+                raise ValueError("posthoc_spisonet requires a solvent mask (--in_mask / --mask).")
+            sp_bin = bin_dir / "relion_spisonet_neon"
+            pp_bin = bin_dir / "relion_postprocess"
+            fsc3d_mrc = out_dir / "spisonet_fsc3d.mrc"
+            sp_out = out_dir / "spisonet_out"
+            sp_out.mkdir(parents=True, exist_ok=True)
+            env, gpu_arg = resolve_cuda_env(args.gpu)
+
+            run_cmd([sp_bin, "fsc3d", h1, h2, "--mask", mask, "--gpuID", gpu_arg, "-o", fsc3d_mrc], env=env)
+            run_cmd([
+                sp_bin, "reconstruct", "--i1", h1, "--i2", h2,
+                "--aniso_file", fsc3d_mrc, "--mask", mask,
+                "--gpuID", gpu_arg, "--batch_size", "2", "--acc_batches", "2",
+                "--amp", "--epochs", str(args.epochs), "--n_subvolume", str(args.n_subvolume),
+                "--output_dir", sp_out, *extra
+            ], env=env)
+
+            # Prefer deterministic spIsoNet final output filenames before falling back to glob
+            h1_stem = Path(h1).stem
+            h2_stem = Path(h2).stem
+            h1_det = [sp_out / f"corrected_{h1_stem}_filtered.mrc", sp_out / f"corrected_{h1_stem}.mrc"]
+            h2_det = [sp_out / f"corrected_{h2_stem}_filtered.mrc", sp_out / f"corrected_{h2_stem}.mrc"]
+            h1_match = next((p for p in h1_det if p.exists()), None)
+            h2_match = next((p for p in h2_det if p.exists()), None)
+            if h1_match is None or h2_match is None:
+                h1_cands = sorted(
+                    p for p in sp_out.glob("*.mrc")
+                    if ("half1" in p.name or "h1" in p.name) and "epoch" not in p.name
+                )
+                h2_cands = sorted(
+                    p for p in sp_out.glob("*.mrc")
+                    if ("half2" in p.name or "h2" in p.name) and "epoch" not in p.name
+                )
+                if not h1_cands:
+                    h1_cands = sorted(p for p in sp_out.glob("*.mrc") if "half1" in p.name or "h1" in p.name)
+                if not h2_cands:
+                    h2_cands = sorted(p for p in sp_out.glob("*.mrc") if "half2" in p.name or "h2" in p.name)
+                if h1_match is None and h1_cands:
+                    h1_match = h1_cands[0]
+                if h2_match is None and h2_cands:
+                    h2_match = h2_cands[0]
+            if h1_match is None or h2_match is None:
+                raise RuntimeError(f"Could not find restored half-maps inside {sp_out}")
+            dst_h1 = out_dir / "spisonet_half1_class001_unfil.mrc"
+            dst_h2 = out_dir / "spisonet_half2_class001_unfil.mrc"
+            shutil.copy2(h1_match, dst_h1)
+            shutil.copy2(h2_match, dst_h2)
+
+            pp_cmd = [pp_bin, "--i", dst_h1, "--i2", dst_h2, "--mask", mask,
+                      "--o", out_dir / "spisonet_postprocess", "--auto_bfac", "--autob_lowres", "10"]
+            if args.angpix and float(args.angpix) > 0:
+                pp_cmd += ["--angpix", str(args.angpix)]
+            run_cmd(pp_cmd, env=env)
+            out_nodes = [
+                (str(dst_h1), "DensityMap.mrc.relion.halfmap"),
+                (str(out_dir / "spisonet_postprocess_masked.mrc"), "DensityMap.mrc.relion.postprocess.masked"),
+                (str(out_dir / "spisonet_postprocess.star"), "ProcessData.star.relion.postprocess"),
+            ]
+
+        elif args.tool == "diag_orient":
+            diag_bin = bin_dir / "relion_neon_diag"
+            cmd = [diag_bin, "orient", "--json", out_dir / "neon_orient_diag.json",
+                   "--plot", out_dir / "neon_orient_diag.png", "--sym", args.sym]
+            if args.in_3dref:
+                h2 = args.half2 or derive_half2(args.in_3dref)
+                if not h2:
+                    raise ValueError("Could not infer half2 from half1 filename for diag_orient.")
+                cmd += ["--half1", args.in_3dref, "--half2", h2]
+            if args.in_mask:
+                cmd += ["--mask", args.in_mask]
+            if args.in_parts:
+                cmd += ["--particles", args.in_parts]
+            if args.angpix and float(args.angpix) > 0:
+                cmd += ["--apix", str(args.angpix)]
+            if args.threads > 0:
+                cmd += ["--threads", str(args.threads)]
+            cmd += extra
+            run_cmd(cmd)
+
+        elif args.tool == "rebalance":
+            if not args.in_parts:
+                raise ValueError("rebalance requires Input particles STAR (--in_parts).")
+            diag_bin = bin_dir / "relion_neon_diag"
+            out_star = out_dir / "particles_rebalanced.star"
+            cmd = [
+                diag_bin, "orient", "--particles", args.in_parts, "--sym", args.sym,
+                "--rebalance", "--out", out_star,
+                "--rank-by", args.rank_by,
+                "--rebalance-bins", str(args.bins),
+                "--cap-multiplier", str(args.cap_multiplier),
+                "--json", out_dir / "rebalance_summary.json",
+                "--plot", out_dir / "rebalance_plot.png",
+            ]
+            if args.target_n > 0:
+                cmd += ["--target-n", str(args.target_n)]
+            cmd += extra
+            run_cmd(cmd)
+            out_nodes = [(str(out_star), "ParticleGroupMetadata.star.relion")]
+
+        elif args.tool == "diag_class3d":
+            c3d_dir = args.class3d_dir or (str(Path(args.in_parts).parent) if args.in_parts else "")
+            if not c3d_dir:
+                raise ValueError("diag_class3d requires --class3d_dir or Input particles STAR from a Class3D job.")
+            run_cmd([
+                bin_dir / "relion_neon_diag", "class3d", "--dir", c3d_dir,
+                "--json", out_dir / "class3d_diag.json", "--plot", out_dir / "class3d_diag.png", *extra
+            ])
+
+        elif args.tool == "diag_scale":
+            if not args.in_parts:
+                raise ValueError("diag_scale requires Input particles STAR (--in_parts).")
+            run_cmd([
+                bin_dir / "relion_neon_diag", "scale", "-i", args.in_parts,
+                "--json", out_dir / "scale_diag.json", "--plot", out_dir / "scale_diag.png", *extra
+            ])
+
+        elif args.tool == "recovar":
+            if not args.in_parts:
+                raise ValueError("recovar requires Input particles STAR (--in_parts).")
+            zdim = max(4, int(args.zdim))
+            if int(args.zdim) < 4:
+                print(f"WARNING: Clamping RECOVAR zdim from {args.zdim} -> 4 (upstream zdim<4 plot bug guard).", flush=True)
+            cmd = [
+                bin_dir / "relion_recovar", "pipeline", args.in_parts,
+                "-o", out_dir / "recovar_out", "--zdim", str(zdim),
+            ]
+            if args.in_mask:
+                cmd += ["--mask", args.in_mask]
+            elif not any(tok == "--mask" or tok.startswith("--mask=") for tok in extra):
+                cmd += ["--mask", "from_halfmaps"]
+            cmd += extra
+            env, _ = resolve_cuda_env(args.gpu)
+            run_cmd(cmd, env=env)
+
+        elif args.tool == "csparc2star":
+            cs_file = args.cs_file
+            if not cs_file:
+                raise ValueError("csparc2star requires --cs_file pointing to CryoSPARC .cs file.")
+            out_star = out_dir / "particles_converted.star"
+            cmd = [bin_dir / "relion_csparc2star", cs_file]
+            if args.passthrough:
+                cmd.append(args.passthrough)
+            cmd.append(out_star)
+            if str(args.copy_alpha).strip().lower() in ("yes", "true", "1"):
+                cmd.append("--copy-alpha")
+            if str(args.copy_anisomag).strip().lower() in ("yes", "true", "1"):
+                cmd.append("--copy-anisomag")
+            cmd += extra
+            run_cmd(cmd)
+            out_nodes = [(str(out_star), "ParticleGroupMetadata.star.relion")]
+
+        if is_external:
+            write_output_nodes(out_dir, out_nodes)
+            (out_dir / "RELION_JOB_EXIT_SUCCESS").write_text("SUCCESS\n")
+        print(f"relion_neon_gui_tool ({args.tool}) completed cleanly -> {out_dir}", flush=True)
+    except Exception as exc:
+        print(f"ERROR in relion_neon_gui_tool ({args.tool}): {exc}", file=sys.stderr, flush=True)
+        fail_dir = Path(args.pipeline_control) if args.pipeline_control else out_dir
+        if is_external or args.pipeline_control:
+            fail_dir.mkdir(parents=True, exist_ok=True)
+            (fail_dir / "RELION_JOB_EXIT_FAILURE").write_text(f"{exc}\n")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+PYEOF

@@ -21,9 +21,143 @@
 
 #include "src/npy.hpp"
 #include "src/class_ranker.h"
+#include "src/fftw_plan_cache.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 const static int IMGSIZE = 64;
 const static int NR_FEAT = 24;
+
+struct ClassRanker::FftWork2D
+{
+	MultidimArray<Complex> FT;
+	MultidimArray<Complex> FT2;
+#ifdef RELION_SINGLE_PRECISION
+	relion_fftw::AlignedBuffer<float> rbuf;
+	relion_fftw::AlignedBuffer<fftwf_complex> cbuf;
+#else
+	relion_fftw::AlignedBuffer<double> rbuf;
+	relion_fftw::AlignedBuffer<fftw_complex> cbuf;
+#endif
+};
+
+namespace
+{
+
+inline void crFft2dForward(
+	const MultidimArray<RFLOAT> &img,
+	MultidimArray<Complex> &FT,
+	ClassRanker::FftWork2D &w)
+{
+	static_assert(sizeof(Complex) == 2 * sizeof(RFLOAT), "Complex layout mismatch");
+	const int ny = static_cast<int>(YSIZE(img));
+	const int nx = static_cast<int>(XSIZE(img));
+	const int fx = nx / 2 + 1;
+	const size_t nreal = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+	const size_t ncomp = static_cast<size_t>(ny) * static_cast<size_t>(fx);
+
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_plan plan = relion_fftw::AlignedFloatPlanCache2D::getR2C(ny, nx);
+#else
+	fftw_plan plan = relion_fftw::AlignedPlanCache2D::getR2C(ny, nx);
+#endif
+	w.rbuf.ensure(nreal);
+	w.cbuf.ensure(ncomp);
+	std::memcpy(w.rbuf.data(), MULTIDIM_ARRAY(img), nreal * sizeof(RFLOAT));
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_execute_dft_r2c(plan, w.rbuf.data(), w.cbuf.data());
+#else
+	fftw_execute_dft_r2c(plan, w.rbuf.data(), w.cbuf.data());
+#endif
+	if (YSIZE(FT) != ny || XSIZE(FT) != fx || ZSIZE(FT) != 1 || NSIZE(FT) != 1)
+		FT.resizeNoCp(1, 1, ny, fx);
+	const RFLOAT inv_size = static_cast<RFLOAT>(1.0) / static_cast<RFLOAT>(nreal);
+	Complex *dst = MULTIDIM_ARRAY(FT);
+	for (size_t i = 0; i < ncomp; i++)
+	{
+		dst[i].real = w.cbuf.data()[i][0] * inv_size;
+		dst[i].imag = w.cbuf.data()[i][1] * inv_size;
+	}
+}
+
+inline void crFft2dInverse(
+	const MultidimArray<Complex> &FT,
+	MultidimArray<RFLOAT> &img,
+	int ny, int nx,
+	ClassRanker::FftWork2D &w)
+{
+	const int fx = nx / 2 + 1;
+	const size_t nreal = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+	const size_t ncomp = static_cast<size_t>(ny) * static_cast<size_t>(fx);
+
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_plan plan = relion_fftw::AlignedFloatPlanCache2D::getC2R(ny, nx);
+#else
+	fftw_plan plan = relion_fftw::AlignedPlanCache2D::getC2R(ny, nx);
+#endif
+	w.cbuf.ensure(ncomp);
+	w.rbuf.ensure(nreal);
+	std::memcpy(w.cbuf.data(), MULTIDIM_ARRAY(FT), ncomp * sizeof(Complex));
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_execute_dft_c2r(plan, w.cbuf.data(), w.rbuf.data());
+#else
+	fftw_execute_dft_c2r(plan, w.cbuf.data(), w.rbuf.data());
+#endif
+	if (YSIZE(img) != ny || XSIZE(img) != nx || ZSIZE(img) != 1 || NSIZE(img) != 1)
+		img.resizeNoCp(1, 1, ny, nx);
+	std::memcpy(MULTIDIM_ARRAY(img), w.rbuf.data(), nreal * sizeof(RFLOAT));
+}
+
+inline void crResizeMap2D(MultidimArray<RFLOAT> &img, int newsize, ClassRanker::FftWork2D &w)
+{
+	if (img.getDim() == 2 && XSIZE(img) == YSIZE(img))
+	{
+		crFft2dForward(img, w.FT, w);
+		windowFourierTransform(w.FT, w.FT2, newsize);
+		crFft2dInverse(w.FT2, img, newsize, newsize, w);
+	}
+	else
+	{
+		resizeMap(img, newsize);
+	}
+}
+
+inline void crLowPassFilterMap2D(
+	MultidimArray<RFLOAT> &img, RFLOAT low_pass, RFLOAT angpix, int filter_edge_width,
+	ClassRanker::FftWork2D &w)
+{
+	if (img.getDim() == 2 && XSIZE(img) == YSIZE(img))
+	{
+		const int sz = static_cast<int>(XSIZE(img));
+		crFft2dForward(img, w.FT, w);
+		lowPassFilterMap(w.FT, sz, low_pass, angpix, filter_edge_width, false);
+		crFft2dInverse(w.FT, img, sz, sz, w);
+		img.setXmippOrigin();
+	}
+	else
+	{
+		lowPassFilterMap(img, low_pass, angpix, filter_edge_width);
+	}
+}
+
+inline void crPrewarmPlan2D(int ny, int nx, bool need_r2c, bool need_c2r)
+{
+	if (ny <= 0 || nx <= 0) return;
+#ifdef RELION_SINGLE_PRECISION
+	if (need_r2c) (void)relion_fftw::AlignedFloatPlanCache2D::getR2C(ny, nx);
+	if (need_c2r) (void)relion_fftw::AlignedFloatPlanCache2D::getC2R(ny, nx);
+#else
+	if (need_r2c) (void)relion_fftw::AlignedPlanCache2D::getR2C(ny, nx);
+	if (need_c2r) (void)relion_fftw::AlignedPlanCache2D::getC2R(ny, nx);
+#endif
+}
+
+} // anonymous namespace
 
 //
 // Calculates n! (uses double arithmetic to avoid overflow)
@@ -427,6 +561,7 @@ void ClassRanker::read(int argc, char **argv, int rank)
 	binary_threshold = textToFloat(parser.getOption("--binary_threshold", "Threshold for generating binary masks.", "0."));
     debug = textToInteger(parser.getOption("--debug", "Debug level", "0"));
 	verb = textToInteger(parser.getOption("--verb", "Verbosity level", "1"));
+	nr_threads = textToInteger(parser.getOption("--j", "Number of OpenMP threads (-1 = auto)", "-1"));
 	fn_features = parser.getOption("--fn_features", "Filename for output features star file", "features.star");
         do_write_normalized_features = parser.checkOption("--write_normalized_features", "Also write out normalized feature vectors");
 
@@ -595,8 +730,22 @@ void ClassRanker::initialise()
 			else
 			{
 				// Loop over all 2D class averages.
-				for (int iref =0; iref < mymodel.Iref.size(); iref++)
-					correctCtfUntilFirstPeak(mymodel.Iref[iref], avgctf);
+				const int nrefs = static_cast<int>(mymodel.Iref.size());
+				int eff_threads = 1;
+#ifdef _OPENMP
+				eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
+#endif
+				if (eff_threads > nrefs) eff_threads = nrefs;
+				if (eff_threads < 1) eff_threads = 1;
+				if (nrefs > 0 && ZSIZE(mymodel.Iref[0]) == 1)
+					crPrewarmPlan2D(static_cast<int>(YSIZE(mymodel.Iref[0])), static_cast<int>(XSIZE(mymodel.Iref[0])), true, true);
+				#pragma omp parallel if(eff_threads > 1) num_threads(eff_threads)
+				{
+					FftWork2D tw;
+					#pragma omp for schedule(static)
+					for (int iref = 0; iref < nrefs; iref++)
+						correctCtfUntilFirstPeak(mymodel.Iref[iref], avgctf, &tw);
+				}
 			}
 		}
 
@@ -678,7 +827,7 @@ int ClassRanker::getClassIndex(FileName &name)
 
 // SHWS 15072020: extract subimages within protein mask
 // SHWS 14092020: change to extract within circle that never lets boxsize go outside the box with side particle diameter
-MultidimArray<RFLOAT> ClassRanker::getSubimages(MultidimArray<RFLOAT> &img, int boxsize, int nr_images, MultidimArray<int> *mask)
+MultidimArray<RFLOAT> ClassRanker::getSubimages(MultidimArray<RFLOAT> &img, int boxsize, int nr_images, MultidimArray<int> *mask, FftWork2D *work)
 {
 
 	// Only get the box within the particle_diameter plus 1 pixel
@@ -699,7 +848,15 @@ MultidimArray<RFLOAT> ClassRanker::getSubimages(MultidimArray<RFLOAT> &img, int 
 	newimg.setXmippOrigin();
 
 	// Then rescale onto a IMGSIZExIMGSIZE image
-	resizeMap(newimg, IMGSIZE);
+	if (work != NULL)
+	{
+		crResizeMap2D(newimg, IMGSIZE, *work);
+	}
+	else
+	{
+		FftWork2D local_work;
+		crResizeMap2D(newimg, IMGSIZE, local_work);
+	}
 	newimg.setXmippOrigin();
 
 	// Data augmentation: rotate and flip
@@ -1325,8 +1482,8 @@ RFLOAT ClassRanker::getClassScoreFromJobScore(classFeatures &cf, RFLOAT minRes)
 }
 
 
-void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, MultidimArray<RFLOAT> &lpf, MultidimArray<int> &p_mask, MultidimArray<int> &s_mask,
-									RFLOAT &scattered_signal, long &protein_area, long &solvent_area)
+void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> &lpf, MultidimArray<int> &p_mask, MultidimArray<int> &s_mask,
+									RFLOAT &scattered_signal, long &protein_area, long &solvent_area, RFLOAT local_circular_mask_radius)
 {
 	MultidimArray<bool> visited;
 	std::stack<std::pair<long int, long int>> white_stack;
@@ -1335,7 +1492,7 @@ void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, 
 	int dx[4] = {-1, 1, 0, 0};
 	int dy[4] = {0, 0, -1, 1};
 
-	lpf = img;
+	// Reuse already low-pass-filtered lpf from calculateImageFeatures (eliminates duplicate FFT!)
 	lpf.setXmippOrigin();
 	visited.clear();
 	visited.resize(lpf);
@@ -1348,23 +1505,23 @@ void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, 
 	protein_area = 0;
 	long circular_area = 0;
 
-	binary_threshold = 0.05*cf.lowpass_filtered_img_stddev;
-
-	// A hyper-parameter to adjust: definition of central area: 0.7 of radius (~ half of the area)
-	lowPassFilterMap(lpf, lowpass, uniform_angpix);
+	// Localized threshold & mask radius for race-free OpenMP execution
+	const RFLOAT local_binary_threshold = 0.05 * cf.lowpass_filtered_img_stddev;
+	const RFLOAT rad2 = local_circular_mask_radius * local_circular_mask_radius;
+	const RFLOAT central_rad2 = 0.36 * rad2;
 
 	for (long int i= STARTINGY(lpf) ; i <= FINISHINGY(lpf); i++)
 	{
 		for (long int j= STARTINGX(lpf) ; j <= FINISHINGX(lpf); j++)
 		{
-			if (i*i+j*j <= 0.36*circular_mask_radius*circular_mask_radius)
+			if (i*i+j*j <= central_rad2)
 			{
 				if (A2D_ELEM(visited, i, j) == false)
 				{
 					// Mark
 					A2D_ELEM(visited, i, j) = true;
 											   // Find a new white pixel that was never visited before and use it to identify a new island
-					if (A2D_ELEM(lpf, i, j) > binary_threshold)
+					if (A2D_ELEM(lpf, i, j) > local_binary_threshold)
 					{
 						std::vector<std::pair<long int, long int>> island;
 						long int inside = 1;
@@ -1382,14 +1539,14 @@ void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, 
 								// in case some particle diameters are set even larger than the box sizes by accident
 								if (y >= STARTINGY(lpf) && y<= FINISHINGY(lpf) && x >= STARTINGX(lpf) && x<= FINISHINGX(lpf))
 								{
-									if (y*y+x*x<=circular_mask_radius*circular_mask_radius && (A2D_ELEM(visited, y, x) == false))
+									if (y*y+x*x<=rad2 && (A2D_ELEM(visited, y, x) == false))
 									{
 										A2D_ELEM(visited, y, x) = true;
-										if (A2D_ELEM(lpf, y, x)> binary_threshold)
+										if (A2D_ELEM(lpf, y, x)> local_binary_threshold)
 										{    // White neighbours
 											white_stack.push(std::make_pair(y, x));
 											island.push_back(std::make_pair(y, x));
-											if (y*y+x*x <= 0.36*circular_mask_radius*circular_mask_radius)
+											if (y*y+x*x <= central_rad2)
 											{
 												inside++;                               // Count white pixel number inside the central area
 											}
@@ -1402,7 +1559,7 @@ void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, 
 						//  Debug
 //						std::cerr << "Class " << cf.class_index << " inside: " << inside << std::endl;
 
-						if (inside > 0.1*3.14*0.36*circular_mask_radius*circular_mask_radius)
+						if (inside > 0.1*3.14*0.36*local_circular_mask_radius*local_circular_mask_radius)
 						{
 							all_islands.push_back(island);
 							protein_area += island.size();
@@ -1424,7 +1581,7 @@ void ClassRanker::makeSolventMasks(classFeatures cf, MultidimArray<RFLOAT> img, 
 	{
 		for (long int j= STARTINGX(lpf) ; j <= FINISHINGX(lpf); j++)
 		{
-			if (i*i+j*j <= circular_mask_radius*circular_mask_radius)
+			if (i*i+j*j <= rad2)
 			{
 				A2D_ELEM(s_mask, i, j) = 1.;
 				circular_area++;
@@ -1513,28 +1670,30 @@ void ClassRanker::maskCircumference(MultidimArray<int> p_mask, RFLOAT &protein_C
 	}
 	if (do_save_mask_c)
 	{
-		mktree("mask_C");
+		#pragma omp critical(class_ranker_io)
+		{
+			mktree("mask_C");
 
-		FileName fc_out;
-		std::string projection_suffix = (cf.projection_index >= 0)
-				? "_projection" + integerToString(cf.projection_index + 1) : "";
-		fc_out = "./mask_C/class_"+integerToString(cf.class_index)+projection_suffix+"_mask_c.mrc";
-		c_out.write(fc_out);
+			FileName fc_out;
+			std::string projection_suffix = (cf.projection_index >= 0)
+					? "_projection" + integerToString(cf.projection_index + 1) : "";
+			fc_out = "./mask_C/class_"+integerToString(cf.class_index)+projection_suffix+"_mask_c.mrc";
+			c_out.write(fc_out);
+		}
 	}
 }
 
-void ClassRanker::correctCtfUntilFirstPeak(MultidimArray<RFLOAT> &in, CTF ctf)
+void ClassRanker::correctCtfUntilFirstPeak(MultidimArray<RFLOAT> &in, CTF ctf, FftWork2D *work)
 {
-
-	FourierTransformer transformer;
-	MultidimArray<Complex > Faux;
+	FftWork2D local_work;
+	FftWork2D &w = (work != NULL) ? *work : local_work;
 
 	RFLOAT xs = (RFLOAT)XSIZE(in) * mymodel.pixel_size;
 	RFLOAT ys = (RFLOAT)YSIZE(in) * mymodel.pixel_size;
-    transformer.FourierTransform(in, Faux, false);
+	crFft2dForward(in, w.FT, w);
 
-    FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(Faux)
-    {
+	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(w.FT)
+	{
 		RFLOAT x = (RFLOAT)jp / xs;
 		RFLOAT y = (RFLOAT)ip / ys;
 
@@ -1542,9 +1701,9 @@ void ClassRanker::correctCtfUntilFirstPeak(MultidimArray<RFLOAT> &in, CTF ctf)
 		RFLOAT ctf_val = ctf.getCTF(x, y, false, false, false, false, 0., true);
 		// Don't use any value smaller than 7%. Some people accidentally use 0% amplitude contrast, which would be bad!
 		if (ctf_val < 0.07) ctf_val = 0.07;
-		DIRECT_A2D_ELEM(Faux, i, j) /= ctf_val;
-    }
-    transformer.inverseFourierTransform(Faux, in);
+		DIRECT_A2D_ELEM(w.FT, i, j) /= ctf_val;
+	}
+	crFft2dInverse(w.FT, in, static_cast<int>(YSIZE(in)), static_cast<int>(XSIZE(in)), w);
 }
 
 // Data local normalisation (wrote into a separate function as not sure if this can be done in a nicer way...)
@@ -1594,10 +1753,13 @@ void ClassRanker::get3DProjectionDirections(std::vector<RFLOAT> &rots, std::vect
 	}
 }
 
-MultidimArray<RFLOAT> ClassRanker::project3DClass(int iclass, RFLOAT rot, RFLOAT tilt)
+MultidimArray<RFLOAT> ClassRanker::project3DClass(int iclass, RFLOAT rot, RFLOAT tilt, FftWork2D *work)
 {
 	if (mymodel.ref_dim != 3)
 		REPORT_ERROR("BUG: project3DClass called for a non-3D model.");
+
+	FftWork2D local_work;
+	FftWork2D &w = (work != NULL) ? *work : local_work;
 
 	Matrix2D<RFLOAT> A;
 	Euler_angles2matrix(rot, tilt, 0., A, false);
@@ -1607,16 +1769,17 @@ MultidimArray<RFLOAT> ClassRanker::project3DClass(int iclass, RFLOAT rot, RFLOAT
 	mymodel.PPref[iclass].get2DFourierTransform(Fprojection, A);
 
 	MultidimArray<RFLOAT> projection;
-	projection.initZeros(mymodel.ori_size, mymodel.ori_size);
-	FourierTransformer transformer;
-	transformer.inverseFourierTransform(Fprojection, projection);
+	crFft2dInverse(Fprojection, projection, mymodel.ori_size, mymodel.ori_size, w);
 	CenterFFT(projection, false);
 	projection.setXmippOrigin();
 	return projection;
 }
 
-void ClassRanker::calculateImageFeatures(MultidimArray<RFLOAT> input_image, classFeatures &features_this_class)
+void ClassRanker::calculateImageFeatures(MultidimArray<RFLOAT> input_image, classFeatures &features_this_class, FftWork2D *work)
 {
+	FftWork2D local_work;
+	FftWork2D &w = (work != NULL) ? *work : local_work;
+
 	Image<RFLOAT> img;
 	img() = input_image;
 
@@ -1624,51 +1787,66 @@ void ClassRanker::calculateImageFeatures(MultidimArray<RFLOAT> input_image, clas
 	// were trained.
 	int newsize = ROUND(XSIZE(img()) * (mymodel.pixel_size / uniform_angpix));
 	newsize -= newsize % 2;
-	resizeMap(img(), newsize);
+	crResizeMap2D(img(), newsize, w);
 	img().setXmippOrigin();
 
-	circular_mask_radius = particle_diameter / (uniform_angpix * 2.);
-	circular_mask_radius = std::min(RFLOAT(XSIZE(img()) / 2.), circular_mask_radius);
-	if (radius_ratio > 0 && radius <= 0) radius = radius_ratio * circular_mask_radius;
-	if (radius > 0)
-		features_this_class.ring_moments = calculateMoments(img(), radius, circular_mask_radius);
+	// Localize circular_mask_radius and radius for race-free OpenMP execution
+	RFLOAT local_circular_mask_radius = particle_diameter / (uniform_angpix * 2.);
+	local_circular_mask_radius = std::min(RFLOAT(XSIZE(img()) / 2.), local_circular_mask_radius);
+	RFLOAT local_radius = radius;
+	if (radius_ratio > 0 && local_radius <= 0) local_radius = radius_ratio * local_circular_mask_radius;
+	if (local_radius > 0)
+		features_this_class.ring_moments = calculateMoments(img(), local_radius, local_circular_mask_radius);
 	if (debug > 0) std::cerr << " done with ring moments" << std::endl;
 
 	MultidimArray<RFLOAT> lpf;
 	lpf = img();
-	lowPassFilterMap(lpf, lowpass, uniform_angpix);
+	crLowPassFilterMap2D(lpf, lowpass, uniform_angpix, 2, w);
 	lpf.computeStats(features_this_class.lowpass_filtered_img_avg, features_this_class.lowpass_filtered_img_stddev,
 			features_this_class.lowpass_filtered_img_minval, features_this_class.lowpass_filtered_img_maxval);
 
 	MultidimArray<int> p_mask, s_mask;
 	long protein_area = 0, solvent_area = 0;
-	makeSolventMasks(features_this_class, img(), lpf, p_mask, s_mask,
-			features_this_class.scattered_signal, protein_area, solvent_area);
+	makeSolventMasks(features_this_class, lpf, p_mask, s_mask,
+			features_this_class.scattered_signal, protein_area, solvent_area, local_circular_mask_radius);
 	if (protein_area > 1) features_this_class.protein_area = 1;
-	if (solvent_area > 0.08 * 3.14 * circular_mask_radius * circular_mask_radius)
+	if (solvent_area > 0.08 * 3.14 * local_circular_mask_radius * local_circular_mask_radius)
 		features_this_class.solvent_area = 1;
-	if (do_save_masks) saveMasks(img, lpf, p_mask, s_mask, features_this_class);
-
-	RFLOAT protein_C = 0.;
-	if (features_this_class.protein_area > 0.5)
+	if (do_save_masks)
 	{
-		maskCircumference(p_mask, protein_C, features_this_class, do_save_mask_c);
-		features_this_class.CAR = protein_C / (2 * sqrt(3.14 * protein_area));
+		#pragma omp critical(class_ranker_io)
+		{
+			saveMasks(img, lpf, p_mask, s_mask, features_this_class);
+		}
 	}
 
-	features_this_class.solvent_entropy = img().entropy(&s_mask);
-	features_this_class.protein_entropy = img().entropy(&p_mask);
-	features_this_class.total_entropy = img().entropy();
+	// Gate training-only dead features when do_ranking == true (0-bit-diff vs stock!)
+	if (!do_ranking || do_save_mask_c)
+	{
+		RFLOAT protein_C = 0.;
+		if (features_this_class.protein_area > 0.5)
+		{
+			maskCircumference(p_mask, protein_C, features_this_class, do_save_mask_c);
+			features_this_class.CAR = protein_C / (2 * sqrt(3.14 * protein_area));
+		}
+	}
 
-	features_this_class.protein_moments = calculateMoments(img(), 0., circular_mask_radius, &p_mask);
-	features_this_class.solvent_moments = calculateMoments(img(), 0., circular_mask_radius, &s_mask);
+	if (!do_ranking)
+	{
+		features_this_class.solvent_entropy = img().entropy(&s_mask);
+		features_this_class.protein_entropy = img().entropy(&p_mask);
+		features_this_class.total_entropy = img().entropy();
+	}
+
+	features_this_class.protein_moments = calculateMoments(img(), 0., local_circular_mask_radius, &p_mask);
+	features_this_class.solvent_moments = calculateMoments(img(), 0., local_circular_mask_radius, &s_mask);
 	features_this_class.relative_signal_intensity = features_this_class.protein_moments.sum
 			- features_this_class.solvent_moments.mean * protein_area;
 
 	long int edge_pix = 0, edge_white = 0;
 	FOR_ALL_ELEMENTS_IN_ARRAY2D(p_mask)
 	{
-		if (round(sqrt(RFLOAT(i * i + j * j))) == round(circular_mask_radius))
+		if (round(sqrt(RFLOAT(i * i + j * j))) == round(local_circular_mask_radius))
 		{
 			edge_pix++;
 			if (A2D_ELEM(p_mask, i, j) == 1) edge_white++;
@@ -1679,20 +1857,25 @@ void ClassRanker::calculateImageFeatures(MultidimArray<RFLOAT> input_image, clas
 
 	if (do_granularity_features)
 	{
-		calculatePvsLBP(img(), p_mask, s_mask, features_this_class);
-		if (debug > 0) std::cerr << " done with lbp" << std::endl;
+		if (!do_ranking)
+		{
+			calculatePvsLBP(img(), p_mask, s_mask, features_this_class);
+			if (debug > 0) std::cerr << " done with lbp" << std::endl;
 
-		if (debug > 0) std::cerr << "Haralick features for protein area:" << std::endl;
-		features_this_class.haralick_p = haralick_extractor.getHaralickFeatures(img(), &p_mask, debug > 0);
-		if (debug > 0) std::cerr << "Haralick features for solvent area:" << std::endl;
-		features_this_class.haralick_s = haralick_extractor.getHaralickFeatures(img(), &s_mask, debug > 0);
-		features_this_class.zernike_moments = zernike_extractor.getZernikeMoments(img(), 7, circular_mask_radius, debug > 0);
+			HaralickExtractor local_haralick_extractor;
+			ZernikeMomentsExtractor local_zernike_extractor;
+			if (debug > 0) std::cerr << "Haralick features for protein area:" << std::endl;
+			features_this_class.haralick_p = local_haralick_extractor.getHaralickFeatures(img(), &p_mask, debug > 0);
+			if (debug > 0) std::cerr << "Haralick features for solvent area:" << std::endl;
+			features_this_class.haralick_s = local_haralick_extractor.getHaralickFeatures(img(), &s_mask, debug > 0);
+			features_this_class.zernike_moments = local_zernike_extractor.getZernikeMoments(img(), 7, local_circular_mask_radius, debug > 0);
+		}
 		features_this_class.granulo = calculateGranulo(img());
 	}
 
 	// The CNN input is generated from the original-pixel-size image. The mask is
 	// currently not consumed by getSubimages, but is passed for API compatibility.
-	features_this_class.subimages = getSubimages(input_image, subimage_boxsize, nr_subimages, &p_mask);
+	features_this_class.subimages = getSubimages(input_image, subimage_boxsize, nr_subimages, &p_mask, &w);
 	if (debug > 0) std::cerr << " done with getSubimages" << std::endl;
 }
 
@@ -1758,7 +1941,6 @@ void ClassRanker::getFeatures()
 {
 	minRes = 999.0;
 	features_all_classes.clear();
-	features_all_classes.reserve((end_class - start_class) * (do_3d_class_ranking ? nr_3d_projections : 1));
 
 	if (verb > 0)
 	{
@@ -1770,6 +1952,16 @@ void ClassRanker::getFeatures()
 	std::vector<RFLOAT> projection_rots, projection_tilts;
 	if (do_3d_class_ranking)
 		get3DProjectionDirections(projection_rots, projection_tilts);
+
+	// Pass 1 (serial): collect non-empty classes and compute class-level metadata,
+	// minRes, and expected angular errors (preserves exact deterministic RNG order).
+	struct ClassMetaTask
+	{
+		int iclass;
+		classFeatures base;
+	};
+	std::vector<ClassMetaTask> class_tasks;
+	class_tasks.reserve(static_cast<size_t>(std::max(0, end_class - start_class)));
 
 	int ith_nonzero_class = 0;
 	for (int iclass = start_class; iclass < end_class; iclass++)
@@ -1814,31 +2006,103 @@ void ClassRanker::getFeatures()
 					calculateExpectedAngularErrors(iclass, base_features);
 			}
 
-			if (do_3d_class_ranking)
-			{
-				for (int iproj = 0; iproj < nr_3d_projections; iproj++)
-				{
-					classFeatures projection_features = base_features;
-					projection_features.projection_index = iproj;
-					projection_features.projection_rot = projection_rots[iproj];
-					projection_features.projection_tilt = projection_tilts[iproj];
-					MultidimArray<RFLOAT> projection = project3DClass(iclass, projection_rots[iproj], projection_tilts[iproj]);
-					if (have_average_ctf) correctCtfUntilFirstPeak(projection, average_ctf);
-					calculateImageFeatures(projection, projection_features);
-					features_all_classes.push_back(projection_features);
-				}
-			}
-			else
-			{
-				classFeatures features_this_class = base_features;
-				calculateImageFeatures(mymodel.Iref[iclass], features_this_class);
-				features_all_classes.push_back(features_this_class);
-			}
-
+			class_tasks.push_back(ClassMetaTask{iclass, base_features});
 			ith_nonzero_class++;
 		}
+	}
 
-		if (verb > 0) progress_bar(iclass - start_class + 1);
+	const int nr_views = do_3d_class_ranking ? nr_3d_projections : 1;
+	const size_t nr_tasks = class_tasks.size() * static_cast<size_t>(nr_views);
+	features_all_classes.resize(nr_tasks);
+
+	if (nr_tasks > 0)
+	{
+		// Pre-populate deterministic output slots so thread order never affects output ordering
+		for (size_t ci = 0; ci < class_tasks.size(); ci++)
+		{
+			for (int iv = 0; iv < nr_views; iv++)
+			{
+				const size_t slot = ci * static_cast<size_t>(nr_views) + static_cast<size_t>(iv);
+				features_all_classes[slot] = class_tasks[ci].base;
+				if (do_3d_class_ranking)
+				{
+					features_all_classes[slot].projection_index = iv;
+					features_all_classes[slot].projection_rot = projection_rots[iv];
+					features_all_classes[slot].projection_tilt = projection_tilts[iv];
+				}
+			}
+		}
+
+		// Pre-warm cached 2D FFTW plans once before entering OpenMP
+		const int orig_sz = do_3d_class_ranking
+			? mymodel.ori_size
+			: static_cast<int>(XSIZE(mymodel.Iref[class_tasks[0].iclass]));
+		int scaled_sz = ROUND(orig_sz * (mymodel.pixel_size / uniform_angpix));
+		scaled_sz -= scaled_sz % 2;
+		int boxwidth = CEIL(particle_diameter / mymodel.pixel_size) + 1;
+		boxwidth += boxwidth % 2;
+		crPrewarmPlan2D(orig_sz, orig_sz, true, true);
+		crPrewarmPlan2D(scaled_sz, scaled_sz, true, true);
+		crPrewarmPlan2D(boxwidth, boxwidth, true, false);
+		crPrewarmPlan2D(IMGSIZE, IMGSIZE, false, true);
+
+		int eff_threads = 1;
+#ifdef _OPENMP
+		eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
+#endif
+		if (debug > 0) eff_threads = 1;
+		if (eff_threads > static_cast<int>(nr_tasks)) eff_threads = static_cast<int>(nr_tasks);
+		if (eff_threads < 1) eff_threads = 1;
+
+		std::atomic<bool> has_error(false);
+		std::exception_ptr caught_ex;
+
+		#pragma omp parallel if(eff_threads > 1) num_threads(eff_threads)
+		{
+			FftWork2D tw;
+			#pragma omp for schedule(dynamic)
+			for (long int t = 0; t < static_cast<long int>(nr_tasks); t++)
+			{
+				if (has_error.load(std::memory_order_relaxed)) continue;
+				try
+				{
+					const size_t slot = static_cast<size_t>(t);
+					const size_t ci = slot / static_cast<size_t>(nr_views);
+					const int iv = static_cast<int>(slot % static_cast<size_t>(nr_views));
+					const int iclass = class_tasks[ci].iclass;
+
+					if (do_3d_class_ranking)
+					{
+						MultidimArray<RFLOAT> projection = project3DClass(iclass, projection_rots[iv], projection_tilts[iv], &tw);
+						if (have_average_ctf) correctCtfUntilFirstPeak(projection, average_ctf, &tw);
+						calculateImageFeatures(projection, features_all_classes[slot], &tw);
+					}
+					else
+					{
+						calculateImageFeatures(mymodel.Iref[iclass], features_all_classes[slot], &tw);
+					}
+				}
+				catch (...)
+				{
+					#pragma omp critical(class_ranker_err)
+					{
+						if (!has_error.load(std::memory_order_relaxed))
+						{
+							caught_ex = std::current_exception();
+							has_error.store(true, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
+		}
+
+		if (caught_ex)
+			std::rethrow_exception(caught_ex);
+
+		// Preserve stock side-effect on member circular_mask_radius / radius for writeFeatures() (--train)
+		circular_mask_radius = std::min(RFLOAT(scaled_sz / 2.), RFLOAT(particle_diameter / (uniform_angpix * 2.)));
+		if (radius_ratio > 0 && radius <= 0)
+			radius = radius_ratio * circular_mask_radius;
 	}
 
 	if (!features_all_classes.empty())
@@ -2176,11 +2440,12 @@ void ClassRanker::performRanking()
 
 	if (do_select)
 	{
+		MDselected_particles.reserve(static_cast<size_t>(mydata.MDimg.numberOfObjects()));
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(mydata.MDimg)
 		{
-			int classnr;
+			int classnr = 0;
 			mydata.MDimg.getValue(EMDL_PARTICLE_CLASS, classnr);
-			if (std::find(selected_classes.begin(), selected_classes.end(), classnr) != selected_classes.end())
+			if (classnr >= 1 && classnr <= mymodel.nr_classes && class_is_selected[classnr - 1])
 				MDselected_particles.addObject(mydata.MDimg.getObject());
 		}
 

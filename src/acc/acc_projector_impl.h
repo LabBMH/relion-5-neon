@@ -1,5 +1,8 @@
 #include "src/acc/acc_projector.h"
 #include <signal.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 
 bool AccProjector::setMdlDim(
@@ -36,7 +39,50 @@ bool AccProjector::setMdlDim(
 	padding_factor = paddingFactor;
 
 #ifndef PROJECTOR_NO_TEXTURES
-	#ifdef _CUDA_ENABLED
+	#ifdef RELION_CUDA_FLOAT2_TEX
+		static_assert(sizeof(XFLOAT) == sizeof(float), "RELION_CUDA_FLOAT2_TEX requires FP32 XFLOAT");
+		mdlComplex = new cudaTextureObject_t();
+
+		cudaChannelFormatDesc desc = cudaCreateChannelDesc(32, 32, 0, 0, cudaChannelFormatKindFloat);
+
+		struct cudaResourceDesc resDesc;
+		struct cudaTextureDesc  texDesc;
+		memset(&resDesc, 0, sizeof(cudaResourceDesc));
+		memset(&texDesc, 0, sizeof(cudaTextureDesc));
+
+		if (mdlZ != 0) // 3D model
+		{
+			texArrayComplex = new cudaArray_t();
+			cudaExtent volumeSize = make_cudaExtent(mdlX, mdlY, mdlZ);
+			HANDLE_ERROR(cudaMalloc3DArray(texArrayComplex, &desc, volumeSize));
+			resDesc.res.array.array = *texArrayComplex;
+			resDesc.resType = cudaResourceTypeArray;
+		}
+		else // 2D model
+		{
+			HANDLE_ERROR(cudaMallocPitch(&texArrayComplex2D, &pitch2D, sizeof(float2) * mdlX, mdlY));
+			resDesc.resType = cudaResourceTypePitch2D;
+			resDesc.res.pitch2D.devPtr = texArrayComplex2D;
+			resDesc.res.pitch2D.pitchInBytes = pitch2D;
+			resDesc.res.pitch2D.width = mdlX;
+			resDesc.res.pitch2D.height = mdlY;
+			resDesc.res.pitch2D.desc = desc;
+		}
+
+		texDesc.filterMode       = cudaFilterModeLinear;
+		texDesc.readMode         = cudaReadModeElementType;
+		texDesc.normalizedCoords = false;
+		for (int n = 0; n < 3; n++)
+			texDesc.addressMode[n] = cudaAddressModeClamp;
+
+		HANDLE_ERROR(cudaCreateTextureObject(mdlComplex, &resDesc, &texDesc, NULL));
+		if (mdlZ != 0)
+		{
+			// Point-filtered handle over the same 3D cudaArray (0 extra VRAM) for exact FP64 I72-G1 interpolation
+			texDesc.filterMode = cudaFilterModePoint;
+			HANDLE_ERROR(cudaCreateTextureObject(&mdlComplexPoint, &resDesc, &texDesc, NULL));
+		}
+	#elif defined(_CUDA_ENABLED)
 		mdlReal = new cudaTextureObject_t();
 		mdlImag = new cudaTextureObject_t();
 
@@ -202,7 +248,11 @@ void AccProjector::initMdl(XFLOAT *real, XFLOAT *imag)
 		CRITICAL(ERR_MDLDIM);
 	}
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+#ifdef RELION_CUDA_FLOAT2_TEX
+	if (mdlComplex == NULL)
+#else
 	if (mdlReal == NULL)
+#endif
 	{
         printf("DEBUG_ERROR: initMdl called before call to setMdlData.");
 		CRITICAL(ERR_MDLSET);
@@ -211,7 +261,53 @@ void AccProjector::initMdl(XFLOAT *real, XFLOAT *imag)
 #endif
 
 #ifndef PROJECTOR_NO_TEXTURES
-	#ifdef _CUDA_ENABLED
+	#ifdef RELION_CUDA_FLOAT2_TEX
+	if ((mdlZ != 0 && texArrayComplex == NULL) || (mdlZ == 0 && texArrayComplex2D == NULL))
+		CRITICAL(ERR_MDLSET);
+	float2 *tmpComplex = NULL;
+	bool tmpPinned = false;
+#ifdef _CUDA_ENABLED
+	if (cudaHostAlloc((void **)&tmpComplex, mdlXYZ * sizeof(float2), cudaHostAllocWriteCombined) == cudaSuccess)
+		tmpPinned = true;
+	else
+		cudaGetLastError();
+#endif
+	if (!tmpPinned)
+	{
+		if (posix_memalign((void **)&tmpComplex, MEM_ALIGN, mdlXYZ * sizeof(float2))) CRITICAL(RAMERR);
+	}
+#ifdef _OPENMP
+	#pragma omp parallel for schedule(static) if(mdlXYZ > 262144 && !omp_in_parallel())
+#endif
+	for (size_t i = 0; i < mdlXYZ; i++)
+	{
+		tmpComplex[i].x = real[i];
+		tmpComplex[i].y = imag[i];
+	}
+	if (mdlZ != 0) // 3D model
+	{
+		cudaMemcpy3DParms copyParams = {0};
+		copyParams.extent   = make_cudaExtent(mdlX, mdlY, mdlZ);
+		copyParams.kind     = cudaMemcpyHostToDevice;
+		copyParams.dstArray = *texArrayComplex;
+		copyParams.srcPtr   = make_cudaPitchedPtr(tmpComplex, mdlX * sizeof(float2), mdlX, mdlY);
+		DEBUG_HANDLE_ERROR(cudaMemcpy3D(&copyParams));
+	}
+	else // 2D model
+	{
+		DEBUG_HANDLE_ERROR(cudaMemcpy2D(texArrayComplex2D, pitch2D, tmpComplex, sizeof(float2) * mdlX, sizeof(float2) * mdlX, mdlY, cudaMemcpyHostToDevice));
+	}
+	if (tmpPinned)
+	{
+#ifdef _CUDA_ENABLED
+		cudaFreeHost(tmpComplex);
+#endif
+	}
+	else
+	{
+		free(tmpComplex);
+	}
+	#elif defined(_CUDA_ENABLED)
 	if(mdlZ!=0)  // 3D model
 	{
 		// -- make extents for automatic pitching (aligment) of allocated 3D arrays
@@ -221,10 +317,10 @@ void AccProjector::initMdl(XFLOAT *real, XFLOAT *imag)
 
 		// -- Copy data
 		copyParams.dstArray = *texArrayReal;
-		copyParams.srcPtr   = make_cudaPitchedPtr(real, mdlX * sizeof(XFLOAT), mdlY, mdlZ);
+		copyParams.srcPtr   = make_cudaPitchedPtr(real, mdlX * sizeof(XFLOAT), mdlX, mdlY);
 		DEBUG_HANDLE_ERROR(cudaMemcpy3D(&copyParams));
 		copyParams.dstArray = *texArrayImag;
-		copyParams.srcPtr   = make_cudaPitchedPtr(imag, mdlX * sizeof(XFLOAT), mdlY, mdlZ);
+		copyParams.srcPtr   = make_cudaPitchedPtr(imag, mdlX * sizeof(XFLOAT), mdlX, mdlY);
 		DEBUG_HANDLE_ERROR(cudaMemcpy3D(&copyParams));
 	}
 	else // 2D model
@@ -273,14 +369,81 @@ void AccProjector::initMdl(std::complex<XFLOAT> *data)
 	externalFree = 1;   // This is shared memory freed outside the projector
 }
 #else
+#ifdef RELION_CUDA_FLOAT2_TEX
+void AccProjector::initMdl(Complex *data, float2 *stageBuf, size_t stageCap)
+{
+	if (mdlXYZ == 0)
+		return;
+	if ((mdlZ != 0 && texArrayComplex == NULL) || (mdlZ == 0 && texArrayComplex2D == NULL))
+		CRITICAL(ERR_MDLSET);
+	float2 *tmpComplex = NULL;
+	bool ownStage = false;
+	bool tmpPinned = false;
+	if (stageBuf != NULL && stageCap >= mdlXYZ)
+	{
+		tmpComplex = stageBuf;
+	}
+	else
+	{
+		ownStage = true;
+		if (cudaHostAlloc((void **)&tmpComplex, mdlXYZ * sizeof(float2), cudaHostAllocWriteCombined) == cudaSuccess)
+			tmpPinned = true;
+		else
+			cudaGetLastError();
+		if (!tmpPinned)
+		{
+			if (posix_memalign((void **)&tmpComplex, MEM_ALIGN, mdlXYZ * sizeof(float2))) CRITICAL(RAMERR);
+		}
+	}
+
+#ifdef _OPENMP
+	#pragma omp parallel for schedule(static) if(mdlXYZ > 262144 && !omp_in_parallel())
+#endif
+	for (size_t i = 0; i < mdlXYZ; i++)
+	{
+		tmpComplex[i].x = (float)data[i].real;
+		tmpComplex[i].y = (float)data[i].imag;
+	}
+
+	if (mdlZ != 0) // 3D model
+	{
+		cudaMemcpy3DParms copyParams = {0};
+		copyParams.extent   = make_cudaExtent(mdlX, mdlY, mdlZ);
+		copyParams.kind     = cudaMemcpyHostToDevice;
+		copyParams.dstArray = *texArrayComplex;
+		copyParams.srcPtr   = make_cudaPitchedPtr(tmpComplex, mdlX * sizeof(float2), mdlX, mdlY);
+		DEBUG_HANDLE_ERROR(cudaMemcpy3D(&copyParams));
+	}
+	else // 2D model
+	{
+		DEBUG_HANDLE_ERROR(cudaMemcpy2D(texArrayComplex2D, pitch2D, tmpComplex, sizeof(float2) * mdlX, sizeof(float2) * mdlX, mdlY, cudaMemcpyHostToDevice));
+	}
+
+	if (ownStage)
+	{
+		if (tmpPinned)
+			cudaFreeHost(tmpComplex);
+		else
+			free(tmpComplex);
+	}
+}
+#endif
+
 void AccProjector::initMdl(Complex *data)
 {
-#if defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+#ifdef RELION_CUDA_FLOAT2_TEX
+	initMdl(data, NULL, 0);
+#elif defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+	if (mdlXYZ == 0)
+		return;
 	XFLOAT *tmpReal;
 	XFLOAT *tmpImag;
 	if (posix_memalign((void **)&tmpReal, MEM_ALIGN, mdlXYZ * sizeof(XFLOAT))) CRITICAL(RAMERR);
 	if (posix_memalign((void **)&tmpImag, MEM_ALIGN, mdlXYZ * sizeof(XFLOAT))) CRITICAL(RAMERR);
 
+#ifdef _OPENMP
+	#pragma omp parallel for schedule(static) if(mdlXYZ > 262144 && !omp_in_parallel())
+#endif
 	for (size_t i = 0; i < mdlXYZ; i ++)
 	{
 		tmpReal[i] = (XFLOAT) data[i].real;
@@ -300,6 +463,9 @@ void AccProjector::initMdl(Complex *data)
 		CRITICAL(RAMERR);
 	}
 
+#ifdef _OPENMP
+	#pragma omp parallel for schedule(static) if(mdlXYZ > 262144 && !omp_in_parallel())
+#endif
 	for (size_t i = 0; i < mdlXYZ; i++)
 	{
 		tmpComplex[2*i  ] = (XFLOAT) data[i].real;
@@ -314,7 +480,31 @@ void AccProjector::initMdl(Complex *data)
 
 void AccProjector::clear()
 {
-#if defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+#ifdef RELION_CUDA_FLOAT2_TEX
+	if (mdlComplex != 0)
+	{
+		cudaDestroyTextureObject(*mdlComplex);
+		delete mdlComplex;
+		mdlComplex = 0;
+		if (mdlComplexPoint != 0)
+		{
+			cudaDestroyTextureObject(mdlComplexPoint);
+			mdlComplexPoint = 0;
+		}
+
+		if (mdlZ != 0) // 3D case
+		{
+			cudaFreeArray(*texArrayComplex);
+			delete texArrayComplex;
+			texArrayComplex = 0;
+		}
+		else // 2D case
+		{
+			HANDLE_ERROR(cudaFree(texArrayComplex2D));
+			texArrayComplex2D = 0;
+		}
+	}
+#elif defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
 	if (mdlReal != 0)
 	{
 #ifndef PROJECTOR_NO_TEXTURES

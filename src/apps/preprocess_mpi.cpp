@@ -37,6 +37,11 @@ int main(int argc, char *argv[])
 	        std::cerr << XE;
 	        MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 	}
+	catch (const std::exception &e)
+	{
+	        std::cerr << "ERROR: " << e.what() << std::endl;
+	        MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
+	}
 
         MPI_Barrier(MPI_COMM_WORLD);
 	return RELION_EXIT_SUCCESS;

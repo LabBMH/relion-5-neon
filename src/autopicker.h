@@ -8,6 +8,10 @@
 #ifndef AUTOPICKER_H_
 #define AUTOPICKER_H_
 #include <stdlib.h>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+#include <string>
 #include "src/image.h"
 #include "src/multidim_array.h"
 #include "src/metadata_table.h"
@@ -85,6 +89,15 @@ struct AmyloidCoord
 	RFLOAT x, y, psi, fom;
 };
 
+struct PickStatRecord
+{
+	long int ori_imic;
+	long int nr_picks;
+	double sum_fom;
+	int has_file;
+	int has_fom;
+};
+
 class AutoPicker
 {
 public:
@@ -95,6 +108,27 @@ public:
 	RFLOAT available_memory;
 	RFLOAT available_gpu_memory;
 	RFLOAT requested_gpu_memory;
+	size_t min_free_gpu_bytes;
+	bool explicit_free_gpu_memory;
+
+	// Number of CPU threads (--j)
+	int nr_threads;
+
+	// Resolved logical GPU devices & shared-GPU rank info
+	std::vector<int> resolved_gpu_devices;
+	int ranks_on_gpu;
+	int local_gpu_rank;
+
+	// O(1) lookup maps for MDmic (CTF) and fn_ori_micrographs (pick stats)
+	std::unordered_map<std::string, long int> mic_to_md_idx;
+	std::unordered_map<std::string, long int> mic_to_ori_idx;
+
+	// Cached per-micrograph pick statistics (indexed by ori_imic when size == fn_ori_micrographs.size())
+	std::vector<PickStatRecord> picked_stats;
+	std::vector<PickStatRecord> local_picked_stats;
+
+	// Precomputed real 2D LoG filter weight arrays (one per diameter in diams_LoG)
+	std::vector<std::vector<RFLOAT> > LoG_weights;
 
 	// I/O Parser
 	IOParser parser;
@@ -331,9 +365,15 @@ public:
 public:
 
 	AutoPicker():
+		gpuPicker(NULL),
 		available_memory(0),
 		available_gpu_memory(0),
-		requested_gpu_memory(0)
+		requested_gpu_memory(0),
+		min_free_gpu_bytes(0),
+		explicit_free_gpu_memory(false),
+		nr_threads(1),
+		ranks_on_gpu(1),
+		local_gpu_rank(0)
 	{}
 
 	// Read command line arguments
@@ -413,10 +453,25 @@ public:
 	MetaDataTable readTopazCoordinates(FileName fn_coord, int _topaz_downscale = 1);
 
 	void preprocessMicrographTopaz(FileName fn_in, FileName fn_out, int downscale);
+	void preprocessMicrographTopazToBuffer(const FileName &fn_in, int downscale,
+			std::vector<float> &out_buf, int &out_nx, int &out_ny);
+	std::string prepareTopazTrainStaging(
+			std::vector<FileName> &mic_paths_out,
+			std::vector<FileName> &staged_paths_out,
+			bool &is_local_stage_out);
+	void executeTopazTrainScript(const std::string &stage_dir, bool own_stage);
 	void trainTopaz();
 	void autoPickTopazOneMicrograph(FileName &fn_mic, int rank = 0);
+	void runTopazExtractSingleRank();
+	void runLoGSingleRank();
 	void autoPickLoGOneMicrograph(FileName &fn_mic, long int imic);
+	void autoPickLoGOneMicrographCore(FileName &fn_mic, long int imic,
+			Image<RFLOAT> *prefetched_img, void *thread_fft_ctx, PickStatRecord *stat_out = NULL);
+	static void* createLoGThreadContext();
+	static void destroyLoGThreadContext(void *ctx);
 	void autoPickOneMicrograph(FileName &fn_mic, long int imic);
+	void ensureOutputDirsForMicrographs();
+	void recordLocalPickStat(const FileName &fn_mic, long int nr_picks, double sum_fom, bool has_file, bool has_fom);
 
 	// Get the output coordinate filename given the micrograph filename
 	FileName getOutputRootName(FileName fn_mic);

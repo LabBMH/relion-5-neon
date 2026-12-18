@@ -113,6 +113,11 @@ std::vector<double> NelderMead::optimize(
 		if (allInside)
 		{
 			if (verbose) std::cout << std::endl;
+			opt.deallocateTempStorage(tempStorage);
+			if (minCost)
+			{
+				*minCost = values[0];
+			}
 			return simplex[0];
 		}
 

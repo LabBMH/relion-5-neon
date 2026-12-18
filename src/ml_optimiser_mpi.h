@@ -45,6 +45,13 @@ public:
     // Original verb
     int ori_verb;
 
+    // Per-class/body temp file prefixes for writeTemporaryDataAndWeightArrays / readTemporaryDataAndWeightArraysAndReconstruct
+    std::vector<FileName> temp_recon_root_half1, temp_recon_root_half2;
+
+    // Cached solvent mask on leader for reconstructUnregularisedMapAndCalculateSolventCorrectedFSC
+    FileName cached_fsc_mask_fn;
+    MultidimArray<RFLOAT> cached_fsc_mask;
+
 	/** Destructor, calls MPI_Finalize */
     ~MlOptimiserMpi()
     {
@@ -95,6 +102,9 @@ public:
      * This takes care of the parallel reconstruction of the classes
      */
     void maximization();
+
+    /** Only symmetrise reconstructions that this rank actually reconstructs / inspects */
+    void symmetriseReconstructions() override;
 
     void maximizationSyncGradientParameters();
 	void maximizationGradientParametersRandomHalves();

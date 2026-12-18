@@ -22,21 +22,18 @@ __global__ void cuda_kernel_weights_exponent_coarse(
 		T g_min_diff2,
 		int nr_coarse_orient,
 		int nr_coarse_trans,
-		int max_idx)
+		size_t max_idx)
 {
-	int bid = blockIdx.x;
-	int tid = threadIdx.x;
+	const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
-	int idx = bid*SUMW_BLOCK_SIZE+tid;
-
-	if(idx < max_idx)
+	if (idx < max_idx)
 	{
-		int itrans = idx % nr_coarse_trans;
-		int iorient = (idx - itrans) / nr_coarse_trans;
+		const int iorient = (int)(idx / (size_t)nr_coarse_trans);
+		const int itrans  = (int)(idx - (size_t)iorient * (size_t)nr_coarse_trans);
 
-		T diff2 = g_weights[idx];
-		if( diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
-			g_weights[idx] = -99e99; //large negative number
+		const T diff2 = g_weights[idx];
+		if (diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
+			g_weights[idx] = -99e99; // large negative number
 		else
 			g_weights[idx] = g_pdf_orientation[iorient] + g_pdf_offset[itrans] + g_min_diff2 - diff2;
 	}
@@ -72,8 +69,8 @@ __global__ void cuda_kernel_collect2jobs(	XFLOAT *g_oo_otrans_x,          // otr
 											XFLOAT *g_oo_otrans_z,          // otrans-size -> make const
 											XFLOAT *g_myp_oo_otrans_x2y2z2, // otrans-size -> make const
 											XFLOAT *g_i_weights,
-											XFLOAT op_significant_weight,    // TODO Put in const
-											XFLOAT op_sum_weight,            // TODO Put in const
+											XFLOAT op_significant_weight,
+											XFLOAT op_sum_weight,
 											int   coarse_trans,
 											int   oversamples_trans,
 											int   oversamples_orient,
@@ -90,79 +87,58 @@ __global__ void cuda_kernel_collect2jobs(	XFLOAT *g_oo_otrans_x,          // otr
 											unsigned long *d_job_num
 											)
 {
-	// blockid
-	int bid = blockIdx.x;
-	//threadid
-	int tid = threadIdx.x;
+	static_assert(SUMW_BLOCK_SIZE == 32, "cuda_kernel_collect2jobs expects 1 warp (32 threads) per block");
+	const int bid = blockIdx.x;
+	const int tid = threadIdx.x;
+	const XFLOAT inv_sum_weight = (XFLOAT)1.0 / op_sum_weight;
 
-	extern __shared__ XFLOAT buffer[];
+	XFLOAT w_acc  = (XFLOAT)0.0;
+	XFLOAT s2_acc = (XFLOAT)0.0;
+	XFLOAT ox_acc = (XFLOAT)0.0;
+	XFLOAT oy_acc = (XFLOAT)0.0;
+	XFLOAT oz_acc = (XFLOAT)0.0;
 
-	XFLOAT * s_o_weights 					= &buffer[                0];
-	XFLOAT * s_thr_wsum_sigma2_offset       = &buffer[  SUMW_BLOCK_SIZE];
-	XFLOAT * s_thr_wsum_prior_offsetx_class = &buffer[2*SUMW_BLOCK_SIZE];
-	XFLOAT * s_thr_wsum_prior_offsety_class = &buffer[3*SUMW_BLOCK_SIZE];
-	XFLOAT * s_thr_wsum_prior_offsetz_class(0);
+	const long int base_pos = d_job_idx[bid];
+	const int job_size = (int)d_job_num[bid];
 
-	if(DATA3D)
-		s_thr_wsum_prior_offsetz_class = &buffer[4*SUMW_BLOCK_SIZE];
-
-	s_o_weights[tid]                    	= (XFLOAT)0.0;
-	s_thr_wsum_sigma2_offset[tid]       	= (XFLOAT)0.0;
-
-	s_thr_wsum_prior_offsetx_class[tid] 	= (XFLOAT)0.0;
-	s_thr_wsum_prior_offsety_class[tid] 	= (XFLOAT)0.0;
-	if(DATA3D)
-		s_thr_wsum_prior_offsety_class[tid] = (XFLOAT)0.0;
-
-	long int pos = d_job_idx[bid];
-    int job_size = d_job_num[bid];
-	pos += tid;	   					// pos is updated to be thread-resolved
-
-    int pass_num = ceilfracf(job_size,SUMW_BLOCK_SIZE);
-    __syncthreads();
-    for (int pass = 0; pass < pass_num; pass++, pos+=SUMW_BLOCK_SIZE) // loop the available warps enough to complete all translations for this orientation
-    {
-    	if ((pass*SUMW_BLOCK_SIZE+tid)<job_size) // if there is a translation that needs to be done still for this thread
-    	{
-			// index of comparison
-			long int iy = d_trans_idx[pos];              // ...and its own trans...
-
-			XFLOAT weight = g_i_weights[pos];
-			if( weight >= op_significant_weight ) //TODO Might be slow (divergent threads)
-				weight /= op_sum_weight;
-			else
-				weight = (XFLOAT)0.0;
-
-			s_o_weights[tid] 					+= weight;
-			s_thr_wsum_sigma2_offset[tid]       += weight * g_myp_oo_otrans_x2y2z2[iy];
-			s_thr_wsum_prior_offsetx_class[tid] += weight *          g_oo_otrans_x[iy];
-			s_thr_wsum_prior_offsety_class[tid] += weight *          g_oo_otrans_y[iy];
-			if(DATA3D)
-				s_thr_wsum_prior_offsetz_class[tid] += weight *          g_oo_otrans_z[iy];
-
-    	}
-    }
-    __syncthreads();
-    // Reduction of all treanslations this orientation
-	for(int j=(SUMW_BLOCK_SIZE/2); j>0; j/=2)
+	for (int i = tid; i < job_size; i += SUMW_BLOCK_SIZE)
 	{
-		if(tid<j)
+		const long int pos = base_pos + i;
+		const XFLOAT weight_raw = __ldg(&g_i_weights[pos]);
+		if (weight_raw >= op_significant_weight)
 		{
-			s_o_weights[tid]                    += s_o_weights[tid+j];
-			s_thr_wsum_sigma2_offset[tid]       += s_thr_wsum_sigma2_offset[tid+j];
-			s_thr_wsum_prior_offsetx_class[tid] += s_thr_wsum_prior_offsetx_class[tid+j];
-			s_thr_wsum_prior_offsety_class[tid] += s_thr_wsum_prior_offsety_class[tid+j];
-			if(DATA3D)
-				s_thr_wsum_prior_offsetz_class[tid] += s_thr_wsum_prior_offsetz_class[tid+j];
+			const XFLOAT weight = weight_raw * inv_sum_weight;
+			const long int iy = d_trans_idx[pos];
+			w_acc  += weight;
+			s2_acc += weight * __ldg(&g_myp_oo_otrans_x2y2z2[iy]);
+			ox_acc += weight * __ldg(&g_oo_otrans_x[iy]);
+			oy_acc += weight * __ldg(&g_oo_otrans_y[iy]);
+			if (DATA3D)
+				oz_acc += weight * __ldg(&g_oo_otrans_z[iy]);
 		}
-		__syncthreads();
 	}
-	g_o_weights[bid]			        = s_o_weights[0];
-	g_thr_wsum_sigma2_offset[bid]       = s_thr_wsum_sigma2_offset[0];
-	g_thr_wsum_prior_offsetx_class[bid] = s_thr_wsum_prior_offsetx_class[0];
-	g_thr_wsum_prior_offsety_class[bid] = s_thr_wsum_prior_offsety_class[0];
-	if(DATA3D)
-		g_thr_wsum_prior_offsetz_class[bid] = s_thr_wsum_prior_offsetz_class[0];
+
+	// Single-warp shuffle reduction (zero shared memory, zero __syncthreads)
+	#pragma unroll
+	for (int offset = 16; offset > 0; offset >>= 1)
+	{
+		w_acc  += __shfl_down_sync(0xffffffff, w_acc,  offset);
+		s2_acc += __shfl_down_sync(0xffffffff, s2_acc, offset);
+		ox_acc += __shfl_down_sync(0xffffffff, ox_acc, offset);
+		oy_acc += __shfl_down_sync(0xffffffff, oy_acc, offset);
+		if (DATA3D)
+			oz_acc += __shfl_down_sync(0xffffffff, oz_acc, offset);
+	}
+
+	if (tid == 0)
+	{
+		g_o_weights[bid]                    = w_acc;
+		g_thr_wsum_sigma2_offset[bid]       = s2_acc;
+		g_thr_wsum_prior_offsetx_class[bid] = ox_acc;
+		g_thr_wsum_prior_offsety_class[bid] = oy_acc;
+		if (DATA3D)
+			g_thr_wsum_prior_offsetz_class[bid] = oz_acc;
+	}
 }
 
 __global__ void cuda_kernel_exponentiate_weights_fine(
@@ -505,6 +481,14 @@ __global__ void cuda_kernel_finalizeMstddev( XFLOAT *Mstddev,
 											 XFLOAT S,
 											 int image_size);
 
+__global__ void cuda_kernel_invertMstddev( XFLOAT *Mstddev,
+										   int image_size);
+
+__global__ void cuda_kernel_cropCenter2D( const XFLOAT * __restrict__ src,
+										  XFLOAT * __restrict__ dst,
+										  int src_size,
+										  int crop_size);
+
 /*
  * In place squares array in place
  *
@@ -601,41 +585,41 @@ __global__ void cuda_kernel_powerClass(		ACCCOMPLEX * g_image,
 											int res_limit,
 											XFLOAT * g_highres_Xi2)
 {
-	int tid = threadIdx.x;
-	int bid =  blockIdx.x;
+	const int tid = threadIdx.x;
+	const int bid = blockIdx.x;
+	constexpr int NUM_WARPS = POWERCLASS_BLOCK_SIZE / 32;
 
-	XFLOAT normFaux;
-	__shared__ XFLOAT s_highres_Xi2[POWERCLASS_BLOCK_SIZE];
-	s_highres_Xi2[tid] = (XFLOAT)0.;
+	__shared__ XFLOAT s_highres_Xi2[NUM_WARPS];
+	XFLOAT xi2_val = (XFLOAT)0.0;
 
-	int x,y,xy,d;
-	int xydim = xdim*ydim;
-	int voxel=tid + bid*POWERCLASS_BLOCK_SIZE;
-	bool coords_in_range(true);
+	const int xydim = xdim * ydim;
+	const int voxel = tid + bid * POWERCLASS_BLOCK_SIZE;
 
-	if(voxel<image_size)
+	if (voxel < image_size)
 	{
-		if(DATA3D)
+		int x, y, d;
+		bool coords_in_range;
+		if (DATA3D)
 		{
-			int z =  voxel / xydim;
-			xy = voxel % xydim;
-			y =  xy / xdim;
-			x =  xy % xdim;
+			int z = voxel / xydim;
+			int xy = voxel - z * xydim;
+			y = xy / xdim;
+			x = xy - y * xdim;
 
-			y = ((y<xdim) ? y : y-ydim);
-			z = ((z<xdim) ? z : z-zdim);
+			y = (y < xdim) ? y : (y - ydim);
+			z = (z < xdim) ? z : (z - zdim);
 
-			d  = (x*x + y*y + z*z);
-			coords_in_range = !(x==0 && y<0.f && z<0.f);
+			d = x * x + y * y + z * z;
+			coords_in_range = !(x == 0 && y < 0 && z < 0);
 		}
 		else
 		{
-			x = voxel % xdim;
-			y = (voxel-x) / (xdim);
+			y = voxel / xdim;
+			x = voxel - y * xdim;
 
-			y = ((y<xdim) ? y : y-ydim);
-			d  = (x*x + y*y);
-			coords_in_range = !(x==0 && y<0.f);
+			y = (y < xdim) ? y : (y - ydim);
+			d = x * x + y * y;
+			coords_in_range = !(x == 0 && y < 0);
 		}
 
 #if defined(ACC_DOUBLE_PRECISION)
@@ -643,25 +627,33 @@ __global__ void cuda_kernel_powerClass(		ACCCOMPLEX * g_image,
 #else
 		int ires = __float2int_rn(sqrtf((XFLOAT)d));
 #endif
-		if((ires>0.f) && (ires<spectrum_size) && coords_in_range)
+		if (ires > 0 && ires < spectrum_size && coords_in_range)
 		{
-			normFaux = g_image[voxel].x*g_image[voxel].x + g_image[voxel].y*g_image[voxel].y;
+			const ACCCOMPLEX c = g_image[voxel];
+			const XFLOAT normFaux = c.x * c.x + c.y * c.y;
 			cuda_atomic_add(&g_spectrum[ires], normFaux);
-			if(ires>=res_limit)
-				s_highres_Xi2[tid] = normFaux;
+			if (ires >= res_limit)
+				xi2_val = normFaux;
 		}
 	}
 
-	// Reduce the higres_Xi2-values for all threads. (I tried a straight atomic-write: for 128 threads it was ~3x slower)
+	#pragma unroll
+	for (int offset = 16; offset > 0; offset >>= 1)
+		xi2_val += __shfl_down_sync(0xffffffff, xi2_val, offset);
+
+	if ((tid & 31) == 0)
+		s_highres_Xi2[tid >> 5] = xi2_val;
 	__syncthreads();
-	for(int j=(POWERCLASS_BLOCK_SIZE/2); j>0.f; j/=2)
+
+	if (tid == 0)
 	{
-		if(tid<j)
-			s_highres_Xi2[tid] += s_highres_Xi2[tid+j];
-		__syncthreads();
+		XFLOAT total_xi2 = (XFLOAT)0.0;
+		#pragma unroll
+		for (int w = 0; w < NUM_WARPS; w++)
+			total_xi2 += s_highres_Xi2[w];
+		if (total_xi2 != (XFLOAT)0.0)
+			cuda_atomic_add(&g_highres_Xi2[0], total_xi2);
 	}
-	if(tid==0)
-		cuda_atomic_add(&g_highres_Xi2[0], s_highres_Xi2[0]);
 }
 
 template<bool invert>
@@ -794,20 +786,20 @@ __global__ void cuda_kernel_make_eulers_3D(
 
 		if (doL) // this could have anisotropy, so inverse neq transpose!!!
 		{
-			XFLOAT det;
-			det =     B[0] * (B[4] * B[8] - B[7] * B[5])
-					- B[1] * (B[3] * B[8] - B[6] * B[5])
-					+ B[2] * (B[3] * B[7] - B[6] * B[4]);
+			XFLOAT det = B[0] * (B[4] * B[8] - B[7] * B[5])
+			           - B[1] * (B[3] * B[8] - B[6] * B[5])
+			           + B[2] * (B[3] * B[7] - B[6] * B[4]);
+			XFLOAT inv_det = (XFLOAT)1.0 / det;
 
-			eulers[9 * oid + 0] = (B[4] * B[8] - B[7] * B[5]) / det;
-			eulers[9 * oid + 1] = (B[7] * B[2] - B[1] * B[8]) / det;
-			eulers[9 * oid + 2] = (B[1] * B[5] - B[4] * B[2]) / det;
-			eulers[9 * oid + 3] = (B[5] * B[6] - B[8] * B[3]) / det;
-			eulers[9 * oid + 4] = (B[8] * B[0] - B[2] * B[6]) / det;
-			eulers[9 * oid + 5] = (B[2] * B[3] - B[5] * B[0]) / det;
-			eulers[9 * oid + 6] = (B[3] * B[7] - B[6] * B[4]) / det;
-			eulers[9 * oid + 7] = (B[6] * B[1] - B[0] * B[7]) / det;
-			eulers[9 * oid + 8] = (B[0] * B[4] - B[3] * B[1]) / det;
+			eulers[9 * oid + 0] = (B[4] * B[8] - B[7] * B[5]) * inv_det;
+			eulers[9 * oid + 1] = (B[7] * B[2] - B[1] * B[8]) * inv_det;
+			eulers[9 * oid + 2] = (B[1] * B[5] - B[4] * B[2]) * inv_det;
+			eulers[9 * oid + 3] = (B[5] * B[6] - B[8] * B[3]) * inv_det;
+			eulers[9 * oid + 4] = (B[8] * B[0] - B[2] * B[6]) * inv_det;
+			eulers[9 * oid + 5] = (B[2] * B[3] - B[5] * B[0]) * inv_det;
+			eulers[9 * oid + 6] = (B[3] * B[7] - B[6] * B[4]) * inv_det;
+			eulers[9 * oid + 7] = (B[6] * B[1] - B[0] * B[7]) * inv_det;
+			eulers[9 * oid + 8] = (B[0] * B[4] - B[3] * B[1]) * inv_det;
 		}
 		else
 		{
@@ -894,14 +886,29 @@ __global__ void cuda_kernel_array_over_threshold(
 #define FIND_IN_CUMULATIVE_BLOCK_SIZE 512
 template< typename T>
 __global__ void cuda_kernel_find_threshold_idx_in_cumulative(
-		T *data,
+		const T *data,
 		T threshold,
 		size_t size_m1, //data size minus 1
 		size_t *idx)
 {
-	size_t i = blockIdx.x * FIND_IN_CUMULATIVE_BLOCK_SIZE + threadIdx.x;
-	if (i < size_m1 && data[i] <= threshold && threshold < data[i+1])
-		idx[0] = i+1;
+	if (threadIdx.x != 0 || blockIdx.x != 0)
+		return;
+	if (!(size_m1 > 0 && data[0] <= threshold && threshold < data[size_m1]))
+	{
+		idx[0] = 0;
+		return;
+	}
+	size_t lo = 0;
+	size_t hi = size_m1;
+	while (lo + 1 < hi)
+	{
+		size_t mid = lo + ((hi - lo) >> 1);
+		if (data[mid] <= threshold)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	idx[0] = hi;
 }
 
 #define WINDOW_FT_BLOCK_SIZE 128
@@ -1037,8 +1044,8 @@ __global__ void cuda_kernel_centerFFT_2D(T *img_in,
 
 	if(pixel<(image_size/2))
 	{
-		int y = floorf((XFLOAT)pixel/(XFLOAT)xdim);
-		int x = pixel % xdim;				// also = pixel - y*xdim, but this depends on y having been calculated, i.e. serial evaluation
+		int y = pixel / xdim;
+		int x = pixel - y * xdim;
 
 		int xp = (x + xshift + xdim)%xdim;
 		int yp = (y + yshift + ydim)%ydim;
@@ -1068,10 +1075,10 @@ __global__ void cuda_kernel_centerFFT_3D(T *img_in,
 	int xydim = xdim*ydim;
 	if(pixel<(image_size/2))
 	{
-		int z = floorf((XFLOAT)pixel/(XFLOAT)(xydim));
-		int xy = pixel % xydim;
-		int y = floorf((XFLOAT)xy/(XFLOAT)xdim);
-		int x = xy % xdim;
+		int z = pixel / xydim;
+		int xy = pixel - z * xydim;
+		int y = xy / xdim;
+		int x = xy - y * xdim;
 
 		int xp = (x + xshift + xdim)%xdim;
 		int yp = (y + yshift + ydim)%ydim;
@@ -1187,6 +1194,143 @@ template __global__ void cuda_kernel_calcPowerSpectrum(double2*, int, double2*, 
 											  RFLOAT*, int, int, int, bool);
 template __global__ void cuda_kernel_calcPowerSpectrum(float2*, int, float2*, int , RFLOAT*, RFLOAT*, int, int, RFLOAT, RFLOAT, RFLOAT,
 											  RFLOAT*, int, int, int, bool);
+
+// Fused scale(1/N^d) + CenterFFTbySign + ddata window + block shared-memory radial power spectrum histogram
+template <typename T>
+__global__ void cuda_kernel_calcPowerSpectrumFused(
+	const T * __restrict__ dFaux,
+	int padoridim,
+	T * __restrict__ ddata,
+	int data_sz,
+	RFLOAT * __restrict__ dpower_spectrum,
+	RFLOAT * __restrict__ dcounter,
+	int spec_sz,
+	int max_r2,
+	int min_r2,
+	RFLOAT combined_scale, // normfft / (RFLOAT)(padoridim^ref_dim)
+	RFLOAT padding_factor,
+	const RFLOAT * __restrict__ dfourier_mask,
+	int fx, int fy, int fz,
+	bool do_fourier_mask,
+	bool is3D,
+	bool use_smem)
+{
+	extern __shared__ RFLOAT smem_hist[];
+	RFLOAT *s_ps = smem_hist;
+	RFLOAT *s_cnt = smem_hist + spec_sz;
+
+	if (use_smem)
+	{
+		for (int s = threadIdx.x; s < spec_sz; s += blockDim.x)
+		{
+			s_ps[s] = (RFLOAT)0.0;
+			s_cnt[s] = (RFLOAT)0.0;
+		}
+		__syncthreads();
+	}
+
+	const int XSIZE = padoridim / 2 + 1;
+	const int dx = data_sz / 2 + 1;
+	const size_t dxy = is3D ? (static_cast<size_t>(data_sz) * static_cast<size_t>(dx)) : 0ULL;
+	const size_t faux_xy = static_cast<size_t>(padoridim) * static_cast<size_t>(XSIZE);
+
+	const int max_r = (int)floor(sqrt((double)max_r2));
+	const int neg_lim = padoridim - XSIZE;
+	const int pos_lim = XSIZE - 1;
+	const int kp_min = is3D ? -((max_r < neg_lim) ? max_r : neg_lim) : 0;
+	const int kp_max = is3D ?  ((max_r < pos_lim) ? max_r : pos_lim) : 0;
+	const int ip_min = -((max_r < neg_lim) ? max_r : neg_lim);
+	const int ip_max =  ((max_r < pos_lim) ? max_r : pos_lim);
+	const int jp_max =  ((max_r < pos_lim) ? max_r : pos_lim);
+
+	const int nk = kp_max - kp_min + 1;
+	const int ni = ip_max - ip_min + 1;
+	const int nj = jp_max + 1;
+	const size_t box_total = static_cast<size_t>(nk) * static_cast<size_t>(ni) * static_cast<size_t>(nj);
+	const size_t plane_ij = static_cast<size_t>(ni) * static_cast<size_t>(nj);
+	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+	const RFLOAT inv_pad = (RFLOAT)1.0 / padding_factor;
+
+	for (size_t linear = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; linear < box_total; linear += stride)
+	{
+		const int kk = static_cast<int>(linear / plane_ij);
+		const size_t rem = linear - static_cast<size_t>(kk) * plane_ij;
+		const int ii = static_cast<int>(rem / static_cast<size_t>(nj));
+		const int jp = static_cast<int>(rem - static_cast<size_t>(ii) * static_cast<size_t>(nj));
+		const int kp = kp_min + kk;
+		const int ip = ip_min + ii;
+		const int r2 = kp * kp + ip * ip + jp * jp;
+		if (r2 > max_r2)
+			continue;
+
+		const int idz = (kp < 0) ? (kp + padoridim) : kp;
+		const int idy = (ip < 0) ? (ip + padoridim) : ip;
+		const int idx = jp;
+
+		RFLOAT w = (RFLOAT)1.0;
+		if (do_fourier_mask)
+		{
+			int lkp = ROUND(kp * inv_pad);
+			int lip = ROUND(ip * inv_pad);
+			int ljp = ROUND(jp * inv_pad);
+			lkp = (lkp < 0) ? (lkp + fz) : lkp;
+			lip = (lip < 0) ? (lip + fy) : lip;
+			w = dfourier_mask[(static_cast<size_t>(lkp) * fy + lip) * fx + ljp];
+		}
+
+		T val = dFaux[static_cast<size_t>(idz) * faux_xy + static_cast<size_t>(idy) * XSIZE + idx];
+		const RFLOAT sign = (((idx + idy + idz) & 1) != 0) ? (RFLOAT)(-1.0) : (RFLOAT)(1.0);
+		const RFLOAT mult = combined_scale * sign * w;
+		val.x *= mult;
+		val.y *= mult;
+
+		const size_t dst_idx = static_cast<size_t>(kp + data_sz / 2) * dxy
+		                     + static_cast<size_t>(ip + data_sz / 2) * static_cast<size_t>(dx)
+		                     + static_cast<size_t>(jp);
+		if (r2 <= min_r2)
+		{
+			T z;
+			z.x = (RFLOAT)0.0;
+			z.y = (RFLOAT)0.0;
+			ddata[dst_idx] = z;
+		}
+		else
+		{
+			ddata[dst_idx] = val;
+		}
+
+		const int ires = ROUND(sqrt((RFLOAT)r2) * inv_pad);
+		if (ires >= 0 && ires < spec_sz)
+		{
+			const RFLOAT norm = (val.x * val.x + val.y * val.y) * (RFLOAT)0.5;
+			if (use_smem)
+			{
+				atomicAdd(&s_ps[ires], norm);
+				atomicAdd(&s_cnt[ires], w);
+			}
+			else
+			{
+				atomicAdd(dpower_spectrum + ires, norm);
+				atomicAdd(dcounter + ires, w);
+			}
+		}
+	}
+
+	if (use_smem)
+	{
+		__syncthreads();
+		for (int s = threadIdx.x; s < spec_sz; s += blockDim.x)
+		{
+			if (s_ps[s] != (RFLOAT)0.0)
+				atomicAdd(dpower_spectrum + s, s_ps[s]);
+			if (s_cnt[s] != (RFLOAT)0.0)
+				atomicAdd(dcounter + s, s_cnt[s]);
+		}
+	}
+}
+
+template __global__ void cuda_kernel_calcPowerSpectrumFused(const double2*, int, double2*, int, RFLOAT*, RFLOAT*, int, int, int, RFLOAT, RFLOAT, const RFLOAT*, int, int, int, bool, bool, bool);
+template __global__ void cuda_kernel_calcPowerSpectrumFused(const float2*, int, float2*, int, RFLOAT*, RFLOAT*, int, int, int, RFLOAT, RFLOAT, const RFLOAT*, int, int, int, bool, bool, bool);
 
 __global__ void cuda_kernel_updatePowerSpectrum(RFLOAT *dcounter, RFLOAT *dpower_spectrum, int sz);
 #endif /* CUDA_HELPER_KERNELS_CUH_ */

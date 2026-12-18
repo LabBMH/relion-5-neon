@@ -22,7 +22,8 @@ class BFactorRefiner
 				bool debug, bool diag,
 				std::string outPath,
 				ReferenceMap* reference,
-				ObservationModel* obsModel);
+				ObservationModel* obsModel,
+				bool write_temp_files = true);
 
 
 		// Fit B-factors for all particles on one micrograph
@@ -63,12 +64,15 @@ class BFactorRefiner
 
 		// set at init:
 		int verb, nr_omp_threads;
-		bool debug, diag;
+		bool debug, diag, write_temp_files;
 		std::string outPath;
 
 		std::vector<int> s, sh;
 		std::vector<double> angpix;
 		std::vector<Image<RFLOAT> > freqWeights;
+		std::vector<std::vector<int> > ri_lut;
+		std::vector<std::vector<double> > r_lut;
+		std::vector<Image<RFLOAT> > tl_ctfImg;
 
 		ReferenceMap* reference;
 		ObservationModel* obsModel;

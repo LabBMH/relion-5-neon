@@ -112,16 +112,17 @@ static bool do_order_alphabetically;
 // The last time something changed
 static time_t time_last_change;
 
-class SchedulerWindow : public Fl_Window
+class SchedulerWindow : public Fl_Double_Window
 {
 public:
 
        FileName pipeline_name; // Name of this pipeline (e.g. default)
+       Fl_Scroll *scroll;
        std::vector<Fl_Check_Button*> check_buttons;
        Fl_Input *repeat, *wait_before, *wait, *schedule_name, *wait_after;
        std::vector<FileName> my_jobs; // Which jobs to execute
 
-       SchedulerWindow(int w, int h, const char* title): Fl_Window(w, h, title){}
+       SchedulerWindow(int w, int h, const char* title): Fl_Double_Window(w, h, title), scroll(NULL), repeat(NULL), wait_before(NULL), wait(NULL), schedule_name(NULL), wait_after(NULL) {}
 
        ~SchedulerWindow() {};
 
@@ -151,7 +152,7 @@ public:
 static StdOutDisplay *disp_stdout, *disp_expand_stdout;
 static StdOutDisplay *disp_stderr, *disp_expand_stderr;
 
-class NoteEditorWindow : public Fl_Window
+class NoteEditorWindow : public Fl_Double_Window
 {
 
 public:
@@ -160,9 +161,9 @@ public:
 	Fl_Text_Editor *editor;
 	Fl_Text_Buffer *textbuff_note;
 	bool allow_save;
-	NoteEditorWindow(int w, int h, const char* t, FileName _fn_note, bool _allow_save = true);
+	NoteEditorWindow(int w, int h, const char* t, FileName _fn_note, bool _allow_save = true, bool _strip_cr = false);
 
-	~NoteEditorWindow() {};
+	~NoteEditorWindow();
 
 private:
 
@@ -174,7 +175,7 @@ private:
 
 };
 
-class GuiMainWindow : public Fl_Window
+class GuiMainWindow : public Fl_Double_Window
 {
 
 public:
@@ -198,6 +199,16 @@ public:
     std::string final_command;
     std::vector<std::string> commands;
 
+    // RELION-5 Neon scalable layout & fast log cache state
+    double ui_scale;
+    double splitter_ratio;
+    bool is_showing_initial_screen;
+    relion_neon::NeonWelcomeBox *welcome_box;
+    relion_neon::NeonSplitter *log_splitter;
+    Fl_Box *hdr_finished, *hdr_running, *hdr_scheduled, *hdr_input, *hdr_output;
+    Fl_Input *finished_filter_input;
+    relion_neon::LogFileCacheEntry stdout_cache, stderr_cache;
+
     // Constructor with w x h size of the window and a title
 	GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 			int _update_every_sec, int _exit_after_sec, bool _do_read_only = false,
@@ -205,6 +216,12 @@ public:
 
     // Destructor
     ~GuiMainWindow(){ clear(); };
+
+    // Responsive resizing & live UI scaling
+    void resize(int X, int Y, int W, int H) override;
+    void layoutWidgets(int W, int H);
+    void applyScale(double new_scale, bool resize_win = false);
+    void syncNeonMenuState();
 
     // Clear stuff
     void clear();
@@ -351,6 +368,39 @@ private:
 
     static void cb_about(Fl_Widget*, void*);
     inline void cb_about_i();
+
+    static void cb_window_close(Fl_Widget*, void*);
+    static void cb_splitter_drag(int new_y, void *userdata);
+    static void cb_finished_filter(Fl_Widget*, void*);
+
+    // RELION-5 Neon menu callbacks (env vars + quote-aware other_args + UI scale + Version B External presets)
+    bool getActiveRefineJobWindow(int &out_iwin, const char *action_name);
+    void loadNeonExternalPreset(const char *preset_title, const char *tool_name,
+                                const std::vector<std::pair<std::string, std::string> > &params,
+                                const char *usage_hint);
+    static void cb_neon_preset_recovar(Fl_Widget*, void*);
+    static void cb_neon_preset_rebalance(Fl_Widget*, void*);
+    static void cb_neon_preset_diag_orient(Fl_Widget*, void*);
+    static void cb_neon_preset_diag_class3d(Fl_Widget*, void*);
+    static void cb_neon_preset_diag_scale(Fl_Widget*, void*);
+    static void cb_neon_preset_posthoc_spisonet(Fl_Widget*, void*);
+    static void cb_neon_preset_csparc2star(Fl_Widget*, void*);
+    static void cb_neon_toggle_blush_daemon(Fl_Widget*, void*);
+    static void cb_neon_toggle_blush_keep_files(Fl_Widget*, void*);
+    static void cb_neon_set_blush_precision(Fl_Widget*, void*);
+    static void cb_neon_set_blush_batch(Fl_Widget*, void*);
+    static void cb_neon_toggle_blush_compile(Fl_Widget*, void*);
+    static void cb_neon_set_free_gpu_mem(Fl_Widget*, void*);
+    static void cb_neon_toggle_keep_scratch(Fl_Widget*, void*);
+    static void cb_neon_toggle_reuse_scratch(Fl_Widget*, void*);
+    static void cb_neon_toggle_blush_skip_spectral(Fl_Widget*, void*);
+    static void cb_neon_set_scale_100(Fl_Widget*, void*);
+    static void cb_neon_set_scale_120(Fl_Widget*, void*);
+    static void cb_neon_set_scale_140(Fl_Widget*, void*);
+    static void cb_neon_set_refresh_2(Fl_Widget*, void*);
+    static void cb_neon_set_refresh_5(Fl_Widget*, void*);
+    static void cb_neon_set_refresh_pause(Fl_Widget*, void*);
+    static void cb_neon_show_settings(Fl_Widget*, void*);
 
 public:
     static void cb_quit(Fl_Widget*, void*);

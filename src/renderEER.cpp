@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <mutex>
 #include <vector>
 #include <algorithm>
 #include <omp.h>
@@ -53,17 +55,14 @@ void EERRenderer::TIFFWarningHandler(const char* module, const char* fmt, va_lis
 
 void EERRenderer::silenceTIFFWarnings()
 {
-	if (prevTIFFWarningHandler == NULL)
-	{
-		// Thread safety issue:
-		// Calling this simultaneously is safe but
+	static std::once_flag once_flag;
+	std::call_once(once_flag, []() {
 		TIFFErrorHandler prev = TIFFSetWarningHandler(EERRenderer::TIFFWarningHandler);
-
-		// we have to make sure prevTIFFWarningHandler does NOT become our own TIFFWarningHandler
+		// Make sure prevTIFFWarningHandler does NOT become our own TIFFWarningHandler
 		// to avoid an infinite loop.
 		if (prev != EERRenderer::TIFFWarningHandler)
 			prevTIFFWarningHandler = prev;
-	}
+	});
 }
 
 template <typename T>
@@ -162,6 +161,12 @@ void EERRenderer::read(FileName _fn_movie, int eer_upsampling)
 	if (fh == NULL)
 		REPORT_ERROR("Failed to open " + fn_movie);
 
+	struct ScopedFileCloser {
+		FILE *f;
+		explicit ScopedFileCloser(FILE *fp) : f(fp) {}
+		~ScopedFileCloser() { if (f != NULL) fclose(f); }
+	} fh_guard(fh);
+
 	fseek(fh, 0, SEEK_END);
 	file_size = ftell(fh);
 	fseek(fh, 0, SEEK_SET);
@@ -178,6 +183,12 @@ void EERRenderer::read(FileName _fn_movie, int eer_upsampling)
 	}
 	else
 	{
+		struct ScopedTiffCloser {
+			TIFF *t;
+			explicit ScopedTiffCloser(TIFF *tp) : t(tp) {}
+			~ScopedTiffCloser() { if (t != NULL) TIFFClose(t); }
+		} tiff_guard(ftiff);
+
 		is_legacy = false;
 
 		// Check width & size
@@ -240,13 +251,11 @@ void EERRenderer::read(FileName _fn_movie, int eer_upsampling)
 		// Find the number of frames
 		// TODO: FIXME: an EER movie might contain a summed frame
 		nframes = TIFFNumberOfDirectories(ftiff);
-		TIFFClose(ftiff);
 #ifdef DEBUG_EER
 		printf("EER in TIFF: %s rle_bits = %d, subpixel_bits = %d, nframes = %d\n", fn_movie.c_str(), rle_bits, subpixel_bits, nframes);
 #endif
 	}
 
-	fclose(fh);
 	ready = true;
 }
 
@@ -296,43 +305,64 @@ void EERRenderer::lazyReadFrames()
 	#pragma omp critical(EERRenderer_lazyReadFrames)
 	{
 		if (!read_data) // cannot return from within omp critical
-		{	
+		{
 			TIFF *ftiff = TIFFOpen(fn_movie.c_str(), "r");
+			if (ftiff == NULL)
+				REPORT_ERROR("EERRenderer::lazyReadFrames: Failed to open " + fn_movie);
 
-			frame_starts.resize(nframes, 0);
-			frame_sizes.resize(nframes, 0);
-			buf = (unsigned char*)malloc(file_size); // This is big enough
+			struct ScopedTiffCloser {
+				TIFF *t;
+				explicit ScopedTiffCloser(TIFF *tp) : t(tp) {}
+				~ScopedTiffCloser() { if (t != NULL) TIFFClose(t); }
+			} tiff_guard(ftiff);
+
+			frame_starts.assign(nframes, 0);
+			frame_sizes.assign(nframes, 0);
+			if (buf != NULL)
+			{
+				free(buf);
+				buf = NULL;
+			}
+			// Extra 16-byte zeroed tail guarantees safe 32-bit lookahead in RLE unpack
+			buf = (unsigned char*)malloc((size_t)file_size + 16);
 			if (buf == NULL)
 				REPORT_ERROR("Failed to allocate the buffer for " + fn_movie);
+			std::memset(buf + file_size, 0, 16);
+
+			const int first_f = (preread_start > 0) ? preread_start : 0;
+			const int last_f  = (preread_end > 0 && preread_end < nframes) ? preread_end : (nframes - 1);
+
 			long long pos = 0;
 
-			// Read everything
-			for (int frame = 0; frame < nframes; frame++)
+			if (first_f <= last_f && first_f < nframes)
 			{
-				if ((preread_start > 0 && frame < preread_start) ||
-				    (preread_end > 0 && frame > preread_end))
-					continue;
+				if (first_f > 0 && TIFFSetDirectory(ftiff, (tdir_t)first_f) == 0)
+					REPORT_ERROR("EERRenderer::lazyReadFrames: Failed to seek to frame " + integerToString(first_f) + " in " + fn_movie);
 
-				TIFFSetDirectory(ftiff, frame);
-				const int nstrips = TIFFNumberOfStrips(ftiff);
-				frame_starts[frame] = pos;
-
-				for (int strip = 0; strip < nstrips; strip++)
+				// Sequential TIFFReadDirectory walk (O(N) instead of quadratic TIFFSetDirectory)
+				for (int frame = first_f; frame <= last_f; frame++)
 				{
-					const int strip_size = TIFFRawStripSize(ftiff, strip);
-					if (pos + strip_size >= file_size)
-						REPORT_ERROR("EER: buffer overflow when reading raw strips.");
+					const int nstrips = TIFFNumberOfStrips(ftiff);
+					frame_starts[frame] = pos;
 
-					TIFFReadRawStrip(ftiff, strip, buf + pos, strip_size);
-					pos += strip_size;
-					frame_sizes[frame] += strip_size;
+					for (int strip = 0; strip < nstrips; strip++)
+					{
+						const tmsize_t strip_size = TIFFRawStripSize(ftiff, strip);
+						if (strip_size < 0 || pos + strip_size >= file_size)
+							REPORT_ERROR("EER: buffer overflow when reading raw strips.");
+
+						if (TIFFReadRawStrip(ftiff, strip, buf + pos, strip_size) < 0)
+							REPORT_ERROR("EERRenderer::lazyReadFrames: Failed to read raw strip in " + fn_movie);
+						pos += strip_size;
+						frame_sizes[frame] += strip_size;
+					}
+#ifdef DEBUG_EER
+					printf("EER in TIFF: Read frame %d from %s, nstrips = %d, current pos in buffer = %lld / %lld\n", frame, fn_movie.c_str(), nstrips, pos, file_size);
+#endif
+					if (frame < last_f && TIFFReadDirectory(ftiff) == 0)
+						REPORT_ERROR("EERRenderer::lazyReadFrames: Unexpected end of TIFF directories in " + fn_movie);
 				}
-	#ifdef DEBUG_EER
-				printf("EER in TIFF: Read frame %d from %s, nstrips = %d, current pos in buffer = %lld / %lld\n", frame, fn_movie.c_str(), nstrips, pos, file_size);
-	#endif
 			}
-
-			TIFFClose(ftiff);
 
 			read_data = true;
 		}

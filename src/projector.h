@@ -51,6 +51,12 @@ void run_calcPowerSpectrum(Complex *dFaux, int padoridim, Complex *ddata, int da
 											  int max_r2, int min_r2, RFLOAT normfft, RFLOAT padding_factor, RFLOAT weight,
 											  RFLOAT *dfourier_mask, int fx, int fy, int fz, bool do_fourier_mask, bool if3D);
 
+void run_calcPowerSpectrumFused(const Complex *dFaux, int padoridim, Complex *ddata, int data_sz,
+								RFLOAT *dpower_spectrum, RFLOAT *dcounter, int spec_sz,
+								int max_r2, int min_r2, RFLOAT combined_scale, RFLOAT padding_factor,
+								const RFLOAT *dfourier_mask, int fx, int fy, int fz,
+								bool do_fourier_mask, bool if3D);
+
 void run_updatePowerSpectrum(RFLOAT *dcounter, int sz, RFLOAT *dpower_spectrum);
 
 extern void scale(RFLOAT *img, size_t sz, RFLOAT val, deviceStream_t stream = 0);
@@ -233,8 +239,11 @@ public:
 	 *
 	 */
 	void computeFourierTransformMap(MultidimArray<RFLOAT> &vol_in, MultidimArray<RFLOAT> &power_spectrum,
-                                        int current_size = -1, int nr_threads = 1, bool do_gridding = true, bool do_heavy = true,
-	                                int min_ires = -1, const MultidimArray<RFLOAT> *fourier_mask = NULL, bool do_gpu = false);
+	                                int current_size = -1, int nr_threads = 1, bool do_gridding = true, bool do_heavy = true,
+	                                int min_ires = -1, const MultidimArray<RFLOAT> *fourier_mask = NULL, bool do_gpu = false,
+	                                size_t min_free_gpu_bytes = 0, int gpu_device = -1,
+	                                FourierTransformer *ext_transformer = NULL,
+	                                void *dst_tex_array_3d = NULL, bool *did_direct_upload = NULL);
 
 	/* Because we interpolate in Fourier space to make projections and/or reconstructions, we have to correct
 	 * the real-space maps by dividing them by the Fourier Transform of the interpolator
@@ -248,14 +257,32 @@ public:
 	template <typename T>
 	void decenter(MultidimArray<T> &Min, MultidimArray<T> &Mout, int my_rmax2)
 	{
-
 		// Mout should already have the right size
 		// Initialize to zero
 		Mout.initZeros();
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Mout)
+		const long int zdim = ZSIZE(Mout);
+		const long int ydim = YSIZE(Mout);
+		const long int xdim = XSIZE(Mout);
+		const bool use_omp = (zdim > 1 && NZYXSIZE(Mout) > 262144)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int k = 0; k < zdim; k++)
 		{
-			if (kp*kp + ip*ip + jp*jp <= my_rmax2)
-				DIRECT_A3D_ELEM(Mout, k, i, j) = A3D_ELEM(Min, kp, ip, jp);
+			const long int kp = (k < xdim) ? k : (k - zdim);
+			const long int kp2 = kp * kp;
+			if (kp2 > my_rmax2) continue;
+			for (long int i = 0; i < ydim; i++)
+			{
+				const long int ip = (i < xdim) ? i : (i - ydim);
+				const long int rem = my_rmax2 - kp2 - ip * ip;
+				if (rem < 0) continue;
+				T* out_row = &DIRECT_A3D_ELEM(Mout, k, i, 0);
+				for (long int j = 0; j < xdim && j * j <= rem; j++)
+					out_row[j] = A3D_ELEM(Min, kp, ip, j);
+			}
 		}
 	}
 
@@ -297,6 +324,21 @@ public:
 	* Get a 2D slice from the 3D map (forward projection)
 	*/
 	void project(MultidimArray<Complex > &img_out, Matrix2D<RFLOAT> &A);
+
+	/*
+	* Fused exact 2D slice projection + 2D Fourier phase shift + accumulate into fsum:
+	*   fsum += shiftImageInFourierTransform(project(A), oridim, xshift, yshift)
+	* Requires ref_dim == 3 && data_dim == 2 && interpolator == TRILINEAR.
+	*/
+	void projectAndPhaseShiftAdd(MultidimArray<Complex > &fsum, const Matrix2D<RFLOAT> &A,
+	                             RFLOAT oridim, RFLOAT xshift, RFLOAT yshift);
+
+	/*
+	* Read-only 2D Fourier phase shift + accumulate into fsum:
+	*   fsum += shiftImageInFourierTransform(in, oridim, xshift, yshift)
+	*/
+	static void phaseShiftAdd2D(const MultidimArray<Complex > &in, MultidimArray<Complex > &fsum,
+	                            RFLOAT oridim, RFLOAT xshift, RFLOAT yshift);
 
 	/*
 	* Get the two gradients (real and imaginary) of that slice.

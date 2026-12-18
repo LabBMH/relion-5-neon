@@ -46,8 +46,14 @@
 #include "src/macros.h"
 #include "src/fftw.h"
 #include "src/args.h"
+#include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <string.h>
 #include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 //#define TIMING_FFTW
 #ifdef TIMING_FFTW
@@ -68,7 +74,7 @@
 
 // Constructors and destructors --------------------------------------------
 FourierTransformer::FourierTransformer():
-		plans_are_set(false)
+		plans_are_set(false), hasForwardPlan(false), hasBackwardPlan(false)
 {
 	init();
 
@@ -86,12 +92,62 @@ FourierTransformer::~FourierTransformer()
 }
 
 FourierTransformer::FourierTransformer(const FourierTransformer& op) :
-		plans_are_set(false)
+		plans_are_set(false), hasForwardPlan(false), hasBackwardPlan(false)
 {
-	// Clear current object
-	clear();
+	init();
 	// New object is an extact copy of op
 	*this = op;
+}
+
+static std::atomic<int> g_fftw_plan_nthreads(1);
+
+int FourierTransformer::getFftwPlanThreads()
+{
+	return g_fftw_plan_nthreads.load(std::memory_order_relaxed);
+}
+
+static inline int effectiveFftwPlanThreads()
+{
+#ifdef _OPENMP
+	if (omp_in_parallel())
+		return 1;
+#endif
+	return FourierTransformer::getFftwPlanThreads();
+}
+
+void FourierTransformer::setFftwPlanThreads(int nthreads)
+{
+	if (nthreads < 1) nthreads = 1;
+	#pragma omp critical(FourierTransformer_fftw_plan)
+	{
+		g_fftw_plan_nthreads.store(nthreads, std::memory_order_relaxed);
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+#ifdef RELION_SINGLE_PRECISION
+		fftwf_plan_with_nthreads(nthreads);
+#else
+		fftw_plan_with_nthreads(nthreads);
+#endif
+#endif
+	}
+}
+
+void relionInitCpuThreading(int nr_threads)
+{
+	if (nr_threads < 1)
+		nr_threads = 1;
+#ifdef _OPENMP
+	omp_set_num_threads(nr_threads);
+#endif
+#if defined(HAVE_FFTW_THREADS) && !defined(MKLFFT)
+	static std::once_flag fftw_threads_init_once;
+	std::call_once(fftw_threads_init_once, []() {
+		fftw_init_threads();
+		fftwf_init_threads();
+	});
+#endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+	FourierTransformer::setFftwPlanThreads(nr_threads);
+#endif
 }
 
 void FourierTransformer::init()
@@ -102,6 +158,17 @@ void FourierTransformer::init()
 	fPlanBackward = NULL;
 	dataPtr = NULL;
 	complexDataPtr = NULL;
+	plans_are_set = false;
+	hasForwardPlan = false;
+	hasBackwardPlan = false;
+	planIsComplex = false;
+	planNdim = 0;
+	planInAlign = 0;
+	planOutAlign = 0;
+	planNthreads = 1;
+	planZdim = 0;
+	planYdim = 0;
+	planXdim = 0;
 }
 
 void FourierTransformer::clear()
@@ -134,20 +201,32 @@ void FourierTransformer::cleanup()
 
 void FourierTransformer::destroyPlans()
 {
+	if (!hasForwardPlan && !hasBackwardPlan && !plans_are_set)
+		return;
 	// Anything to do with plans has to be protected for threads!
 	#pragma omp critical(FourierTransformer_fftw_plan)
 	{
-		if (plans_are_set)
+		if (hasForwardPlan && fPlanForward != NULL)
 		{
 #ifdef RELION_SINGLE_PRECISION
 			fftwf_destroy_plan(fPlanForward);
-			fftwf_destroy_plan(fPlanBackward);
 #else
 			fftw_destroy_plan(fPlanForward);
+#endif
+			fPlanForward = NULL;
+			hasForwardPlan = false;
+		}
+		if (hasBackwardPlan && fPlanBackward != NULL)
+		{
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_destroy_plan(fPlanBackward);
+#else
 			fftw_destroy_plan(fPlanBackward);
 #endif
-			plans_are_set = false;
+			fPlanBackward = NULL;
+			hasBackwardPlan = false;
 		}
+		plans_are_set = false;
 	}
 }
 
@@ -165,98 +244,79 @@ const MultidimArray<Complex > &FourierTransformer::getComplex() const
 
 void FourierTransformer::setReal(MultidimArray<RFLOAT> &input, bool force_new_plans)
 {
-	bool recomputePlan = false;
+	const long int zdim = ZSIZE(input);
+	const long int ydim = YSIZE(input);
+	const long int xdim = XSIZE(input);
+	const long int fxdim = xdim / 2 + 1;
 
-	if (   (fReal == NULL)
-	    || (dataPtr != MULTIDIM_ARRAY(input))
-	    || (!fReal->sameShape(input))
-		|| (XSIZE(fFourier) != XSIZE(input)/2+1)
-	    || (complexDataPtr != MULTIDIM_ARRAY(fFourier)) )
-	{
-		recomputePlan = true;
-	}
+	fFourier.reshape(zdim, ydim, fxdim);
+	fReal = &input;
+	fComplex = NULL;
 
-	if (recomputePlan || force_new_plans)
-	{
-		fFourier.reshape(ZSIZE(input),YSIZE(input),XSIZE(input)/2+1);
-		fReal=&input;
+	RFLOAT* inPtr = MULTIDIM_ARRAY(input);
+	Complex* outPtr = MULTIDIM_ARRAY(fFourier);
 
-		int ndim=3;
-		if (ZSIZE(input)==1)
-		{
-			ndim=2;
-			if (YSIZE(input)==1)
-				ndim=1;
-		}
-		int *N = new int[ndim];
-		switch (ndim)
-		{
-		case 1:
-			N[0]=XSIZE(input);
-			break;
-		case 2:
-			N[0]=YSIZE(input);
-			N[1]=XSIZE(input);
-			break;
-		case 3:
-			N[0]=ZSIZE(input);
-			N[1]=YSIZE(input);
-			N[2]=XSIZE(input);
-			break;
-		}
-
-		// Destroy both forward and backward plans if they already exist
-		destroyPlans();
-
-		// Make new plans
-		plans_are_set = true;
-
-		RCTIC(TIMING_FFTW_PLAN);
-
-		#pragma omp critical(FourierTransformer_fftw_plan)
-		{
 #ifdef RELION_SINGLE_PRECISION
-			fPlanForward = fftwf_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
-							  (fftwf_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
-			fPlanBackward = fftwf_plan_dft_c2r(ndim, N,
-							   (fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
-							   FFTW_ESTIMATE);
+	const int inAlign  = fftwf_alignment_of(inPtr);
+	const int outAlign = fftwf_alignment_of((float*)outPtr);
 #else
-			fPlanForward = fftw_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
-							 (fftw_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
-			fPlanBackward = fftw_plan_dft_c2r(ndim, N,
-							  (fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
-							  FFTW_ESTIMATE);
+	const int inAlign  = fftw_alignment_of(inPtr);
+	const int outAlign = fftw_alignment_of((double*)outPtr);
 #endif
-		}	
-		RCTOC(TIMING_FFTW_PLAN);
+	const int curThreads = effectiveFftwPlanThreads();
 
-		if (fPlanForward == NULL || fPlanBackward == NULL)
-			REPORT_ERROR("FFTW plans cannot be created");
+	const bool canReuse = (!force_new_plans)
+		&& (hasForwardPlan || hasBackwardPlan)
+		&& (!planIsComplex)
+		&& (planZdim == zdim)
+		&& (planYdim == ydim)
+		&& (planXdim == xdim)
+		&& (planInAlign == inAlign)
+		&& (planOutAlign == outAlign)
+		&& (planNthreads == curThreads)
+		&& ((void*)inPtr != (void*)outPtr);
 
-#ifdef DEBUG_PLANS
-		std::cerr << " SETREAL fPlanForward= " << fPlanForward << " fPlanBackward= " << fPlanBackward  <<" this= "<<this<< std::endl;
-#endif
-
-		delete [] N;
-		dataPtr=MULTIDIM_ARRAY(*fReal);
-		complexDataPtr = MULTIDIM_ARRAY(fFourier);
-
+	if (!canReuse)
+	{
+		destroyPlans();
+		int ndim = 3;
+		if (zdim == 1)
+		{
+			ndim = 2;
+			if (ydim == 1)
+				ndim = 1;
+		}
+		planIsComplex = false;
+		planNdim = ndim;
+		planZdim = zdim;
+		planYdim = ydim;
+		planXdim = xdim;
+		planInAlign = inAlign;
+		planOutAlign = outAlign;
+		planNthreads = curThreads;
 	}
+
+	dataPtr = inPtr;
+	complexDataPtr = outPtr;
 }
 
 void FourierTransformer::setReal(MultidimArray<Complex > &input, bool force_new_plans)
 {
+	const int curThreads = effectiveFftwPlanThreads();
 	bool recomputePlan=false;
 	if (fComplex==NULL)
 		recomputePlan=true;
 	else if (complexDataPtr!=MULTIDIM_ARRAY(input))
+		recomputePlan=true;
+	else if (!planIsComplex || planNthreads != curThreads)
 		recomputePlan=true;
 	else
 		recomputePlan=!(fComplex->sameShape(input));
 
 	fFourier.resize(input);
 	fComplex=&input;
+	fReal=NULL;
+	dataPtr=NULL;
 
 	if (recomputePlan || force_new_plans)
 	{
@@ -287,11 +347,28 @@ void FourierTransformer::setReal(MultidimArray<Complex > &input, bool force_new_
 		// Destroy both forward and backward plans if they already exist
 		destroyPlans();
 
-		plans_are_set = true;
+		planIsComplex = true;
+		planNdim = ndim;
+		planZdim = ZSIZE(input);
+		planYdim = YSIZE(input);
+		planXdim = XSIZE(input);
+		planNthreads = curThreads;
 
 		RCTIC(TIMING_FFTW_PLAN);
 		#pragma omp critical(FourierTransformer_fftw_plan)
 		{
+			const int savedThreads = g_fftw_plan_nthreads.load(std::memory_order_relaxed);
+			planNthreads = effectiveFftwPlanThreads();
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+			if (savedThreads != planNthreads)
+			{
+#ifdef RELION_SINGLE_PRECISION
+				fftwf_plan_with_nthreads(planNthreads);
+#else
+				fftw_plan_with_nthreads(planNthreads);
+#endif
+			}
+#endif
 #ifdef RELION_SINGLE_PRECISION
 			fPlanForward = fftwf_plan_dft(ndim, N, (fftwf_complex*) MULTIDIM_ARRAY(*fComplex),
 						      (fftwf_complex*) MULTIDIM_ARRAY(fFourier), FFTW_FORWARD, FFTW_ESTIMATE);
@@ -303,13 +380,26 @@ void FourierTransformer::setReal(MultidimArray<Complex > &input, bool force_new_
 			fPlanBackward = fftw_plan_dft(ndim, N, (fftw_complex*) MULTIDIM_ARRAY(fFourier),
 						      (fftw_complex*) MULTIDIM_ARRAY(*fComplex), FFTW_BACKWARD, FFTW_ESTIMATE);
 #endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+			if (savedThreads != planNthreads)
+			{
+#ifdef RELION_SINGLE_PRECISION
+				fftwf_plan_with_nthreads(savedThreads);
+#else
+				fftw_plan_with_nthreads(savedThreads);
+#endif
+			}
+#endif
 		}		
 		RCTOC(TIMING_FFTW_PLAN);
 
+		delete [] N;
 		if (fPlanForward == NULL || fPlanBackward == NULL)
 			REPORT_ERROR("FFTW plans cannot be created");
 
-		delete [] N;
+		plans_are_set = true;
+		hasForwardPlan = true;
+		hasBackwardPlan = true;
 		complexDataPtr=MULTIDIM_ARRAY(*fComplex);
 	}
 }
@@ -334,40 +424,174 @@ void FourierTransformer::Transform(int sign)
 {
 	if (sign == FFTW_FORWARD)
 	{
-		RCTIC(TIMING_FFTW_EXECUTE);
+		if (!hasForwardPlan)
+		{
+			int N[3];
+			switch (planNdim)
+			{
+			case 1: N[0] = (int)planXdim; break;
+			case 2: N[0] = (int)planYdim; N[1] = (int)planXdim; break;
+			case 3: N[0] = (int)planZdim; N[1] = (int)planYdim; N[2] = (int)planXdim; break;
+			}
+			RCTIC(TIMING_FFTW_PLAN);
+			#pragma omp critical(FourierTransformer_fftw_plan)
+			{
+				const int savedThreads = g_fftw_plan_nthreads.load(std::memory_order_relaxed);
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+				if (savedThreads != planNthreads)
+				{
 #ifdef RELION_SINGLE_PRECISION
-		fftwf_execute_dft_r2c(fPlanForward,MULTIDIM_ARRAY(*fReal),
-				(fftwf_complex*) MULTIDIM_ARRAY(fFourier));
+					fftwf_plan_with_nthreads(planNthreads);
 #else
-		fftw_execute_dft_r2c(fPlanForward,MULTIDIM_ARRAY(*fReal),
-				(fftw_complex*) MULTIDIM_ARRAY(fFourier));
+					fftw_plan_with_nthreads(planNthreads);
 #endif
+				}
+#endif
+#ifdef RELION_SINGLE_PRECISION
+				fPlanForward = fftwf_plan_dft_r2c(planNdim, N, MULTIDIM_ARRAY(*fReal),
+							  (fftwf_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
+#else
+				fPlanForward = fftw_plan_dft_r2c(planNdim, N, MULTIDIM_ARRAY(*fReal),
+							 (fftw_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
+#endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+				if (savedThreads != planNthreads)
+				{
+#ifdef RELION_SINGLE_PRECISION
+					fftwf_plan_with_nthreads(savedThreads);
+#else
+					fftw_plan_with_nthreads(savedThreads);
+#endif
+				}
+#endif
+			}
+			RCTOC(TIMING_FFTW_PLAN);
+			if (fPlanForward == NULL)
+				REPORT_ERROR("FFTW forward plan cannot be created");
+			hasForwardPlan = true;
+			plans_are_set = true;
+		}
+		RCTIC(TIMING_FFTW_EXECUTE);
+		if (planIsComplex)
+		{
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft(fPlanForward, (fftwf_complex*) MULTIDIM_ARRAY(*fComplex),
+					(fftwf_complex*) MULTIDIM_ARRAY(fFourier));
+#else
+			fftw_execute_dft(fPlanForward, (fftw_complex*) MULTIDIM_ARRAY(*fComplex),
+					(fftw_complex*) MULTIDIM_ARRAY(fFourier));
+#endif
+		}
+		else
+		{
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft_r2c(fPlanForward, MULTIDIM_ARRAY(*fReal),
+					(fftwf_complex*) MULTIDIM_ARRAY(fFourier));
+#else
+			fftw_execute_dft_r2c(fPlanForward, MULTIDIM_ARRAY(*fReal),
+					(fftw_complex*) MULTIDIM_ARRAY(fFourier));
+#endif
+		}
 		RCTOC(TIMING_FFTW_EXECUTE);
 
 		// Normalisation of the transform
-		unsigned long int size=0;
-		if(fReal!=NULL)
+		unsigned long int size = 0;
+		if (fReal != NULL)
 			size = MULTIDIM_SIZE(*fReal);
-		else if (fComplex!= NULL)
+		else if (fComplex != NULL)
 			size = MULTIDIM_SIZE(*fComplex);
 		else
 			REPORT_ERROR("No complex nor real data defined");
 
 		RCTIC(TIMING_FFTW_NORMALISE);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(fFourier)
-			DIRECT_MULTIDIM_ELEM(fFourier,n) /= size;
+		const RFLOAT inv_size = (RFLOAT)1.0 / (RFLOAT)size;
+		const long int fsize = NZYXSIZE(fFourier);
+		Complex* fdata = MULTIDIM_ARRAY(fFourier);
+		const bool use_omp = (fsize > 262144)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int n = 0; n < fsize; n++)
+		{
+			fdata[n].real *= inv_size;
+			fdata[n].imag *= inv_size;
+		}
 		RCTOC(TIMING_FFTW_NORMALISE);
 	}
 	else if (sign == FFTW_BACKWARD)
 	{
-		RCTIC(TIMING_FFTW_EXECUTE);
+		if (!hasBackwardPlan)
+		{
+			int N[3];
+			switch (planNdim)
+			{
+			case 1: N[0] = (int)planXdim; break;
+			case 2: N[0] = (int)planYdim; N[1] = (int)planXdim; break;
+			case 3: N[0] = (int)planZdim; N[1] = (int)planYdim; N[2] = (int)planXdim; break;
+			}
+			RCTIC(TIMING_FFTW_PLAN);
+			#pragma omp critical(FourierTransformer_fftw_plan)
+			{
+				const int savedThreads = g_fftw_plan_nthreads.load(std::memory_order_relaxed);
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+				if (savedThreads != planNthreads)
+				{
 #ifdef RELION_SINGLE_PRECISION
-		fftwf_execute_dft_c2r(fPlanBackward,
-				(fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+					fftwf_plan_with_nthreads(planNthreads);
 #else
-		fftw_execute_dft_c2r(fPlanBackward,
-				(fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+					fftw_plan_with_nthreads(planNthreads);
 #endif
+				}
+#endif
+#ifdef RELION_SINGLE_PRECISION
+				fPlanBackward = fftwf_plan_dft_c2r(planNdim, N,
+							   (fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
+							   FFTW_ESTIMATE);
+#else
+				fPlanBackward = fftw_plan_dft_c2r(planNdim, N,
+							  (fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
+							  FFTW_ESTIMATE);
+#endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+				if (savedThreads != planNthreads)
+				{
+#ifdef RELION_SINGLE_PRECISION
+					fftwf_plan_with_nthreads(savedThreads);
+#else
+					fftw_plan_with_nthreads(savedThreads);
+#endif
+				}
+#endif
+			}
+			RCTOC(TIMING_FFTW_PLAN);
+			if (fPlanBackward == NULL)
+				REPORT_ERROR("FFTW backward plan cannot be created");
+			hasBackwardPlan = true;
+			plans_are_set = true;
+		}
+		RCTIC(TIMING_FFTW_EXECUTE);
+		if (planIsComplex)
+		{
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft(fPlanBackward, (fftwf_complex*) MULTIDIM_ARRAY(fFourier),
+					(fftwf_complex*) MULTIDIM_ARRAY(*fComplex));
+#else
+			fftw_execute_dft(fPlanBackward, (fftw_complex*) MULTIDIM_ARRAY(fFourier),
+					(fftw_complex*) MULTIDIM_ARRAY(*fComplex));
+#endif
+		}
+		else
+		{
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft_c2r(fPlanBackward,
+					(fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+#else
+			fftw_execute_dft_c2r(fPlanBackward,
+					(fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+#endif
+		}
 		RCTOC(TIMING_FFTW_EXECUTE);
 	}
 }
@@ -433,48 +657,117 @@ void FourierTransformer::enforceHermitianSymmetry()
 }
 
 
+void randomizePhasesBeyondFourier(MultidimArray<Complex> &FT, int index, RandomStream *rng)
+{
+	const long int zdim = ZSIZE(FT);
+	const long int ydim = YSIZE(FT);
+	const long int xdim = XSIZE(FT);
+	const long int index2 = (long int)index * (long int)index;
+	const bool use_omp = (zdim > 1 && NZYXSIZE(FT) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	if (!use_omp)
+	{
+		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+		{
+			if (kp*kp + ip*ip + jp*jp >= index2)
+			{
+				RFLOAT mag = abs(DIRECT_A3D_ELEM(FT, k, i, j));
+				RFLOAT phas = rng ? rng->unif(0., 2.*PI) : rnd_unif(0., 2.*PI);
+				RFLOAT s, c;
+#ifdef RELION_SINGLE_PRECISION
+				SINCOSF(phas, &s, &c);
+#else
+				SINCOS(phas, &s, &c);
+#endif
+				DIRECT_A3D_ELEM(FT, k, i, j) = Complex(mag * c, mag * s);
+			}
+		}
+		return;
+	}
+
+	// Preserve exact sequential RNG draw order in FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT),
+	// while parallelizing the expensive abs/sin/cos trig across OpenMP threads per k-chunk.
+	const long int k_chunk = 8;
+	const long int slice_sz = ydim * xdim;
+	std::vector<RFLOAT> phases((size_t)k_chunk * (size_t)slice_sz);
+	for (long int k0 = 0; k0 < zdim; k0 += k_chunk)
+	{
+		const long int k_end = std::min(zdim, k0 + k_chunk);
+		for (long int k = k0; k < k_end; k++)
+		{
+			const long int kp = (k < xdim) ? k : k - zdim;
+			const long int kp2 = kp * kp;
+			RFLOAT *p_slice = &phases[(size_t)(k - k0) * (size_t)slice_sz];
+			for (long int i = 0; i < ydim; i++)
+			{
+				const long int ip = (i < xdim) ? i : i - ydim;
+				const long int kp2_ip2 = kp2 + ip * ip;
+				RFLOAT *p_row = p_slice + (size_t)i * (size_t)xdim;
+				if (kp2_ip2 >= index2)
+				{
+					for (long int j = 0; j < xdim; j++)
+						p_row[j] = rng ? rng->unif(0., 2.*PI) : rnd_unif(0., 2.*PI);
+				}
+				else
+				{
+					const long int rem = index2 - kp2_ip2;
+					for (long int j = 0; j < xdim; j++)
+					{
+						if (j * j >= rem)
+							p_row[j] = rng ? rng->unif(0., 2.*PI) : rnd_unif(0., 2.*PI);
+					}
+				}
+			}
+		}
+
+		#pragma omp parallel for schedule(static)
+		for (long int k = k0; k < k_end; k++)
+		{
+			const long int kp = (k < xdim) ? k : k - zdim;
+			const long int kp2 = kp * kp;
+			const RFLOAT *p_slice = &phases[(size_t)(k - k0) * (size_t)slice_sz];
+			for (long int i = 0; i < ydim; i++)
+			{
+				const long int ip = (i < xdim) ? i : i - ydim;
+				const long int kp2_ip2 = kp2 + ip * ip;
+				const RFLOAT *p_row = p_slice + (size_t)i * (size_t)xdim;
+				Complex *ft_row = &DIRECT_A3D_ELEM(FT, k, i, 0);
+				for (long int j = 0; j < xdim; j++)
+				{
+					if (kp2_ip2 + j * j >= index2)
+					{
+						const RFLOAT mag = abs(ft_row[j]);
+						const RFLOAT phas = p_row[j];
+						RFLOAT s, c;
+#ifdef RELION_SINGLE_PRECISION
+						SINCOSF(phas, &s, &c);
+#else
+						SINCOS(phas, &s, &c);
+#endif
+						ft_row[j] = Complex(mag * c, mag * s);
+					}
+				}
+			}
+		}
+	}
+}
+
 void randomizePhasesBeyond(MultidimArray<RFLOAT> &v, int index, RandomStream *rng)
 {
 	MultidimArray< Complex > FT;
 	FourierTransformer transformer;
 
 	transformer.FourierTransform(v, FT, false);
-
-	int index2 = index*index;
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
-	{
-		if (kp*kp + ip*ip + jp*jp >= index2)
-		{
-			RFLOAT mag = abs(DIRECT_A3D_ELEM(FT, k, i, j));
-			RFLOAT phas = rng ? rng->unif(0., 2.*PI) : rnd_unif(0., 2.*PI);
-			RFLOAT realval = mag * cos(phas);
-			RFLOAT imagval = mag * sin(phas);
-			DIRECT_A3D_ELEM(FT, k, i, j) = Complex(realval, imagval);
-		}
-	}
+	randomizePhasesBeyondFourier(FT, index, rng);
 
 	// Inverse transform
 	transformer.inverseFourierTransform();
 
 }
-
-/*
-void randomizePhasesBeyond(MultidimArray<Complex> &v, int index)
-{
-	int index2 = index*index;
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(v)
-	{
-	   if (kp*kp + ip*ip + jp*jp >= index2)
-	   {
-			   RFLOAT mag = abs(DIRECT_A3D_ELEM(v, k, i, j));
-			   RFLOAT phas = rnd_unif(0., 2.*PI);
-			   RFLOAT realval = mag * cos(phas);
-			   RFLOAT imagval = mag * sin(phas);
-			   DIRECT_A3D_ELEM(v, k, i, j) = Complex(realval, imagval);
-	   }
-	}
-}
-*/
 
 // Fourier ring correlation -----------------------------------------------
 // from precalculated Fourier Transforms, and without sampling rate etc.
@@ -485,24 +778,112 @@ void getFSC(MultidimArray< Complex > &FT1,
 	if (!FT1.sameShape(FT2))
 		REPORT_ERROR("fourierShellCorrelation ERROR: MultidimArrays have different shapes!");
 
-	MultidimArray<RFLOAT> num(XSIZE(FT1)), den1(XSIZE(FT1)), den2(XSIZE(FT1));
-	Matrix1D<RFLOAT> f(3);
+	const long int zdim = ZSIZE(FT1);
+	const long int ydim = YSIZE(FT1);
+	const long int xdim = XSIZE(FT1);
+	MultidimArray<RFLOAT> num(xdim), den1(xdim), den2(xdim);
 	num.initZeros();
 	den1.initZeros();
 	den2.initZeros();
 	fsc.initZeros(num);
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT1)
+
+	const long int max_r2_skip = xdim * xdim;
+	const bool use_omp = (zdim > 1 && NZYXSIZE(FT1) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	if (use_omp)
 	{
-		int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
-		if (idx >= XSIZE(FT1))
-			continue;
-		Complex z1=DIRECT_A3D_ELEM(FT1, k, i, j);
-		Complex z2=DIRECT_A3D_ELEM(FT2, k, i, j);
-		RFLOAT absz1=abs(z1);
-		RFLOAT absz2=abs(z2);
-		num(idx)+= (conj(z1) * z2).real;
-		den1(idx)+= absz1*absz1;
-		den2(idx)+= absz2*absz2;
+		int nthreads = 1;
+#ifdef _OPENMP
+		nthreads = omp_get_max_threads();
+#endif
+		std::vector<RFLOAT> t_num((size_t)nthreads * (size_t)xdim, 0.);
+		std::vector<RFLOAT> t_den1((size_t)nthreads * (size_t)xdim, 0.);
+		std::vector<RFLOAT> t_den2((size_t)nthreads * (size_t)xdim, 0.);
+
+		#pragma omp parallel num_threads(nthreads)
+		{
+			int tid = 0;
+#ifdef _OPENMP
+			tid = omp_get_thread_num();
+#endif
+			RFLOAT *lnum  = &t_num[(size_t)tid * (size_t)xdim];
+			RFLOAT *lden1 = &t_den1[(size_t)tid * (size_t)xdim];
+			RFLOAT *lden2 = &t_den2[(size_t)tid * (size_t)xdim];
+
+			#pragma omp for schedule(static)
+			for (long int k = 0; k < zdim; k++)
+			{
+				const long int kp = (k < xdim) ? k : k - zdim;
+				const long int kp2 = kp * kp;
+				if (kp2 >= max_r2_skip) continue;
+				for (long int i = 0; i < ydim; i++)
+				{
+					const long int ip = (i < xdim) ? i : i - ydim;
+					const long int kp2_ip2 = kp2 + ip * ip;
+					if (kp2_ip2 >= max_r2_skip) continue;
+					const Complex *r1 = &DIRECT_A3D_ELEM(FT1, k, i, 0);
+					const Complex *r2 = &DIRECT_A3D_ELEM(FT2, k, i, 0);
+					for (long int j = 0; j < xdim; j++)
+					{
+						const long int r2_int = kp2_ip2 + j * j;
+						if (r2_int >= max_r2_skip) break;
+						const int idx = ROUND(sqrt((RFLOAT)r2_int));
+						if (idx >= xdim) break;
+						const RFLOAT a1 = r1[j].real, b1 = r1[j].imag;
+						const RFLOAT a2 = r2[j].real, b2 = r2[j].imag;
+						lnum[idx]  += a1 * a2 + b1 * b2;
+						lden1[idx] += a1 * a1 + b1 * b1;
+						lden2[idx] += a2 * a2 + b2 * b2;
+					}
+				}
+			}
+		}
+
+		for (int t = 0; t < nthreads; t++)
+		{
+			const RFLOAT *lnum  = &t_num[(size_t)t * (size_t)xdim];
+			const RFLOAT *lden1 = &t_den1[(size_t)t * (size_t)xdim];
+			const RFLOAT *lden2 = &t_den2[(size_t)t * (size_t)xdim];
+			for (long int idx = 0; idx < xdim; idx++)
+			{
+				DIRECT_A1D_ELEM(num, idx)  += lnum[idx];
+				DIRECT_A1D_ELEM(den1, idx) += lden1[idx];
+				DIRECT_A1D_ELEM(den2, idx) += lden2[idx];
+			}
+		}
+	}
+	else
+	{
+		for (long int k = 0; k < zdim; k++)
+		{
+			const long int kp = (k < xdim) ? k : k - zdim;
+			const long int kp2 = kp * kp;
+			if (kp2 >= max_r2_skip) continue;
+			for (long int i = 0; i < ydim; i++)
+			{
+				const long int ip = (i < xdim) ? i : i - ydim;
+				const long int kp2_ip2 = kp2 + ip * ip;
+				if (kp2_ip2 >= max_r2_skip) continue;
+				const Complex *r1 = &DIRECT_A3D_ELEM(FT1, k, i, 0);
+				const Complex *r2 = &DIRECT_A3D_ELEM(FT2, k, i, 0);
+				for (long int j = 0; j < xdim; j++)
+				{
+					const long int r2_int = kp2_ip2 + j * j;
+					if (r2_int >= max_r2_skip) break;
+					const int idx = ROUND(sqrt((RFLOAT)r2_int));
+					if (idx >= xdim) break;
+					const RFLOAT a1 = r1[j].real, b1 = r1[j].imag;
+					const RFLOAT a2 = r2[j].real, b2 = r2[j].imag;
+					DIRECT_A1D_ELEM(num, idx)  += a1 * a2 + b1 * b2;
+					DIRECT_A1D_ELEM(den1, idx) += a1 * a1 + b1 * b1;
+					DIRECT_A1D_ELEM(den2, idx) += a2 * a2 + b2 * b2;
+				}
+			}
+		}
 	}
 
 	FOR_ALL_ELEMENTS_IN_ARRAY1D(fsc)
@@ -838,120 +1219,150 @@ void shiftImageInFourierTransformWithTabSincos(MultidimArray<Complex > &in,
 	}
 }
 
-// Shift an image through phase-shifts in its Fourier Transform (without pretabulated sine and cosine)
+// Shift an image through phase-shifts in its Fourier Transform (separable 1D phase tables)
 void shiftImageInFourierTransform(MultidimArray<Complex > &in,
 								  MultidimArray<Complex > &out,
 								  RFLOAT oridim, RFLOAT xshift, RFLOAT yshift, RFLOAT zshift)
 {
-	out.resize(in);
-	RFLOAT dotp, a, b, c, d, ac, bd, ab_cd, x, y, z;
+	if (&out != &in)
+		out.reshape(in);
+	const long int xdim = XSIZE(in);
+	const long int ydim = YSIZE(in);
+	const long int zdim = ZSIZE(in);
 	switch (in.getDim())
 	{
 	case 1:
+	{
 		xshift /= -oridim;
 		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY)
 		{
-			out = in;
+			if (&out != &in) out = in;
 			return;
 		}
-		for (long int j = 0; j < XSIZE(in); j++)
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const Complex* in_p = MULTIDIM_ARRAY(in);
+		Complex* out_p = MULTIDIM_ARRAY(out);
+		for (long int j = 0; j < xdim; j++)
 		{
-			x = j;
-			dotp = 2 * PI * (x * xshift);
+			RFLOAT a, b;
+			RFLOAT dotp = twopi_x * j;
 #ifdef RELION_SINGLE_PRECISION
 			SINCOSF(dotp, &b, &a);
 #else
 			SINCOS(dotp, &b, &a);
 #endif
-			c = DIRECT_A1D_ELEM(in, j).real;
-			d = DIRECT_A1D_ELEM(in, j).imag;
-			ac = a * c;
-			bd = b * d;
-			ab_cd = (a + b) * (c + d); // (ab_cd-ac-bd = ad+bc : but needs 4 multiplications)
-			DIRECT_A1D_ELEM(out, j) = Complex(ac - bd, ab_cd - ac - bd);
+			const RFLOAT c = in_p[j].real;
+			const RFLOAT d = in_p[j].imag;
+			out_p[j] = Complex(a * c - b * d, a * d + b * c);
 		}
 		break;
+	}
 	case 2:
+	{
 		xshift /= -oridim;
 		yshift /= -oridim;
 		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY && ABS(yshift) < XMIPP_EQUAL_ACCURACY)
 		{
-			out = in;
+			if (&out != &in) out = in;
 			return;
 		}
-		for (long int i=0; i<XSIZE(in); i++)
-			for (long int j=0; j<XSIZE(in); j++)
-			{
-				x = j;
-				y = i;
-				dotp = 2 * PI * (x * xshift + y * yshift);
-#ifdef RELION_SINGLE_PRECISION
-				SINCOSF(dotp, &b, &a);
-#else
-				SINCOS(dotp, &b, &a);
-#endif
-				c = DIRECT_A2D_ELEM(in, i, j).real;
-				d = DIRECT_A2D_ELEM(in, i, j).imag;
-				ac = a * c;
-				bd = b * d;
-				ab_cd = (a + b) * (c + d);
-				DIRECT_A2D_ELEM(out, i, j) = Complex(ac - bd, ab_cd - ac - bd);
-			}
-		for (long int i=YSIZE(in)-1; i>=XSIZE(in); i--)
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const RFLOAT twopi_y = 2.0 * PI * yshift;
+		std::vector<RFLOAT> cx(xdim), sx(xdim);
+		for (long int j = 0; j < xdim; j++)
 		{
-			y = i - YSIZE(in);
-			for (long int j=0; j<XSIZE(in); j++)
-			{
-				x = j;
-				dotp = 2 * PI * (x * xshift + y * yshift);
 #ifdef RELION_SINGLE_PRECISION
-				SINCOSF(dotp, &b, &a);
+			SINCOSF(twopi_x * j, &sx[j], &cx[j]);
 #else
-				SINCOS(dotp, &b, &a);
+			SINCOS(twopi_x * j, &sx[j], &cx[j]);
 #endif
-				c = DIRECT_A2D_ELEM(in, i, j).real;
-				d = DIRECT_A2D_ELEM(in, i, j).imag;
-				ac = a * c;
-				bd = b * d;
-				ab_cd = (a + b) * (c + d);
-				DIRECT_A2D_ELEM(out, i, j) = Complex(ac - bd, ab_cd - ac - bd);
+		}
+		for (long int i = 0; i < ydim; i++)
+		{
+			const RFLOAT y = (i < xdim) ? (RFLOAT)i : (RFLOAT)(i - ydim);
+			RFLOAT sy, cy;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_y * y, &sy, &cy);
+#else
+			SINCOS(twopi_y * y, &sy, &cy);
+#endif
+			const Complex* in_row = &DIRECT_A2D_ELEM(in, i, 0);
+			Complex* out_row = &DIRECT_A2D_ELEM(out, i, 0);
+			for (long int j = 0; j < xdim; j++)
+			{
+				const RFLOAT a = cx[j] * cy - sx[j] * sy;
+				const RFLOAT b = sx[j] * cy + cx[j] * sy;
+				const RFLOAT c = in_row[j].real;
+				const RFLOAT d = in_row[j].imag;
+				out_row[j] = Complex(a * c - b * d, a * d + b * c);
 			}
 		}
 		break;
+	}
 	case 3:
+	{
 		xshift /= -oridim;
 		yshift /= -oridim;
 		zshift /= -oridim;
 		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY && ABS(yshift) < XMIPP_EQUAL_ACCURACY && ABS(zshift) < XMIPP_EQUAL_ACCURACY)
 		{
-			out = in;
+			if (&out != &in) out = in;
 			return;
 		}
-		for (long int k=0; k<ZSIZE(in); k++)
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const RFLOAT twopi_y = 2.0 * PI * yshift;
+		const RFLOAT twopi_z = 2.0 * PI * zshift;
+		std::vector<RFLOAT> cx(xdim), sx(xdim), cy(ydim), sy(ydim);
+		for (long int j = 0; j < xdim; j++)
 		{
-			z = (k < XSIZE(in)) ? k : k - ZSIZE(in);
-			for (long int i=0; i<YSIZE(in); i++)
-			{
-				y = (i < XSIZE(in)) ? i : i - YSIZE(in);
-				for (long int j=0; j<XSIZE(in); j++)
-				{
-					x = j;
-					dotp = 2 * PI * (x * xshift + y * yshift + z * zshift);
 #ifdef RELION_SINGLE_PRECISION
-					SINCOSF(dotp, &b, &a);
+			SINCOSF(twopi_x * j, &sx[j], &cx[j]);
 #else
-					SINCOS(dotp, &b, &a);
+			SINCOS(twopi_x * j, &sx[j], &cx[j]);
 #endif
-					c = DIRECT_A3D_ELEM(in, k, i, j).real;
-					d = DIRECT_A3D_ELEM(in, k, i, j).imag;
-					ac = a * c;
-					bd = b * d;
-					ab_cd = (a + b) * (c + d);
-					DIRECT_A3D_ELEM(out, k, i, j) = Complex(ac - bd, ab_cd - ac - bd);
+		}
+		for (long int i = 0; i < ydim; i++)
+		{
+			const RFLOAT y = (i < xdim) ? (RFLOAT)i : (RFLOAT)(i - ydim);
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_y * y, &sy[i], &cy[i]);
+#else
+			SINCOS(twopi_y * y, &sy[i], &cy[i]);
+#endif
+		}
+		const bool use_omp = (NZYXSIZE(in) > 262144)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int k = 0; k < zdim; k++)
+		{
+			const RFLOAT z = (k < xdim) ? (RFLOAT)k : (RFLOAT)(k - zdim);
+			RFLOAT sz, cz;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_z * z, &sz, &cz);
+#else
+			SINCOS(twopi_z * z, &sz, &cz);
+#endif
+			for (long int i = 0; i < ydim; i++)
+			{
+				const RFLOAT cyz = cy[i] * cz - sy[i] * sz;
+				const RFLOAT syz = sy[i] * cz + cy[i] * sz;
+				const Complex* in_row = &DIRECT_A3D_ELEM(in, k, i, 0);
+				Complex* out_row = &DIRECT_A3D_ELEM(out, k, i, 0);
+				for (long int j = 0; j < xdim; j++)
+				{
+					const RFLOAT a = cx[j] * cyz - sx[j] * syz;
+					const RFLOAT b = sx[j] * cyz + cx[j] * syz;
+					const RFLOAT c = in_row[j].real;
+					const RFLOAT d = in_row[j].imag;
+					out_row[j] = Complex(a * c - b * d, a * d + b * c);
 				}
 			}
 		}
 		break;
+	}
 	default:
 		REPORT_ERROR("shiftImageInFourierTransform ERROR: dimension should be 1, 2 or 3!");
 	}
@@ -981,27 +1392,39 @@ void shiftImageInContinuousFourierTransform(MultidimArray<Complex > &in, Multidi
 	if (ZSIZE(in) > 1)
 		iniZ = ZSIZE(in) / 2;
 
-	for (long int k=0; k<ZSIZE(in); k++)
+	const long int zdim = ZSIZE(in);
+	const long int ydim = YSIZE(in);
+	const long int xdim = XSIZE(in);
+	const bool use_omp = (zdim > 1 && NZYXSIZE(in) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = 0; k < zdim; k++)
 	{
-		z = k - iniZ;
-		for (long int i=0; i<YSIZE(in); i++)
+		const RFLOAT z = (RFLOAT)(k - iniZ);
+		for (long int i = 0; i < ydim; i++)
 		{
-			y = i - iniY;
-			for (long int j=0; j<XSIZE(in); j++)
+			const RFLOAT y = (RFLOAT)(i - iniY);
+			const Complex *in_row = &DIRECT_A3D_ELEM(in, k, i, 0);
+			Complex *out_row = &DIRECT_A3D_ELEM(out, k, i, 0);
+			for (long int j = 0; j < xdim; j++)
 			{
-				x = j;
-				dotp = 2 * PI * (x * xshift + y * yshift + z * zshift);
+				const RFLOAT x = (RFLOAT)j;
+				const RFLOAT dotp = 2 * PI * (x * xshift + y * yshift + z * zshift);
+				RFLOAT a, b;
 #ifdef RELION_SINGLE_PRECISION
 				SINCOSF(dotp, &b, &a);
 #else
 				SINCOS(dotp, &b, &a);
 #endif
-				c = DIRECT_A3D_ELEM(in, k, i, j).real;
-				d = DIRECT_A3D_ELEM(in, k, i, j).imag;
-				ac = a * c;
-				bd = b * d;
-				ab_cd = (a + b) * (c + d);
-				DIRECT_A3D_ELEM(out, k, i, j) = Complex(ac - bd, ab_cd - ac - bd);
+				const RFLOAT c = in_row[j].real;
+				const RFLOAT d = in_row[j].imag;
+				const RFLOAT ac = a * c;
+				const RFLOAT bd = b * d;
+				const RFLOAT ab_cd = (a + b) * (c + d);
+				out_row[j] = Complex(ac - bd, ab_cd - ac - bd);
 			}
 		}
 	}
@@ -1220,17 +1643,40 @@ void resizeMap(MultidimArray<RFLOAT > &img, int newsize)
 
 void applyBFactorToMap(MultidimArray<Complex > &FT, int ori_size, RFLOAT bfactor, RFLOAT angpix)
 {
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+	const long int zdim = ZSIZE(FT);
+	const long int ydim = YSIZE(FT);
+	const long int xdim = XSIZE(FT);
+	const RFLOAT nyq = 1. / (angpix * 2.);
+	const RFLOAT neg_bf_4 = -(bfactor / 4.);
+	const bool use_omp = (zdim > 1 && NZYXSIZE(FT) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = 0; k < zdim; k++)
 	{
-		int r2 = kp * kp + ip * ip + jp * jp;
-		RFLOAT res = sqrt((RFLOAT)r2)/(ori_size * angpix); // get resolution in 1/Angstrom
-		if (res <= 1. / (angpix * 2.) ) // Apply B-factor sharpening until Nyquist, then low-pass filter later on (with a soft edge)
+		const long int kp = (k < xdim) ? k : (k - zdim);
+		const long int kp2 = kp * kp;
+		for (long int i = 0; i < ydim; i++)
 		{
-			DIRECT_A3D_ELEM(FT, k, i, j) *= exp( -(bfactor / 4.)  * res * res);
-		}
-		else
-		{
-			DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
+			const long int ip = (i < xdim) ? i : (i - ydim);
+			const long int kip2 = kp2 + ip * ip;
+			Complex *row = &DIRECT_A3D_ELEM(FT, k, i, 0);
+			for (long int j = 0; j < xdim; j++)
+			{
+				const long int r2 = kip2 + j * j;
+				const RFLOAT res = sqrt((RFLOAT)r2) / (ori_size * angpix);
+				if (res <= nyq)
+				{
+					row[j] *= exp(neg_bf_4 * res * res);
+				}
+				else
+				{
+					row[j] = 0.;
+				}
+			}
 		}
 	}
 }
@@ -1342,33 +1788,96 @@ void lowPassFilterMap(MultidimArray<Complex > &FT, int ori_size,
 	RFLOAT edge_high = XMIPP_MIN(XSIZE(FT), (ires_filter + filter_edge_halfwidth) / (RFLOAT)ori_size); // in 1/pix
 	RFLOAT edge_width = edge_high - edge_low;
 
-	// Put a raised cosine from edge_low to edge_high
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
-	{
-		RFLOAT r2 = (RFLOAT)kp * (RFLOAT)kp + (RFLOAT)ip * (RFLOAT)ip + (RFLOAT)jp * (RFLOAT)jp;
-		RFLOAT res = sqrt((RFLOAT)r2)/ori_size; // get resolution in 1/pixel
+	const long int zdim = ZSIZE(FT);
+	const long int ydim = YSIZE(FT);
+	const long int xdim = XSIZE(FT);
 
-		if (do_highpass_instead)
-		{
-			if (res < edge_low)
-				DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
-			else if (res > edge_high)
-				continue;
-			else
-				DIRECT_A3D_ELEM(FT, k, i, j) *= 0.5 - 0.5 * cos( PI * (res-edge_low)/edge_width);
-		}
-		else
-		{
-			if (res < edge_low)
-				continue;
-			else if (res > edge_high)
-				DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
-			else
-				DIRECT_A3D_ELEM(FT, k, i, j) *= 0.5 + 0.5 * cos( PI * (res-edge_low)/edge_width);
-		}
+	// Upfront handling when edge_high < 0: every voxel has res >= 0 > edge_high (and >= edge_low == 0)
+	if (edge_high < 0.)
+	{
+		if (!do_highpass_instead && NZYXSIZE(FT) > 0)
+			std::memset(MULTIDIM_ARRAY(FT), 0, (size_t)NZYXSIZE(FT) * sizeof(Complex));
+		return;
 	}
 
+	// Conservative squared-radius pruning bounds (relative + absolute safety margin for 0-ULP parity)
+#ifdef RELION_SINGLE_PRECISION
+	constexpr double kRelMargin = 1e-5;
+	constexpr double kAbsMargin = 1e-5;
+#else
+	constexpr double kRelMargin = 1e-12;
+	constexpr double kAbsMargin = 1e-9;
+#endif
+	const double hi_lim = std::max(0.0, (double)edge_high * (double)ori_size * (1.0 + kRelMargin) + kAbsMargin);
+	const double lo_lim = std::max(0.0, (double)edge_low  * (double)ori_size * (1.0 - kRelMargin) - kAbsMargin);
+	const double r2_hi_safe = hi_lim * hi_lim;
+	const double r2_lo_safe = lo_lim * lo_lim;
+	const bool use_omp = (zdim > 1 && NZYXSIZE(FT) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 
+	// Put a raised cosine from edge_low to edge_high
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = 0; k < zdim; k++)
+	{
+		const long int kp = (k < xdim) ? k : (k - zdim);
+		const double kp2 = (double)kp * (double)kp;
+		if (kp2 > r2_hi_safe)
+		{
+			if (!do_highpass_instead)
+				std::memset(&DIRECT_A3D_ELEM(FT, k, 0, 0), 0, (size_t)(ydim * xdim) * sizeof(Complex));
+			continue;
+		}
+		for (long int i = 0; i < ydim; i++)
+		{
+			const long int ip = (i < xdim) ? i : (i - ydim);
+			const double kip2 = kp2 + (double)ip * (double)ip;
+			Complex *row = &DIRECT_A3D_ELEM(FT, k, i, 0);
+			if (kip2 > r2_hi_safe)
+			{
+				if (!do_highpass_instead)
+					std::memset(row, 0, (size_t)xdim * sizeof(Complex));
+				continue;
+			}
+			for (long int j = 0; j < xdim; j++)
+			{
+				const double r2 = kip2 + (double)j * (double)j;
+				if (r2 > r2_hi_safe)
+				{
+					if (!do_highpass_instead)
+						std::memset(row + j, 0, (size_t)(xdim - j) * sizeof(Complex));
+					break;
+				}
+				if (r2 < r2_lo_safe)
+				{
+					if (do_highpass_instead)
+						row[j] = 0.;
+					continue;
+				}
+				const RFLOAT res = sqrt((RFLOAT)r2) / ori_size;
+				if (do_highpass_instead)
+				{
+					if (res < edge_low)
+						row[j] = 0.;
+					else if (res > edge_high)
+						continue;
+					else
+						row[j] *= 0.5 - 0.5 * cos(PI * (res - edge_low) / edge_width);
+				}
+				else
+				{
+					if (res < edge_low)
+						continue;
+					else if (res > edge_high)
+						row[j] = 0.;
+					else
+						row[j] *= 0.5 + 0.5 * cos(PI * (res - edge_low) / edge_width);
+				}
+			}
+		}
+	}
 }
 void lowPassFilterMap(MultidimArray<RFLOAT > &img, RFLOAT low_pass, RFLOAT angpix, int filter_edge_width)
 {
@@ -1585,19 +2094,20 @@ void selfApplyBeamTilt(MultidimArray<Complex > &Fimg, RFLOAT beamtilt_x, RFLOAT 
 		REPORT_ERROR("applyBeamTilt can only be done on 2D Fourier Transforms!");
 
 	RFLOAT boxsize = angpix * ori_size;
-	RFLOAT factor = 0.360 * Cs * 10000000 * wavelength * wavelength / (boxsize * boxsize * boxsize);
+	RFLOAT factor = DEG2RAD(0.360 * Cs * 10000000 * wavelength * wavelength / (boxsize * boxsize * boxsize));
 	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(Fimg)
 	{
-		RFLOAT delta_phase = factor * (ip * ip + jp * jp) * (ip * beamtilt_y + jp * beamtilt_x);
+		RFLOAT delta_rad = factor * (ip * ip + jp * jp) * (ip * beamtilt_y + jp * beamtilt_x);
+		RFLOAT s, c;
+#ifdef RELION_SINGLE_PRECISION
+		SINCOSF(delta_rad, &s, &c);
+#else
+		SINCOS(delta_rad, &s, &c);
+#endif
 		RFLOAT realval = DIRECT_A2D_ELEM(Fimg, i, j).real;
 		RFLOAT imagval = DIRECT_A2D_ELEM(Fimg, i, j).imag;
-		RFLOAT mag = sqrt(realval * realval + imagval * imagval);
-		RFLOAT phas = atan2(imagval, realval) + DEG2RAD(delta_phase); // apply phase shift!
-		realval = mag * cos(phas);
-		imagval = mag * sin(phas);
-		DIRECT_A2D_ELEM(Fimg, i, j) = Complex(realval, imagval);
+		DIRECT_A2D_ELEM(Fimg, i, j) = Complex(realval * c - imagval * s, realval * s + imagval * c);
 	}
-
 }
 
 void selfApplyBeamTilt(MultidimArray<Complex > &Fimg,
@@ -1609,22 +2119,22 @@ void selfApplyBeamTilt(MultidimArray<Complex > &Fimg,
 		REPORT_ERROR("applyBeamTilt can only be done on 2D Fourier Transforms!");
 
 	RFLOAT boxsize = angpix * ori_size;
-	RFLOAT factor = 0.360 * Cs * 10000000 * wavelength * wavelength / (boxsize * boxsize * boxsize);
+	RFLOAT factor = DEG2RAD(0.360 * Cs * 10000000 * wavelength * wavelength / (boxsize * boxsize * boxsize));
 
 	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(Fimg)
 	{
 		RFLOAT q = beamtilt_xx * jp * jp + 2.0 * beamtilt_xy * ip * jp + beamtilt_yy * ip * ip;
-
-		RFLOAT delta_phase = factor * q * (ip * beamtilt_y + jp * beamtilt_x);
+		RFLOAT delta_rad = factor * q * (ip * beamtilt_y + jp * beamtilt_x);
+		RFLOAT s, c;
+#ifdef RELION_SINGLE_PRECISION
+		SINCOSF(delta_rad, &s, &c);
+#else
+		SINCOS(delta_rad, &s, &c);
+#endif
 		RFLOAT realval = DIRECT_A2D_ELEM(Fimg, i, j).real;
 		RFLOAT imagval = DIRECT_A2D_ELEM(Fimg, i, j).imag;
-		RFLOAT mag = sqrt(realval * realval + imagval * imagval);
-		RFLOAT phas = atan2(imagval, realval) + DEG2RAD(delta_phase); // apply phase shift!
-		realval = mag * cos(phas);
-		imagval = mag * sin(phas);
-		DIRECT_A2D_ELEM(Fimg, i, j) = Complex(realval, imagval);
+		DIRECT_A2D_ELEM(Fimg, i, j) = Complex(realval * c - imagval * s, realval * s + imagval * c);
 	}
-
 }
 
 void padAndFloat2DMap(const MultidimArray<RFLOAT > &v, MultidimArray<RFLOAT> &out, int factor)

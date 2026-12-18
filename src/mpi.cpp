@@ -43,9 +43,11 @@
  * e-mail address 'xmipp@cnb.csic.es'
  ***************************************************************************/
 
-#ifdef USE_MPI_COLLECTIVE
- #include <vector>
-#endif
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 #include "src/mpi.h"
 
 // maximum amount of data that can be sent in MPI
@@ -108,10 +110,10 @@ MpiNode::MpiNode(int &argc, char ** argv)
 	MPI_Comm_create_group(MPI_COMM_WORLD, root_evenG, 1, &root_evenC);
 	MPI_Comm_create_group(MPI_COMM_WORLD, root_oddG, 2, &root_oddC);
 
-	constexpr std::ptrdiff_t defPtBlock = 4ULL*1024*1024*1024;	// 4 GiB, default for MPI communication
-	constexpr std::ptrdiff_t defColBlock = 64*1024*1024;		// 64 MiB, default for MPI communication
-	constexpr std::ptrdiff_t maxPtBlock = 8ULL*1024*1024*1024;		// 8 GiB, max for MPI pt-2-pt. Normal limit is sizeof(variable) * INT_MAX bytes
-	constexpr std::ptrdiff_t maxCollBlock = 1ULL*1024*1024*1024;	// 1 GiB, max for MPI collective. Normal limit is sizeof(variable) * INT_MAX bytes
+	constexpr std::ptrdiff_t defPtBlock = 512ULL*1024*1024;		// 512 MiB (< INT_MAX for MPI_CHAR count!)
+	constexpr std::ptrdiff_t defColBlock = 64ULL*1024*1024;		// 64 MiB, default for MPI collective
+	constexpr std::ptrdiff_t maxPtBlock = 1ULL*1024*1024*1024;	// 1 GiB (< INT_MAX for MPI_CHAR count!)
+	constexpr std::ptrdiff_t maxCollBlock = 1ULL*1024*1024*1024;	// 1 GiB, max for MPI collective
 
 	// User input to change default MPI communication blocking size
 	char* pEnvBlock = std::getenv("MAX_MPI_BLOCK");     // For both pt-2-pt and collective
@@ -124,42 +126,24 @@ MpiNode::MpiNode(int &argc, char ** argv)
 
 	if (lBlock > 0) // "MAX_MPI_BLOCK" has precedence if it is set
 	{
-		if (lBlock <= maxPtBlock)
-		{
-			p2p_blocksize = lBlock;
-			coll_blocksize = lBlock;
-		}
-		else
-		{
-			p2p_blocksize = maxPtBlock;
-			coll_blocksize = maxCollBlock;
-		}
+		p2p_blocksize  = (lBlock <= maxPtBlock)   ? lBlock : maxPtBlock;
+		coll_blocksize = (lBlock <= maxCollBlock) ? lBlock : maxCollBlock;
 	}
 	else    // "MAX_MPI_BLOCK" is not set
 	{
 		if (lP2P > 0)   // "MAX_MPI_P2P_BLOCK" is set
-		{
-			if (lP2P <= maxPtBlock)
-				p2p_blocksize = lP2P;
-			else
-				p2p_blocksize = maxPtBlock;
-		}
+			p2p_blocksize = (lP2P <= maxPtBlock) ? lP2P : maxPtBlock;
 		else
 			p2p_blocksize = defPtBlock;
 
 		if (lColl > 0)  // "MAX_MPI_COLL_BLOCK" is set
-		{
-			if (lColl <= maxCollBlock)
-				coll_blocksize = lColl;
-			else
-				coll_blocksize = maxCollBlock;
-		}
+			coll_blocksize = (lColl <= maxCollBlock) ? lColl : maxCollBlock;
 		else
 			coll_blocksize = defColBlock;
 	}
-	// Make it multiple of 8 bytes
-	p2p_blocksize = (p2p_blocksize / 8ULL) * 8ULL;
-	coll_blocksize = (coll_blocksize / 8ULL) * 8ULL;
+	// Make it multiple of 16 bytes (safe for 16-byte Complex) and at least 16 bytes
+	p2p_blocksize  = std::max<std::ptrdiff_t>(16, (p2p_blocksize  / 16ULL) * 16ULL);
+	coll_blocksize = std::max<std::ptrdiff_t>(16, (coll_blocksize / 16ULL) * 16ULL);
 
 	if (rank == 0)
 	{
@@ -172,15 +156,15 @@ MpiNode::MpiNode(int &argc, char ** argv)
 MpiNode::~MpiNode()
 {
 #ifdef USE_MPI_COLLECTIVE
-	MPI_Comm_free(&root_evenC);
-	MPI_Comm_free(&root_oddC);
-	MPI_Comm_free(&splitC);
-	MPI_Group_free(&root_evenG);
-	MPI_Group_free(&root_oddG);
+	if (root_evenC != MPI_COMM_NULL) MPI_Comm_free(&root_evenC);
+	if (root_oddC  != MPI_COMM_NULL) MPI_Comm_free(&root_oddC);
+	if (splitC     != MPI_COMM_NULL) MPI_Comm_free(&splitC);
+	if (root_evenG != MPI_GROUP_NULL && root_evenG != MPI_GROUP_EMPTY) MPI_Group_free(&root_evenG);
+	if (root_oddG  != MPI_GROUP_NULL && root_oddG  != MPI_GROUP_EMPTY) MPI_Group_free(&root_oddG);
 #endif
-	MPI_Comm_free(&followerC);
-	MPI_Group_free(&followerG);
-	MPI_Group_free(&worldG);
+	if (followerC != MPI_COMM_NULL) MPI_Comm_free(&followerC);
+	if (followerG != MPI_GROUP_NULL && followerG != MPI_GROUP_EMPTY) MPI_Group_free(&followerG);
+	if (worldG    != MPI_GROUP_NULL && worldG    != MPI_GROUP_EMPTY) MPI_Group_free(&worldG);
 
 	MPI_Finalize();
 }
@@ -241,12 +225,12 @@ int MpiNode::relion_MPI_Send(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 	const std::ptrdiff_t blocksize(RELION_MPI_MAX_SIZE);
 #endif
 	const std::ptrdiff_t totalsize(count * unitsize);
-	if (totalsize <= blocksize )
+	if (totalsize <= blocksize && count <= static_cast<std::ptrdiff_t>(INT_MAX))
 	{
 #ifdef MPI_DEBUG
 		std::cout << "relion_MPI_Send: rank = " << rank << " count = " << count << " dest = " << dest << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-		result = MPI_Send(buf, count, datatype, dest, tag, comm);
+		result = MPI_Send(buf, static_cast<int>(count), datatype, dest, tag, comm);
 		if (result != MPI_SUCCESS)
 			report_MPI_ERROR(result);
 	}
@@ -261,7 +245,7 @@ int MpiNode::relion_MPI_Send(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 #ifdef MPI_DEBUG
 			std::cout << "relion_MPI_Send: rank = " << rank << " blocksize = " << blocksize << " dest = " << dest << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-			result = MPI_Send(buffer + i * blocksize, blocksize, MPI_CHAR, dest, tag, comm);
+			result = MPI_Send(buffer + i * blocksize, static_cast<int>(blocksize), MPI_CHAR, dest, tag, comm);
 			if (result != MPI_SUCCESS)
 				report_MPI_ERROR(result);
 		}
@@ -270,7 +254,7 @@ int MpiNode::relion_MPI_Send(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 #ifdef MPI_DEBUG
 			std::cout << "relion_MPI_Send: rank = " << rank << " nremain = " << nremain << " dest = " << dest << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-			result = MPI_Send(buffer + i * blocksize, nremain, MPI_CHAR, dest, tag, comm);
+			result = MPI_Send(buffer + i * blocksize, static_cast<int>(nremain), MPI_CHAR, dest, tag, comm);
 			if (result != MPI_SUCCESS)
 				report_MPI_ERROR(result);
 		}
@@ -299,12 +283,12 @@ int MpiNode::relion_MPI_Recv(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 	const std::ptrdiff_t blocksize(RELION_MPI_MAX_SIZE);
 #endif
 	const std::ptrdiff_t totalsize(count * unitsize);
-	if (totalsize <= blocksize)
+	if (totalsize <= blocksize && count <= static_cast<std::ptrdiff_t>(INT_MAX))
 	{
 #ifdef MPI_DEBUG
 		std::cout << "relion_MPI_Recv: rank = " << rank << " count = " << count << " source = " << source << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-		result = MPI_Recv(buf, count, datatype, source, tag, comm, &status);
+		result = MPI_Recv(buf, static_cast<int>(count), datatype, source, tag, comm, &status);
 		if (result != MPI_SUCCESS)
 			report_MPI_ERROR(result);
 	}
@@ -319,7 +303,7 @@ int MpiNode::relion_MPI_Recv(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 #ifdef MPI_DEBUG
 			std::cout << "relion_MPI_Recv: rank = " << rank << " blocksize = " << blocksize << " source = " << source << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-			result = MPI_Recv(buffer + i * blocksize, blocksize, MPI_CHAR, source, tag, comm, &status);
+			result = MPI_Recv(buffer + i * blocksize, static_cast<int>(blocksize), MPI_CHAR, source, tag, comm, &status);
 			if (result != MPI_SUCCESS)
 				report_MPI_ERROR(result);
 		}
@@ -328,7 +312,7 @@ int MpiNode::relion_MPI_Recv(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 #ifdef MPI_DEBUG
 			std::cout << "relion_MPI_Recv: rank = " << rank << " nremain = " << nremain << " source = " << source << " tag = " << tag << " comm = " << comm << std::endl;
 #endif
-			result = MPI_Recv(buffer + i * blocksize, nremain, MPI_CHAR, source, tag, comm, &status);
+			result = MPI_Recv(buffer + i * blocksize, static_cast<int>(nremain), MPI_CHAR, source, tag, comm, &status);
 			if (result != MPI_SUCCESS)
 				report_MPI_ERROR(result);
 		}
@@ -344,23 +328,28 @@ int MpiNode::relion_MPI_Recv(void *buf, std::ptrdiff_t count, MPI_Datatype datat
 
 int MpiNode::relion_MPI_Bcast(void *buffer, std::ptrdiff_t count, MPI_Datatype datatype, int root, MPI_Comm comm)
 {
-	int result;
+	int result(MPI_SUCCESS);
+	if (count == 0)
+		return result;
+	if (count < 0)
+		report_MPI_ERROR(MPI_ERR_COUNT);  // overflow
+
 	int unitsize(0);
 	MPI_Type_size(datatype, &unitsize);
+	if (unitsize <= 0)
+		report_MPI_ERROR(MPI_ERR_TYPE);
 
 #ifdef USE_MPI_COLLECTIVE
-	const long blocksize(coll_blocksize);
+	const std::ptrdiff_t blocksize(coll_blocksize);
 #else
-	const long blocksize(RELION_MPI_MAX_SIZE);
+	const std::ptrdiff_t blocksize(RELION_MPI_MAX_SIZE);
 #endif
-	const long totalsize(count * unitsize);
+	const std::ptrdiff_t totalsize(count * static_cast<std::ptrdiff_t>(unitsize));
 
 #ifdef MPI_DEBUG
 	std::cout << "relion_MPI_Bcast: rank = " << rank << " count = " << count << " root = " << root << " comm = " << comm << std::endl;
 #endif
-	if (count < 0)
-		report_MPI_ERROR(MPI_ERR_COUNT);  // overflow
-	if (totalsize <= blocksize)
+	if (totalsize <= blocksize && count <= static_cast<std::ptrdiff_t>(INT_MAX))
 	{
 		result = MPI_Bcast(buffer, static_cast<int>(count), datatype, root, comm);
 		if (result != MPI_SUCCESS)
@@ -368,14 +357,15 @@ int MpiNode::relion_MPI_Bcast(void *buffer, std::ptrdiff_t count, MPI_Datatype d
 	}
 	else
 	{
-#ifdef USE_MPI_COLLECTIVE
-		const std::ptrdiff_t blockCount = coll_blocksize / static_cast<std::ptrdiff_t>(unitsize);
+		const std::ptrdiff_t blockCount = std::max<std::ptrdiff_t>(
+			1, std::min<std::ptrdiff_t>(blocksize / static_cast<std::ptrdiff_t>(unitsize), static_cast<std::ptrdiff_t>(INT_MAX)));
+		const std::ptrdiff_t chunkBytes = blockCount * static_cast<std::ptrdiff_t>(unitsize);
 		const std::ptrdiff_t ntimes(count / blockCount);
-		const int nremain(count % blockCount);
+		const int nremain(static_cast<int>(count % blockCount));
 		std::ptrdiff_t i(0);
 		for(; i < ntimes; ++i)
 		{
-			const std::ptrdiff_t offset(i * coll_blocksize);
+			const std::ptrdiff_t offset(i * chunkBytes);
 			char* const Bbuffer(reinterpret_cast<char*>(buffer) + offset);
 			result = MPI_Bcast(Bbuffer, static_cast<int>(blockCount), datatype, root, comm);
 			if (result != MPI_SUCCESS)
@@ -383,48 +373,12 @@ int MpiNode::relion_MPI_Bcast(void *buffer, std::ptrdiff_t count, MPI_Datatype d
 		}
 		if (nremain > 0)
 		{
-			const std::ptrdiff_t offset(i * coll_blocksize);
+			const std::ptrdiff_t offset(i * chunkBytes);
 			char* const Bbuffer(reinterpret_cast<char*>(buffer) + offset);
 			result = MPI_Bcast(Bbuffer, nremain, datatype, root, comm);
 			if (result != MPI_SUCCESS)
 				report_MPI_ERROR(result);
 		}
- #ifdef MPI_DEBUG
-		std::cout << "relion_MPI_Bcast: rank = " << rank << " count = " << count << " root = " << root << " comm = " << comm << std::endl;
- #endif
-#else	// End of USE_MPI_COLLECTIVE
-		int rank_in_group = rank, size_of_group = size;
-		if (comm != MPI_COMM_WORLD)
-		{
-			MPI_Group group_of_comm;
-			MPI_Comm_group(comm, &group_of_comm);
-			MPI_Group_rank(group_of_comm, &rank_in_group);
-			MPI_Group_size(group_of_comm, &size_of_group);
-		}
-
-#ifdef MPI_DEBUG
-		std::cout << "relion_MPI_Bcast: global_rank = " << rank << " rank_in_comm = " << rank_in_group << " size_of_group = " << size_of_group << std::endl;
-#endif
-		if (rank_in_group == root)
-		{
-			for (int dest = 0; dest < size_of_group; dest++)
-			{
-				if (dest != root)
-				{
-					result = relion_MPI_Send(buffer, count, datatype, dest, MPITAG_BCAST, comm);
-					if (result != MPI_SUCCESS)
-						report_MPI_ERROR(result);
-				}
-			}
-		}
-		else
-		{
-			MPI_Status status;
-			result = relion_MPI_Recv(buffer, count, datatype, root, MPITAG_BCAST, comm, status);
-			if (result != MPI_SUCCESS)
-				report_MPI_ERROR(result);
-		}
-#endif	// End of the original pt-2-pt implementation of Bcast
 	}
 
 	return result;
@@ -433,16 +387,20 @@ int MpiNode::relion_MPI_Bcast(void *buffer, std::ptrdiff_t count, MPI_Datatype d
 #ifdef USE_MPI_COLLECTIVE
 int MpiNode::relion_MPI_Allreduce(void *sendB, void *recvB, std::ptrdiff_t count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)
 {
-	int result;
-	int unitsize(0);
-	MPI_Type_size(datatype, &unitsize);
-
-	const std::ptrdiff_t totalsize(count * static_cast<std::ptrdiff_t>(unitsize));
-
+	int result(MPI_SUCCESS);
+	if (count == 0)
+		return result;
 	if (count < 0)
 		report_MPI_ERROR(MPI_ERR_COUNT);  // overflow
 
-	if (totalsize <= coll_blocksize)
+	int unitsize(0);
+	MPI_Type_size(datatype, &unitsize);
+	if (unitsize <= 0)
+		report_MPI_ERROR(MPI_ERR_TYPE);
+
+	const std::ptrdiff_t totalsize(count * static_cast<std::ptrdiff_t>(unitsize));
+
+	if (totalsize <= coll_blocksize && count <= static_cast<std::ptrdiff_t>(INT_MAX))
 	{
 		result = MPI_Allreduce(sendB, recvB, static_cast<int>(count), datatype, op, comm);
 		if (result != MPI_SUCCESS)
@@ -450,14 +408,16 @@ int MpiNode::relion_MPI_Allreduce(void *sendB, void *recvB, std::ptrdiff_t count
 	}
 	else
 	{
-		const std::ptrdiff_t blockCount = coll_blocksize / static_cast<std::ptrdiff_t>(unitsize);
+		const std::ptrdiff_t blockCount = std::max<std::ptrdiff_t>(
+			1, std::min<std::ptrdiff_t>(coll_blocksize / static_cast<std::ptrdiff_t>(unitsize), static_cast<std::ptrdiff_t>(INT_MAX)));
+		const std::ptrdiff_t chunkBytes = blockCount * static_cast<std::ptrdiff_t>(unitsize);
 		const std::ptrdiff_t ntimes(count / blockCount);
-		const int nremain(count % blockCount);
+		const int nremain(static_cast<int>(count % blockCount));
 		std::ptrdiff_t i(0);
 		for(; i < ntimes; ++i)
 		{
-			const std::ptrdiff_t offset(i * coll_blocksize);
-			char* const Sbuf(reinterpret_cast<char*>(sendB) + offset);
+			const std::ptrdiff_t offset(i * chunkBytes);
+			void* const Sbuf = (sendB == MPI_IN_PLACE) ? MPI_IN_PLACE : static_cast<void*>(reinterpret_cast<char*>(sendB) + offset);
 			char* const Rbuf(reinterpret_cast<char*>(recvB) + offset);
 			result = MPI_Allreduce(Sbuf, Rbuf, static_cast<int>(blockCount), datatype, op, comm);
 			if (result != MPI_SUCCESS)
@@ -465,8 +425,8 @@ int MpiNode::relion_MPI_Allreduce(void *sendB, void *recvB, std::ptrdiff_t count
 		}
 		if (nremain > 0)
 		{
-			const std::ptrdiff_t offset(i * coll_blocksize);
-			char* const Sbuf(reinterpret_cast<char*>(sendB) + offset);
+			const std::ptrdiff_t offset(i * chunkBytes);
+			void* const Sbuf = (sendB == MPI_IN_PLACE) ? MPI_IN_PLACE : static_cast<void*>(reinterpret_cast<char*>(sendB) + offset);
 			char* const Rbuf(reinterpret_cast<char*>(recvB) + offset);
 			result = MPI_Allreduce(Sbuf, Rbuf, nremain, datatype, op, comm);
 			if (result != MPI_SUCCESS)
@@ -497,6 +457,42 @@ void MpiNode::report_MPI_ERROR(int error_code)
 
 void printMpiNodesMachineNames(MpiNode &node, int nthreads)
 {
+	// I93-S4: Gather hostnames on leader and print once without N barriers + sleep(1)
+	// (adapted from genisvalentin/relion, GPLv2). Opt-out: RELION_I93_HOSTLIST=0.
+	static const bool fast_hostlist = !(std::getenv("RELION_I93_HOSTLIST") != nullptr && std::getenv("RELION_I93_HOSTLIST")[0] == '0');
+	if (fast_hostlist)
+	{
+		char name[MPI_MAX_PROCESSOR_NAME];
+		std::memset(name, 0, sizeof(name));
+		std::strncpy(name, node.getHostName().c_str(), sizeof(name) - 1);
+		std::vector<char> all(node.isLeader() ? sizeof(name) * (size_t)node.size : 1, 0);
+		int rc = MPI_Gather(name, (int)sizeof(name), MPI_CHAR, all.data(), (int)sizeof(name), MPI_CHAR, 0, MPI_COMM_WORLD);
+		if (rc != MPI_SUCCESS)
+			node.report_MPI_ERROR(rc);
+		if (node.isLeader())
+		{
+			std::cout << " === RELION MPI setup ===" << std::endl;
+			std::cout << " + Number of MPI processes                 = " << node.size << std::endl;
+			if (nthreads > 1)
+			{
+				std::cout << " + Number of threads per MPI process       = " << nthreads << std::endl;
+				std::cout << " + Total number of threads therefore       = " << nthreads * node.size << std::endl;
+			}
+			std::cout << " + Leader      (0) runs on host            = " << std::string(&all[0]) << std::endl;
+			for (int follower = 1; follower < node.size; follower++)
+			{
+				std::cout << " + Follower ";
+				std::cout.width(5);
+				std::cout << follower;
+				std::cout << "  runs on host            = " << std::string(&all[sizeof(name) * (size_t)follower]) << std::endl;
+			}
+			std::cout << " ==========================" << std::endl;
+			std::cout.flush();
+		}
+		node.barrierWait();
+		return;
+	}
+
 	if (node.isLeader())
 	{
 		std::cout << " === RELION MPI setup ===" << std::endl;

@@ -36,22 +36,45 @@ void TiltHelper::updateTiltShift(
         Image<RFLOAT>& wDest,
 		bool do_ctf_padding)
 {
+    Image<RFLOAT> ctfImg(prediction.data.xdim, prediction.data.ydim);
+    updateTiltShift(prediction, observation, ctf, angpix, xyDest, wDest, ctfImg, do_ctf_padding);
+}
+
+void TiltHelper::updateTiltShift(
+        const Image<Complex> &prediction,
+        const Image<Complex> &observation,
+        CTF& ctf, double angpix,
+        Image<Complex>& xyDest,
+        Image<RFLOAT>& wDest,
+        Image<RFLOAT>& ctfImg,
+		bool do_ctf_padding)
+{
     const long w = prediction.data.xdim;
     const long h = prediction.data.ydim;
 
-	Image<RFLOAT> ctfImg(w,h);
+    if (ctfImg.data.xdim != w || ctfImg.data.ydim != h)
+    {
+        ctfImg.data.resizeNoCp(1, 1, h, w);
+    }
+
 	ctf.getFftwImage(ctfImg(), h, h, angpix, false, false, false, true, do_ctf_padding);
 
-    for (long y = 0; y < h; y++)
-    for (long x = 0; x < w; x++)
+    const size_t n2d = static_cast<size_t>(h) * static_cast<size_t>(w);
+    const Complex *predPtr = MULTIDIM_ARRAY(prediction.data);
+    const Complex *obsPtr  = MULTIDIM_ARRAY(observation.data);
+    const RFLOAT  *ctfPtr  = MULTIDIM_ARRAY(ctfImg.data);
+    Complex *xyPtr = MULTIDIM_ARRAY(xyDest.data);
+    RFLOAT  *wPtr  = MULTIDIM_ARRAY(wDest.data);
+
+    for (size_t i = 0; i < n2d; i++)
     {
-        Complex vx = DIRECT_A2D_ELEM(prediction.data, y, x);
-        Complex vy = DIRECT_A2D_ELEM(observation.data, y, x);
+        const Complex vx = predPtr[i];
+        const Complex vy = obsPtr[i];
+        const RFLOAT c = ctfPtr[i];
 
-        RFLOAT c = ctfImg(y,x);
-
-        DIRECT_A2D_ELEM(xyDest.data, y, x) += c * vx.conj() * vy;
-        DIRECT_A2D_ELEM(wDest.data, y, x) += c * c * vx.norm();
+        xyPtr[i].real += c * (vx.real * vy.real + vx.imag * vy.imag);
+        xyPtr[i].imag += c * (vx.real * vy.imag - vx.imag * vy.real);
+        wPtr[i]       += c * c * (vx.real * vx.real + vx.imag * vx.imag);
     }
 }
 
@@ -103,15 +126,17 @@ void TiltHelper::fitTiltShift(
     double bx = 0.0, by = 0.0, bz = 0.0, bw = 0.0;
 
     const RFLOAT as = (RFLOAT)h * angpix;
+    const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 
     for (long yi = 0; yi < h; yi++)
-    for (long xi = 0; xi < w; xi++)
     {
-        const double x0 = xi;
         const double y0 = yi < w? yi : ((yi-h));
+        for (long xi = 0; xi < w; xi++)
+        {
+            const double x0 = xi;
 
-		const double x = mag(0,0) * x0 + mag(0,1) * y0;
-		const double y = mag(1,0) * x0 + mag(1,1) * y0;
+            const double x = m00 * x0 + m01 * y0;
+            const double y = m10 * x0 + m11 * y0;
 
         double q = x*x + y*y;
 
@@ -135,6 +160,7 @@ void TiltHelper::fitTiltShift(
         by += g * y * v;
         bz += g * q * x * v;
         bw += g * q * y * v;
+        }
     }
 
     gravis::d4Matrix A;
@@ -306,6 +332,7 @@ std::vector<Image<RFLOAT> > TiltHelper::computeOddZernike(
 	const int cc = Zernike::numberOfOddCoeffs(n_max);
 	const double as = (double)s * angpix;
 	const int sh = s/2 + 1;
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 
 	std::vector<Image<RFLOAT>> basis(cc);
 
@@ -318,15 +345,17 @@ std::vector<Image<RFLOAT> > TiltHelper::computeOddZernike(
 		Zernike::oddIndexToMN(c, m, n);
 
 		for (int y = 0; y < s; y++)
-		for (int x = 0; x < sh; x++)
 		{
-			const double xx0 = x/as;
 			const double yy0 = y < sh-1? y/as : (y-s)/as;
+			for (int x = 0; x < sh; x++)
+			{
+				const double xx0 = x/as;
 
-			const double xx = mag(0,0) * xx0 + mag(0,1) * yy0;
-			const double yy = mag(1,0) * xx0 + mag(1,1) * yy0;
+				const double xx = m00 * xx0 + m01 * yy0;
+				const double yy = m10 * xx0 + m11 * yy0;
 
-			basis[c](y,x) = Zernike::Z_cart(m, n, xx, yy);
+				basis[c](y,x) = Zernike::Z_cart(m, n, xx, yy);
+			}
 		}
 	}
 
@@ -340,6 +369,7 @@ Image<RFLOAT> TiltHelper::plotOddZernike(
 	Image<RFLOAT> out(s,s);
 
 	const double as = (double)s * angpix;
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 
 	for (int y = 0; y < s; y++)
 	for (int x = 0; x < s; x++)
@@ -347,8 +377,8 @@ Image<RFLOAT> TiltHelper::plotOddZernike(
 		const double xx0 = (x - s/2) / as;
 		const double yy0 = (y - s/2) / as;
 
-		const double xx = mag(0,0) * xx0 + mag(0,1) * yy0;
-		const double yy = mag(1,0) * xx0 + mag(1,1) * yy0;
+		const double xx = m00 * xx0 + m01 * yy0;
+		const double yy = m10 * xx0 + m11 * yy0;
 
 		for (int c = 0; c < coeffs.size(); c++)
 		{
@@ -374,20 +404,16 @@ Image<RFLOAT> TiltHelper::plotTilt(
 
 	const double scale = Cs * 20000 * lambda * lambda * 3.141592654;
 	const double as = (double)s * angpix;
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 
 	for (int y = 0; y < s; y++)
 	for (int x = 0; x < s; x++)
 	{
-		/*const double xx = (x - s/2);
-		const double yy = (y - s/2);
-
-		out(y,x) = factor * (yy * yy + xx * xx) * (yy * ty + xx * tx);*/
-
 		const double xx0 = (x - s/2) / as;
 		const double yy0 = (y - s/2) / as;
 
-		const double xx = mag(0,0) * xx0 + mag(0,1) * yy0;
-		const double yy = mag(1,0) * xx0 + mag(1,1) * yy0;
+		const double xx = m00 * xx0 + m01 * yy0;
+		const double yy = m10 * xx0 + m11 * yy0;
 
 		out(y,x) = scale * (xx*xx + yy*yy) * (xx*tx + yy*ty);
 	}
@@ -500,6 +526,7 @@ std::vector<Image<RFLOAT> > TiltHelper::computeEvenZernike(
 	const int cc = Zernike::numberOfEvenCoeffs(n_max);
 	const double as = (double)s * angpix;
 	const int sh = s/2 + 1;
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 
 	std::vector<Image<RFLOAT>> basis(cc);
 
@@ -512,15 +539,17 @@ std::vector<Image<RFLOAT> > TiltHelper::computeEvenZernike(
 		Zernike::evenIndexToMN(c, m, n);
 
 		for (int y = 0; y < s; y++)
-		for (int x = 0; x < sh; x++)
 		{
-			const double xx0 = x/as;
 			const double yy0 = y < sh-1? y/as : (y-s)/as;
+			for (int x = 0; x < sh; x++)
+			{
+				const double xx0 = x/as;
 
-			const double xx = mag(0,0) * xx0 + mag(0,1) * yy0;
-			const double yy = mag(1,0) * xx0 + mag(1,1) * yy0;
+				const double xx = m00 * xx0 + m01 * yy0;
+				const double yy = m10 * xx0 + m11 * yy0;
 
-			basis[c](y,x) = Zernike::Z_cart(m, n, xx, yy);
+				basis[c](y,x) = Zernike::Z_cart(m, n, xx, yy);
+			}
 		}
 	}
 
@@ -732,14 +761,15 @@ void TiltHelper::drawPhaseShift(
         const Matrix2D<RFLOAT>& mag,
         Image<RFLOAT> *tgt)
 {
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
 	for (long yi = 0; yi < h; yi++)
     for (long xi = 0; xi < w; xi++)
     {
         const double x0 = xi;
         const double y0 = yi < w? yi : yi-h;
 
-		const double x = (mag(0,0) * x0 + mag(0,1) * y0) / as;
-		const double y = (mag(1,0) * x0 + mag(1,1) * y0) / as;
+		const double x = (m00 * x0 + m01 * y0) / as;
+		const double y = (m10 * x0 + m11 * y0) / as;
 
 		const double q = x*x + y*y;
 
@@ -755,14 +785,15 @@ void TiltHelper::drawPhaseShift(
         const Matrix2D<RFLOAT>& mag,
         Image<RFLOAT> *tgt)
 {
+	const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
     for (long yi = 0; yi < h; yi++)
     for (long xi = 0; xi < w; xi++)
     {
 		const double x0 = xi;
         const double y0 = yi < w? yi : yi-h;
 
-        const double x = (mag(0,0) * x0 + mag(0,1) * y0) / as;
-		const double y = (mag(1,0) * x0 + mag(1,1) * y0) / as;
+        const double x = (m00 * x0 + m01 * y0) / as;
+		const double y = (m10 * x0 + m11 * y0) / as;
 
         const double q = tilt_xx * x * x + 2.0 * tilt_xy * x * y + tilt_yy * y * y;
 
@@ -783,50 +814,109 @@ TiltOptimization::TiltOptimization(
 	L1(L1),
 	anisotropic(anisotropic)
 {
+    const int w = xy.data.xdim;
+    const int h = xy.data.ydim;
+    const double as = (double)h * angpix;
+    const double m00 = mag(0,0), m01 = mag(0,1), m10 = mag(1,0), m11 = mag(1,1);
+
+    size_t n_act = 0;
+    for (long yi = 0; yi < h; yi++)
+    for (long xi = 0; xi < w; xi++)
+        if (weight(yi, xi) != 0.0) n_act++;
+
+    p_xd.reserve(n_act);
+    p_yd.reserve(n_act);
+    p_rr.reserve(n_act);
+    p_xy_re.reserve(n_act);
+    p_xy_im.reserve(n_act);
+    p_w.reserve(n_act);
+
+    for (long yi = 0; yi < h; yi++)
+    {
+        // Exact Nyquist convention preserved: yi < w ? yi/as : (yi - h)/as
+        const double yd0 = yi < w? yi/as : (yi-h)/as;
+        for (long xi = 0; xi < w; xi++)
+        {
+            const double wg = weight(yi, xi);
+            if (wg == 0.0) continue;
+
+            const double xd0 = xi/as;
+            const double xd = m00 * xd0 + m01 * yd0;
+            const double yd = m10 * xd0 + m11 * yd0;
+            const Complex z = xy(yi, xi);
+
+            p_xd.push_back(xd);
+            p_yd.push_back(yd);
+            p_rr.push_back(xd * xd + yd * yd);
+            p_xy_re.push_back(z.real);
+            p_xy_im.push_back(z.imag);
+            p_w.push_back(wg);
+        }
+    }
 }
 
 double TiltOptimization::f(const std::vector<double> &x, void* tempStorage) const
 {
     double out = 0.0;
+    const size_t n = p_w.size();
+    const double *xd_a = p_xd.data();
+    const double *yd_a = p_yd.data();
+    const double *rr_a = p_rr.data();
+    const double *zr_a = p_xy_re.data();
+    const double *zi_a = p_xy_im.data();
+    const double *w_a  = p_w.data();
 
-    const int w = xy.data.xdim;
-    const int h = xy.data.ydim;
+    const double x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3];
 
-    const double as = (double)h * angpix;
-
-    for (long yi = 0; yi < h; yi++)
-    for (long xi = 0; xi < w; xi++)
+    if (!anisotropic)
     {
-        const double xd0 = xi/as;
-        const double yd0 = yi < w? yi/as : (yi-h)/as;
-        double rr;
-
-		const double xd = mag(0,0) * xd0 + mag(0,1) * yd0;
-		const double yd = mag(1,0) * xd0 + mag(1,1) * yd0;
-
-        if (anisotropic)
+        if (!L1)
         {
-            rr = xd*xd + 2.0*x[4]*xd*yd + x[5]*yd*yd;
+            for (size_t k = 0; k < n; k++)
+            {
+                const double xd = xd_a[k];
+                const double yd = yd_a[k];
+                const double rr = rr_a[k];
+                const double phi = x0*xd + x1*yd + rr*x2*xd + rr*x3*yd;
+                double sp, cp;
+                SINCOS(phi, &sp, &cp);
+                const double dr = zr_a[k] - cp;
+                const double di = zi_a[k] - sp;
+                out += w_a[k] * (dr * dr + di * di);
+            }
         }
         else
         {
-            rr = xd*xd + yd*yd;
+            for (size_t k = 0; k < n; k++)
+            {
+                const double xd = xd_a[k];
+                const double yd = yd_a[k];
+                const double rr = rr_a[k];
+                const double phi = x0*xd + x1*yd + rr*x2*xd + rr*x3*yd;
+                double sp, cp;
+                SINCOS(phi, &sp, &cp);
+                const double dr = zr_a[k] - cp;
+                const double di = zi_a[k] - sp;
+                out += w_a[k] * sqrt(dr * dr + di * di);
+            }
         }
-
-        const double phi = x[0]*xd + x[1]*yd + rr*x[2]*xd + rr*x[3]*yd;
-        const double e = (xy(yi,xi) - Complex(cos(phi), sin(phi))).norm();
-
-        if (L1)
+    }
+    else
+    {
+        const double x4 = x[4], x5 = x[5];
+        for (size_t k = 0; k < n; k++)
         {
-            out += weight(yi,xi) * sqrt(e);
+            const double xd = xd_a[k];
+            const double yd = yd_a[k];
+            const double rr = xd*xd + 2.0*x4*xd*yd + x5*yd*yd;
+            const double phi = x0*xd + x1*yd + rr*x2*xd + rr*x3*yd;
+            double sp, cp;
+            SINCOS(phi, &sp, &cp);
+            const double dr = zr_a[k] - cp;
+            const double di = zi_a[k] - sp;
+            const double e = dr * dr + di * di;
+            out += L1 ? (w_a[k] * sqrt(e)) : (w_a[k] * e);
         }
-        else
-        {
-            out += weight(yi,xi) * e;
-        }
-
-        /*double d = phi - atan2(xy(yi,xi).imag, xy(yi,xi).real);
-        out += weight(yi,xi) * d*d;*/
     }
 
     return out;
@@ -846,27 +936,57 @@ BasisOptimisation::BasisOptimisation(
 	basis(basis),
 	L1(L1)
 {
-}
+	size_t n_act = 0;
+	for (int y = 0; y < h; y++)
+	for (int x = 0; x < w; x++)
+		if (weight(y, x) != 0.0) n_act++;
 
-double BasisOptimisation::f(const std::vector<double> &x, void *tempStorage) const
-{
-	Image<RFLOAT>& recomb = *((Image<RFLOAT>*)tempStorage);
-	recomb.data.initZeros();
-
-	for (int c  = 0; c < cc; c++)
-	for (int yp = 0; yp < h; yp++)
-	for (int xp = 0; xp < w; xp++)
-	{
-		recomb(yp,xp) += x[c] * basis[c](yp,xp);
-	}
-
-	double sum = 0.0;
+	p_w.reserve(n_act);
+	p_xy_re.reserve(n_act);
+	p_xy_im.reserve(n_act);
+	p_basis.reserve(n_act * static_cast<size_t>(cc));
 
 	for (int y = 0; y < h; y++)
 	for (int x = 0; x < w; x++)
 	{
-		Complex zPred(cos(recomb(y,x)), sin(recomb(y,x)));
-		sum += weight(y,x) * (zPred - xy(y,x)).norm();
+		const double wg = weight(y, x);
+		if (wg == 0.0) continue;
+
+		const Complex z = xy(y, x);
+		p_w.push_back(wg);
+		p_xy_re.push_back(z.real);
+		p_xy_im.push_back(z.imag);
+		for (int c = 0; c < cc; c++)
+		{
+			p_basis.push_back(basis[c](y, x));
+		}
+	}
+}
+
+double BasisOptimisation::f(const std::vector<double> &x, void *tempStorage) const
+{
+	(void)tempStorage;
+	const size_t n = p_w.size();
+	const double *w_a  = p_w.data();
+	const double *zr_a = p_xy_re.data();
+	const double *zi_a = p_xy_im.data();
+	const double *b_a  = p_basis.data();
+	const double *x_a  = x.data();
+
+	double sum = 0.0;
+	for (size_t k = 0; k < n; k++)
+	{
+		const double *brow = b_a + k * static_cast<size_t>(cc);
+		double phase = 0.0;
+		for (int c = 0; c < cc; c++)
+		{
+			phase += x_a[c] * brow[c];
+		}
+		double sp, cp;
+		SINCOS(phase, &sp, &cp);
+		const double dr = cp - zr_a[k];
+		const double di = sp - zi_a[k];
+		sum += w_a[k] * (dr * dr + di * di);
 	}
 
 	return sum;
@@ -874,12 +994,12 @@ double BasisOptimisation::f(const std::vector<double> &x, void *tempStorage) con
 
 void *BasisOptimisation::allocateTempStorage() const
 {
-	return new Image<RFLOAT>(w,h);
+	return nullptr;
 }
 
 void BasisOptimisation::deallocateTempStorage(void *ts) const
-{	
-	delete static_cast<Image<RFLOAT>*>(ts);
+{
+	(void)ts;
 }
 
 AnisoBasisOptimisation::AnisoBasisOptimisation(
@@ -901,28 +1021,66 @@ AnisoBasisOptimisation::AnisoBasisOptimisation(
 	basis(basis),
 	L1(L1)
 {
-}
+	size_t n_act = 0;
+	for (int y = 0; y < h; y++)
+	for (int x = 0; x < w; x++)
+		if (weight0(y, x) != 0.0) n_act++;
 
-double AnisoBasisOptimisation::f(const std::vector<double> &x, void *tempStorage) const
-{
-	Image<RFLOAT>& recomb = *((Image<RFLOAT>*)tempStorage);
-	recomb.data.initZeros();
-
-	for (int c  = 0; c < cc; c++)
-	for (int yp = 0; yp < h; yp++)
-	for (int xp = 0; xp < w; xp++)
-	{
-		recomb(yp,xp) += x[c] * basis[c](yp,xp);
-	}
-
-	double sum = 0.0;
+	p_w0.reserve(n_act);
+	p_Axx.reserve(n_act);
+	p_Axy.reserve(n_act);
+	p_Ayy.reserve(n_act);
+	p_xy_re.reserve(n_act);
+	p_xy_im.reserve(n_act);
+	p_basis.reserve(n_act * static_cast<size_t>(cc));
 
 	for (int y = 0; y < h; y++)
 	for (int x = 0; x < w; x++)
 	{
-		d2Vector e(cos(recomb(y,x)) - xy(y,x).real, sin(recomb(y,x)) - xy(y,x).imag);
+		const double w0 = weight0(y, x);
+		if (w0 == 0.0) continue;
 
-		sum += weight0(y,x) * (Axx(y,x)*e.x*e.x + 2.0*Axy(y,x)*e.x*e.y + Ayy(y,x)*e.y*e.y);
+		const Complex z = xy(y, x);
+		p_w0.push_back(w0);
+		p_Axx.push_back(Axx(y, x));
+		p_Axy.push_back(Axy(y, x));
+		p_Ayy.push_back(Ayy(y, x));
+		p_xy_re.push_back(z.real);
+		p_xy_im.push_back(z.imag);
+		for (int c = 0; c < cc; c++)
+		{
+			p_basis.push_back(basis[c](y, x));
+		}
+	}
+}
+
+double AnisoBasisOptimisation::f(const std::vector<double> &x, void *tempStorage) const
+{
+	(void)tempStorage;
+	const size_t n = p_w0.size();
+	const double *w0_a  = p_w0.data();
+	const double *axx_a = p_Axx.data();
+	const double *axy_a = p_Axy.data();
+	const double *ayy_a = p_Ayy.data();
+	const double *zr_a  = p_xy_re.data();
+	const double *zi_a  = p_xy_im.data();
+	const double *b_a   = p_basis.data();
+	const double *x_a   = x.data();
+
+	double sum = 0.0;
+	for (size_t k = 0; k < n; k++)
+	{
+		const double *brow = b_a + k * static_cast<size_t>(cc);
+		double phase = 0.0;
+		for (int c = 0; c < cc; c++)
+		{
+			phase += x_a[c] * brow[c];
+		}
+		double sp, cp;
+		SINCOS(phase, &sp, &cp);
+		const double ex = cp - zr_a[k];
+		const double ey = sp - zi_a[k];
+		sum += w0_a[k] * (axx_a[k] * ex * ex + 2.0 * axy_a[k] * ex * ey + ayy_a[k] * ey * ey);
 	}
 
 	return sum;
@@ -930,10 +1088,10 @@ double AnisoBasisOptimisation::f(const std::vector<double> &x, void *tempStorage
 
 void* AnisoBasisOptimisation::allocateTempStorage() const
 {
-	return new Image<RFLOAT>(w,h);
+	return nullptr;
 }
 
 void AnisoBasisOptimisation::deallocateTempStorage(void *ts) const
 {
-	delete static_cast<Image<RFLOAT>*>(ts);
+	(void)ts;
 }

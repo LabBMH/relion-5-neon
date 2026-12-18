@@ -29,15 +29,19 @@
 #include <src/jaz/optics/magnification_helper.h>
 #include <src/jaz/math/equation2x2.h>
 
+#include <type_traits>
 #include <omp.h>
 
+static_assert(sizeof(Equation2x2) == 5 * sizeof(double),
+              "Equation2x2 must be 5 tightly packed doubles for raw MPI_DOUBLE reduction");
+static_assert(std::is_standard_layout<Equation2x2>::value,
+              "Equation2x2 must have standard layout for raw MPI_DOUBLE reduction");
 
 using namespace gravis;
 
 MagnificationEstimator::MagnificationEstimator()
-{
-
-}
+	:	write_temp_files(true), ready(false)
+{}
 
 void MagnificationEstimator::read(
 		IOParser &parser, int argc, char *argv[])
@@ -54,13 +58,15 @@ void MagnificationEstimator::init(
 		bool debug, bool diag,
 		std::string outPath,
 		ReferenceMap* reference,
-		ObservationModel* obsModel)
+		ObservationModel* obsModel,
+		bool write_temp_files)
 {
 	this->verb = verb;
-	this->nr_omp_threads = nr_omp_threads;
+	this->nr_omp_threads = std::max(1, nr_omp_threads);
 
 	this->debug = debug;
 	this->diag = diag;
+	this->write_temp_files = write_temp_files;
 	this->outPath = outPath;
 
 	this->reference = reference;
@@ -69,7 +75,59 @@ void MagnificationEstimator::init(
 	angpix = obsModel->getPixelSizes();
 	obsModel->getBoxSizes(s, sh);
 
+	tl_magEqs.resize(this->nr_omp_threads);
+	tl_ctfImg.resize(this->nr_omp_threads);
+
+	const int ogc = obsModel->numberOfOpticsGroups();
+	if (!this->write_temp_files)
+	{
+		magEqs_ram.resize(ogc);
+		groupUsed_ram.assign(ogc, 0);
+		for (int og = 0; og < ogc; og++)
+		{
+			magEqs_ram[og] = Volume<Equation2x2>(sh[og], s[og], 1);
+			magEqs_ram[og].fill(Equation2x2());
+		}
+	}
+	else
+	{
+		magEqs_ram.clear();
+		groupUsed_ram.clear();
+	}
+
 	ready = true;
+}
+
+void MagnificationEstimator::getRamBuffer(int og, double*& eqPtr, size_t& numDoubles)
+{
+	if (og < 0 || og >= static_cast<int>(magEqs_ram.size()) || magEqs_ram[og].voxels.empty())
+	{
+		eqPtr = nullptr;
+		numDoubles = 0;
+		return;
+	}
+	eqPtr = reinterpret_cast<double*>(magEqs_ram[og].data());
+	numDoubles = magEqs_ram[og].voxels.size() * 5;
+}
+
+void MagnificationEstimator::markRamGroupUsed(int og)
+{
+	if (og >= 0 && og < static_cast<int>(groupUsed_ram.size()))
+	{
+		groupUsed_ram[og] = 1;
+	}
+}
+
+void MagnificationEstimator::writeMicrographResults(
+		const MetaDataTable& mdt, int og,
+		const Volume<Equation2x2>& magEq) const
+{
+	std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
+
+	std::stringstream sts;
+	sts << (og+1);
+
+	MagnificationHelper::writeEQs(magEq, outRoot + "_mag_optics-group_" + sts.str());
 }
 
 void MagnificationEstimator::processMicrograph(
@@ -98,42 +156,113 @@ void MagnificationEstimator::processMicrograph(
 			std::cerr << "TODO: check magnification correction with CTF-premultiplied data!!" << std::endl;
 
 		const int pc = partIndices.size();
+		const int so = s[og];
+		const int sho = sh[og];
+		const size_t nPix = static_cast<size_t>(so) * static_cast<size_t>(sho);
+		const int nt = nr_omp_threads;
+		int actual_nt = 1;
 
-		std::vector<Volume<Equation2x2>> magEqs(nr_omp_threads);
-
-		for (int i = 0; i < nr_omp_threads; i++)
+		#pragma omp parallel num_threads(nt)
 		{
-			magEqs[i] = Volume<Equation2x2>(sh[og],s[og],1);
+#ifdef _OPENMP
+			#pragma omp single
+			{
+				actual_nt = omp_get_num_threads();
+			}
+			const int threadnum = omp_get_thread_num();
+#else
+			const int threadnum = 0;
+#endif
+
+			if (tl_magEqs[threadnum].dimx != sho || tl_magEqs[threadnum].dimy != so || tl_magEqs[threadnum].dimz != 1)
+				tl_magEqs[threadnum].resize(sho, so, 1);
+			tl_magEqs[threadnum].fill(Equation2x2());
+
+			if (tl_ctfImg[threadnum].data.ydim != so || tl_ctfImg[threadnum].data.xdim != sho)
+				tl_ctfImg[threadnum].data.resizeNoCp(1, 1, so, sho);
+
+			Equation2x2* eqPtr = tl_magEqs[threadnum].data();
+
+			#pragma omp for
+			for (long pp = 0; pp < pc; pp++)
+			{
+				const int p = partIndices[pp];
+
+				CTF ctf;
+				ctf.readByGroup(mdt, obsModel, p);
+
+				const long w = pred[p].data.xdim;
+				const long h = pred[p].data.ydim;
+				if (tl_ctfImg[threadnum].data.ydim != h || tl_ctfImg[threadnum].data.xdim != w)
+					tl_ctfImg[threadnum].data.resizeNoCp(1, 1, h, w);
+
+				ctf.getFftwImage(tl_ctfImg[threadnum](), h, h, angpix[og], false, false, false, true, do_ctf_padding);
+
+				const Complex* predPtr = MULTIDIM_ARRAY(pred[p].data);
+				const Complex* obsPtr  = MULTIDIM_ARRAY(obs[p].data);
+				const RFLOAT*  ctfPtr  = MULTIDIM_ARRAY(tl_ctfImg[threadnum].data);
+				const t2Vector<Complex>* gradPtr = predGradient[p].data();
+				const size_t np = static_cast<size_t>(w) * static_cast<size_t>(h);
+
+				for (size_t idx = 0; idx < np; idx++)
+				{
+					const Complex vx = predPtr[idx];
+					const Complex vy = obsPtr[idx];
+					const double c = ctfPtr[idx];
+
+					const double grx = gradPtr[idx].x.real;
+					const double gry = gradPtr[idx].y.real;
+					const double gix = gradPtr[idx].x.imag;
+					const double giy = gradPtr[idx].y.imag;
+
+					const double c2 = c * c;
+					const double dr = vy.real - c * vx.real;
+					const double di = vy.imag - c * vx.imag;
+
+					Equation2x2& eq = eqPtr[idx];
+					eq.Axx += c2 * (grx * grx + gix * gix);
+					eq.Axy += c2 * (grx * gry + gix * giy);
+					eq.Ayy += c2 * (gry * gry + giy * giy);
+					eq.bx  += c * (grx * dr + gix * di);
+					eq.by  += c * (gry * dr + giy * di);
+				}
+			}
 		}
 
-		#pragma omp parallel for num_threads(nr_omp_threads)
-		for (long pp = 0; pp < pc; pp++)
+		if (!write_temp_files)
 		{
-			const int p = partIndices[pp];
+			Equation2x2* dstEq = magEqs_ram[og].data();
 
-			CTF ctf;
-			ctf.readByGroup(mdt, obsModel, p);
-
-			int threadnum = omp_get_thread_num();
-
-			MagnificationHelper::updateScaleFreq(
-				pred[p], predGradient[p], obs[p], ctf, angpix[og], magEqs[threadnum], do_ctf_padding);
+			#pragma omp parallel for num_threads(nt)
+			for (size_t i = 0; i < nPix; i++)
+			{
+				Equation2x2 acc = dstEq[i];
+				for (int t = 0; t < actual_nt; t++)
+				{
+					acc += tl_magEqs[t].voxels[i];
+				}
+				dstEq[i] = acc;
+			}
+			groupUsed_ram[og] = 1;
 		}
-
-		Volume<Equation2x2> magEq(sh[og], s[og],1);
-
-		for (int threadnum = 0; threadnum < nr_omp_threads; threadnum++)
+		else
 		{
-			magEq += magEqs[threadnum];
+			Volume<Equation2x2> magEq(sho, so, 1);
+			Equation2x2* dstEq = magEq.data();
+
+			#pragma omp parallel for num_threads(nt)
+			for (size_t i = 0; i < nPix; i++)
+			{
+				Equation2x2 acc;
+				for (int t = 0; t < actual_nt; t++)
+				{
+					acc += tl_magEqs[t].voxels[i];
+				}
+				dstEq[i] = acc;
+			}
+
+			writeMicrographResults(mdt, og, magEq);
 		}
-
-		std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
-
-		std::stringstream sts;
-		sts << (og+1);
-
-		MagnificationHelper::writeEQs(magEq, outRoot+"_mag_optics-group_" + sts.str());
-
 	}
 }
 
@@ -160,33 +289,45 @@ void MagnificationEstimator::parametricFit(
 	#pragma omp parallel for num_threads(nr_omp_threads)
 	for (int og = 0; og < ogc; og++)
 	{
-		Volume<Equation2x2> magEqs(sh[og],s[og],1), magEqsG(sh[og],s[og],1);
+		Volume<Equation2x2> magEqs(sh[og],s[og],1);
 
 		std::stringstream sts;
 		sts << (og+1);
 
 		bool groupPresent = false;
 
-		for (long g = 0; g < gc; g++)
+		if (!write_temp_files)
 		{
-			std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdts[g], outPath);
-
-			std::string fn = outRoot + "_mag_optics-group_" + sts.str();
-
-			if (exists(fn+"_Axx.mrc")
-			 || exists(fn+"_Axy.mrc")
-			 || exists(fn+"_Ayy.mrc")
-			 || exists(fn+"_bx.mrc")
-			 || exists(fn+"_by.mrc"))
+			if (og < static_cast<int>(groupUsed_ram.size()) && groupUsed_ram[og])
 			{
-				try
+				magEqs = magEqs_ram[og];
+				groupPresent = true;
+			}
+		}
+		else
+		{
+			Volume<Equation2x2> magEqsG(sh[og],s[og],1);
+			for (long g = 0; g < gc; g++)
+			{
+				std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdts[g], outPath);
+
+				std::string fn = outRoot + "_mag_optics-group_" + sts.str();
+
+				if (exists(fn+"_Axx.mrc")
+				 || exists(fn+"_Axy.mrc")
+				 || exists(fn+"_Ayy.mrc")
+				 || exists(fn+"_bx.mrc")
+				 || exists(fn+"_by.mrc"))
 				{
-					MagnificationHelper::readEQs(fn, magEqsG);
-					magEqs += magEqsG;
-					groupPresent = true;
+					try
+					{
+						MagnificationHelper::readEQs(fn, magEqsG);
+						magEqs += magEqsG;
+						groupPresent = true;
+					}
+					catch (RelionError e)
+					{}
 				}
-				catch (RelionError e)
-				{}
 			}
 		}
 
@@ -263,6 +404,8 @@ void MagnificationEstimator::parametricFit(
 			optOut.setValue(EMDL_IMAGE_MAG_MATRIX_10, mat1(1,0), og);
 			optOut.setValue(EMDL_IMAGE_MAG_MATRIX_11, mat1(1,1), og);
 
+			obsModel->setMagMatrix(og, mat1);
+
 			std::cout << "   - Magnification anisotropy of optics group #" << (og + 1) << " named '" << obsModel->getGroupName(og) << "': " << (aniso_mag * 100.0) <<  " %" << std::endl;
 			if (fabs(mean_mag - 1) > 0.005)
 			{
@@ -271,11 +414,12 @@ void MagnificationEstimator::parametricFit(
 			}
 		}
 
-		obsModel->setMagMatrix(og, mat1);
-
 		FileName fn_root = outPath + "mag_disp_optics-group_"+ sts.str();
 		ColorHelper::writeSignedToEPS(fn_root, 2, imgs_for_eps, scales, labels);
-		fn_eps.push_back(fn_root+".eps");
+		#pragma omp critical
+		{
+			fn_eps.push_back(fn_root+".eps");
+		}
 	}
 
 	obsModel->hasMagMatrices = true;

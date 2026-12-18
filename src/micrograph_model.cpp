@@ -550,6 +550,35 @@ void Micrograph::read(FileName fn_in, bool read_hotpixels)
 	}
 }
 
+void Micrograph::setMovieMetadata(FileName fnMovie, FileName fnGain, RFLOAT binning,
+                                  int width, int height, int n_frames,
+                                  int eer_upsampling, int eer_grouping)
+{
+	if (model != NULL)
+	{
+		delete model;
+		model = NULL;
+	}
+	clearFields();
+
+	this->fnMovie = fnMovie;
+	this->fnGain = fnGain;
+	this->binning = binning;
+	this->width = width;
+	this->height = height;
+	this->n_frames = n_frames;
+	this->eer_upsampling = eer_upsampling;
+	this->eer_grouping = eer_grouping;
+
+	if (n_frames > 0)
+	{
+		globalShiftX.resize(n_frames, NOT_OBSERVED);
+		globalShiftY.resize(n_frames, NOT_OBSERVED);
+	}
+
+	ready = true;
+}
+
 void Micrograph::setMovie(FileName fnMovie, FileName fnGain, RFLOAT binning)
 {
 	if (EERRenderer::isEER(fnMovie))

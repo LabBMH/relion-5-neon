@@ -146,13 +146,16 @@ void FscHelper::updateFscTable(const Image<Complex> &frame,
                                Image<RFLOAT> &weight0,
                                Image<RFLOAT> &weight1)
 {
-    const int w = prediction.data.xdim;
+    int w = prediction.data.xdim;
+    if (table.data.xdim < w) w = table.data.xdim;
+    if (weight0.data.xdim < w) w = weight0.data.xdim;
+    if (weight1.data.xdim < w) w = weight1.data.xdim;
 
     FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(frame())
     {
         int idx = ROUND(scale * sqrt(kp*kp + ip*ip + jp*jp));
 
-        if (idx >= w)
+        if (idx < 0 || idx >= w)
         {
             continue;
         }
@@ -163,6 +166,116 @@ void FscHelper::updateFscTable(const Image<Complex> &frame,
         DIRECT_A2D_ELEM(table.data, f, idx) += z1.real * z2.real + z1.imag * z2.imag;
         DIRECT_A2D_ELEM(weight0.data, f, idx) += z1.norm();
         DIRECT_A2D_ELEM(weight1.data, f, idx) += z2.norm();
+    }
+}
+
+void FscHelper::buildFscShellLut(
+        int s, int sh, double scale, int max_w,
+        std::vector<int>& shell_lut)
+{
+    shell_lut.assign(static_cast<size_t>(s) * static_cast<size_t>(sh), -1);
+    for (int i = 0; i < s; i++)
+    {
+        // Positive Nyquist matching FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM (src/fftw.h:106)
+        const double ip = (i < sh) ? static_cast<double>(i) : static_cast<double>(i - s);
+        const double ip2 = ip * ip;
+        int *row = shell_lut.data() + static_cast<size_t>(i) * static_cast<size_t>(sh);
+        for (int j = 0; j < sh; j++)
+        {
+            const double jp = static_cast<double>(j);
+            const int idx = ROUND(scale * std::sqrt(ip2 + jp * jp));
+            if (idx >= 0 && idx < max_w)
+            {
+                row[j] = idx;
+            }
+        }
+    }
+}
+
+void FscHelper::updateFscTableShifted(
+        const std::vector<Image<Complex>>& frames,
+        const std::vector<gravis::d2Vector>& tracks,
+        const Image<Complex>& prediction,
+        const std::vector<int>& shell_lut,
+        Image<RFLOAT>& table,
+        Image<RFLOAT>& weight0,
+        Image<RFLOAT>& weight1)
+{
+    const int fc = static_cast<int>(frames.size());
+    if (fc == 0) return;
+
+    const int sh = static_cast<int>(prediction.data.xdim);
+    const int s  = static_cast<int>(prediction.data.ydim);
+    const Complex *pred_ptr = MULTIDIM_ARRAY(prediction.data);
+
+    std::vector<double> cx(sh), sx(sh);
+
+    for (int f = 0; f < fc; f++)
+    {
+        const Complex *obs_ptr = MULTIDIM_ARRAY(frames[f].data);
+        RFLOAT *tab_row = &DIRECT_A2D_ELEM(table.data, f, 0);
+        RFLOAT *w0_row  = &DIRECT_A2D_ELEM(weight0.data, f, 0);
+        RFLOAT *w1_row  = &DIRECT_A2D_ELEM(weight1.data, f, 0);
+
+        // Exact match to shiftImageInFourierTransform(..., s, -tracks[f].x, -tracks[f].y)
+        // in src/fftw.cpp:1262-1298 (positive Nyquist: y = (i < sh) ? i : i - s).
+        const double xshift = tracks[f].x / static_cast<double>(s);
+        const double yshift = tracks[f].y / static_cast<double>(s);
+        const bool do_shift = !(ABS(xshift) < XMIPP_EQUAL_ACCURACY && ABS(yshift) < XMIPP_EQUAL_ACCURACY);
+
+        if (!do_shift)
+        {
+            const size_t n2d = static_cast<size_t>(s) * static_cast<size_t>(sh);
+            for (size_t k = 0; k < n2d; k++)
+            {
+                const int idx = shell_lut[k];
+                if (idx < 0) continue;
+                const Complex z1 = obs_ptr[k];
+                const Complex z2 = pred_ptr[k];
+                tab_row[idx] += z1.real * z2.real + z1.imag * z2.imag;
+                w0_row[idx]  += z1.real * z1.real + z1.imag * z1.imag;
+                w1_row[idx]  += z2.real * z2.real + z2.imag * z2.imag;
+            }
+            continue;
+        }
+
+        const double twopi_x = 2.0 * PI * xshift;
+        const double twopi_y = 2.0 * PI * yshift;
+        for (int j = 0; j < sh; j++)
+        {
+            SINCOS(twopi_x * static_cast<double>(j), &sx[j], &cx[j]);
+        }
+
+        for (int i = 0; i < s; i++)
+        {
+            const double y = (i < sh) ? static_cast<double>(i) : static_cast<double>(i - s);
+            double sy, cy;
+            SINCOS(twopi_y * y, &sy, &cy);
+
+            const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(sh);
+            const Complex *obs_r  = obs_ptr + row_off;
+            const Complex *pred_r = pred_ptr + row_off;
+            const int *lut_r      = shell_lut.data() + row_off;
+
+            for (int j = 0; j < sh; j++)
+            {
+                const int idx = lut_r[j];
+                if (idx < 0) continue;
+
+                const double a = cx[j] * cy - sx[j] * sy;
+                const double b = sx[j] * cy + cx[j] * sy;
+                const double c = static_cast<double>(obs_r[j].real);
+                const double d = static_cast<double>(obs_r[j].imag);
+                const double z1_re = a * c - b * d;
+                const double z1_im = a * d + b * c;
+                const double z2_re = static_cast<double>(pred_r[j].real);
+                const double z2_im = static_cast<double>(pred_r[j].imag);
+
+                tab_row[idx] += z1_re * z2_re + z1_im * z2_im;
+                w0_row[idx]  += z1_re * z1_re + z1_im * z1_im;
+                w1_row[idx]  += z2_re * z2_re + z2_im * z2_im;
+            }
+        }
     }
 }
 

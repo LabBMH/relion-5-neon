@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+
+print_error() {
+echo "
+---------------------------------- PYTHON ERROR ---------------------------------
+   Has RELION been provided a Python interpreter with the correct environment?
+   The interpreter can be passed to RELION either during CMake configuration by
+     using the CMake flag -DPYTHON_EXE_PATH=<path/to/python/interpreter>.
+   The patched pyem v0.69 Neon tree can be passed via -DPYEM_SOURCE_DIR=<path>.
+---------------------------------------------------------------------------------
+
+  Using python executable: $1
+" >&2
+}
+
+# Set the Python executable and optional local pyem-neon source directory
+python_executable="@PYTHON_EXE_PATH@"
+pyem_source_dir="@PYEM_SOURCE_DIR@"
+
+# Check if the python executable exists
+if [ ! -x "$python_executable" ]; then
+    python_executable=$(command -v python)
+    if [ -z "$python_executable" ]; then
+        print_error "$python_executable"
+        exit 1
+    fi
+fi
+
+# Prefer local optimized pyem-neon checkout if configured (without modifying conda site-packages)
+if [ -n "$pyem_source_dir" ] && [ -d "$pyem_source_dir" ]; then
+    export PYTHONPATH="${pyem_source_dir}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# Optional --tool <cli_module> dispatch (defaults to csparc2star)
+pyem_tool="csparc2star"
+if [ "$1" = "--tool" ] && [ -n "$2" ]; then
+    pyem_tool="$2"
+    shift 2
+fi
+
+exec "$python_executable" -m "pyem.cli.${pyem_tool}" "$@"

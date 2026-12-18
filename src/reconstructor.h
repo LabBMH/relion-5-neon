@@ -57,6 +57,12 @@ public:
 
 	bool skip_gridding, do_reconstruct_ctf2, do_reconstruct_meas, is_reverse, read_weights, do_external_reconstruct;
 
+	// GPU acceleration options (opt-in via --gpu or RELION_RECONSTRUCT_GPU=1)
+	bool do_gpu;
+	std::string gpu_ids;
+	int recon_gpu_id;
+	size_t min_free_gpu_bytes;
+
 	float padding_factor, mask_diameter;
 
 	// All backprojectors needed for parallel reconstruction
@@ -64,6 +70,15 @@ public:
 
 	// A single projector is needed for parallel reconstruction
 	Projector projector;
+
+	// Reusable per-thread / per-loop scratch buffers to avoid recreating FFTW plans per particle
+	struct BackprojectScratch
+	{
+		FourierTransformer transformer;
+		Image<RFLOAT> img;
+		MultidimArray<Complex> Fsub, F2D, F2DP, F2DQ;
+		MultidimArray<RFLOAT> Fctf, FstMulti;
+	};
 
 public:
 	/** Empty constructor
@@ -74,13 +89,34 @@ public:
 	 * Projector PPref;
 	 * @endcode
 	 */
-	Reconstructor() { }
+	Reconstructor()
+		: r_max(-1), r_min_nn(10), blob_order(0), ref_dim(3), interpolator(TRILINEAR), iter(10),
+		  debug_ori_size(1), debug_size(1), ctf_dim(-1), nr_helical_asu(1), newbox(-1),
+		  width_mask_edge(3), nr_sectors(2), subset(-1), chosen_class(-1),
+		  data_dim(2), output_boxsize(0), verb(1), nr_threads(1),
+		  blob_radius(1.9), blob_alpha(15.), angular_error(0.), shift_error(0.), angpix(-1.), maxres(-1.),
+		  helical_rise(0.), helical_twist(0.),
+		  do_ctf(false), ctf_phase_flipped(false), only_flip_phases(false), intact_ctf_first_peak(false),
+		  do_fom_weighting(false), do_3d_rot(false), do_reconstruct_ctf(false), do_ewald(false),
+		  skip_weighting(false), skip_mask(false), do_debug(false), do_ignore_optics(false),
+		  skip_subtomo_correction(false), normalised_subtomo(false), ctf3d_squared(true), is_tomo(false),
+		  skip_gridding(true), do_reconstruct_ctf2(false), do_reconstruct_meas(false),
+		  is_reverse(false), read_weights(false), do_external_reconstruct(false),
+		  do_gpu(false), gpu_ids("default"), recon_gpu_id(0), min_free_gpu_bytes(0),
+		  padding_factor(2.f), mask_diameter(-1.f)
+	{ }
 
 	// Read command line arguments
 	void read(int argc, char **argv);
 
 	// Print usage instructions
 	void usage();
+
+	// Initialize FFTW threading and OpenMP thread count
+	void initThreading();
+
+	// Resolve target CUDA device for this process/rank (no CUDA calls if !do_gpu)
+	void resolveGpuDevice(int rank = 0);
 
 	// Initialise some stuff after reading
 	void initialise();
@@ -96,6 +132,12 @@ public:
 
 	// For parallelisation purposes
 	void backprojectOneParticle(long int ipart);
+
+	// Internal worker using reusable scratch buffers and optional pre-decoded 2D image
+	void backprojectOneParticleWithScratch(long int ipart, BackprojectScratch &sc,
+	                                       const RFLOAT *preloaded_img = NULL,
+	                                       int preloaded_nx = 0, int preloaded_ny = 0,
+	                                       bool thread_safe = false);
 
 	// perform the gridding reconstruction
 	void reconstruct();

@@ -14,12 +14,24 @@ class GaussianProcess
 		{
 			std::vector<double> eigenvectors, eigenvalues;
 		};
+
+		struct UnitEigenDecomp
+		{
+			int N = 0;
+			std::vector<double> eigenvalues;   // length N, sorted descending
+			std::vector<double> eigenvectors;  // row-major N x N: [p * N + d]
+		};
 		
 		static Matrix2D<double> computeCovariance(
 				const std::vector<gravis::d3Vector>& points,
 				GpKernel* kernel);
 		
 		static Basis getBasis(const Matrix2D<double>& C, int maxDims, double eps = 1e-10);
+
+		static UnitEigenDecomp computeUnitEigenDecomp(const Matrix2D<double>& K_unit);
+
+		static Basis scaleUnitEigenDecomp(
+				const UnitEigenDecomp& decomp, double sv2, int maxDims, double eps = 1e-10);
 };
 
 class GpKernel

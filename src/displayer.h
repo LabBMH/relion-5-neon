@@ -35,6 +35,7 @@
 #include <FL/Fl_File_Chooser.H>
 #include <FL/Fl_Float_Input.H>
 #include <FL/Fl_Text_Display.H>
+#include "src/gui_neon_theme.h"
 #undef Complex
 
 #include "src/image.h"
@@ -47,9 +48,9 @@
 #include <src/args.h>
 
 
-#define GUI_BACKGROUND_COLOR (fl_rgb_color(240,240,240))
-#define GUI_INPUT_COLOR (fl_rgb_color(255,255,230))
-#define GUI_RUNBUTTON_COLOR (fl_rgb_color(100, 178, 178))
+#define GUI_BACKGROUND_COLOR NEON_BG_DARK
+#define GUI_INPUT_COLOR NEON_BG_DEEP
+#define GUI_RUNBUTTON_COLOR NEON_BTN_RUN
 
 
 
@@ -144,8 +145,14 @@ class basisViewerWindow : public Fl_Window
 {
 public:
 	// Constructor with w x h size of the window and a title
+	// NOTE: basisViewerWindow intentionally stays Fl_Window (single-buffered) because
+	// singleViewerCanvas::handle() and pickerViewerCanvas::handle() paint overlays directly.
 	basisViewerWindow(int W, int H, const char* title=0): Fl_Window(W, H, title)
 	{
+		int cw = W, ch = H;
+		relion_neon::clampWindowToWorkArea(cw, ch);
+		if (cw != W || ch != H)
+			size(cw, ch);
 		current_selection_type = 1;
 	}
 
@@ -303,14 +310,14 @@ public:
 // Generally accessible function
 void regroupSelectedParticles(MetaDataTable &MDdata, MetaDataTable &MDgroups, int nr_regroups);
 
-class popupSelectionTypeWindow : Fl_Window
+class popupSelectionTypeWindow : Fl_Double_Window
 {
 	Fl_Choice * choice;
 public:
 	int result;
 
 	// Constructor with w x h size of the window and a title
-	popupSelectionTypeWindow(int W, int H, const char* title=0): Fl_Window(W, H, title){}
+	popupSelectionTypeWindow(int W, int H, const char* title=0): Fl_Double_Window(W, H, title){}
 
 	int fill();
 
@@ -487,7 +494,7 @@ private:
 
 
 // This class only puts scrollbars around the resizable canvas
-class displayerGuiWindow : public Fl_Window
+class displayerGuiWindow : public Fl_Double_Window
 {
 public:
 
@@ -540,7 +547,7 @@ public:
 	Fl_Choice *display_choice, *sort_choice, *colour_scheme_choice;
 
 	// Constructor with w x h size of the window and a title
-	displayerGuiWindow(int W, int H, const char* title=0): Fl_Window(W, H, title),	sort_button(NULL),
+	displayerGuiWindow(int W, int H, const char* title=0): Fl_Double_Window(W, H, title),	sort_button(NULL),
 			reverse_sort_button(NULL), apply_orient_button(NULL), display_label_button(NULL){}
 
 	// Fill all except for the browser

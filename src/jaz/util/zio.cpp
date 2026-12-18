@@ -192,11 +192,50 @@ bool ZIO::endsWith(const std::string &string, const std::string &prefix)
 			&& string.substr(string.length() - prefix.length()) == prefix;
 }
 
+#include <cerrno>
+#include <sys/stat.h>
+
+namespace {
+bool posixMkdirRecursive(const std::string &raw_path)
+{
+	if (raw_path.empty()) return true;
+	std::string path = raw_path;
+	while (path.size() > 1 && path.back() == '/') path.pop_back();
+	struct stat st;
+	if (stat(path.c_str(), &st) == 0)
+		return S_ISDIR(st.st_mode);
+
+	std::string cur;
+	cur.reserve(path.size());
+	size_t i = 0;
+	if (path[0] == '/')
+	{
+		cur.push_back('/');
+		i = 1;
+	}
+	while (i < path.size())
+	{
+		size_t slash = path.find('/', i);
+		if (slash == std::string::npos) slash = path.size();
+		if (slash > i)
+		{
+			if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+			cur.append(path, i, slash - i);
+			if (::mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST)
+			{
+				if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+					return false;
+			}
+		}
+		i = slash + 1;
+	}
+	return (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+}
+} // anonymous namespace
+
 void ZIO::makeDir(const std::string& dir)
 {
-	int res = system(("mkdir -p "+dir).c_str());
-
-	if (res)
+	if (!posixMkdirRecursive(dir))
 	{
 		REPORT_ERROR("ZIO::makeDir: unable to create directory: " + dir);
 	}
@@ -215,9 +254,7 @@ std::string ZIO::makeOutputDir(const std::string& dir)
 			out = out + "/";
 		}
 
-		int res = system(("mkdir -p "+out).c_str());
-
-		if (res)
+		if (!posixMkdirRecursive(out))
 		{
 			REPORT_ERROR("ZIO::makeOutputDir: unable to create directory: " + out);
 		}
@@ -249,9 +286,7 @@ void ZIO::ensureParentDir(const std::string &path)
 	{
 		std::string dir = path.substr(0, path.find_last_of("/"));
 
-		int res = system(("mkdir -p "+dir).c_str());
-
-		if (res)
+		if (!posixMkdirRecursive(dir))
 		{
 			REPORT_ERROR("ZIO::ensureParentDir: unable to create directory: " + dir);
 		}
@@ -267,9 +302,7 @@ std::string ZIO::prepareTomoOutputDirectory(const std::string &dir, int argc, ch
 		outDir = outDir + "/";
 	}
 
-	int res = system(("mkdir -p "+outDir).c_str());
-
-	if (res)
+	if (!posixMkdirRecursive(outDir))
 	{
 		REPORT_ERROR("ZIO::prepareSpaOutputDirectory: unable to create directory "+outDir);
 	}
@@ -300,9 +333,7 @@ std::string ZIO::prepareSpaOutputDirectory(const std::string &dir)
 		outDir = outDir + "/";
 	}
 
-	int res = system(("mkdir -p "+outDir).c_str());
-
-	if (res)
+	if (!posixMkdirRecursive(outDir))
 	{
 		REPORT_ERROR("ZIO::prepareSpaOutputDirectory: unable to create directory "+outDir);
 	}

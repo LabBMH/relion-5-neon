@@ -19,6 +19,8 @@
  ***************************************************************************/
 
 #include <src/ml_optimiser_mpi.h>
+#include "src/acc/acc_ctf_cache_job.h"
+#include "src/i49_writer.h"
 
 int main(int argc, char **argv)
 {
@@ -33,10 +35,13 @@ int main(int argc, char **argv)
 		optimiser.initialise();
 
 		// Iterate
-    		optimiser.iterate();
+		acc_ctf_cache::Job cache(optimiser.node->rank, !optimiser.node->isLeader());
+		optimiser.iterate();
+		cache.flush();
 	}
 	catch (RelionError XE)
 	{
+		try { i49w::flush(); } catch (...) {}
 		std::cerr << XE;
 		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 

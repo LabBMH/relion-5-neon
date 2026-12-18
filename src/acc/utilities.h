@@ -5,8 +5,14 @@
 #include "src/acc/data_types.h"
 #include "src/error.h"
 #ifdef _CUDA_ENABLED
+#include "src/acc/acc_kernel_impl_select.h"
+#include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_kernels/helper.cuh"
+#include "src/acc/cuda/cuda_kernels/i86_shift_table.cuh"
 #include "src/acc/cuda/cuda_kernels/wavg.cuh"
+#ifndef ACC_DOUBLE_PRECISION
+#include "src/acc/cuda/cuda_kernels/d9_sums_z.cuh"
+#endif
 #include "src/acc/cuda/cuda_kernels/diff2.cuh"
 #include "src/acc/cuda/cuda_fft.h"
 using deviceStream_t = cudaStream_t;
@@ -637,7 +643,7 @@ void powerClass(int		in_gridSize,
 {
 #ifdef _CUDA_ENABLED
 dim3 grid_size(in_gridSize);
-	cuda_kernel_powerClass<DATA3D><<<grid_size,in_blocksize,0,0>>>(g_image,
+	cuda_kernel_powerClass<DATA3D><<<grid_size,in_blocksize,0,stream>>>(g_image,
 		g_spectrum,
 		image_size,
 		spectrum_size,
@@ -963,14 +969,218 @@ void kernel_wavg(
 		XFLOAT weight_norm,
 		XFLOAT significant_weight,
 		XFLOAT part_scale,
-		deviceStream_t stream)
+		deviceStream_t stream,
+		const unsigned *act = nullptr,
+		unsigned n_act = 0)
 {
 #ifdef _CUDA_ENABLED
+#ifndef ACC_DOUBLE_PRECISION
+	// Wave 14C (D9): Separable Z-phase factorization for wide 2D Cartesian translations (3D ref / 2D data)
+	if (REF3D && !DATA3D && !accUseOrigWavgKernel() && orientation_num > 0)
+	{
+		const d9z::Ctx &zc = d9z::ctx();
+		if (zc.active && zc.dev.T == translation_num &&
+			projector.imgX == zc.dev.imgX && projector.imgY == zc.dev.imgY && projector.maxR == zc.dev.maxR)
+		{
+			if (act != nullptr && (n_act == 0 || n_act >= image_size))
+				act = nullptr;
+			const unsigned n_slots = act ? n_act : (unsigned)image_size;
+			const unsigned npxb = (n_slots + d9z::kBlockThreads - 1) / d9z::kBlockThreads;
+			const bool do_scale = (g_wdiff2s_AA != nullptr && g_wdiff2s_XA != nullptr);
+			const unsigned ny = do_scale
+				? d9z::chooseNyWavg<REFCTF, true>(npxb, orientation_num)
+				: d9z::chooseNyWavg<REFCTF, false>(npxb, orientation_num);
+			const dim3 zgrid(npxb, ny);
+			if (d9z::mode() == 2)
+			{
+				// Self-check mode: run D9 and stock kernels into isolated temp buffers (race-free for K > 1), then run D9 into real outputs
+				XFLOAT *tmp_p = nullptr, *tmp_aa = nullptr, *tmp_xa = nullptr;
+				XFLOAT *ref_p = nullptr, *ref_aa = nullptr, *ref_xa = nullptr;
+				const size_t nbytes = (size_t)image_size * sizeof(XFLOAT);
+				const bool alloc_ok =
+					(cudaMalloc(&tmp_p, nbytes) == cudaSuccess) &&
+					(cudaMalloc(&ref_p, nbytes) == cudaSuccess) &&
+					(!do_scale || (cudaMalloc(&tmp_aa, nbytes) == cudaSuccess && cudaMalloc(&tmp_xa, nbytes) == cudaSuccess &&
+					               cudaMalloc(&ref_aa, nbytes) == cudaSuccess && cudaMalloc(&ref_xa, nbytes) == cudaSuccess));
+				if (alloc_ok)
+				{
+					cudaMemsetAsync(tmp_p, 0, nbytes, stream);
+					cudaMemsetAsync(ref_p, 0, nbytes, stream);
+					if (do_scale)
+					{
+						cudaMemsetAsync(tmp_aa, 0, nbytes, stream);
+						cudaMemsetAsync(tmp_xa, 0, nbytes, stream);
+						cudaMemsetAsync(ref_aa, 0, nbytes, stream);
+						cudaMemsetAsync(ref_xa, 0, nbytes, stream);
+					}
+					if (do_scale)
+						d9z::cuda_kernel_wavg_ref3D_z<REFCTF, true><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+							g_eulers, projector, (unsigned)image_size, orientation_num,
+							g_img_real, g_img_imag, g_weights, g_ctfs,
+							tmp_p, tmp_aa, tmp_xa, weight_norm, significant_weight, part_scale,
+							zc.dev, act, n_slots);
+					else
+						d9z::cuda_kernel_wavg_ref3D_z<REFCTF, false><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+							g_eulers, projector, (unsigned)image_size, orientation_num,
+							g_img_real, g_img_imag, g_weights, g_ctfs,
+							tmp_p, nullptr, nullptr, weight_norm, significant_weight, part_scale,
+							zc.dev, act, n_slots);
+
+					dim3 ref_grid((n_slots + WAVG_TILED_BLOCK_SIZE - 1) / WAVG_TILED_BLOCK_SIZE, (unsigned)orientation_num);
+					if (orientation_num <= ACC_TILED_MAX_ORIENTATIONS && translation_num <= ACC_TILED_MAX_TRANSLATIONS)
+						cuda_kernel_wavg_tiled<REFCTF,REF3D,WAVG_TILED_BLOCK_SIZE><<<ref_grid,WAVG_TILED_BLOCK_SIZE,3*translation_num*sizeof(XFLOAT),stream>>>(
+							g_eulers, projector, (unsigned)image_size, g_img_real, g_img_imag, g_trans_x, g_trans_y, g_weights, g_ctfs,
+							ref_p, ref_aa, ref_xa, translation_num, weight_norm, significant_weight, part_scale,
+							nullptr, nullptr, act, n_slots);
+					else
+						cuda_kernel_wavg<REFCTF,REF3D,DATA3D,block_sz><<<(unsigned)orientation_num,block_sz,0,stream>>>(
+							g_eulers, projector, image_size, orientation_num, g_img_real, g_img_imag,
+							g_trans_x, g_trans_y, g_trans_z, g_weights, g_ctfs,
+							ref_p, ref_aa, ref_xa, translation_num, weight_norm, significant_weight, part_scale);
+
+					std::vector<XFLOAT> got_p(image_size, 0), exp_p(image_size, 0);
+					std::vector<XFLOAT> got_aa, exp_aa, got_xa, exp_xa;
+					cudaMemcpyAsync(got_p.data(), tmp_p, nbytes, cudaMemcpyDeviceToHost, stream);
+					cudaMemcpyAsync(exp_p.data(), ref_p, nbytes, cudaMemcpyDeviceToHost, stream);
+					if (do_scale)
+					{
+						got_aa.resize(image_size, 0); exp_aa.resize(image_size, 0);
+						got_xa.resize(image_size, 0); exp_xa.resize(image_size, 0);
+						cudaMemcpyAsync(got_aa.data(), tmp_aa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(exp_aa.data(), ref_aa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(got_xa.data(), tmp_xa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(exp_xa.data(), ref_xa, nbytes, cudaMemcpyDeviceToHost, stream);
+					}
+					cudaStreamSynchronize(stream);
+
+					auto checkVec = [&](const std::vector<XFLOAT> &g, const std::vector<XFLOAT> &e, const char *tag) {
+						double err2 = 0.0, ref2 = 0.0;
+						for (unsigned long k = 0; k < image_size; k++)
+						{
+							const double rv = (double)e[k];
+							const double dv = (double)g[k] - rv;
+							err2 += dv * dv;
+							ref2 += rv * rv;
+						}
+						if (ref2 > 1e-12 && std::sqrt(err2 / ref2) > 5e-4)
+							REPORT_ERROR(std::string("RELION_D9_SUMS_Z=2 wavg self-check mismatch on ") + tag);
+					};
+					checkVec(got_p, exp_p, "wdiff2s_parts");
+					if (do_scale)
+					{
+						checkVec(got_aa, exp_aa, "wdiff2s_AA");
+						checkVec(got_xa, exp_xa, "wdiff2s_XA");
+					}
+
+					// Now apply D9 kernel to the real output buffers
+					if (do_scale)
+						d9z::cuda_kernel_wavg_ref3D_z<REFCTF, true><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+							g_eulers, projector, (unsigned)image_size, orientation_num,
+							g_img_real, g_img_imag, g_weights, g_ctfs,
+							g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, weight_norm, significant_weight, part_scale,
+							zc.dev, act, n_slots);
+					else
+						d9z::cuda_kernel_wavg_ref3D_z<REFCTF, false><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+							g_eulers, projector, (unsigned)image_size, orientation_num,
+							g_img_real, g_img_imag, g_weights, g_ctfs,
+							g_wdiff2s_parts, nullptr, nullptr, weight_norm, significant_weight, part_scale,
+							zc.dev, act, n_slots);
+				}
+				else
+				{
+					cudaGetLastError();
+				}
+				if (tmp_p) cudaFree(tmp_p);
+				if (tmp_aa) cudaFree(tmp_aa);
+				if (tmp_xa) cudaFree(tmp_xa);
+				if (ref_p) cudaFree(ref_p);
+				if (ref_aa) cudaFree(ref_aa);
+				if (ref_xa) cudaFree(ref_xa);
+				if (alloc_ok)
+					return;
+			}
+			else
+			{
+				if (do_scale)
+					d9z::cuda_kernel_wavg_ref3D_z<REFCTF, true><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+						g_eulers, projector, (unsigned)image_size, orientation_num,
+						g_img_real, g_img_imag, g_weights, g_ctfs,
+						g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, weight_norm, significant_weight, part_scale,
+						zc.dev, act, n_slots);
+				else
+					d9z::cuda_kernel_wavg_ref3D_z<REFCTF, false><<<zgrid, d9z::kBlockThreads, 0, stream>>>(
+						g_eulers, projector, (unsigned)image_size, orientation_num,
+						g_img_real, g_img_imag, g_weights, g_ctfs,
+						g_wdiff2s_parts, nullptr, nullptr, weight_norm, significant_weight, part_scale,
+						zc.dev, act, n_slots);
+				return;
+			}
+		}
+	}
+	if (!DATA3D && !accUseOrigWavgKernel() &&
+		orientation_num <= ACC_TILED_MAX_ORIENTATIONS && translation_num <= ACC_TILED_MAX_TRANSLATIONS)
+	{
+		if (orientation_num == 0)
+			return;
+		if (act != nullptr && (n_act == 0 || n_act >= image_size))
+			act = nullptr;
+		const unsigned n_slots = act ? n_act : (unsigned)image_size;
+		dim3 grid((n_slots + WAVG_TILED_BLOCK_SIZE - 1) / WAVG_TILED_BLOCK_SIZE, (unsigned)orientation_num);
+		const i86tab::Ctx &tc = i86tab::ctx();
+		if (tc.wavg != nullptr && i86tab::wavgTabFits(translation_num) && tc.T == translation_num &&
+			tc.np == image_size && tc.src_wavg == g_img_real && tc.trans_x == g_trans_x &&
+			projector.imgX == tc.wavg_imgX && projector.imgY == tc.wavg_imgY && projector.maxR == tc.wavg_maxR)
+		{
+			const bool tabchk = (tc.chk != nullptr);
+			const int wg = (orientation_num > 1) ? i86wg::fitGroup(i86wg::groupSize(), translation_num, tabchk) : 1;
+			if (wg > 1)
+			{
+				const dim3 ggrid(grid.x, (unsigned)((orientation_num + (unsigned long)wg - 1) / (unsigned long)wg));
+				const size_t gsm = i86wg::smemBytes(wg, translation_num, tabchk);
+#define I86WG_LAUNCH(WGV, TABV, CHK) \
+				cuda_kernel_wavg_tiled_grp<REFCTF,REF3D,WAVG_TILED_BLOCK_SIZE,WGV,TABV><<<ggrid,WAVG_TILED_BLOCK_SIZE,gsm,stream>>>( \
+					g_eulers, projector, (unsigned)image_size, g_img_real, g_img_imag, g_trans_x, g_trans_y, g_weights, g_ctfs, \
+					g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, translation_num, orientation_num, weight_norm, \
+					significant_weight, part_scale, tc.wavg, CHK, act, n_slots)
+				if (tabchk)
+				{
+					if (wg == 8)      I86WG_LAUNCH(8, 2, tc.chk);
+					else if (wg == 4) I86WG_LAUNCH(4, 2, tc.chk);
+					else              I86WG_LAUNCH(2, 2, tc.chk);
+				}
+				else
+				{
+					if (wg == 8)      I86WG_LAUNCH(8, 1, nullptr);
+					else if (wg == 4) I86WG_LAUNCH(4, 1, nullptr);
+					else              I86WG_LAUNCH(2, 1, nullptr);
+				}
+#undef I86WG_LAUNCH
+				return;
+			}
+			if (tabchk)
+				cuda_kernel_wavg_tiled<REFCTF,REF3D,WAVG_TILED_BLOCK_SIZE,2><<<grid,WAVG_TILED_BLOCK_SIZE,4*translation_num*sizeof(XFLOAT),stream>>>(
+					g_eulers, projector, (unsigned)image_size, g_img_real, g_img_imag, g_trans_x, g_trans_y, g_weights, g_ctfs,
+					g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, translation_num, weight_norm, significant_weight, part_scale,
+					tc.wavg, tc.chk, act, n_slots);
+			else
+				cuda_kernel_wavg_tiled<REFCTF,REF3D,WAVG_TILED_BLOCK_SIZE,1><<<grid,WAVG_TILED_BLOCK_SIZE,4*translation_num*sizeof(XFLOAT),stream>>>(
+					g_eulers, projector, (unsigned)image_size, g_img_real, g_img_imag, g_trans_x, g_trans_y, g_weights, g_ctfs,
+					g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, translation_num, weight_norm, significant_weight, part_scale,
+					tc.wavg, nullptr, act, n_slots);
+			return;
+		}
+		cuda_kernel_wavg_tiled<REFCTF,REF3D,WAVG_TILED_BLOCK_SIZE><<<grid,WAVG_TILED_BLOCK_SIZE,3*translation_num*sizeof(XFLOAT),stream>>>(
+			g_eulers, projector, (unsigned)image_size, g_img_real, g_img_imag, g_trans_x, g_trans_y, g_weights, g_ctfs,
+			g_wdiff2s_parts, g_wdiff2s_AA, g_wdiff2s_XA, translation_num, weight_norm, significant_weight, part_scale,
+			nullptr, nullptr, act, n_slots);
+		return;
+	}
+#endif /* !ACC_DOUBLE_PRECISION */
 //We only want as many blocks as there are chunks of orientations to be treated
 	//within the same block (this is done to reduce memory loads in the kernel).
 	dim3 block_dim = orientation_num;//ceil((float)orientation_num/(float)REF_GROUP_SIZE);
 
-	cuda_kernel_wavg<REFCTF,REF3D,DATA3D,block_sz><<<block_dim,block_sz,(3*block_sz+9)*sizeof(XFLOAT),stream>>>(
+	cuda_kernel_wavg<REFCTF,REF3D,DATA3D,block_sz><<<block_dim,block_sz,0,stream>>>(
 		g_eulers,
 		projector,
 		image_size,
@@ -1553,11 +1763,12 @@ void kernel_weights_exponent_coarse(
 		unsigned long nr_coarse_orient,
 		unsigned long  nr_coarse_trans)
 {
-	long int block_num = ceilf( ((double)nr_coarse_orient*nr_coarse_trans*num_classes) / (double)SUMW_BLOCK_SIZE );
-
 #ifdef _CUDA_ENABLED
+	const size_t total_elems = (size_t)nr_coarse_orient * (size_t)nr_coarse_trans * (size_t)num_classes;
+	const size_t block_num = (total_elems + ELEMENTWISE_BLOCK_SIZE - 1) / ELEMENTWISE_BLOCK_SIZE;
+	if (block_num > 0)
 	cuda_kernel_weights_exponent_coarse<T>
-	<<<block_num,SUMW_BLOCK_SIZE,0,g_Mweight.getStream()>>>(
+	<<<block_num,ELEMENTWISE_BLOCK_SIZE,0,g_Mweight.getStream()>>>(
 			~g_pdf_orientation,
 			~g_pdf_orientation_zeros,
 			~g_pdf_offset,
@@ -1566,8 +1777,9 @@ void kernel_weights_exponent_coarse(
 			g_min_diff2,
 			nr_coarse_orient,
 			nr_coarse_trans,
-			nr_coarse_orient*nr_coarse_trans*num_classes);
+			total_elems);
 #elif _HIP_ENABLED
+	long int block_num = ceilf( ((double)nr_coarse_orient*nr_coarse_trans*num_classes) / (double)SUMW_BLOCK_SIZE );
 	hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_kernel_weights_exponent_coarse<T>), dim3(block_num), dim3(SUMW_BLOCK_SIZE), 0, g_Mweight.getStream(),
 			~g_pdf_orientation,
 			~g_pdf_orientation_zeros,

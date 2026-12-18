@@ -403,25 +403,55 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 
 	if (!MDMainHeader.isEmpty())
 	{
-		if (MDMainHeader.getValue(EMDL_IMAGE_STATS_MIN, aux))
-			header->amin = (float)aux;
-		else
-			header->amin = (float)data.computeMin();
+		RFLOAT hdr_min = 0., hdr_max = 0., hdr_avg = 0., hdr_std = 0.;
+		const bool has_min = MDMainHeader.getValue(EMDL_IMAGE_STATS_MIN, hdr_min);
+		const bool has_max = MDMainHeader.getValue(EMDL_IMAGE_STATS_MAX, hdr_max);
+		const bool has_avg = MDMainHeader.getValue(EMDL_IMAGE_STATS_AVG, hdr_avg);
+		const bool has_std = MDMainHeader.getValue(EMDL_IMAGE_STATS_STDDEV, hdr_std);
 
-		if (MDMainHeader.getValue(EMDL_IMAGE_STATS_MAX, aux))
-			header->amax = (float)aux;
-		else
-			header->amax = (float)data.computeMax();
+		if (!has_min || !has_max || !has_avg || !has_std)
+		{
+			const size_t n_tot = (size_t)NZYXSIZE(data);
+			if (n_tot > 0)
+			{
+				const T *arr = MULTIDIM_ARRAY(data);
+				double s_min = (double)arr[0];
+				double s_max = (double)arr[0];
+				double s_sum = 0.0;
+				double s_sum2 = 0.0;
+				const bool use_omp_stats = (n_tot >= 262144)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) reduction(min:s_min) reduction(max:s_max) reduction(+:s_sum,s_sum2) if(use_omp_stats)
+				for (size_t i = 0; i < n_tot; i++)
+				{
+					const double v = (double)arr[i];
+					if (v < s_min) s_min = v;
+					if (v > s_max) s_max = v;
+					s_sum += v;
+					s_sum2 += v * v;
+				}
+				const double avg_val = s_sum / (double)n_tot;
+				double std_val = 0.0;
+				if (n_tot > 1)
+				{
+					double var = s_sum2 / (double)n_tot - avg_val * avg_val;
+					if (n_tot == 2) var *= 2.0; // match MultidimArray::computeStddev integer division n/(n-1)
+					std_val = (var > 0.0) ? sqrt(var) : 0.0;
+				}
+				if (!has_min) hdr_min = (RFLOAT)s_min;
+				if (!has_max) hdr_max = (RFLOAT)s_max;
+				if (!has_avg) hdr_avg = (RFLOAT)avg_val;
+				if (!has_std) hdr_std = (RFLOAT)std_val;
+			}
+		}
 
-		if (MDMainHeader.getValue(EMDL_IMAGE_STATS_AVG, aux))
-			header->amean = (float)aux;
-		else
-			header->amean = (float)data.computeAvg();
-
-		if (MDMainHeader.getValue(EMDL_IMAGE_STATS_STDDEV, aux))
-			header->arms = (float)aux;
-		else
-			header->arms = (float)data.computeStddev();
+		header->amin  = (float)hdr_min;
+		header->amax  = (float)hdr_max;
+		header->amean = (float)hdr_avg;
+		header->arms  = (float)hdr_std;
 
 		//if(MDMainHeader.getValue(EMDL_ORIENT_ORIGIN_X, aux))
 		//	SAFESET(header->nxStart,(int)(aux-0.5));
@@ -460,10 +490,11 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 
 	char label[MRC_LABEL_LEN] = "Relion ";
 	time_t rawtime;
+	struct tm tm_buf;
 	struct tm * timeinfo;
 
 	time(&rawtime);
-	timeinfo = localtime(&rawtime);
+	timeinfo = localtime_r(&rawtime, &tm_buf);
 
 #ifdef PACKAGE_VERSION
 	strcat(label,PACKAGE_VERSION);
@@ -509,36 +540,54 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 		fwrite(header, MRCSIZE, 1, fimg);
 	freeMemory(header, sizeof(MRChead));
 
-	//write only once, ignore select_img
-	char* fdata = (char*)askMemory(datasize);
-	//think about writing in several chunks
+	// Stream conversion + fwrite in <= 16 MiB stripes to avoid 2+ GiB transient allocations on padded 3D arrays
+	const size_t elem_bytes = gettypesize(output_type);
+	const size_t stripe_elems = (elem_bytes > 0)
+		? std::min<size_t>(datasize_n, std::max<size_t>(1, (16ULL << 20) / elem_bytes))
+		: datasize_n;
+	const size_t stripe_bytes = stripe_elems * elem_bytes;
+	char* fdata = (stripe_bytes > 0) ? (char*)askMemory(stripe_bytes) : NULL;
+
+	auto writeStriped = [&](const T *src_base)
+	{
+		size_t done = 0;
+		while (done < datasize_n)
+		{
+			const size_t chunk = std::min<size_t>(stripe_elems, datasize_n - done);
+			castPage2Datatype(const_cast<T *>(src_base + done), fdata, output_type, chunk);
+			fwrite(fdata, chunk * elem_bytes, 1, fimg);
+			done += chunk;
+		}
+	};
 
 	if ( NSIZE(data) == 1 && mode==WRITE_OVERWRITE)
 	{
-		castPage2Datatype(MULTIDIM_ARRAY(data), fdata, output_type, datasize_n);
-		fwrite(fdata, datasize, 1, fimg);
+		writeStriped(MULTIDIM_ARRAY(data));
 	}
 	else
 	{
 		if (mode == WRITE_APPEND)
-			fseek(fimg, 0, SEEK_END);
+			fseeko(fimg, 0, SEEK_END);
 		else if (mode == WRITE_REPLACE)
 		{
-			fseek(fimg, offset + datasize * img_select, SEEK_SET);
+			fseeko(fimg, (off_t)offset + (off_t)datasize * (off_t)img_select, SEEK_SET);
 		}
 
 		for (size_t i = imgStart; i < imgEnd; i++)
 		{
-			castPage2Datatype(MULTIDIM_ARRAY(data) + i * datasize_n, fdata, output_type, datasize_n);
-			fwrite(fdata, datasize, 1, fimg);
+			writeStriped(MULTIDIM_ARRAY(data) + i * datasize_n);
 		}
 	}
+
+	// Flush stdio buffer BEFORE releasing fcntl write lock
+	fflush(fimg);
 
 	// Unlock the file
 	fl.l_type = F_UNLCK;
 	fcntl(fileno(fimg), F_SETLK, &fl); /* unlocked */
 
-	freeMemory(fdata, datasize);
+	if (fdata != NULL)
+		freeMemory(fdata, stripe_bytes);
 
 	return(0);
 }

@@ -21,17 +21,55 @@
 #ifndef CTFFIND_RUNNER_H_
 #define CTFFIND_RUNNER_H_
 
-#include  <glob.h>
-#include  <vector>
-#include  <string>
-#include  <stdlib.h>
-#include  <unistd.h>
-#include  <stdio.h>
+#include <glob.h>
+#include <vector>
+#include <string>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <semaphore.h>
 #include <src/metadata_table.h>
 #include <src/image.h>
 #include <src/time.h>
 #include <src/jaz/single_particle/obs_model.h>
 #include "src/jaz/tomography/tomogram_set.h"
+
+struct OpticsCtfParams
+{
+	RFLOAT Cs;
+	RFLOAT Voltage;
+	RFLOAT AmplitudeContrast;
+	RFLOAT angpix;
+};
+
+// Trivially copyable parsed CTF result struct (safe for MPI_Gatherv across ranks)
+struct CtffindMicrographResult
+{
+	long int orig_index;
+	int      valid;
+	int      has_tilt;
+	int      has_thickness;
+	double   defU;
+	double   defV;
+	double   defAng;
+	double   CC;
+	double   HT;
+	double   CS;
+	double   AmpCnst;
+	double   XMAG;
+	double   DStep;
+	double   maxres;
+	double   valscore;
+	double   phaseshift;
+	double   icering;
+	double   icepowerfrac;
+	double   icekurtosis;
+	double   tilt_axis;
+	double   tilt_angle;
+	double   ice_thickness;
+};
+
+struct CtffindBatchWorker;
 
 class CtffindRunner
 {
@@ -55,23 +93,27 @@ public:
 	// Optics groups for all micrographs
 	std::vector<int> optics_group_micrographs, optics_group_micrographs_all;
 
+	// Map from index in fn_micrographs -> index in fn_micrographs_all
+	std::vector<long int> mic_to_all_idx;
+
 	// Information about the optics groups
 	ObservationModel obsModel;
 
-    // Tilt movie index for each micrograph in a tilt serie (needed for converting back to tomographyExperiment)
-    std::vector<RFLOAT> pre_exposure_micrographs, nominal_defocus_micrographs;
+	// Tilt movie index for each micrograph in a tilt serie (needed for converting back to tomographyExperiment)
+	std::vector<RFLOAT> pre_exposure_micrographs, nominal_defocus_micrographs;
+	std::vector<RFLOAT> pre_exposure_micrographs_all, nominal_defocus_micrographs_all;
 
-    // Is this a tomography experiment?
-    bool is_tomo;
+	// Is this a tomography experiment?
+	bool is_tomo;
 
-    // Information about tomography experiment
-    TomogramSet tomogramSet;
+	// Information about tomography experiment
+	TomogramSet tomogramSet;
 
-    // Use this search range (in A) around the nominal defocus value
-    RFLOAT localsearch_nominal_defocus_range;
+	// Use this search range (in A) around the nominal defocus value
+	RFLOAT localsearch_nominal_defocus_range;
 
-    // Exponential factor to decrease maxres per unit dose
-    RFLOAT bfactor_dose;
+	// Exponential factor to decrease maxres per unit dose
+	RFLOAT bfactor_dose;
 
 	// Dimension of squared area of the micrograph to use for CTF estimation
 	int ctf_win;
@@ -79,16 +121,23 @@ public:
 	// CTFFIND executable and shell
 	FileName fn_ctffind_exe, fn_shell;
 
-	// Is this ctffind4?
+	// Is this ctffind4 / ctffind5?
 	bool is_ctffind4;
+	bool is_ctffind5;
 
-	// Number of OMP threads for CTFFIND4
+	// Auto-detected CTFFIND version (major.minor.patch) & persistent batch-stdin support
+	int  ctffind_ver_major;
+	int  ctffind_ver_minor;
+	int  ctffind_ver_patch;
+	bool supports_batch_stdin;
+
+	// Number of threads (--j)
 	int nr_threads;
 
 	// Use pre-calculated power spectra
 	bool use_given_ps;
 
-    // Calculate extra ice statistics when using pre-calculated power spectra
+	// Calculate extra ice statistics when using pre-calculated power spectra
 	bool do_extra_ice;
 
 	// Calculate Thon rings from movies?
@@ -139,8 +188,8 @@ public:
 
 	RFLOAT angpix;
 
-    // Resolution band for Rafa's ice ring statistics
-    RFLOAT ice_min, ice_max;
+	// Resolution band for Rafa's ice ring statistics
+	RFLOAT ice_min, ice_max;
 
 	// Flag to only join results into a star file
 	bool do_only_join_results;
@@ -148,21 +197,40 @@ public:
 	// Micrograph size (for Gctf check that all are equal size)
 	int xdim, ydim;
 
-	// Current working directory to make absolute-path symlinks
+	// Current working directory to make absolute-path symlinks (legacy CTFFIND 3)
 	std::string currdir;
 
-	// Disable "Slower, more exhaustive search?" in CTFFIND 4.1.5-
+	// Disable "Slower, more exhaustive search?" in CTFFIND 4.1.5+
 	bool do_fast_search;
 
-    // As of CTFFINF-4.1.15 one can search for the tilt angle and axis too. This will be written to the logfile, but for now relion doesn't do anything with it.
-    bool do_tilt_search;
+	// CTFFIND 4.1.15+ / 5.0+ sample tilt search
+	bool do_tilt_search;
+
+	// CTFFIND 5.0+ ice thickness estimation (Thon-ring nodes)
+	bool   do_thickness;
+	bool   thickness_1d;
+	bool   thickness_2d;
+	RFLOAT thickness_res_min;
+	RFLOAT thickness_res_max;
+	bool   thickness_rounded_square;
+	bool   thickness_downweight;
 
 	// Which GPU devices to use?
 	std::string gpu_ids;
 	std::vector < std::vector < std::string > > allThreadIDs;
 	int devCount;
 
+	// In-memory results populated during run() / MPI_Gatherv to skip redundant NAS re-reads in joinCtffindResults()
+	std::vector<CtffindMicrographResult> in_memory_results;
+
+	// Per-process staging directory (/dev/shm/rctffind_<uid>_<pid> or /tmp fallback)
+	std::string stage_dir;
+	bool        stage_on_shm;
+
 public:
+	CtffindRunner();
+	virtual ~CtffindRunner();
+
 	// Read command line arguments
 	void read(int argc, char **argv, int rank = 0);
 
@@ -170,34 +238,75 @@ public:
 	void usage();
 
 	// Initialise some stuff after reading
-	void initialise(bool is_leader = true);
+	virtual void initialise(bool is_leader = true);
 
 	// Execute all CTFFIND jobs to get CTF parameters
-	void run();
+	virtual void run();
 
 	// Harvest all CTFFIND results into a single STAR file
 	void joinCtffindResults();
 
-	void getMySearchParameters(long int imic, RFLOAT &def_min, RFLOAT &def_max, RFLOAT &maxres);
+	void getMySearchParameters(long int imic, RFLOAT &def_min, RFLOAT &def_max, RFLOAT &maxres) const;
 
-    // Execute CTFFIND for a single micrograph
+	// Version/capability detection and validation helpers
+	void resolveCtffindExecutable();
+	void probeCtffindExecutable();
+	void validateCtffindOptions();
+	bool ctffindHasTiltPrompt() const;
+	bool ctffindHasThicknessPrompt() const;
+	std::vector<OpticsCtfParams> extractOpticsParams() const;
+
+	// Staging directory lifecycle & NAS IO throttling helpers
+	static int getCtffindIoThreads();
+	void initStageDir();
+	void cleanupStageDir();
+
+	// Persistent --batch-stdin worker lifecycle (must be spawned sequentially BEFORE OpenMP regions)
+	CtffindBatchWorker* spawnBatchWorker(int inner_threads) const;
+	void destroyBatchWorker(CtffindBatchWorker *worker) const;
+
+	// Execute CTFFIND for a single micrograph
 	void executeCtffind3(long int imic);
 
-	// Execute CTFFIND4.1+ for a single micrograph
+	// Execute CTFFIND 4.1+/5.0+ for a single micrograph (thread-safe overload with immutable optics + optional batch worker + IO semaphore)
 	void executeCtffind4(long int imic);
+	bool executeCtffind4(long int imic,
+	                     const OpticsCtfParams &opt,
+	                     int worker_slot,
+	                     int inner_threads,
+	                     CtffindBatchWorker *&batch_worker,
+	                     sem_t *io_sem,
+	                     CtffindMicrographResult *result_out = NULL);
 
-	// Get micrograph metadata
+	// Parse a CTFFIND 4.1+/5.0+ summary .txt + _avrot.txt directly (used both for /dev/shm parse and disk fallback)
+	bool parseCtffind4Files(const FileName &fn_txt,
+	                        const FileName &fn_avrot,
+	                        const FileName &fn_ps_orig,
+	                        RFLOAT opt_angpix,
+	                        CtffindMicrographResult &res,
+	                        bool do_warn = true) const;
+
+	// Get micrograph metadata (backward-compatible signatures + struct overload)
 	bool getCtffindResults(FileName fn_mic, RFLOAT &defU, RFLOAT &defV, RFLOAT &defAng, RFLOAT &CC,
 			RFLOAT &HT, RFLOAT &CS, RFLOAT &AmpCnst, RFLOAT &XMAG, RFLOAT &DStep,
 			RFLOAT &maxres, RFLOAT &valscore, RFLOAT &phaseshift, RFLOAT &icering, RFLOAT &icepowerfrac, RFLOAT &icekurtosis, bool do_warn = true);
+	bool getCtffindResults(FileName fn_microot, const FileName &fn_mic_ctf_orig, RFLOAT opt_angpix, CtffindMicrographResult &res, bool do_warn = true);
 	bool getCtffind3Results(FileName fn_mic, RFLOAT &defU, RFLOAT &defV, RFLOAT &defAng, RFLOAT &CC,
 			RFLOAT &HT, RFLOAT &CS, RFLOAT &AmpCnst, RFLOAT &XMAG, RFLOAT &DStep,
 			RFLOAT &maxres, RFLOAT &phaseshift, RFLOAT &valscore, bool do_warn = true);
 	bool getCtffind4Results(FileName fn_mic, RFLOAT &defU, RFLOAT &defV, RFLOAT &defAng, RFLOAT &CC,
 			RFLOAT &HT, RFLOAT &CS, RFLOAT &AmpCnst, RFLOAT &XMAG, RFLOAT &DStep,
 			RFLOAT &maxres, RFLOAT &phaseshift, RFLOAT &icering, RFLOAT &icepowerfrac, RFLOAT &icekurtosis, bool do_warn = true);
+	bool getCtffind4Results(FileName fn_microot, const FileName &fn_mic_ctf_orig, RFLOAT opt_angpix, CtffindMicrographResult &res, bool do_warn = true);
+
+protected:
+	// Shared STAR input loader used by both CtffindRunner::initialise and CtffindRunnerMpi::initialise
+	void loadInputMicrographs(std::vector<FileName> &fn_mic_given_all,
+	                          std::vector<FileName> &fn_mic_ctf_given_all,
+	                          std::vector<int> &optics_group_given_all,
+	                          std::vector<RFLOAT> &pre_exp_given_all,
+	                          std::vector<RFLOAT> &nom_def_given_all);
+	void createOutputDirectoriesAndLegacySymlinks();
 };
-
-
 
 #endif /* CTFFIND_RUNNER_H_ */

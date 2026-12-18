@@ -3,20 +3,18 @@
 
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/cuda_mem_utils.h"
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cufft.h>
 
-#ifdef DEBUG_CUDA
 #define HANDLE_CUFFT_ERROR( err ) (CufftHandleError( err, __FILE__, __LINE__ ))
-#else
-#define HANDLE_CUFFT_ERROR( err ) (err) //Do nothing
-#endif
 static void CufftHandleError( cufftResult err, const char *file, int line )
 {
     if (err != CUFFT_SUCCESS)
     {
-        fprintf(stderr, "Cufft error in file '%s' in line %i : %s.\n",
-                __FILE__, __LINE__, "error" );
+        fprintf(stderr, "Cufft error in file '%s' in line %i : error-code %d.\n",
+                file, line, (int)err );
+        fflush(stderr);
 #ifdef DEBUG_CUDA
 		raise(SIGSEGV);
 #else
@@ -108,7 +106,7 @@ public:
 		return res;
 	}
 
-	void setSize(size_t x, size_t y, size_t z, int batch = 1, int setDirection = 0)
+	void setSize(size_t x, size_t y, size_t z, int batch = 1, int setDirection = 0, bool allocHost = true, size_t maxVramBytes = 0)
 	{
 
 		/* Optional direction input restricts transformer to
@@ -138,12 +136,11 @@ public:
 			CRITICAL(ERRCUFFTDIR);
 		}
 
-		direction = setDirection;
-
-		if (x == xSize && y == ySize && z == zSize && batch == reqN && planSet)
+		if (x == xSize && y == ySize && z == zSize && batch == reqN && setDirection == direction && planSet)
 			return;
 
 		clear();
+		direction = setDirection;
 
 		batchSize.resize(1);
 		batchSize[0] = batch;
@@ -186,12 +183,10 @@ public:
 
 		size_t needed, avail, total;
 		needed = estimate(batchSize[0]);
-		DEBUG_HANDLE_ERROR(cudaMemGetInfo( &avail, &total ));
-
-//		std::cout << std::endl << "needed = ";
-//		printf("%15zu\n", needed);
-//		std::cout << "avail  = ";
-//		printf("%15zu\n", avail);
+		HANDLE_ERROR(cudaMemGetInfo( &avail, &total ));
+		size_t budget = avail;
+		if (maxVramBytes > 0 && maxVramBytes < budget)
+			budget = maxVramBytes;
 
 		// Check if there is enough memory
 		//
@@ -199,39 +194,33 @@ public:
 		//
 		// If there isn't, find how many there ARE space for and loop through them in batches.
 
-		if(needed>avail)
+		if (needed > budget)
 		{
-			batchIters = 2;
-			batchSpace = CEIL((double) batch / (double)batchIters);
-			needed = estimate(batchSpace);
-
-			while(needed>avail && batchSpace>1)
+			batchSpace = batch;
+			while (batchSpace > 1 && needed > budget)
 			{
-				batchIters++;
-				batchSpace = CEIL((double) batch / (double)batchIters);
+				int next_bs = (int)((double)batchSpace * 0.9);
+				batchSpace = (next_bs < batchSpace) ? std::max(1, next_bs) : (batchSpace - 1);
 				needed = estimate(batchSpace);
 			}
 
-			if(batchIters>1)
+			// Add safety headroom when multi-batching
+			if (batchSpace > 1 && batchSpace < batch)
 			{
-				batchIters = (int)((float)batchIters*1.1 + 1);
-				batchSpace = CEIL((double) batch / (double)batchIters);
-				needed = estimate(batchSpace);
+				int shrunk = std::max(1, (int)((double)batchSpace * 0.9));
+				if (shrunk < batchSpace)
+				{
+					batchSpace = shrunk;
+					needed = estimate(batchSpace);
+				}
 			}
 
-			batchSize.assign(batchIters,batchSpace); // specify batchIters of batches, each with batchSpace orientations
-			batchSize[batchIters-1] = batchSpace - (batchSpace*batchIters - batch); // set last to care for remainder.
+			batchIters = (batch + batchSpace - 1) / batchSpace;
+			batchSize.assign(batchIters, batchSpace);
+			batchSize[batchIters - 1] = batch - batchSpace * (batchIters - 1); // provably in [1, batchSpace]
 
-			if(needed>avail)
+			if (needed > avail)
 				CRITICAL(ERRFFTMEMLIM);
-
-//			std::cerr << std::endl << "NOTE: Having to use " << batchIters << " batches of orientations ";
-//			std::cerr << "to achieve the total requested " << batch << " orientations" << std::endl;
-//			std::cerr << "( this could affect performance, consider using " << std::endl;
-//			std::cerr << "\t higher --ang" << std::endl;
-//			std::cerr << "\t harder --shrink" << std::endl;
-//			std::cerr << "\t higher --lopass with --shrink 0" << std::endl;
-
 		}
 		else
 		{
@@ -239,13 +228,15 @@ public:
 			batchSpace = batch;
 		}
 
-		reals.setSize(idist*batchSize[0]);
+		reals.setSize((size_t)idist * (size_t)batchSize[0]);
 		reals.deviceAlloc();
-		reals.hostAlloc();
+		if (allocHost)
+			reals.hostAlloc();
 
-		fouriers.setSize(odist*batchSize[0]);
+		fouriers.setSize((size_t)odist * (size_t)batchSize[0]);
 		fouriers.deviceAlloc();
-		fouriers.hostAlloc();
+		if (allocHost)
+			fouriers.hostAlloc();
 
 //		DEBUG_HANDLE_ERROR(cudaMemGetInfo( &avail, &total ));
 //		needed = estimate(batchSize[0], fudge);

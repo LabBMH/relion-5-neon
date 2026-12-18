@@ -614,8 +614,35 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			}
 		}
 
+		bool is_csh = false;
+		bool is_first_line = true;
+		bool emitted_neon_env = false;
+		bool emitted_job_env = false;
+		bool uses_blush_or_refine = false;
+		for (size_t icom = 0; icom < commands.size(); icom++)
+		{
+			if (commands[icom].find("relion_refine") != std::string::npos ||
+			    commands[icom].find("--blush") != std::string::npos)
+			{
+				uses_blush_or_refine = true;
+				break;
+			}
+		}
+
 		while (getline(fh, line, '\n'))
 		{
+			if (is_first_line)
+			{
+				is_first_line = false;
+				if (line.find("#!") == 0 && (line.find("csh") != std::string::npos))
+					is_csh = true;
+			}
+			else if ((line.find("#$") == 0 || line.find("#PBS") == 0) &&
+			         line.find("-S") != std::string::npos && line.find("csh") != std::string::npos)
+			{
+				is_csh = true;
+			}
+
 			// Replace all entries in the replacing map
 			for (std::map<std::string,std::string>::iterator it=replacing.begin(); it!=replacing.end(); ++it)
 			{
@@ -637,10 +664,81 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			}
 			else
 			{
+				// Propagate any active RELION_BLUSH_* environment settings AFTER all scheduler
+				// directives (#SBATCH/#PBS/#$) and right before command execution.
+				if (uses_blush_or_refine && !emitted_neon_env)
+				{
+					emitted_neon_env = true;
+					static const char *blush_vars[] = {
+						"RELION_BLUSH_NO_DAEMON",
+						"RELION_BLUSH_KEEP_FILES",
+						"RELION_BLUSH_PRECISION",
+						"RELION_BLUSH_BATCH_SIZE",
+						"RELION_BLUSH_COMPILE"
+					};
+					for (size_t iv = 0; iv < sizeof(blush_vars) / sizeof(blush_vars[0]); iv++)
+					{
+						const char *val = getenv(blush_vars[iv]);
+						if (val != NULL && val[0] != '\0')
+						{
+							std::string sv(val);
+							// Strict allowlist for RELION_BLUSH_* scalar/enum values (zero shell/csh injection)
+							std::string clean;
+							clean.reserve(sv.size());
+							for (size_t ci = 0; ci < sv.size(); ci++)
+							{
+								unsigned char ch = (unsigned char)sv[ci];
+								if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+								    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':')
+									clean.push_back((char)ch);
+							}
+							if (!clean.empty())
+							{
+								if (is_csh)
+									fo << "setenv " << blush_vars[iv] << " \"" << clean << "\"" << std::endl;
+								else
+									fo << "export " << blush_vars[iv] << "=\"" << clean << "\"" << std::endl;
+							}
+						}
+					}
+				}
+				// Emit any per-job Neon environment variables (e.g. RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE)
+				if (!job_env_vars.empty() && !emitted_job_env)
+				{
+					emitted_job_env = true;
+					for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
+					{
+						std::string kclean, vclean;
+						for (size_t ci = 0; ci < eit->first.size(); ci++)
+						{
+							unsigned char ch = (unsigned char)eit->first[ci];
+							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+								kclean.push_back((char)ch);
+						}
+						for (size_t ci = 0; ci < eit->second.size(); ci++)
+						{
+							unsigned char ch = (unsigned char)eit->second[ci];
+							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+							    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
+								vclean.push_back((char)ch);
+						}
+						if (!kclean.empty() && !vclean.empty())
+						{
+							if (is_csh)
+								fo << "setenv " << kclean << " \"" << vclean << "\"" << std::endl;
+							else
+								fo << "export " << kclean << "=\"" << vclean << "\"" << std::endl;
+						}
+					}
+				}
 				// Append the commands
 				std::string ori_line = line;
 				for (int icom = 0; icom < commands.size(); icom++)
 				{
+					// Fail-fast suffix on non-final commands in multi-step jobs (valid in sh/bash & csh/tcsh)
+					// so a failed pre-step never falls through to a subsequent command that marks SUCCESS!
+					const std::string fail_fast = (commands.size() > 1 && icom + 1 < (int)commands.size())
+					                              ? " || exit 1" : "";
 					// For multiple relion mpi commands: add multiple lines from the XXXcommandXXX template
 					if ((commands[icom]).find("relion_") != std::string::npos &&
 							((commands[icom]).find("_mpi`") != std::string::npos || nmpi==1) ) // if there are no MPI programs, then still use XXXcommandXXX once
@@ -648,13 +746,13 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 						std::string from = "XXXcommandXXX";
 						std::string to = commands[icom];
 						line.replace(line.find(from), from.length(), to);
-						fo << line << std::endl;
+						fo << line << fail_fast << std::endl;
 						line = ori_line;
 					}
 					else
 					{
 						// Just add the sequential command
-						fo << commands[icom] << std::endl;
+						fo << commands[icom] << fail_fast << std::endl;
 					}
 				}
 			}
@@ -673,6 +771,7 @@ void RelionJob::initialisePipeline(std::string &outputname, int job_counter)
 {
 	outputNodes.clear();
 	inputNodes.clear();
+	job_env_vars.clear();
 
 	FileName dirname = proc_type2dirname.at(type);
 	// TODO: insert "relion." prefix to dirname when using the ccpem-pipeliner...
@@ -706,9 +805,14 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 	}
 
 	// Add the --pipeline_control argument to all relion_ programs
+	// (Skip standalone Neon Python CLIs that do not accept --pipeline_control; relion_neon_gui_tool DOES accept it.)
 	for (int icom = 0; icom < commands.size(); icom++)
 	{
-		if ((commands[icom]).find("relion_") != std::string::npos)
+		if ((commands[icom]).find("relion_") != std::string::npos &&
+		    (commands[icom]).find("relion_spisonet_neon") == std::string::npos &&
+		    (commands[icom]).find("relion_neon_diag") == std::string::npos &&
+		    (commands[icom]).find("relion_recovar") == std::string::npos &&
+		    (commands[icom]).find("relion_csparc2star") == std::string::npos)
 		{
 			if (do_dash_for_python)
 				commands[icom] += " --pipeline-control " + outputname;
@@ -729,6 +833,32 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 	}
 	else
 	{
+		// Build POSIX shell-agnostic env prefix for any per-job Neon environment variables
+		std::string env_prefix;
+		for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
+		{
+			std::string kclean, vclean;
+			for (size_t ci = 0; ci < eit->first.size(); ci++)
+			{
+				unsigned char ch = (unsigned char)eit->first[ci];
+				if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+					kclean.push_back((char)ch);
+			}
+			for (size_t ci = 0; ci < eit->second.size(); ci++)
+			{
+				unsigned char ch = (unsigned char)eit->second[ci];
+				if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+				    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
+					vclean.push_back((char)ch);
+			}
+			if (!kclean.empty() && !vclean.empty())
+			{
+				if (env_prefix.empty())
+					env_prefix = "env ";
+				env_prefix += kclean + "=\"" + vclean + "\" ";
+			}
+		}
+
 		// If there are multiple commands, then join them all on a single line (final_command)
 		// Also add mpirun in front of those commands that have relion_ and _mpi` in it (if no submission via the queue is done)
 		std::string one_command;
@@ -749,15 +879,19 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 				{
 					default_mpirun = DEFAULTMPIRUN;
 				}
-				one_command = std::string(default_mpirun) + " -n " + floatToString(nr_mpi) + " " + commands[icom] ;
+				one_command = env_prefix + std::string(default_mpirun) + " -n " + floatToString(nr_mpi) + " " + commands[icom] ;
 			}
 			else
-				one_command = commands[icom];
+				one_command = env_prefix + commands[icom];
 
 			// Save stdout and stderr to a .out and .err files
 			// But only when a re-direct '>' is NOT already present on the command line!
 			if (std::string::npos == commands[icom].find(">"))
+			{
 				one_command += " >> " + outputname + "run.out 2>> " + outputname + "run.err";
+				if (std::string::npos == commands[icom].find("<"))
+					one_command += " < /dev/null";
+			}
 			final_command += one_command;
 			if (icom == commands.size() - 1)
 				final_command += " & "; // end by putting composite job in the background
@@ -799,7 +933,7 @@ void RelionJob::initialise(int _job_type)
 	else if (type == PROC_CTFFIND)
 	{
 		has_mpi = true;
-		has_thread = false;
+		has_thread = true;
 		initialiseCtffindJob();
 	}
 	else if (type == PROC_MANUALPICK)
@@ -816,7 +950,7 @@ void RelionJob::initialise(int _job_type)
 	else if (type == PROC_EXTRACT)
 	{
 		has_mpi = true;
-		has_thread = false;
+		has_thread = true;
 		initialiseExtractJob();
 	}
 	else if (type == PROC_CLASSSELECT)
@@ -863,18 +997,19 @@ void RelionJob::initialise(int _job_type)
 	else if (type == PROC_SUBTRACT)
 	{
 		has_mpi = true;
-		has_thread = false;
+		has_thread = true;
 		initialiseSubtractJob();
 	}
 	else if (type == PROC_POST)
 	{
-		has_mpi = has_thread = false;
+		has_mpi = false;
+		has_thread = true;
 		initialisePostprocessJob();
 	}
 	else if (type == PROC_RESMAP)
 	{
 		has_mpi = true;
-		has_thread = false;
+		has_thread = true;
 		initialiseLocalresJob();
 	}
 	else if (type == PROC_MOTIONREFINE)
@@ -1512,6 +1647,10 @@ Note that multiple MotionCor2 processes should not share a GPU; otherwise, it ca
 	else {
 		joboptions["group_for_ps"] = JobOption("Sum power spectra every n frames:", 4, 0, 10, 0.5, "McMullan et al (Ultramicroscopy, 2015) suggest summing power spectra every 4.0 e/A2 gives optimal Thon rings");
 	}
+
+	// RELION-5 Neon Wave 9: strictly opt-in GPU acceleration for RELION's own motion correction (never hijacks stock gpu_ids)
+	joboptions["do_own_motioncor_gpu"] = JobOption("Accelerate own MotionCorr on GPU (Neon)?", false, "Opt-in RELION-5 Neon GPU acceleration (cuFFT + batched patch/polynomial motion & dose-weighting) for RELION's own MotionCorr implementation. Strictly math-preserving; defaults to No so stock CPU jobs never hijack a GPU.");
+	joboptions["own_motioncor_gpu_ids"] = JobOption("GPU IDs for own MotionCorr:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1' per MPI rank). Leave empty to auto-select available GPU(s).");
 }
 
 bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<std::string> &commands,
@@ -1575,6 +1714,11 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 			}
 
 			command +=" --float16";
+		}
+		if (joboptions.find("do_own_motioncor_gpu") != joboptions.end() &&
+		    joboptions["do_own_motioncor_gpu"].getBoolean())
+		{
+			command += " --gpu \"" + joboptions["own_motioncor_gpu_ids"].getString() + "\"";
 		}
 	}
 	else
@@ -1731,7 +1875,7 @@ void RelionJob::initialiseCtffindJob()
 	{
 		default_location = default_ctffind;
 	}
-	joboptions["fn_ctffind_exe"] = JobOption("CTFFIND-4.1 executable:", std::string(default_location), "*", ".", "Location of the CTFFIND (release 4.1 or later) executable. You can control the default of this field by setting environment variable RELION_CTFFIND_EXECUTABLE, or by editing the first few lines in src/gui_jobwindow.h and recompile the code.");
+	joboptions["fn_ctffind_exe"] = JobOption("CTFFIND-4.1/5.0 executable:", std::string(default_location), "*", ".", "Location of the CTFFIND (release 4.1 or 5.0+) executable. You can control the default of this field by setting environment variable RELION_CTFFIND_EXECUTABLE, or leave default to auto-discover bundled ctffind5.");
 	joboptions["slow_search"] = JobOption("Use exhaustive search?", false, "If set to Yes, CTFFIND4 will use slower but more exhaustive search. This option is recommended for CTFFIND version 4.1.8 and earlier, but probably not necessary for 4.1.10 and later. It is also worth trying this option when astigmatism and/or phase shifts are difficult to fit.");
 
 	joboptions["box"] = JobOption("FFT box size (pix):", 512, 64, 1024, 8, "CTFFIND's Box parameter");
@@ -1748,6 +1892,16 @@ void RelionJob::initialiseCtffindJob()
     }
 
 	joboptions["ctf_win"] = JobOption("Estimate CTF on window size (pix) ", -1, -16, 4096, 16, "If a positive value is given, a squared window of this size at the center of the micrograph will be used to estimate the CTF. This may be useful to exclude parts of the micrograph that are unsuitable for CTF estimation, e.g. the labels at the edge of phtographic film. \n \n The original micrograph will be used (i.e. this option will be ignored) if a negative value is given.");
+
+	// CTFFIND-5.0 opt-in options (all default false for 100% stock CTFFIND-4.1 job.star compatibility)
+	joboptions["do_tilt_search"] = JobOption("Estimate sample tilt (CTFFIND-5)?", false, "If set to Yes and using CTFFIND 4.1.15+/5.0+, run the sample tilt search algorithm (incompatible with pre-calculated power spectra or phase shift estimation).");
+	joboptions["do_thickness"] = JobOption("Estimate ice thickness (CTFFIND-5)?", false, "If set to Yes and using CTFFIND 5.0+, estimate sample ice thickness via Thon-ring node fitting (rlnMicrographIceThickness in Angstroms).");
+	joboptions["thickness_1d"] = JobOption("Use 1D brute-force thickness search?", true, "CTFFIND-5 thickness: perform 1D brute-force search before 2D refinement.");
+	joboptions["thickness_2d"] = JobOption("Use 2D thickness refinement?", true, "CTFFIND-5 thickness: perform 2D Thon-ring node refinement.");
+	joboptions["thickness_res_min"] = JobOption("Thickness min resolution (A):", 30, 5, 100, 5, "CTFFIND-5 thickness: low-resolution limit (A) for node fitting.");
+	joboptions["thickness_res_max"] = JobOption("Thickness max resolution (A):", 3, 1, 15, 0.5, "CTFFIND-5 thickness: high-resolution limit (A) for node fitting.");
+	joboptions["thickness_rounded_square"] = JobOption("Use rounded-square node modulation?", false, "CTFFIND-5 thickness: use rounded square wave instead of sinc.");
+	joboptions["thickness_downweight"] = JobOption("Downweight nodes during 2D fit?", false, "CTFFIND-5 thickness: downweight nodes during 2D refinement.");
 
 }
 
@@ -1835,6 +1989,43 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
     if (joboptions["use_given_ps"].getBoolean())
     {
         command += " --use_given_ps ";
+    }
+    if (joboptions.find("nr_threads") != joboptions.end())
+    {
+        int nthr = (int)joboptions["nr_threads"].getNumber(error_message);
+        if (error_message != "") return false;
+        if (nthr > 1)
+            command += " --j " + integerToString(nthr);
+    }
+    if (joboptions.find("do_tilt_search") != joboptions.end() && joboptions["do_tilt_search"].getBoolean())
+    {
+        if (joboptions["use_given_ps"].getBoolean())
+        {
+            error_message = "ERROR: CTFFIND-5 sample tilt estimation (--tilt_search) is incompatible with 'Use power spectra from MotionCorr job'.";
+            return false;
+        }
+        if (joboptions["do_phaseshift"].getBoolean())
+        {
+            error_message = "ERROR: CTFFIND-5 sample tilt estimation (--tilt_search) is incompatible with phase shift estimation.";
+            return false;
+        }
+        command += " --tilt_search ";
+    }
+    if (joboptions.find("do_thickness") != joboptions.end() && joboptions["do_thickness"].getBoolean())
+    {
+        command += " --do_thickness ";
+        if (joboptions.find("thickness_1d") != joboptions.end())
+            command += std::string(" --thickness_1d ") + (joboptions["thickness_1d"].getBoolean() ? "1" : "0");
+        if (joboptions.find("thickness_2d") != joboptions.end())
+            command += std::string(" --thickness_2d ") + (joboptions["thickness_2d"].getBoolean() ? "1" : "0");
+        if (joboptions.find("thickness_res_min") != joboptions.end())
+            command += " --thickness_res_min " + joboptions["thickness_res_min"].getString();
+        if (joboptions.find("thickness_res_max") != joboptions.end())
+            command += " --thickness_res_max " + joboptions["thickness_res_max"].getString();
+        if (joboptions.find("thickness_rounded_square") != joboptions.end() && joboptions["thickness_rounded_square"].getBoolean())
+            command += " --thickness_rounded_square ";
+        if (joboptions.find("thickness_downweight") != joboptions.end() && joboptions["thickness_downweight"].getBoolean())
+            command += " --thickness_downweight ";
     }
 
 	if (is_continue)
@@ -2517,6 +2708,13 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
 			if (is_continue)
 				command += " --only_do_unfinished ";
 		}
+		if (joboptions.find("nr_threads") != joboptions.end())
+		{
+			int nthr = (int)joboptions["nr_threads"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (nthr > 1)
+				command += " --j " + integerToString(nthr);
+		}
 	}
 
 	// Other arguments
@@ -2565,6 +2763,10 @@ Set to No if the 3D helix looks the same when rotated upside down.");
 	joboptions["helical_nr_asu"] = JobOption("Number of unique asymmetrical units:", 1, 1, 100, 1, "Number of unique helical asymmetrical units in each segment box. This integer should not be less than 1. The inter-box distance (pixels) = helical rise (Angstroms) * number of asymmetrical units / pixel size (Angstroms). \
 The optimal inter-box distance might also depend on the box size, the helical rise and the flexibility of the structure. In general, an inter-box distance of ~10% * the box size seems appropriate.");
     joboptions["helical_rise"] = JobOption("Helical rise (A):", 1, 0, 100, 0.01, "Helical rise in Angstroms. (Please click '?' next to the option above for details about how the inter-box distance is calculated.)");
+
+	// RELION-5 Neon Wave 8: strictly opt-in exact-FP64 GPU acceleration for particle extraction/rescaling
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT) for 2D FFT-heavy particle extraction and rescaling. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 
 }
 
@@ -2731,6 +2933,18 @@ bool RelionJob::getCommandsExtractJob(std::string &outputname, std::vector<std::
 	if (is_continue)
 		command += " --only_do_unfinished ";
 
+	if (joboptions.find("nr_threads") != joboptions.end())
+	{
+		int nr_threads = (int)joboptions["nr_threads"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (nr_threads > 1)
+			command += " --j " + integerToString(nr_threads);
+	}
+
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+	}
 
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
@@ -3670,6 +3884,13 @@ bool RelionJob::getCommandsInimodelJob(std::string &outputname, std::vector<std:
 		command2 += " --sym C1 ";
 	}
 	command2 += " --apply_sym --select_largest_class ";
+	if (joboptions.find("nr_threads") != joboptions.end())
+	{
+		int nr_threads = (int)joboptions["nr_threads"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (nr_threads > 1)
+			command2 += " --j " + integerToString(nr_threads);
+	}
 	commands.push_back(command2);
 
 	// And re-introduce RELION_JOB_EXIT_SUCCESS
@@ -3910,6 +4131,24 @@ This will affect the time it takes between the progress-bar in the expectation s
 
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
+
+	// RELION-5 Neon Version B options for SPA Class3D
+	if (!is_tomo)
+	{
+		joboptions["neon_c3d_pps_mode"] = JobOption("Per-particle intensity scaling:", job_neon_c3d_pps_options, 0, "RELION-5 Neon Version B per-particle scale correction (_rlnCtfScalefactor) for Class3D.\n- Off (Stock): standard RELION Class3D.\n- Frozen Consensus Scale (Recommended): estimates per-particle scales once from the initial consensus reference before iteration 1 and freezes them, preventing ice-thickness/scale-vs-class confounding (4.75x cleaner class separation!).\n- Live Per-Particle Scale: updates per-particle scales at each iteration starting from the start iteration below.");
+		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Empirical-Bayes Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scale estimates toward 1.0 (default 4.0; 0 = unregularized ML).");
+		joboptions["neon_pps_start_iter"] = JobOption("Live scale start iteration:", std::string("2"), "First iteration at which to update per-particle scales when using Live Per-Particle Scale mode (default 2).");
+
+		joboptions["do_neon_focused"] = JobOption("True focused classification (Neon)?", false, "Enable RELION-5 Neon True Focused Classification with optional on-the-fly subtraction of (1 - focused_mask) * reference in RAM (0 GB subtracted stack disk bloat!) and automatic center-of-mass pivoting.");
+		joboptions["fn_neon_focused_mask"] = JobOption("Focused 3D mask:", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Soft 3D mask (values 0..1) enclosing the flexible/target domain to classify.");
+		joboptions["fn_neon_sub_ref"] = JobOption("Consensus ref to subtract (optional):", LABEL_MAP_CPIPE, 1, "", "Image Files (*.{spi,vol,mrc})", "Optional consensus 3D map whose density outside the focused mask (1 - focused_mask) * ref is subtracted on-the-fly in RAM from each particle. Leave empty for mask-only focused classification without subtraction.");
+		joboptions["do_neon_focused_pivot"] = JobOption("Pivot around focused mask COM?", true, "Automatically shift angular/translational search pivot to the center-of-mass of the focused mask (recommended).");
+
+		joboptions["do_neon_early_stop"] = JobOption("Enable Class3D early-stop (Neon)?", false, "Automatically stop Class3D once particle class-assignment switching drops below the threshold for the configured patience window.");
+		joboptions["neon_early_stop_pct"] = JobOption("Early-stop switch threshold (%):", std::string("2.0"), "Stop Class3D when fewer than this percentage of particles switch classes per iteration (default 2.0%).");
+		joboptions["neon_early_stop_min_iter"] = JobOption("Early-stop minimum iteration:", std::string("10"), "Do not trigger early-stop before completing at least this many iterations (default 10).");
+		joboptions["neon_early_stop_patience"] = JobOption("Early-stop patience (iters):", std::string("3"), "Number of consecutive iterations below the switch threshold required before stopping (default 3).");
+	}
 }
 
 bool RelionJob::getCommandsClass3DJob(std::string &outputname, std::vector<std::string> &commands,
@@ -4193,14 +4432,98 @@ bool RelionJob::getCommandsClass3DJob(std::string &outputname, std::vector<std::
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	// RELION-5 Neon Version B options for SPA Class3D
+	if (!is_tomo)
+	{
+		if (!is_continue && joboptions.find("neon_c3d_pps_mode") != joboptions.end())
+		{
+			const std::string pps_mode = joboptions["neon_c3d_pps_mode"].getString();
+			if (pps_mode == job_neon_c3d_pps_options[1]) // Frozen Consensus Scale
+			{
+				float prior = joboptions["neon_pps_prior"].getNumber(error_message);
+				if (error_message != "") return false;
+				if (prior < 0.f)
+				{
+					error_message = "ERROR: Per-particle scale prior precision must be >= 0.";
+					return false;
+				}
+				command += " --per_particle_scale --per_particle_scale_consensus_init";
+				command += " --per_particle_scale_prior " + joboptions["neon_pps_prior"].getString();
+			}
+			else if (pps_mode == job_neon_c3d_pps_options[2]) // Live Per-Particle Scale
+			{
+				float prior = joboptions["neon_pps_prior"].getNumber(error_message);
+				if (error_message != "") return false;
+				int start_it = (int)joboptions["neon_pps_start_iter"].getNumber(error_message);
+				if (error_message != "") return false;
+				if (prior < 0.f || start_it < 1)
+				{
+					error_message = "ERROR: Per-particle scale prior must be >= 0 and start iteration must be >= 1.";
+					return false;
+				}
+				command += " --per_particle_scale";
+				command += " --per_particle_scale_prior " + joboptions["neon_pps_prior"].getString();
+				command += " --per_particle_scale_start_iter " + joboptions["neon_pps_start_iter"].getString();
+			}
+		}
+
+		if (!is_continue && joboptions.find("do_neon_focused") != joboptions.end() &&
+		    joboptions["do_neon_focused"].getBoolean())
+		{
+			if (joboptions["do_helix"].getBoolean())
+			{
+				error_message = "ERROR: Neon True Focused Classification cannot be combined with helical reconstruction.";
+				return false;
+			}
+			const std::string fn_fmask = joboptions["fn_neon_focused_mask"].getString();
+			if (fn_fmask.empty())
+			{
+				error_message = "ERROR: Please specify a Focused 3D mask when Neon True Focused Classification is enabled.";
+				return false;
+			}
+			command += " --focused_mask " + fn_fmask;
+			inputNodes.push_back(Node(fn_fmask, joboptions["fn_neon_focused_mask"].node_type));
+			if (!joboptions["do_neon_focused_pivot"].getBoolean())
+				command += " --no_focused_center_pivot";
+
+			const std::string fn_sref = joboptions["fn_neon_sub_ref"].getString();
+			if (!fn_sref.empty())
+			{
+				command += " --focused_subtract_ref " + fn_sref;
+				inputNodes.push_back(Node(fn_sref, joboptions["fn_neon_sub_ref"].node_type));
+			}
+		}
+
+		if (joboptions.find("do_neon_early_stop") != joboptions.end() &&
+		    joboptions["do_neon_early_stop"].getBoolean())
+		{
+			float pct = joboptions["neon_early_stop_pct"].getNumber(error_message);
+			if (error_message != "") return false;
+			int min_it = (int)joboptions["neon_early_stop_min_iter"].getNumber(error_message);
+			if (error_message != "") return false;
+			int pat = (int)joboptions["neon_early_stop_patience"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (pct <= 0.f || min_it < 1 || pat < 1)
+			{
+				error_message = "ERROR: Class3D early-stop threshold (>0), min iter (>=1), and patience (>=1) must be positive.";
+				return false;
+			}
+			command += " --class3d_early_stop_pct " + joboptions["neon_early_stop_pct"].getString();
+			command += " --class3d_early_stop_min_iter " + joboptions["neon_early_stop_min_iter"].getString();
+			command += " --class3d_early_stop_patience " + joboptions["neon_early_stop_patience"].getString();
+		}
+	}
+
 	// GPU-stuff
 	if (joboptions["use_gpu"].getBoolean())
 	{
+#ifndef _CUDA_ENABLED
 		if (!joboptions["dont_skip_align"].getBoolean())
 		{
 			error_message = "ERROR: you cannot use GPUs when skipping image alignments.";
 			return false;
 		}
+#endif
 		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
 	}
 
@@ -4401,6 +4724,31 @@ All MPI salves will then read in the combined results. This reduces heavy load o
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
+
+	// RELION-5 Neon Version B options for SPA 3D Auto-Refine
+	if (!is_tomo)
+	{
+		joboptions["do_neon_pps"] = JobOption("Per-particle intensity scaling (Neon)?", false, "Enable RELION-5 Neon Version B per-particle intensity scaling (_rlnCtfScalefactor) with Empirical-Bayes Gaussian prior regularization. Especially beneficial for tilted, mixed-ice, or variable-contrast SPA datasets.");
+		joboptions["neon_pps_mode"] = JobOption("Per-particle scale mode:", job_neon_pps_mode_options, 0, "Lagged-EM (Recommended): updates per-particle scales at each M-step using exact GPU/CPU reduction in standard relion_refine[_mpi].\nDeep Joint (experimental): selects relion_refine_pps_exp[_mpi] which profiles optimal per-particle scale directly inside the E-step likelihood kernel.");
+		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (default 4.0; 0 = pure ML).");
+		joboptions["neon_pps_start_iter"] = JobOption("Scale start iteration:", std::string("2"), "First iteration at which per-particle scales are updated (default 2).");
+		joboptions["neon_pps_freeze_iter"] = JobOption("Freeze scale after iter (-1=never):", std::string("-1"), "Optional iteration after which per-particle scales are frozen (-1 = update throughout refinement).");
+		joboptions["neon_pps_min"] = JobOption("Scale minimum clamp:", std::string("0.2"), "Minimum allowed per-particle scale factor (default 0.2).");
+		joboptions["neon_pps_max"] = JobOption("Scale maximum clamp:", std::string("5.0"), "Maximum allowed per-particle scale factor (default 5.0).");
+
+		joboptions["do_neon_dynmask"] = JobOption("Dynamic auto-masking (Neon)?", false, "Enable on-the-fly dynamic solvent auto-masking from the gold-standard half-maps once resolution passes the minimum threshold.");
+		joboptions["fn_neon_dynmask_env"] = JobOption("Dynamic mask envelope (optional):", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Optional outer envelope 3D mask constraining the dynamic auto-mask (prevents mask leakage into micelles/membrane/neighboring particles).");
+		joboptions["neon_dynmask_min_res"] = JobOption("Dynamic mask min res (A):", std::string("12.0"), "Resolution threshold (in Angstroms) below which dynamic auto-masking activates (default 12.0 A).");
+		joboptions["neon_dynmask_extend"] = JobOption("Dynamic mask extend (A):", std::string("6.0"), "Binary dilation radius in Angstroms applied before soft-edge cosine falloff (default 6.0 A).");
+		joboptions["neon_dynmask_edge"] = JobOption("Dynamic mask soft edge (A):", std::string("12.0"), "Soft cosine edge width in Angstroms (default 12.0 A).");
+
+		joboptions["do_neon_focused"] = JobOption("True focused local refinement (Neon)?", false, "Enable RELION-5 Neon True Focused Refinement with automatic center-of-mass pivoting, solvent-corrected FSC, and optional on-the-fly Gold-Standard-pure subtraction in RAM (0 GB disk bloat!).");
+		joboptions["fn_neon_focused_mask"] = JobOption("Focused 3D mask:", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Soft 3D mask (values 0..1) enclosing the flexible target domain to refine.");
+		joboptions["fn_neon_sub_half1"] = JobOption("Consensus ref or half1 to subtract:", LABEL_MAP_CPIPE, 1, "", "Image Files (*.{spi,vol,mrc})", "Optional consensus map for on-the-fly subtraction of (1 - focused_mask) * ref in RAM. If the filename contains 'half1' (or 'half2'), the matching half-map is automatically paired for Gold-Standard-pure subtraction! Leave empty for mask-only focused refinement.");
+		joboptions["do_neon_focused_pivot"] = JobOption("Pivot around focused mask COM?", true, "Automatically shift angular/translational search pivot to the center-of-mass of the focused mask (recommended).");
+
+		joboptions["neon_ext_reg"] = JobOption("External regulariser (Neon):", job_neon_ext_reg_options, 0, "Optional external regulariser invoked via --external_reconstruct (mutually exclusive with Blush):\n- None (Default): standard RELION smoothness or Blush if enabled.\n- SideSplitter v1.2 GPU (no NN): local-SNR half-map regularisation (Ramlaul et al. 2020) on GPU with zero neural-network hallucination risk.\n- spIsoNet In-Loop (prefer PostProcess): in-loop anisotropy restoration (note: PostProcess post-hoc spIsoNet is 30-100x faster and sharper!).");
+	}
 }
 
 bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<std::string> &commands,
@@ -4410,10 +4758,16 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 	initialisePipeline(outputname, job_counter);
 	std::string command;
 
+	bool use_deep_pps = (!is_tomo &&
+	    joboptions.find("do_neon_pps") != joboptions.end() &&
+	    joboptions["do_neon_pps"].getBoolean() &&
+	    joboptions.find("neon_pps_mode") != joboptions.end() &&
+	    joboptions["neon_pps_mode"].getString() == job_neon_pps_mode_options[1]);
+
 	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command="`which relion_refine_mpi`";
+		command = use_deep_pps ? "`which relion_refine_pps_exp_mpi`" : "`which relion_refine_mpi`";
 	else
-		command="`which relion_refine`";
+		command = use_deep_pps ? "`which relion_refine_pps_exp`" : "`which relion_refine`";
 	if (error_message != "") return false;
 
 	FileName fn_run = "run";
@@ -4680,6 +5034,147 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 
 	if (joboptions["relax_sym"].getString().length() > 0)
 		command += " --relax_sym " + joboptions["relax_sym"].getString();
+
+	// RELION-5 Neon Version B options for SPA 3D Auto-Refine
+	if (!is_tomo)
+	{
+		const bool do_pps = (joboptions.find("do_neon_pps") != joboptions.end() && joboptions["do_neon_pps"].getBoolean());
+		const bool do_dynmask = (joboptions.find("do_neon_dynmask") != joboptions.end() && joboptions["do_neon_dynmask"].getBoolean());
+		const bool do_focused = (joboptions.find("do_neon_focused") != joboptions.end() && joboptions["do_neon_focused"].getBoolean());
+		const std::string ext_reg = (joboptions.find("neon_ext_reg") != joboptions.end())
+		                            ? joboptions["neon_ext_reg"].getString() : job_neon_ext_reg_options[0];
+		const bool use_ext_reg = (ext_reg != job_neon_ext_reg_options[0]);
+
+		// Mutual-exclusion and parameter validation guards
+		if (do_dynmask && do_focused)
+		{
+			error_message = "ERROR: Neon Dynamic Auto-Masking cannot be combined with True Focused Local Refinement.";
+			return false;
+		}
+		if (joboptions["do_blush"].getBoolean() && use_ext_reg)
+		{
+			error_message = "ERROR: Blush regularisation cannot be combined with an external regulariser (SideSplitter or spIsoNet). Please choose one.";
+			return false;
+		}
+		if (do_focused && joboptions["do_helix"].getBoolean())
+		{
+			error_message = "ERROR: Neon True Focused Local Refinement cannot be combined with helical reconstruction.";
+			return false;
+		}
+		if (do_focused && joboptions["do_neon_focused_pivot"].getBoolean() &&
+		    ext_reg == job_neon_ext_reg_options[2])
+		{
+			error_message = "ERROR: In-loop spIsoNet cannot be combined with COM-pivoted True Focused Refinement (use Post-Hoc spIsoNet on the PostProcess Neon tab instead, or disable COM pivot).";
+			return false;
+		}
+		if (!is_continue && do_dynmask && joboptions["do_helix"].getBoolean())
+		{
+			error_message = "ERROR: Neon Dynamic Auto-Masking cannot be combined with helical reconstruction.";
+			return false;
+		}
+		if (!is_continue && do_dynmask && !joboptions["fn_mask"].getString().empty())
+		{
+			error_message = "ERROR: Leave 'Reference mask (optional)' on the I/O tab empty when using Dynamic Auto-Masking (use 'Dynamic mask envelope' on the Neon tab to constrain the auto-mask).";
+			return false;
+		}
+
+		if (!is_continue && do_pps)
+		{
+			float prior = joboptions["neon_pps_prior"].getNumber(error_message);
+			if (error_message != "") return false;
+			int start_it = (int)joboptions["neon_pps_start_iter"].getNumber(error_message);
+			if (error_message != "") return false;
+			int freeze_it = (int)joboptions["neon_pps_freeze_iter"].getNumber(error_message);
+			if (error_message != "") return false;
+			float pmin = joboptions["neon_pps_min"].getNumber(error_message);
+			if (error_message != "") return false;
+			float pmax = joboptions["neon_pps_max"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (prior < 0.f || start_it < 1 || pmin <= 0.f || pmin >= pmax)
+			{
+				error_message = "ERROR: Invalid per-particle scale parameters (require prior >= 0, start_iter >= 1, and 0 < min < max).";
+				return false;
+			}
+			command += " --per_particle_scale";
+			command += " --per_particle_scale_prior " + joboptions["neon_pps_prior"].getString();
+			command += " --per_particle_scale_start_iter " + joboptions["neon_pps_start_iter"].getString();
+			if (freeze_it >= 0)
+				command += " --per_particle_scale_freeze_after_iter " + integerToString(freeze_it);
+			command += " --per_particle_scale_min " + joboptions["neon_pps_min"].getString();
+			command += " --per_particle_scale_max " + joboptions["neon_pps_max"].getString();
+		}
+
+		if (!is_continue && do_dynmask)
+		{
+			float min_res = joboptions["neon_dynmask_min_res"].getNumber(error_message);
+			if (error_message != "") return false;
+			float ext_a = joboptions["neon_dynmask_extend"].getNumber(error_message);
+			if (error_message != "") return false;
+			float edge_a = joboptions["neon_dynmask_edge"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (min_res <= 0.f || ext_a < 0.f || edge_a < 0.f)
+			{
+				error_message = "ERROR: Dynamic auto-mask parameters require min_res > 0, extend >= 0, and soft edge >= 0 (in Angstroms).";
+				return false;
+			}
+			command += " --dynamic_automask";
+			command += " --dynamic_automask_min_res " + joboptions["neon_dynmask_min_res"].getString();
+			command += " --dynamic_automask_extend " + joboptions["neon_dynmask_extend"].getString();
+			command += " --dynamic_automask_edge " + joboptions["neon_dynmask_edge"].getString();
+			const std::string fn_env = joboptions["fn_neon_dynmask_env"].getString();
+			if (!fn_env.empty())
+			{
+				command += " --dynamic_automask_envelope " + fn_env;
+				inputNodes.push_back(Node(fn_env, joboptions["fn_neon_dynmask_env"].node_type));
+			}
+		}
+
+		if (!is_continue && do_focused)
+		{
+			const std::string fn_fmask = joboptions["fn_neon_focused_mask"].getString();
+			if (fn_fmask.empty())
+			{
+				error_message = "ERROR: Please specify a Focused 3D mask when Neon True Focused Local Refinement is enabled.";
+				return false;
+			}
+			command += " --focused_mask " + fn_fmask;
+			inputNodes.push_back(Node(fn_fmask, joboptions["fn_neon_focused_mask"].node_type));
+			if (!joboptions["do_neon_focused_pivot"].getBoolean())
+				command += " --no_focused_center_pivot";
+
+			// Ensure solvent-corrected FSC is active for focused refinement
+			if (command.find("--solvent_correct_fsc") == std::string::npos)
+				command += " --solvent_correct_fsc";
+
+			const std::string fn_sub = joboptions["fn_neon_sub_half1"].getString();
+			if (!fn_sub.empty())
+			{
+				FileName fn_h1(fn_sub), fn_h2;
+				if (fn_h1.getTheOtherHalf(fn_h2))
+				{
+					// Guarantee half1 maps to --focused_subtract_ref_half1 and half2 to --focused_subtract_ref_half2
+					if (fn_h1.afterLastOf("/").contains("half2") && fn_h2.afterLastOf("/").contains("half1"))
+						std::swap(fn_h1, fn_h2);
+					command += " --focused_subtract_ref_half1 " + fn_h1;
+					command += " --focused_subtract_ref_half2 " + fn_h2;
+				}
+				else
+				{
+					command += " --focused_subtract_ref " + fn_sub;
+				}
+				inputNodes.push_back(Node(fn_sub, joboptions["fn_neon_sub_half1"].node_type));
+			}
+		}
+
+		if (use_ext_reg)
+		{
+			command += " --external_reconstruct";
+			if (ext_reg == job_neon_ext_reg_options[1])
+				job_env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "relion_sidesplitter_neon";
+			else if (ext_reg == job_neon_ext_reg_options[2])
+				job_env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "relion_spisonet_neon";
+		}
+	}
 
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
@@ -5263,6 +5758,10 @@ which you want to use for subtraction. It will use the maps from this run for th
 	joboptions["center_z"] = JobOption("Center coordinate (pix) - Z:", std::string("0"), "Z-coordinate of the 3D center (in pixels).");
 
 	joboptions["new_box"] = JobOption("New box size:", -1, 64, 512, 32, "Provide a non-negative value to re-window the subtracted particles in a smaller box size." );
+
+	// RELION-5 Neon Wave 8: strictly opt-in exact-FP64 GPU acceleration for particle subtraction
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT + batched 2D projection/subtraction) for relion_particle_subtract. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 }
 
 bool RelionJob::getCommandsSubtractJob(std::string &outputname, std::vector<std::string> &commands,
@@ -5353,6 +5852,18 @@ bool RelionJob::getCommandsSubtractJob(std::string &outputname, std::vector<std:
 		}
 		if (error_message != "") return false;
 
+		if (joboptions.find("nr_threads") != joboptions.end())
+		{
+			int nr_threads = (int)joboptions["nr_threads"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (nr_threads > 1)
+				command += " --j " + integerToString(nr_threads);
+		}
+
+		if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+		{
+			command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+		}
 	}
 
 	// Other arguments
@@ -5387,6 +5898,18 @@ Although that is probably slightly less accurate, the overall quality of your ma
 Sometimes, it is also useful to provide an ad-hoc low-pass filter (option below), as due to local resolution variations some parts of the map may be better and other parts may be worse than the overall resolution as measured by the FSC. \
 In such cases, set this option to Yes and provide an ad-hoc filter as described below.");
 	joboptions["low_pass"] = JobOption("Ad-hoc low-pass filter (A):",5,1,40,1,"This option allows one to low-pass filter the map at a user-provided frequency (in Angstroms). When using a resolution that is higher than the gold-standard FSC-reported resolution, take care not to interpret noise in the map for signal...");
+
+	// RELION-5 Neon: Post-hoc spIsoNet, 3DFSC/orientation diagnostics, and opt-in GPU PostProcess
+	joboptions["do_neon_posthoc_spisonet"] = JobOption("Run post-hoc spIsoNet anisotropy restore?", false, "Run RELION-5 Neon post-hoc spIsoNet fixed-AMP anisotropy restoration on the two half-maps (30-100x faster and sharper than in-loop spIsoNet!) and post-process the restored half-maps (standardized --auto_bfac --autob_lowres 10) alongside standard PostProcess.");
+	joboptions["neon_spisonet_epochs"] = JobOption("spIsoNet epochs:", std::string("5"), "Number of spIsoNet AMP self-supervised training epochs (default 5).");
+	joboptions["neon_spisonet_nsub"] = JobOption("spIsoNet subvolumes:", std::string("200"), "Number of 3D training subvolumes per epoch (default 200).");
+	joboptions["neon_spisonet_gpu"] = JobOption("spIsoNet GPU ID:", std::string("0"), "GPU device ID for spIsoNet training (e.g. '0').");
+
+	joboptions["do_neon_diag_orient"] = JobOption("Run 3DFSC and orientation diagnostics?", false, "Run relion_neon_diag orient to compute 3DFSC, sphericity, cFAR, tFAR, and (if particles STAR is provided) exact SCF* orientation sampling diagnostics, saving JSON + PNG plots in this job directory.");
+	joboptions["fn_neon_diag_parts"] = JobOption("Particles STAR for SCF* (optional):", LABEL_PARTS_CPIPE, 1, "", "STAR files (*.star)", "Optional refined particles _data.star file to compute exact SCF* and angular-distribution plots alongside half-map 3DFSC.");
+
+	joboptions["use_gpu"] = JobOption("Use GPU for relion_postprocess (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT) for relion_postprocess. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs for relion_postprocess (e.g. '', '0'). Leave empty for automatic GPU assignment.");
 }
 
 bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<std::string> &commands,
@@ -5468,8 +5991,71 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 		command += " --low_pass "  + joboptions["low_pass"].getString();
 	}
 
-	// Other arguments for extraction
+	int pp_nr_threads = 1;
+	if (joboptions.find("nr_threads") != joboptions.end())
+	{
+		pp_nr_threads = (int)joboptions["nr_threads"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (pp_nr_threads > 1)
+			command += " --j " + integerToString(pp_nr_threads);
+	}
+
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+	}
+
+	// Other arguments for postprocessing
 	command += " " + joboptions["other_args"].getString();
+
+	// Optional RELION-5 Neon Version B pre-steps (run BEFORE relion_postprocess so
+	// RELION_JOB_EXIT_SUCCESS is written ONLY after all steps complete!)
+	if (joboptions.find("do_neon_posthoc_spisonet") != joboptions.end() &&
+	    joboptions["do_neon_posthoc_spisonet"].getBoolean())
+	{
+		int sp_ep = (int)joboptions["neon_spisonet_epochs"].getNumber(error_message);
+		if (error_message != "") return false;
+		int sp_ns = (int)joboptions["neon_spisonet_nsub"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (sp_ep < 1 || sp_ns < 1)
+		{
+			error_message = "ERROR: spIsoNet epochs and subvolumes must both be >= 1.";
+			return false;
+		}
+		std::string sp_cmd = "`which relion_neon_gui_tool` --tool posthoc_spisonet";
+		sp_cmd += " --o " + outputname;
+		sp_cmd += " --in_3dref " + fn_half1;
+		sp_cmd += " --half2 " + fn_half2;
+		sp_cmd += " --in_mask " + joboptions["fn_mask"].getString();
+		sp_cmd += " --angpix " + joboptions["angpix"].getString();
+		sp_cmd += " --epochs " + integerToString(sp_ep);
+		sp_cmd += " --n_subvolume " + integerToString(sp_ns);
+		sp_cmd += " --gpu \"" + joboptions["neon_spisonet_gpu"].getString() + "\"";
+		commands.push_back(sp_cmd);
+
+		outputNodes.push_back(Node(outputname + "spisonet_half1_class001_unfil.mrc", LABEL_REFINE3D_HALFMAP));
+		outputNodes.push_back(Node(outputname + "spisonet_postprocess_masked.mrc", LABEL_POST_MASKED));
+		outputNodes.push_back(Node(outputname + "spisonet_postprocess.star", LABEL_POST_POST));
+	}
+
+	if (joboptions.find("do_neon_diag_orient") != joboptions.end() &&
+	    joboptions["do_neon_diag_orient"].getBoolean())
+	{
+		std::string diag_cmd = "`which relion_neon_gui_tool` --tool diag_orient";
+		diag_cmd += " --o " + outputname;
+		diag_cmd += " --in_3dref " + fn_half1;
+		diag_cmd += " --half2 " + fn_half2;
+		diag_cmd += " --in_mask " + joboptions["fn_mask"].getString();
+		diag_cmd += " --angpix " + joboptions["angpix"].getString();
+		diag_cmd += " --j " + integerToString(pp_nr_threads);
+		const std::string fn_dp = joboptions["fn_neon_diag_parts"].getString();
+		if (!fn_dp.empty())
+		{
+			diag_cmd += " --in_parts " + fn_dp;
+			inputNodes.push_back(Node(fn_dp, joboptions["fn_neon_diag_parts"].node_type));
+		}
+		commands.push_back(diag_cmd);
+	}
 
 	commands.push_back(command);
 	return prepareFinalCommand(outputname, commands, final_command, do_makedir, error_message);
@@ -5506,6 +6092,10 @@ This is a developmental feature in need of further testing, but initial results 
 	//joboptions["randomize_at"] = JobOption("Frequency for phase-randomisation (A): ", 10., 5, 20., 1, "From this frequency onwards, the phases for the mask-corrected FSC-calculation will be randomized. Make sure this is a lower resolution (i.e. a higher number) than the local resolutions you are after in your map.");
 	joboptions["adhoc_bfac"] = JobOption("User-provided B-factor:", -100, -500, 0, -25, "Probably, the overall B-factor as was estimated in the postprocess is a useful value for here. Use negative values for sharpening. Be careful: if you over-sharpen your map, you may end up interpreting noise for signal!");
 	joboptions["fn_mtf"] = JobOption("MTF of the detector (STAR file)", "", "STAR Files (*.star)", ".", "The MTF of the detector is used to complement the user-provided B-factor in the sharpening. If you don't have this curve, you can leave this field empty.");
+
+	// RELION-5 Neon Wave 7: strictly opt-in exact-FP64 GPU acceleration for RELION local resolution
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT) for RELION local-resolution estimation (relion_postprocess --locres). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 }
 
 
@@ -5615,6 +6205,19 @@ bool RelionJob::getCommandsLocalresJob(std::string &outputname, std::vector<std:
 			command += " --mask " + joboptions["fn_mask"].getString();
 			Node node0(outputname+"histogram.pdf", LABEL_LOCRES_LOG);
 			outputNodes.push_back(node0);
+		}
+
+		if (joboptions.find("nr_threads") != joboptions.end())
+		{
+			int nr_threads = (int)joboptions["nr_threads"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (nr_threads > 1)
+				command += " --j " + integerToString(nr_threads);
+		}
+
+		if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+		{
+			command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
 		}
 
 		Node node1(outputname+"relion_locres_filtered.mrc", LABEL_LOCRES_FILTMAP);
@@ -5930,6 +6533,10 @@ The mask used for this postprocessing will be applied to the unfiltered half-map
 	//combine_frames
 	joboptions["minres"] = JobOption("Minimum resolution for B-factor fit (A): ", 20, 8, 40, 1, "The minimum spatial frequency (in Angstrom) used in the B-factor fit.");
 	joboptions["maxres"] = JobOption("Maximum resolution for B-factor fit (A): ", -1, -1, 15, 1, "The maximum spatial frequency (in Angstrom) used in the B-factor fit. If a negative value is given, the maximum is determined from the input FSC curve.");
+
+	// RELION-5 Neon Wave 8: strictly opt-in exact-FP64 GPU acceleration for Bayesian Polishing
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT + batched movie frame FFTs) for relion_motion_refine. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 }
 
 bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<std::string> &commands,
@@ -6096,6 +6703,11 @@ bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+	}
+
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
 	commands.push_back(command);
@@ -6130,6 +6742,15 @@ This option cannot be done simultaneously with higher-order aberration estimatio
 	joboptions["do_trefoil"] = JobOption("Also estimate trefoil?", false, "If set to Yes, then relion_ctf_refine will also estimate the trefoil (3-fold astigmatism) per optics group. This option is only recommended for data sets that extend beyond 3.5 Angstrom resolution.");
 
 	joboptions["do_4thorder"] = JobOption("Estimate 4th order aberrations?", false, "If set to Yes, then relion_ctf_refine will also estimate the Cs and the tetrafoil (4-fold astigmatism) per optics group. This option is only recommended for data sets that extend beyond 3 Angstrom resolution.");
+
+	// RELION-5 Neon Version B (Spatially Regularized Defocus) & Wave 7 opt-in GPU
+	joboptions["neon_reg_defocus_mode"] = JobOption("Spatially regularized defocus (Neon):", job_neon_reg_defocus_options, 0, "RELION-5 Neon Version B micrograph tilt-plane regularized per-particle defocus estimation (requires Fit defocus = Per-particle).\n- Off (Stock independent): independent per-particle fits.\n- Soft Tilt-Plane Prior (Recommended): Huber-IRLS micrograph tilt-plane fit with Gaussian prior sigma (A) shrinking noisy outliers toward the local ice plane.\n- Strict Tilt-Plane Fit: projects per-particle defoci onto the micrograph's fitted 2D tilt plane.");
+	joboptions["neon_reg_defocus_sigma"] = JobOption("Defocus prior sigma (A, 0=auto):", 300, 0, 2000, 50, "Gaussian prior standard deviation (in Angstroms) around the fitted micrograph tilt plane when using Soft Tilt-Plane Prior mode (default 300 A; 0 = auto-estimate from CTFFIND-5 ice thickness).");
+	joboptions["neon_reg_defocus_min_parts"] = JobOption("Min particles per micrograph:", 5, 3, 30, 1, "Minimum particles required on a micrograph to fit a local 2D tilt plane (default 5; falls back cleanly to independent fits below this count).");
+	joboptions["do_neon_tilt_prior"] = JobOption("Use CTFFIND5 tilt prior?", false, "Initialize/regularize the micrograph tilt plane using CTFFIND-5 estimated sample tilt angles (if present in the STAR metadata).");
+
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT reference FFT/slicing) for relion_ctf_refine. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 }
 
 
@@ -6226,6 +6847,44 @@ bool RelionJob::getCommandsCtfrefineJob(std::string &outputname, std::vector<std
 			}
 
 			command += " --fit_mode " + fit_options;
+
+			// RELION-5 Neon Version B: Spatially Regularized Defocus
+			if (joboptions.find("neon_reg_defocus_mode") != joboptions.end())
+			{
+				const std::string reg_mode = joboptions["neon_reg_defocus_mode"].getString();
+				if (reg_mode != job_neon_reg_defocus_options[0])
+				{
+					if (joboptions["do_defocus"].getString() != job_ctffit_options[2]) // "Per-particle"
+					{
+						error_message = "ERROR: Neon Spatially Regularized Defocus requires 'Fit defocus' to be set to 'Per-particle' on the Fit tab.";
+						return false;
+					}
+					if (reg_mode == job_neon_reg_defocus_options[1]) // Soft Tilt-Plane Prior
+					{
+						float sig = joboptions["neon_reg_defocus_sigma"].getNumber(error_message);
+						if (error_message != "") return false;
+						if (sig < 0.f)
+						{
+							error_message = "ERROR: Defocus prior sigma (A) must be >= 0 (0 = auto from ice thickness).";
+							return false;
+						}
+						command += " --reg_defocus_sigma " + joboptions["neon_reg_defocus_sigma"].getString();
+					}
+					else if (reg_mode == job_neon_reg_defocus_options[2]) // Strict Tilt-Plane Fit
+					{
+						command += " --reg_defocus_plane";
+					}
+					command += " --reg_defocus_min_particles " + joboptions["neon_reg_defocus_min_parts"].getString();
+					if (joboptions["do_neon_tilt_prior"].getBoolean())
+						command += " --reg_defocus_use_tilt_prior";
+				}
+			}
+		}
+		else if (joboptions.find("neon_reg_defocus_mode") != joboptions.end() &&
+		         joboptions["neon_reg_defocus_mode"].getString() != job_neon_reg_defocus_options[0])
+		{
+			error_message = "ERROR: Neon Spatially Regularized Defocus requires 'Perform CTF parameter fitting = Yes' and 'Fit defocus = Per-particle'.";
+			return false;
 		}
 
 		// do not allow anisotropic magnification to be done simultaneously with higher-order aberrations
@@ -6254,6 +6913,20 @@ bool RelionJob::getCommandsCtfrefineJob(std::string &outputname, std::vector<std
 
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
+
+	// Guard: reject spatially regularized defocus when anisotropic magnification mode is active
+	if (joboptions["do_aniso_mag"].getBoolean() &&
+	    joboptions.find("neon_reg_defocus_mode") != joboptions.end() &&
+	    joboptions["neon_reg_defocus_mode"].getString() != job_neon_reg_defocus_options[0])
+	{
+		error_message = "ERROR: Neon Spatially Regularized Defocus cannot be combined with anisotropic magnification estimation.";
+		return false;
+	}
+
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+	}
 
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();

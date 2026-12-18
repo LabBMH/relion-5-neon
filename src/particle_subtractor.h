@@ -58,6 +58,22 @@ public:
 	// verbosity
 	int verb;
 
+	// Number of OpenMP CPU threads (--j)
+	int nr_threads;
+
+	// Strictly opt-in GPU acceleration (--gpu [ids]) and free-memory reserve (--free_gpu_memory)
+	bool do_gpu;
+	std::string gpu_ids;
+	size_t min_free_gpu_bytes;
+
+	ParticleSubtractor()
+		: do_center(false), do_ssnr(false), write_float16(false), verb(1),
+		  nr_threads(1), do_gpu(false), min_free_gpu_bytes(0),
+		  subtract_body(-1), boxsize(-1), do_recenter_on_mask(false),
+		  ignore_class(false), my_first_part_id(0), my_last_part_id(-1),
+		  rank(0), size(1), gpu_dev_id(-1)
+	{}
+
 public:
 	// Read command line arguments
 	void read(int argc, char **argv);
@@ -117,6 +133,10 @@ private:
 	// image to particle mapping
 	std::vector<long int> nr_particles_in_optics_group;
 	std::map<long int, FileName> imgno_to_filename;
+
+	// Resolved CUDA device id for this rank (-1 when GPU disabled)
+	int gpu_dev_id;
+	std::vector<int> resolved_gpu_devices;
 };
 
 #endif /* PARTICLE_SUBTRACTOR_H_ */

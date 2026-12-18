@@ -267,6 +267,8 @@ public:
 
 // Symmetrise a 3D map according to the specified symmetry
 void symmetriseMap(MultidimArray<RFLOAT> &img, FileName &fn_sym, bool do_wrap = false);
+// Thread-safe overload taking a pre-parsed SymList (avoids non-reentrant strtok in OpenMP loops)
+void symmetriseMap(MultidimArray<RFLOAT> &img, const SymList &SL, bool do_wrap = false);
 
 //@}
 #endif

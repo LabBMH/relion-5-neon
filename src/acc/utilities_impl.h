@@ -256,11 +256,11 @@ void makeNoiseImage(XFLOAT sigmaFudgeFactor,
     RandomStates.deviceAlloc();
 
     NoiseSpectra.cpToDevice();
-    NoiseSpectra.streamSync();
     LAUNCH_PRIVATE_ERROR(cudaGetLastError(),accMLO->errorStatus);
 
+    cudaStream_t rndStream = RandomImage.getStream();
     // Initialize randomization by particle ID, like on the CPU-side
-    cuda_kernel_initRND<<<RND_BLOCK_NUM,RND_BLOCK_SIZE>>>(
+    cuda_kernel_initRND<<<RND_BLOCK_NUM,RND_BLOCK_SIZE,0,rndStream>>>(
                                      random_seed + part_id,
                                     ~RandomStates);
     LAUNCH_PRIVATE_ERROR(cudaGetLastError(),accMLO->errorStatus);
@@ -268,7 +268,7 @@ void makeNoiseImage(XFLOAT sigmaFudgeFactor,
     // Create noise image with the correct spectral profile
     if(is3D)
     {
-    	cuda_kernel_RNDnormalDitributionComplexWithPowerModulation3D<<<RND_BLOCK_NUM,RND_BLOCK_SIZE>>>(
+    	cuda_kernel_RNDnormalDitributionComplexWithPowerModulation3D<<<RND_BLOCK_NUM,RND_BLOCK_SIZE,0,rndStream>>>(
                                     ~accMLO->transformer1.fouriers,
                                     ~RandomStates,
 									accMLO->transformer1.xFSize,
@@ -277,7 +277,7 @@ void makeNoiseImage(XFLOAT sigmaFudgeFactor,
     }
     else
     {
-    	cuda_kernel_RNDnormalDitributionComplexWithPowerModulation2D<<<RND_BLOCK_NUM,RND_BLOCK_SIZE>>>(
+    	cuda_kernel_RNDnormalDitributionComplexWithPowerModulation2D<<<RND_BLOCK_NUM,RND_BLOCK_SIZE,0,rndStream>>>(
     	                                    ~accMLO->transformer1.fouriers,
     	                                    ~RandomStates,
     										accMLO->transformer1.xFSize,
@@ -388,7 +388,9 @@ static void TranslateAndNormCorrect(MultidimArray<RFLOAT > &img_in,
 		temp[i] = (XFLOAT) img_in.data[i];
 
 	temp.cpToDevice();
+#ifndef _CUDA_ENABLED
 	temp.streamSync();
+#endif
 
 	// Apply the norm_correction term
 	if (normcorr!=1)
@@ -435,15 +437,23 @@ static void TranslateAndNormCorrect(MultidimArray<RFLOAT > &img_in,
 		CpuKernels::cpu_translate2D<XFLOAT>(temp(),img_out(),img_in.zyxdim,img_in.xdim,img_in.ydim,xOff,yOff);
 #endif
 }
+// H7-S10: when keep != NULL, the windowed device transform is written into *keep
+// and stays on the device for the caller; when skipHost is true, img_out only gets its shape.
 template <class MlClass>
 void normalizeAndTransformImage(	AccPtr<XFLOAT> &img_in,
 									MultidimArray<Complex > &img_out,
 									MlClass *accMLO,
 									size_t xSize,
 									size_t ySize,
-									size_t zSize)
+									size_t zSize,
+									AccPtr<ACCCOMPLEX> *keep = NULL,
+									bool skipHost = false)
 {
 			img_in.cpOnAcc(accMLO->transformer1.reals);
+#ifdef _CUDA_ENABLED
+			if (img_in.getStream() != accMLO->transformer1.reals.getStream())
+				img_in.streamSync();
+#endif
 			runCenterFFT(
 					accMLO->transformer1.reals,
 					(int)accMLO->transformer1.xSize,
@@ -451,9 +461,13 @@ void normalizeAndTransformImage(	AccPtr<XFLOAT> &img_in,
 					(int)accMLO->transformer1.zSize,
 					false
 					);
+#ifndef _CUDA_ENABLED
 			accMLO->transformer1.reals.streamSync();
+#endif
 			accMLO->transformer1.forward();
+#ifndef _CUDA_ENABLED
 			accMLO->transformer1.fouriers.streamSync();
+#endif
 
 			size_t FMultiBsize = ( (int) ceilf(( float)accMLO->transformer1.fouriers.getSize()*2/(float)BLOCK_SIZE));
 			AccUtilities::multiply<XFLOAT>(FMultiBsize, BLOCK_SIZE, accMLO->transformer1.fouriers.getStream(),
@@ -462,17 +476,31 @@ void normalizeAndTransformImage(	AccPtr<XFLOAT> &img_in,
 							accMLO->transformer1.fouriers.getSize()*2);
 			//LAUNCH_PRIVATE_ERROR(cudaGetLastError(),accMLO->errorStatus);
 
-			AccPtr<ACCCOMPLEX> d_Fimg = img_in.make<ACCCOMPLEX>(xSize * ySize * zSize);
+			AccPtr<ACCCOMPLEX> d_Fimg_local = img_in.make<ACCCOMPLEX>(keep != NULL ? (size_t) 0 : xSize * ySize * zSize);
+			AccPtr<ACCCOMPLEX> &d_Fimg = (keep != NULL) ? *keep : d_Fimg_local;
 			d_Fimg.allAlloc();
+#ifndef _CUDA_ENABLED
 			accMLO->transformer1.fouriers.streamSync();
+#else
+			if (d_Fimg.getStream() != accMLO->transformer1.fouriers.getStream())
+				accMLO->transformer1.fouriers.streamSync();
+#endif
 			windowFourierTransform2(
 					accMLO->transformer1.fouriers,
 					d_Fimg,
 					accMLO->transformer1.xFSize,accMLO->transformer1.yFSize, accMLO->transformer1.zFSize, //Input dimensions
 					xSize, ySize, zSize  //Output dimensions
 					);
+#ifndef _CUDA_ENABLED
 			accMLO->transformer1.fouriers.streamSync();
+#endif
 
+			if (keep != NULL && skipHost)
+			{
+				d_Fimg.streamSync();
+				img_out.reshape(zSize, ySize, xSize);   // dimensions only; h7s10EnsureHost fills on demand
+				return;
+			}
 			d_Fimg.cpToHost();
 			d_Fimg.streamSync();
 			img_out.initZeros(zSize, ySize, xSize);
@@ -807,10 +835,10 @@ void kernel_exponentiate_weights_fine(	XFLOAT *g_pdf_orientation,
 										long int job_num,
 										deviceStream_t stream)
 {
-	long block_num = ceil((double)job_num / (double)SUMW_BLOCK_SIZE);
-
 #ifdef _CUDA_ENABLED
-	cuda_kernel_exponentiate_weights_fine<<<block_num,SUMW_BLOCK_SIZE,0,stream>>>(
+	long block_num = (job_num + ELEMENTWISE_BLOCK_SIZE - 1) / ELEMENTWISE_BLOCK_SIZE;
+	if (block_num > 0)
+	cuda_kernel_exponentiate_weights_fine<<<block_num,ELEMENTWISE_BLOCK_SIZE,0,stream>>>(
 		g_pdf_orientation,
 		g_pdf_orientation_zeros,
 		g_pdf_offset,
@@ -825,6 +853,7 @@ void kernel_exponentiate_weights_fine(	XFLOAT *g_pdf_orientation,
 		d_job_num,
 		job_num);
 #elif _HIP_ENABLED
+	long block_num = ceil((double)job_num / (double)SUMW_BLOCK_SIZE);
 	hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_kernel_exponentiate_weights_fine), dim3(block_num), dim3(SUMW_BLOCK_SIZE), 0, stream,
 		g_pdf_orientation,
 		g_pdf_orientation_zeros,

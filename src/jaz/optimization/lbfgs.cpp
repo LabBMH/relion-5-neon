@@ -56,10 +56,9 @@ std::vector<double> LBFGS::optimize(
 	param.epsilon = epsilon;
 	param.xtol = xtol;
 
-	#pragma omp critical(LBGFS)
-	{
-		ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);
-	}
+	// liblbfgs is reentrant (no mutable globals): concurrent micrograph
+	// workers of the CPU polishing engine may optimise at the same time.
+	ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);
 
 	if (verbosity > 1)
 	{

@@ -170,6 +170,30 @@ static const std::vector<std::string> job_blush_version_options{
         "amy-v1.0"
 };
 
+// RELION-5 Neon Version B GUI radio options (strictly ASCII, no '/' or '&' for FLTK Fl_Choice safety)
+static const std::vector<std::string> job_neon_pps_mode_options{
+        "Lagged-EM (Recommended)",
+        "Deep Joint (experimental)"
+};
+
+static const std::vector<std::string> job_neon_c3d_pps_options{
+        "Off (Stock)",
+        "Frozen Consensus Scale (Recommended)",
+        "Live Per-Particle Scale"
+};
+
+static const std::vector<std::string> job_neon_ext_reg_options{
+        "None (Default)",
+        "SideSplitter v1.2 GPU (no NN)",
+        "spIsoNet In-Loop (prefer PostProcess)"
+};
+
+static const std::vector<std::string> job_neon_reg_defocus_options{
+        "Off (Stock independent)",
+        "Soft Tilt-Plane Prior (Recommended)",
+        "Strict Tilt-Plane Fit"
+};
+
 // To have a line on the GUI to change the minimum number of dedicated in a job
 static bool do_allow_change_minimum_dedicated;
 
@@ -801,6 +825,9 @@ public:
 	// All the options to this job
 	std::map<std::string, JobOption > joboptions;
 
+	// RELION-5 Neon: optional per-job environment variables (e.g. RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE)
+	std::map<std::string, std::string> job_env_vars;
+
 public:
 	// Constructor
 	RelionJob() { clear(); };
@@ -816,6 +843,7 @@ public:
 		inputNodes.clear();
 		outputNodes.clear();
 		joboptions.clear();
+		job_env_vars.clear();
 		is_continue = false;
 		is_tomo = false;
 	}

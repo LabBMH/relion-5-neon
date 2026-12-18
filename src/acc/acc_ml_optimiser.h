@@ -2,6 +2,7 @@
 #define ACC_ML_OPTIMISER_H_
 
 #include "src/acc/acc_ptr.h"
+#include <memory>
 
 #ifdef ALTCPU
 #include <tbb/spin_mutex.h>
@@ -151,16 +152,19 @@ public:
 	MultidimArray<bool> Mcoarse_significant;
 	// And from storeWeightedSums
 	RFLOAT sum_weight, significant_weight, max_weight;
+	long int nr_significant_fine_samples;
 	std::vector<RFLOAT> sum_weight_class;
 	Matrix1D<RFLOAT> old_offset, prior;
 	std::vector<MultidimArray<RFLOAT> > power_img;
 	MultidimArray<XFLOAT> Mweight;
 	Indices max_index;
+	std::shared_ptr<void> s10;
 
 	OptimisationParamters (unsigned nr_images, unsigned long part_id, bool is_tomo):
 		metadata_offset(0),
         is_tomo(is_tomo),
-		part_id(part_id)
+		part_id(part_id),
+		nr_significant_fine_samples(0)
 	{
 		power_img.resize(nr_images);
 		highres_Xi2_img.resize(nr_images);
@@ -389,8 +393,10 @@ public:
 		rot_idx.deviceAlloc();
 		trans_idx.freeDeviceIfSet();
 		trans_idx.deviceAlloc();
+#ifndef _CUDA_ENABLED
 		ihidden_overs.freeDeviceIfSet();
 		ihidden_overs.deviceAlloc();
+#endif
 	}
 
 	void dual_alloc_all()

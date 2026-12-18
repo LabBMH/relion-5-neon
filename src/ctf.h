@@ -84,6 +84,29 @@ protected:
 
 public:
 
+	inline RFLOAT getK1()  const { return K1; }
+	inline RFLOAT getK2()  const { return K2; }
+	inline RFLOAT getK3()  const { return K3; }
+	inline RFLOAT getK4()  const { return K4; }
+	inline RFLOAT getK5()  const { return K5; }
+	inline ObservationModel* getObsModel() const { return obsModel; }
+	inline int getOpticsGroup() const { return opticsGroup; }
+	inline void getMagMatrixCoeffs(bool &hasMag, RFLOAT &m00, RFLOAT &m01, RFLOAT &m10, RFLOAT &m11) const
+	{
+		hasMag = (obsModel != 0 && obsModel->hasMagMatrices);
+		if (hasMag)
+		{
+			const Matrix2D<RFLOAT>& M = obsModel->getMagMatrix(opticsGroup);
+			m00 = M(0,0); m01 = M(0,1);
+			m10 = M(1,0); m11 = M(1,1);
+		}
+		else
+		{
+			m00 = 1.0; m01 = 0.0;
+			m10 = 0.0; m11 = 1.0;
+		}
+	}
+
 	/// Accelerating Voltage (in KiloVolts)
 	RFLOAT kV;
 
@@ -180,28 +203,15 @@ public:
 	/// If no MDmic is provided or it does not contain certain parameters, these parameters are tried to be read from MDimg
 	void initialise();
 
-	/// Compute CTF at (U,V). Continuous frequencies
-	inline RFLOAT getCTF(RFLOAT X, RFLOAT Y,
-	                     bool do_abs = false, bool do_only_flip_phases = false,
-	                     bool do_intact_until_first_peak = false, bool do_damping = true,
-	                     double gammaOffset = 0.0, bool do_intact_after_first_peak = false) const
+	/// Compute CTF at pre-transformed (X, Y) (skipping magMatrix lookup inside pixel loops)
+	inline RFLOAT getCTFNoMag(RFLOAT X, RFLOAT Y,
+	                          bool do_abs = false, bool do_only_flip_phases = false,
+	                          bool do_intact_until_first_peak = false, bool do_damping = true,
+	                          double gammaOffset = 0.0, bool do_intact_after_first_peak = false) const
 	{
-		if (obsModel != 0 && obsModel->hasMagMatrices)
-		{
-			const Matrix2D<RFLOAT>& M = obsModel->getMagMatrix(opticsGroup);
-			RFLOAT Xd = M(0,0) * X + M(0,1) * Y;
-			RFLOAT Yd = M(1,0) * X + M(1,1) * Y;
-
-			X = Xd;
-			Y = Yd;
-		}
-
 		RFLOAT u2 = X * X + Y * Y;
 		RFLOAT u4 = u2 * u2;
 
-		// if (u2>=ua2) return 0;
-		//RFLOAT deltaf = getDeltaF(X, Y);
-		//RFLOAT gamma = K1 * deltaf * u2 + K2 * u4 - K5 - K3 + gammaOffset;
 		RFLOAT gamma = K1 * (Axx*X*X + 2.0*Axy*X*Y + Ayy*Y*Y) + K2 * u4 - K5 - K3 + gammaOffset;
 
 		RFLOAT retval;
@@ -218,20 +228,15 @@ public:
 
 		if (do_damping)
 		{
-                    RFLOAT E;
-                    if (dose >= 0.)
-                    {
-                        // Niko Grigorieff's formulae
-                        //RFLOAT d0 = 0.245 * pow(sqrt(u2), -1.665) + 2.81;
-                        // sqrt = ^0.5; -1.665*0.5 = -0.8325
-                        RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-                        E = exp(-0.5 * dose / d0);
-                    }
-                    else
-                    {
-			            E = exp(K4 * u2); // B-factor decay (K4 = -Bfac/4);
-                    }
-                    retval *= E;
+			if (dose >= 0.)
+			{
+				RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+				retval *= exp(-0.5 * dose / d0);
+			}
+			else if (K4 != 0.)
+			{
+				retval *= exp(K4 * u2); // B-factor decay (K4 = -Bfac/4);
+			}
 		}
 
 		if (do_abs)
@@ -255,16 +260,11 @@ public:
 		return retval;
 	}
 
-	RFLOAT getLowOrderGamma(RFLOAT X, RFLOAT Y) const;
-
-	// compute the local frequency of the ctf
-	// (i.e. the radial slope of 'double gamma' in getCTF())
-	// -- deprecated, use getGammaGrad().length()
-	RFLOAT getCtfFreq(RFLOAT X, RFLOAT Y);
-
-	gravis::t2Vector<RFLOAT> getGammaGrad(RFLOAT X, RFLOAT Y) const;
-
-	inline Complex getCTFP(RFLOAT X, RFLOAT Y, bool is_positive, double gammaOffset = 0.0) const
+	/// Compute CTF at (U,V). Continuous frequencies
+	inline RFLOAT getCTF(RFLOAT X, RFLOAT Y,
+	                     bool do_abs = false, bool do_only_flip_phases = false,
+	                     bool do_intact_until_first_peak = false, bool do_damping = true,
+	                     double gammaOffset = 0.0, bool do_intact_after_first_peak = false) const
 	{
 		if (obsModel != 0 && obsModel->hasMagMatrices)
 		{
@@ -276,6 +276,36 @@ public:
 			Y = Yd;
 		}
 
+		return getCTFNoMag(X, Y, do_abs, do_only_flip_phases, do_intact_until_first_peak,
+		                   do_damping, gammaOffset, do_intact_after_first_peak);
+	}
+
+	inline RFLOAT getLowOrderGammaNoMag(RFLOAT X, RFLOAT Y) const
+	{
+		RFLOAT u2 = X * X + Y * Y;
+		RFLOAT u4 = u2 * u2;
+		return K1 * (Axx * X * X + 2.0 * Axy * X * Y + Ayy * Y * Y) + K2 * u4 - K5 - K3;
+	}
+
+	RFLOAT getLowOrderGamma(RFLOAT X, RFLOAT Y) const;
+
+	// compute the local frequency of the ctf
+	// (i.e. the radial slope of 'double gamma' in getCTF())
+	// -- deprecated, use getGammaGrad().length()
+	RFLOAT getCtfFreq(RFLOAT X, RFLOAT Y);
+
+	inline gravis::t2Vector<RFLOAT> getGammaGradNoMag(RFLOAT X, RFLOAT Y) const
+	{
+		RFLOAT u2 = X * X + Y * Y;
+		return gravis::t2Vector<RFLOAT>(
+			2.0 * K1 * Axx * X + 2.0 * K1 * Axy * Y + 4.0 * K2 * u2 * X,
+			2.0 * K1 * Ayy * Y + 2.0 * K1 * Axy * X + 4.0 * K2 * u2 * Y);
+	}
+
+	gravis::t2Vector<RFLOAT> getGammaGrad(RFLOAT X, RFLOAT Y) const;
+
+	inline Complex getCTFPNoMag(RFLOAT X, RFLOAT Y, bool is_positive, double gammaOffset = 0.0) const
+	{
 		RFLOAT u2 = X * X + Y * Y;
 		RFLOAT u4 = u2 * u2;
 
@@ -292,6 +322,21 @@ public:
 		retval.imag = (is_positive) ? cosx : -cosx;
 
 		return retval;
+	}
+
+	inline Complex getCTFP(RFLOAT X, RFLOAT Y, bool is_positive, double gammaOffset = 0.0) const
+	{
+		if (obsModel != 0 && obsModel->hasMagMatrices)
+		{
+			const Matrix2D<RFLOAT>& M = obsModel->getMagMatrix(opticsGroup);
+			RFLOAT Xd = M(0,0) * X + M(0,1) * Y;
+			RFLOAT Yd = M(1,0) * X + M(1,1) * Y;
+
+			X = Xd;
+			Y = Yd;
+		}
+
+		return getCTFPNoMag(X, Y, is_positive, gammaOffset);
 	}
 
 	/// Compute Deltaf at a given direction (no longer used by getCTF)
@@ -373,6 +418,10 @@ public:
 		
 		double xs = w0 * angpix;
 		double ys = h0 * angpix;
+
+		bool hasMag;
+		RFLOAT m00, m01, m10, m11;
+		getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
 		
 		if (gammaOffset)
 		{
@@ -384,23 +433,41 @@ public:
 			}
 
 			for (int y = 0; y < h0; y++)
-			for (int x = 0; x < wh; x++)
 			{
-				double xx = x / xs;
-				double yy = (y < h0/2? y : y - h0) / ys;
+				const double yy_raw = (y < h0/2? y : y - h0) / ys;
+				for (int x = 0; x < wh; x++)
+				{
+					double xx = x / xs;
+					double yy = yy_raw;
+					if (hasMag)
+					{
+						const double xd = m00 * xx + m01 * yy;
+						const double yd = m10 * xx + m11 * yy;
+						xx = xd; yy = yd;
+					}
 
-				dest[y*wh + x] = getCTF(xx, yy, false, false, false, true, (*gammaOffset)(x,y));
+					dest[y*wh + x] = getCTFNoMag(xx, yy, false, false, false, true, (*gammaOffset)(x,y));
+				}
 			}
 		}
 		else
 		{
 			for (int y = 0; y < h0; y++)
-			for (int x = 0; x < wh; x++)
 			{
-				double xx = x / xs;
-				double yy = (y < h0/2? y : y - h0) / ys;
+				const double yy_raw = (y < h0/2? y : y - h0) / ys;
+				for (int x = 0; x < wh; x++)
+				{
+					double xx = x / xs;
+					double yy = yy_raw;
+					if (hasMag)
+					{
+						const double xd = m00 * xx + m01 * yy;
+						const double yd = m10 * xx + m11 * yy;
+						xx = xd; yy = yd;
+					}
 
-				dest[y*wh + x] = getCTF(xx,yy, false, false, false, true);
+					dest[y*wh + x] = getCTFNoMag(xx, yy, false, false, false, true);
+				}
 			}
 		}
 	}
@@ -472,16 +539,28 @@ public:
 		
 		double xs = w0 * angpix;
 		double ys = h0 * angpix;
+
+		bool hasMag;
+		RFLOAT m00, m01, m10, m11;
+		getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
 		
 		if (obsModel == 0 || !obsModel->hasEvenZernike)
 		{
 			for (int y = 0; y < h0; y++)
-			for (int x = 0; x < wh; x++)
 			{
-				double xx = x / xs;
-				double yy = (y < h0/2? y : y - h0) / ys;
-		
-				dest[y*wh + x] = getLowOrderGamma(xx,yy);
+				const double yy_raw = (y < h0/2? y : y - h0) / ys;
+				for (int x = 0; x < wh; x++)
+				{
+					double xx = x / xs;
+					double yy = yy_raw;
+					if (hasMag)
+					{
+						const double xd = m00 * xx + m01 * yy;
+						const double yd = m10 * xx + m11 * yy;
+						xx = xd; yy = yd;
+					}
+					dest[y*wh + x] = getLowOrderGammaNoMag(xx, yy);
+				}
 			}
 		}
 		else
@@ -489,12 +568,20 @@ public:
 			const BufferedImage<RFLOAT>& gammaOffset = obsModel->getGammaOffset(opticsGroup, h0);
 			
 			for (int y = 0; y < h0; y++)
-			for (int x = 0; x < wh; x++)
 			{
-				double xx = x / xs;
-				double yy = (y < h0/2? y : y - h0) / ys;
-		
-				dest[y*wh + x] = getLowOrderGamma(xx,yy) + gammaOffset(x,y);
+				const double yy_raw = (y < h0/2? y : y - h0) / ys;
+				for (int x = 0; x < wh; x++)
+				{
+					double xx = x / xs;
+					double yy = yy_raw;
+					if (hasMag)
+					{
+						const double xd = m00 * xx + m01 * yy;
+						const double yd = m10 * xx + m11 * yy;
+						xx = xd; yy = yd;
+					}
+					dest[y*wh + x] = getLowOrderGammaNoMag(xx, yy) + gammaOffset(x,y);
+				}
 			}
 		}
 	}

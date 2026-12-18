@@ -53,6 +53,7 @@ class ReferenceMap
 			Projector projectors[2];
 			int k_out, s, sh;
 			bool dualContrast, hasMask;
+			bool metadataLoaded, projectorsLoaded;
 			double angpix;
 
 			//std::vector<BufferedImage> phaseMaps, amplitudeMaps;
@@ -60,6 +61,13 @@ class ReferenceMap
 
 		void read(IOParser& parser, int argc, char *argv[]);
 		void load(int verb, bool debug);
+		void loadMetadataAndFsc(int verb, bool debug);
+		void loadProjectors(
+				int verb, bool debug,
+				int nr_threads = 1,
+				bool do_gpu = false,
+				int gpu_dev = -1,
+				size_t min_free_gpu_bytes = 0);
 
 		Image<RFLOAT> getHollowWeight(double kmin_ang, int s_out, double angpix_out);
 
@@ -72,6 +80,16 @@ class ReferenceMap
 				bool applyShift = true,
 				bool applyMtf = true,
 				bool applyCtfPadding = false);
+
+		// Extract 3D slice once per particle and produce both phase-unmodulated (predNT)
+		// and phase-modulated (predT) predictions (applyCtf=false, applyShift=false).
+		void predictAllPair(
+				const MetaDataTable& mdt,
+				ObservationModel& obs,
+				HalfSet hs, int threads,
+				std::vector<Image<Complex>>& predNT,
+				std::vector<Image<Complex>>& predT,
+				bool applyMtf = true);
 
 		Image<Complex> predict(
 				const MetaDataTable& mdt, int p,

@@ -47,6 +47,7 @@ public:
 	// Parallelized run functions
 	void runExtractParticles();
 	void run();
+	void abortJob(int exit_code = RELION_EXIT_ABORTED) override;
 
 };
 

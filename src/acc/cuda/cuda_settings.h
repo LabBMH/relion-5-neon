@@ -115,11 +115,16 @@ static void LaunchHandleError( cudaError_t err, const char *file, int line )
 // WAVG --------------------------------
 #define WAVG_BLOCK_SIZE_DATA3D	 	512
 #define WAVG_BLOCK_SIZE 	 		256
+#define WAVG_TILED_BLOCK_SIZE       128
+#define BP_TILED_BLOCK_SIZE         128
+#define ACC_TILED_MAX_ORIENTATIONS  65535ul
+#define ACC_TILED_MAX_TRANSLATIONS  4000ul
 // -------------------------------------
 
 
 // MISC --------------------------------
 #define SUMW_BLOCK_SIZE 	  	32
+#define ELEMENTWISE_BLOCK_SIZE 	256
 #define SOFTMASK_BLOCK_SIZE 	128
 #define CFTT_BLOCK_SIZE 	 	128
 #define PROBRATIO_BLOCK_SIZE 	128
@@ -138,7 +143,7 @@ static void LaunchHandleError( cudaError_t err, const char *file, int line )
 #define BACKPROJECTION4_PREFETCH_COUNT 3
 #define BP_2D_BLOCK_SIZE 128
 #define BP_REF3D_BLOCK_SIZE 128
-#define BP_DATA3D_BLOCK_SIZE 640
+#define BP_DATA3D_BLOCK_SIZE 512
 
 
 #define REF_GROUP_SIZE 3			// -- Number of references to be treated per block --

@@ -30,9 +30,14 @@ class CtfRefinerMpi : public CtfRefiner
 private:
 	MpiNode *node;
 
+protected:
+	void abortJob() override;
+
 public:
+	CtfRefinerMpi() : node(nullptr) {}
+
 	/** Destructor, calls MPI_Finalize */
-    ~CtfRefinerMpi()
+    ~CtfRefinerMpi() override
     {
         delete node;
     }

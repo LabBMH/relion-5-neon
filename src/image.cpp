@@ -143,7 +143,7 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
                                   RFLOAT tilt_deg,
                                   RFLOAT psi_deg)
 {
-	int bg_radius2 = bg_radius * bg_radius;
+	const long int bg_radius2 = (long int)bg_radius * (long int)bg_radius;
 	RFLOAT sum, sum2, n, val, d;
 	sum = sum2 = n = 0.;
 	avg = stddev = 0.;
@@ -156,23 +156,15 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
 		if (dim == 2)
 			tilt_deg = 0.;
 
-		Matrix1D<RFLOAT> coords;
-		Matrix2D<RFLOAT> A;
-
-		// Init coords
-		coords.clear();
-		coords.resize(3);
-		coords.initZeros();
-
-		// Init rotational matrix A
-		A.clear();
-		A.resize(3, 3);
+		Matrix2D<RFLOAT> A(3, 3);
 
 		// Rotate the particle (helical axes are X and Z for 2D and 3D segments respectively)
 		Euler_angles2matrix(0., tilt_deg, psi_deg, A, false);
 		// Don't put negative signs before tilt and psi values, use 'transpose' instead
 		A = A.transpose();
-		// Refer to the code in calculateBackgroundAvgStddev() for 3D implementation
+
+		const RFLOAT a00 = A(0, 0), a01 = A(0, 1), a02 = A(0, 2);
+		const RFLOAT a10 = A(1, 0), a11 = A(1, 1), a12 = A(1, 2);
 
 #ifdef DEBUG_REGULARISE_HELICAL_SEGMENTS
 		FileName fn_test;
@@ -188,35 +180,68 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
 		std::cout << "FileName = " << fn_test.c_str() << std::endl;
 #endif
 
-		// Calculate avg in the background pixels
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(I())
+		// Calculate avg in the background pixels using scalar rotation (zero per-pixel heap allocs)
+		if (dim == 2)
 		{
-			// X, Y, Z coordinates
-			if (dim == 3)
-				ZZ(coords) = ((RFLOAT)(k));
-			else
-				ZZ(coords) = 0.;
-			YY(coords) = ((RFLOAT)(i));
-			XX(coords) = ((RFLOAT)(j));
-			// Rotate
-			coords = A * coords;
-
-			// Distance from the point to helical axis (perpendicular to X axis)
-			if (dim == 3)
-				d = sqrt(YY(coords) * YY(coords) + XX(coords) * XX(coords));
-			else
-				d = ABS(YY(coords));
-
-			if (d > helical_mask_tube_outer_radius_pix)
+			const long int y0 = STARTINGY(I()), yF = FINISHINGY(I());
+			const long int x0 = STARTINGX(I()), xF = FINISHINGX(I());
+			const long int xdim = XSIZE(I());
+			const RFLOAT *data_ptr = MULTIDIM_ARRAY(I());
+			for (long int i = y0, iy = 0; i <= yF; i++, iy++)
 			{
-				val = A3D_ELEM(I(), k, i, j);
-				sum += val;
-				sum2 += val * val;
-				n += 1.;
-
+				const RFLOAT a11_i = a11 * (RFLOAT)i;
+				const RFLOAT *row = data_ptr + iy * xdim;
+				for (long int j = x0, ix = 0; j <= xF; j++, ix++)
+				{
+					const RFLOAT yrot = a10 * (RFLOAT)j + a11_i;
+					if (ABS(yrot) > helical_mask_tube_outer_radius_pix)
+					{
+						val = row[ix];
+						sum += val;
+						sum2 += val * val;
+						n += 1.;
 #ifdef DEBUG_REGULARISE_HELICAL_SEGMENTS
-				A3D_ELEM(img_test(), k, i, j) = 1.; // Mark bg pixels as 1, others as 0
+						A2D_ELEM(img_test(), i, j) = 1.;
 #endif
+					}
+				}
+			}
+		}
+		else
+		{
+			const long int z0 = STARTINGZ(I()), zF = FINISHINGZ(I());
+			const long int y0 = STARTINGY(I()), yF = FINISHINGY(I());
+			const long int x0 = STARTINGX(I()), xF = FINISHINGX(I());
+			const long int xdim = XSIZE(I());
+			const long int yxdim = YXSIZE(I());
+			const RFLOAT *data_ptr = MULTIDIM_ARRAY(I());
+			for (long int k = z0, iz = 0; k <= zF; k++, iz++)
+			{
+				const RFLOAT a02_k = a02 * (RFLOAT)k;
+				const RFLOAT a12_k = a12 * (RFLOAT)k;
+				const RFLOAT *slice = data_ptr + iz * yxdim;
+				for (long int i = y0, iy = 0; i <= yF; i++, iy++)
+				{
+					const RFLOAT a01_i_k = a01 * (RFLOAT)i + a02_k;
+					const RFLOAT a11_i_k = a11 * (RFLOAT)i + a12_k;
+					const RFLOAT *row = slice + iy * xdim;
+					for (long int j = x0, ix = 0; j <= xF; j++, ix++)
+					{
+						const RFLOAT xrot = a00 * (RFLOAT)j + a01_i_k;
+						const RFLOAT yrot = a10 * (RFLOAT)j + a11_i_k;
+						d = sqrt(yrot * yrot + xrot * xrot);
+						if (d > helical_mask_tube_outer_radius_pix)
+						{
+							val = row[ix];
+							sum += val;
+							sum2 += val * val;
+							n += 1.;
+#ifdef DEBUG_REGULARISE_HELICAL_SEGMENTS
+							A3D_ELEM(img_test(), k, i, j) = 1.;
+#endif
+						}
+					}
+				}
 			}
 		}
 		if (n < 0.9)
@@ -225,7 +250,8 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
 		}
 
 		avg = sum / n;
-		stddev = sqrt( (sum2 / n) - (avg * avg) );
+		const RFLOAT var = (sum2 / n) - (avg * avg);
+		stddev = (var > 0.) ? sqrt(var) : 0.;
 
 #ifdef DEBUG_REGULARISE_HELICAL_SEGMENTS
 		img_test.write(fn_test);
@@ -234,14 +260,30 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
 	else
 	{
 		// Calculate avg in the background pixels
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(I())
+		const long int z0 = STARTINGZ(I()), zF = FINISHINGZ(I());
+		const long int y0 = STARTINGY(I()), yF = FINISHINGY(I());
+		const long int x0 = STARTINGX(I()), xF = FINISHINGX(I());
+		const long int xdim = XSIZE(I());
+		const long int yxdim = YXSIZE(I());
+		const RFLOAT *data_ptr = MULTIDIM_ARRAY(I());
+		for (long int k = z0, iz = 0; k <= zF; k++, iz++)
 		{
-			if ( (k*k + i*i + j*j) > bg_radius2)
+			const long int k2 = k * k;
+			const RFLOAT *slice = data_ptr + iz * yxdim;
+			for (long int i = y0, iy = 0; i <= yF; i++, iy++)
 			{
-				val = A3D_ELEM(I(), k, i, j);
-				sum += val;
-				sum2 += val * val;
-				n += 1.;
+				const long int ki2 = k2 + i * i;
+				const RFLOAT *row = slice + iy * xdim;
+				for (long int j = x0, ix = 0; j <= xF; j++, ix++)
+				{
+					if (ki2 + j * j > bg_radius2)
+					{
+						val = row[ix];
+						sum += val;
+						sum2 += val * val;
+						n += 1.;
+					}
+				}
 			}
 		}
 		if (n < 0.9)
@@ -250,7 +292,8 @@ void calculateBackgroundAvgStddev(Image<RFLOAT> &I,
 		}
 
 		avg = sum / n;
-		stddev = sqrt( (sum2 / n) - (avg * avg) );
+		const RFLOAT var = (sum2 / n) - (avg * avg);
+		stddev = (var > 0.) ? sqrt(var) : 0.;
 	}
 
 	return;
@@ -265,79 +308,102 @@ void subtractBackgroundRamp(
                             RFLOAT tilt_deg,
                             RFLOAT psi_deg)
 {
-
-	int bg_radius2 = bg_radius * bg_radius;
-	fit_point3D point;
-	std::vector<fit_point3D> allpoints;
-	RFLOAT pA, pB, pC, avgbg, stddevbg, minbg, maxbg;
-
 	if (I().getDim() == 3)
 		REPORT_ERROR("ERROR %% calculateBackgroundRamp is not implemented for 3D data!");
 
+	const long int bg_radius2 = (long int)bg_radius * (long int)bg_radius;
+	const long int y0 = STARTINGY(I()), yF = FINISHINGY(I());
+	const long int x0 = STARTINGX(I()), xF = FINISHINGX(I());
+	const long int xdim = XSIZE(I());
+	RFLOAT *data_ptr = MULTIDIM_ARRAY(I());
+
+	// Zero-allocation scalar accumulation matching fitLeastSquaresPlane() (with w = 1.0) exactly
+	RFLOAT D = 0, E = 0, F = 0, G = 0, H = 0, I_cnt = 0;
+	RFLOAT J = 0, K = 0, L = 0;
+	size_t npts = 0;
+
 	if (is_helical_segment)  // not implemented for 3D data
 	{
-		Matrix1D<RFLOAT> coords;
-		Matrix2D<RFLOAT> A;
-		if (I().getDim() == 2)
-			tilt_deg = 0.;
-
-		// Init coords
-		coords.clear();
-		coords.resize(3);
-		coords.initZeros();
-
-		// Init rotational matrix A
-		A.clear();
-		A.resize(3, 3);
+		Matrix2D<RFLOAT> A(3, 3);
+		tilt_deg = 0.;
 
 		// Rotate the particle (helical axes are X and Z for 2D and 3D segments respectively)
 		// Since Z = 0, tilt_deg does not matter
 		Euler_angles2matrix(0., tilt_deg, psi_deg, A, false);
 		// Don't put negative signs before tilt and psi values, use 'transpose' instead
 		A = A.transpose();
+		const RFLOAT a10 = A(1, 0), a11 = A(1, 1);
 
-		FOR_ALL_ELEMENTS_IN_ARRAY2D(I()) // not implemented for 3D data
+		for (long int i = y0, iy = 0; i <= yF; i++, iy++)
 		{
-			ZZ(coords) = 0.;
-			YY(coords) = ((RFLOAT)(i));
-			XX(coords) = ((RFLOAT)(j));
-			// Rotate
-			coords = A * coords;
-			if (ABS(YY(coords)) > helical_mask_tube_outer_radius_pix) // not implemented for 3D data
+			const RFLOAT yd = (RFLOAT)i;
+			const RFLOAT a11_i = a11 * yd;
+			const RFLOAT *row = data_ptr + iy * xdim;
+			for (long int j = x0, ix = 0; j <= xF; j++, ix++)
 			{
-				point.x = j;
-				point.y = i;
-				point.z = A2D_ELEM(I(), i, j);
-				point.w = 1.;
-				allpoints.push_back(point);
+				const RFLOAT xd = (RFLOAT)j;
+				const RFLOAT yrot = a10 * xd + a11_i;
+				if (ABS(yrot) > helical_mask_tube_outer_radius_pix)
+				{
+					const RFLOAT z = row[ix];
+					D += xd * xd;
+					E += xd * yd;
+					F += xd;
+					G += yd * yd;
+					H += yd;
+					I_cnt += 1.;
+					J += xd * z;
+					K += yd * z;
+					L += z;
+					npts++;
+				}
 			}
 		}
-		if (allpoints.size() < 5)
+		if (npts < 5)
 			REPORT_ERROR("image.cpp::subtractBackgroundRamp(): Less than 5 pixels in background are found. Radius of helical mask is too large.");
 	}
 	else
 	{
-		FOR_ALL_ELEMENTS_IN_ARRAY2D(I())
+		for (long int i = y0, iy = 0; i <= yF; i++, iy++)
 		{
-			if (i*i + j*j > bg_radius2)
+			const long int i2 = i * i;
+			const RFLOAT yd = (RFLOAT)i;
+			const RFLOAT *row = data_ptr + iy * xdim;
+			for (long int j = x0, ix = 0; j <= xF; j++, ix++)
 			{
-				point.x = j;
-				point.y = i;
-				point.z = A2D_ELEM(I(), i, j);
-				point.w = 1.;
-				allpoints.push_back(point);
+				if (i2 + j * j > bg_radius2)
+				{
+					const RFLOAT xd = (RFLOAT)j;
+					const RFLOAT z = row[ix];
+					D += xd * xd;
+					E += xd * yd;
+					F += xd;
+					G += yd * yd;
+					H += yd;
+					I_cnt += 1.;
+					J += xd * z;
+					K += yd * z;
+					L += z;
+				}
 			}
 		}
 	}
 
-	fitLeastSquaresPlane(allpoints, pA, pB, pC);
+	const RFLOAT denom = F * F * G - 2 * E * F * H + D * H * H + E * E * I_cnt - D * G * I_cnt;
+	const RFLOAT pA = (H * H * J - G * I_cnt * J + E * I_cnt * K + F * G * L - H * (F * K + E * L)) / denom;
+	const RFLOAT pB = (E * I_cnt * J + F * F * K - D * I_cnt * K + D * H * L - F * (H * J + E * L)) / denom;
+	const RFLOAT pC = (F * G * J - E * H * J - E * F * K + D * H * K + E * E * L - D * G * L) / denom;
 
-	// Substract the plane from the image
-	FOR_ALL_ELEMENTS_IN_ARRAY2D(I())
+	// Subtract the plane from the image
+	for (long int i = y0, iy = 0; i <= yF; i++, iy++)
 	{
-		A2D_ELEM(I(), i, j) -= pA * j + pB * i + pC;
+		const RFLOAT pB_i = pB * (RFLOAT)i;
+		RFLOAT *row = data_ptr + iy * xdim;
+		for (long int j = x0, ix = 0; j <= xF; j++, ix++)
+		{
+			row[ix] -= pA * (RFLOAT)j + pB_i + pC;
+		}
 	}
-
 }
 
 

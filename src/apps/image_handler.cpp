@@ -29,8 +29,144 @@
 #ifdef HAVE_PNG
 #include <src/jaz/gravis/tImage.h>
 #endif
+#include <src/fftw_plan_cache.h>
+#include <src/mrcs_reader.h>
+#include <src/mrcs_writer.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <exception>
 #include <map>
+#include <unordered_map>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace
+{
+
+struct ImgHandlerThreadWork
+{
+	MultidimArray<RFLOAT> in_arr;
+	MultidimArray<RFLOAT> out_arr;
+	MultidimArray<Complex> FT;
+	MultidimArray<Complex> FT2;
+#ifdef RELION_SINGLE_PRECISION
+	relion_fftw::AlignedBuffer<float> rbuf;
+	relion_fftw::AlignedBuffer<fftwf_complex> cbuf;
+#else
+	relion_fftw::AlignedBuffer<double> rbuf;
+	relion_fftw::AlignedBuffer<fftw_complex> cbuf;
+#endif
+};
+
+inline void fft2dForwardAligned(
+	const MultidimArray<RFLOAT> &img,
+	MultidimArray<Complex> &FT,
+	ImgHandlerThreadWork &tw)
+{
+	static_assert(sizeof(Complex) == 2 * sizeof(RFLOAT), "Complex layout mismatch");
+	const int ny = static_cast<int>(YSIZE(img));
+	const int nx = static_cast<int>(XSIZE(img));
+	const int fx = nx / 2 + 1;
+	const size_t nreal = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+	const size_t ncomp = static_cast<size_t>(ny) * static_cast<size_t>(fx);
+
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_plan plan = relion_fftw::AlignedFloatPlanCache2D::getR2C(ny, nx);
+#else
+	fftw_plan plan = relion_fftw::AlignedPlanCache2D::getR2C(ny, nx);
+#endif
+	tw.rbuf.ensure(nreal);
+	tw.cbuf.ensure(ncomp);
+	std::memcpy(tw.rbuf.data(), MULTIDIM_ARRAY(img), nreal * sizeof(RFLOAT));
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_execute_dft_r2c(plan, tw.rbuf.data(), tw.cbuf.data());
+#else
+	fftw_execute_dft_r2c(plan, tw.rbuf.data(), tw.cbuf.data());
+#endif
+	if (YSIZE(FT) != ny || XSIZE(FT) != fx || ZSIZE(FT) != 1 || NSIZE(FT) != 1)
+		FT.resizeNoCp(1, 1, ny, fx);
+	const RFLOAT inv_size = static_cast<RFLOAT>(1.0) / static_cast<RFLOAT>(nreal);
+	Complex *dst = MULTIDIM_ARRAY(FT);
+	for (size_t i = 0; i < ncomp; i++)
+	{
+		dst[i].real = tw.cbuf.data()[i][0] * inv_size;
+		dst[i].imag = tw.cbuf.data()[i][1] * inv_size;
+	}
+}
+
+inline void fft2dInverseAligned(
+	const MultidimArray<Complex> &FT,
+	MultidimArray<RFLOAT> &img,
+	int ny, int nx,
+	ImgHandlerThreadWork &tw)
+{
+	const int fx = nx / 2 + 1;
+	const size_t nreal = static_cast<size_t>(ny) * static_cast<size_t>(nx);
+	const size_t ncomp = static_cast<size_t>(ny) * static_cast<size_t>(fx);
+
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_plan plan = relion_fftw::AlignedFloatPlanCache2D::getC2R(ny, nx);
+#else
+	fftw_plan plan = relion_fftw::AlignedPlanCache2D::getC2R(ny, nx);
+#endif
+	tw.cbuf.ensure(ncomp);
+	tw.rbuf.ensure(nreal);
+	std::memcpy(tw.cbuf.data(), MULTIDIM_ARRAY(FT), ncomp * sizeof(Complex));
+#ifdef RELION_SINGLE_PRECISION
+	fftwf_execute_dft_c2r(plan, tw.cbuf.data(), tw.rbuf.data());
+#else
+	fftw_execute_dft_c2r(plan, tw.cbuf.data(), tw.rbuf.data());
+#endif
+	if (YSIZE(img) != ny || XSIZE(img) != nx || ZSIZE(img) != 1 || NSIZE(img) != 1)
+		img.resizeNoCp(1, 1, ny, nx);
+	std::memcpy(MULTIDIM_ARRAY(img), tw.rbuf.data(), nreal * sizeof(RFLOAT));
+}
+
+inline void resizeMap2dAligned(MultidimArray<RFLOAT> &img, int newsize, ImgHandlerThreadWork &tw)
+{
+	fft2dForwardAligned(img, tw.FT, tw);
+	windowFourierTransform(tw.FT, tw.FT2, newsize);
+	fft2dInverseAligned(tw.FT2, img, newsize, newsize, tw);
+}
+
+inline void encodeImgSlice(
+	const RFLOAT *src, size_t npix, bool write_float16,
+	uint8_t *dst, relion_io::MrcsBufferedStackWriter::SliceStats &st)
+{
+#ifdef RELION_SINGLE_PRECISION
+	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP32(src, npix);
+	if (write_float16)
+	{
+		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
+		for (size_t i = 0; i < npix; i++)
+			out16[i] = float2half(src[i]);
+	}
+	else
+	{
+		std::memcpy(dst, src, npix * sizeof(float));
+	}
+#else
+	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP64(src, npix);
+	if (write_float16)
+	{
+		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
+		for (size_t i = 0; i < npix; i++)
+			out16[i] = float2half(static_cast<float>(src[i]));
+	}
+	else
+	{
+		float *out32 = reinterpret_cast<float *>(dst);
+		for (size_t i = 0; i < npix; i++)
+			out32[i] = static_cast<float>(src[i]);
+	}
+#endif
+}
+
+} // anonymous namespace
 
 class image_handler_parameters
 {
@@ -44,7 +180,7 @@ class image_handler_parameters
 	int color_scheme; // There is a global variable called colour_scheme in displayer.h!
 
 	std::string directional;
-   	int verb;
+   	int verb, nr_threads;
 	// I/O Parser
 	IOParser parser;
 	ObservationModel obsModel;
@@ -75,6 +211,8 @@ class image_handler_parameters
 		fn_in = parser.getOption("--i", "Input STAR file, image (.mrc) or movie/stack (.mrcs)");
 		fn_out = parser.getOption("--o", "Output name (for STAR-input: insert this string before each image's extension)", "");
 		write_float16  = parser.checkOption("--float16", "Write in half-precision 16 bit floating point numbers (MRC mode 12), instead of 32 bit (MRC mode 0).");
+		nr_threads = textToInteger(parser.getOption("--j", "Number of threads to run in parallel (for 2D .mrcs stacks)", "1"));
+		if (nr_threads < 1) nr_threads = 1;
 
 		int cst_section = parser.addSection("image-by-constant operations");
 		multiply_constant = textToFloat(parser.getOption("--multiply_constant", "Multiply the image(s) pixel values by this constant", "1"));
@@ -830,6 +968,7 @@ class image_handler_parameters
 				Image<RFLOAT> tmp;
 				FileName fn_tmp;
 				tmp.read(fn_in, false); //false means do not read image now, only header
+				MD.reserve(static_cast<size_t>(NSIZE(tmp())));
 				for (int i = 1; i <= NSIZE(tmp()); i++)
 				{
 					MD.addObject();
@@ -851,6 +990,671 @@ class image_handler_parameters
    			init_progress_bar(MD.numberOfObjects());
 
 		bool do_md_out = false;
+		const long int nr_md_objs = MD.numberOfObjects();
+
+		// Probe first image header upfront for 2D .mrcs stack fast paths
+		bool fast_handled = false;
+		if (nr_md_objs > 1 && !do_average_all_frames && !(bin_avg > 0 || (avg_first >= 0 && avg_last >= 0)))
+		{
+			FileName fn_img0;
+			MD.getValue(EMDL_IMAGE_NAME, fn_img0, 0);
+			Image<RFLOAT> Ihead0;
+			Ihead0.read(fn_img0, false);
+			Ihead0.getDimensions(xdim, ydim, zdim, ndim);
+			const RFLOAT in0_header_angpix = Ihead0.samplingRateX();
+
+			// Fast Path A: --stats over 2D .mrcs stacks (MrcsFastReader + OpenMP, exact stdout order)
+			if (do_stats && zdim == 1 && ndim == 1)
+			{
+				int eff_threads = nr_threads;
+#ifndef _OPENMP
+				eff_threads = 1;
+#endif
+				if (eff_threads > nr_md_objs) eff_threads = static_cast<int>(nr_md_objs);
+				if (eff_threads < 1) eff_threads = 1;
+
+				MrcsFastReader::MrcsFdCache fd_cache;
+				std::unordered_map<std::string, RFLOAT> stack_angpix_cache;
+				std::vector<uint8_t> read_scratch;
+
+				struct StatsRow
+				{
+					FileName fn;
+					long int sx = 0, sy = 0, sz = 1, sn = 1;
+					RFLOAT avg = 0., stddev = 0., minval = 0., maxval = 0., hdr_angpix = 1.;
+					bool loaded = false;
+				};
+
+				const size_t approx_slice_bytes = static_cast<size_t>(xdim) * static_cast<size_t>(ydim) * sizeof(RFLOAT);
+				long int batch_size = (approx_slice_bytes > 0)
+					? static_cast<long int>((32ULL * 1024ULL * 1024ULL) / approx_slice_bytes)
+					: 128;
+				if (batch_size < eff_threads * 4) batch_size = eff_threads * 4;
+				if (batch_size > 256) batch_size = 256;
+				if (batch_size < 1) batch_size = 1;
+
+				std::vector<MultidimArray<RFLOAT> > batch_imgs;
+				std::vector<StatsRow> batch_rows;
+
+				for (long int b_start = 0; b_start < nr_md_objs; b_start += batch_size)
+				{
+					const long int b_end = std::min(nr_md_objs, b_start + batch_size);
+					const long int b_len = b_end - b_start;
+					const size_t B = static_cast<size_t>(b_len);
+
+					batch_imgs.resize(B);
+					batch_rows.assign(B, StatsRow());
+
+					std::unordered_map<std::string, std::vector<MrcsFastReader::SliceRequest> > stack_groups;
+					std::vector<size_t> fallback_indices;
+
+					for (size_t bi = 0; bi < B; bi++)
+					{
+						const long int obj_id = b_start + static_cast<long int>(bi);
+						FileName fn_e;
+						MD.getValue(EMDL_IMAGE_NAME, fn_e, obj_id);
+						batch_rows[bi].fn = fn_e;
+
+						long int sl_1based = -1;
+						FileName fn_st;
+						fn_e.decompose(sl_1based, fn_st);
+						if (MrcsFastReader::isFastMrcsEligible(fn_st, sl_1based))
+						{
+							stack_groups[fn_st].push_back(MrcsFastReader::SliceRequest{sl_1based - 1, bi});
+						}
+						else
+						{
+							fallback_indices.push_back(bi);
+						}
+					}
+
+					for (auto &kv : stack_groups)
+					{
+						const FileName fn_st(kv.first);
+						auto &reqs = kv.second;
+						std::sort(reqs.begin(), reqs.end(),
+							[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+								return a.slice_idx < b.slice_idx;
+							});
+
+						auto it_ap = stack_angpix_cache.find(kv.first);
+						RFLOAT st_angpix = 1.0;
+						if (it_ap != stack_angpix_cache.end())
+						{
+							st_angpix = it_ap->second;
+						}
+						else
+						{
+							Image<RFLOAT> Ihdr;
+							Ihdr.read(batch_rows[reqs[0].dst_index].fn, false);
+							st_angpix = Ihdr.samplingRateX();
+							stack_angpix_cache.emplace(kv.first, st_angpix);
+						}
+
+						bool ok = MrcsFastReader::readSortedStackRaw(
+							fn_st, reqs, read_scratch,
+							[&](size_t dst_idx, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool {
+								batch_imgs[dst_idx].resizeNoCp(1, 1, meta.ny, meta.nx);
+								const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+								MrcsFastReader::decodeSlice<RFLOAT>(
+									raw_ptr, npix, meta.mode, meta.swap,
+									MULTIDIM_ARRAY(batch_imgs[dst_idx]));
+								batch_rows[dst_idx].sx = meta.nx;
+								batch_rows[dst_idx].sy = meta.ny;
+								batch_rows[dst_idx].sz = 1;
+								batch_rows[dst_idx].sn = 1;
+								batch_rows[dst_idx].hdr_angpix = st_angpix;
+								batch_rows[dst_idx].loaded = true;
+								return true;
+							},
+							false, 8ULL << 20, &fd_cache);
+						if (!ok)
+						{
+							for (const auto &r : reqs)
+								fallback_indices.push_back(r.dst_index);
+						}
+					}
+
+					for (size_t bi : fallback_indices)
+					{
+						Image<RFLOAT> Iin_fb;
+						Iin_fb.read(batch_rows[bi].fn);
+						batch_imgs[bi] = Iin_fb();
+						batch_rows[bi].sx = XSIZE(Iin_fb());
+						batch_rows[bi].sy = YSIZE(Iin_fb());
+						batch_rows[bi].sz = ZSIZE(Iin_fb());
+						batch_rows[bi].sn = NSIZE(Iin_fb());
+						batch_rows[bi].hdr_angpix = Iin_fb.samplingRateX();
+						batch_rows[bi].loaded = true;
+					}
+
+					#pragma omp parallel for schedule(static) if(eff_threads > 1) num_threads(eff_threads)
+					for (long int bi_l = 0; bi_l < b_len; bi_l++)
+					{
+						const size_t bi = static_cast<size_t>(bi_l);
+						batch_imgs[bi].computeStats(
+							batch_rows[bi].avg, batch_rows[bi].stddev,
+							batch_rows[bi].minval, batch_rows[bi].maxval);
+					}
+
+					// Print in exact 0..N-1 order
+					for (size_t bi = 0; bi < B; bi++)
+					{
+						const StatsRow &r = batch_rows[bi];
+						std::cout << r.fn << " : (x,y,z,n)= " << r.sx << " x " << r.sy << " x " << r.sz << " x " << r.sn
+						          << " ; avg= " << r.avg << " stddev= " << r.stddev
+						          << " minval= " << r.minval << " maxval= " << r.maxval
+						          << "; angpix = " << r.hdr_angpix << std::endl;
+					}
+				}
+				i_img = static_cast<int>(nr_md_objs);
+				fast_handled = true;
+			}
+			// Fast Path B: 2D .mrcs stack transforms -> single atomic .mrcs output stack
+			else if (!do_stats && !do_calc_com &&
+			         !do_avg_ampl && !do_avg_ampl2 && !do_avg_ampl2_ali && !do_average &&
+			         zdim == 1 && ndim == 1 &&
+			         fn_fsc == "" && !do_power && !do_guinier && !do_power_image &&
+			         fn_cosDPhi == "" && !do_optimise_scale_subtract &&
+			         randomize_at <= 0. && !do_shiftCOM && fn_div == "" &&
+			         fn_adjust_power == "" && fn_sym == "" && !do_flipZ &&
+			         directional == "" && logfilter <= 0. &&
+			         !(requested_angpix > 0. && xdim != ydim) &&
+			         !(lowpass > 0. && xdim != ydim))
+			{
+				const bool single_mrcs_out = (fn_out.getExtension() == "mrcs" && !fn_out.contains("@"));
+				const bool suffix_single_stack_out = (!single_mrcs_out && !input_is_star && input_is_stack &&
+					FileName(fn_in.insertBeforeExtension("_" + fn_out).getExtension()).toLowercase() == "mrcs");
+
+				if (single_mrcs_out || suffix_single_stack_out)
+				{
+					const FileName fn_stack_out = single_mrcs_out
+						? fn_out
+						: fn_in.insertBeforeExtension("_" + fn_out);
+
+					// Perform one-time Iop/avg_ampl initialization matching stock i_img == 0
+					if (fn_mult != "")
+						Iop.read(fn_mult);
+					else if (fn_add != "")
+						Iop.read(fn_add);
+					else if (fn_subtract != "")
+						Iop.read(fn_subtract);
+					else if (fn_fourfilter != "")
+					{
+						Iop.read(fn_fourfilter);
+						Iop().setXmippOrigin();
+					}
+					else if (fn_correct_ampl != "")
+					{
+						Iop.read(fn_correct_ampl);
+						MultidimArray<RFLOAT> spectrum, count;
+						spectrum.initZeros(YSIZE(Iop()));
+						count.initZeros(YSIZE(Iop()));
+						FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Iop())
+						{
+							long int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
+							spectrum(idx) += dAkij(Iop(), k, i, j);
+							count(idx) += 1.;
+						}
+						FOR_ALL_ELEMENTS_IN_ARRAY1D(spectrum)
+						{
+							if (A1D_ELEM(count, i) > 0.)
+								A1D_ELEM(spectrum, i) /= A1D_ELEM(count, i);
+						}
+						FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Iop())
+						{
+							long int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
+							if (idx > minr_ampl_corr)
+								dAkij(Iop(), k, i, j) /= spectrum(idx);
+							else
+								dAkij(Iop(), k, i, j) = 1.;
+						}
+						avg_ampl = Iop();
+					}
+
+					if (fn_mult != "" || fn_add != "" || fn_subtract != "")
+						if (XSIZE(Iop()) != xdim || YSIZE(Iop()) != ydim || ZSIZE(Iop()) != zdim)
+							REPORT_ERROR("Error: operate-image is not of the correct size");
+
+					if (angpix < 0 && (requested_angpix > 0 || fn_correct_ampl != "" ||
+					                   fabs(bfactor) > 0 || lowpass > 0 || highpass > 0))
+					{
+						angpix = in0_header_angpix;
+						std::cerr << "WARNING: You did not specify --angpix. The pixel size in the image header, "
+						          << angpix << " A/px, is used." << std::endl;
+					}
+
+					int out_xdim = xdim;
+					int out_ydim = ydim;
+					int rescale_newsize = -1;
+					if (requested_angpix > 0.)
+					{
+						rescale_newsize = ROUND(xdim * (angpix / requested_angpix));
+						rescale_newsize -= rescale_newsize % 2;
+						real_angpix = xdim * angpix / rescale_newsize;
+						if (fabs(real_angpix - requested_angpix) / requested_angpix > 0.001)
+							std::cerr << "WARNING: Although the requested pixel size (--rescale_angpix) is "
+							          << requested_angpix << " A/px, the actual pixel size will be "
+							          << real_angpix << " A/px due to rounding of the box size to an even number. The latter value is set to the image header. You can overwrite the header pixel size by --force_header_angpix."
+							          << std::endl;
+						out_xdim = rescale_newsize;
+						out_ydim = rescale_newsize;
+						my_new_box_size = rescale_newsize;
+					}
+					if (new_box > 0 && out_xdim != new_box)
+					{
+						out_xdim = new_box;
+						out_ydim = new_box;
+						my_new_box_size = new_box;
+					}
+
+					RFLOAT out_header_angpix = in0_header_angpix;
+					if (requested_angpix > 0.) out_header_angpix = real_angpix;
+					if (force_header_angpix > 0.)
+					{
+						out_header_angpix = force_header_angpix;
+						std::cout << "As requested by --force_header_angpix, the pixel size in the image header is set to "
+						          << force_header_angpix << " A/px." << std::endl;
+					}
+
+					int eff_threads = nr_threads;
+#ifndef _OPENMP
+					eff_threads = 1;
+#endif
+					if (eff_threads > nr_md_objs) eff_threads = static_cast<int>(nr_md_objs);
+					if (eff_threads < 1) eff_threads = 1;
+
+					// Pre-warm cached 2D FFTW plans before entering OpenMP
+					const bool uses_fft_orig = (fn_correct_ampl != "" || fn_fourfilter != "" ||
+					                            fabs(bfactor) > 0. || lowpass > 0. || highpass > 0. ||
+					                            requested_angpix > 0.);
+					if (uses_fft_orig)
+					{
+#ifdef RELION_SINGLE_PRECISION
+						(void)relion_fftw::AlignedFloatPlanCache2D::getR2C(ydim, xdim);
+						if (fn_correct_ampl != "" || fn_fourfilter != "" ||
+						    fabs(bfactor) > 0. || lowpass > 0. || highpass > 0.)
+							(void)relion_fftw::AlignedFloatPlanCache2D::getC2R(ydim, xdim);
+						if (rescale_newsize > 0)
+							(void)relion_fftw::AlignedFloatPlanCache2D::getC2R(rescale_newsize, rescale_newsize);
+#else
+						(void)relion_fftw::AlignedPlanCache2D::getR2C(ydim, xdim);
+						if (fn_correct_ampl != "" || fn_fourfilter != "" ||
+						    fabs(bfactor) > 0. || lowpass > 0. || highpass > 0.)
+							(void)relion_fftw::AlignedPlanCache2D::getC2R(ydim, xdim);
+						if (rescale_newsize > 0)
+							(void)relion_fftw::AlignedPlanCache2D::getC2R(rescale_newsize, rescale_newsize);
+#endif
+					}
+
+					std::vector<ImgHandlerThreadWork> works(static_cast<size_t>(eff_threads));
+					relion_io::MrcsBufferedStackWriter writer;
+					writer.open(
+						fn_stack_out, out_xdim, out_ydim, static_cast<double>(out_header_angpix),
+						write_float16,
+						relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV,
+						8ULL * 1024ULL * 1024ULL);
+
+					const size_t out_npix = static_cast<size_t>(out_xdim) * static_cast<size_t>(out_ydim);
+					const size_t out_slice_bytes = writer.sliceBytes();
+					const size_t in_slice_mem = static_cast<size_t>(xdim) * static_cast<size_t>(ydim) * sizeof(RFLOAT);
+					const size_t per_img_bytes = out_slice_bytes + in_slice_mem;
+					long int batch_size = (per_img_bytes > 0)
+						? static_cast<long int>((32ULL * 1024ULL * 1024ULL) / per_img_bytes)
+						: 64;
+					if (batch_size < eff_threads * 4) batch_size = eff_threads * 4;
+					if (batch_size > 256) batch_size = 256;
+					if (batch_size < 1) batch_size = 1;
+
+					MrcsFastReader::MrcsFdCache fd_cache;
+					std::vector<uint8_t> read_scratch;
+					std::vector<MultidimArray<RFLOAT> > batch_in;
+					std::vector<RFLOAT> batch_psi;
+					std::vector<uint8_t> batch_out_raw;
+					std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> batch_stats;
+
+					for (long int b_start = 0; b_start < nr_md_objs; b_start += batch_size)
+					{
+						const long int b_end = std::min(nr_md_objs, b_start + batch_size);
+						const long int b_len = b_end - b_start;
+						const size_t B = static_cast<size_t>(b_len);
+
+						batch_in.resize(B);
+						batch_psi.assign(B, 0.);
+						batch_out_raw.resize(B * out_slice_bytes);
+						batch_stats.resize(B);
+
+						std::vector<FileName> batch_fns(B);
+						std::unordered_map<std::string, std::vector<MrcsFastReader::SliceRequest> > stack_groups;
+						std::vector<size_t> fallback_indices;
+
+						for (size_t bi = 0; bi < B; bi++)
+						{
+							const long int obj_id = b_start + static_cast<long int>(bi);
+							FileName fn_e;
+							MD.getValue(EMDL_IMAGE_NAME, fn_e, obj_id);
+							batch_fns[bi] = fn_e;
+							RFLOAT psi_val = 0.;
+							if (MD.getValue(EMDL_ORIENT_PSI, psi_val, obj_id))
+								batch_psi[bi] = psi_val;
+
+							long int sl_1based = -1;
+							FileName fn_st;
+							fn_e.decompose(sl_1based, fn_st);
+							if (MrcsFastReader::isFastMrcsEligible(fn_st, sl_1based))
+							{
+								stack_groups[fn_st].push_back(MrcsFastReader::SliceRequest{sl_1based - 1, bi});
+							}
+							else
+							{
+								fallback_indices.push_back(bi);
+							}
+						}
+
+						for (auto &kv : stack_groups)
+						{
+							const FileName fn_st(kv.first);
+							auto &reqs = kv.second;
+							std::sort(reqs.begin(), reqs.end(),
+								[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+									return a.slice_idx < b.slice_idx;
+								});
+							bool ok = MrcsFastReader::readSortedStackRaw(
+								fn_st, reqs, read_scratch,
+								[&](size_t dst_idx, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool {
+									if (meta.nx != xdim || meta.ny != ydim)
+										return false;
+									batch_in[dst_idx].resizeNoCp(1, 1, meta.ny, meta.nx);
+									const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+									MrcsFastReader::decodeSlice<RFLOAT>(
+										raw_ptr, npix, meta.mode, meta.swap,
+										MULTIDIM_ARRAY(batch_in[dst_idx]));
+									return true;
+								},
+								false, 8ULL << 20, &fd_cache);
+							if (!ok)
+							{
+								for (const auto &r : reqs)
+									fallback_indices.push_back(r.dst_index);
+							}
+						}
+
+						for (size_t bi : fallback_indices)
+						{
+							Image<RFLOAT> Iin_fb;
+							Iin_fb.read(batch_fns[bi]);
+							if (XSIZE(Iin_fb()) != xdim || YSIZE(Iin_fb()) != ydim || ZSIZE(Iin_fb()) != 1)
+								REPORT_ERROR("Error: mixed image dimensions in 2D .mrcs stack output are not supported.");
+							batch_in[bi] = Iin_fb();
+						}
+
+						std::atomic<bool> has_error(false);
+						std::exception_ptr caught_ex;
+
+						#pragma omp parallel for schedule(static) if(eff_threads > 1) num_threads(eff_threads)
+						for (long int bi_l = 0; bi_l < b_len; bi_l++)
+						{
+							if (has_error.load(std::memory_order_relaxed)) continue;
+							try
+							{
+								const size_t bi = static_cast<size_t>(bi_l);
+#ifdef _OPENMP
+								const int tid = (eff_threads > 1) ? omp_get_thread_num() : 0;
+#else
+								const int tid = 0;
+#endif
+								ImgHandlerThreadWork &tw = works[static_cast<size_t>(tid)];
+								MultidimArray<RFLOAT> &in_arr = batch_in[bi];
+								MultidimArray<RFLOAT> &out_arr = tw.out_arr;
+								out_arr.resizeNoCp(1, 1, ydim, xdim);
+								out_arr.xinit = 0; out_arr.yinit = 0; out_arr.zinit = 0;
+
+								if (do_add_edge)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+									{
+										if (j < edge_x0)
+											DIRECT_A2D_ELEM(in_arr, i, j) = DIRECT_A2D_ELEM(in_arr, i, edge_x0);
+										else if (j > edge_xF)
+											DIRECT_A2D_ELEM(in_arr, i, j) = DIRECT_A2D_ELEM(in_arr, i, edge_xF);
+									}
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+									{
+										if (i < edge_y0)
+											DIRECT_A2D_ELEM(in_arr, i, j) = DIRECT_A2D_ELEM(in_arr, edge_y0, j);
+										else if (i > edge_yF)
+											DIRECT_A2D_ELEM(in_arr, i, j) = DIRECT_A2D_ELEM(in_arr, edge_yF, j);
+									}
+								}
+
+								if (do_flipXY)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+									{
+										DIRECT_A2D_ELEM(out_arr, i, j) = DIRECT_A2D_ELEM(in_arr, j, i);
+									}
+								}
+								else if (do_flipmXY)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+									{
+										DIRECT_A2D_ELEM(out_arr, i, j) = DIRECT_A2D_ELEM(in_arr, XSIZE(in_arr) - 1 - j, YSIZE(in_arr) - 1 - i);
+									}
+								}
+								else
+								{
+									std::memcpy(MULTIDIM_ARRAY(out_arr), MULTIDIM_ARRAY(in_arr),
+										static_cast<size_t>(NZYXSIZE(in_arr)) * sizeof(RFLOAT));
+								}
+
+								if (do_remove_nan)
+								{
+									out_arr.setXmippOrigin();
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+									{
+										RFLOAT v = DIRECT_MULTIDIM_ELEM(out_arr, n);
+										if (std::isnan(v) || std::isinf(v))
+											DIRECT_MULTIDIM_ELEM(out_arr, n) = replace_nan;
+									}
+								}
+
+								if (fabs(multiply_constant - 1.) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) *= multiply_constant;
+								}
+								else if (fabs(divide_constant - 1.) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) /= divide_constant;
+								}
+								else if (fabs(add_constant) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) += add_constant;
+								}
+								else if (fabs(subtract_constant) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) -= subtract_constant;
+								}
+								else if (fn_mult != "")
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) *= DIRECT_MULTIDIM_ELEM(Iop(), n);
+								}
+								else if (fn_add != "")
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) += DIRECT_MULTIDIM_ELEM(Iop(), n);
+								}
+								else if (fn_subtract != "")
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+										DIRECT_MULTIDIM_ELEM(out_arr, n) -= DIRECT_MULTIDIM_ELEM(Iop(), n);
+								}
+								else if (fn_correct_ampl != "")
+								{
+									fft2dForwardAligned(in_arr, tw.FT, tw);
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(tw.FT)
+										DIRECT_MULTIDIM_ELEM(tw.FT, n) /= DIRECT_MULTIDIM_ELEM(avg_ampl, n);
+									fft2dInverseAligned(tw.FT, in_arr, ydim, xdim, tw);
+									std::memcpy(MULTIDIM_ARRAY(out_arr), MULTIDIM_ARRAY(in_arr),
+										static_cast<size_t>(NZYXSIZE(in_arr)) * sizeof(RFLOAT));
+								}
+								else if (fn_fourfilter != "")
+								{
+									fft2dForwardAligned(in_arr, tw.FT, tw);
+									Matrix2D<RFLOAT> A;
+									rotation2DMatrix(batch_psi[bi], A);
+									FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(tw.FT)
+									{
+										int jpp = ROUND(jp * A(0, 0) + ip * A(0, 1));
+										int ipp = ROUND(jp * A(1, 0) + ip * A(1, 1));
+										int kpp = kp;
+										RFLOAT fil;
+										if (jpp >= STARTINGX(Iop()) && jpp <= FINISHINGX(Iop()) &&
+										    ipp >= STARTINGY(Iop()) && ipp <= FINISHINGY(Iop()))
+											fil = A3D_ELEM(Iop(), kpp, ipp, jpp);
+										else
+											fil = 0.;
+										DIRECT_A3D_ELEM(tw.FT, k, i, j) *= fil;
+									}
+									fft2dInverseAligned(tw.FT, in_arr, ydim, xdim, tw);
+									std::memcpy(MULTIDIM_ARRAY(out_arr), MULTIDIM_ARRAY(in_arr),
+										static_cast<size_t>(NZYXSIZE(in_arr)) * sizeof(RFLOAT));
+								}
+
+								if (fabs(bfactor) > 0.)
+								{
+									fft2dForwardAligned(out_arr, tw.FT, tw);
+									applyBFactorToMap(tw.FT, static_cast<int>(XSIZE(out_arr)), bfactor, angpix);
+									fft2dInverseAligned(tw.FT, out_arr, static_cast<int>(YSIZE(out_arr)), static_cast<int>(XSIZE(out_arr)), tw);
+								}
+
+								if (lowpass > 0.)
+								{
+									fft2dForwardAligned(out_arr, tw.FT, tw);
+									lowPassFilterMap(tw.FT, static_cast<int>(XSIZE(out_arr)), lowpass, angpix, filter_edge_width, false);
+									fft2dInverseAligned(tw.FT, out_arr, static_cast<int>(YSIZE(out_arr)), static_cast<int>(XSIZE(out_arr)), tw);
+								}
+
+								if (highpass > 0.)
+								{
+									fft2dForwardAligned(out_arr, tw.FT, tw);
+									lowPassFilterMap(tw.FT, static_cast<int>(XSIZE(out_arr)), highpass, angpix, filter_edge_width, true);
+									fft2dInverseAligned(tw.FT, out_arr, static_cast<int>(YSIZE(out_arr)), static_cast<int>(XSIZE(out_arr)), tw);
+								}
+
+								if (do_flipX)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+										DIRECT_A2D_ELEM(out_arr, i, j) = DIRECT_A2D_ELEM(in_arr, i, XSIZE(in_arr) - 1 - j);
+								}
+								else if (do_flipY)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+										DIRECT_A2D_ELEM(out_arr, i, j) = DIRECT_A2D_ELEM(in_arr, YSIZE(in_arr) - 1 - i, j);
+								}
+								else if (do_invert_hand)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(in_arr)
+									{
+										long int dest_x = (j == 0) ? 0 : (XSIZE(in_arr) - j);
+										DIRECT_A2D_ELEM(out_arr, i, j) = DIRECT_A2D_ELEM(in_arr, i, dest_x);
+									}
+								}
+								else if (fabs(pix_val + 999) > 0.1)
+								{
+									out_arr = in_arr;
+									DIRECT_A2D_ELEM(out_arr, pix_y, pix_x) = pix_val;
+								}
+
+								if (fabs(shift_x) > 0. || fabs(shift_y) > 0.)
+								{
+									Matrix1D<RFLOAT> shift(2);
+									XX(shift) = shift_x;
+									YY(shift) = shift_y;
+									selfTranslate(out_arr, shift, DONT_WRAP);
+								}
+
+								if (requested_angpix > 0.)
+								{
+									resizeMap2dAligned(out_arr, rescale_newsize, tw);
+								}
+
+								if (new_box > 0 && XSIZE(out_arr) != new_box)
+								{
+									out_arr.setXmippOrigin();
+									out_arr.window(
+										FIRST_XMIPP_INDEX(new_box), FIRST_XMIPP_INDEX(new_box),
+										LAST_XMIPP_INDEX(new_box),  LAST_XMIPP_INDEX(new_box));
+								}
+
+								if (fabs(threshold_above - 999.) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+									{
+										if (DIRECT_MULTIDIM_ELEM(out_arr, n) > threshold_above)
+											DIRECT_MULTIDIM_ELEM(out_arr, n) = threshold_above;
+									}
+								}
+								if (fabs(threshold_below + 999.) > 0.)
+								{
+									FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(out_arr)
+									{
+										if (DIRECT_MULTIDIM_ELEM(out_arr, n) < threshold_below)
+											DIRECT_MULTIDIM_ELEM(out_arr, n) = threshold_below;
+									}
+								}
+
+								encodeImgSlice(
+									MULTIDIM_ARRAY(out_arr), out_npix, write_float16,
+									batch_out_raw.data() + bi * out_slice_bytes,
+									batch_stats[bi]);
+							}
+							catch (...)
+							{
+								#pragma omp critical(imghandler_err)
+								{
+									if (!has_error.load(std::memory_order_relaxed))
+									{
+										caught_ex = std::current_exception();
+										has_error.store(true, std::memory_order_relaxed);
+									}
+								}
+							}
+						} // end omp parallel for
+
+						if (caught_ex)
+							std::rethrow_exception(caught_ex);
+
+						// Serial ordered write to atomic buffered stack writer + update MD
+						for (size_t bi = 0; bi < B; bi++)
+						{
+							const long int obj_id = b_start + static_cast<long int>(bi);
+							writer.appendPreconvertedSlice(
+								batch_out_raw.data() + bi * out_slice_bytes,
+								batch_stats[bi]);
+							FileName my_fn_out;
+							my_fn_out.compose(obj_id + 1, fn_stack_out);
+							MD.setValue(EMDL_IMAGE_NAME, my_fn_out, obj_id);
+						}
+
+						i_img = static_cast<int>(b_end);
+						if (verb > 0)
+							progress_bar(b_end);
+					} // end batch loop
+
+					fd_cache.clear();
+					writer.finalize();
+					do_md_out = true;
+					fast_handled = true;
+				}
+			}
+		}
+
+		if (!fast_handled)
    		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)
 		{
 			FileName fn_img;

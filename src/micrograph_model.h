@@ -132,6 +132,11 @@ public:
 	// (shiftx, shifty) is UNBINNED pixels in the original movie
 	void setGlobalShift(int frame, RFLOAT shiftx, RFLOAT shifty);
 
+	// Initialize movie metadata directly without re-opening the movie file
+	void setMovieMetadata(FileName fnMovie, FileName fnGain, RFLOAT binning,
+	                      int width, int height, int n_frames,
+	                      int eer_upsampling = -1, int eer_grouping = -1);
+
 	// Fills a pixel mask where defect and hot pixels are true
 	void fillDefectAndHotpixels(MultidimArray<bool> &mask) const;
 

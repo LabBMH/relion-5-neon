@@ -29,7 +29,16 @@ long int makeJobsForDiff2Fine(
 		long int nr_over_orient, long int nr_over_trans,
 		IndexedDataArray &FPW, // FPW=FinePassWeights
 		IndexedDataArrayMask &dataMask,
-		int chunk);
+		int chunk,
+		size_t start_offset = 0,
+		bool grouped = false);
+
+#ifdef _CUDA_ENABLED
+size_t makeJobsForDiff2FineRuns(const OptimisationParamters &op, const SamplingParameters &sp,
+		size_t rows, size_t translation_num, const ProjectionParams &projection,
+		size_t nr_over_orient, size_t nr_over_trans, IndexedDataArray &fpw,
+		IndexedDataArrayMask &mask, size_t chunk, size_t start_offset = 0, bool grouped = false);
+#endif
 
 /*
  * This assisting function goes over the weight-array and groups all weights with shared
@@ -68,12 +77,39 @@ void generateEulerMatrices(
 		Matrix2D<RFLOAT> &L,
 		Matrix2D<RFLOAT> &R);
 
+void generateEulerMatrices(
+		ProjectionParams &ProjectionData,
+		size_t start,
+		size_t end,
+		XFLOAT *eulers,
+		bool inverse,
+		Matrix2D<RFLOAT> &L,
+		Matrix2D<RFLOAT> &R);
+
 long unsigned generateProjectionSetupFine(
 		OptimisationParamters &op,
 		SamplingParameters &sp,
 		MlOptimiser *baseMLO,
 		unsigned iclass,
 		ProjectionParams &ProjectionData);
+
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+namespace d10cand { struct CandPair; }
+
+size_t d10MakeJobsForDiff2FineSparse(
+		const std::vector<d10cand::CandPair> &sig_pairs,
+		const SamplingParameters &sp,
+		size_t rows, size_t translation_num, const ProjectionParams &projection,
+		size_t nr_over_orient, size_t nr_over_trans, IndexedDataArray &fpw,
+		IndexedDataArrayMask &mask, size_t chunk, size_t start_offset, bool grouped);
+
+long unsigned d10GenerateProjectionSetupFineSparse(
+		const std::vector<d10cand::CandPair> &sig_pairs,
+		OptimisationParamters &op,
+		SamplingParameters &sp,
+		MlOptimiser *baseMLO,
+		ProjectionParams &ProjectionData);
+#endif
 
 void runWavgKernel(
 		AccProjectorKernel &projector,
@@ -99,7 +135,9 @@ void runWavgKernel(
 		bool refs_are_ctf_corrected,
 		bool ctf_premultiplied,
 		bool data_is_3D,
-		deviceStream_t stream);
+		deviceStream_t stream,
+		const unsigned *act_list = nullptr,
+		unsigned act_n = 0);
 
 void runBackProjectKernel(
 		AccBackprojector &BP,
@@ -199,15 +237,13 @@ size_t findThresholdIdxInCumulativeSum(AccPtr<T> &data, T threshold)
 	{
 #ifdef _CUDA_ENABLED
 		AccPtr<size_t >  idx(1, data.getStream(), data.getAllocator());
-		idx[0] = 0;
-
-		idx.putOnDevice();
-		cuda_kernel_find_threshold_idx_in_cumulative<<< grid_size, FIND_IN_CUMULATIVE_BLOCK_SIZE, 0, data.getStream() >>>(
+		idx.deviceAlloc();
+		cuda_kernel_find_threshold_idx_in_cumulative<<< 1, 1, 0, data.getStream() >>>(
 				~data,
 				threshold,
 				data.getSize()-1,
 				~idx,
-				FIND_IN_CUMULATIVE_BLOCK_SIZE);
+				1);
 		idx.cpToHost();
 		DEBUG_HANDLE_ERROR(cudaStreamSynchronize(data.getStream()));
 		return idx[0];
@@ -239,6 +275,30 @@ size_t findThresholdIdxInCumulativeSum(AccPtr<T> &data, T threshold)
 	}
 }
 
+#ifdef _CUDA_ENABLED
+template< typename T>
+ThresholdSumResult<T> extractThresholdAndSumOnDevice(
+		AccPtr<T> &sorted,
+		AccPtr<T> &cumulative_sum,
+		double one_minus_adaptive_fraction,
+		int maximum_significants)
+{
+	AccPtr<ThresholdSumResult<T> > res(1, sorted.getStream(), sorted.getAllocator());
+	res.deviceAlloc();
+	cuda_kernel_extract_threshold_and_sum<T><<<1, 1, 0, sorted.getStream()>>>(
+			~sorted,
+			~cumulative_sum,
+			sorted.getSize(),
+			one_minus_adaptive_fraction,
+			maximum_significants,
+			~res);
+	LAUNCH_HANDLE_ERROR(cudaGetLastError());
+	res.cpToHost();
+	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(sorted.getStream()));
+	return res[0];
+}
+#endif
+
 void runDiff2KernelCoarse(
 		AccProjectorKernel &projector,
 		XFLOAT *trans_x,
@@ -255,7 +315,27 @@ void runDiff2KernelCoarse(
 		unsigned long image_size,
 		deviceStream_t stream,
 		bool do_CC,
-		bool data_is_3D);
+		bool data_is_3D,
+		XFLOAT *d2c_scratch = nullptr,
+		const unsigned *act_list = nullptr,
+		int act_n = 0);
+
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+struct Fd2FineV2Args
+{
+	const float2 *d_shifted_compact = nullptr;
+	const unsigned *d_act = nullptr;
+	const float2 *d_pxy = nullptr;
+	const float *d_corr_half_act = nullptr;
+	unsigned act_n = 0;
+	const unsigned long *h_rot_idx = nullptr;
+	const unsigned long *h_trans_idx = nullptr;
+	const unsigned long *h_job_idx = nullptr;
+	const unsigned long *h_job_num = nullptr;
+	const uint16_t *h_orig_to_compact = nullptr;
+	void *ws = nullptr;
+};
+#endif
 
 void runDiff2KernelFine(
 		AccProjectorKernel &projector,
@@ -283,7 +363,13 @@ void runDiff2KernelFine(
 		deviceStream_t stream,
 		long unsigned job_num_count,
 		bool do_CC,
-		bool data_is_3D);
+		bool data_is_3D,
+		XFLOAT *shifted = nullptr,
+		int fd3_chunk = 0
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		, const Fd2FineV2Args *fd2_v2 = nullptr
+#endif
+		);
 
 void runCollect2jobs(	int grid_dim,
 						XFLOAT * oo_otrans_x,          // otrans-size -> make const
@@ -390,7 +476,7 @@ void runCenterFFT(MultidimArray< T >& v, bool forward,
 
 
 		int dim=ceilf((float)(v.nzyxdim/(float)(2*CFTT_BLOCK_SIZE)));
-		AccUtilities::centerFFT_2D(dim, 0, CFTT_BLOCK_SIZE,
+		AccUtilities::centerFFT_2D(dim, img_in.getStream(), CFTT_BLOCK_SIZE,
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
 				~img_in,
 #else
@@ -407,6 +493,7 @@ void runCenterFFT(MultidimArray< T >& v, bool forward,
 		LAUNCH_HANDLE_ERROR(hipGetLastError());
 #endif
 		img_in.cpToHost();
+		img_in.streamSync();
 
 		for (unsigned long i = 0; i < v.nzyxdim; i ++)
 			v.data[i] = (T) img_in[i];

@@ -47,11 +47,20 @@
 std::map<EMDLabel, EMDLabelData> EMDL::data;
 std::map<std::string, EMDLabel> EMDL::names;
 std::map<std::string, std::string> EMDL::definitions;
+EMDLabelType EMDL::type_table[EMDL_LAST_LABEL];
+bool EMDL::has_type[EMDL_LAST_LABEL] = {};
+std::string EMDL::str_table[EMDL_LAST_LABEL];
 StaticInitialization EMDL::initialization; //Just for initialization
 
 void EMDL::addLabel(EMDLabel label, EMDLabelType type, std::string name, std::string definition)
 {
     data[label] = EMDLabelData(type, name);
+    if (label >= 0 && label < EMDL_LAST_LABEL)
+    {
+        type_table[label] = type;
+        has_type[label] = true;
+        str_table[label] = name;
+    }
     names[name] = label;
     definitions[name] = definition;
 }
@@ -110,54 +119,18 @@ void EMDL::printDefinitions(std::ostream& out)
 
 EMDLabel  EMDL::str2Label(const std::string &labelName)
 {
-	if (names.find(labelName) == names.end())
-        return EMDL_UNDEFINED;
-    return names[labelName];
+	std::map<std::string, EMDLabel>::const_iterator it = names.find(labelName);
+	if (it == names.end())
+		return EMDL_UNDEFINED;
+	return it->second;
 }//close function str2Label
 
 std::string  EMDL::label2Str(const EMDLabel &label)
 {
-    if (data.find(label) == data.end())
-            return "";
-    return data[label].str;
+	if (label < 0 || label >= EMDL_LAST_LABEL || !has_type[label])
+		return "";
+	return str_table[label];
 }//close function label2Str
-
-bool EMDL::isInt(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_INT);
-}
-bool EMDL::isBool(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_BOOL);
-}
-bool EMDL::isString(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_STRING);
-}
-bool EMDL::isDouble(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_DOUBLE);
-}
-bool EMDL::isNumber(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_DOUBLE || data[label].type == EMDL_INT);
-}
-bool EMDL::isIntVector(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_INT_VECTOR);
-}
-bool EMDL::isDoubleVector(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_DOUBLE_VECTOR);
-}
-bool EMDL::isVector(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_DOUBLE_VECTOR || data[label].type == EMDL_INT_VECTOR);
-}
-bool EMDL::isUnknown(const EMDLabel &label)
-{
-    return (data[label].type == EMDL_UNKNOWN);
-}
 
 bool EMDL::isValidLabel(const EMDLabel &label)
 {

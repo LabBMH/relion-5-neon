@@ -858,9 +858,11 @@ void ManualPicker::initialise()
 
 void ManualPicker::run()
 {
-	Fl::scheme("gtk+");
+	relion_neon::applyRelionNeonDisplayInit();
 
-	manualpickerGuiWindow win(TOTALWIDTH, TOTALHEIGHT, "RELION manual-picking GUI");
+	int mw = TOTALWIDTH, mh = TOTALHEIGHT;
+	relion_neon::clampWindowToWorkArea(mw, mh);
+	manualpickerGuiWindow win(mw, mh, "RELION-5 Neon manual-picking GUI");
 
 	// Transfer all parameters to the gui
 	win.MDin = MDin;

@@ -36,6 +36,11 @@ int main(int argc, char *argv[])
 		std::cerr << XE;
 		return RELION_EXIT_FAILURE;
 	}
+	catch (const std::exception &e)
+	{
+		std::cerr << "ERROR: " << e.what() << std::endl;
+		return RELION_EXIT_FAILURE;
+	}
 
 	return RELION_EXIT_SUCCESS;
 }

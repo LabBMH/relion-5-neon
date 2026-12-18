@@ -18,6 +18,46 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/reconstructor.h"
+#include "src/mrcs_reader.h"
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <exception>
+#include <map>
+#include <memory>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#ifdef _CUDA_ENABLED
+#include "src/acc/cuda/cuda_reconstruct.h"
+#endif
+
+namespace
+{
+
+inline bool isEnvFlagEnabled(const char *name)
+{
+	const char *env = std::getenv(name);
+	if (env == NULL || env[0] == '\0')
+		return false;
+	std::string s(env);
+	for (char &c : s)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return (s == "1" || s == "true" || s == "on" || s == "yes");
+}
+
+inline bool isNoGpuReconEnvSet()
+{
+	const char *env = std::getenv("RELION_NO_GPU_RECONSTRUCT");
+	if (env == NULL || env[0] == '\0')
+		return false;
+	return !(env[0] == '0' && env[1] == '\0');
+}
+
+} // anonymous namespace
 
 void Reconstructor::read(int argc, char **argv)
 {
@@ -90,7 +130,30 @@ void Reconstructor::read(int argc, char **argv)
 	do_debug = parser.checkOption("--write_debug_output", "Write out arrays with data and weight terms prior to reconstruct");
 	do_external_reconstruct = parser.checkOption("--external_reconstruct", "Write out BP denominator and numerator for external_reconstruct program");
 	verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
-	nr_threads = textToInteger(parser.getOption("--j", "Number of threads (only for symmetrisation for now)", "1"));
+	nr_threads = textToInteger(parser.getOption("--j", "Number of CPU threads for parallel backprojection, symmetrisation, and reconstruction", "1"));
+	if (nr_threads < 1)
+		nr_threads = 1;
+
+	do_gpu = parser.checkOption("--gpu", "Use available GPU resources for exact-FP64 2D->3D backprojection and 3D reconstruction (optional device ids: \"\", \"0\", \"0:1\")");
+	gpu_ids = parser.getOption("--gpu", "Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+	double raw_free_gpu_mb = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+	if (!std::isfinite(raw_free_gpu_mb) || raw_free_gpu_mb < 0.0 || raw_free_gpu_mb > 1e12)
+		REPORT_ERROR("Invalid --free_gpu_memory value.");
+	min_free_gpu_bytes = static_cast<size_t>(raw_free_gpu_mb * 1024.0 * 1024.0);
+
+	if (!do_gpu && isEnvFlagEnabled("RELION_RECONSTRUCT_GPU"))
+	{
+		do_gpu = true;
+		gpu_ids = "default";
+	}
+#ifndef _CUDA_ENABLED
+	if (do_gpu)
+	{
+		if (verb > 0)
+			std::cerr << "+ WARNING: Relion was compiled without CUDA - ignoring --gpu and running on CPU." << std::endl;
+		do_gpu = false;
+	}
+#endif
 
 	// Hidden
 	r_min_nn = textToInteger(getParameter(argc, argv, "--r_min_nn", "10"));
@@ -103,6 +166,56 @@ void Reconstructor::read(int argc, char **argv)
 void Reconstructor::usage()
 {
 	parser.writeUsage(std::cout);
+}
+
+void Reconstructor::initThreading()
+{
+	nr_threads = std::max(1, nr_threads);
+#ifdef _OPENMP
+	omp_set_num_threads(nr_threads);
+#endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+	static bool fftw_threads_inited = false;
+	if (!fftw_threads_inited)
+	{
+#ifdef RELION_SINGLE_PRECISION
+		int ok = fftwf_init_threads();
+#else
+		int ok = fftw_init_threads();
+#endif
+		if (ok == 0)
+			REPORT_ERROR("Multithreaded FFTW failed to initialize");
+		fftw_threads_inited = true;
+	}
+	FourierTransformer::setFftwPlanThreads(nr_threads);
+#endif
+}
+
+void Reconstructor::resolveGpuDevice(int rank)
+{
+	recon_gpu_id = 0;
+	if (isNoGpuReconEnvSet())
+	{
+		do_gpu = false;
+		return;
+	}
+	if (!do_gpu)
+		return; // Strictly ZERO CUDA API calls when GPU is not requested
+
+#ifdef _CUDA_ENABLED
+	std::vector<int> devs;
+	if (!cudaResolveGpuDevices(gpu_ids, devs) || devs.empty())
+	{
+		if (verb > 0)
+			std::cerr << "+ WARNING: No usable CUDA devices found for --gpu; falling back to CPU." << std::endl;
+		do_gpu = false;
+		return;
+	}
+	recon_gpu_id = devs[static_cast<size_t>(std::max(0, rank)) % devs.size()];
+#else
+	(void)rank;
+	do_gpu = false;
+#endif
 }
 
 void Reconstructor::initialise()
@@ -225,6 +338,9 @@ void Reconstructor::initialise()
 
 void Reconstructor::run()
 {
+	initThreading();
+	resolveGpuDevice(0);
+
 	if (fn_debug != "")
 	{
 		readDebugArrays();
@@ -296,7 +412,17 @@ void Reconstructor::backproject(int rank, int size)
 		Image<RFLOAT> sub;
 		sub.read(fn_sub);
 		MultidimArray<RFLOAT> dummy;
-		projector.computeFourierTransformMap(sub(), dummy, 2 * r_max);
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+		FourierTransformer::setFftwPlanThreads(nr_threads);
+#endif
+#ifdef _CUDA_ENABLED
+		ScopedCudaDeviceGuard dev_guard(do_gpu, recon_gpu_id);
+		const bool use_gpu_proj = do_gpu && dev_guard.ok();
+#else
+		const bool use_gpu_proj = false;
+#endif
+		projector.computeFourierTransformMap(sub(), dummy, 2 * r_max, nr_threads, true, true, -1, NULL,
+		                                     use_gpu_proj, min_free_gpu_bytes);
 	}
 
 	backprojector = BackProjector(output_boxsize, ref_dim, fn_sym, interpolator,
@@ -304,35 +430,758 @@ void Reconstructor::backproject(int rank, int size)
 					blob_radius, blob_alpha, data_dim, skip_gridding);
 	backprojector.initZeros(2 * r_max);
 
-	long int nr_parts = DF.numberOfObjects();
-	long int barstep = XMIPP_MAX(1, nr_parts/(size*120));
+	const long int nr_parts = DF.numberOfObjects();
+	const bool has_rng = (angular_error > 0. || shift_error > 0. || fn_noise != "");
+
+	if (do_ewald && verb > 0)
+	{
+		const bool df_has_scale = DF.containsLabel(EMDL_CTF_SCALEFACTOR);
+		const bool opt_has_scale = (!do_ignore_optics && obsModel.opticsMdt.containsLabel(EMDL_CTF_SCALEFACTOR));
+		bool any_non_unit_scale = false;
+		if (df_has_scale || opt_has_scale)
+		{
+			for (long int p = 0; p < nr_parts; p++)
+			{
+				if (subset >= 1 && subset <= 2)
+				{
+					int randSubset = 0;
+					DF.getValue(EMDL_PARTICLE_RANDOM_SUBSET, randSubset, p);
+					if (randSubset != subset)
+						continue;
+				}
+				if (chosen_class >= 0)
+				{
+					int classid = 0;
+					DF.getValue(EMDL_PARTICLE_CLASS, classid, p);
+					if (classid != chosen_class)
+						continue;
+				}
+				RFLOAT sc = 1.0;
+				if (!df_has_scale || !DF.getValue(EMDL_CTF_SCALEFACTOR, sc, p))
+				{
+					if (opt_has_scale)
+					{
+						const int og = obsModel.getOpticsGroup(DF, p);
+						if (!obsModel.opticsMdt.getValue(EMDL_CTF_SCALEFACTOR, sc, og))
+							sc = 1.0;
+					}
+				}
+				if (std::fabs(static_cast<double>(sc) - 1.0) > 1e-4)
+				{
+					any_non_unit_scale = true;
+					break;
+				}
+			}
+		}
+		if (any_non_unit_scale)
+		{
+			std::cerr << "WARNING: --ewald detected non-unit _rlnCtfScalefactor values in input particles.\n"
+			          << "         Because Ewald-sphere correction ignores per-particle scale in applyCTFPandCTFQ(),\n"
+			          << "         ctf.scale is reset to 1.0 during Ewald reconstruction to prevent numerator/denominator\n"
+			          << "         mismatch." << std::endl;
+		}
+	}
+
+	// Preserve exact sequential RNG sequence when random perturbations / noise synthesis are active
+	if (has_rng)
+	{
+		long int barstep = XMIPP_MAX(1, nr_parts / (size * 120));
+		if (verb > 0)
+		{
+			std::cout << " + Back-projecting all images ..." << std::endl;
+			time_config();
+			init_progress_bar(nr_parts);
+		}
+		BackprojectScratch sc;
+		for (long int ipart = 0; ipart < nr_parts; ipart++)
+		{
+			if (ipart % size == rank)
+				backprojectOneParticleWithScratch(ipart, sc, NULL, 0, 0, false);
+
+			if (ipart % barstep == 0 && verb > 0)
+				progress_bar(ipart);
+		}
+		if (verb > 0)
+			progress_bar(nr_parts);
+		return;
+	}
+
+	// Deterministic additive path: pre-filter active particles and sort by (stack, slice_idx)
+	struct ActivePart
+	{
+		long int particle_id;
+		FileName fn_stack;
+		long int slice_idx; // 0-based
+		bool fast_mrcs;
+	};
+
+	const bool check_subset = (subset >= 1 && subset <= 2);
+	const bool check_class = (chosen_class >= 0);
+	const bool need_image_files = (!do_reconstruct_ctf && fn_noise == "");
+
+	std::vector<ActivePart> active;
+	active.reserve(static_cast<size_t>(nr_parts));
+
+	for (long int p = 0; p < nr_parts; p++)
+	{
+		if (check_subset)
+		{
+			int randSubset = 0;
+			DF.getValue(EMDL_PARTICLE_RANDOM_SUBSET, randSubset, p);
+			if (randSubset != subset)
+				continue;
+		}
+		if (check_class)
+		{
+			int classid = 0;
+			DF.getValue(EMDL_PARTICLE_CLASS, classid, p);
+			if (classid != chosen_class)
+				continue;
+		}
+
+		ActivePart ap;
+		ap.particle_id = p;
+		ap.slice_idx = -1;
+		ap.fast_mrcs = false;
+
+		if (need_image_files && data_dim == 2)
+		{
+			FileName fn_img_p, fn_stack;
+			long int imgno = -1;
+			DF.getValue(EMDL_IMAGE_NAME, fn_img_p, p);
+			fn_img_p.decompose(imgno, fn_stack);
+			if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+			{
+				ap.fn_stack = fn_stack;
+				ap.slice_idx = imgno - 1; // 1-based -> 0-based
+				ap.fast_mrcs = true;
+			}
+		}
+		active.push_back(ap);
+	}
+
+	std::stable_sort(active.begin(), active.end(), [](const ActivePart &a, const ActivePart &b) {
+		if (a.fast_mrcs != b.fast_mrcs)
+			return a.fast_mrcs > b.fast_mrcs;
+		if (a.fast_mrcs)
+		{
+			if (a.fn_stack != b.fn_stack)
+				return a.fn_stack < b.fn_stack;
+			if (a.slice_idx != b.slice_idx)
+				return a.slice_idx < b.slice_idx;
+		}
+		return a.particle_id < b.particle_id;
+	});
+
+	// Deterministic contiguous slice per MPI rank (preserves stack locality and exact +/-1 balance)
+	const size_t total_active = active.size();
+	const size_t r_begin = (static_cast<size_t>(rank) * total_active) / static_cast<size_t>(size);
+	const size_t r_end   = (static_cast<size_t>(rank + 1) * total_active) / static_cast<size_t>(size);
+	const size_t my_count = (r_end > r_begin) ? (r_end - r_begin) : 0;
+
 	if (verb > 0)
 	{
 		std::cout << " + Back-projecting all images ..." << std::endl;
 		time_config();
-		init_progress_bar(nr_parts);
+		init_progress_bar(static_cast<long int>(std::max<size_t>(1, my_count)));
 	}
 
-	for (long int ipart = 0; ipart < nr_parts; ipart++)
+	if (my_count == 0)
 	{
-		if (ipart % size == rank)
-			backprojectOneParticle(ipart);
-
-		if (ipart % barstep == 0 && verb > 0)
-			progress_bar(ipart);
+		if (verb > 0)
+			progress_bar(1);
+		return;
 	}
+
+	// Pre-warm ObservationModel lazy caches single-threaded across all active (og, box_size) pairs
+	std::map<int, int> og_to_box;
+	if (!do_ignore_optics)
+	{
+		for (size_t idx = r_begin; idx < r_end; idx++)
+		{
+			const int og = obsModel.getOpticsGroup(DF, active[idx].particle_id);
+			if (og_to_box.find(og) == og_to_box.end())
+			{
+				const int bs = obsModel.getBoxSize(og);
+				og_to_box[og] = bs;
+				if ((do_ctf || do_reconstruct_ctf) && data_dim == 2)
+				{
+					if (obsModel.hasEvenZernike)
+						(void)obsModel.getGammaOffset(og, bs);
+					if (obsModel.hasOddZernikeForGroup(og))
+						(void)obsModel.getPhaseCorrection(og, bs);
+					if (obsModel.hasMtfForGroup(og))
+					{
+						(void)obsModel.getMtfImage(og, bs);
+						(void)obsModel.getAverageMtfImage(bs);
+					}
+				}
+			}
+		}
+	}
+
+	// ---- Phase 1A: Exact-FP64 GPU 2D->3D Backprojection (opt-in via --gpu) ----
+#ifdef _CUDA_ENABLED
+	bool gpu_bp_done = false;
+	if (do_gpu && data_dim == 2 && ref_dim == 3 && !do_ewald && !do_reconstruct_ctf &&
+	    fn_noise == "" && fn_sub == "" && !read_weights &&
+	    (interpolator == TRILINEAR || interpolator == NEAREST_NEIGHBOUR))
+	{
+		int uniform_box = -1;
+		bool box_ok = true;
+		if (do_ignore_optics)
+		{
+			uniform_box = output_boxsize;
+		}
+		else
+		{
+			for (const auto &kv : og_to_box)
+			{
+				if (uniform_box < 0)
+					uniform_box = kv.second;
+				else if (uniform_box != kv.second)
+				{
+					box_ok = false;
+					break;
+				}
+			}
+		}
+
+		if (box_ok && uniform_box > 0 && (uniform_box & 1) == 0)
+		{
+			// Build compact active optics-group LUT table (og -> dense slot 0..K-1)
+			std::map<int, int> og_to_slot;
+			std::vector<CudaBp2DOpticsHost> optics_host;
+			const RFLOAT *avg_mtf_ptr = NULL;
+
+			if (do_ctf && !do_ignore_optics)
+			{
+				bool any_mtf = false;
+				for (const auto &kv : og_to_box)
+				{
+					const int og = kv.first;
+					const int slot_id = static_cast<int>(optics_host.size());
+					og_to_slot[og] = slot_id;
+
+					CudaBp2DOpticsHost oh;
+					oh.gamma_offset = NULL;
+					oh.phase_corr = NULL;
+					oh.mtf_img = NULL;
+					oh.has_mag = 0;
+					oh.m00 = 1.0; oh.m01 = 0.0; oh.m10 = 0.0; oh.m11 = 1.0;
+
+					if (obsModel.hasEvenZernike)
+						oh.gamma_offset = obsModel.getGammaOffset(og, uniform_box).getData();
+					if (obsModel.hasOddZernikeForGroup(og))
+						oh.phase_corr = obsModel.getPhaseCorrection(og, uniform_box).getData();
+					if (obsModel.hasMtfForGroup(og))
+					{
+						oh.mtf_img = obsModel.getMtfImage(og, uniform_box).getData();
+						any_mtf = true;
+					}
+					if (obsModel.hasMagMatrices)
+					{
+						Matrix2D<RFLOAT> M = obsModel.getMagMatrix(og);
+						oh.has_mag = 1;
+						oh.m00 = static_cast<double>(M(0, 0));
+						oh.m01 = static_cast<double>(M(0, 1));
+						oh.m10 = static_cast<double>(M(1, 0));
+						oh.m11 = static_cast<double>(M(1, 1));
+					}
+					optics_host.push_back(oh);
+				}
+				if (any_mtf)
+					avg_mtf_ptr = obsModel.getAverageMtfImage(uniform_box).getData();
+			}
+
+			CudaBp2DConfig cfg;
+			cfg.gpu_dev_id = recon_gpu_id;
+			cfg.min_free_bytes = min_free_gpu_bytes;
+			cfg.box_size = uniform_box;
+			cfg.vol_xdim = static_cast<int>(backprojector.data.xdim);
+			cfg.vol_ydim = static_cast<int>(backprojector.data.ydim);
+			cfg.vol_zdim = static_cast<int>(backprojector.data.zdim);
+			cfg.vol_start_y = static_cast<int>(STARTINGY(backprojector.data));
+			cfg.vol_start_z = static_cast<int>(STARTINGZ(backprojector.data));
+			const int max_r_pad = ROUND(backprojector.r_max * backprojector.padding_factor);
+			const int min_r_nn_pad = ROUND(backprojector.r_min_nn * backprojector.padding_factor);
+			cfg.max_r2 = max_r_pad * max_r_pad;
+			cfg.min_r2_nn = min_r_nn_pad * min_r_nn_pad;
+			cfg.is_trilinear = (interpolator == TRILINEAR) ? 1 : 0;
+			cfg.do_ctf = do_ctf ? 1 : 0;
+			cfg.do_ignore_optics = do_ignore_optics ? 1 : 0;
+			cfg.ctf_phase_flipped = ctf_phase_flipped ? 1 : 0;
+			cfg.only_flip_phases = only_flip_phases ? 1 : 0;
+			cfg.intact_ctf_first_peak = intact_ctf_first_peak ? 1 : 0;
+			cfg.do_fom_weighting = do_fom_weighting ? 1 : 0;
+			cfg.avg_mtf = avg_mtf_ptr;
+
+			int batch_cap = 0;
+			std::string fail_reason;
+			CudaBackproject2DContext *ctx = cudaBackproject2DCreate(
+				cfg,
+				optics_host.empty() ? NULL : optics_host.data(),
+				static_cast<int>(optics_host.size()),
+				batch_cap,
+				fail_reason);
+
+			if (ctx != NULL)
+			{
+				std::unique_ptr<CudaBackproject2DContext, decltype(&cudaBackproject2DDestroy)>
+					ctx_guard(ctx, &cudaBackproject2DDestroy);
+
+				const size_t box_pix = static_cast<size_t>(uniform_box) * static_cast<size_t>(uniform_box);
+				const size_t barstep = std::max<size_t>(1, my_count / 120);
+				size_t done_cnt = 0;
+				int cur_slot = 0;
+				int cur_n = 0;
+				CudaBp2DParticleParams *cur_params = NULL;
+				double *cur_real = cudaBackproject2DAcquireSlot(ctx, cur_slot, &cur_params);
+				bool ok = (cur_real != NULL);
+				if (!ok)
+					fail_reason = "GPU initial slot acquisition failed";
+
+				auto fillParams = [&](long int p, CudaBp2DParticleParams &out_p)
+				{
+					RFLOAT rot = 0., tilt = 0., psi = 0.;
+					DF.getValue(EMDL_ORIENT_ROT, rot, p);
+					DF.getValue(EMDL_ORIENT_TILT, tilt, p);
+					DF.getValue(EMDL_ORIENT_PSI, psi, p);
+					Matrix2D<RFLOAT> A3D;
+					Euler_angles2matrix(rot, tilt, psi, A3D);
+
+					int og = -1;
+					int og_slot = -1;
+					RFLOAT myPixelSize = angpix;
+					bool ctf_premult = false;
+					if (!do_ignore_optics)
+					{
+						og = obsModel.getOpticsGroup(DF, p);
+						myPixelSize = obsModel.getPixelSize(og);
+						ctf_premult = obsModel.getCtfPremultiplied(og);
+						A3D = obsModel.applyAnisoMag(A3D, og);
+						A3D = obsModel.applyScaleDifference(A3D, og, output_boxsize, angpix);
+						auto it = og_to_slot.find(og);
+						if (it != og_to_slot.end())
+							og_slot = it->second;
+					}
+					Matrix2D<RFLOAT> Ainv = A3D.inv();
+					Ainv *= static_cast<RFLOAT>(backprojector.padding_factor);
+
+					RFLOAT tx = 0., ty = 0.;
+					DF.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, tx, p);
+					DF.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, ty, p);
+					tx /= myPixelSize;
+					ty /= myPixelSize;
+
+					const double xshift = static_cast<double>(tx) / -static_cast<double>(uniform_box);
+					const double yshift = static_cast<double>(ty) / -static_cast<double>(uniform_box);
+					const bool has_shift = (std::fabs(static_cast<double>(tx)) > 0.0 || std::fabs(static_cast<double>(ty)) > 0.0) &&
+					                       !(std::fabs(xshift) < XMIPP_EQUAL_ACCURACY && std::fabs(yshift) < XMIPP_EQUAL_ACCURACY);
+
+					RFLOAT fom_val = 1.0;
+					if (do_fom_weighting)
+						DF.getValue(EMDL_PARTICLE_FOM, fom_val, p);
+
+					out_p.a00 = static_cast<double>(Ainv(0, 0));
+					out_p.a01 = static_cast<double>(Ainv(0, 1));
+					out_p.a10 = static_cast<double>(Ainv(1, 0));
+					out_p.a11 = static_cast<double>(Ainv(1, 1));
+					out_p.a20 = static_cast<double>(Ainv(2, 0));
+					out_p.a21 = static_cast<double>(Ainv(2, 1));
+					out_p.twopi_xshift = 2.0 * PI * xshift;
+					out_p.twopi_yshift = 2.0 * PI * yshift;
+					out_p.has_shift = has_shift ? 1 : 0;
+					out_p.og_idx = og_slot;
+					out_p.ctf_premultiplied = ctf_premult ? 1 : 0;
+					out_p._pad0 = 0;
+					out_p.inv_s_angpix = 1.0 / (static_cast<double>(uniform_box) * static_cast<double>(myPixelSize));
+					out_p.fom = static_cast<double>(fom_val);
+
+					if (do_ctf)
+					{
+						CTF ctf;
+						if (do_ignore_optics)
+							ctf.read(DF, DF, p);
+						else
+							ctf.readByGroup(DF, &obsModel, p);
+						const double k1 = static_cast<double>(ctf.getK1());
+						out_p.K1_Axx = k1 * static_cast<double>(ctf.getAxx());
+						out_p.K1_2Axy = k1 * 2.0 * static_cast<double>(ctf.getAxy());
+						out_p.K1_Ayy = k1 * static_cast<double>(ctf.getAyy());
+						out_p.K2 = static_cast<double>(ctf.getK2());
+						out_p.gamma_const = -static_cast<double>(ctf.getK5()) - static_cast<double>(ctf.getK3());
+						out_p.K4 = static_cast<double>(ctf.getK4());
+						out_p.scale = static_cast<double>(ctf.scale);
+						out_p.dose = static_cast<double>(ctf.dose);
+					}
+					else
+					{
+						out_p.K1_Axx = out_p.K1_2Axy = out_p.K1_Ayy = out_p.K2 = 0.0;
+						out_p.gamma_const = out_p.K4 = out_p.dose = 0.0;
+						out_p.scale = 1.0;
+					}
+				};
+
+				auto flushSlotIfFull = [&](bool force) -> bool
+				{
+					if (cur_n == 0 || (!force && cur_n < batch_cap))
+						return true;
+					if (!cudaBackproject2DSubmitSlot(ctx, cur_slot, cur_n))
+					{
+						ok = false;
+						fail_reason = "GPU batch submission failed";
+						return false;
+					}
+					done_cnt += static_cast<size_t>(cur_n);
+					if (verb > 0 && (force || (done_cnt % barstep) < static_cast<size_t>(cur_n)))
+						progress_bar(static_cast<long int>(done_cnt));
+					cur_n = 0;
+					if (!force)
+					{
+						cur_slot ^= 1;
+						cur_real = cudaBackproject2DAcquireSlot(ctx, cur_slot, &cur_params);
+						if (!cur_real)
+						{
+							ok = false;
+							fail_reason = "GPU slot synchronization failed";
+							return false;
+						}
+					}
+					return true;
+				};
+
+				std::vector<uint8_t> raw_buf;
+				Image<RFLOAT> fallback_img;
+
+				size_t idx = r_begin;
+				while (ok && idx < r_end)
+				{
+					if (active[idx].fast_mrcs)
+					{
+						const FileName &stk = active[idx].fn_stack;
+						size_t run_end = idx + 1;
+						while (run_end < r_end && active[run_end].fast_mrcs && active[run_end].fn_stack == stk)
+							run_end++;
+
+						std::vector<MrcsFastReader::SliceRequest> reqs;
+						reqs.reserve(run_end - idx);
+						for (size_t k = idx; k < run_end; k++)
+							reqs.push_back({active[k].slice_idx, k});
+
+						size_t processed_in_stack = 0;
+						bool dim_mismatch = false;
+						bool cuda_err = false;
+						bool fast_ok = MrcsFastReader::readSortedStackRaw(
+							stk, reqs, raw_buf,
+							[&](size_t item_idx, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+							{
+								if (meta.nx != uniform_box || meta.ny != uniform_box)
+								{
+									dim_mismatch = true;
+									return false;
+								}
+								double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
+								MrcsFastReader::decodeSlice<double>(raw_ptr, box_pix, meta.mode, meta.swap, dst_pix);
+								fillParams(active[item_idx].particle_id, cur_params[cur_n]);
+								cur_n++;
+								processed_in_stack++;
+								if (!flushSlotIfFull(false))
+								{
+									cuda_err = true;
+									fail_reason = "GPU batch submission failed";
+									return false;
+								}
+								return true;
+							},
+							/*advise_dontneed=*/false);
+
+						if (!fast_ok)
+						{
+							if (dim_mismatch || cuda_err)
+							{
+								if (dim_mismatch)
+									fail_reason = "image dimensions differ from uniform box size";
+								ok = false;
+							}
+							else
+							{
+								// Fallback cleanly only for remaining unprocessed items in this stack
+								for (size_t k = idx + processed_in_stack; ok && k < run_end; k++)
+								{
+									FileName fn_img_p;
+									DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[k].particle_id);
+									fallback_img.read(fn_img_p);
+									if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
+										static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
+										static_cast<int>(ZSIZE(fallback_img())) != 1 ||
+										static_cast<int>(NSIZE(fallback_img())) != 1)
+									{
+										fail_reason = "image dimensions differ from uniform box size";
+										ok = false;
+										break;
+									}
+									double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
+									const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
+									for (size_t q = 0; q < box_pix; q++)
+										dst_pix[q] = static_cast<double>(src_pix[q]);
+									fillParams(active[k].particle_id, cur_params[cur_n]);
+									cur_n++;
+									if (!flushSlotIfFull(false))
+										ok = false;
+								}
+							}
+						}
+						idx = run_end;
+					}
+					else
+					{
+						FileName fn_img_p;
+						DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[idx].particle_id);
+						fallback_img.read(fn_img_p);
+						if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
+							static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
+							static_cast<int>(ZSIZE(fallback_img())) != 1 ||
+							static_cast<int>(NSIZE(fallback_img())) != 1)
+						{
+							fail_reason = "image dimensions differ from uniform box size";
+							ok = false;
+							break;
+						}
+						double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
+						const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
+						for (size_t q = 0; q < box_pix; q++)
+							dst_pix[q] = static_cast<double>(src_pix[q]);
+						fillParams(active[idx].particle_id, cur_params[cur_n]);
+						cur_n++;
+						if (!flushSlotIfFull(false))
+							ok = false;
+						idx++;
+					}
+				}
+
+				if (ok && !flushSlotIfFull(true))
+					ok = false;
+
+				if (ok)
+				{
+					ok = cudaBackproject2DFinishAndCopy(
+						ctx,
+						MULTIDIM_ARRAY(backprojector.data),
+						MULTIDIM_ARRAY(backprojector.weight),
+						static_cast<size_t>(MULTIDIM_SIZE(backprojector.data)));
+					if (!ok)
+						fail_reason = "GPU D2H copy failed";
+				}
+
+				ctx_guard.reset();
+
+				if (ok)
+				{
+					gpu_bp_done = true;
+					if (verb > 0 && done_cnt < my_count)
+						progress_bar(static_cast<long int>(my_count));
+				}
+				else
+				{
+					// Reset host accumulators cleanly before falling back to Phase 1B CPU
+					backprojector.data.initZeros();
+					backprojector.weight.initZeros();
+					if (verb > 0)
+						std::cerr << " + NOTE: GPU 2D->3D backprojection fell back to CPU (" << fail_reason << ")." << std::endl;
+				}
+			}
+			else if (verb > 0 && !fail_reason.empty())
+			{
+				std::cerr << " + NOTE: GPU 2D->3D backprojection unavailable (" << fail_reason << "); using multi-threaded CPU." << std::endl;
+			}
+		}
+	}
+
+	if (gpu_bp_done)
+		return;
+#endif // _CUDA_ENABLED
+
+	// ---- Phase 1B: Multi-Threaded OpenMP CPU Backprojection (stack-grouped MrcsFastReader + reused FFTW plans) ----
+	struct Chunk
+	{
+		size_t begin;
+		size_t end;
+		bool fast_mrcs;
+	};
+	std::vector<Chunk> chunks;
+	{
+		const size_t max_chunk_parts = 128;
+		size_t idx = r_begin;
+		while (idx < r_end)
+		{
+			if (active[idx].fast_mrcs)
+			{
+				const FileName &stk = active[idx].fn_stack;
+				size_t run_end = idx + 1;
+				while (run_end < r_end && active[run_end].fast_mrcs && active[run_end].fn_stack == stk)
+					run_end++;
+				for (size_t c = idx; c < run_end; c += max_chunk_parts)
+					chunks.push_back({c, std::min(c + max_chunk_parts, run_end), true});
+				idx = run_end;
+			}
+			else
+			{
+				size_t run_end = idx + 1;
+				while (run_end < r_end && !active[run_end].fast_mrcs && (run_end - idx) < max_chunk_parts)
+					run_end++;
+				chunks.push_back({idx, run_end, false});
+				idx = run_end;
+			}
+		}
+	}
+
+	const int n_thr = std::max(1, std::min<int>(nr_threads, static_cast<int>(chunks.size())));
+	const bool use_thread_safe = (n_thr > 1);
+	const size_t barstep = std::max<size_t>(1, my_count / 120);
+	std::atomic<size_t> done_atomic(0);
+	size_t last_progress_reported = 0;
+	std::atomic<bool> abort_flag(false);
+	std::exception_ptr first_exc = nullptr;
+
+	{
+		ScopedFftwPlanThreads plan_guard(1);
+
+		#pragma omp parallel num_threads(n_thr) if(n_thr > 1)
+		{
+			BackprojectScratch sc;
+			std::vector<uint8_t> raw_buf;
+			std::vector<RFLOAT> dec_buf;
+			std::vector<MrcsFastReader::SliceRequest> reqs;
+
+			#pragma omp for schedule(dynamic, 1)
+			for (size_t ci = 0; ci < chunks.size(); ci++)
+			{
+				if (abort_flag.load(std::memory_order_relaxed))
+					continue;
+				try
+				{
+					const Chunk &ch = chunks[ci];
+					if (ch.fast_mrcs)
+					{
+						const FileName &stk = active[ch.begin].fn_stack;
+						reqs.clear();
+						reqs.reserve(ch.end - ch.begin);
+						for (size_t k = ch.begin; k < ch.end; k++)
+							reqs.push_back({active[k].slice_idx, k});
+
+						size_t processed_in_chunk = 0;
+						bool fast_ok = MrcsFastReader::readSortedStackRaw(
+							stk, reqs, raw_buf,
+							[&](size_t item_idx, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+							{
+								const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+								if (dec_buf.size() < npix)
+									dec_buf.resize(npix);
+								MrcsFastReader::decodeSlice<RFLOAT>(raw_ptr, npix, meta.mode, meta.swap, dec_buf.data());
+								backprojectOneParticleWithScratch(active[item_idx].particle_id, sc,
+								                                  dec_buf.data(), meta.nx, meta.ny, use_thread_safe);
+								processed_in_chunk++;
+								size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
+								if (verb > 0 && ((prev + 1) % barstep == 0))
+								{
+									#pragma omp critical(recon_progress_bar)
+									{
+										const size_t cur_done = done_atomic.load(std::memory_order_relaxed);
+										if (cur_done > last_progress_reported)
+										{
+											last_progress_reported = cur_done;
+											progress_bar(static_cast<long int>(cur_done));
+										}
+									}
+								}
+								return !abort_flag.load(std::memory_order_relaxed);
+							},
+							/*advise_dontneed=*/false);
+
+						if (!fast_ok && !abort_flag.load(std::memory_order_relaxed))
+						{
+							for (size_t k = ch.begin + processed_in_chunk; k < ch.end; k++)
+							{
+								if (abort_flag.load(std::memory_order_relaxed))
+									break;
+								backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe);
+								size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
+								if (verb > 0 && ((prev + 1) % barstep == 0))
+								{
+									#pragma omp critical(recon_progress_bar)
+									{
+										const size_t cur_done = done_atomic.load(std::memory_order_relaxed);
+										if (cur_done > last_progress_reported)
+										{
+											last_progress_reported = cur_done;
+											progress_bar(static_cast<long int>(cur_done));
+										}
+									}
+								}
+							}
+						}
+					}
+					else
+					{
+						for (size_t k = ch.begin; k < ch.end; k++)
+						{
+							if (abort_flag.load(std::memory_order_relaxed))
+								break;
+							backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe);
+							size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
+							if (verb > 0 && ((prev + 1) % barstep == 0))
+							{
+								#pragma omp critical(recon_progress_bar)
+								{
+									const size_t cur_done = done_atomic.load(std::memory_order_relaxed);
+									if (cur_done > last_progress_reported)
+									{
+										last_progress_reported = cur_done;
+										progress_bar(static_cast<long int>(cur_done));
+									}
+								}
+							}
+						}
+					}
+				}
+				catch (...)
+				{
+					#pragma omp critical(recon_exception)
+					{
+						if (!first_exc)
+							first_exc = std::current_exception();
+						abort_flag.store(true, std::memory_order_release);
+					}
+				}
+			}
+		}
+	}
+
+	if (first_exc)
+		std::rethrow_exception(first_exc);
 
 	if (verb > 0)
-		progress_bar(nr_parts);
+		progress_bar(static_cast<long int>(my_count));
 }
 
 void Reconstructor::backprojectOneParticle(long int p)
 {
-	RFLOAT rot, tilt, psi, fom, r_ewald_sphere;
+	BackprojectScratch sc;
+	backprojectOneParticleWithScratch(p, sc, NULL, 0, 0, false);
+}
+
+void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScratch &sc,
+                                                      const RFLOAT *preloaded_img,
+                                                      int preloaded_nx, int preloaded_ny,
+                                                      bool thread_safe)
+{
+	RFLOAT rot = 0., tilt = 0., psi = 0., fom = 1., r_ewald_sphere = -1.;
 	Matrix2D<RFLOAT> A3D;
-	MultidimArray<RFLOAT> Fctf, FstMulti;
+	MultidimArray<RFLOAT> &Fctf = sc.Fctf;
+	MultidimArray<RFLOAT> &FstMulti = sc.FstMulti;
 	Matrix1D<RFLOAT> trans(2);
-	FourierTransformer transformer;
+	FourierTransformer &transformer = sc.transformer;
 
 	bool do_subtomo_correction = false;
 
@@ -426,14 +1275,36 @@ void Reconstructor::backprojectOneParticle(long int p)
 	// Use either selfTranslate OR shiftImageInFourierTransform!!
 	//selfTranslate(img(), trans, WRAP);
 
-	MultidimArray<Complex> Fsub, F2D, F2DP, F2DQ;
+	MultidimArray<Complex> &Fsub = sc.Fsub;
+	MultidimArray<Complex> &F2D = sc.F2D;
+	MultidimArray<Complex> &F2DP = sc.F2DP;
+	MultidimArray<Complex> &F2DQ = sc.F2DQ;
 	FileName fn_img;
-	Image<RFLOAT> img;
+	Image<RFLOAT> &img = sc.img;
 
 	if (!do_reconstruct_ctf && fn_noise == "")
 	{
-		DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
-		img.read(fn_img);
+		if (preloaded_img != NULL && preloaded_nx > 0 && preloaded_ny > 0)
+		{
+			img().reshape(preloaded_ny, preloaded_nx);
+			std::memcpy(MULTIDIM_ARRAY(img()), preloaded_img,
+			            static_cast<size_t>(preloaded_nx) * static_cast<size_t>(preloaded_ny) * sizeof(RFLOAT));
+		}
+		else
+		{
+			DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
+			if (thread_safe)
+			{
+				#pragma omp critical(recon_img_read)
+				{
+					img.read(fn_img);
+				}
+			}
+			else
+			{
+				img.read(fn_img);
+			}
+		}
 		img().setXmippOrigin();
 		transformer.FourierTransform(img(), F2D);
 		CenterFFTbySign(F2D);
@@ -445,8 +1316,9 @@ void Reconstructor::backprojectOneParticle(long int p)
 	}
 	else
 	{
-		if (data_dim == 3) F2D.resize(myBoxSize, myBoxSize, myBoxSize / 2 + 1);
-		else F2D.resize(myBoxSize, myBoxSize / 2 + 1);
+		// Explicitly zero hoisted F2D (fn_noise accumulates with +=!)
+		if (data_dim == 3) F2D.initZeros(myBoxSize, myBoxSize, myBoxSize / 2 + 1);
+		else F2D.initZeros(myBoxSize, myBoxSize / 2 + 1);
 	}
 
 	if (fn_noise != "")
@@ -481,7 +1353,17 @@ void Reconstructor::backprojectOneParticle(long int p)
 			FileName fn_ctf;
 			if (!DF.getValue(EMDL_CTF_IMAGE, fn_ctf, p))
 				REPORT_ERROR("ERROR: cannot find rlnCtfImage for 3D CTF correction!");
-			Ictf.read(fn_ctf);
+			if (thread_safe)
+			{
+				#pragma omp critical(recon_img_read)
+				{
+					Ictf.read(fn_ctf);
+				}
+			}
+			else
+			{
+				Ictf.read(fn_ctf);
+			}
 
 			// If there is a redundant half, get rid of it
 			if (XSIZE(Ictf()) == YSIZE(Ictf()))
@@ -561,6 +1443,11 @@ void Reconstructor::backprojectOneParticle(long int p)
 				ctf.readByGroup(DF, &obsModel, p);
 			}
 
+			if (do_ewald)
+			{
+				ctf.scale = 1.0;
+			}
+
 			ctf.getFftwImage(Fctf, myBoxSize, myBoxSize, myPixelSize,
 			                 ctf_phase_flipped, only_flip_phases,
 			                 intact_ctf_first_peak, true);
@@ -591,7 +1478,8 @@ void Reconstructor::backprojectOneParticle(long int p)
 	// Subtract reference projection
 	if (fn_sub != "")
 	{
-		Fsub.resize(F2D);
+		// Explicitly zero hoisted Fsub (Projector::project assumes zeroed outside r_max!)
+		Fsub.initZeros(F2D);
 		projector.get2DFourierTransform(Fsub, A3D);
 
 		// Apply CTF if necessary
@@ -608,7 +1496,7 @@ void Reconstructor::backprojectOneParticle(long int p)
 			DIRECT_MULTIDIM_ELEM(F2D, n) -= DIRECT_MULTIDIM_ELEM(Fsub, n);
 		}
 		// Back-project difference image
-		backprojector.set2DFourierTransform(F2D, A3D);
+		backprojector.set2DFourierTransform(F2D, A3D, NULL, -1., true, 0, thread_safe);
 	}
 	else
 	{
@@ -695,7 +1583,17 @@ void Reconstructor::backprojectOneParticle(long int p)
 			wghName = wghName.substr(0, wghName.find_last_of('.')) + "_weight.mrc";
 
 			Image<RFLOAT> wgh;
-			wgh.read(wghName);
+			if (thread_safe)
+			{
+				#pragma omp critical(recon_img_read)
+				{
+					wgh.read(wghName);
+				}
+			}
+			else
+			{
+				wgh.read(wghName);
+			}
 
 			if (   Fctf.ndim != wgh().ndim
 			    || Fctf.zdim != wgh().zdim
@@ -730,12 +1628,12 @@ void Reconstructor::backprojectOneParticle(long int p)
 				magMat.initIdentity();
 			}
 
-			backprojector.set2DFourierTransform(F2DP, A3D, &Fctf, r_ewald_sphere, true, &magMat);
-			backprojector.set2DFourierTransform(F2DQ, A3D, &Fctf, r_ewald_sphere, false, &magMat);
+			backprojector.set2DFourierTransform(F2DP, A3D, &Fctf, r_ewald_sphere, true, &magMat, thread_safe);
+			backprojector.set2DFourierTransform(F2DQ, A3D, &Fctf, r_ewald_sphere, false, &magMat, thread_safe);
 		}
 		else
 		{
-			backprojector.set2DFourierTransform(F2D, A3D, &Fctf);
+			backprojector.set2DFourierTransform(F2D, A3D, &Fctf, -1., true, 0, thread_safe);
 		}
 	}
 
@@ -838,7 +1736,12 @@ void Reconstructor::reconstruct()
 		}
 		else
 		{
-			backprojector.reconstruct(vol(), iter, do_map, tau2);
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+			FourierTransformer::setFftwPlanThreads(nr_threads);
+#endif
+			backprojector.reconstruct(vol(), iter, do_map, tau2,
+			                          1., 1., -1, false, NULL,
+			                          do_gpu, recon_gpu_id, min_free_gpu_bytes);
 		}
 	}
 
@@ -854,9 +1757,9 @@ void Reconstructor::reconstruct()
 void Reconstructor::applyCTFPandCTFQ(MultidimArray<Complex> &Fin, CTF &ctf, FourierTransformer &transformer,
 		MultidimArray<Complex> &outP, MultidimArray<Complex> &outQ, bool skip_mask)
 {
-	//FourierTransformer transformer;
-	outP.resize(Fin);
-	outQ.resize(Fin);
+	// Explicitly zero hoisted outP / outQ (only sector elements are written)
+	outP.initZeros(Fin);
+	outQ.initZeros(Fin);
 	float angle_step = 180./nr_sectors;
 	for (float angle = 0.; angle < 180.;  angle +=angle_step)
 	{

@@ -29,6 +29,7 @@
 #ifndef METADATA_TABLE_H
 #define METADATA_TABLE_H
 
+#include <cstdint>
 #include <map>
 #include <vector>
 #include <iostream>
@@ -137,6 +138,12 @@ class MetaDataTable
 
 	// The version number of the file format (multiplied by 10,000)
 	int version;
+
+	// Globally unique schema version ID for O(1) same-schema fast copy checks
+	uint64_t schema_id;
+	mutable uint64_t cached_src_schema_id;
+	mutable uint64_t cached_my_schema_id;
+	mutable bool cached_same_layout;
 
 public:
 
@@ -373,6 +380,9 @@ private:
 	/* setObjectUnsafe(data)
 	 *  Same as setObject, but assumes that all labels are present. */
 	void setObjectUnsafe(MetaDataContainer* data, long objId);
+
+	static uint64_t nextSchemaId();
+	bool hasSameStorageLayout(const MetaDataTable *other) const;
 
 };
 

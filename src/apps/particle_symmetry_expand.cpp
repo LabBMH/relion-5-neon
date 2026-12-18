@@ -101,7 +101,6 @@ public:
 		MetaDataTable DFi, DFo;
 		RFLOAT rot, tilt, psi, x, y, z = 0;
 		RFLOAT rotp, tiltp, psip, xp, yp, zp = 0;
-		Matrix2D<RFLOAT> L(3,3), R(3,3); // A matrix from the list
 		RFLOAT z_start, z_stop, z_step; // for helices
 		SymList SL;
 
@@ -123,6 +122,10 @@ public:
         bool do_z = DFi.containsLabel(EMDL_ORIENT_ORIGIN_Z_ANGSTROM);
 
 		// For helices, pre-calculate expansion range
+		std::vector<RFLOAT> helix_z_pos;
+		std::vector<Matrix1D<RFLOAT> > locsym_coms;
+		std::vector<Matrix2D<RFLOAT> > locsym_rot_invs;
+		std::vector<Matrix2D<RFLOAT> > sym_L, sym_R;
 		if (do_helix)
 		{
 			if (nr_asu > 1)
@@ -141,6 +144,11 @@ public:
 				z_step = 1. / frac_sampling;
 			}
 			std::cout << " Helical: z_start= " << z_start << " z_stop= " << z_stop << " z_step= " << z_step << std::endl;
+			for (RFLOAT z_pos = z_start; z_pos <= z_stop; z_pos += z_step)
+			{
+				if (fabs(z_pos) > 0.01)
+					helix_z_pos.push_back(z_pos);
+			}
 		}
         else if (do_localsym)
         {
@@ -158,18 +166,48 @@ public:
                     locsym_operators.push_back(op_mat);
                 }
             }
+            locsym_coms.resize(locsym_operators.size());
+            locsym_rot_invs.resize(locsym_operators.size());
+            for (size_t ilocsym = 0; ilocsym < locsym_operators.size(); ilocsym++)
+            {
+                Matrix2D<RFLOAT> my_op = locsym_operators[ilocsym];
+                locsym_coms[ilocsym].resize(3);
+                XX(locsym_coms[ilocsym]) = my_op(0, 3);
+                YY(locsym_coms[ilocsym]) = my_op(1, 3);
+                ZZ(locsym_coms[ilocsym]) = my_op(2, 3);
+                my_op.resize(3, 3);
+                locsym_rot_invs[ilocsym] = my_op.inv();
+            }
         }
 		else
 		{
 			SL.read_sym_file(fn_sym);
 			if (SL.SymsNo() < 1)
 				REPORT_ERROR("ERROR Nothing to do. Provide a point group with symmetry!");
+			const int nr_syms = SL.SymsNo();
+			sym_L.resize(nr_syms);
+			sym_R.resize(nr_syms);
+			for (int isym = 0; isym < nr_syms; isym++)
+			{
+				SL.get_matrices(isym, sym_L[isym], sym_R[isym]);
+				sym_L[isym].resize(3, 3); // Erase last row and column
+				sym_R[isym].resize(3, 3); // as only the relative orientation is useful and not the translation
+			}
 		}
 
 
 		int barstep = XMIPP_MAX(1, DFi.numberOfObjects()/ 60);
 		init_progress_bar(DFi.numberOfObjects());
 		DFo.clear();
+		{
+			const size_t nr_in = static_cast<size_t>(DFi.numberOfObjects());
+			if (do_helix)
+				DFo.reserve(nr_in * helix_z_pos.size());
+			else if (do_localsym)
+				DFo.reserve(nr_in * (1 + locsym_operators.size()));
+			else
+				DFo.reserve(nr_in * (1 + sym_L.size()));
+		}
 
 		long int imgno = 0;
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(DFi)
@@ -189,47 +227,41 @@ public:
                     // TODO: make this work for 3D coordinates too!!!!
                     REPORT_ERROR("ERROR: helical symmetry expansion has not yet been implemented for 3D images...");
                 }
-				for (RFLOAT z_pos = z_start; z_pos <= z_stop; z_pos += z_step)
+				const RFLOAT sin_tilt = SIND(tilt);
+				const RFLOAT cos_mpsi = COSD(-psi);
+				const RFLOAT sin_mpsi = SIND(-psi);
+				for (size_t iz = 0; iz < helix_z_pos.size(); iz++)
 				{
-					if (fabs(z_pos) > 0.01)
-					{
-						// Translation along the X-axis in the rotated image is along the helical axis in 3D.
-						// Tilted images shift less: sin(tilt)
-						RFLOAT xxt = SIND(tilt) * z_pos * rise;
-						xp = x + COSD(-psi) * xxt;
-						yp = y + SIND(-psi) * xxt;
-						rotp = rot - z_pos * twist;
-						DFo.addObject();
-						DFo.setObject(DFi.getObject());
-						DFo.setValue(EMDL_ORIENT_ROT, rotp);
-						DFo.setValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, xp);
-						DFo.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yp);
-					}
+					const RFLOAT z_pos = helix_z_pos[iz];
+					// Translation along the X-axis in the rotated image is along the helical axis in 3D.
+					// Tilted images shift less: sin(tilt)
+					RFLOAT xxt = sin_tilt * z_pos * rise;
+					xp = x + cos_mpsi * xxt;
+					yp = y + sin_mpsi * xxt;
+					rotp = rot - z_pos * twist;
+					DFo.addObject(DFi.getObject());
+					DFo.setValue(EMDL_ORIENT_ROT, rotp);
+					DFo.setValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, xp);
+					DFo.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yp);
 				}
 			}
             else if (do_localsym)
             {
                 // Get the original line from the STAR file
-                DFo.addObject();
-                DFo.setObject(DFi.getObject());
+                DFo.addObject(DFi.getObject());
+
+                // Get rotation from euler angles of this particle once for all operators
+                Matrix2D<RFLOAT> euler(3, 3), neweuler(3, 3);
+                Euler_angles2matrix(rot, tilt, psi, euler, false);
+                Matrix1D<RFLOAT> newcom(3);
 
                 // And loop over all symmetry mates
                 for (int ilocsym = 0; ilocsym < locsym_operators.size(); ilocsym++)
                 {
-                    DFo.addObject();
-                    DFo.setObject(DFi.getObject());
+                    DFo.addObject(DFi.getObject());
 
-                    // Get rotation from euler angles of this particle
-                    Matrix2D<RFLOAT> euler(3, 3), neweuler(3, 3), my_op(3,3);
-                    Euler_angles2matrix(rot, tilt, psi, euler, false);
-                    my_op = locsym_operators[ilocsym];
-
-                    // get com of local symmetry mask, and rotate it
-                    Matrix1D<RFLOAT> com(3), newcom(3);
-                    XX(com) = my_op(0,3);
-                    YY(com) = my_op(1,3);
-                    ZZ(com) = my_op(2,3);
-                    newcom = euler * com;
+                    // Rotate hoisted com of local symmetry mask
+                    newcom = euler * locsym_coms[ilocsym];
                     xp = x + XX(newcom);
                     yp = y + YY(newcom);
                     zp = z + ZZ(newcom);
@@ -237,9 +269,8 @@ public:
                     DFo.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yp);
                     if (do_z) DFo.setValue(EMDL_ORIENT_ORIGIN_Z_ANGSTROM, zp);
 
-                    // Apply rotation to the Euler angles too
-                    my_op.resize(3,3);
-                    neweuler = euler * my_op.inv();
+                    // Apply hoisted inverse rotation to the Euler angles too
+                    neweuler = euler * locsym_rot_invs[ilocsym];
                     Euler_matrix2angles(neweuler, rotp, tiltp, psip);
                     DFo.setValue(EMDL_ORIENT_ROT, rotp);
                     DFo.setValue(EMDL_ORIENT_TILT, tiltp);
@@ -259,17 +290,13 @@ public:
 			else
 			{
 				// Get the original line from the STAR file
-				DFo.addObject();
-				DFo.setObject(DFi.getObject());
-				// And loop over all symmetry mates
-				for (int isym = 0; isym < SL.SymsNo(); isym++)
+				DFo.addObject(DFi.getObject());
+				// And loop over all symmetry mates (using hoisted 3x3 L, R matrices)
+				const int nr_syms = static_cast<int>(sym_L.size());
+				for (int isym = 0; isym < nr_syms; isym++)
 				{
-					SL.get_matrices(isym, L, R);
-					L.resize(3, 3); // Erase last row and column
-					R.resize(3, 3); // as only the relative orientation is useful and not the translation
-					Euler_apply_transf(L, R, rot, tilt, psi, rotp, tiltp, psip);
-					DFo.addObject();
-					DFo.setObject(DFi.getObject());
+					Euler_apply_transf(sym_L[isym], sym_R[isym], rot, tilt, psi, rotp, tiltp, psip);
+					DFo.addObject(DFi.getObject());
 					DFo.setValue(EMDL_ORIENT_ROT, rotp);
 					DFo.setValue(EMDL_ORIENT_TILT, tiltp);
 					DFo.setValue(EMDL_ORIENT_PSI, psip);

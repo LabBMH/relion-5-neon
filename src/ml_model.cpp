@@ -19,6 +19,163 @@
  ***************************************************************************/
 
 #include "src/ml_model.h"
+#include "src/i49_writer.h"
+#include <atomic>
+#include <cstring>
+#include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+// I67 (adapted from genisvalentin/relion): fused 3D mask * reference + translation in one OpenMP pass,
+// avoiding the intermediate 3D volume and single-threaded applyGeometry.
+// RELION_I67_REFPREP: unset/1 = on, 0 = stock, 2 = run both and compare bitwise.
+static int i67Mode()
+{
+	static const int m = [] { const char *e = std::getenv("RELION_I67_REFPREP"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
+	return m;
+}
+
+static void i67MaskTranslate(const MultidimArray<RFLOAT> &V1ref, const MultidimArray<RFLOAT> &V1mask,
+                             const Matrix1D<RFLOAT> &shift, MultidimArray<RFLOAT> &V2, int nr_threads)
+{
+	if (!V1ref.sameShape(V1mask) || V1ref.getDim() != 3)
+		REPORT_ERROR("I67: reference and body mask differ in shape, or are not 3D");
+	Matrix2D<RFLOAT> A;
+	translation3DMatrix(shift, A);
+	V2.reshape(V1ref);
+	V2.xinit = V1ref.xinit; V2.yinit = V1ref.yinit; V2.zinit = V1ref.zinit;
+	const bool use_omp = (nr_threads > 1)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	if (A.isIdentity())
+	{
+		const long int nsz = (long int)MULTIDIM_SIZE(V1ref);
+		#pragma omp parallel for num_threads(nr_threads) schedule(static) if(use_omp)
+		for (long int n = 0; n < nsz; n++)
+			DIRECT_MULTIDIM_ELEM(V2, n) = DIRECT_MULTIDIM_ELEM(V1ref, n) * DIRECT_MULTIDIM_ELEM(V1mask, n);
+		return;
+	}
+	// Exact pure-integer 3D translation fast path (matches Neon's applyGeometry in transformations.h:296)
+	if (std::isfinite((double)A(0, 3)) && std::trunc((double)A(0, 3)) == (double)A(0, 3) && std::fabs((double)A(0, 3)) < 1e15 &&
+	    std::isfinite((double)A(1, 3)) && std::trunc((double)A(1, 3)) == (double)A(1, 3) && std::fabs((double)A(1, 3)) < 1e15 &&
+	    std::isfinite((double)A(2, 3)) && std::trunc((double)A(2, 3)) == (double)A(2, 3) && std::fabs((double)A(2, 3)) < 1e15)
+	{
+		const long long dx = -(long long)A(0, 3);
+		const long long dy = -(long long)A(1, 3);
+		const long long dz = -(long long)A(2, 3);
+		const long long xdim = (long long)V2.xdim;
+		const long long ydim = (long long)V2.ydim;
+		const long long zdim = (long long)V2.zdim;
+		const long long j_begin = std::max(0LL, std::min(xdim, -dx));
+		const long long j_end   = std::max(0LL, std::min(xdim, xdim - dx));
+		const long long copy_len = (j_end > j_begin) ? (j_end - j_begin) : 0LL;
+		#pragma omp parallel for num_threads(nr_threads) schedule(static) if(use_omp)
+		for (long long k = 0; k < zdim; k++)
+		{
+			const long long o1 = k + dz;
+			if (o1 < 0 || o1 >= zdim || copy_len == 0)
+			{
+				std::fill_n(&DIRECT_A3D_ELEM(V2, k, 0, 0), (size_t)(ydim * xdim), (RFLOAT)0);
+				continue;
+			}
+			for (long long i = 0; i < ydim; i++)
+			{
+				RFLOAT *dst_row = &DIRECT_A3D_ELEM(V2, k, i, 0);
+				const long long n1 = i + dy;
+				if (n1 < 0 || n1 >= ydim)
+				{
+					std::fill_n(dst_row, (size_t)xdim, (RFLOAT)0);
+					continue;
+				}
+				if (j_begin > 0)
+					std::fill_n(dst_row, (size_t)j_begin, (RFLOAT)0);
+				const RFLOAT *ref_row = &DIRECT_A3D_ELEM(V1ref, o1, n1, j_begin + dx);
+				const RFLOAT *msk_row = &DIRECT_A3D_ELEM(V1mask, o1, n1, j_begin + dx);
+				for (long long c = 0; c < copy_len; c++)
+					dst_row[j_begin + c] = ref_row[c] * msk_row[c];
+				if (j_end < xdim)
+					std::fill_n(dst_row + j_end, (size_t)(xdim - j_end), (RFLOAT)0);
+			}
+		}
+		return;
+	}
+	const Matrix2D<RFLOAT> Aref = A.inv();
+	const int cen_z = (int)(V2.zdim / 2), cen_y = (int)(V2.ydim / 2), cen_x = (int)(V2.xdim / 2);
+	const int cen_zp = (int)(V1ref.zdim / 2), cen_yp = (int)(V1ref.ydim / 2), cen_xp = (int)(V1ref.xdim / 2);
+	const RFLOAT minxp = -cen_xp, minyp = -cen_yp, minzp = -cen_zp;
+	const RFLOAT maxxp = V1ref.xdim - cen_xp - 1, maxyp = V1ref.ydim - cen_yp - 1, maxzp = V1ref.zdim - cen_zp - 1;
+	#define I67_V1(o, n, m) (DIRECT_A3D_ELEM(V1ref, o, n, m) * DIRECT_A3D_ELEM(V1mask, o, n, m))
+	#pragma omp parallel for num_threads(nr_threads) schedule(static) if(use_omp)
+	for (int k = 0; k < (int)V2.zdim; k++)
+		for (int i = 0; i < (int)V2.ydim; i++)
+		{
+			int m1, n1, o1, m2, n2, o2;
+			RFLOAT x, y, z, xp, yp, zp, wx, wy, wz;
+			x = -cen_x;
+			y = i - cen_y;
+			z = k - cen_z;
+			xp = x * Aref(0, 0) + y * Aref(0, 1) + z * Aref(0, 2) + Aref(0, 3);
+			yp = x * Aref(1, 0) + y * Aref(1, 1) + z * Aref(1, 2) + Aref(1, 3);
+			zp = x * Aref(2, 0) + y * Aref(2, 1) + z * Aref(2, 2) + Aref(2, 3);
+			for (int j = 0; j < (int)V2.xdim; j++)
+			{
+				bool interp = true;
+				RFLOAT tmp;
+				if (xp < minxp - XMIPP_EQUAL_ACCURACY || xp > maxxp + XMIPP_EQUAL_ACCURACY)
+					interp = false;
+				if (yp < minyp - XMIPP_EQUAL_ACCURACY || yp > maxyp + XMIPP_EQUAL_ACCURACY)
+					interp = false;
+				if (zp < minzp - XMIPP_EQUAL_ACCURACY || zp > maxzp + XMIPP_EQUAL_ACCURACY)
+					interp = false;
+				if (interp)
+				{
+					wx = xp + cen_xp;
+					m1 = (int) wx;
+					wx = wx - m1;
+					m2 = m1 + 1;
+					wy = yp + cen_yp;
+					n1 = (int) wy;
+					wy = wy - n1;
+					n2 = n1 + 1;
+					wz = zp + cen_zp;
+					o1 = (int) wz;
+					wz = wz - o1;
+					o2 = o1 + 1;
+					tmp  = (RFLOAT)((1 - wz) * (1 - wy) * (1 - wx) * I67_V1(o1, n1, m1));
+					if (m2 < V1ref.xdim)
+						tmp += (RFLOAT)((1 - wz) * (1 - wy) * wx * I67_V1(o1, n1, m2));
+					if (n2 < V1ref.ydim)
+					{
+						tmp += (RFLOAT)((1 - wz) * wy * (1 - wx) * I67_V1(o1, n2, m1));
+						if (m2 < V1ref.xdim)
+							tmp += (RFLOAT)((1 - wz) * wy * wx * I67_V1(o1, n2, m2));
+					}
+					if (o2 < V1ref.zdim)
+					{
+						tmp += (RFLOAT)(wz * (1 - wy) * (1 - wx) * I67_V1(o2, n1, m1));
+						if (m2 < V1ref.xdim)
+							tmp += (RFLOAT)(wz * (1 - wy) * wx * I67_V1(o2, n1, m2));
+						if (n2 < V1ref.ydim)
+						{
+							tmp += (RFLOAT)(wz * wy * (1 - wx) * I67_V1(o2, n2, m1));
+							if (m2 < V1ref.xdim)
+								tmp += (RFLOAT)(wz * wy * wx * I67_V1(o2, n2, m2));
+						}
+					}
+					dAkij(V2, k, i, j) = tmp;
+				}
+				else
+					dAkij(V2, k, i, j) = 0;
+				xp += Aref(0, 0);
+				yp += Aref(1, 0);
+				zp += Aref(2, 0);
+			}
+		}
+	#undef I67_V1
+}
 
 #define MOM2_INIT_CONSTANT 1
 
@@ -472,7 +629,9 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 	MetaDataTable MDclass, MDgroup, MDopticsgroup, MDlog, MDsigma, MDbodies;
 	FileName fn_tmp, fn_tmp2, fn_mom1, fn_mom2;
 	RFLOAT aux;
+	std::vector<char> io_buf(4ULL << 20);
 	std::ofstream  fh;
+	fh.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
 
 	// Treat classes or bodies (for multi-body refinement) in the same way...
 	int nr_classes_bodies = (nr_bodies > 1) ? nr_bodies : nr_classes;
@@ -533,9 +692,20 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 	else
 	{
 		Image<RFLOAT> img;
+		const bool i49_async = i49w::asyncScope() && i49w::enabled() && nr_bodies == 1;
 		// Set correct voxel size in the header
 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
 		{
+			if (i49_async)
+			{
+				// I49-S3: per-iteration single-body map written asynchronously (byte-identical to img.write)
+				Image<RFLOAT> *pimg = i49w::writer().acquire();
+				(*pimg)() = Iref[iclass];
+				pimg->setSamplingRateInHeader(pixel_size);
+				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
+				i49w::writer().push(pimg, fn_tmp);
+				continue;
+			}
 			img() = Iref[iclass];
 			img.setSamplingRateInHeader(pixel_size);
 			if (nr_bodies > 1)
@@ -553,35 +723,41 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 
 		if (do_grad)
 		{
+			auto packComplexToRealImag = [](const MultidimArray<Complex> &src, Image<RFLOAT> &dst)
+			{
+				const long int nsz = (long int)MULTIDIM_SIZE(src);
+				const Complex *src_p = MULTIDIM_ARRAY(src);
+				RFLOAT *dst_p = MULTIDIM_ARRAY(dst());
+				const bool use_omp = (nsz > 131072)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) if(use_omp)
+				for (long int n = 0; n < nsz; n++)
+				{
+					dst_p[n * 2 + 0] = src_p[n].real;
+					dst_p[n * 2 + 1] = src_p[n].imag;
+				}
+			};
+
+			Image<RFLOAT> img_grad(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), ZSIZE(Igrad1[0]));
 			for (int iclass = 0; iclass < nr_classes; iclass++)
 			{
 				fn_tmp.compose(fn_out+"_1moment", iclass+1, "mrc", 3);
-
-				Image<RFLOAT> img(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), ZSIZE(Igrad1[0]));
-				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(Igrad1[iclass]) {
-					DIRECT_A3D_ELEM(img(), k, i, j*2+0) = DIRECT_A3D_ELEM(Igrad1[iclass], k, i, j).real;
-					DIRECT_A3D_ELEM(img(), k, i, j*2+1) = DIRECT_A3D_ELEM(Igrad1[iclass], k, i, j).imag;
-				}
-				img.write(fn_tmp);
+				packComplexToRealImag(Igrad1[iclass], img_grad);
+				img_grad.write(fn_tmp);
 
 				if (pseudo_halfsets)
 				{
 					fn_tmp.compose(fn_out+"_1moment", iclass+1+nr_classes, "mrc", 3);
-
-					Image<RFLOAT> img(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), ZSIZE(Igrad1[0]));
-					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(Igrad1[iclass+nr_classes]) {
-								DIRECT_A3D_ELEM(img(), k, i, j*2+0) = DIRECT_A3D_ELEM(Igrad1[iclass+nr_classes], k, i, j).real;
-								DIRECT_A3D_ELEM(img(), k, i, j*2+1) = DIRECT_A3D_ELEM(Igrad1[iclass+nr_classes], k, i, j).imag;
-							}
-					img.write(fn_tmp);
+					packComplexToRealImag(Igrad1[iclass+nr_classes], img_grad);
+					img_grad.write(fn_tmp);
 				}
 
 				fn_tmp.compose(fn_out+"_2moment", iclass+1, "mrc", 3);
-				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(Igrad2[iclass]) {
-							DIRECT_A3D_ELEM(img(), k, i, j*2+0) = DIRECT_A3D_ELEM(Igrad2[iclass], k, i, j).real;
-							DIRECT_A3D_ELEM(img(), k, i, j*2+1) = DIRECT_A3D_ELEM(Igrad2[iclass], k, i, j).imag;
-						}
-				img.write(fn_tmp);
+				packComplexToRealImag(Igrad2[iclass], img_grad);
+				img_grad.write(fn_tmp);
 			}
 		}
 
@@ -803,22 +979,50 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 		MDsigma.write(fh);
 	}
 
-	// Write pdf_direction models for each class
+	// Write pdf_direction models for each class (direct buffered STAR write, byte-identical to MetaDataTable::write)
 	if (ref_dim == 3)
 	{
+		const size_t flush_thresh = (4ULL << 20);
+		std::string out_buf;
+		out_buf.reserve(std::min<size_t>(flush_thresh + 65536, 1ULL << 20));
+		char num_buf[32];
 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
 		{
-			MDclass.clear();
+			const long int npdf = XSIZE(pdf_direction[iclass]);
+			if (npdf <= 0)
+				continue;
+
+			out_buf.clear();
+			out_buf += "\n# version ";
+			out_buf += integerToString(MetaDataTable::getCurrentVersion());
+			out_buf += "\n\ndata_";
 			if (nr_bodies > 1)
-				MDclass.setName("model_pdf_orient_body_"+integerToString(iclass+1));
+				out_buf += "model_pdf_orient_body_" + integerToString(iclass + 1);
 			else
-				MDclass.setName("model_pdf_orient_class_"+integerToString(iclass+1));
-			for (int ii=0; ii < XSIZE(pdf_direction[iclass]); ii++)
+				out_buf += "model_pdf_orient_class_" + integerToString(iclass + 1);
+			out_buf += "\n\nloop_ \n_";
+			out_buf += EMDL::label2Str(EMDL_MLMODEL_PDF_ORIENT);
+			out_buf += " #1 \n";
+
+			for (long int ii = 0; ii < npdf; ii++)
 			{
-				MDclass.addObject();
-				MDclass.setValue(EMDL_MLMODEL_PDF_ORIENT, pdf_direction[iclass](ii));
+				const double v = (double)DIRECT_A1D_ELEM(pdf_direction[iclass], ii);
+				int n;
+				if ((ABS(v) > 0. && ABS(v) < 0.001) || ABS(v) > 100000.)
+					n = snprintf(num_buf, 13, (v < 0.) ? "%12.5e" : "%12.6e", v);
+				else
+					n = snprintf(num_buf, 13, (v < 0.) ? "%12.5f" : "%12.6f", v);
+				const size_t len = (n > 0) ? (size_t)std::min(n, 12) : 0;
+				out_buf.append(num_buf, len);
+				out_buf += " \n";
+				if (out_buf.size() >= flush_thresh)
+				{
+					fh.write(out_buf.data(), (std::streamsize)out_buf.size());
+					out_buf.clear();
+				}
 			}
-			MDclass.write(fh);
+			out_buf += " \n";
+			fh.write(out_buf.data(), (std::streamsize)out_buf.size());
 		}
 	}
 
@@ -1211,13 +1415,39 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 		else
 			ZZ(com_bodies[nr_bodies]) = 0.;
 		// find maximum radius of mask around it's COM
-		int max_d2 = 0.;
-		FOR_ALL_ELEMENTS_IN_ARRAY3D(Imask())
+		int max_d2 = 0;
 		{
-			if (A3D_ELEM(Imask(), k, i, j) > 0.05)
+			const RFLOAT com_x = XX(com);
+			const RFLOAT com_y = YY(com);
+			const RFLOAT com_z = (mydim == 3) ? ZZ(com) : (RFLOAT)0.;
+			const long int z0 = STARTINGZ(Imask()), z1 = FINISHINGZ(Imask());
+			const long int y0 = STARTINGY(Imask()), y1 = FINISHINGY(Imask());
+			const long int x0 = STARTINGX(Imask()), x1 = FINISHINGX(Imask());
+			const bool use_omp = (ZSIZE(Imask()) > 1 && NZYXSIZE(Imask()) > 65536)
+#ifdef _OPENMP
+				&& !omp_in_parallel()
+#endif
+				;
+			#pragma omp parallel for schedule(static) reduction(max:max_d2) if(use_omp)
+			for (long int k = z0; k <= z1; k++)
 			{
-				int d2 = (k - ZZ(com)) * (k - ZZ(com)) + (i - YY(com)) * (i - YY(com)) + (j - XX(com)) * (j - XX(com));
-				max_d2 = XMIPP_MAX(max_d2, d2);
+				const RFLOAT dz = (RFLOAT)k - com_z;
+				const RFLOAT dz2 = dz * dz;
+				for (long int i = y0; i <= y1; i++)
+				{
+					const RFLOAT dy = (RFLOAT)i - com_y;
+					const RFLOAT dyz2 = dz2 + dy * dy;
+					const RFLOAT *row = &A3D_ELEM(Imask(), k, i, 0);
+					for (long int j = x0; j <= x1; j++)
+					{
+						if (row[j] > 0.05)
+						{
+							const RFLOAT dx = (RFLOAT)j - com_x;
+							const int d2 = (int)(dyz2 + dx * dx);
+							if (d2 > max_d2) max_d2 = d2;
+						}
+					}
+				}
 			}
 		}
 		max_radius_mask_bodies[nr_bodies] = CEIL(pixel_size * sqrt((RFLOAT)max_d2));
@@ -1415,22 +1645,42 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 				else
 				{
 					// Sum all the previously done obody masks to see whether there is also overlap with any of them
-					MultidimArray<RFLOAT> overlap_mask = masks_bodies[ibody];
+					MultidimArray<RFLOAT> overlap_mask(masks_bodies[ibody]);
+					const long int msz = (long int)MULTIDIM_SIZE(overlap_mask);
+					const bool use_omp_ov = (msz > 65536)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					RFLOAT *ov_p = MULTIDIM_ARRAY(overlap_mask);
 					for (int oldobody = 0; oldobody < obody; oldobody++)
 					{
 						if (oldobody != ibody)
 						{
 							int ii = DIRECT_A2D_ELEM(pointer_body_overlap, ibody, oldobody);
-							overlap_mask += masks_bodies[ii];
+							const RFLOAT *old_p = MULTIDIM_ARRAY(masks_bodies[ii]);
+							#pragma omp parallel for schedule(static) if(use_omp_ov)
+							for (long int n = 0; n < msz; n++)
+								ov_p[n] += old_p[n];
 						}
 					}
 					// Calculate the overlap between the sum of ibody and all the old obodies until now
-					overlap_mask *= masks_bodies[obody]; // element-wise multiplication
+					const RFLOAT *ob_p = MULTIDIM_ARRAY(masks_bodies[obody]);
+					RFLOAT overlap_sum = 0.;
+					#pragma omp parallel for schedule(static) reduction(+:overlap_sum) if(use_omp_ov)
+					for (long int n = 0; n < msz; n++)
+					{
+						const RFLOAT v = ov_p[n] * ob_p[n];
+						ov_p[n] = v;
+						overlap_sum += v;
+					}
 					// If there is overlap, generate another PPref
-					if (overlap_mask.sum() > 0.)
+					if (overlap_sum > 0.)
 					{
 						// Calculate the mask that has the overlap subtracted from the obody mask
-						overlap_mask = masks_bodies[obody] - overlap_mask;
+						#pragma omp parallel for schedule(static) if(use_omp_ov)
+						for (long int n = 0; n < msz; n++)
+							ov_p[n] = ob_p[n] - ov_p[n];
 						// set the right pointer in the 2D matrix
 						DIRECT_A2D_ELEM(pointer_body_overlap, ibody, obody) = PPref.size();
 						//std::cerr << " ibody= " << ibody << " obody= " << obody << " overlap= " << overlap_mask.sum() << " icc= " << PPref.size() << std::endl;
@@ -1505,51 +1755,346 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
 
 
 void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, RFLOAT strict_lowres_exp,
-		   const MultidimArray<RFLOAT> *fourier_mask)
+		   const MultidimArray<RFLOAT> *fourier_mask,
+		   const std::vector<void*> *dst_tex_arrays_3d,
+		   std::vector<bool> *did_direct_uploads,
+		   const std::vector<int> *gpu_devices,
+		   const MultidimArray<RFLOAT> *focused_mask,
+		   const Matrix1D<RFLOAT> *focused_com)
 {
-
-	bool do_heavy(true);
-
 	int min_ires = -1;
 	if (strict_lowres_exp > 0)
 	{
 		min_ires = ROUND(pixel_size * ori_size / strict_lowres_exp);
-//		std::cout << "MlModel::setFourierTransformMaps: strict_lowres_exp = " << strict_lowres_exp
-//		          << " pixel_size = " << pixel_size << " ori_size = " << ori_size << " min_ires = " << min_ires << std::endl;;
+	}
+
+	const int n_ppref = (int)PPref.size();
+	if (did_direct_uploads != NULL)
+		did_direct_uploads->assign((size_t)n_ppref, false);
+
+	const bool in_parallel =
+#ifdef _OPENMP
+		(omp_in_parallel() != 0);
+#else
+		false;
+#endif
+
+	// Class-level OpenMP for Class2D (ref_dim == 2, nr_bodies == 1, multiple classes)
+	const bool do_omp_2d = (ref_dim == 2 && n_ppref > 1 && nr_bodies == 1 && nr_threads > 1 && !in_parallel);
+
+	// Non-MPI multi-GPU round-robin dispatch for multi-class 3D (e.g. InitialModel / Class3D),
+	// now also supporting direct per-GPU 3D texture uploads (Wave F-C)
+	const bool do_multi_gpu_3d = (!do_omp_2d && do_gpu && ref_dim == 3 && n_ppref > 1 && nr_bodies == 1 &&
+	                              gpu_devices != NULL && gpu_devices->size() > 1 &&
+	                              (dst_tex_arrays_3d == NULL || dst_tex_arrays_3d->empty() || dst_tex_arrays_3d->size() == (size_t)n_ppref) &&
+	                              !in_parallel);
+
+	if (do_omp_2d)
+	{
+		const int n_omp = std::min(nr_threads, n_ppref);
+		ScopedFftwPlanThreads fftw_guard(1);
+		std::exception_ptr eptr = nullptr;
+
+		#pragma omp parallel num_threads(n_omp)
+		{
+			FourierTransformer ltransformer;
+			#pragma omp for schedule(dynamic, 1)
+			for (int iclass = 0; iclass < n_ppref; iclass++)
+			{
+				if (eptr)
+					continue;
+				try
+				{
+					bool do_heavy = (PPrefRank.size() > 1) ? PPrefRank[iclass] : true;
+					MultidimArray<RFLOAT> Irefp_storage;
+					MultidimArray<RFLOAT> *Irefp_ptr = &Irefp_storage;
+					if (!do_heavy)
+					{
+						Irefp_storage.reshape(2, 2);
+					}
+					else
+					{
+						Irefp_ptr = &Iref[iclass];
+					}
+
+					if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+					{
+						PPref[iclass].computeFourierTransformMap(
+							*Irefp_ptr, tau2_class[iclass], current_size, 1, true, do_heavy,
+							min_ires, fourier_mask, false, 0, -1, &ltransformer, NULL, NULL);
+					}
+					else
+					{
+						MultidimArray<RFLOAT> dummy;
+						PPref[iclass].computeFourierTransformMap(
+							*Irefp_ptr, dummy, current_size, 1, true, do_heavy,
+							min_ires, fourier_mask, false, 0, -1, &ltransformer, NULL, NULL);
+					}
+				}
+				catch (...)
+				{
+					#pragma omp critical(MlModel_setFT_exc)
+					{
+						if (!eptr)
+							eptr = std::current_exception();
+					}
+				}
+			}
+		}
+		if (eptr)
+			std::rethrow_exception(eptr);
+		return;
+	}
+
+	if (do_multi_gpu_3d)
+	{
+		const int n_gpu_threads = std::min<int>((int)gpu_devices->size(), n_ppref);
+		const int threads_per_gpu = std::max(1, nr_threads / n_gpu_threads);
+		// Set global FFTW plan thread count BEFORE entering OpenMP region so any CPU fallback never oversubscribes
+		ScopedFftwPlanThreads fftw_guard(threads_per_gpu);
+		std::exception_ptr eptr = nullptr;
+		std::vector<char> direct_ok_flags((size_t)n_ppref, 0);
+
+		#pragma omp parallel for schedule(static, 1) num_threads(n_gpu_threads)
+		for (int iclass = 0; iclass < n_ppref; iclass++)
+		{
+			if (eptr)
+				continue;
+			try
+			{
+				bool do_heavy = (PPrefRank.size() > 1) ? PPrefRank[iclass] : true;
+				MultidimArray<RFLOAT> Irefp_storage;
+				MultidimArray<RFLOAT> *Irefp_ptr = &Irefp_storage;
+				if (!do_heavy)
+				{
+					Irefp_storage.reshape(2, 2, 2);
+				}
+				else if (focused_mask != NULL && NZYXSIZE(*focused_mask) > 0)
+				{
+					MultidimArray<RFLOAT> tmp_masked;
+					if (Iref[iclass].sameShape(*focused_mask))
+					{
+						tmp_masked.reshape(Iref[iclass]);
+						const long int nsz = (long int)MULTIDIM_SIZE(Iref[iclass]);
+						const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[iclass]);
+						const RFLOAT *msk_p = MULTIDIM_ARRAY(*focused_mask);
+						RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
+						for (long int n = 0; n < nsz; n++)
+							dst_p[n] = ref_p[n] * msk_p[n];
+					}
+					else
+					{
+						tmp_masked = Iref[iclass] * (*focused_mask);
+					}
+					tmp_masked.setXmippOrigin();
+					const bool com_nonzero = (focused_com != NULL && focused_com->size() >= 3 &&
+						(XX(*focused_com) != (RFLOAT)0. || YY(*focused_com) != (RFLOAT)0. || ZZ(*focused_com) != (RFLOAT)0.));
+					if (com_nonzero)
+					{
+						Irefp_storage.reshape(tmp_masked);
+						Irefp_storage.setXmippOrigin();
+						translate(tmp_masked, Irefp_storage, -(*focused_com), DONT_WRAP);
+					}
+					else
+					{
+						Irefp_storage.moveFrom(tmp_masked);
+						Irefp_storage.setXmippOrigin();
+					}
+				}
+				else
+				{
+					Irefp_ptr = &Iref[iclass];
+				}
+				const int dev_id = (*gpu_devices)[(size_t)iclass % gpu_devices->size()];
+				void *dst_tex = (dst_tex_arrays_3d != NULL && iclass < (int)dst_tex_arrays_3d->size())
+				                ? (*dst_tex_arrays_3d)[iclass] : NULL;
+				bool direct_ok = false;
+				if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+				{
+					PPref[iclass].computeFourierTransformMap(
+						*Irefp_ptr, tau2_class[iclass], current_size, threads_per_gpu, true, do_heavy,
+						min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, dev_id, NULL,
+						dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
+				}
+				else
+				{
+					MultidimArray<RFLOAT> dummy;
+					PPref[iclass].computeFourierTransformMap(
+						*Irefp_ptr, dummy, current_size, threads_per_gpu, true, do_heavy,
+						min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, dev_id, NULL,
+						dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
+				}
+				if (did_direct_uploads != NULL)
+					direct_ok_flags[iclass] = direct_ok ? 1 : 0;
+			}
+			catch (...)
+			{
+				#pragma omp critical(MlModel_setFT_exc)
+				{
+					if (!eptr)
+						eptr = std::current_exception();
+				}
+			}
+		}
+		if (eptr)
+			std::rethrow_exception(eptr);
+		if (did_direct_uploads != NULL)
+		{
+			for (int iclass = 0; iclass < n_ppref; iclass++)
+				(*did_direct_uploads)[iclass] = (direct_ok_flags[iclass] != 0);
+		}
+		return;
 	}
 
 	// Note that PPref.size() can be bigger than nr_bodies in multi-body refinement, due to extra PPrefs needed for overlapping bodies
 	// These only exist in PPref form, they are not needed for reconstructions, only for subtractions in getFourierTransformsAndCtfs
-	for (int iclass = 0; iclass < PPref.size(); iclass++)
+	for (int iclass = 0; iclass < n_ppref; iclass++)
 	{
+		bool do_heavy = true;
+		if (PPrefRank.size() > 1)
+			do_heavy = PPrefRank[iclass];
 
-		MultidimArray<RFLOAT> Irefp;
-		if (nr_bodies > 1)
+		MultidimArray<RFLOAT> Irefp_storage;
+		MultidimArray<RFLOAT> *Irefp_ptr = &Irefp_storage;
+		if (!do_heavy)
+		{
+			// Non-owner rank only needs ref_dim metadata and initZeros(current_size)
+			if (ref_dim == 2)
+				Irefp_storage.reshape(2, 2);
+			else
+				Irefp_storage.reshape(2, 2, 2);
+		}
+		else if (nr_bodies > 1)
 		{
 			// ibody deals with overlapping bodies here, as iclass can be larger than nr_bodies when bodies overlap,
 			// but there are only nr_bodies Iref; ibody is the number of the original body (max nr_bodies)
 			int ibody = pointer_body_overlap_inv[iclass];
-			Irefp = Iref[ibody] * masks_bodies[iclass];
-			// Place each body with its center-of-mass in the center of the box
-			selfTranslate(Irefp, -com_bodies[ibody], DONT_WRAP);
+			const int i67 = i67Mode();
+			if (i67 == 1 && Iref[ibody].sameShape(masks_bodies[iclass]) && Iref[ibody].getDim() == 3)
+			{
+				i67MaskTranslate(Iref[ibody], masks_bodies[iclass], -com_bodies[ibody], Irefp_storage, nr_threads);
+			}
+			else
+			{
+				MultidimArray<RFLOAT> tmp_masked;
+				if (Iref[ibody].sameShape(masks_bodies[iclass]))
+				{
+					tmp_masked.reshape(Iref[ibody]);
+					const long int nsz = (long int)MULTIDIM_SIZE(Iref[ibody]);
+					const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[ibody]);
+					const RFLOAT *msk_p = MULTIDIM_ARRAY(masks_bodies[iclass]);
+					RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
+					const bool use_omp_mul = (nsz > 65536)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) num_threads(nr_threads) if(use_omp_mul)
+					for (long int n = 0; n < nsz; n++)
+						dst_p[n] = ref_p[n] * msk_p[n];
+				}
+				else
+				{
+					tmp_masked = Iref[ibody] * masks_bodies[iclass];
+				}
+				Irefp_storage.reshape(tmp_masked);
+				translate(tmp_masked, Irefp_storage, -com_bodies[ibody], DONT_WRAP);
+				if (i67 == 2 && Iref[ibody].sameShape(masks_bodies[iclass]) && Iref[ibody].getDim() == 3)
+				{
+					MultidimArray<RFLOAT> fused;
+					i67MaskTranslate(Iref[ibody], masks_bodies[iclass], -com_bodies[ibody], fused, nr_threads);
+					if (!fused.sameShape(Irefp_storage) || STARTINGX(fused) != STARTINGX(Irefp_storage) ||
+					    STARTINGY(fused) != STARTINGY(Irefp_storage) || STARTINGZ(fused) != STARTINGZ(Irefp_storage) ||
+					    std::memcmp(MULTIDIM_ARRAY(fused), MULTIDIM_ARRAY(Irefp_storage), MULTIDIM_SIZE(Irefp_storage) * sizeof(RFLOAT)) != 0)
+						REPORT_ERROR("I67_CHECK: fused mask x reference + translation differs from stock");
+				}
+			}
+		}
+		else if (focused_mask != NULL && NZYXSIZE(*focused_mask) > 0)
+		{
+			const bool com_nonzero = (focused_com != NULL && focused_com->size() >= 3 &&
+				(XX(*focused_com) != (RFLOAT)0. || YY(*focused_com) != (RFLOAT)0. || ZZ(*focused_com) != (RFLOAT)0.));
+			const int i67 = i67Mode();
+			if (com_nonzero && i67 == 1 && Iref[iclass].sameShape(*focused_mask) && Iref[iclass].getDim() == 3)
+			{
+				i67MaskTranslate(Iref[iclass], *focused_mask, -(*focused_com), Irefp_storage, nr_threads);
+				Irefp_storage.setXmippOrigin();
+			}
+			else
+			{
+				MultidimArray<RFLOAT> tmp_masked;
+				if (Iref[iclass].sameShape(*focused_mask))
+				{
+					tmp_masked.reshape(Iref[iclass]);
+					const long int nsz = (long int)MULTIDIM_SIZE(Iref[iclass]);
+					const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[iclass]);
+					const RFLOAT *msk_p = MULTIDIM_ARRAY(*focused_mask);
+					RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
+					const bool use_omp_mul = (nsz > 65536)
+#ifdef _OPENMP
+						&& !omp_in_parallel()
+#endif
+						;
+					#pragma omp parallel for schedule(static) num_threads(nr_threads) if(use_omp_mul)
+					for (long int n = 0; n < nsz; n++)
+						dst_p[n] = ref_p[n] * msk_p[n];
+				}
+				else
+				{
+					tmp_masked = Iref[iclass] * (*focused_mask);
+				}
+				tmp_masked.setXmippOrigin();
+				if (com_nonzero)
+				{
+					Irefp_storage.reshape(tmp_masked);
+					Irefp_storage.setXmippOrigin();
+					translate(tmp_masked, Irefp_storage, -(*focused_com), DONT_WRAP);
+					if (i67 == 2 && Iref[iclass].sameShape(*focused_mask) && Iref[iclass].getDim() == 3)
+					{
+						MultidimArray<RFLOAT> fused;
+						i67MaskTranslate(Iref[iclass], *focused_mask, -(*focused_com), fused, nr_threads);
+						fused.setXmippOrigin();
+						if (!fused.sameShape(Irefp_storage) || STARTINGX(fused) != STARTINGX(Irefp_storage) ||
+						    STARTINGY(fused) != STARTINGY(Irefp_storage) || STARTINGZ(fused) != STARTINGZ(Irefp_storage) ||
+						    std::memcmp(MULTIDIM_ARRAY(fused), MULTIDIM_ARRAY(Irefp_storage), MULTIDIM_SIZE(Irefp_storage) * sizeof(RFLOAT)) != 0)
+							REPORT_ERROR("I67_CHECK: focused_mask fused translate differs from stock");
+					}
+				}
+				else
+				{
+					Irefp_storage.moveFrom(tmp_masked);
+					Irefp_storage.setXmippOrigin();
+				}
+			}
 		}
 		else
 		{
-			Irefp = Iref[iclass];
+			// computeFourierTransformMap treats vol_in as read-only on both GPU and CPU paths
+			Irefp_ptr = &Iref[iclass];
 		}
 
-		if(PPrefRank.size() > 1)
-			do_heavy = PPrefRank[iclass];
+		void *dst_tex = (dst_tex_arrays_3d != NULL && iclass < (int)dst_tex_arrays_3d->size())
+		                ? (*dst_tex_arrays_3d)[iclass] : NULL;
+		bool direct_ok = false;
 
 		if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
 		{
-			PPref[iclass].computeFourierTransformMap(Irefp, tau2_class[iclass], current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+			PPref[iclass].computeFourierTransformMap(
+				*Irefp_ptr, tau2_class[iclass], current_size, nr_threads, true, do_heavy,
+				min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, gpu_device_id,
+				NULL, dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
 		}
 		else
 		{
 			MultidimArray<RFLOAT> dummy;
-			PPref[iclass].computeFourierTransformMap(Irefp, dummy, current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+			PPref[iclass].computeFourierTransformMap(
+				*Irefp_ptr, dummy, current_size, nr_threads, true, do_heavy,
+				min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, gpu_device_id,
+				NULL, dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
 		}
+
+		if (did_direct_uploads != NULL)
+			(*did_direct_uploads)[iclass] = direct_ok;
 	}
 
 }
@@ -1791,7 +2336,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
 
 }
 
-void MlWsumModel::initZeros()
+void MlWsumModel::initZeros(bool skip_bpref_zero)
 {
 
 	LL = 0.;
@@ -1806,9 +2351,18 @@ void MlWsumModel::initZeros()
 
 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
 	{
-		BPref[iclass].initZeros(current_size);
-		if (pseudo_halfsets)
-			BPref[iclass + nr_classes].initZeros(current_size);
+		if (skip_bpref_zero)
+		{
+			BPref[iclass].initialiseDataAndWeight(current_size);
+			if (pseudo_halfsets)
+				BPref[iclass + nr_classes].initialiseDataAndWeight(current_size);
+		}
+		else
+		{
+			BPref[iclass].initZeros(current_size);
+			if (pseudo_halfsets)
+				BPref[iclass + nr_classes].initZeros(current_size);
+		}
 
 		// Assume pdf_direction is already of the right size...
 		pdf_direction[iclass].initZeros();
@@ -1839,7 +2393,7 @@ void MlWsumModel::initZeros()
 
 }
 
-unsigned long long MlWsumModel::getPackSize()
+unsigned long long MlWsumModel::getPackSize(bool with_volumes)
 {
 	unsigned long long packed_size = 0;
 	int spectral_size = (ori_size / 2) + 1;
@@ -1854,11 +2408,14 @@ unsigned long long MlWsumModel::getPackSize()
 	// for scale correction in groups
 	packed_size += 2 * nr_groups;
 
-	// for all class-related stuff
+	// for all class-related stuff (use BPref.size() / pdf_direction.size() to support VDAM grad_pseudo_halfsets!)
 	// data is complex: multiply by two!
-	packed_size += nr_classes * nr_bodies * 2 * (unsigned long long) BPref[0].getSize(); // BPref.data
-	packed_size += nr_classes * nr_bodies * (unsigned long long) BPref[0].getSize(); // BPref.weight
-	packed_size += nr_classes * nr_bodies * (unsigned long long) nr_directions; // pdf_directions
+	if (with_volumes)
+	{
+		packed_size += (unsigned long long)BPref.size() * 2ULL * (unsigned long long)BPref[0].getSize(); // BPref.data
+		packed_size += (unsigned long long)BPref.size() * (unsigned long long)BPref[0].getSize(); // BPref.weight
+	}
+	packed_size += (unsigned long long)pdf_direction.size() * (unsigned long long)nr_directions; // pdf_directions
 
 	// for pdf_class
 	packed_size += nr_classes;
@@ -1878,80 +2435,74 @@ unsigned long long MlWsumModel::getPackSize()
 #define MAX_PACK_SIZE 67101000
 #endif
 
-void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+void MlWsumModel::pack(MultidimArray<RFLOAT> &packed, bool with_volumes)
 {
-	unsigned long long packed_size = getPackSize();
+	unsigned long long packed_size = getPackSize(with_volumes);
 
 	// Get memory for the packed array
 	packed.clear();
 	packed.resize(packed_size);
 
 	// Start packing
+	static_assert(sizeof(Complex) == 2 * sizeof(RFLOAT), "Complex must be 2 contiguous RFLOATs");
 	unsigned long long idx = 0;
+	RFLOAT* dst = MULTIDIM_ARRAY(packed);
 
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = LL;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = ave_Pmax;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = sigma2_offset;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = avg_norm_correction;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = sigma2_rot;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = sigma2_tilt;
-	DIRECT_MULTIDIM_ELEM(packed, idx++) = sigma2_psi;
+	dst[idx++] = LL;
+	dst[idx++] = ave_Pmax;
+	dst[idx++] = sigma2_offset;
+	dst[idx++] = avg_norm_correction;
+	dst[idx++] = sigma2_rot;
+	dst[idx++] = sigma2_tilt;
+	dst[idx++] = sigma2_psi;
 
 	for (int igroup = 0; igroup < nr_optics_groups; igroup++)
 	{
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sigma2_noise[igroup])
-		{
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(sigma2_noise[igroup], n);
-		}
-        sigma2_noise[igroup].clear();
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sumw_ctf2[igroup])
-        {
-            DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(sumw_ctf2[igroup], n);
-        }
-        sumw_ctf2[igroup].clear();
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sumw_stMulti[igroup])
-        {
-            DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(sumw_stMulti[igroup], n);
-        }
+		size_t sz = MULTIDIM_SIZE(sigma2_noise[igroup]);
+		if (sz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(sigma2_noise[igroup]), sz * sizeof(RFLOAT)); idx += sz; }
+		sigma2_noise[igroup].clear();
+		sz = MULTIDIM_SIZE(sumw_ctf2[igroup]);
+		if (sz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(sumw_ctf2[igroup]), sz * sizeof(RFLOAT)); idx += sz; }
+		sumw_ctf2[igroup].clear();
+		sz = MULTIDIM_SIZE(sumw_stMulti[igroup]);
+		if (sz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(sumw_stMulti[igroup]), sz * sizeof(RFLOAT)); idx += sz; }
 		sumw_stMulti[igroup].clear();
-		DIRECT_MULTIDIM_ELEM(packed, idx++) = sumw_group[igroup];
+		dst[idx++] = sumw_group[igroup];
 	}
 
 	for (int igroup = 0; igroup < nr_groups; igroup++)
 	{
-		DIRECT_MULTIDIM_ELEM(packed, idx++) = wsum_signal_product[igroup];
-		DIRECT_MULTIDIM_ELEM(packed, idx++) = wsum_reference_power[igroup];
+		dst[idx++] = wsum_signal_product[igroup];
+		dst[idx++] = wsum_reference_power[igroup];
 	}
 
-	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+	if (with_volumes)
 	{
+		for (size_t iclass = 0; iclass < BPref.size(); iclass++)
+		{
+			const size_t dsz = MULTIDIM_SIZE(BPref[iclass].data);
+			if (dsz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(BPref[iclass].data), dsz * 2 * sizeof(RFLOAT)); idx += dsz * 2; }
+			BPref[iclass].data.clear();
 
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
-		{
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real;
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).imag;
+			const size_t wsz = MULTIDIM_SIZE(BPref[iclass].weight);
+			if (wsz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(BPref[iclass].weight), wsz * sizeof(RFLOAT)); idx += wsz; }
+			BPref[iclass].weight.clear();
 		}
-		BPref[iclass].data.clear();
-
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].weight)
-		{
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n);
-		}
-		BPref[iclass].weight.clear();
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
-		{
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n);
-		}
+	}
+	for (size_t iclass = 0; iclass < pdf_direction.size(); iclass++)
+	{
+		const size_t psz = MULTIDIM_SIZE(pdf_direction[iclass]);
+		if (psz > 0) { memcpy(dst + idx, MULTIDIM_ARRAY(pdf_direction[iclass]), psz * sizeof(RFLOAT)); idx += psz; }
 		pdf_direction[iclass].clear();
 	}
 	for (int iclass = 0; iclass < nr_classes; iclass++)
 	{
-		DIRECT_MULTIDIM_ELEM(packed, idx++) = pdf_class[iclass];
+		dst[idx++] = pdf_class[iclass];
 
 		if (ref_dim==2)
 		{
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = XX(prior_offset_class[iclass]);
-			DIRECT_MULTIDIM_ELEM(packed, idx++) = YY(prior_offset_class[iclass]);
+			dst[idx++] = XX(prior_offset_class[iclass]);
+			dst[idx++] = YY(prior_offset_class[iclass]);
 		}
 	}
 #ifdef DEBUG_PACK
@@ -1966,72 +2517,68 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
 	}
 
 }
-void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed, bool with_volumes)
 {
 
 	unsigned long long idx = 0;
 	int spectral_size = (ori_size / 2) + 1;
+	const RFLOAT* src = MULTIDIM_ARRAY(packed);
 
-	LL = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	ave_Pmax = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	sigma2_offset = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	avg_norm_correction = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	sigma2_rot = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	sigma2_tilt = DIRECT_MULTIDIM_ELEM(packed, idx++);
-	sigma2_psi = DIRECT_MULTIDIM_ELEM(packed, idx++);
+	LL = src[idx++];
+	ave_Pmax = src[idx++];
+	sigma2_offset = src[idx++];
+	avg_norm_correction = src[idx++];
+	sigma2_rot = src[idx++];
+	sigma2_tilt = src[idx++];
+	sigma2_psi = src[idx++];
 
 	for (int igroup = 0; igroup < nr_optics_groups; igroup++)
 	{
-		sigma2_noise[igroup].resize(spectral_size);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sigma2_noise[igroup])
-		{
-			DIRECT_MULTIDIM_ELEM(sigma2_noise[igroup], n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-		}
-        sumw_ctf2[igroup].resize(spectral_size);
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sumw_ctf2[igroup])
-        {
-            DIRECT_MULTIDIM_ELEM(sumw_ctf2[igroup], n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-        }
-		sumw_stMulti[igroup].resize(spectral_size);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sumw_stMulti[igroup])
-		{
-			DIRECT_MULTIDIM_ELEM(sumw_stMulti[igroup], n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-		}
-		sumw_group[igroup] = DIRECT_MULTIDIM_ELEM(packed, idx++);
+		sigma2_noise[igroup].reshape(spectral_size);
+		memcpy(MULTIDIM_ARRAY(sigma2_noise[igroup]), src + idx, spectral_size * sizeof(RFLOAT));
+		idx += spectral_size;
+
+		sumw_ctf2[igroup].reshape(spectral_size);
+		memcpy(MULTIDIM_ARRAY(sumw_ctf2[igroup]), src + idx, spectral_size * sizeof(RFLOAT));
+		idx += spectral_size;
+
+		sumw_stMulti[igroup].reshape(spectral_size);
+		memcpy(MULTIDIM_ARRAY(sumw_stMulti[igroup]), src + idx, spectral_size * sizeof(RFLOAT));
+		idx += spectral_size;
+
+		sumw_group[igroup] = src[idx++];
 	}
 
 	for (int igroup = 0; igroup < nr_groups; igroup++)
 	{
-		wsum_signal_product[igroup] = DIRECT_MULTIDIM_ELEM(packed, idx++);
-		wsum_reference_power[igroup] = DIRECT_MULTIDIM_ELEM(packed, idx++);
+		wsum_signal_product[igroup] = src[idx++];
+		wsum_reference_power[igroup] = src[idx++];
 	}
 
-	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+	if (with_volumes)
 	{
-		BPref[iclass].initialiseDataAndWeight(current_size);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
+		for (size_t iclass = 0; iclass < BPref.size(); iclass++)
 		{
-			(DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real = DIRECT_MULTIDIM_ELEM(packed, idx++);
-			(DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).imag = DIRECT_MULTIDIM_ELEM(packed, idx++);
+			BPref[iclass].initialiseDataAndWeight(current_size);
+			const size_t dsz = MULTIDIM_SIZE(BPref[iclass].data);
+			if (dsz > 0) { memcpy(MULTIDIM_ARRAY(BPref[iclass].data), src + idx, dsz * 2 * sizeof(RFLOAT)); idx += dsz * 2; }
+			const size_t wsz = MULTIDIM_SIZE(BPref[iclass].weight);
+			if (wsz > 0) { memcpy(MULTIDIM_ARRAY(BPref[iclass].weight), src + idx, wsz * sizeof(RFLOAT)); idx += wsz; }
 		}
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].weight)
-		{
-			DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-		}
-		pdf_direction[iclass].resize(nr_directions);
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
-		{
-			DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-		}
+	}
+	for (size_t iclass = 0; iclass < pdf_direction.size(); iclass++)
+	{
+		pdf_direction[iclass].reshape(nr_directions);
+		if (nr_directions > 0) { memcpy(MULTIDIM_ARRAY(pdf_direction[iclass]), src + idx, nr_directions * sizeof(RFLOAT)); idx += nr_directions; }
 	}
 	for (int iclass = 0; iclass < nr_classes; iclass++)
 	{
-		pdf_class[iclass] = DIRECT_MULTIDIM_ELEM(packed, idx++);
+		pdf_class[iclass] = src[idx++];
 
 		if (ref_dim==2)
 		{
-			XX(prior_offset_class[iclass]) = DIRECT_MULTIDIM_ELEM(packed, idx++);
-			YY(prior_offset_class[iclass]) = DIRECT_MULTIDIM_ELEM(packed, idx++);
+			XX(prior_offset_class[iclass]) = src[idx++];
+			YY(prior_offset_class[iclass]) = src[idx++];
 		}
 	}
 
@@ -2053,7 +2600,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed, int &piece, int &nr_pieces
 
 
 	// Determine size of the packed array
-	unsigned long long nr_groups = sigma2_noise.size();
+	unsigned long long nr_groups = wsum_signal_product.size();
 	unsigned long long nr_classes = pdf_class.size();
 	unsigned long long spectral_size = (ori_size / 2) + 1;
 	unsigned long long packed_size = 0;
@@ -2238,7 +2785,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed, int piece, bool do_clear
 {
 
 
-	int nr_groups = sigma2_noise.size();
+	int nr_groups = wsum_signal_product.size();
 	int nr_classes = pdf_class.size();
 	int spectral_size = (ori_size / 2) + 1;
 	unsigned long long idx_start;

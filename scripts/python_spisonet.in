@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+#
+# RELION-5 Neon: spIsoNet launcher (`relion_python_spisonet` / `relion_spisonet_neon`).
+#
+# Dispatches seamlessly to:
+#   - Persistent /dev/shm daemon:  relion_spisonet_neon --daemon --socket ... [--gpu 0]
+#   - RELION external reconstruct: RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE=relion_spisonet_neon
+#                                  (auto-detected on *.star or explicit --relion-wrapper)
+#   - Standalone spIsoNet CLI:     relion_spisonet_neon <reconstruct|fsc3d|fsd3d|whitening|combine_map|angular_whiten|check> ...
+
+set -e
+
+print_error() {
+    echo "
+---------------------------------- PYTHON ERROR ---------------------------------
+   Has RELION been provided a Python interpreter with the correct environment?
+   The interpreter can be passed to RELION either during CMake configuration by
+     using the CMake flag -DPYTHON_EXE_PATH=<path/to/python/interpreter>.
+---------------------------------------------------------------------------------
+
+  Using python executable: $1
+  ${2:+Details: $2}
+" >&2
+}
+
+# Resolve Python executable configured by CMake, falling back to PATH
+python_executable="@PYTHON_EXE_PATH@"
+if [ ! -x "$python_executable" ]; then
+    python_executable="$(command -v python || command -v python3 || true)"
+    if [ -z "$python_executable" ] || [ ! -x "$python_executable" ]; then
+        print_error "${python_executable:-<not found>}" "No executable python found."
+        exit 1
+    fi
+fi
+
+# Always run headless for loss plots on clusters and batch nodes
+export MPLBACKEND=Agg
+
+# Resolve real script directory (handles symlinks cleanly)
+script_path="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    script_path="$(readlink -f "$script_path" 2>/dev/null || echo "$script_path")"
+fi
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+
+# 1. Prepend neon_diag (enables exact (N,N,N) GPU 3DFSC hook with clean CPU fallback)
+installed_tools_dir="${script_dir}/../share/relion/neon_tools"
+source_diag_dir="@NEON_DIAG_SOURCE_DIR@"
+neon_tools_dir=""
+if [ -f "${installed_tools_dir}/neon_diag/__main__.py" ]; then
+    neon_tools_dir="${installed_tools_dir}"
+elif [ -n "${source_diag_dir}" ] && [ -f "${source_diag_dir}/neon_diag/__main__.py" ]; then
+    neon_tools_dir="${source_diag_dir}"
+elif [ -n "${source_diag_dir}" ] && [ -f "${source_diag_dir}/__main__.py" ] && [ "$(basename "${source_diag_dir}")" = "neon_diag" ]; then
+    neon_tools_dir="$(dirname "${source_diag_dir}")"
+elif [ -f "${script_dir}/../neon_tools/neon_diag/__main__.py" ]; then
+    neon_tools_dir="$(cd "${script_dir}/../neon_tools" && pwd)"
+fi
+if [ -n "${neon_tools_dir}" ]; then
+    export PYTHONPATH="${neon_tools_dir}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# 2. Prepend patched spisonet-neon tree (without modifying conda site-packages)
+spisonet_source_dir="@SPISONET_SOURCE_DIR@"
+spisonet_dir=""
+if [ -n "${spisonet_source_dir}" ] && [ -d "${spisonet_source_dir}/spIsoNet" ]; then
+    spisonet_dir="${spisonet_source_dir}"
+elif [ -d "${script_dir}/../share/relion/spisonet-neon/spIsoNet" ]; then
+    spisonet_dir="$(cd "${script_dir}/../share/relion/spisonet-neon" && pwd)"
+elif [ -d "${script_dir}/../../spisonet-neon/spIsoNet" ]; then
+    spisonet_dir="$(cd "${script_dir}/../../spisonet-neon" && pwd)"
+elif [ -d "${script_dir}/../../../spisonet-neon/spIsoNet" ]; then
+    spisonet_dir="$(cd "${script_dir}/../../../spisonet-neon" && pwd)"
+fi
+if [ -n "${spisonet_dir}" ]; then
+    export PYTHONPATH="${spisonet_dir}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+export SPISONET_LAUNCHER="${script_path}"
+
+# Ensure sibling RELION binaries (relion_external_reconstruct, relion_image_handler) are on PATH
+case ":${PATH:-}:" in
+    *":${script_dir}:"*) ;;
+    *) export PATH="${script_dir}${PATH:+:$PATH}" ;;
+esac
+
+# 3. Persistent /dev/shm daemon mode: MUST exec Python directly so PR_SET_PDEATHSIG,
+#    ppid watchdog, child_pid ownership, and SIGTERM/SIGKILL target Python (not bash).
+if [ "${1:-}" = "--daemon" ]; then
+    shift
+    exec "$python_executable" -m spIsoNet.bin.daemon "$@"
+fi
+
+# 4. Explicit RELION external_reconstruct wrapper mode
+if [ "${1:-}" = "--relion-wrapper" ] || [ "${1:-}" = "relion_wrapper" ]; then
+    shift
+    exec "$python_executable" -m spIsoNet.bin.relion_wrapper "$@"
+fi
+
+# 5. Auto-detect RELION external_reconstruct invocation (`relion_spisonet_neon <path>.star`)
+case "${1:-}" in
+    *.star)
+        exec "$python_executable" -m spIsoNet.bin.relion_wrapper "$@"
+        ;;
+esac
+
+# 6. Standalone spIsoNet CLI (stdlib argparse, zero python-fire dependency)
+exec "$python_executable" -m spIsoNet.bin.spisonet "$@"

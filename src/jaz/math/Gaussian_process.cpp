@@ -1,7 +1,8 @@
 #include "Gaussian_process.h"
 
+#include <cmath>
 #include <src/Eigen/Dense>
-#include <src/Eigen/SVD>
+#include <src/Eigen/Eigenvalues>
 
 using namespace Eigen;
 
@@ -25,53 +26,131 @@ Matrix2D<double> GaussianProcess::computeCovariance(
 	return A;
 }
 
-GaussianProcess::Basis GaussianProcess::getBasis(
-		const Matrix2D<double> &C, int maxDims, double eps)
+GaussianProcess::UnitEigenDecomp GaussianProcess::computeUnitEigenDecomp(
+		const Matrix2D<double> &K_unit)
 {
-	const int N = C.Xdim();
-	
-	int dc = (maxDims < 0 || maxDims > N)? N : maxDims;
+	const int N = K_unit.Xdim();
 
-	MatrixXd A0(N,N);
+	UnitEigenDecomp out;
+	out.N = N;
+	if (N <= 0) return out;
 
+	MatrixXd A0(N, N);
 	for (int c = 0; c < N; c++)
 	for (int r = 0; r < N; r++)
 	{
-		A0(r,c) = C(r,c);
+		A0(r, c) = K_unit(r, c);
 	}
 
-	BDCSVD<MatrixXd> svd(A0, ComputeFullV);
+	// SelfAdjointEigenSolver returns eigenvalues in ASCENDING order; reverse-iterate N-1..0
+	SelfAdjointEigenSolver<MatrixXd> es(A0);
+	const VectorXd& evals = es.eigenvalues();
+	const MatrixXd& evecs = es.eigenvectors();
 
-	// remove eigendeformations with too small eigenvalues
+	out.eigenvalues.resize(N);
+	out.eigenvectors.resize((size_t)N * (size_t)N);
 
-	for (int d = 0; d < dc; d++)
+	for (int d = 0; d < N; d++)
 	{
-		if (svd.singularValues()[d] < eps)
+		const int src = N - 1 - d;
+		out.eigenvalues[d] = evals[src];
+		for (int p = 0; p < N; p++)
 		{
-			dc = d;
+			out.eigenvectors[(size_t)p * (size_t)N + (size_t)d] = evecs(p, src);
+		}
+	}
+
+	return out;
+}
+
+GaussianProcess::Basis GaussianProcess::scaleUnitEigenDecomp(
+		const UnitEigenDecomp& decomp, double sv2, int maxDims, double eps)
+{
+	const int N = decomp.N;
+	const int limit = (maxDims < 0 || maxDims > N) ? N : maxDims;
+
+	int dc = 0;
+	for (int d = 0; d < limit; d++)
+	{
+		if (sv2 * decomp.eigenvalues[d] < eps)
+		{
 			break;
 		}
+		dc++;
 	}
 
 	GaussianProcess::Basis out;
 	out.eigenvalues.resize(dc);
-	out.eigenvectors.resize(N*dc);
+	out.eigenvectors.resize((size_t)N * (size_t)dc);
 
 	for (int d = 0; d < dc; d++)
 	{
-		const double l = sqrt(svd.singularValues()[d]);
+		const double ev = sv2 * decomp.eigenvalues[d];
+		const double l = std::sqrt(ev);
+		out.eigenvalues[d] = ev;
 
 		for (int p = 0; p < N; p++)
 		{
-			out.eigenvectors[dc*p + d] = l * svd.matrixV()(p,d);
+			out.eigenvectors[(size_t)dc * (size_t)p + (size_t)d] =
+				l * decomp.eigenvectors[(size_t)p * (size_t)N + (size_t)d];
 		}
 	}
 
+	return out;
+}
+
+GaussianProcess::Basis GaussianProcess::getBasis(
+		const Matrix2D<double> &C, int maxDims, double eps)
+{
+	const int N = C.Xdim();
+	if (N <= 0)
+	{
+		return GaussianProcess::Basis();
+	}
+
+	const int limit = (maxDims < 0 || maxDims > N)? N : maxDims;
+
+	MatrixXd A0(N, N);
+	for (int c = 0; c < N; c++)
+	for (int r = 0; r < N; r++)
+	{
+		A0(r, c) = C(r, c);
+	}
+
+	// Symmetric PSD covariance: SelfAdjointEigenSolver is 5-15x faster than BDCSVD.
+	// Reverse-iterate N-1..0 (descending eigenvalues) and stop before sqrt() if ev < eps.
+	SelfAdjointEigenSolver<MatrixXd> es(A0);
+	const VectorXd& evals = es.eigenvalues();
+	const MatrixXd& evecs = es.eigenvectors();
+
+	int dc = 0;
+	for (int d = 0; d < limit; d++)
+	{
+		const int src = N - 1 - d;
+		if (evals[src] < eps)
+		{
+			break;
+		}
+		dc++;
+	}
+
+	GaussianProcess::Basis out;
+	out.eigenvalues.resize(dc);
+	out.eigenvectors.resize((size_t)N * (size_t)dc);
+
 	for (int d = 0; d < dc; d++)
 	{
-		out.eigenvalues[d] = svd.singularValues()[d];
+		const int src = N - 1 - d;
+		const double ev = evals[src];
+		const double l = std::sqrt(ev);
+		out.eigenvalues[d] = ev;
+
+		for (int p = 0; p < N; p++)
+		{
+			out.eigenvectors[(size_t)dc * (size_t)p + (size_t)d] = l * evecs(p, src);
+		}
 	}
-	
+
 	return out;
 }
 

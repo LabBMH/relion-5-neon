@@ -28,6 +28,7 @@
 #include <src/image.h>
 #include <src/jaz/single_particle/volume.h>
 #include <src/jaz/gravis/t2Vector.h>
+#include <src/jaz/math/equation2x2.h>
 
 class IOParser;
 class ReferenceMap;
@@ -45,7 +46,8 @@ class MagnificationEstimator
 		void init(
 				int verb, int nr_omp_threads,
 				bool debug, bool diag, std::string outPath,
-				ReferenceMap* reference, ObservationModel* obsModel);
+				ReferenceMap* reference, ObservationModel* obsModel,
+				bool write_temp_files = true);
 
 		// Compute per-pixel information for one micrograph
 		void processMicrograph(
@@ -56,13 +58,22 @@ class MagnificationEstimator
 				bool do_ctf_padding = false);
 
 		// Sum up per-pixel information from all micrographs,
-		// then fit beam-tilt model to the per-pixel fit
+		// then fit magnification model to the per-pixel fit
 		void parametricFit(
 				std::vector<MetaDataTable>& mdts,
 				MetaDataTable& optOut, std::vector<FileName> &fn_eps);
 
 		// Has this mdt been processed already?
 		bool isFinished(const MetaDataTable& mdt);
+
+		// RAM-mode & GPU/MPI helpers
+		int getNumOpticsGroups() const { return static_cast<int>(s.size()); }
+		std::vector<int>& getRamGroupUsed() { return groupUsed_ram; }
+		void getRamBuffer(int og, double*& eqPtr, size_t& numDoubles);
+		void markRamGroupUsed(int og);
+		void writeMicrographResults(
+				const MetaDataTable& mdt, int og,
+				const Volume<Equation2x2>& magEq) const;
 
 
 	private:
@@ -73,11 +84,19 @@ class MagnificationEstimator
 
 		// parameters obtained through init()
 		int verb, nr_omp_threads;
-		bool debug, diag, ready;
+		bool debug, diag, write_temp_files, ready;
 		std::string outPath;
 
 		std::vector<int> s, sh;
 		std::vector<double> angpix;
+
+		// RAM-mode per-optics-group accumulators (used when !write_temp_files)
+		std::vector<Volume<Equation2x2>> magEqs_ram;
+		std::vector<int> groupUsed_ram;
+
+		// Persistent per-thread workspaces reused across micrographs
+		std::vector<Volume<Equation2x2>> tl_magEqs;
+		std::vector<Image<RFLOAT>> tl_ctfImg;
 
 		ReferenceMap* reference;
 		ObservationModel* obsModel;

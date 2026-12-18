@@ -47,6 +47,11 @@
 #define __RELIONFFTW_H
 
 #include <fftw3.h>
+#include <algorithm>
+#include <atomic>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "src/multidim_array.h"
 #include "src/funcs.h"
 #include "src/tabfuncs.h"
@@ -175,6 +180,19 @@ public:
 #endif
 
 	bool plans_are_set;
+	bool hasForwardPlan;
+	bool hasBackwardPlan;
+	bool planIsComplex;
+	int planNdim;
+	int planInAlign;
+	int planOutAlign;
+	int planNthreads;
+	long int planZdim;
+	long int planYdim;
+	long int planXdim;
+
+	static int getFftwPlanThreads();
+	static void setFftwPlanThreads(int nthreads);
 
 // Public methods
 public:
@@ -383,8 +401,8 @@ public:
 // Randomize phases beyond the given F-space shell (index) of R-space input image
 void randomizePhasesBeyond(MultidimArray<RFLOAT> &I, int index, RandomStream *rng = NULL);
 
-// // Randomize phases beyond the given F-space shell (index) of F-space input image
-// void randomizePhasesBeyond(MultidimArray<Complex> &v, int index);
+// Randomize phases beyond the given F-space shell (index) of F-space input image (in-place)
+void randomizePhasesBeyondFourier(MultidimArray<Complex> &FT, int index, RandomStream *rng = NULL);
 
 template <typename T>
 void CenterFFTbySign(MultidimArray <T> &v)
@@ -392,13 +410,25 @@ void CenterFFTbySign(MultidimArray <T> &v)
     // This technique does not work when the sizes of dimensions of iFFT(v) are odd.
     // Unfortunately, this cannot be checked within this function...
     // Forward and backward shifts are equivalent.
+    const long int zdim = ZSIZE(v);
+    const long int ydim = YSIZE(v);
+    const long int xdim = XSIZE(v);
+    const bool use_omp = (NZYXSIZE(v) > 262144)
+#ifdef _OPENMP
+        && !omp_in_parallel()
+#endif
+        ;
 
-    FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+    #pragma omp parallel for schedule(static) if(use_omp)
+    for (long int k = 0; k < zdim; k++)
     {
-	// NOTE: != has higher precedence than & in C as pointed out in GitHub issue #637.
-	// So (k ^ i ^ j) & 1 != 0 is not good (fortunately in this case the behaviour happened to be the same)
-        if (((k ^ i ^ j) & 1) != 0) // if ODD
-            DIRECT_A3D_ELEM(v, k, i, j) *= -1;
+        for (long int i = 0; i < ydim; i++)
+        {
+            T* row = &DIRECT_A3D_ELEM(v, k, i, 0);
+            long int start_j = ((k ^ i) & 1) ? 0 : 1;
+            for (long int j = start_j; j < xdim; j += 2)
+                row[j] *= -1;
+        }
     }
 }
 
@@ -517,156 +547,185 @@ void CenterFFT(MultidimArray< T >& v, bool forward)
 	else if ( v.getDim() == 2 )
 	{
 		// 2D
-		MultidimArray< T > aux;
-		int l, shift;
-
-		// Shift in the X direction
-		l = XSIZE(v);
-		aux.reshape(l);
-		shift = (int)(l / 2);
-
-		if (!forward)
-			shift = -shift;
-
-		for (int i = 0; i < YSIZE(v); i++)
+		const long int ydim = YSIZE(v);
+		const long int xdim = XSIZE(v);
+		if ((xdim & 1) == 0 && (ydim & 1) == 0)
 		{
-			// Shift the input in an auxiliar vector
-			for (int j = 0; j < l; j++)
+			// Exact single-pass quadrant swap for even dimensions
+			const long int hx = xdim >> 1;
+			const long int hy = ydim >> 1;
+			const bool use_omp = (NZYXSIZE(v) > 65536)
+#ifdef _OPENMP
+				&& !omp_in_parallel()
+#endif
+				;
+			#pragma omp parallel for schedule(static) if(use_omp)
+			for (long int i = 0; i < hy; i++)
 			{
-				int jp = j + shift;
-
-				if (jp < 0)
-					jp += l;
-				else if (jp >= l)
-					jp -= l;
-
-				aux(jp) = DIRECT_A2D_ELEM(v, i, j);
+				T* rowA = &DIRECT_A2D_ELEM(v, i, 0);
+				T* rowB = &DIRECT_A2D_ELEM(v, i + hy, 0);
+				std::swap_ranges(rowA, rowA + hx, rowB + hx);
+				std::swap_ranges(rowA + hx, rowA + xdim, rowB);
 			}
-
-			// Copy the vector
-			for (int j = 0; j < l; j++)
-				DIRECT_A2D_ELEM(v, i, j) = DIRECT_A1D_ELEM(aux, j);
 		}
-
-		// Shift in the Y direction
-		l = YSIZE(v);
-		aux.reshape(l);
-		shift = (int)(l / 2);
-
-		if (!forward)
-			shift = -shift;
-
-		for (int j = 0; j < XSIZE(v); j++)
+		else
 		{
-			// Shift the input in an auxiliar vector
-			for (int i = 0; i < l; i++)
+			MultidimArray< T > aux;
+			int l, shift;
+
+			// Shift in the X direction
+			l = XSIZE(v);
+			aux.reshape(l);
+			shift = (int)(l / 2);
+
+			if (!forward)
+				shift = -shift;
+
+			for (int i = 0; i < YSIZE(v); i++)
 			{
-				int ip = i + shift;
-
-				if (ip < 0)
-					ip += l;
-				else if (ip >= l)
-					ip -= l;
-
-				aux(ip) = DIRECT_A2D_ELEM(v, i, j);
+				for (int j = 0; j < l; j++)
+				{
+					int jp = j + shift;
+					if (jp < 0)
+						jp += l;
+					else if (jp >= l)
+						jp -= l;
+					aux(jp) = DIRECT_A2D_ELEM(v, i, j);
+				}
+				for (int j = 0; j < l; j++)
+					DIRECT_A2D_ELEM(v, i, j) = DIRECT_A1D_ELEM(aux, j);
 			}
 
-			// Copy the vector
-			for (int i = 0; i < l; i++)
-				DIRECT_A2D_ELEM(v, i, j) = DIRECT_A1D_ELEM(aux, i);
+			// Shift in the Y direction
+			l = YSIZE(v);
+			aux.reshape(l);
+			shift = (int)(l / 2);
+
+			if (!forward)
+				shift = -shift;
+
+			for (int j = 0; j < XSIZE(v); j++)
+			{
+				for (int i = 0; i < l; i++)
+				{
+					int ip = i + shift;
+					if (ip < 0)
+						ip += l;
+					else if (ip >= l)
+						ip -= l;
+					aux(ip) = DIRECT_A2D_ELEM(v, i, j);
+				}
+				for (int i = 0; i < l; i++)
+					DIRECT_A2D_ELEM(v, i, j) = DIRECT_A1D_ELEM(aux, i);
+			}
 		}
 	}
 	else if ( v.getDim() == 3 )
 	{
 		// 3D
-		MultidimArray< T > aux;
-		int l, shift;
-
-		// Shift in the X direction
-		l = XSIZE(v);
-		aux.reshape(l);
-		shift = (int)(l / 2);
-
-		if (!forward)
-			shift = -shift;
-
-		for (int k = 0; k < ZSIZE(v); k++)
-			for (int i = 0; i < YSIZE(v); i++)
+		const long int zdim = ZSIZE(v);
+		const long int ydim = YSIZE(v);
+		const long int xdim = XSIZE(v);
+		const bool use_omp = (NZYXSIZE(v) > 65536)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		if ((xdim & 1) == 0 && (ydim & 1) == 0 && (zdim & 1) == 0)
+		{
+			// Exact single-pass octant swap for even dimensions (1 sequential memory pass instead of 3)
+			const long int hx = xdim >> 1;
+			const long int hy = ydim >> 1;
+			const long int hz = zdim >> 1;
+			#pragma omp parallel for collapse(2) schedule(static) if(use_omp)
+			for (long int k = 0; k < hz; k++)
 			{
-				// Shift the input in an auxiliar vector
-				for (int j = 0; j < l; j++)
+				for (long int i = 0; i < ydim; i++)
 				{
-					int jp = j + shift;
-
-					if (jp < 0)
-						jp += l;
-					else if (jp >= l)
-						jp -= l;
-
-					aux(jp) = DIRECT_A3D_ELEM(v, k, i, j);
+					const long int kp = k + hz;
+					const long int ip = (i < hy) ? (i + hy) : (i - hy);
+					T* rowA = &DIRECT_A3D_ELEM(v, k, i, 0);
+					T* rowB = &DIRECT_A3D_ELEM(v, kp, ip, 0);
+					std::swap_ranges(rowA, rowA + hx, rowB + hx);
+					std::swap_ranges(rowA + hx, rowA + xdim, rowB);
 				}
-
-				// Copy the vector
-				for (int j = 0; j < l; j++)
-					DIRECT_A3D_ELEM(v, k, i, j) = DIRECT_A1D_ELEM(aux, j);
+			}
+		}
+		else
+		{
+			// Exact 3-pass cyclic shift for any odd dimension, OpenMP parallelized across independent fibers
+			// Shift in the X direction
+			{
+				const long int l = xdim;
+				const long int shift = forward ? (l / 2) : -(l / 2);
+				#pragma omp parallel if(use_omp)
+				{
+					std::vector<T> aux(l);
+					#pragma omp for collapse(2) schedule(static)
+					for (long int k = 0; k < zdim; k++)
+						for (long int i = 0; i < ydim; i++)
+						{
+							T* row = &DIRECT_A3D_ELEM(v, k, i, 0);
+							for (long int j = 0; j < l; j++)
+							{
+								long int jp = j + shift;
+								if (jp < 0) jp += l;
+								else if (jp >= l) jp -= l;
+								aux[jp] = row[j];
+							}
+							std::copy(aux.begin(), aux.end(), row);
+						}
+				}
 			}
 
-		// Shift in the Y direction
-		l = YSIZE(v);
-		aux.reshape(l);
-		shift = (int)(l / 2);
-
-		if (!forward)
-			shift = -shift;
-
-		for (int k = 0; k < ZSIZE(v); k++)
-			for (int j = 0; j < XSIZE(v); j++)
+			// Shift in the Y direction
 			{
-				// Shift the input in an auxiliar vector
-				for (int i = 0; i < l; i++)
+				const long int l = ydim;
+				const long int shift = forward ? (l / 2) : -(l / 2);
+				#pragma omp parallel if(use_omp)
 				{
-					int ip = i + shift;
-
-					if (ip < 0)
-						ip += l;
-					else if (ip >= l)
-						ip -= l;
-
-					aux(ip) = DIRECT_A3D_ELEM(v, k, i, j);
+					std::vector<T> aux(l);
+					#pragma omp for schedule(static)
+					for (long int k = 0; k < zdim; k++)
+						for (long int j = 0; j < xdim; j++)
+						{
+							for (long int i = 0; i < l; i++)
+							{
+								long int ip = i + shift;
+								if (ip < 0) ip += l;
+								else if (ip >= l) ip -= l;
+								aux[ip] = DIRECT_A3D_ELEM(v, k, i, j);
+							}
+							for (long int i = 0; i < l; i++)
+								DIRECT_A3D_ELEM(v, k, i, j) = aux[i];
+						}
 				}
-
-				// Copy the vector
-				for (int i = 0; i < l; i++)
-					DIRECT_A3D_ELEM(v, k, i, j) = DIRECT_A1D_ELEM(aux, i);
 			}
 
-		// Shift in the Z direction
-		l = ZSIZE(v);
-		aux.reshape(l);
-		shift = (int)(l / 2);
-
-		if (!forward)
-			shift = -shift;
-
-		for (int i = 0; i < YSIZE(v); i++)
-			for (int j = 0; j < XSIZE(v); j++)
+			// Shift in the Z direction
 			{
-				// Shift the input in an auxiliar vector
-				for (int k = 0; k < l; k++)
+				const long int l = zdim;
+				const long int shift = forward ? (l / 2) : -(l / 2);
+				#pragma omp parallel if(use_omp)
 				{
-					int kp = k + shift;
-					if (kp < 0)
-						kp += l;
-					else if (kp >= l)
-						kp -= l;
-
-					aux(kp) = DIRECT_A3D_ELEM(v, k, i, j);
+					std::vector<T> aux(l);
+					#pragma omp for schedule(static)
+					for (long int i = 0; i < ydim; i++)
+						for (long int j = 0; j < xdim; j++)
+						{
+							for (long int k = 0; k < l; k++)
+							{
+								long int kp = k + shift;
+								if (kp < 0) kp += l;
+								else if (kp >= l) kp -= l;
+								aux[kp] = DIRECT_A3D_ELEM(v, k, i, j);
+							}
+							for (long int k = 0; k < l; k++)
+								DIRECT_A3D_ELEM(v, k, i, j) = aux[k];
+						}
 				}
-
-				// Copy the vector
-				for (int k = 0; k < l; k++)
-					DIRECT_A3D_ELEM(v, k, i, j) = DIRECT_A1D_ELEM(aux, k);
 			}
+		}
 	}
 	else
 	{
@@ -837,21 +896,52 @@ void windowFourierTransform(MultidimArray<T > &in, MultidimArray<T > &out, long 
 	default:
 		REPORT_ERROR("windowFourierTransform ERROR: dimension should be 1, 2 or 3!");
 	}
+	const bool use_omp = (ZSIZE(in) > 1 && NZYXSIZE(out) > 262144)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 	if (newhdim > XSIZE(in))
 	{
-		long int max_r2 = (XSIZE(in) -1) * (XSIZE(in) - 1);
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(in)
+		const long int max_r2 = (XSIZE(in) - 1) * (XSIZE(in) - 1);
+		const long int in_z = ZSIZE(in), in_y = YSIZE(in), in_x = XSIZE(in);
+		const long int out_z = ZSIZE(out), out_y = YSIZE(out);
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int k = 0; k < in_z; k++)
 		{
-			// Make sure windowed FT has nothing in the corners, otherwise we end up with an asymmetric FT!
-			if (kp*kp + ip*ip + jp*jp <= max_r2)
-				FFTW_ELEM(out, kp, ip, jp) = FFTW_ELEM(in, kp, ip, jp);
+			const long int kp = (k < in_x) ? k : k - in_z;
+			const long int kp2 = kp * kp;
+			const long int ok = (kp < 0) ? (kp + out_z) : kp;
+			for (long int i = 0; i < in_y; i++)
+			{
+				const long int ip = (i < in_x) ? i : i - in_y;
+				const long int rem = max_r2 - kp2 - ip * ip;
+				if (rem < 0) continue;
+				const long int oi = (ip < 0) ? (ip + out_y) : ip;
+				const T* in_row = &DIRECT_A3D_ELEM(in, k, i, 0);
+				T* out_row = &DIRECT_A3D_ELEM(out, ok, oi, 0);
+				for (long int j = 0; j < in_x && j * j <= rem; j++)
+					out_row[j] = in_row[j];
+			}
 		}
 	}
 	else
 	{
-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(out)
+		const long int out_z = ZSIZE(out), out_y = YSIZE(out), out_x = XSIZE(out);
+		const long int in_z = ZSIZE(in), in_y = YSIZE(in);
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int k = 0; k < out_z; k++)
 		{
-			FFTW_ELEM(out, kp, ip, jp) = FFTW_ELEM(in, kp, ip, jp);
+			const long int kp = (k < out_x) ? k : k - out_z;
+			const long int ik = (kp < 0) ? (kp + in_z) : kp;
+			for (long int i = 0; i < out_y; i++)
+			{
+				const long int ip = (i < out_x) ? i : i - out_y;
+				const long int ii = (ip < 0) ? (ip + in_y) : ip;
+				const T* in_row = &DIRECT_A3D_ELEM(in, ik, ii, 0);
+				T* out_row = &DIRECT_A3D_ELEM(out, k, i, 0);
+				std::copy(in_row, in_row + out_x, out_row);
+			}
 		}
 	}
 }
@@ -1121,5 +1211,10 @@ void cropInFourierSpace(MultidimArray<T> &Fref, MultidimArray<T> &Fbinned) {
 		}
 	}
 }
+
+// Initialize OpenMP and FFTW thread settings cleanly across standalone RELION tools.
+// Clamps nr_threads >= 1, sets omp_set_num_threads, initializes fftw/fftwf threads once,
+// and configures FourierTransformer::setFftwPlanThreads(nr_threads).
+void relionInitCpuThreading(int nr_threads);
 
 #endif // __RELIONFFTW_H

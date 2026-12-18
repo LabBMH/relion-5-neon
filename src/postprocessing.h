@@ -154,7 +154,22 @@ public:
 	// The Guinier plots
 	std::vector<fit_point2D>  guinierin, guinierinvmtf, guinierweighted, guiniersharpen;
 
+	// Threading & opt-in GPU acceleration options
+	int nr_threads;
+	bool do_gpu;
+	std::string gpu_ids;
+	RFLOAT free_gpu_memory_mb;
+	size_t min_free_gpu_bytes;
+
+	// Cached input box dimensions (set in initialise() so freeing I1 never divides by zero)
+	long int box_x, box_y, box_z;
+
 public:
+	Postprocessing() { clear(); }
+
+	// Cached box X size (falls back to XSIZE(I1()) if initialise() was not called)
+	inline long int getBoxX() const { return (box_x > 0) ? box_x : XSIZE(I1()); }
+
 	// Read command line arguments
 	void read(int argc, char **argv);
 
@@ -171,9 +186,15 @@ public:
 	// Returns true if masking needs to be done, false otherwise
 	bool getMask();
 
+	// Parse and validate MTF STAR curve into arrays (returns false if fn_mtf == "")
+	bool loadMtfCurve(std::vector<double> &mtf_resol, std::vector<double> &mtf_value, double &res_per_elem);
+
 	// Divide by MTF and perform FSC-weighted B-factor sharpening, as in Rosenthal and Henderson, 2003
 	// Returns the applied filter resolution
-	RFLOAT sharpenMap();
+	RFLOAT sharpenMap(bool record_guinier = true);
+
+	// Same as sharpenMap(), operating directly on a precomputed Fourier transform using a reused transformer
+	RFLOAT sharpenMapFromFourier(MultidimArray<Complex> &FT, FourierTransformer &transformer, bool record_guinier = true);
 
 	// Map nay 3D FFTW pixel onto the surface of a sphere with radius myradius_count
 	bool findSurfacePixel(int idx, int kp, int ip, int jp,

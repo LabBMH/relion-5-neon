@@ -42,28 +42,55 @@ void ReconstructorMpi::read(int argc, char **argv)
 
 void ReconstructorMpi::run()
 {
-
+	initThreading();
+	resolveGpuDevice(node->rank);
 
 	if (fn_debug != "")
 	{
-		Reconstructor::readDebugArrays();
+		if (node->isLeader())
+			Reconstructor::readDebugArrays();
 	}
 	else
 	{
 		Reconstructor::initialise();
 		Reconstructor::backproject(node->rank, node->size);
 
-		MultidimArray<Complex> sumd(backprojector.data);
-		MultidimArray<RFLOAT> sumw(backprojector.weight);
-		MPI_Allreduce(MULTIDIM_ARRAY(backprojector.data), MULTIDIM_ARRAY(sumd), 2*MULTIDIM_SIZE(backprojector.data), MY_MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-		MPI_Allreduce(MULTIDIM_ARRAY(backprojector.weight), MULTIDIM_ARRAY(sumw), MULTIDIM_SIZE(backprojector.weight), MY_MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+		// Chunked MPI_Reduce to leader rank 0 using MPI_IN_PLACE on rank 0:
+		// halves RAM usage vs duplicate sumd/sumw + MPI_Allreduce and avoids 32-bit MPI count overflow.
+		static_assert(sizeof(Complex) == 2 * sizeof(RFLOAT), "Complex must be tightly packed 2*RFLOAT");
+		const size_t max_chunk_elems = std::max<size_t>(1, (64ULL << 20) / sizeof(RFLOAT));
 
-		if (node->isLeader())
+		auto reduceArrayToLeader = [&](RFLOAT *ptr, size_t total_elems)
 		{
-			backprojector.data = sumd;
-			backprojector.weight = sumw;
-		}
+			size_t offset = 0;
+			while (offset < total_elems)
+			{
+				const int chunk = static_cast<int>(std::min<size_t>(max_chunk_elems, total_elems - offset));
+				int err;
+				if (node->isLeader())
+				{
+					err = MPI_Reduce(MPI_IN_PLACE, ptr + offset, chunk, MY_MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+				}
+				else
+				{
+					err = MPI_Reduce(ptr + offset, NULL, chunk, MY_MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+				}
+				if (err != MPI_SUCCESS)
+					node->report_MPI_ERROR(err);
+				offset += static_cast<size_t>(chunk);
+			}
+		};
 
+		reduceArrayToLeader(reinterpret_cast<RFLOAT *>(MULTIDIM_ARRAY(backprojector.data)),
+		                    2 * static_cast<size_t>(MULTIDIM_SIZE(backprojector.data)));
+		reduceArrayToLeader(MULTIDIM_ARRAY(backprojector.weight),
+		                    static_cast<size_t>(MULTIDIM_SIZE(backprojector.weight)));
+
+		if (!node->isLeader())
+		{
+			// Release follower backprojector memory immediately so leader has maximum RAM for Phase 2
+			backprojector.clear();
+		}
 	}
 
 	if (node->isLeader())

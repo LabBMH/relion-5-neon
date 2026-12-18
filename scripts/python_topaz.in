@@ -14,6 +14,7 @@ echo "
 
 # Set the Python executable path
 python_executable="@PYTHON_EXE_PATH@"
+topaz_source_dir="@TOPAZ_SOURCE_DIR@"
 
 # Check if the python executable exists
 if [ ! -x "$python_executable" ]; then
@@ -24,6 +25,18 @@ if [ ! -x "$python_executable" ]; then
         print_error "$python_executable"
         exit 1
     fi
+fi
+
+# Prefer local optimized topaz-neon checkout if configured (without modifying conda site-packages)
+if [ -n "$topaz_source_dir" ] && [ -d "$topaz_source_dir" ]; then
+    export PYTHONPATH="${topaz_source_dir}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# Support persistent daemon mode via --daemon: MUST exec Python directly so PR_SET_PDEATHSIG,
+# ppid watchdog, child_pid ownership, and SIGTERM/SIGKILL target the Python daemon (not bash).
+if [ "$1" = "--daemon" ]; then
+    shift
+    exec "$python_executable" -c "import sys; from topaz.daemon import main; sys.exit(main())" "$@"
 fi
 
 # Run the Python script with forwarded arguments

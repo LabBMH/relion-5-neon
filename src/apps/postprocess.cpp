@@ -27,6 +27,7 @@ int main(int argc, char *argv[])
 	try
 	{
 		prm.read(argc, argv);
+		relionInitCpuThreading(prm.nr_threads);
 
 		if (prm.do_locres)
 			prm.run_locres();

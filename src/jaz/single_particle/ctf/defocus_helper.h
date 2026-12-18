@@ -77,6 +77,8 @@ class AstigmatismOptimizationAcc : public Optimization
                 RFLOAT csScale = 100);
 
         double f(const std::vector<double>& x, void* tempStorage) const;
+        void* allocateTempStorage() const;
+        void deallocateTempStorage(void* ts) const;
 
         double getU(const std::vector<double> &x);
         double getV(const std::vector<double> &x);
@@ -89,9 +91,13 @@ class AstigmatismOptimizationAcc : public Optimization
     private:
 
         Image<Complex> data;
+        std::vector<int> actIdx;
+        std::vector<double> actYxb, actWp;
         const CTF& ctf0;
         bool phaseShift, spherAberr;
         RFLOAT angpix, phiScale, csScale;
+
+        void buildActivePixels();
 };
 
 class DefocusHelper

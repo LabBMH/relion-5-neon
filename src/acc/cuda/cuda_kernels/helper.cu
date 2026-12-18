@@ -48,30 +48,32 @@ __global__ void cuda_kernel_exponentiate_weights_fine(
 		unsigned long *d_job_num,
 		long int job_num)
 {
-	// blockid
-	int bid  = blockIdx.x;
-	//threadid
-	int tid = threadIdx.x;
+	const long int jobid = (long int)blockIdx.x * blockDim.x + threadIdx.x;
 
-	long int jobid = bid*SUMW_BLOCK_SIZE+tid;
-
-	if (jobid<job_num)
+	if (jobid < job_num)
 	{
-		long int pos = d_job_idx[jobid];
-		// index of comparison
-		long int ix = d_rot_id   [pos];   // each thread gets its own orient...
-		long int iy = d_trans_idx[pos];   // ...and it's starting trans...
-		long int in = d_job_num  [jobid]; // ...AND the number of translations to go through
+		const long int pos = d_job_idx[jobid];
+		const long int ix  = d_rot_id   [pos];
+		const long int in  = d_job_num  [jobid];
 
-		int c_itrans;
-		for (int itrans=0; itrans < in; itrans++, iy++)
+		const bool orient_zero = g_pdf_orientation_zeros[ix];
+		if (orient_zero)
 		{
-			c_itrans = ( iy - (iy % oversamples_trans))/ oversamples_trans;
+			for (int itrans = 0; itrans < in; itrans++)
+				g_weights[pos + itrans] = -99e99;
+			return;
+		}
+		const XFLOAT pdf_orient_plus_min = g_pdf_orientation[ix] + min_diff2;
 
-			if( g_weights[pos+itrans] < min_diff2 || g_pdf_orientation_zeros[ix] || g_pdf_offset_zeros[c_itrans])
-				g_weights[pos+itrans] = -99e99; //large negative number
+		for (int itrans = 0; itrans < in; itrans++)
+		{
+			const long int iy = d_trans_idx[pos + itrans];
+			const int c_itrans = (int)(iy / oversamples_trans);
+			const XFLOAT w = g_weights[pos + itrans];
+			if (w < min_diff2 || g_pdf_offset_zeros[c_itrans])
+				g_weights[pos + itrans] = -99e99; // large negative number
 			else
-				g_weights[pos+itrans] = g_pdf_orientation[ix] + g_pdf_offset[c_itrans] + min_diff2 - g_weights[pos+itrans];
+				g_weights[pos + itrans] = pdf_orient_plus_min + g_pdf_offset[c_itrans] - w;
 		}
 	}
 }
@@ -96,9 +98,8 @@ __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation2D( AC
        int bid = blockIdx.x;
 
        int id    = bid*RND_BLOCK_SIZE + tid;
-       int pixel = bid*RND_BLOCK_SIZE + tid;
-
-       //curand_init(1234, pixel, 0, &States[id]);
+       int pixel = id;
+       curandState localState = States[id];
 
        int x,y;
        int size = xdim*((xdim-1)*2);   					//assuming square input images (particles)
@@ -108,7 +109,7 @@ __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation2D( AC
                if(pixel<size)
                {
                        y = ( pixel / xdim );
-                       x = pixel % xdim;
+                       x = pixel - y * xdim;
 
                        // fftshift in one of two dims;
                        if(y>=xdim)
@@ -120,17 +121,18 @@ __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation2D( AC
                        if(ires<xdim)
                                scale =  spectra[ires];
 
-                       Image[pixel] = (curand_normal2_double(&States[id]))*scale;
+                       Image[pixel] = (curand_normal2_double(&localState))*scale;
 #else
                        XFLOAT scale = 0.f;
                        if(ires<xdim)
                                scale =  spectra[ires];
 
-                       Image[pixel] = (curand_normal2(&States[id]))*scale;
+                       Image[pixel] = (curand_normal2(&localState))*scale;
 #endif
                }
                pixel += RND_BLOCK_NUM*RND_BLOCK_SIZE;
        }
+       States[id] = localState;
 }
 __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation3D( ACCCOMPLEX *Image,
 																		    curandState *States,
@@ -142,9 +144,8 @@ __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation3D( AC
        int bid = blockIdx.x;
 
        int id    = bid*RND_BLOCK_SIZE + tid;
-       int pixel = bid*RND_BLOCK_SIZE + tid;
-
-       //curand_init(1234, pixel, 0, &States[id]);
+       int pixel = id;
+       curandState localState = States[id];
 
        int x,y,z,xydim(xdim*ydim);
        int size = xdim*((xdim-1)*2)*((xdim-1)*2);   		//assuming square input images (particles)
@@ -169,17 +170,18 @@ __global__ void cuda_kernel_RNDnormalDitributionComplexWithPowerModulation3D( AC
                        if(ires<xdim)
                                scale =  spectra[ires];
 
-                       Image[pixel] = (curand_normal2_double(&States[id]))*scale;
+                       Image[pixel] = (curand_normal2_double(&localState))*scale;
 #else
                        XFLOAT scale = 0.f;
                        if(ires<xdim)
                                scale =  spectra[ires];
 
-                       Image[pixel] = (curand_normal2(&States[id]))*scale;
+                       Image[pixel] = (curand_normal2(&localState))*scale;
 #endif
                }
                pixel += RND_BLOCK_NUM*RND_BLOCK_SIZE;
        }
+       States[id] = localState;
 }
 
 
@@ -366,61 +368,95 @@ __global__ void cuda_kernel_softMaskBackgroundValue(	XFLOAT *vol,
 														XFLOAT *g_sum,
 														XFLOAT *g_sum_bg)
 {
+	const int tid = threadIdx.x;
+	const int bid = blockIdx.x;
+	constexpr int NUM_WARPS = SOFTMASK_BLOCK_SIZE / 32;
 
-		int tid = threadIdx.x;
-		int bid = blockIdx.x;
+	__shared__ XFLOAT s_sum[NUM_WARPS];
+	__shared__ XFLOAT s_sum_bg[NUM_WARPS];
 
-//		vol.setXmippOrigin(); // sets xinit=xdim , also for y z
-		XFLOAT r, raisedcos;
-		int x,y,z;
-		__shared__ XFLOAT     img_pixels[SOFTMASK_BLOCK_SIZE];
-		__shared__ XFLOAT    partial_sum[SOFTMASK_BLOCK_SIZE];
-		__shared__ XFLOAT partial_sum_bg[SOFTMASK_BLOCK_SIZE];
+	const int xd = (int)xdim;
+	const int xyd = (int)(xdim * ydim);
+	const int xi = (int)xinit;
+	const int yi = (int)yinit;
+	const int zi = (int)zinit;
 
-		long int texel_pass_num = ceilfracf(vol_size,SOFTMASK_BLOCK_SIZE*gridDim.x);
-		int texel = bid*SOFTMASK_BLOCK_SIZE*texel_pass_num + tid;
+	const XFLOAT radius2   = (radius   >  (XFLOAT)0.0) ? (radius   * radius)   : (XFLOAT)-1.0;
+	const XFLOAT radius_p2 = (radius_p >= (XFLOAT)0.0) ? (radius_p * radius_p) : (XFLOAT)-1.0;
+	const XFLOAT inv_cosine_width = (cosine_width != (XFLOAT)0.0) ? ((XFLOAT)1.0 / cosine_width) : (XFLOAT)0.0;
 
-		partial_sum[tid]=(XFLOAT)0.0;
-		partial_sum_bg[tid]=(XFLOAT)0.0;
+	const long int texel_pass_num = ceilfracf(vol_size, SOFTMASK_BLOCK_SIZE * gridDim.x);
+	long int texel = (long int)bid * SOFTMASK_BLOCK_SIZE * texel_pass_num + tid;
 
-		for (int pass = 0; pass < texel_pass_num; pass++, texel+=SOFTMASK_BLOCK_SIZE) // loop the available warps enough to complete all translations for this orientation
+	XFLOAT sum_acc    = (XFLOAT)0.0;
+	XFLOAT sum_bg_acc = (XFLOAT)0.0;
+
+	for (long int pass = 0; pass < texel_pass_num; pass++, texel += SOFTMASK_BLOCK_SIZE)
+	{
+		if (texel < vol_size)
 		{
-			if(texel<vol_size)
+			const int t32 = (int)texel;
+			int z = t32 / xyd;
+			int rem = t32 - z * xyd;
+			int y = rem / xd;
+			int x = rem - y * xd;
+
+			z -= zi;
+			y -= yi;
+			x -= xi;
+
+			const XFLOAT r2 = (XFLOAT)(x * x + y * y + z * z);
+			if (r2 < radius2)
+				continue;
+
+			const XFLOAT v = __ldg(&vol[texel]);
+			if (r2 > radius_p2)
 			{
-				img_pixels[tid]=__ldg(&vol[texel]);
-
-				z =   texel / (xdim*ydim) ;
-				y = ( texel % (xdim*ydim) ) / xdim ;
-				x = ( texel % (xdim*ydim) ) % xdim ;
-
-				z-=zinit;
-				y-=yinit;
-				x-=xinit;
-
-				r = sqrt(XFLOAT(x*x + y*y + z*z));
-
-				if (r < radius)
-					continue;
-				else if (r > radius_p)
-				{
-					partial_sum[tid]    += (XFLOAT)1.0;
-					partial_sum_bg[tid] += img_pixels[tid];
-				}
-				else
-				{
+				sum_acc    += (XFLOAT)1.0;
+				sum_bg_acc += v;
+			}
+			else
+			{
 #if defined(ACC_DOUBLE_PRECISION)
-					raisedcos = 0.5 + 0.5  * cospi( (radius_p - r) / cosine_width );
+				const XFLOAT r = sqrt(r2);
+				const XFLOAT raisedcos = 0.5 + 0.5 * cospi((radius_p - r) * inv_cosine_width);
 #else
-					raisedcos = 0.5f + 0.5f * cospif((radius_p - r) / cosine_width );
+				const XFLOAT r = sqrtf(r2);
+				const XFLOAT raisedcos = 0.5f + 0.5f * cospif((radius_p - r) * inv_cosine_width);
 #endif
-					partial_sum[tid] += raisedcos;
-					partial_sum_bg[tid] += raisedcos * img_pixels[tid];
-				}
+				sum_acc    += raisedcos;
+				sum_bg_acc += raisedcos * v;
 			}
 		}
+	}
 
-		cuda_atomic_add(&g_sum[tid]   , partial_sum[tid]);
-		cuda_atomic_add(&g_sum_bg[tid], partial_sum_bg[tid]);
+	#pragma unroll
+	for (int offset = 16; offset > 0; offset >>= 1)
+	{
+		sum_acc    += __shfl_down_sync(0xffffffff, sum_acc,    offset);
+		sum_bg_acc += __shfl_down_sync(0xffffffff, sum_bg_acc, offset);
+	}
+	if ((tid & 31) == 0)
+	{
+		s_sum[tid >> 5]    = sum_acc;
+		s_sum_bg[tid >> 5] = sum_bg_acc;
+	}
+	__syncthreads();
+
+	if (tid == 0)
+	{
+		XFLOAT total_sum    = (XFLOAT)0.0;
+		XFLOAT total_sum_bg = (XFLOAT)0.0;
+		#pragma unroll
+		for (int w = 0; w < NUM_WARPS; w++)
+		{
+			total_sum    += s_sum[w];
+			total_sum_bg += s_sum_bg[w];
+		}
+		const int out_slot = bid % SOFTMASK_BLOCK_SIZE;
+		cuda_atomic_add(&g_sum[out_slot],    total_sum);
+		cuda_atomic_add(&g_sum_bg[out_slot], total_sum_bg);
+	}
 }
 
 
@@ -439,55 +475,58 @@ __global__ void cuda_kernel_cosineFilter(	XFLOAT *vol,
 											XFLOAT cosine_width,
 											XFLOAT bg_value)
 {
+	const int tid = threadIdx.x;
+	const int bid = blockIdx.x;
 
-	int tid = threadIdx.x;
-	int bid = blockIdx.x;
+	const int xd = (int)xdim;
+	const int xyd = (int)(xdim * ydim);
+	const int xi = (int)xinit;
+	const int yi = (int)yinit;
+	const int zi = (int)zinit;
 
-//		vol.setXmippOrigin(); // sets xinit=xdim , also for y z
-	XFLOAT r, raisedcos, defVal;
-	int x,y,z;
-	__shared__ XFLOAT     img_pixels[SOFTMASK_BLOCK_SIZE];
+	const XFLOAT radius2   = (radius   >  (XFLOAT)0.0) ? (radius   * radius)   : (XFLOAT)-1.0;
+	const XFLOAT radius_p2 = (radius_p >= (XFLOAT)0.0) ? (radius_p * radius_p) : (XFLOAT)-1.0;
+	const XFLOAT inv_cosine_width = (cosine_width != (XFLOAT)0.0) ? ((XFLOAT)1.0 / cosine_width) : (XFLOAT)0.0;
 
-	long int texel_pass_num = ceilfracf(vol_size,SOFTMASK_BLOCK_SIZE*gridDim.x);
-	int texel = bid*SOFTMASK_BLOCK_SIZE*texel_pass_num + tid;
+	const long int texel_pass_num = ceilfracf(vol_size, SOFTMASK_BLOCK_SIZE * gridDim.x);
+	long int texel = (long int)bid * SOFTMASK_BLOCK_SIZE * texel_pass_num + tid;
 
-	defVal = bg_value;
-	for (int pass = 0; pass < texel_pass_num; pass++, texel+=SOFTMASK_BLOCK_SIZE) // loop the available warps enough to complete all translations for this orientation
+	for (long int pass = 0; pass < texel_pass_num; pass++, texel += SOFTMASK_BLOCK_SIZE)
 	{
-		if(texel<vol_size)
+		if (texel < vol_size)
 		{
-			img_pixels[tid]=__ldg(&vol[texel]);
+			const int t32 = (int)texel;
+			int z = t32 / xyd;
+			int rem = t32 - z * xyd;
+			int y = rem / xd;
+			int x = rem - y * xd;
 
-			z =   texel / (xdim*ydim) ;
-			y = ( texel % (xdim*ydim) ) / xdim ;
-			x = ( texel % (xdim*ydim) ) % xdim ;
+			z -= zi;
+			y -= yi;
+			x -= xi;
 
-			z-=zinit;
-			y-=yinit;
-			x-=xinit;
-
-			r = sqrt(XFLOAT(x*x + y*y + z*z));
-
-			if(do_noise)
-				defVal = noise[texel];
-
-			if (r < radius)
+			const XFLOAT r2 = (XFLOAT)(x * x + y * y + z * z);
+			if (r2 < radius2)
 				continue;
-			else if (r > radius_p)
-				img_pixels[tid]=defVal;
+
+			const XFLOAT defVal = do_noise ? __ldg(&noise[texel]) : bg_value;
+			if (r2 > radius_p2)
+			{
+				vol[texel] = defVal;
+			}
 			else
 			{
 #if defined(ACC_DOUBLE_PRECISION)
-				raisedcos = 0.5  + 0.5  * cospi( (radius_p - r) / cosine_width );
+				const XFLOAT r = sqrt(r2);
+				const XFLOAT raisedcos = 0.5 + 0.5 * cospi((radius_p - r) * inv_cosine_width);
 #else
-				raisedcos = 0.5f + 0.5f * cospif((radius_p - r) / cosine_width );
+				const XFLOAT r = sqrtf(r2);
+				const XFLOAT raisedcos = 0.5f + 0.5f * cospif((radius_p - r) * inv_cosine_width);
 #endif
-				img_pixels[tid]= img_pixels[tid]*(1-raisedcos) + defVal*raisedcos;
-
+				const XFLOAT v = __ldg(&vol[texel]);
+				vol[texel] = v * ((XFLOAT)1.0 - raisedcos) + defVal * raisedcos;
 			}
-			vol[texel]=img_pixels[tid];
 		}
-
 	}
 }
 
@@ -769,6 +808,37 @@ __global__ void cuda_kernel_finalizeMstddev( XFLOAT *Mstddev,
 	}
 }
 
+__global__ void cuda_kernel_invertMstddev( XFLOAT *Mstddev,
+										   int image_size)
+{
+	int pixel = threadIdx.x + blockIdx.x*blockDim.x;
+	if(pixel<image_size)
+	{
+		XFLOAT val = Mstddev[pixel];
+		if (val > (XFLOAT)1E-10)
+			Mstddev[pixel] = (XFLOAT)1.0 / val;
+		else
+			Mstddev[pixel] = (XFLOAT)1.0;
+	}
+}
+
+__global__ void cuda_kernel_cropCenter2D( const XFLOAT * __restrict__ src,
+										  XFLOAT * __restrict__ dst,
+										  int src_size,
+										  int crop_size)
+{
+	int idx = threadIdx.x + blockIdx.x * blockDim.x;
+	int total = crop_size * crop_size;
+	if (idx < total)
+	{
+		int cy = idx / crop_size;
+		int cx = idx - cy * crop_size;
+		int sy = cy + (src_size / 2) - (crop_size / 2);
+		int sx = cx + (src_size / 2) - (crop_size / 2);
+		dst[idx] = src[sy * src_size + sx];
+	}
+}
+
 __global__ void cuda_kernel_square(
 		XFLOAT *A,
 		int image_size)
@@ -788,11 +858,13 @@ __global__ void cuda_kernel_allweights_to_mweights(
         int block_size
 		)
 {
-	size_t idx = blockIdx.x * block_size + threadIdx.x;
-    if (idx < orientation_num*translation_num)
-        d_mweights[d_iorient[idx/translation_num] * translation_num + idx%translation_num] =
-				d_allweights[idx/translation_num * translation_num + idx%translation_num];
-                // TODO - isn't this just d_allweights[idx + idx%translation_num]?   Really?
+	const size_t idx = (size_t)blockIdx.x * block_size + threadIdx.x;
+	if (idx < (size_t)orientation_num * (size_t)translation_num)
+	{
+		const size_t iorient = idx / translation_num;
+		const size_t itrans  = idx - iorient * translation_num;
+		d_mweights[d_iorient[iorient] * translation_num + itrans] = d_allweights[idx];
+	}
 }
 
 __global__ void cuda_kernel_initOrientations(RFLOAT *pdfs, XFLOAT *pdf_orientation, bool *pdf_orientation_zeros, size_t sz)

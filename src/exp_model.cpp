@@ -18,10 +18,64 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <random>
+#include <thread>
+#include <unordered_map>
 #include "src/exp_model.h"
+#include "src/mrcs_reader.h"
 #include <sys/statvfs.h>
+#include <unistd.h>
 using namespace gravis;
+
+struct Experiment::LazyScratchState
+{
+	bool active = false;
+	std::vector<long int> nr_slots;
+	std::vector<std::unique_ptr<std::atomic<uint8_t>[]>> lazy_slot_state;
+	std::vector<int> out_fds;
+	std::vector<FileName> out_mrcs_names;
+	std::vector<size_t> og_slice_bytes;
+	std::vector<int> og_nx;
+	std::vector<int> og_ny;
+	std::mutex fallback_io_mtx;
+	MrcsFastReader::MrcsFdCache src_fd_cache;
+
+	LazyScratchState() = default;
+	~LazyScratchState()
+	{
+		for (size_t i = 0; i < out_fds.size(); i++)
+		{
+			if (out_fds[i] >= 0)
+			{
+				::close(out_fds[i]);
+				out_fds[i] = -1;
+			}
+		}
+		src_fd_cache.clear();
+	}
+	LazyScratchState(const LazyScratchState &) = delete;
+	LazyScratchState &operator=(const LazyScratchState &) = delete;
+};
+
+void Experiment::resetLazyScratch()
+{
+	lazy_scratch.reset();
+}
+
+bool Experiment::isLazyScratchEnabled() const
+{
+	return (lazy_scratch && lazy_scratch->active);
+}
 
 long int Experiment::numberOfParticles(int random_subset)
 {
@@ -510,6 +564,21 @@ bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool 
 	std::cerr << "part_id = " << part_id << " img_id = " << img_id << " my_id = " << my_id << " nr_parts_on_scratch[" << optics_group << "] = " << nr_parts_on_scratch[optics_group] << std::endl;
 #endif
 
+	// Safe lazy scratch: return true ONLY after the slot has been completely written (state == 2)
+	if (lazy_scratch && lazy_scratch->active)
+	{
+		if (is_ctf_image || is_3D || is_tomo)
+			return false;
+		if (optics_group < 0 || optics_group >= (int)lazy_scratch->nr_slots.size())
+			return false;
+		if (my_id < 0 || my_id >= lazy_scratch->nr_slots[optics_group])
+			return false;
+		if (lazy_scratch->lazy_slot_state[optics_group][my_id].load(std::memory_order_acquire) != 2)
+			return false;
+		fn_img.compose(my_id + 1, lazy_scratch->out_mrcs_names[optics_group]);
+		return true;
+	}
+
 	if (fn_scratch != "" && my_id < nr_parts_on_scratch[optics_group])
 	{
 		if (is_3D)
@@ -600,11 +669,11 @@ bool Experiment::prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock)
 	{
 		// Still measure how much free space there is
 		struct statvfs vfs;
-		statvfs(_fn_scratch.c_str(), &vfs);
-		char nodename[64] = "undefined";
-		gethostname(nodename,sizeof(nodename));
-		std::string myhost(nodename);
-		free_space_Gb = (RFLOAT)vfs.f_bsize * vfs.f_bfree / (1024 * 1024 * 1024);
+		if (statvfs(_fn_scratch.c_str(), &vfs) == 0)
+		{
+			const double bsz = (vfs.f_frsize > 0) ? (double)vfs.f_frsize : (double)vfs.f_bsize;
+			free_space_Gb = (RFLOAT)((bsz * (double)vfs.f_bavail) / (1024.0 * 1024.0 * 1024.0));
+		}
 
 		return false;
 	}
@@ -630,11 +699,14 @@ bool Experiment::prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock)
 
 		// Measure how much free space there is
 		struct statvfs vfs;
-		statvfs(_fn_scratch.c_str(), &vfs);
+		if (statvfs(_fn_scratch.c_str(), &vfs) == 0)
+		{
+			const double bsz = (vfs.f_frsize > 0) ? (double)vfs.f_frsize : (double)vfs.f_bsize;
+			free_space_Gb = (RFLOAT)((bsz * (double)vfs.f_bavail) / (1024.0 * 1024.0 * 1024.0));
+		}
 		char nodename[64] = "undefined";
 		gethostname(nodename,sizeof(nodename));
 		std::string myhost(nodename);
-		free_space_Gb = (RFLOAT)vfs.f_bsize * vfs.f_bfree / (1024 * 1024 * 1024);
 		std::cout << " + On host " << myhost << ": free scratch space = " << free_space_Gb << " Gb." << std::endl;
 
 		return true;
@@ -643,6 +715,7 @@ bool Experiment::prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock)
 
 void Experiment::deleteDataOnScratch()
 {
+	resetLazyScratch();
 	// Wipe the scratch directory
 	if (fn_scratch != "" && exists(fn_scratch))
 	{
@@ -654,160 +727,531 @@ void Experiment::deleteDataOnScratch()
 
 void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf_image, RFLOAT keep_free_scratch_Gb)
 {
+	// This function relies on prepareScratchDirectory() being called before!
+	const long int nr_part = (long int)particles.size();
+	const int nr_og = numberOfOpticsGroups();
+	nr_parts_on_scratch.assign(nr_og, 0);
 
-    // This function relies on prepareScratchDirectory() being called before!
-
-	long int nr_part = particles.size();
-	int barstep;
-	if (verb > 0 && do_copy)
-	{
-		std::cout << " Copying particles to scratch directory: " << fn_scratch << std::endl;
-		init_progress_bar(nr_part);
-		barstep = XMIPP_MAX(1, nr_part / 60);
-	}
-
-	long int one_part_space, used_space = 0.;
-	long int max_space = (free_space_Gb - keep_free_scratch_Gb) * 1024 * 1024 * 1024; // in bytes
+	const long long max_space = (free_space_Gb > keep_free_scratch_Gb)
+		? static_cast<long long>((double)(free_space_Gb - keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0)
+		: 0LL;
 #ifdef DEBUG_SCRATCH
 	std::cerr << " free_space_Gb = " << free_space_Gb << " GB, keep_free_scratch_Gb = " << keep_free_scratch_Gb << " GB.\n";
 	std::cerr << " Max space RELION can use = " << max_space << " bytes" << std::endl;
 #endif
-	// Loop over all particles and copy them one-by-one
-	FileName fn_open_stack = "";
-	fImageHandler hFile;
-	long int total_nr_parts_on_scratch = 0;
-	nr_parts_on_scratch.resize(numberOfOpticsGroups(), 0);
 
-	const int check_abort_frequency=100;
-
-	FileName prev_img_name = "/Unlikely$filename$?*!";
-	int prev_optics_group = -999;
-    for (long int part_id = 0; part_id < particles.size(); part_id++)
+	// Fast sorted sequential multi-threaded path for 2D single-particle stacks
+	if (!is_3D && !is_tomo)
 	{
-		// TODO: think about MPI_Abort here....
+		if (verb > 0 && do_copy)
+		{
+			std::cout << " Copying particles to scratch directory: " << fn_scratch << std::endl;
+			init_progress_bar(nr_part);
+		}
+
+		std::vector<long long> one_part_space_per_og(nr_og, 0);
+		std::vector<bool> og_probed(nr_og, false);
+		std::vector<long int> target_nr_parts_on_scratch(nr_og, 0);
+		std::vector<long int> og_first_part_id(nr_og, -1);
+
+		struct ScratchCopyTask
+		{
+			long int part_id;
+			int og;
+			long int dst_slot;
+		};
+		std::vector<ScratchCopyTask> tasks;
+		if (do_copy)
+			tasks.reserve((size_t)nr_part);
+
+		long long used_space = 0;
+		long int total_nr_parts_on_scratch = 0;
+
+		// Pre-pass: determine exact per-OG particle sizes and scratch capacity while
+		// strictly preserving dst_slot == particles[part_id].optics_group_id (even with duplicates/sym-expansion).
+		for (long int part_id = 0; part_id < nr_part; part_id++)
+		{
+			const int og = particles[part_id].optics_group;
+			if (do_copy && !og_probed[og])
+			{
+				Image<RFLOAT> tmp;
+				tmp.read(particles[part_id].name, false); // header only
+				if (ZSIZE(tmp()) > 1)
+					REPORT_ERROR("BUG: inconsistent is_3D values!");
+				one_part_space_per_og[og] = (long long)NZYXSIZE(tmp()) * (long long)sizeof(float);
+				og_probed[og] = true;
+			}
+
+			if (do_copy)
+			{
+				used_space += one_part_space_per_og[og];
+				if (used_space > max_space)
+				{
+					char nodename[64] = "undefined";
+					gethostname(nodename, sizeof(nodename));
+					std::string myhost(nodename);
+					std::cerr << " Warning: scratch space full on " << myhost << ". Remaining "
+					          << nr_part - total_nr_parts_on_scratch
+					          << " particles will be read from where they were." << std::endl;
+					break;
+				}
+				const long int dst_slot = particles[part_id].optics_group_id;
+				if (dst_slot == 0)
+					og_first_part_id[og] = part_id;
+				else
+					tasks.push_back({part_id, og, dst_slot});
+			}
+
+			target_nr_parts_on_scratch[og]++;
+			total_nr_parts_on_scratch++;
+		}
+
+		if (!do_copy)
+		{
+			nr_parts_on_scratch = target_nr_parts_on_scratch;
+			if (verb)
+			{
+				for (int i = 0; i < (int)nr_parts_on_scratch.size(); i++)
+					std::cout << " For optics_group " << (i + 1) << ", there are " << nr_parts_on_scratch[i] << " particles on the scratch disk." << std::endl;
+			}
+			return;
+		}
+
+		// Open & preallocate one output .mrcs per non-empty optics group
+		std::vector<int> out_fds(nr_og, -1);
+		std::vector<FileName> out_mrcs_names(nr_og);
+		std::vector<size_t> og_slice_bytes(nr_og, 0);
+		std::vector<int> og_nx(nr_og, 0), og_ny(nr_og, 0);
+		struct OutFdGuard
+		{
+			std::vector<int> &fds;
+			~OutFdGuard()
+			{
+				for (size_t i = 0; i < fds.size(); i++)
+				{
+					if (fds[i] >= 0) { ::close(fds[i]); fds[i] = -1; }
+				}
+			}
+		} out_fd_guard{out_fds};
+
+		long int first_slices_written = 0;
+		for (int og = 0; og < nr_og; og++)
+		{
+			if (target_nr_parts_on_scratch[og] <= 0)
+				continue;
+
+			const long int first_pid = og_first_part_id[og];
+			if (first_pid < 0)
+				REPORT_ERROR("BUG: missing slice-0 particle for optics group " + integerToString(og + 1));
+
+			Image<RFLOAT> img0;
+			img0.read(particles[first_pid].name);
+			FileName fn_out_stack = fn_scratch + "opticsgroup" + integerToString(og + 1) + "_particles.mrcs";
+			FileName fn_new;
+			fn_new.compose(1, fn_out_stack);
+			img0.write(fn_new, -1, false, WRITE_OVERWRITE);
+
+			out_mrcs_names[og] = fn_out_stack;
+			og_nx[og] = XSIZE(img0());
+			og_ny[og] = YSIZE(img0());
+			og_slice_bytes[og] = (size_t)NZYXSIZE(img0()) * sizeof(float);
+			first_slices_written++;
+
+			if (target_nr_parts_on_scratch[og] > 1)
+			{
+				int fd = ::open(fn_out_stack.c_str(), O_RDWR);
+				if (fd < 0)
+					REPORT_ERROR("ERROR: cannot open scratch stack for streaming: " + fn_out_stack);
+				out_fds[og] = fd;
+
+				const off_t total_file_bytes = static_cast<off_t>(1024)
+				                             + static_cast<off_t>(target_nr_parts_on_scratch[og]) * static_cast<off_t>(og_slice_bytes[og]);
+#if defined(_POSIX_ADVISORY_INFO) || defined(__linux__)
+				if (::posix_fallocate(fd, 0, total_file_bytes) != 0)
+				{
+					if (::ftruncate(fd, total_file_bytes) != 0)
+						REPORT_ERROR("ERROR: failed preallocating scratch stack: " + fn_out_stack);
+				}
+#else
+				if (::ftruncate(fd, total_file_bytes) != 0)
+					REPORT_ERROR("ERROR: failed preallocating scratch stack: " + fn_out_stack);
+#endif
+			}
+		}
+
+		// Group remaining tasks by source stack and sort each stack by ascending slice index
+		struct StackWorkGroup
+		{
+			FileName fn_stack;
+			std::vector<MrcsFastReader::SliceRequest> reqs;
+		};
+		std::unordered_map<std::string, size_t> stack_to_idx;
+		std::vector<StackWorkGroup> stack_groups;
+		std::vector<size_t> fallback_task_indices;
+
+		for (size_t t = 0; t < tasks.size(); t++)
+		{
+			long int imgno = 0;
+			FileName fn_stack;
+			particles[tasks[t].part_id].name.decompose(imgno, fn_stack);
+			if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+			{
+				auto it = stack_to_idx.find(fn_stack);
+				size_t gidx;
+				if (it == stack_to_idx.end())
+				{
+					gidx = stack_groups.size();
+					stack_to_idx[fn_stack] = gidx;
+					stack_groups.push_back(StackWorkGroup{fn_stack, {}});
+				}
+				else
+				{
+					gidx = it->second;
+				}
+				stack_groups[gidx].reqs.push_back(MrcsFastReader::SliceRequest{imgno - 1, t});
+			}
+			else
+			{
+				fallback_task_indices.push_back(t);
+			}
+		}
+
+		std::sort(stack_groups.begin(), stack_groups.end(),
+			[](const StackWorkGroup &a, const StackWorkGroup &b) { return a.fn_stack < b.fn_stack; });
+		for (size_t g = 0; g < stack_groups.size(); g++)
+		{
+			std::sort(stack_groups[g].reqs.begin(), stack_groups[g].reqs.end(),
+				[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+					return (a.slice_idx != b.slice_idx) ? (a.slice_idx < b.slice_idx) : (a.dst_index < b.dst_index);
+				});
+		}
+
+		int n_readers = 4;
+		if (const char *env_thr = std::getenv("RELION_SCRATCH_READER_THREADS"))
+		{
+			int v = std::atoi(env_thr);
+			if (v >= 1 && v <= 16)
+				n_readers = v;
+		}
+		if ((size_t)n_readers > stack_groups.size())
+			n_readers = std::max(1, (int)stack_groups.size());
+
+		std::atomic<size_t> next_group{0};
+		std::atomic<long int> done_count{first_slices_written};
+		std::atomic<bool> aborted{false};
+		std::atomic<bool> had_error{false};
+		std::atomic<int> active_workers{n_readers};
+		std::mutex state_mtx;
+		std::string err_msg;
+		std::vector<size_t> fallback_groups;
+
+		auto worker_fn = [&]()
+		{
+			std::vector<uint8_t> raw_buf;
+			std::vector<float> float_buf;
+			while (!aborted.load(std::memory_order_relaxed))
+			{
+				const size_t gidx = next_group.fetch_add(1, std::memory_order_relaxed);
+				if (gidx >= stack_groups.size())
+					break;
+
+				const StackWorkGroup &grp = stack_groups[gidx];
+				bool write_error = false;
+				bool was_aborted = false;
+				std::string local_err;
+
+				bool ok = MrcsFastReader::readSortedStackRaw(
+					grp.fn_stack,
+					grp.reqs,
+					raw_buf,
+					[&](size_t task_idx, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+					{
+						if (aborted.load(std::memory_order_relaxed))
+						{
+							was_aborted = true;
+							return false;
+						}
+						const ScratchCopyTask &tk = tasks[task_idx];
+						if (meta.nx != og_nx[tk.og] || meta.ny != og_ny[tk.og])
+							return false; // fallback to fImageHandler for unusual mismatch
+
+						const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+						const size_t sbytes = og_slice_bytes[tk.og];
+						const off_t dst_off = static_cast<off_t>(1024)
+						                    + static_cast<off_t>(tk.dst_slot) * static_cast<off_t>(sbytes);
+						const void *src_ptr = NULL;
+						if (meta.mode == 2 && !meta.swap)
+						{
+							src_ptr = raw_slice;
+						}
+						else
+						{
+							if (float_buf.size() < npix)
+								float_buf.resize(npix);
+							MrcsFastReader::decodeSlice<float>(raw_slice, npix, meta.mode, meta.swap, float_buf.data());
+							src_ptr = float_buf.data();
+						}
+
+						if (!MrcsFastReader::pwriteFull(out_fds[tk.og], src_ptr, sbytes, dst_off))
+						{
+							write_error = true;
+							local_err = "ERROR: failed writing particle to scratch stack: " + out_mrcs_names[tk.og];
+							return false;
+						}
+						done_count.fetch_add(1, std::memory_order_relaxed);
+						return true;
+					},
+					/*advise_dontneed=*/true);
+
+				if (write_error)
+				{
+					std::lock_guard<std::mutex> lk(state_mtx);
+					if (!had_error.load())
+					{
+						err_msg = local_err;
+						had_error.store(true);
+					}
+					aborted.store(true);
+					break;
+				}
+				if (!ok && !was_aborted && !aborted.load(std::memory_order_relaxed))
+				{
+					std::lock_guard<std::mutex> lk(state_mtx);
+					fallback_groups.push_back(gidx);
+				}
+			}
+			active_workers.fetch_sub(1, std::memory_order_release);
+		};
+
+		if (!stack_groups.empty())
+		{
+			std::vector<std::thread> workers;
+			workers.reserve((size_t)n_readers);
+			for (int t = 0; t < n_readers; t++)
+				workers.emplace_back(worker_fn);
+
+			const long int barstep = XMIPP_MAX(1, nr_part / 60);
+			long int last_bar = 0;
+			while (active_workers.load(std::memory_order_acquire) > 0)
+			{
+				if (pipeline_control_check_abort_job())
+					aborted.store(true, std::memory_order_relaxed);
+
+				const long int cur = done_count.load(std::memory_order_relaxed);
+				if (verb > 0 && cur - last_bar >= barstep)
+				{
+					last_bar = cur;
+					progress_bar(cur);
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+
+			for (size_t t = 0; t < workers.size(); t++)
+				workers[t].join();
+		}
+
+		if (had_error.load())
+			REPORT_ERROR(err_msg);
+
+		if (aborted.load())
+		{
+			for (int og = 0; og < nr_og; og++)
+			{
+				if (out_fds[og] >= 0) { ::close(out_fds[og]); out_fds[og] = -1; }
+			}
+			exit(RELION_EXIT_ABORTED);
+		}
+
+		// Serial fallback via fImageHandler for any non-MRC/unsupported stacks
+		for (size_t fi = 0; fi < fallback_groups.size(); fi++)
+		{
+			const StackWorkGroup &grp = stack_groups[fallback_groups[fi]];
+			for (size_t r = 0; r < grp.reqs.size(); r++)
+				fallback_task_indices.push_back(grp.reqs[r].dst_index);
+		}
+		if (!fallback_task_indices.empty())
+		{
+			fImageHandler hFile;
+			FileName fn_open_stack = "";
+			std::vector<float> float_buf;
+			for (size_t k = 0; k < fallback_task_indices.size(); k++)
+			{
+				if (k % 100 == 0 && pipeline_control_check_abort_job())
+				{
+					for (int og = 0; og < nr_og; og++)
+					{
+						if (out_fds[og] >= 0) { ::close(out_fds[og]); out_fds[og] = -1; }
+					}
+					exit(RELION_EXIT_ABORTED);
+				}
+				const ScratchCopyTask &tk = tasks[fallback_task_indices[k]];
+				const FileName &fn_img = particles[tk.part_id].name;
+				long int imgno = 0;
+				FileName fn_stack;
+				fn_img.decompose(imgno, fn_stack);
+				if (fn_stack != fn_open_stack)
+				{
+					hFile.openFile(fn_stack, WRITE_READONLY);
+					fn_open_stack = fn_stack;
+				}
+				Image<RFLOAT> img;
+				img.readFromOpenFile(fn_img, hFile, -1, false);
+				const size_t npix = (size_t)NZYXSIZE(img());
+				if (XSIZE(img()) != og_nx[tk.og] || YSIZE(img()) != og_ny[tk.og] || npix * sizeof(float) != og_slice_bytes[tk.og])
+				{
+					REPORT_ERROR("ERROR: particle image dimensions mismatch optics group box size in copyParticlesToScratch for " + fn_img);
+				}
+				if (float_buf.size() < npix)
+					float_buf.resize(npix);
+				const RFLOAT *src_p = MULTIDIM_ARRAY(img());
+				for (size_t p = 0; p < npix; p++)
+					float_buf[p] = static_cast<float>(src_p[p]);
+				const off_t dst_off = static_cast<off_t>(1024)
+				                    + static_cast<off_t>(tk.dst_slot) * static_cast<off_t>(og_slice_bytes[tk.og]);
+				if (!MrcsFastReader::pwriteFull(out_fds[tk.og], float_buf.data(), og_slice_bytes[tk.og], dst_off))
+					REPORT_ERROR("ERROR: failed writing fallback particle to scratch stack: " + out_mrcs_names[tk.og]);
+			}
+		}
+
+		// Finalize MRC2014 headers (nz, mz, c) and close FDs
+		for (int og = 0; og < nr_og; og++)
+		{
+			if (out_fds[og] >= 0)
+			{
+				if (target_nr_parts_on_scratch[og] > 1)
+				{
+					static_assert(sizeof(int32_t) == 4 && sizeof(float) == 4, "MRC2014 header requires 32-bit int32_t and float");
+					int32_t hdr_words[13];
+					if (!MrcsFastReader::preadFull(out_fds[og], hdr_words, sizeof(hdr_words), 0))
+						REPORT_ERROR("ERROR: failed reading MRC header on scratch stack: " + out_mrcs_names[og]);
+					const int32_t new_nz = static_cast<int32_t>(target_nr_parts_on_scratch[og]);
+					float old_c;
+					std::memcpy(&old_c, &hdr_words[12], sizeof(float));
+					float new_c = (hdr_words[2] > 0) ? (old_c * ((float)new_nz / (float)hdr_words[2])) : (float)new_nz;
+					hdr_words[2] = new_nz;
+					hdr_words[9] = new_nz;
+					std::memcpy(&hdr_words[12], &new_c, sizeof(float));
+					if (!MrcsFastReader::pwriteFull(out_fds[og], hdr_words, sizeof(hdr_words), 0))
+						REPORT_ERROR("ERROR: failed updating MRC header on scratch stack: " + out_mrcs_names[og]);
+				}
+				::close(out_fds[og]);
+				out_fds[og] = -1;
+			}
+		}
+
+		nr_parts_on_scratch = target_nr_parts_on_scratch;
+
+		if (verb)
+		{
+			progress_bar(nr_part);
+			for (int i = 0; i < (int)nr_parts_on_scratch.size(); i++)
+				std::cout << " For optics_group " << (i + 1) << ", there are " << nr_parts_on_scratch[i] << " particles on the scratch disk." << std::endl;
+		}
+
+		if (do_copy && total_nr_parts_on_scratch > 1)
+		{
+			std::string command = " chmod -R 777 " + fn_scratch + "/";
+			if (system(command.c_str()))
+				REPORT_ERROR("ERROR in executing: " + command);
+		}
+		return;
+	}
+
+	// Serial path for 3D subtomograms and 2D tilt-series stacks (with fixed per-OG particle space)
+	int barstep = XMIPP_MAX(1, nr_part / 60);
+	if (verb > 0 && do_copy)
+	{
+		std::cout << " Copying particles to scratch directory: " << fn_scratch << std::endl;
+		init_progress_bar(nr_part);
+	}
+
+	std::vector<long long> one_part_space_per_og(nr_og, 0);
+	long long used_space = 0;
+	long int total_nr_parts_on_scratch = 0;
+	const int check_abort_frequency = 100;
+
+	for (long int part_id = 0; part_id < nr_part; part_id++)
+	{
 		if (part_id % check_abort_frequency == 0 && pipeline_control_check_abort_job())
 			exit(RELION_EXIT_ABORTED);
 
-        long int imgno;
-        FileName fn_ctf, fn_stack, fn_new;
-        Image<RFLOAT> img;
-        FileName fn_img = particles[part_id].name;
-        int optics_group = particles[part_id].optics_group;
+		FileName fn_new;
+		Image<RFLOAT> img;
+		FileName fn_img = particles[part_id].name;
+		int optics_group = particles[part_id].optics_group;
 
-        // Get the size of the first particle
 		if (nr_parts_on_scratch[optics_group] == 0)
 		{
 			Image<RFLOAT> tmp;
-			tmp.read(fn_img, false); // false means: only read the header!
-			one_part_space = NZYXSIZE(tmp())*sizeof(float); // MRC images are stored in floats!
+			tmp.read(fn_img, false);
+			long long ops = (long long)NZYXSIZE(tmp()) * (long long)sizeof(float);
 			bool myis3D = (ZSIZE(tmp()) > 1);
 			if (myis3D != is_3D)
 				REPORT_ERROR("BUG: inconsistent is_3D values!");
-			// add MRC header size for subtomograms (in 3D or as 2D stack), which are stored as 1 MRC file each
-			if (is_3D || is_tomo) one_part_space += 1024;
-            if (is_3D)
+			if (is_3D || is_tomo) ops += 1024;
+			if (is_3D)
 			{
 				also_do_ctf_image = MDimg.containsLabel(EMDL_CTF_IMAGE);
 				if (also_do_ctf_image)
-					one_part_space *= 2;
+					ops *= 2;
 			}
-#ifdef DEBUG_SCRATCH
-			std::cerr << "one_part_space[" << optics_group << "] = " << one_part_space << std::endl;
-#endif
+			one_part_space_per_og[optics_group] = ops;
 		}
 
-        bool is_duplicate = (prev_img_name == fn_img && prev_optics_group == optics_group);
-        // Read in the particle image, and write out on scratch
-        if (do_copy && !is_duplicate)
-        {
-#ifdef DEBUG_SCRATCH
-            std::cerr << "used_space = " << used_space << std::endl;
-#endif
-            // Now we have the particle in memory
-            // See how much space it occupies
-            used_space += one_part_space;
-            // If there is no more space, exit the loop over all objects to stop copying files and change filenames in MDimg
-            if (used_space > max_space)
-            {
-                char nodename[64] = "undefined";
-                gethostname(nodename,sizeof(nodename));
-                std::string myhost(nodename);
-                std::cerr << " Warning: scratch space full on " << myhost << ". Remaining " << nr_part - total_nr_parts_on_scratch << " particles will be read from where they were."<< std::endl;
-                break;
-            }
+		if (do_copy)
+		{
+			used_space += one_part_space_per_og[optics_group];
+			if (used_space > max_space)
+			{
+				char nodename[64] = "undefined";
+				gethostname(nodename, sizeof(nodename));
+				std::string myhost(nodename);
+				std::cerr << " Warning: scratch space full on " << myhost << ". Remaining "
+				          << nr_part - total_nr_parts_on_scratch
+				          << " particles will be read from where they were." << std::endl;
+				break;
+			}
 
-            if (is_3D)
-            {
-                // For subtomograms, write individual .mrc files,possibly also CTF images
-                img.read(fn_img);
-                fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrc";
-                img.write(fn_new);
-                if (also_do_ctf_image)
-                {
-                    FileName fn_ctf;
-                    MDimg.getValue(EMDL_CTF_IMAGE, fn_ctf, part_id);
-                    img.read(fn_ctf);
-                    fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle_ctf" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrc";
-                    img.write(fn_new);
-                }
-            }
-            else if (is_tomo)
-            {
-                 // For subtomograms as 2D stacks, write individual .mrcs files
-                img.read(fn_img);
-                fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrcs";
-                img.write(fn_new);
-            }
-            else
-            {
-                // Only open/close new stacks, so check if this is a new stack
-                fn_img.decompose(imgno, fn_stack);
-                if (fn_stack != fn_open_stack)
-                {
-                    // Manual closing isn't necessary: if still open, then openFile will first close the filehandler
-                    // Also closing the last one isn't necessary, as destructor will do this.
-                    //if (fn_open_stack != "")
-                    //	hFile.closeFile();
-                    hFile.openFile(fn_stack, WRITE_READONLY);
-                    fn_open_stack = fn_stack;
-                }
-                img.readFromOpenFile(fn_img, hFile, -1, false);
+			if (is_3D)
+			{
+				img.read(fn_img);
+				fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrc";
+				img.write(fn_new);
+				if (also_do_ctf_image)
+				{
+					FileName fn_ctf;
+					MDimg.getValue(EMDL_CTF_IMAGE, fn_ctf, part_id);
+					img.read(fn_ctf);
+					fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle_ctf" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrc";
+					img.write(fn_new);
+				}
+			}
+			else
+			{
+				img.read(fn_img);
+				fn_new = fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particle" + integerToString(nr_parts_on_scratch[optics_group]+1)+".mrcs";
+				img.write(fn_new);
+			}
+		}
 
-                fn_new.compose(nr_parts_on_scratch[optics_group]+1, fn_scratch + "opticsgroup" + integerToString(optics_group+1) + "_particles.mrcs");
-                if (nr_parts_on_scratch[optics_group] == 0)
-                    img.write(fn_new, -1, false, WRITE_OVERWRITE);
-                else
-                    img.write(fn_new, -1, true, WRITE_APPEND);
+		nr_parts_on_scratch[optics_group]++;
+		total_nr_parts_on_scratch++;
 
-#ifdef DEBUG_SCRATCH
-                std::cerr << "Cached " << fn_img << " to " << fn_new << std::endl;
-#endif
-            }
-        }
-
-        // Update the counter and progress bar
-        if (!is_duplicate)
-            nr_parts_on_scratch[optics_group]++;
-        total_nr_parts_on_scratch++;
-
-        prev_img_name = fn_img;
-        prev_optics_group = optics_group;
-
-        if (verb > 0 && total_nr_parts_on_scratch % barstep == 0)
-            progress_bar(total_nr_parts_on_scratch);
-
-	} // end loop part_id
+		if (verb > 0 && do_copy && total_nr_parts_on_scratch % barstep == 0)
+			progress_bar(total_nr_parts_on_scratch);
+	}
 
 	if (verb)
 	{
-		progress_bar(nr_part);
-		for (int i = 0; i < nr_parts_on_scratch.size(); i++)
+		if (do_copy)
+			progress_bar(nr_part);
+		for (int i = 0; i < (int)nr_parts_on_scratch.size(); i++)
 		{
 			std::cout << " For optics_group " << (i + 1) << ", there are " << nr_parts_on_scratch[i] << " particles on the scratch disk." << std::endl;
 		}
 	}
 
-	if (do_copy && total_nr_parts_on_scratch>1)
+	if (do_copy && total_nr_parts_on_scratch > 1)
 	{
 		std::string command = " chmod -R 777 " + fn_scratch + "/";
 		if (system(command.c_str()))
@@ -815,11 +1259,542 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 	}
 }
 
+bool Experiment::enableLazyScratch(FileName _fn_scratch, RFLOAT keep_free_scratch_Gb, int verb)
+{
+	resetLazyScratch();
+
+	if (is_3D || is_tomo || _fn_scratch.empty())
+		return false;
+
+	const long int nr_part = (long int)particles.size();
+	const int nr_og = numberOfOpticsGroups();
+	if (nr_part <= 0 || nr_og <= 0)
+		return false;
+
+	FileName base_dir = _fn_scratch;
+	if (base_dir[base_dir.length() - 1] != '/')
+		base_dir += '/';
+	const std::string vol_suffix = "relion_volatile/";
+	if (base_dir.length() >= vol_suffix.length() &&
+	    base_dir.substr(base_dir.length() - vol_suffix.length()) == vol_suffix)
+	{
+		fn_scratch = base_dir;
+	}
+	else
+	{
+		fn_scratch = base_dir + vol_suffix;
+	}
+
+	if (!exists(fn_scratch))
+	{
+		std::string command = "install -d -m 0777 " + fn_scratch;
+		if (system(command.c_str()))
+			return false;
+	}
+
+	struct statvfs vfs;
+	if (statvfs(fn_scratch.c_str(), &vfs) == 0)
+	{
+		const double bsz = (vfs.f_frsize > 0) ? (double)vfs.f_frsize : (double)vfs.f_bsize;
+		free_space_Gb = (RFLOAT)((bsz * (double)vfs.f_bavail) / (1024.0 * 1024.0 * 1024.0));
+	}
+
+	const long long max_space = (free_space_Gb > keep_free_scratch_Gb)
+		? static_cast<long long>((double)(free_space_Gb - keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0)
+		: 0LL;
+	if (max_space <= 0LL)
+		return false;
+
+	std::vector<long long> one_part_space_per_og(nr_og, 0);
+	std::vector<bool> og_probed(nr_og, false);
+	std::vector<int> og_nx(nr_og, 0), og_ny(nr_og, 0);
+	std::vector<float> og_angpix(nr_og, 1.0f);
+	std::vector<long int> target_nr_parts_on_scratch(nr_og, 0);
+
+	long long used_space = 0;
+	long int total_nr_parts_on_scratch = 0;
+
+	for (long int part_id = 0; part_id < nr_part; part_id++)
+	{
+		const int og = particles[part_id].optics_group;
+		if (og < 0 || og >= nr_og)
+			return false;
+
+		if (!og_probed[og])
+		{
+			Image<RFLOAT> tmp;
+			tmp.read(particles[part_id].name, false); // header only
+			if (ZSIZE(tmp()) > 1)
+				return false;
+			const int nx = (int)XSIZE(tmp());
+			const int ny = (int)YSIZE(tmp());
+			if (nx <= 0 || ny <= 0)
+				return false;
+			og_nx[og] = nx;
+			og_ny[og] = ny;
+			const RFLOAT sr = tmp.samplingRateX();
+			const RFLOAT og_sr = getOpticsPixelSize(og);
+			og_angpix[og] = (sr > 0.) ? (float)sr : ((og_sr > 0.) ? (float)og_sr : 1.0f);
+			one_part_space_per_og[og] = (long long)nx * (long long)ny * (long long)sizeof(float);
+			og_probed[og] = true;
+		}
+
+		const long int dst_slot = particles[part_id].optics_group_id;
+		if (dst_slot < 0 || dst_slot >= (long int)std::numeric_limits<int32_t>::max())
+			break;
+
+		// Ensure slot indices stay contiguous [0, target_nr_parts_on_scratch[og])
+		if (dst_slot != target_nr_parts_on_scratch[og])
+			return false;
+
+		const long long add_bytes = one_part_space_per_og[og] + ((target_nr_parts_on_scratch[og] == 0) ? 1024LL : 0LL);
+		used_space += add_bytes;
+		if (used_space > max_space)
+		{
+			if (verb > 0)
+			{
+				char nodename[64] = "undefined";
+				gethostname(nodename, sizeof(nodename));
+				std::cerr << " Warning: scratch space limit reached for lazy scratch on " << nodename
+				          << ". Remaining " << (nr_part - total_nr_parts_on_scratch)
+				          << " particles will be read from where they were." << std::endl;
+			}
+			break;
+		}
+
+		target_nr_parts_on_scratch[og]++;
+		total_nr_parts_on_scratch++;
+	}
+
+	if (total_nr_parts_on_scratch <= 0)
+		return false;
+
+	auto state = std::make_shared<LazyScratchState>();
+	state->nr_slots = target_nr_parts_on_scratch;
+	state->lazy_slot_state.resize(nr_og);
+	state->out_fds.assign(nr_og, -1);
+	state->out_mrcs_names.resize(nr_og);
+	state->og_slice_bytes.assign(nr_og, 0);
+	state->og_nx = og_nx;
+	state->og_ny = og_ny;
+
+	auto cleanupOnFailure = [&]()
+	{
+		for (int og = 0; og < nr_og; og++)
+		{
+			if (state->out_fds[og] >= 0)
+			{
+				::close(state->out_fds[og]);
+				state->out_fds[og] = -1;
+			}
+			if (!state->out_mrcs_names[og].empty())
+			{
+				::unlink(state->out_mrcs_names[og].c_str());
+			}
+		}
+	};
+
+	static_assert(sizeof(int32_t) == 4 && sizeof(float) == 4, "MRC2014 header requires 32-bit int32_t and float");
+	const uint16_t endian_probe = 1;
+	const bool is_little_endian = (*reinterpret_cast<const uint8_t *>(&endian_probe) == 1);
+
+	for (int og = 0; og < nr_og; og++)
+	{
+		const long int nslots = target_nr_parts_on_scratch[og];
+		if (nslots <= 0)
+			continue;
+
+		// Distinct non-reusable filename so partially populated lazy caches never collide with --reuse_scratch
+		FileName fn_out_stack = fn_scratch + "opticsgroup" + integerToString(og + 1) + "_lazy_particles.mrcs";
+		int fd = ::open(fn_out_stack.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+		if (fd < 0)
+		{
+			cleanupOnFailure();
+			return false;
+		}
+		state->out_fds[og] = fd;
+		state->out_mrcs_names[og] = fn_out_stack;
+		state->og_slice_bytes[og] = static_cast<size_t>(og_nx[og]) * static_cast<size_t>(og_ny[og]) * sizeof(float);
+
+		// Write a valid 1024-byte MRC2014 header (nz = target_nr_parts_on_scratch[og], mode = 2) upfront
+		uint8_t hdr[1024];
+		std::memset(hdr, 0, sizeof(hdr));
+		auto putI32 = [&](int word_idx, int32_t v) { std::memcpy(hdr + word_idx * 4, &v, 4); };
+		auto putF32 = [&](int word_idx, float v) { std::memcpy(hdr + word_idx * 4, &v, 4); };
+
+		const int32_t nx32 = static_cast<int32_t>(og_nx[og]);
+		const int32_t ny32 = static_cast<int32_t>(og_ny[og]);
+		const int32_t nz32 = static_cast<int32_t>(nslots);
+		const float apix = og_angpix[og];
+
+		putI32(0, nx32);                  // nx
+		putI32(1, ny32);                  // ny
+		putI32(2, nz32);                  // nz
+		putI32(3, 2);                     // mode = 2 (32-bit float)
+		putI32(7, nx32);                  // mx
+		putI32(8, ny32);                  // my
+		putI32(9, nz32);                  // mz
+		putF32(10, nx32 * apix);          // a
+		putF32(11, ny32 * apix);          // b
+		putF32(12, nz32 * apix);          // c
+		putF32(13, 90.0f);                // alpha
+		putF32(14, 90.0f);                // beta
+		putF32(15, 90.0f);                // gamma
+		putI32(16, 1);                    // mapc
+		putI32(17, 2);                    // mapr
+		putI32(18, 3);                    // maps
+		putI32(22, 0);                    // ispg = 0 (2D image stack)
+		putI32(23, 0);                    // nsymbt = 0
+		std::memcpy(hdr + 52 * 4, "MAP ", 4);
+		if (is_little_endian)
+		{
+			hdr[53 * 4 + 0] = 68;
+			hdr[53 * 4 + 1] = 65;
+		}
+		else
+		{
+			hdr[53 * 4 + 0] = 17;
+			hdr[53 * 4 + 1] = 17;
+		}
+
+		if (!MrcsFastReader::pwriteFull(fd, hdr, sizeof(hdr), 0))
+		{
+			cleanupOnFailure();
+			return false;
+		}
+
+		const off_t total_file_bytes = static_cast<off_t>(1024)
+		                             + static_cast<off_t>(nslots) * static_cast<off_t>(state->og_slice_bytes[og]);
+#if defined(_POSIX_ADVISORY_INFO) || defined(__linux__)
+		if (::posix_fallocate(fd, 0, total_file_bytes) != 0)
+		{
+			if (::ftruncate(fd, total_file_bytes) != 0)
+			{
+				cleanupOnFailure();
+				return false;
+			}
+		}
+#else
+		if (::ftruncate(fd, total_file_bytes) != 0)
+		{
+			cleanupOnFailure();
+			return false;
+		}
+#endif
+
+		state->lazy_slot_state[og].reset(new std::atomic<uint8_t>[static_cast<size_t>(nslots)]);
+		for (long int s = 0; s < nslots; s++)
+			state->lazy_slot_state[og][s].store(0, std::memory_order_relaxed);
+	}
+
+	state->active = true;
+	lazy_scratch = std::move(state);
+	nr_parts_on_scratch = target_nr_parts_on_scratch;
+
+	if (verb > 0)
+	{
+		for (int og = 0; og < nr_og; og++)
+		{
+			std::cout << " + Lazy scratch enabled for optics_group " << (og + 1)
+			          << ": up to " << nr_parts_on_scratch[og] << " particles on " << fn_scratch << std::endl;
+		}
+	}
+
+	return true;
+}
+
+bool Experiment::ensureParticleCachedOnScratch(long int part_id, FileName &fn_out)
+{
+	if (!lazy_scratch || !lazy_scratch->active || is_3D || is_tomo)
+		return false;
+	if (part_id < 0 || part_id >= (long int)particles.size())
+		return false;
+
+	const int og = particles[part_id].optics_group;
+	const long int dst_slot = particles[part_id].optics_group_id;
+	if (og < 0 || og >= (int)lazy_scratch->nr_slots.size())
+		return false;
+	if (dst_slot < 0 || dst_slot >= lazy_scratch->nr_slots[og])
+		return false;
+
+	const int out_fd = lazy_scratch->out_fds[og];
+	if (out_fd < 0)
+		return false;
+
+	std::atomic<uint8_t> &slot_state = lazy_scratch->lazy_slot_state[og][dst_slot];
+	uint8_t cur = slot_state.load(std::memory_order_acquire);
+	if (cur == 2)
+	{
+		fn_out.compose(dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+		return true;
+	}
+
+	uint8_t expected = 0;
+	if (!slot_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire))
+	{
+		while (expected == 1)
+		{
+			std::this_thread::yield();
+			expected = slot_state.load(std::memory_order_acquire);
+		}
+		if (expected == 2)
+		{
+			fn_out.compose(dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+			return true;
+		}
+		return false;
+	}
+
+	// RAII rollback guard: restores 1 -> 0 on any exception or early failure so waiters never livelock
+	struct SlotClaimGuard
+	{
+		std::atomic<uint8_t> &st;
+		bool committed = false;
+		explicit SlotClaimGuard(std::atomic<uint8_t> &s) : st(s) {}
+		~SlotClaimGuard()
+		{
+			if (!committed)
+				st.store(0, std::memory_order_release);
+		}
+	} claim_guard(slot_state);
+
+	const size_t sbytes = lazy_scratch->og_slice_bytes[og];
+	const int expected_nx = lazy_scratch->og_nx[og];
+	const int expected_ny = lazy_scratch->og_ny[og];
+	const off_t dst_off = static_cast<off_t>(1024) + static_cast<off_t>(dst_slot) * static_cast<off_t>(sbytes);
+
+	long int imgno = 0;
+	FileName fn_stack;
+	particles[part_id].name.decompose(imgno, fn_stack);
+
+	bool wrote = false;
+	bool write_failed = false;
+
+	if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+	{
+		std::vector<MrcsFastReader::SliceRequest> req(1, MrcsFastReader::SliceRequest{imgno - 1, 0});
+		std::vector<uint8_t> raw_buf;
+		std::vector<float> float_buf;
+		wrote = MrcsFastReader::readSortedStackRaw(
+			fn_stack,
+			req,
+			raw_buf,
+			[&](size_t, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+			{
+				if (meta.nx != expected_nx || meta.ny != expected_ny)
+					return false;
+				const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+				const void *src_ptr = NULL;
+				if (meta.mode == 2 && !meta.swap)
+				{
+					src_ptr = raw_slice;
+				}
+				else
+				{
+					float_buf.resize(npix);
+					MrcsFastReader::decodeSlice<float>(raw_slice, npix, meta.mode, meta.swap, float_buf.data());
+					src_ptr = float_buf.data();
+				}
+				if (!MrcsFastReader::pwriteFull(out_fd, src_ptr, sbytes, dst_off))
+				{
+					write_failed = true;
+					return false;
+				}
+				return true;
+			},
+			/*advise_dontneed=*/true,
+			/*max_coalesce_bytes=*/(8ULL << 20),
+			/*fd_cache=*/&lazy_scratch->src_fd_cache);
+	}
+
+	if (!wrote && !write_failed)
+	{
+		std::lock_guard<std::mutex> lk(lazy_scratch->fallback_io_mtx);
+		Image<RFLOAT> img;
+		img.read(particles[part_id].name);
+		const size_t npix = static_cast<size_t>(NZYXSIZE(img()));
+		if (XSIZE(img()) != expected_nx || YSIZE(img()) != expected_ny || npix * sizeof(float) != sbytes)
+			return false;
+		std::vector<float> float_buf(npix);
+		const RFLOAT *src_p = MULTIDIM_ARRAY(img());
+		for (size_t p = 0; p < npix; p++)
+			float_buf[p] = static_cast<float>(src_p[p]);
+		if (!MrcsFastReader::pwriteFull(out_fd, float_buf.data(), sbytes, dst_off))
+			return false;
+		wrote = true;
+	}
+
+	if (!wrote)
+		return false;
+
+	claim_guard.committed = true;
+	slot_state.store(2, std::memory_order_release);
+	fn_out.compose(dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+	return true;
+}
+
+void Experiment::prereadImages(int verb, int nr_reader_threads)
+{
+	const long int nr_part = (long int)particles.size();
+	if (nr_part <= 0)
+		return;
+
+	if (is_tomo || is_3D)
+	{
+		for (long int part_id = 0; part_id < nr_part; part_id++)
+		{
+			Image<float> img;
+			img.read(particles[part_id].name);
+			particles[part_id].img = std::move(img());
+		}
+		return;
+	}
+
+	struct PrereadStackGroup
+	{
+		FileName fn_stack;
+		std::vector<MrcsFastReader::SliceRequest> reqs;
+	};
+	std::unordered_map<std::string, size_t> stack_to_idx;
+	std::vector<PrereadStackGroup> stack_groups;
+	std::vector<long int> fallback_part_ids;
+
+	for (long int part_id = 0; part_id < nr_part; part_id++)
+	{
+		long int imgno = 0;
+		FileName fn_stack;
+		particles[part_id].name.decompose(imgno, fn_stack);
+		if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+		{
+			auto it = stack_to_idx.find(fn_stack);
+			size_t gidx;
+			if (it == stack_to_idx.end())
+			{
+				gidx = stack_groups.size();
+				stack_to_idx[fn_stack] = gidx;
+				stack_groups.push_back(PrereadStackGroup{fn_stack, {}});
+			}
+			else
+			{
+				gidx = it->second;
+			}
+			stack_groups[gidx].reqs.push_back(MrcsFastReader::SliceRequest{imgno - 1, (size_t)part_id});
+		}
+		else
+		{
+			fallback_part_ids.push_back(part_id);
+		}
+	}
+
+	std::sort(stack_groups.begin(), stack_groups.end(),
+		[](const PrereadStackGroup &a, const PrereadStackGroup &b) { return a.fn_stack < b.fn_stack; });
+	for (size_t g = 0; g < stack_groups.size(); g++)
+	{
+		std::sort(stack_groups[g].reqs.begin(), stack_groups[g].reqs.end(),
+			[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+				return (a.slice_idx != b.slice_idx) ? (a.slice_idx < b.slice_idx) : (a.dst_index < b.dst_index);
+			});
+	}
+
+	int n_threads = std::max(1, nr_reader_threads);
+	if (const char *env_thr = std::getenv("RELION_PREREAD_THREADS"))
+	{
+		int v = std::atoi(env_thr);
+		if (v >= 1 && v <= 16)
+			n_threads = v;
+	}
+	if ((size_t)n_threads > stack_groups.size())
+		n_threads = std::max(1, (int)stack_groups.size());
+
+	std::atomic<size_t> next_group{0};
+	std::mutex fb_mtx;
+	std::vector<size_t> fallback_groups;
+
+	auto worker_fn = [&]()
+	{
+		std::vector<uint8_t> raw_buf;
+		while (true)
+		{
+			const size_t gidx = next_group.fetch_add(1, std::memory_order_relaxed);
+			if (gidx >= stack_groups.size())
+				break;
+
+			const PrereadStackGroup &grp = stack_groups[gidx];
+			bool ok = MrcsFastReader::readSortedStackRaw(
+				grp.fn_stack,
+				grp.reqs,
+				raw_buf,
+				[&](size_t part_id, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+				{
+					MultidimArray<float> &dst = particles[part_id].img;
+					dst.resize(meta.ny, meta.nx);
+					const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+					MrcsFastReader::decodeSlice<float>(raw_slice, npix, meta.mode, meta.swap, MULTIDIM_ARRAY(dst));
+					dst.setXmippOrigin();
+					return true;
+				},
+				/*advise_dontneed=*/true);
+
+			if (!ok)
+			{
+				std::lock_guard<std::mutex> lk(fb_mtx);
+				fallback_groups.push_back(gidx);
+			}
+		}
+	};
+
+	if (n_threads <= 1)
+	{
+		worker_fn();
+	}
+	else
+	{
+		std::vector<std::thread> workers;
+		workers.reserve((size_t)n_threads);
+		for (int t = 0; t < n_threads; t++)
+			workers.emplace_back(worker_fn);
+		for (size_t t = 0; t < workers.size(); t++)
+			workers[t].join();
+	}
+
+	for (size_t fi = 0; fi < fallback_groups.size(); fi++)
+	{
+		const PrereadStackGroup &grp = stack_groups[fallback_groups[fi]];
+		for (size_t r = 0; r < grp.reqs.size(); r++)
+			fallback_part_ids.push_back((long int)grp.reqs[r].dst_index);
+	}
+
+	if (!fallback_part_ids.empty())
+	{
+		fImageHandler hFile;
+		FileName fn_open_stack = "";
+		for (size_t k = 0; k < fallback_part_ids.size(); k++)
+		{
+			const long int part_id = fallback_part_ids[k];
+			const FileName &img_name = particles[part_id].name;
+			long int dump = 0;
+			FileName fn_stack;
+			img_name.decompose(dump, fn_stack);
+			if (fn_stack != fn_open_stack)
+			{
+				hFile.openFile(fn_stack, WRITE_READONLY);
+				fn_open_stack = fn_stack;
+			}
+			Image<float> img;
+			img.readFromOpenFile(img_name, hFile, -1, false);
+			img().setXmippOrigin();
+			particles[part_id].img = std::move(img());
+		}
+	}
+	(void)verb;
+}
+
 
 // Read from file
 bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
                       bool do_ignore_particle_name, bool do_ignore_group_name, bool do_preread_images,
-                      bool need_tiltpsipriors_for_helical_refine, bool set_offset_priors_to_offsets, int verb)
+                      bool need_tiltpsipriors_for_helical_refine, bool set_offset_priors_to_offsets, int verb,
+                      int nr_preread_threads)
 {
 
 //#define DEBUG_READ
@@ -912,6 +1887,9 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 
         Tomogram tomogram;
         FileName prev_tomo_name = "";
+        std::unordered_map<std::string, long int> group_name_to_id;
+        for (size_t i = 0; i < groups.size(); i++)
+            group_name_to_id[groups[i].name] = groups[i].id;
 
 		// Now Loop over all objects in the metadata file and fill the logical tree of the experiment
 		for (long int part_id = 0; part_id < MDimg.numberOfObjects(); part_id++)
@@ -939,19 +1917,16 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 					decomposePipelineFileName(mic_name, fn_pre, fn_jobnr, group_name);
 				}
 
-				// If this group did not exist yet, add it to the experiment
-				group_id = -1;
-				for (long int i = groups.size() - 1; i >= 0; i--) // search backwards to find match faster
+				// If this group did not exist yet, add it to the experiment (O(1) hash lookup)
+				auto git = group_name_to_id.find(group_name);
+				if (git != group_name_to_id.end())
 				{
-					if (groups[i].name == group_name)
-					{
-						group_id = groups[i].id;
-						break;
-					}
+					group_id = git->second;
 				}
-				if (group_id < 0)
+				else
 				{
 					group_id = addGroup(group_name, optics_group);
+					group_name_to_id[group_name] = group_id;
 				}
 			}
 			else
@@ -1034,38 +2009,14 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
                 addImageToParticle(part_id);
             }
 #ifdef DEBUG_READ
-                timer.tic(tori);
-#endif
-            if (do_preread_images)
-            {
-                Image<float> img;
-                if (is_tomo || is_3D)
-                {
-                    img.read(img_name);
-                    particles[part_id].img = img();
-                }
-                else
-                {
-                    img_name.decompose(dump, fn_stack);
-                    if (fn_stack != fn_open_stack)
-                    {
-                        hFile.openFile(fn_stack, WRITE_READONLY);
-                        fn_open_stack = fn_stack;
-                    }
-                    img.readFromOpenFile(img_name, hFile, -1, false);
-                    img().setXmippOrigin();
-                    particles[part_id].img = img();
-    			}
-            }
-
-#ifdef DEBUG_READ
-			timer.toc(tori);
-#endif
-
-#ifdef DEBUG_READ
 			nr_read++;
 #endif
 		} // end loop over all objects in MDimg (part_id)
+
+		if (do_preread_images)
+		{
+			prereadImages(verb, nr_preread_threads);
+		}
 
 #ifdef DEBUG_READ
 		timer.toc(tfill);
@@ -1202,7 +2153,10 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 // Write to file
 void Experiment::write(FileName fn_out, bool remove_offset_priors)
 {
-    std::ofstream ofs(fn_out);
+    std::vector<char> io_buf(4ULL << 20);
+    std::ofstream ofs;
+    ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
+    ofs.open(fn_out.c_str());
 
     if (is_tomo) obsModel.generalMdt.write(ofs);
 

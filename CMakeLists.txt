@@ -212,6 +212,21 @@ if(CUDA)
         endif ()
 
         add_definitions(-D_CUDA_ENABLED)
+
+        option(A2_BATCH "Compile the A2 batched global coarse scorer (cuBLAS/cuBLASLt)" ON)
+        option(PASCAL_FP32_GEMM "Opt in to experimental FP32 batched coarse scoring on Pascal" OFF)
+        set(RELION_A2_BATCH_ENABLED OFF)
+        if (A2_BATCH AND NOT DoublePrec_ACC AND TARGET CUDA::cublas AND TARGET CUDA::cublasLt
+            AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.1")
+            set(RELION_A2_BATCH_ENABLED ON)
+            add_definitions(-DRELION_A2_BATCH_ENABLED)
+            if (PASCAL_FP32_GEMM)
+                add_definitions(-DRELION_PASCAL_FP32_GEMM)
+            endif()
+            message(STATUS "A2 batched coarse scorer compiled in (cuBLAS + cuBLASLt, runtime GPU dispatch)")
+        else()
+            message(STATUS "A2 batched coarse scorer compiled out (A2_BATCH=${A2_BATCH}, DoublePrec_ACC=${DoublePrec_ACC}, CUDA ${CUDAToolkit_VERSION})")
+        endif()
     else()
         message("!! CUDA was enabled but CUDA >= 10.0 cannot be located. CUDA is set to OFF.")
         set(CUDA OFF)
@@ -261,6 +276,21 @@ elseif(ALTCPU)
 	endif()
 endif()
  
+option(UseMpiCollective "Use MPI collective operations for reductions and broadcasts" ON)
+if(UseMpiCollective AND NOT SYCL AND NOT ALTCPU)
+    add_definitions(-DUSE_MPI_COLLECTIVE)
+    message(STATUS "MPI collective operations enabled.")
+endif()
+
+option(NATIVE_ARCH "Compile host code with -march=native (non-portable)" OFF)
+if(NATIVE_ARCH AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
+    if(CUDA)
+        add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler -march=native>")
+    endif()
+endif()
+
 # ----------------------------------------------------------------- OpenMP ----------
 # This must come before including BuildTypes.cmake to properly set OpenMP flags to NVCC.
 # CUDA support by the OpenMP package came at CMake 3.31 (too new).
@@ -512,6 +542,9 @@ if(NOT MKLFFT)
 
 	if(NOT FFTW_FOUND)
 		include(${CMAKE_SOURCE_DIR}/cmake/BuildFFTW.cmake)
+	elseif(FFTW_THREADS_FOUND)
+		add_definitions(-DHAVE_FFTW_THREADS)
+		message(STATUS "Multi-threaded FFTW enabled (-DHAVE_FFTW_THREADS).")
 	endif(NOT FFTW_FOUND)
 endif(NOT MKLFFT)
 
@@ -553,11 +586,114 @@ endif(JPEG_FOUND)
 set(CONDA_ENV_NAME "relion-5.1" CACHE STRING "The Conda environment name")
 include(${CMAKE_SOURCE_DIR}/cmake/FindCondaPython.cmake)
 
+if (NOT DEFINED BLUSH_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/../relion-blush/relion_blush/__init__.py")
+		get_filename_component(_DEFAULT_BLUSH_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../relion-blush" ABSOLUTE)
+		set(BLUSH_SOURCE_DIR "${_DEFAULT_BLUSH_SOURCE_DIR}" CACHE PATH "Optional local relion-blush source directory prepended to PYTHONPATH")
+	else()
+		set(BLUSH_SOURCE_DIR "" CACHE PATH "Optional local relion-blush source directory prepended to PYTHONPATH")
+	endif()
+endif()
+if (BLUSH_SOURCE_DIR)
+	message(STATUS "Using local Blush source directory: ${BLUSH_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED TOPAZ_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/../topaz-neon/topaz/__init__.py")
+		get_filename_component(_DEFAULT_TOPAZ_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../topaz-neon" ABSOLUTE)
+		set(TOPAZ_SOURCE_DIR "${_DEFAULT_TOPAZ_SOURCE_DIR}" CACHE PATH "Optional local patched topaz-neon source directory prepended to PYTHONPATH")
+	else()
+		set(TOPAZ_SOURCE_DIR "" CACHE PATH "Optional local patched topaz-neon source directory prepended to PYTHONPATH")
+	endif()
+endif()
+if (TOPAZ_SOURCE_DIR)
+	message(STATUS "Using local Topaz source directory: ${TOPAZ_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED PYEM_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/../pyem-neon/pyem/__init__.py")
+		get_filename_component(_DEFAULT_PYEM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../pyem-neon" ABSOLUTE)
+		set(PYEM_SOURCE_DIR "${_DEFAULT_PYEM_SOURCE_DIR}" CACHE PATH "Optional local patched pyem-neon source directory prepended to PYTHONPATH")
+	else()
+		set(PYEM_SOURCE_DIR "" CACHE PATH "Optional local patched pyem-neon source directory prepended to PYTHONPATH")
+	endif()
+endif()
+if (PYEM_SOURCE_DIR)
+	message(STATUS "Using local pyem source directory: ${PYEM_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED NEON_DIAG_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/neon_diag/__main__.py")
+		get_filename_component(_DEFAULT_NEON_DIAG_SOURCE_DIR "${CMAKE_SOURCE_DIR}/neon_tools" ABSOLUTE)
+		set(NEON_DIAG_SOURCE_DIR "${_DEFAULT_NEON_DIAG_SOURCE_DIR}" CACHE PATH "Local RELION-5 Neon diagnostics package directory prepended to PYTHONPATH")
+	else()
+		set(NEON_DIAG_SOURCE_DIR "" CACHE PATH "Local RELION-5 Neon diagnostics package directory prepended to PYTHONPATH")
+	endif()
+endif()
+if (NEON_DIAG_SOURCE_DIR)
+	message(STATUS "Using local Neon diagnostics directory: ${NEON_DIAG_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED SIDESPLITTER_BIN_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/../sidesplitter-neon/bin/sidesplitter_neon")
+		get_filename_component(_DEFAULT_SIDESPLITTER_BIN_DIR "${CMAKE_SOURCE_DIR}/../sidesplitter-neon/bin" ABSOLUTE)
+		set(SIDESPLITTER_BIN_DIR "${_DEFAULT_SIDESPLITTER_BIN_DIR}" CACHE PATH "Optional local sidesplitter-neon bin directory")
+	else()
+		set(SIDESPLITTER_BIN_DIR "" CACHE PATH "Optional local sidesplitter-neon bin directory")
+	endif()
+endif()
+if (SIDESPLITTER_BIN_DIR)
+	message(STATUS "Using local SideSplitter bin directory: ${SIDESPLITTER_BIN_DIR}")
+endif()
+
+if (NOT DEFINED SPISONET_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/../spisonet-neon/spIsoNet/__init__.py")
+		get_filename_component(_DEFAULT_SPISONET_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../spisonet-neon" ABSOLUTE)
+		set(SPISONET_SOURCE_DIR "${_DEFAULT_SPISONET_SOURCE_DIR}" CACHE PATH "Optional local patched spisonet-neon source directory")
+	else()
+		set(SPISONET_SOURCE_DIR "" CACHE PATH "Optional local patched spisonet-neon source directory")
+	endif()
+endif()
+if (SPISONET_SOURCE_DIR)
+	message(STATUS "Using local spIsoNet source directory: ${SPISONET_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED NEON_RECOVAR_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/recovar/launcher.py")
+		get_filename_component(_DEFAULT_NEON_RECOVAR_SOURCE_DIR "${CMAKE_SOURCE_DIR}/neon_tools/recovar" ABSOLUTE)
+		set(NEON_RECOVAR_SOURCE_DIR "${_DEFAULT_NEON_RECOVAR_SOURCE_DIR}" CACHE PATH "Local RELION-5 Neon RECOVAR launcher directory")
+	else()
+		set(NEON_RECOVAR_SOURCE_DIR "" CACHE PATH "Local RELION-5 Neon RECOVAR launcher directory")
+	endif()
+endif()
+if (NEON_RECOVAR_SOURCE_DIR)
+	message(STATUS "Using local Neon RECOVAR launcher directory: ${NEON_RECOVAR_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED RECOVAR_PYTHON_PATH)
+	get_filename_component(_PYTHON_BIN_DIR "${PYTHON_EXE_PATH}" DIRECTORY)
+	get_filename_component(_CAND_RECOVAR_PY "${_PYTHON_BIN_DIR}/../../recovar-neon/bin/python" ABSOLUTE)
+	if (EXISTS "${_CAND_RECOVAR_PY}")
+		set(RECOVAR_PYTHON_PATH "${_CAND_RECOVAR_PY}" CACHE FILEPATH "Optional isolated Python 3.11 interpreter for RECOVAR (recovar-neon env)")
+	else()
+		set(RECOVAR_PYTHON_PATH "" CACHE FILEPATH "Optional isolated Python 3.11 interpreter for RECOVAR (recovar-neon env)")
+	endif()
+endif()
+if (RECOVAR_PYTHON_PATH)
+	message(STATUS "Using isolated RECOVAR Python interpreter: ${RECOVAR_PYTHON_PATH}")
+endif()
+
 list(APPEND RELION_PYTHON_WRAPPERS
         python_classranker
         python_blush
         python_dynamight
         python_topaz
+        python_pyem
+        python_neon_diag
+        python_spisonet
+        python_recovar
+        sidesplitter_neon
+        neon_gui_tool
         python_modelangelo
         python_fetch_weights
 	python_tomo_import
@@ -579,6 +715,30 @@ foreach (SCRIPT_FILE ${RELION_PYTHON_WRAPPERS})
             @ONLY
     )
 endforeach()
+
+configure_file(
+        ${CMAKE_SOURCE_DIR}/scripts/python_pyem.in
+        ${CMAKE_BINARY_DIR}/bin/relion_csparc2star
+        @ONLY
+)
+
+configure_file(
+        ${CMAKE_SOURCE_DIR}/scripts/python_neon_diag.in
+        ${CMAKE_BINARY_DIR}/bin/relion_neon_diag
+        @ONLY
+)
+
+configure_file(
+        ${CMAKE_SOURCE_DIR}/scripts/python_spisonet.in
+        ${CMAKE_BINARY_DIR}/bin/relion_spisonet_neon
+        @ONLY
+)
+
+configure_file(
+        ${CMAKE_SOURCE_DIR}/scripts/python_recovar.in
+        ${CMAKE_BINARY_DIR}/bin/relion_recovar
+        @ONLY
+)
 
 # Python scripts that the wrappers above execute. These are copied at configure time
 # (not by the `copy_scripts` target, which only runs during `make`), so that the wrappers,
@@ -655,6 +815,25 @@ install( DIRECTORY ${CMAKE_BINARY_DIR}/bin
 	 DESTINATION ${CMAKE_INSTALL_PREFIX}
          USE_SOURCE_PERMISSIONS
          FILES_MATCHING PATTERN "*")
+
+if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/neon_diag/__main__.py")
+    install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/neon_diag
+             DESTINATION share/relion/neon_tools
+             PATTERN "__pycache__" EXCLUDE
+             PATTERN "*.pyc" EXCLUDE)
+endif()
+if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/spisonet/daemon.py")
+    install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/spisonet
+             DESTINATION share/relion/neon_tools
+             PATTERN "__pycache__" EXCLUDE
+             PATTERN "*.pyc" EXCLUDE)
+endif()
+if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/recovar/launcher.py")
+    install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/recovar
+             DESTINATION share/relion/neon_tools
+             PATTERN "__pycache__" EXCLUDE
+             PATTERN "*.pyc" EXCLUDE)
+endif()
 
 # install fltk if we built our own version
 if(INSTALL_OWN_FLTK)

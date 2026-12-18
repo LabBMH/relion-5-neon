@@ -897,30 +897,39 @@ RFLOAT SymList::non_redundant_ewald_sphere(int pgGroup, int pgOrder)
     }
 }
 
-void symmetriseMap(MultidimArray<RFLOAT> &img, FileName &fn_sym, bool do_wrap)
+void symmetriseMap(MultidimArray<RFLOAT> &img, const SymList &SL, bool do_wrap)
 {
-
 	if (img.getDim() != 3)
 		REPORT_ERROR("symmetriseMap ERROR: symmetriseMap can only be run on 3D maps!");
 
 	img.setXmippOrigin();
 
-	SymList SL;
-	SL.read_sym_file(fn_sym);
+	const int nsym = SL.SymsNo();
+	if (nsym <= 0)
+		return;
 
-	Matrix2D<RFLOAT> L(4, 4), R(4, 4); // A matrix from the list
-    MultidimArray<RFLOAT> sum, aux;
-    sum = img;
-    aux.resize(img);
+	Matrix2D<RFLOAT> L(4, 4), R(4, 4); // Thread-local matrices from the list
+	MultidimArray<RFLOAT> sum, aux;
+	sum = img;
+	aux.resize(img);
 
-	for (int isym = 0; isym < SL.SymsNo(); isym++)
-    {
-        SL.get_matrices(isym, L, R);
-        applyGeometry(img, aux, R, IS_INV, do_wrap);
-        sum += aux;
-    }
+	for (int isym = 0; isym < nsym; isym++)
+	{
+		SL.get_matrices(isym, L, R);
+		applyGeometry(img, aux, R, IS_INV, do_wrap);
+		sum += aux;
+	}
 
 	// Overwrite the input
-	img = sum / (SL.SymsNo() + 1);
+	img = sum / (nsym + 1);
+}
 
+void symmetriseMap(MultidimArray<RFLOAT> &img, FileName &fn_sym, bool do_wrap)
+{
+	if (img.getDim() != 3)
+		REPORT_ERROR("symmetriseMap ERROR: symmetriseMap can only be run on 3D maps!");
+
+	SymList SL;
+	SL.read_sym_file(fn_sym);
+	symmetriseMap(img, SL, do_wrap);
 }

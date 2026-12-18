@@ -66,7 +66,7 @@ void createParentDirectory(const FileName &filename)
 
 TiltSeriesSelectorGuiWindow::TiltSeriesSelectorGuiWindow(
         int W, int H, const char *title)
-    : Fl_Window(W, H, title),
+    : Fl_Double_Window(W, H, title),
       do_allow_save(false),
       image_scale(1.), image_sigma_contrast(0.), lowpass(-1.),
       ctf_scale(1.), ctf_sigma_contrast(3.),
@@ -574,11 +574,13 @@ void TiltSeriesSelector::initialise()
 
 void TiltSeriesSelector::run()
 {
-    Fl::scheme("gtk+");
+    relion_neon::applyRelionNeonDisplayInit();
 
+    int tw = TSS_TOTAL_WIDTH, th = TSS_TOTAL_HEIGHT;
+    relion_neon::clampWindowToWorkArea(tw, th);
     TiltSeriesSelectorGuiWindow window(
-            TSS_TOTAL_WIDTH, TSS_TOTAL_HEIGHT,
-            "RELION tilt-series selector");
+            tw, th,
+            "RELION-5 Neon tilt-series selector");
 
     window.tomogram_set = tomogram_set;
     window.fn_in = fn_in;

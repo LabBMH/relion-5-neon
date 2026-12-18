@@ -51,6 +51,9 @@ class TiltOptimization : public Optimization
         const double angpix;
 	const Matrix2D<RFLOAT>& mag;
         const bool L1, anisotropic;
+
+        // Compacted non-zero-weight pixels for fast Nelder-Mead evaluations
+        std::vector<double> p_xd, p_yd, p_rr, p_xy_re, p_xy_im, p_w;
 };
 
 class BasisOptimisation : public Optimization
@@ -75,6 +78,9 @@ class BasisOptimisation : public Optimization
         const Image<RFLOAT>& weight;
 		const std::vector<Image<RFLOAT>>& basis;
         const bool L1;
+
+        // Compacted non-zero-weight pixels (row-major p_basis[k * cc + c])
+        std::vector<double> p_w, p_xy_re, p_xy_im, p_basis;
 };
 
 class AnisoBasisOptimisation : public Optimization
@@ -102,6 +108,9 @@ class AnisoBasisOptimisation : public Optimization
         const Image<RFLOAT>& weight0, &Axx, &Axy, &Ayy;
 		const std::vector<Image<RFLOAT>>& basis;
         const bool L1;
+
+        // Compacted non-zero-weight pixels (row-major p_basis[k * cc + c])
+        std::vector<double> p_w0, p_Axx, p_Axy, p_Ayy, p_xy_re, p_xy_im, p_basis;
 };
 
 class TiltHelper
@@ -115,6 +124,16 @@ class TiltHelper
                 Image<Complex>& xyDest,
                 Image<RFLOAT>& wDest,
 				bool do_ctf_padding = false);
+
+        // Reusable ctfBuf overload eliminating per-particle Image<RFLOAT> allocation
+        static void updateTiltShift(
+                const Image<Complex>& prediction,
+                const Image<Complex>& observation,
+                CTF& ctf, double angpix,
+                Image<Complex>& xyDest,
+                Image<RFLOAT>& wDest,
+                Image<RFLOAT>& ctfBuf,
+                bool do_ctf_padding = false);
 
         static void updateTiltShiftPar(const Image<Complex>& prediction,
                 const Image<Complex>& observation,

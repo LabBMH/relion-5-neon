@@ -31,19 +31,22 @@ public:
 	MpiNode *node;
 
 	/** Destructor, calls MPI_Finalize */
-    ~CtffindRunnerMpi()
-    {
-        delete node;
-    }
+	~CtffindRunnerMpi()
+	{
+		cleanupStageDir();
+		delete node;
+	}
 
-    /** Read
-     * This could take care of mpi-parallelisation-dependent variables
-     */
-    void read(int argc, char **argv);
+	/** Read
+	 * This could take care of mpi-parallelisation-dependent variables
+	 */
+	void read(int argc, char **argv);
 
-    // Parallelized run function
-    void run();
+	/** Rank-0 version probe, --only_do_unfinished scan, mktree & MPI_Bcast */
+	void initialise(bool is_leader = true) override;
 
+	// Parallelized run function with intra-node MPI_Win_allocate_shared dynamic work-stealing & 4-slot NAS IO semaphore
+	void run() override;
 };
 
 #endif /* CTFFIND_RUNNER_MPI_H_ */

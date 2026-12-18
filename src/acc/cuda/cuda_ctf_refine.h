@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+/***************************************************************************
+ *
+ * Strictly opt-in (--gpu) exact IEEE-754 FP64 CUDA acceleration for
+ * relion_ctf_refine & relion_ctf_refine_mpi (Tier 2).
+ *
+ * Capabilities:
+ *  - Resident FP64 padded 3D half-map projectors (both half-maps required to
+ *    fit in VRAM with min_free_bytes + 512 MiB margin; clean CPU fallback).
+ *  - Batched FP64 2D CUFFT_D2Z (cufftMakePlanMany64, auto-allocation off)
+ *    + exact 1/(s*s) normalization + exact Fourier centering phase shift.
+ *  - Exact IEEE-754 FP64 3D trilinear Fourier slicing via __ldg (never FP32
+ *    tex3D): exact Friedel (re, -im) for Projector::project and exact
+ *    (-re, +im) for Projector::projectGradient.
+ *  - Fused FP64 GPU accumulation for TiltEstimator, AberrationEstimator, and
+ *    MagnificationEstimator (with < sm_60 CAS double atomicAdd fallback).
+ *  - GPU extraction of compact (P2, OP, O2_sum) for ModularCtfOptimisation,
+ *    plus GPU L-BFGS gradAndValue dispatch on high-FP64 GPUs (ratio <= 4).
+ *
+ ***************************************************************************/
+#ifndef CUDA_CTF_REFINE_H_
+#define CUDA_CTF_REFINE_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "src/macros.h"
+#include "src/complex.h"
+
+#ifdef _CUDA_ENABLED
+
+struct CudaCtfRefineConfig
+{
+	int gpu_dev_id;
+	size_t min_free_bytes;
+	int box_size;        // even square 2D image dimension s (sh = s/2 + 1)
+	int vol_xdim;        // projectors[0/1].data.xdim
+	int vol_ydim;        // projectors[0/1].data.ydim
+	int vol_zdim;        // projectors[0/1].data.zdim
+	int vol_start_y;     // STARTINGY(projectors[0/1].data)
+	int vol_start_z;     // STARTINGZ(projectors[0/1].data)
+	int r_max_ref_2;     // (int)(r_max * padding_factor) squared
+	int do_defocus;
+	int do_bfac;
+	int do_tilt;
+	int do_aberr;
+	int do_mag;
+	int keep_accum_in_vram; // 1 = RAM mode (accumulate across micrographs), 0 = Disk mode (per-micrograph)
+};
+
+struct CudaCtfOpticsHost
+{
+	const RFLOAT *gamma_offset;    // [s * sh] or NULL
+	const Complex *phase_corr;     // [s * sh] unconjugated as returned by getPhaseCorrection, or NULL
+	const RFLOAT *mtf_img;         // [s * sh] or NULL
+	int has_mag;
+	double m00, m01, m10, m11;
+
+	// Compact active pixels for DefocusEstimator / ModularCtfOptimisation (when do_defocus != 0)
+	int n_active;
+	const int *active_pix;         // [n_active] flat yi * sh + xi
+	const double *active_w;        // [n_active] freqWgh * ((xi == 0) ? 1.0 : 2.0)
+	const double *active_xu2;      // [n_active]
+	const double *active_yu2;      // [n_active]
+	const double *active_two_xuyu; // [n_active]
+	const double *active_u4;       // [n_active]
+	const double *active_gamma_off;// [n_active] or NULL if !hasEvenZernike
+};
+
+struct CudaCtfParticleParams
+{
+	// Ainv * padding_factor (first two columns, rows 0..2)
+	double a00, a01;
+	double a10, a11;
+	double a20, a21;
+	// Centering shift parameters: 2*pi*(xoff - s/2)/(-s)
+	double twopi_xshift, twopi_yshift;
+	int has_shift;
+	int half_idx; // randSubset in {0, 1}
+	int og_idx;
+	int _pad0;
+	// Exact CTF parameters
+	double K1_Axx, K1_2Axy, K1_Ayy, K2, gamma_const, K4, scale, dose;
+	double inv_s_angpix;
+};
+
+struct CudaCtfRefineContext;
+
+/**
+ * Create a Tier 2 FP64 GPU context holding BOTH padded half-map projectors
+ * resident in VRAM. Checks VRAM budget against cudaMemGetInfo() requiring
+ * (2 * half_map + scratch + accumulators + cuFFT work area + min_free + 512 MiB)
+ * under CudaDeviceSemGuard. Returns NULL (with clean GPU state and fail_reason)
+ * if VRAM does not fit or any CUDA/cuFFT error occurs.
+ */
+CudaCtfRefineContext *cudaCtfRefineCreate(
+	const CudaCtfRefineConfig &cfg,
+	const Complex *h_proj0,
+	const Complex *h_proj1,
+	const CudaCtfOpticsHost *optics,
+	int num_optics,
+	int &out_batch_cap,
+	int &out_fp64_ratio,
+	std::string &fail_reason);
+
+void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx);
+
+/**
+ * Returns true if the GPU has fast native FP64 (ratio <= 4) and supports
+ * GPU-resident L-BFGS gradAndValue evaluation for up to max_lbfgs_particles.
+ */
+bool cudaCtfRefineUseGpuLbfgs(const CudaCtfRefineContext *ctx, int &max_lbfgs_particles);
+
+/**
+ * Acquire pinned host real-space buffer [batch_cap * s * s] and pinned
+ * parameter buffer [batch_cap] for uploading a batch of particles.
+ */
+double *cudaCtfRefineAcquireBatchInput(
+	CudaCtfRefineContext *ctx,
+	CudaCtfParticleParams **out_params);
+
+/**
+ * Stage 1: Execute batched FP64 2D D2Z FFT + 1/(s*s) normalization + centering
+ * shift -> d_obs, and exact FP64 3D trilinear slicing -> d_predT (and d_predNT
+ * when need_predNT != 0 and odd Zernike is present).
+ */
+bool cudaCtfRefineRunObsAndPred(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	bool need_predT,
+	bool need_predNT);
+
+/**
+ * Download d_obs and/or d_predT for the current batch (used only when
+ * do_bfac_fit or brute-force defocus search requires full 2D images on host).
+ */
+bool cudaCtfRefineDownloadObsPred(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	Complex *h_obs_dst,
+	Complex *h_predT_dst);
+
+/**
+ * Extract compact (P2, OP, O2_sum) for the current batch from resident
+ * d_obs and d_predT.
+ * - Always writes h_P2_out, h_OP_out, h_O2_out if non-NULL (packed according
+ *   to particle_offsets[p], each particle having optics[og].n_active entries).
+ * - If stage_for_gpu_lbfgs == true, also copies into device-resident L-BFGS
+ *   buffers at particle range [dst_part_offset, dst_part_offset + n_particles).
+ */
+bool cudaCtfRefineExtractDefocusCompact(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	int dst_part_offset,
+	const size_t *part_active_offsets,
+	size_t total_batch_active,
+	double *h_P2_out,
+	double *h_OP_out,
+	double *h_O2_out,
+	bool stage_for_gpu_lbfgs);
+
+/**
+ * Finalize metadata for GPU-resident L-BFGS on the current micrograph
+ * (total_particles particles staged via cudaCtfRefineExtractDefocusCompact).
+ */
+bool cudaCtfRefinePrepareGpuLbfgs(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const int *h_part_og,
+	const size_t *h_part_offsets);
+
+/**
+ * Evaluate ModularCtfOptimisation value and 7 per-particle gradients on GPU
+ * for all total_particles in the current micrograph (called when fp64_ratio <= 4).
+ * h_part_params: [total_particles * 7] (ph, dz, a1, a2, cs, bf, kf)
+ * h_part_out:    [total_particles * 8] (cost_with_O2, g_ph, g_dz, g_a1, g_a2, g_cs, g_bf, g_kf)
+ */
+bool cudaCtfRefineEvalDefocusGradAndValue(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const double *h_part_params,
+	double *h_part_out);
+
+/**
+ * Update only d_params for the current batch (e.g. after defocus/bfactor fit
+ * updated CTF parameters on a single-batch micrograph whose d_obs/d_predT are
+ * still resident in VRAM).
+ */
+bool cudaCtfRefineUpdateBatchParams(
+	CudaCtfRefineContext *ctx,
+	int n_particles);
+
+/**
+ * Stage 2: Launch fused FP64 accumulation kernels for Tilt, Aberration, and/or
+ * Magnification (with fused FP64 3D trilinear projectGradient on Opposite half)
+ * using the current batch's resident d_obs, d_predT, d_predNT, and d_params.
+ */
+bool cudaCtfRefineAccumulateEstimators(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	bool do_tilt,
+	bool do_aberr,
+	bool do_mag);
+
+/**
+ * Reset per-og device accumulators (used per micrograph in Disk mode).
+ */
+bool cudaCtfRefineResetOpticsAccumulators(
+	CudaCtfRefineContext *ctx,
+	int og,
+	bool reset_tilt,
+	bool reset_aberr,
+	bool reset_mag);
+
+/**
+ * Download accumulated Tilt / Aberration / Magnification arrays for optics group og.
+ * h_mag_eqs expects 5 doubles per pixel: (Axx, Axy, Ayy, bx, by).
+ */
+bool cudaCtfRefineDownloadTilt(
+	CudaCtfRefineContext *ctx,
+	int og,
+	Complex *h_xy,
+	RFLOAT *h_w);
+
+bool cudaCtfRefineDownloadAberr(
+	CudaCtfRefineContext *ctx,
+	int og,
+	RFLOAT *h_Axx,
+	RFLOAT *h_Axy,
+	RFLOAT *h_Ayy,
+	RFLOAT *h_bx,
+	RFLOAT *h_by);
+
+bool cudaCtfRefineDownloadMag(
+	CudaCtfRefineContext *ctx,
+	int og,
+	double *h_mag_eqs_5doubles);
+
+#endif // _CUDA_ENABLED
+
+#endif // CUDA_CTF_REFINE_H_

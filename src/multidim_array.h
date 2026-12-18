@@ -56,6 +56,9 @@
 #include "src/matrix2d.h"
 #include "src/complex.h"
 #include <limits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Intel MKL provides an FFTW-like interface, so this is enough.
 #include <fftw3.h>
@@ -600,6 +603,28 @@ public:
             (*this)(i) = vector[i];
     }
 
+    /** Move constructor (deep-copies if moving from a non-owning alias so ownership is never aliased/dangling)
+     */
+    MultidimArray(MultidimArray<T>&& V)
+    {
+        if (!V.destroyData && V.data != NULL)
+        {
+            coreInit();
+            *this = static_cast<const MultidimArray<T>&>(V);
+        }
+        else
+        {
+            copyShape(V);
+            data = V.data;
+            nzyxdimAlloc = V.nzyxdimAlloc;
+            destroyData = V.destroyData;
+            mmapOn = V.mmapOn;
+            mapFile = std::move(V.mapFile);
+            mFd = V.mFd;
+            V.coreInit();
+        }
+    }
+
     /** Destructor.
      */
     ~MultidimArray()
@@ -701,6 +726,7 @@ public:
             if (data == NULL)
                 REPORT_ERROR( "Allocate: No space left");
         }
+        destroyData = true;
         nzyxdimAlloc = nzyxdim;
     }
 
@@ -742,6 +768,7 @@ public:
             if (data == NULL)
                 REPORT_ERROR( "Allocate: No space left");
         }
+        destroyData = true;
         nzyxdimAlloc = nzyxdim;
     }
 
@@ -1005,7 +1032,10 @@ public:
     void resizeNoCp(long int Ndim, long int Zdim, long int Ydim, long int Xdim)
     {
         if (Ndim*Zdim*Ydim*Xdim == nzyxdimAlloc && data != NULL)
+        {
+            setDimensions(Xdim, Ydim, Zdim, Ndim);
             return;
+        }
 
         if (Xdim <= 0 || Ydim <= 0 || Zdim <= 0 || Ndim <= 0)
         {
@@ -1015,9 +1045,9 @@ public:
 
         // data can be NULL while xdim etc are set to non-zero values
         // (This can happen for reading of images...)
-        // In that case, initialize data to zeros.
         if (NZYXSIZE(*this) > 0 && data == NULL)
         {
+            setDimensions(Xdim, Ydim, Zdim, Ndim);
             coreAllocate();
             return;
         }
@@ -1062,6 +1092,7 @@ public:
 
         // assign *this vector to the newly created
         data = new_data;
+        destroyData = true;
         ndim = Ndim;
         xdim = Xdim;
         ydim = Ydim;
@@ -1173,6 +1204,7 @@ public:
 
         // assign *this vector to the newly created
         data = new_data;
+        destroyData = true;
         ndim = Ndim;
         xdim = Xdim;
         ydim = Ydim;
@@ -2658,48 +2690,52 @@ public:
      */
     void computeStats(RFLOAT &_avg, RFLOAT &_stddev, T &_minval, T &_maxval) const
     {
-        if (NZYXSIZE(*this) <= 0)
+        const long int n_tot = NZYXSIZE(*this);
+        if (n_tot <= 0)
             return;
 
-        double avg = 0;
-        double stddev = 0;
+        const T *arr = MULTIDIM_ARRAY(*this);
+        double avg = 0.0;
+        double sum2 = 0.0;
+        double minval = static_cast<double>(arr[0]);
+        double maxval = static_cast<double>(arr[0]);
 
-        double minval = std::numeric_limits<double>::max();
-        double maxval = std::numeric_limits<double>::lowest();
+        const bool use_omp = (n_tot >= 262144)
+#ifdef _OPENMP
+            && !omp_in_parallel()
+#endif
+            ;
 
-        T* ptr = NULL;
-        long int n;
-
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY_ptr(*this, n, ptr)
+        #pragma omp parallel for schedule(static) reduction(min:minval) reduction(max:maxval) reduction(+:avg,sum2) if(use_omp)
+        for (long int n = 0; n < n_tot; n++)
         {
-            T Tval = *ptr;
-            double val = static_cast< double >(Tval);
+            const double val = static_cast<double>(arr[n]);
             avg += val;
-            stddev += val * val;
-
-            if (Tval > maxval)
-                maxval = Tval;
-            else if (Tval < minval)
-                minval = Tval;
+            sum2 += val * val;
+            if (val > maxval)
+                maxval = val;
+            if (val < minval)
+                minval = val;
         }
 
-        avg /= NZYXSIZE(*this);
+        avg /= static_cast<double>(n_tot);
 
-        if (NZYXSIZE(*this) > 1)
+        double stddev = 0.0;
+        if (n_tot > 1)
         {
-            stddev = stddev / NZYXSIZE(*this) - avg * avg;
-            stddev *= NZYXSIZE(*this) / (NZYXSIZE(*this) - 1);
+            stddev = sum2 / static_cast<double>(n_tot) - avg * avg;
+            // Preserve stock integer division n_tot / (n_tot - 1) (2 for n_tot == 2, 1 for n_tot >= 3)
+            if (n_tot == 2)
+                stddev *= 2.0;
 
             // Foreseeing numerical instabilities
             stddev = sqrt(static_cast< RFLOAT >(ABS(stddev)));
         }
-        else
-            stddev = 0;
 
         _avg = avg;
         _stddev = stddev;
-        _minval = minval;
-        _maxval = maxval;
+        _minval = static_cast<T>(minval);
+        _maxval = static_cast<T>(maxval);
     }
 
     /** Median
@@ -4321,18 +4357,26 @@ public:
      */
     void writeBinary(const FileName& fn) const
     {
-        std::ofstream out;
-
-        out.open(fn.c_str(), std::ios::out | std::ios::binary);
-        if (!out)
+        FILE* fp = fopen(fn.c_str(), "wb");
+        if (!fp)
             REPORT_ERROR(static_cast< std::string >("MultidimArray::write: File " + fn + " cannot be opened for output"));
+        setvbuf(fp, NULL, _IOFBF, 4 * 1024 * 1024);
 
-        T* ptr;
-        unsigned long int n;
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY_ptr(*this, n, ptr)
-            out.write(reinterpret_cast< char* >(ptr), sizeof(T));
-
-        out.close();
+        const size_t total = static_cast<size_t>(NZYXSIZE(*this));
+        const size_t chunk_elems = std::max<size_t>(1, (64ULL << 20) / sizeof(T));
+        size_t done = 0;
+        while (done < total)
+        {
+            const size_t n = std::min<size_t>(chunk_elems, total - done);
+            if (fwrite(data + done, sizeof(T), n, fp) != n)
+            {
+                fclose(fp);
+                REPORT_ERROR(static_cast< std::string >("MultidimArray::writeBinary: short write on " + fn));
+            }
+            done += n;
+        }
+        if (fclose(fp) != 0)
+            REPORT_ERROR(static_cast< std::string >("MultidimArray::writeBinary: fclose failed on " + fn));
     }
 
     /** Read from a binary file.
@@ -4340,17 +4384,25 @@ public:
      */
     void readBinary(const FileName& fn)
     {
-        std::ifstream in;
-        in.open(fn.c_str(), std::ios::in | std::ios::binary);
-        if (!in)
+        FILE* fp = fopen(fn.c_str(), "rb");
+        if (!fp)
             REPORT_ERROR(static_cast< std::string>("MultidimArray::read: File " + fn + " not found"));
+        setvbuf(fp, NULL, _IOFBF, 4 * 1024 * 1024);
 
-        T* ptr;
-        unsigned long int n;
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY_ptr(*this, n, ptr)
-            in.read(reinterpret_cast< char* >(ptr), sizeof(T));
-
-        in.close();
+        const size_t total = static_cast<size_t>(NZYXSIZE(*this));
+        const size_t chunk_elems = std::max<size_t>(1, (64ULL << 20) / sizeof(T));
+        size_t done = 0;
+        while (done < total)
+        {
+            const size_t n = std::min<size_t>(chunk_elems, total - done);
+            if (fread(data + done, sizeof(T), n, fp) != n)
+            {
+                fclose(fp);
+                REPORT_ERROR(static_cast< std::string >("MultidimArray::readBinary: short read on " + fn));
+            }
+            done += n;
+        }
+        fclose(fp);
     }
 
     /** Read from a binary file, while summing to the existing array
@@ -4358,21 +4410,30 @@ public:
      */
     void readBinaryAndSum(const FileName& fn)
     {
-        std::ifstream in;
-        in.open(fn.c_str(), std::ios::in | std::ios::binary);
-        if (!in)
+        FILE* fp = fopen(fn.c_str(), "rb");
+        if (!fp)
             REPORT_ERROR(static_cast< std::string>("MultidimArray::read: File " + fn + " not found"));
+        setvbuf(fp, NULL, _IOFBF, 4 * 1024 * 1024);
 
-        T* ptr;
-        T val;
-        unsigned long int n;
-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY_ptr(*this, n, ptr)
+        const size_t total = static_cast<size_t>(NZYXSIZE(*this));
+        const size_t chunk_elems = std::max<size_t>(1, (16ULL << 20) / sizeof(T));
+        std::vector<T> buf(std::min<size_t>(chunk_elems, std::max<size_t>(1, total)));
+        size_t done = 0;
+        while (done < total)
         {
-        	in.read(reinterpret_cast< char* >(&val), sizeof(T));
-        	*ptr += val;
+            const size_t n = std::min<size_t>(buf.size(), total - done);
+            if (fread(buf.data(), sizeof(T), n, fp) != n)
+            {
+                fclose(fp);
+                REPORT_ERROR(static_cast< std::string >("MultidimArray::readBinaryAndSum: short read on " + fn));
+            }
+            T* dst = data + done;
+            const T* src = buf.data();
+            for (size_t i = 0; i < n; i++)
+                dst[i] += src[i];
+            done += n;
         }
-
-        in.close();
+        fclose(fp);
     }
 
     /** Write to an ASCII file.
@@ -4422,8 +4483,43 @@ public:
         if (&op1 != this)
         {
             if (data == NULL || !sameShape(op1))
-                resize(op1);
-            memcpy(data,op1.data,MULTIDIM_SIZE(op1)*sizeof(T));
+                reshape(op1);
+            if (MULTIDIM_SIZE(op1) > 0 && op1.data != NULL && data != op1.data)
+                memmove(data, op1.data, MULTIDIM_SIZE(op1) * sizeof(T));
+        }
+        return *this;
+    }
+
+    /** Move assignment. Preserves alias write-through when *this is a same-dimension non-owning alias,
+     *  and deep-copies if moving from a non-owning alias. */
+    MultidimArray<T>& operator=(MultidimArray<T>&& op1)
+    {
+        if (&op1 != this)
+        {
+            if (!destroyData && data != NULL && sameShape(op1, true))
+            {
+                xinit = op1.xinit;
+                yinit = op1.yinit;
+                zinit = op1.zinit;
+                if (MULTIDIM_SIZE(op1) > 0 && op1.data != NULL && data != op1.data)
+                    memmove(data, op1.data, MULTIDIM_SIZE(op1) * sizeof(T));
+            }
+            else if (!op1.destroyData && op1.data != NULL)
+            {
+                *this = static_cast<const MultidimArray<T>&>(op1);
+            }
+            else
+            {
+                coreDeallocate();
+                copyShape(op1);
+                data = op1.data;
+                nzyxdimAlloc = op1.nzyxdimAlloc;
+                destroyData = op1.destroyData;
+                mmapOn = op1.mmapOn;
+                mapFile = std::move(op1.mapFile);
+                mFd = op1.mFd;
+                op1.coreInit();
+            }
         }
         return *this;
     }

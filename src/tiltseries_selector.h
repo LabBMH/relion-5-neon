@@ -25,11 +25,13 @@
 #define Complex tmpComplex
 #include <FL/Fl.H>
 #include <FL/Fl_Window.H>
+#include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Scroll.H>
 #include <FL/Fl_Menu_Bar.H>
 #include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Box.H>
+#include "src/gui_neon_theme.h"
 #undef Complex
 
 #include <vector>
@@ -48,7 +50,7 @@
 #define TSS_TOTAL_WIDTH 443
 #define TSS_TOTAL_HEIGHT 800
 
-class TiltSeriesSelectorGuiWindow : public Fl_Window
+class TiltSeriesSelectorGuiWindow : public Fl_Double_Window
 {
 public:
     TomogramSet tomogram_set;

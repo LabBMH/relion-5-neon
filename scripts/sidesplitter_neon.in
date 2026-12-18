@@ -1,0 +1,647 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
+#
+# RELION-5 Neon: Deadlock-free, /dev/shm-staged SideSplitter V1.2 external
+# reconstruction wrapper (configured to bin/relion_sidesplitter_neon).
+#
+# Usage:
+#   export RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE=/path/to/relion_sidesplitter_neon
+#   relion_refine_mpi ... --external_reconstruct
+#
+# Optional environment overrides:
+#   SIDESPLITTER=/path/to/sidesplitter_neon   Override sidesplitter binary
+#   SIDESPLITTER_MASK=/path/to/mask.mrc       Override solvent mask
+#   SIDESPLITTER_THREADS=<N>                  Override CPU/FFTW thread count
+#   SIDESPLITTER_GPU=<id | id1:id2 | none>    Opt-in GPU device(s) (e.g. 0 or 0:1)
+#   SIDESPLITTER_EXTRA_ARGS="..."             Extra flags for sidesplitter_neon (default: --rotfl)
+#   SIDESPLITTER_SKIP_FSC_ADJUST=1            Disable SideSplitter FSC inflation
+#   SIDESPLITTER_DEBUG=1                      Enable verbose coordination logs
+#
+# Fixes all 4 upstream sidesplitter_wrapper.sh bugs:
+#   1. Clamps rlnGoldStandardFsc to [0.0, 1.0] before sqrt(2*(f + f*f)) (zero -nan).
+#   2. Works on pure CLI relion_refine_mpi runs without job.star
+#      (SIDESPLITTER_{MASK,THREADS,GPU} -> *_optimiser.star -> job.star -> nproc).
+#   3. Eliminates sleep 60 and all 3 deadlock bugs using unique per-iteration atomic
+#      sentinel files (ready_half1, ready_half2, done, error), PID-liveness checks,
+#      0.05 s polling, error propagation, and trap cleanup.
+#   4. Stages temporary half-maps in /dev/shm when free >= max(4*map_size, 2 GiB),
+#      falling back to ${TMPDIR:-/tmp}, and atomically installs filtered half-maps.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+set -euo pipefail
+# Enforce C numeric locale so awk/printf always parse and emit dot-decimal floats
+# (prevents comma-decimal corruption of STAR FSC tables on sv_SE/de_DE/fr_FR hosts).
+export LC_ALL=C
+
+debug="${SIDESPLITTER_DEBUG:-0}"
+log_dbg() {
+    if [[ "$debug" == "1" || "$debug" == "true" ]]; then
+        echo "[sidesplitter_neon pid=$$ $(date '+%H:%M:%S')] $*" >&2
+    fi
+}
+
+if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+    cat <<'EOF'
+Usage: relion_sidesplitter_neon <path/to/external_reconstruct.star>
+
+RELION 5 RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE wrapper for SideSplitter Neon.
+Environment variables:
+  SIDESPLITTER               Path to sidesplitter_neon binary
+  SIDESPLITTER_MASK          Solvent mask path (overrides optimiser.star / job.star)
+  SIDESPLITTER_THREADS       Thread count for external_reconstruct & sidesplitter_neon
+  SIDESPLITTER_GPU           Opt-in CUDA device ID (e.g. 0, 0:1, auto, or none)
+  SIDESPLITTER_EXTRA_ARGS    Extra flags passed to sidesplitter_neon (default: --rotfl)
+  SIDESPLITTER_SKIP_FSC_ADJUST=1  Skip writing adjusted FSC STAR file
+  SIDESPLITTER_DEBUG=1       Verbose coordination logging to stderr
+EOF
+    [[ $# -ge 1 ]] && exit 0 || exit 1
+fi
+
+star_file="$1"
+if [[ ! -f "$star_file" ]]; then
+    echo "ERROR: External reconstruct STAR file not found: $star_file" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Locate binaries relative to this script / CMake configure path / PATH
+# ---------------------------------------------------------------------------
+script_path="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    script_path="$(readlink -f "$script_path" 2>/dev/null || echo "$script_path")"
+fi
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+
+ext_recon_bin="${RELION_EXTERNAL_RECONSTRUCT_BIN:-}"
+if [[ -z "$ext_recon_bin" || ! -x "$ext_recon_bin" ]]; then
+    if [[ -x "${script_dir}/relion_external_reconstruct" ]]; then
+        ext_recon_bin="${script_dir}/relion_external_reconstruct"
+    else
+        ext_recon_bin="$(command -v relion_external_reconstruct || true)"
+    fi
+fi
+if [[ -z "$ext_recon_bin" || ! -x "$ext_recon_bin" ]]; then
+    echo "ERROR: Could not locate executable relion_external_reconstruct." >&2
+    exit 1
+fi
+
+img_handler_bin="${script_dir}/relion_image_handler"
+if [[ ! -x "$img_handler_bin" ]]; then
+    img_handler_bin="$(command -v relion_image_handler || true)"
+fi
+
+configured_ss_dir="@SIDESPLITTER_BIN_DIR@"
+if [[ "$configured_ss_dir" == *"@"* ]]; then
+    configured_ss_dir=""
+fi
+
+sidesplitter_bin="${SIDESPLITTER:-}"
+if [[ -z "$sidesplitter_bin" || ! -x "$sidesplitter_bin" ]]; then
+    for cand in \
+        "${script_dir}/sidesplitter_neon" \
+        "${configured_ss_dir:+${configured_ss_dir}/sidesplitter_neon}" \
+        "${script_dir}/../../sidesplitter-neon/bin/sidesplitter_neon" \
+        "${script_dir}/../../../sidesplitter-neon/bin/sidesplitter_neon" \
+        "$(command -v sidesplitter_neon 2>/dev/null || true)" \
+        "$(command -v sidesplitter 2>/dev/null || true)"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            sidesplitter_bin="$cand"
+            break
+        fi
+    done
+fi
+if [[ -z "$sidesplitter_bin" || ! -x "$sidesplitter_bin" ]]; then
+    echo "ERROR: Could not locate sidesplitter_neon (or sidesplitter). Set SIDESPLITTER=/path/to/sidesplitter_neon." >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Parse input STAR file metadata & detect half-set vs single combined run
+# ---------------------------------------------------------------------------
+star_dir="$(cd "$(dirname -- "$star_file")" && pwd)"
+base_name="$(basename -- "$star_file" ".star")"
+base_path="${star_dir}/${base_name}"
+job_star="${star_dir}/job.star"
+
+# Helper: extract value for a single-key STAR label from a list table
+star_get_key() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    awk -v k="$key" '$1 == k { gsub(/^"|"$/, "", $2); print $2; exit }' "$file" 2>/dev/null || true
+}
+
+result_mrc="$(star_get_key "$star_file" "_rlnExtReconsResult")"
+if [[ -z "$result_mrc" ]]; then
+    result_mrc="${base_path}.mrc"
+elif [[ "$result_mrc" != /* ]]; then
+    result_mrc="$(pwd)/${result_mrc}"
+fi
+
+out_star="$(star_get_key "$star_file" "_rlnExtReconsResultStarfile")"
+ori_size="$(star_get_key "$star_file" "_rlnOriginalImageSize")"
+
+body_id=""
+if [[ "$base_name" =~ _body([0-9]+)_external_reconstruct ]]; then
+    body_id="${BASH_REMATCH[1]}"
+fi
+
+half_id=""
+if [[ "$base_name" =~ (^|_)half1(_|$) ]]; then
+    half_id="1"
+elif [[ "$base_name" =~ (^|_)half2(_|$) ]]; then
+    half_id="2"
+fi
+
+# Locate newest matching *_optimiser.star in star_dir (supports pure CLI runs without job.star)
+opt_star=""
+run_prefix="${base_name%%_it[0-9]*}"
+run_prefix="${run_prefix%%_half[12]*}"
+run_prefix="${run_prefix%%_class[0-9]*}"
+run_prefix="${run_prefix%%_body[0-9]*}"
+shopt -s nullglob
+opt_candidates=( "${star_dir}/${run_prefix}"*_optimiser.star )
+if [[ ${#opt_candidates[@]} -eq 0 ]]; then
+    opt_candidates=( "${star_dir}/"*_optimiser.star )
+fi
+shopt -u nullglob
+if [[ ${#opt_candidates[@]} -gt 0 ]]; then
+    opt_star="${opt_candidates[$(( ${#opt_candidates[@]} - 1 ))]}"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Resolve threads, GPU device(s), and solvent mask
+#    Priority: SIDESPLITTER_{MASK,THREADS,GPU} -> *_optimiser.star -> job.star -> nproc
+# ---------------------------------------------------------------------------
+avail_cpus="$(nproc 2>/dev/null || echo 1)"
+[[ "$avail_cpus" =~ ^[0-9]+$ && "$avail_cpus" -ge 1 ]] || avail_cpus=1
+
+ss_threads=""
+recon_threads=""
+if [[ -n "${SIDESPLITTER_THREADS:-}" && "${SIDESPLITTER_THREADS}" =~ ^[0-9]+$ && "${SIDESPLITTER_THREADS}" -ge 1 ]]; then
+    ss_threads="${SIDESPLITTER_THREADS}"
+    recon_threads="${SIDESPLITTER_THREADS}"
+elif [[ -f "$job_star" ]]; then
+    job_thr="$(star_get_key "$job_star" "nr_threads")"
+    if [[ "$job_thr" =~ ^[0-9]+$ && "$job_thr" -ge 1 ]]; then
+        recon_threads="$job_thr"
+        ss_threads=$(( job_thr * 2 ))
+        (( ss_threads > avail_cpus )) && ss_threads="$avail_cpus"
+    fi
+fi
+if [[ -z "$ss_threads" ]]; then
+    if [[ -n "${OMP_NUM_THREADS:-}" && "${OMP_NUM_THREADS}" =~ ^[0-9]+$ && "${OMP_NUM_THREADS}" -ge 1 ]]; then
+        ss_threads="${OMP_NUM_THREADS}"
+        recon_threads="${OMP_NUM_THREADS}"
+    else
+        ss_threads="$avail_cpus"
+        if [[ -n "$half_id" ]]; then
+            recon_threads=$(( avail_cpus / 2 ))
+            (( recon_threads < 1 )) && recon_threads=1
+        else
+            recon_threads="$avail_cpus"
+        fi
+    fi
+fi
+
+# Resolve opt-in GPU ID(s) — NEVER silently hijacks a GPU on CPU-only runs!
+gpu_spec=""
+if [[ "${SIDESPLITTER_GPU+x}" == "x" ]]; then
+    gpu_spec="${SIDESPLITTER_GPU}"
+elif [[ -f "$job_star" ]]; then
+    use_gpu_job="$(star_get_key "$job_star" "use_gpu")"
+    if [[ "${use_gpu_job,,}" == "yes" || "$use_gpu_job" == "1" || "${use_gpu_job,,}" == "true" ]]; then
+        gpu_spec="$(star_get_key "$job_star" "gpu_ids")"
+        [[ -z "$gpu_spec" ]] && gpu_spec="0"
+    fi
+fi
+
+recon_gpu_id=""
+ss_gpu_id=""
+case "${gpu_spec,,}" in
+    ""|"none"|"off"|"cpu"|"-1"|"no"|"false")
+        recon_gpu_id=""
+        ss_gpu_id=""
+        ;;
+    "auto"|"default"|"yes"|"true")
+        recon_gpu_id="0"
+        ss_gpu_id="0"
+        ;;
+    *)
+        # Parse colon/comma-separated device IDs: e.g. "0" or "0:1" or "0,0:1,1"
+        IFS=':' read -r -a gpu_ranks <<< "$gpu_spec"
+        first_gpu="${gpu_ranks[0]%%,*}"
+        first_gpu="${first_gpu// /}"
+        [[ "$first_gpu" =~ ^[0-9]+$ ]] || first_gpu="0"
+        ss_gpu_id="$first_gpu"
+        if [[ "$half_id" == "2" && ${#gpu_ranks[@]} -ge 2 ]]; then
+            second_gpu="${gpu_ranks[1]%%,*}"
+            second_gpu="${second_gpu// /}"
+            [[ "$second_gpu" =~ ^[0-9]+$ ]] || second_gpu="$first_gpu"
+            recon_gpu_id="$second_gpu"
+        else
+            recon_gpu_id="$first_gpu"
+        fi
+        ;;
+esac
+
+recon_gpu_args=()
+if [[ -n "$recon_gpu_id" ]]; then
+    recon_gpu_args=(--gpu "$recon_gpu_id")
+fi
+
+# Resolve solvent / body mask
+mask=""
+if [[ -n "${SIDESPLITTER_MASK:-}" && "${SIDESPLITTER_MASK}" != "None" ]]; then
+    mask="${SIDESPLITTER_MASK}"
+elif [[ -n "$body_id" ]]; then
+    fnbody=""
+    if [[ -n "$opt_star" ]]; then
+        fnbody="$(star_get_key "$opt_star" "_rlnBodyStarFile")"
+        [[ "$fnbody" == "None" ]] && fnbody=""
+    fi
+    if [[ -z "$fnbody" && -f "$job_star" ]]; then
+        fnbody="$(star_get_key "$job_star" "fn_bodies")"
+        [[ "$fnbody" == "None" ]] && fnbody=""
+    fi
+    if [[ -n "$fnbody" && -f "$fnbody" ]]; then
+        # Extract the (body_id)-th _rlnBodyMaskName row directly with awk
+        origmask="$(awk -v row="$body_id" '
+            /^_rlnBodyMaskName/ {
+                col = $2; sub(/^#/, "", col); col += 0; next
+            }
+            col > 0 && NF >= col && $1 !~ /^_/ && $1 !~ /^data_/ && $1 !~ /^loop_/ && $1 !~ /^#/ {
+                cnt++
+                if (cnt == row) { print $col; exit }
+            }
+        ' "$fnbody" 2>/dev/null || true)"
+        if [[ -n "$origmask" && -f "$origmask" && -n "$img_handler_bin" && -x "$img_handler_bin" ]]; then
+            centered_mask="${star_dir}/centered_mask_body${body_id}.mrc"
+            if [[ ! -f "$centered_mask" ]]; then
+                com_args="$("$img_handler_bin" --i "$origmask" --com 2>/dev/null | awk '{print "--shift_x", (-$10), "--shift_y", (-$12), "--shift_z", (-$14)}' || true)"
+                if [[ -n "$com_args" ]]; then
+                    tmp_mask="${centered_mask}.tmp.$$"
+                    # shellcheck disable=SC2086
+                    if "$img_handler_bin" --i "$origmask" --o "$tmp_mask" $com_args >/dev/null 2>&1; then
+                        mv -f -- "$tmp_mask" "$centered_mask" 2>/dev/null || rm -f -- "$tmp_mask"
+                    else
+                        rm -f -- "$tmp_mask"
+                    fi
+                fi
+            fi
+            [[ -f "$centered_mask" ]] && mask="$centered_mask"
+        fi
+    fi
+else
+    if [[ -n "$opt_star" ]]; then
+        cand_mask="$(star_get_key "$opt_star" "_rlnSolventMaskName")"
+        if [[ -n "$cand_mask" && "$cand_mask" != "None" ]]; then
+            mask="$cand_mask"
+        fi
+    fi
+    if [[ -z "$mask" && -f "$job_star" ]]; then
+        cand_mask="$(star_get_key "$job_star" "fn_mask")"
+        if [[ -n "$cand_mask" && "$cand_mask" != "None" ]]; then
+            mask="$cand_mask"
+        fi
+    fi
+fi
+
+if [[ -n "$mask" && ! -f "$mask" ]]; then
+    if [[ -f "${star_dir}/${mask}" ]]; then
+        mask="${star_dir}/${mask}"
+    else
+        echo "WARNING: Resolved mask '$mask' does not exist; proceeding without explicit mask." >&2
+        mask=""
+    fi
+fi
+
+log_dbg "star=$star_file half=$half_id recon_thr=$recon_threads ss_thr=$ss_threads recon_gpu=$recon_gpu_id ss_gpu=$ss_gpu_id mask=${mask:-<none>} ss_bin=$sidesplitter_bin"
+
+# ---------------------------------------------------------------------------
+# 4. Single combined reconstruction (final convergence iteration, no _half1/2)
+# ---------------------------------------------------------------------------
+if [[ -z "$half_id" ]]; then
+    log_dbg "Single combined reconstruction -> running relion_external_reconstruct directly."
+    "$ext_recon_bin" "$star_file" --j "$recon_threads" "${recon_gpu_args[@]}" \
+        > "${base_path}.out" 2> "${base_path}.err"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Half-set coordination setup (unique per-iteration atomic sentinel dir)
+# ---------------------------------------------------------------------------
+pair_name="${base_name/_half[12]_/_}"
+pair_name="${pair_name/_half[12]/}"
+pair_key="${pair_name%_external_reconstruct}"
+sidesplitter_log="${star_dir}/${pair_key}_sidesplitter.out"
+
+sync_dir="${star_dir}/.sidesplitter_sync_${pair_key}"
+local_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo localhost)"
+peer_half=$(( 3 - half_id ))
+
+# Clean up genuinely stale sync_dir left behind if a prior crashed run was SIGKILL'd
+if [[ -d "$sync_dir" ]]; then
+    is_stale=1
+    now_epoch="$(date +%s)"
+    dir_mtime="$(stat -c %Y "$sync_dir" 2>/dev/null || echo "$now_epoch")"
+    if (( now_epoch - dir_mtime < 15 )); then
+        is_stale=0
+    else
+        for pf in "${sync_dir}/pid_half1" "${sync_dir}/pid_half2"; do
+            if [[ -f "$pf" ]]; then
+                read -r p_pid p_host < "$pf" || true
+                if [[ -n "${p_pid:-}" && "${p_host:-}" == "$local_host" ]] && kill -0 "$p_pid" 2>/dev/null; then
+                    is_stale=0
+                    break
+                fi
+            fi
+        done
+    fi
+    if [[ "$is_stale" -eq 1 ]]; then
+        log_dbg "Atomically removing stale sync directory from prior crashed run: $sync_dir"
+        stale_tmp="${sync_dir}.stale.$$"
+        if mv -- "$sync_dir" "$stale_tmp" 2>/dev/null; then
+            rm -rf -- "$stale_tmp" 2>/dev/null || true
+        fi
+    fi
+fi
+
+mkdir -p -- "$sync_dir"
+
+# Register our PID and host atomically
+printf '%s %s\n' "$$" "$local_host" > "${sync_dir}/pid_half${half_id}.$$"
+mv -f -- "${sync_dir}/pid_half${half_id}.$$" "${sync_dir}/pid_half${half_id}"
+
+# Compute required staging space: max(4 * map_size, 2 GiB)
+if [[ "$ori_size" =~ ^[0-9]+$ && "$ori_size" -gt 0 ]]; then
+    map_bytes=$(( 1024 + 4 * ori_size * ori_size * ori_size ))
+else
+    map_bytes=536871936
+fi
+needed_bytes=$(( 4 * map_bytes ))
+min_shm_bytes=2147483648
+(( needed_bytes < min_shm_bytes )) && needed_bytes="$min_shm_bytes"
+
+# Deterministic hash so concurrent jobs never collide in /dev/shm or /tmp
+if command -v sha256sum >/dev/null 2>&1; then
+    job_hash="$(printf '%s/%s' "$star_dir" "$pair_key" | sha256sum | awk '{print substr($1,1,16)}')"
+else
+    job_hash="$(printf '%s/%s' "$star_dir" "$pair_key" | cksum | awk '{print $1}')"
+fi
+
+# Elect staging directory deterministically via Half 1 (which runs sidesplitter_neon).
+# On multi-node MPI, Half 2 sees stage_host != local_host and falls back cleanly to shared_stage,
+# while Half 1 reads Half 2's published ready_half2 path directly from shared_stage (zero /dev/shm mismatch!).
+stage_dir=""
+stage_host=""
+if [[ "$half_id" -eq 1 ]]; then
+    shm_free=0
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+        shm_free="$(df -PB1 /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+        [[ "$shm_free" =~ ^[0-9]+$ ]] || shm_free=0
+    fi
+    if (( shm_free >= needed_bytes )); then
+        stage_dir="/dev/shm/sidesplitter_neon_${UID}_${job_hash}"
+    else
+        stage_dir="${TMPDIR:-/tmp}/sidesplitter_neon_${UID}_${job_hash}"
+    fi
+    mkdir -p -- "$stage_dir"
+    stage_host="$local_host"
+    printf '%s\n%s\n' "$stage_dir" "$stage_host" > "${sync_dir}/stage_path.$$"
+    mv -f -- "${sync_dir}/stage_path.$$" "${sync_dir}/stage_path"
+    log_dbg "Half 1 selected stage_dir=$stage_dir (shm_free=$shm_free needed=$needed_bytes)"
+else
+    # Half 2 waits briefly (up to 3s) for Half 1 to publish stage_path; if Half 1 is on
+    # another host or hasn't published yet, Half 2 safely stages into shared_stage on the job filesystem.
+    for _ in $(seq 1 60); do
+        if [[ -f "${sync_dir}/error" ]]; then
+            echo "ERROR: Peer half failed during staging: $(cat "${sync_dir}/error" 2>/dev/null || true)" >&2
+            rm -rf -- "$sync_dir" 2>/dev/null || true
+            exit 1
+        fi
+        if [[ -f "${sync_dir}/stage_path" ]]; then
+            { read -r stage_dir; read -r stage_host; } < "${sync_dir}/stage_path" || true
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ -z "$stage_dir" || ( -n "$stage_host" && "$stage_host" != "$local_host" ) ]]; then
+        stage_dir="${sync_dir}/shared_stage"
+        mkdir -p -- "$stage_dir"
+    fi
+    log_dbg "Half 2 using stage_dir=$stage_dir"
+fi
+
+# Helper: check whether peer process died unexpectedly on this host (defined before trap)
+peer_is_dead() {
+    local pf="${sync_dir}/pid_half${peer_half}"
+    if [[ -f "$pf" ]]; then
+        local p_pid="" p_host=""
+        read -r p_pid p_host < "$pf" || true
+        if [[ -n "$p_pid" && "$p_host" == "$local_host" ]]; then
+            if ! kill -0 "$p_pid" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+# Cleanup / error propagation trap
+completed_ok=0
+cleanup_on_exit() {
+    local rc=$?
+    if [[ "$completed_ok" -eq 0 ]]; then
+        local peer_reported_err=0
+        [[ -f "${sync_dir}/error" ]] && peer_reported_err=1
+        if [[ -d "$sync_dir" && "$peer_reported_err" -eq 0 ]]; then
+            printf 'half%s failed (pid=%s rc=%s)\n' "$half_id" "$$" "$rc" > "${sync_dir}/error.$$" 2>/dev/null || true
+            mv -f -- "${sync_dir}/error.$$" "${sync_dir}/error" 2>/dev/null || true
+        fi
+        if [[ -n "${staged_orig:-}" && -f "${staged_orig:-}" ]]; then
+            rm -f -- "$staged_orig" 2>/dev/null || true
+        fi
+        if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
+            if [[ -f "${sync_dir}/ready_half${peer_half}" ]] || peer_is_dead; then
+                rm -rf -- "$stage_dir" 2>/dev/null || true
+            fi
+        fi
+        if [[ "$peer_reported_err" -eq 1 ]] && peer_is_dead; then
+            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Helper: atomic cross-filesystem install (copy to same-dir temp, then rename)
+atomic_install_mrc() {
+    local src="$1" dst="$2"
+    local dst_dir dst_tmp
+    dst_dir="$(dirname -- "$dst")"
+    dst_tmp="${dst_dir}/.$(basename -- "$dst").tmp.$$"
+    cp -f -- "$src" "$dst_tmp"
+    mv -f -- "$dst_tmp" "$dst"
+}
+
+# ---------------------------------------------------------------------------
+# 6. Run multi-threaded / opt-in GPU relion_external_reconstruct into stage_dir
+# ---------------------------------------------------------------------------
+staged_orig="${stage_dir}/half${half_id}_orig.mrc"
+log_dbg "Running $ext_recon_bin -> $staged_orig"
+"$ext_recon_bin" "$star_file" --j "$recon_threads" "${recon_gpu_args[@]}" --o "$staged_orig" \
+    > "${base_path}.out" 2> "${base_path}.err"
+
+# ---------------------------------------------------------------------------
+# 7. Write adjusted FSC STAR file with strict [0.0, 1.0] clamping (zero -nan!)
+# ---------------------------------------------------------------------------
+if [[ "${SIDESPLITTER_SKIP_FSC_ADJUST:-0}" != "1" && -n "$out_star" ]]; then
+    out_star_tmp="${out_star}.tmp.$$"
+    {
+        printf 'data_\n\nloop_\n_rlnSpectralIndex #1\n_rlnGoldStandardFsc #2\n_rlnFourierShellCorrelation #3\n'
+        awk '
+            BEGIN { in_tbl = 0; idx_col = 0; fsc_col = 0 }
+            /^data_external_reconstruct_tau2([[:space:]]|$)/ { in_tbl = 1; next }
+            in_tbl && /^data_/ { exit }
+            in_tbl && /^_rlnSpectralIndex/ {
+                c = $2; sub(/^#/, "", c); idx_col = c + 0; next
+            }
+            in_tbl && /^_rlnGoldStandardFsc/ {
+                c = $2; sub(/^#/, "", c); fsc_col = c + 0; next
+            }
+            in_tbl && idx_col > 0 && fsc_col > 0 && NF >= idx_col && NF >= fsc_col && $(idx_col) ~ /^[0-9]+$/ {
+                raw = $(fsc_col) + 0.0
+                f = raw
+                if (f < 0.0) f = 0.0
+                if (f > 1.0) f = 1.0
+                fsc_ss = (sqrt(2.0 * (f + f * f)) + f) / (2.0 + f)
+                printf "%d %.6f %.6f\n", $(idx_col) + 0, raw, fsc_ss
+            }
+        ' "$star_file"
+    } > "$out_star_tmp"
+    mv -f -- "$out_star_tmp" "$out_star"
+    log_dbg "Wrote clamped adjusted FSC curve to $out_star"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Signal readiness atomically (encoding PID, result_mrc, and staged_orig)
+# ---------------------------------------------------------------------------
+printf '%s\n%s\n%s\n' "$$" "$result_mrc" "$staged_orig" > "${sync_dir}/ready_half${half_id}.$$"
+mv -f -- "${sync_dir}/ready_half${half_id}.$$" "${sync_dir}/ready_half${half_id}"
+log_dbg "Published ready_half${half_id}"
+
+# ---------------------------------------------------------------------------
+# 9. Barrier + SideSplitter execution (Half 1 runs SideSplitter; Half 2 waits)
+# ---------------------------------------------------------------------------
+if [[ "$half_id" == "1" ]]; then
+    # Wait for half2 readiness with 0.05 s polling, error check, and PID-liveness check
+    while [[ ! -f "${sync_dir}/ready_half2" ]]; do
+        if [[ -f "${sync_dir}/error" ]]; then
+            echo "ERROR: Half 2 failed: $(cat "${sync_dir}/error" 2>/dev/null || true)" >&2
+            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            completed_ok=1
+            exit 1
+        fi
+        if peer_is_dead && [[ ! -f "${sync_dir}/ready_half2" ]]; then
+            echo "ERROR: Half 2 process exited unexpectedly before signalling ready_half2." >&2
+            printf 'half2 died unexpectedly\n' > "${sync_dir}/error.$$" 2>/dev/null || true
+            mv -f -- "${sync_dir}/error.$$" "${sync_dir}/error" 2>/dev/null || true
+            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            completed_ok=1
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    half2_result_mrc=""
+    half2_orig=""
+    { read -r _half2_pid; read -r half2_result_mrc; read -r half2_orig; } < "${sync_dir}/ready_half2" || true
+    if [[ -z "$half2_result_mrc" ]]; then
+        echo "ERROR: Failed to read half2 target MRC path from ${sync_dir}/ready_half2" >&2
+        exit 1
+    fi
+    [[ -n "$half2_orig" ]] || half2_orig="${stage_dir}/half2_orig.mrc"
+    half1_orig="${staged_orig}"
+
+    ss_cmd=( "$sidesplitter_bin" --v1 "$half1_orig" --v2 "$half2_orig" )
+    if [[ -n "${SIDESPLITTER_EXTRA_ARGS:-}" ]]; then
+        # shellcheck disable=SC2206
+        extra_arr=( ${SIDESPLITTER_EXTRA_ARGS} )
+        ss_cmd+=( "${extra_arr[@]}" )
+    else
+        ss_cmd+=( --rotfl )
+    fi
+    if [[ -n "$mask" ]]; then
+        ss_cmd+=( --mask "$mask" )
+    else
+        echo "WARNING: No solvent mask found; running SideSplitter with default spherical mask." >&2
+    fi
+
+    # Detect Neon CLI flags (--j, --gpu) before passing them (keeps stock binary fallback safe)
+    ss_is_neon=0
+    if [[ "$(basename -- "$sidesplitter_bin")" == *neon* ]]; then
+        ss_is_neon=1
+    elif "$sidesplitter_bin" --help 2>&1 | grep -q -- '--gpu'; then
+        ss_is_neon=1
+    fi
+    if [[ "$ss_is_neon" -eq 1 ]]; then
+        ss_cmd+=( --j "$ss_threads" )
+        if [[ -n "$ss_gpu_id" ]]; then
+            ss_cmd+=( --gpu "$ss_gpu_id" )
+        fi
+    fi
+
+    log_dbg "Running SideSplitter: OMP_NUM_THREADS=$ss_threads ${ss_cmd[*]}"
+    OMP_NUM_THREADS="$ss_threads" "${ss_cmd[@]}" > "$sidesplitter_log" 2>&1
+
+    half1_filtered="${half1_orig%.mrc}_sidesplitter.mrc"
+    half2_filtered="${half2_orig%.mrc}_sidesplitter.mrc"
+    if [[ ! -f "$half1_filtered" || ! -f "$half2_filtered" ]]; then
+        echo "ERROR: Expected SideSplitter outputs missing ($half1_filtered / $half2_filtered). See $sidesplitter_log" >&2
+        exit 1
+    fi
+
+    # Atomically install filtered half-maps back to RELION target paths
+    atomic_install_mrc "$half1_filtered" "$result_mrc"
+    atomic_install_mrc "$half2_filtered" "$half2_result_mrc"
+    log_dbg "Atomically installed $result_mrc and $half2_result_mrc"
+
+    # Free /dev/shm staging immediately before releasing half2
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+
+    # Atomically signal completion to half2 (half2 removes sync_dir upon observing done)
+    printf 'ok\n' > "${sync_dir}/done.$$"
+    mv -f -- "${sync_dir}/done.$$" "${sync_dir}/done"
+    completed_ok=1
+    log_dbg "Half 1 complete."
+    exit 0
+else
+    # Half 2 waits for done or error with 0.05 s polling and PID-liveness check (ZERO sleep 60!)
+    while [[ ! -f "${sync_dir}/done" ]]; do
+        if [[ -f "${sync_dir}/error" ]]; then
+            echo "ERROR: Half 1 / SideSplitter failed: $(cat "${sync_dir}/error" 2>/dev/null || true)" >&2
+            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            completed_ok=1
+            exit 1
+        fi
+        if peer_is_dead && [[ ! -f "${sync_dir}/done" ]]; then
+            echo "ERROR: Half 1 process exited unexpectedly before signalling done." >&2
+            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            completed_ok=1
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    # Clean up per-iteration sync_dir now that both halves are done
+    rm -rf -- "$sync_dir" 2>/dev/null || true
+    completed_ok=1
+    log_dbg "Half 2 complete."
+    exit 0
+fi

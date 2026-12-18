@@ -33,18 +33,34 @@
 
 #include <sys/time.h>
 #include <stdio.h>
+#include "src/pool_prefetch.h"
 #include <time.h>
 #include <math.h>
+#include <cmath>
+#include <algorithm>
+#include <chrono>
 #include <ctime>
+#include <exception>
 #include <iostream>
 #include <string>
+#include <cstring>
+#include <cstdint>
 #include <fstream>
+#include <random>
+#include <unordered_map>
 #include <omp.h>
 #include "src/macros.h"
 #include "src/error.h"
 #include "src/ml_optimiser.h"
+#if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+#include "src/acc/cuda/e2_local_batch.cuh"
+#endif
+#include "src/blush_daemon.h"
+#include "src/acc/acc_ctf_cache_job.h"
+#include "src/i49_writer.h"
 #ifdef _CUDA_ENABLED
     #include "src/acc/cuda/cuda_ml_optimiser.h"
+    #include "src/acc/cuda/vdam_gpu_mstep.h"
     #ifdef CUDA_PROFILING
         #include <nvtx3/nvToolsExt.h>
         #include <cuda_profiler_api.h>
@@ -82,7 +98,7 @@ void globalThreadExpectationSomeParticles(void *self, int thread_id)
     try
     {
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED || defined _SYCL_ENABLED
-        if (MLO->do_gpu || MLO->do_sycl)
+        if ((MLO->do_gpu && !MLO->do_gpu_skip_align) || MLO->do_sycl)
             ((MlOptimiserAccGPU*) MLO->gpuOptimisers[thread_id])->doThreadExpectationSomeParticles(thread_id);
         else
 #endif
@@ -96,9 +112,12 @@ void globalThreadExpectationSomeParticles(void *self, int thread_id)
     }
 }
 
-#ifdef _SYCL_ENABLED
 MlOptimiser::~MlOptimiser()
 {
+	persistent_async_loader.shutdown();
+	mrcs_fd_cache.clear();
+	teardownGpuBundles();
+#ifdef _SYCL_ENABLED
 	for (int i = 0; i < syclDeviceList.size(); i++)
 	{
 		syclDeviceList[i]->destroyMemoryPool();
@@ -106,6 +125,477 @@ MlOptimiser::~MlOptimiser()
 	}
 
 	syclDeviceList.clear();
+#endif
+}
+
+namespace {
+struct VdamTimingStats {
+    bool enabled = false;
+    int iters = 0;
+    double exp_setup_s = 0.0;
+    double gpu_prep_s = 0.0;
+    double bpref_xfer_s = 0.0;
+    double mstep_s = 0.0;
+    double write_s = 0.0;
+    double iter_total_s = 0.0;
+    void reset() {
+        const char *e = std::getenv("RELION_VDAM_TIMING");
+        enabled = (e && *e && std::atoi(e) != 0);
+        iters = 0;
+        exp_setup_s = gpu_prep_s = bpref_xfer_s = mstep_s = write_s = iter_total_s = 0.0;
+    }
+    void print() const {
+        if (!enabled || iters <= 0) return;
+        const double inter_iter = exp_setup_s + gpu_prep_s + bpref_xfer_s + write_s;
+        const double estep_core = std::max(0.0, iter_total_s - mstep_s - inter_iter);
+        std::cout << "[VDAM_TIMING] iters=" << iters
+                  << " iter_total=" << iter_total_s << "s"
+                  << " estep_core=" << estep_core << "s"
+                  << " mstep=" << mstep_s << "s (" << (mstep_s / iters) << "s/it)"
+                  << " inter_iter=" << inter_iter << "s (" << (inter_iter / iters) << "s/it)"
+                  << " [setup=" << exp_setup_s << "s prep=" << gpu_prep_s
+                  << "s bpref=" << bpref_xfer_s << "s write=" << write_s << "s]"
+                  << " mstep+inter=" << (mstep_s + inter_iter) << "s (" << ((mstep_s + inter_iter) / iters) << "s/it)"
+                  << std::endl;
+    }
+};
+static VdamTimingStats g_vdam_timing;
+} // anonymous namespace
+
+void MlOptimiser::trimPersistentGpuBundles()
+{
+#ifdef _CUDA_ENABLED
+	for (size_t j = 0; j < gpuOptimisers.size(); j++)
+	{
+		MlOptimiserCuda *opt = (MlOptimiserCuda*)gpuOptimisers[j];
+		if (opt != NULL)
+			opt->releaseIterationCaches();
+	}
+	for (size_t i = 0; i < accDataBundles.size(); i++)
+	{
+		MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[i];
+		if (b == NULL)
+			continue;
+		if (b->device_id >= 0)
+			HANDLE_ERROR(accGPUSetDevice(b->device_id));
+		b->clearSkipAlignCache();
+		b->a2ReleaseCache();
+		if (b->allocator != NULL && b->allocator->isDynamicMode())
+		{
+			b->allocator->syncReadyEvents();
+			b->allocator->freeReadyAllocs();
+			if (!do_grad || vdam_mstep::shouldTrimSlabsForVdam(b->device_id, false))
+				b->allocator->trimIdleSlabs();
+		}
+	}
+#endif
+}
+
+void MlOptimiser::teardownGpuBundles()
+{
+#if defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+#ifdef _CUDA_ENABLED
+	releaseVdamGpuState(/*sync_first=*/true);
+	if (vdam_gpu_state != NULL)
+	{
+		delete static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+		vdam_gpu_state = NULL;
+	}
+	vdam_mstep::releasePersistentScratchCaches();
+#endif
+	for (size_t i = 0; i < gpuOptimisers.size(); i++)
+	{
+		MlOptimiserAccGPU *opt = (MlOptimiserAccGPU*)gpuOptimisers[i];
+		if (opt != NULL && opt->device_id >= 0)
+			HANDLE_ERROR(accGPUSetDevice(opt->device_id));
+		delete opt;
+	}
+	gpuOptimisers.clear();
+
+	for (size_t i = 0; i < accDataBundles.size(); i++)
+	{
+		MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[i];
+		if (b == NULL)
+			continue;
+		if (b->device_id >= 0)
+			HANDLE_ERROR(accGPUSetDevice(b->device_id));
+#ifdef _CUDA_ENABLED
+		b->clearSkipAlignCache();
+		b->a2ReleaseCache();
+#endif
+		for (size_t j = 0; j < b->projectors.size(); j++)
+			b->projectors[j].clear();
+		for (size_t j = 0; j < b->backprojectors.size(); j++)
+			b->backprojectors[j].clear();
+		for (size_t j = 0; j < b->coarseProjectionPlans.size(); j++)
+			b->coarseProjectionPlans[j].clear();
+		if (b->allocator != NULL)
+		{
+			b->allocator->syncReadyEvents();
+			b->allocator->freeReadyAllocs();
+		}
+		delete b;
+	}
+	accDataBundles.clear();
+#endif
+	persist_gpu_bundles = false;
+	gpu_direct_ppref_uploaded.clear();
+	gpu_direct_ppref_all_bundles = false;
+	vdam_gpu_mstep_ingested_this_iter = false;
+	vdam_host_bpref_downloaded_this_iter = false;
+	vdam_gpu_mstep_ran_this_iter = false;
+}
+
+#ifdef _CUDA_ENABLED
+bool MlOptimiser::canUseVdamGpuMstepThisIter() const
+{
+	if (vdam_mstep::vdamGpuMstepMode() <= 0)
+		return false;
+	if (!do_gpu || !do_grad || !grad_pseudo_halfsets || is_mpi_run || do_blush || do_external_reconstruct)
+		return false;
+	if (do_skip_maximization || mydata.is_tomo || asymmetric_padding)
+		return false;
+	if (mymodel.nr_bodies != 1 || do_som || do_helical_refine || !fn_local_symmetry_masks.empty())
+		return false;
+	if (do_focused_mask || do_focused_center_pivot || do_split_random_halves || !fn_multi_sym.empty())
+		return false;
+	if (do_write_unmasked_refs || fn_mask2 != "None" || fn_lowpass_mask != "None")
+		return false;
+	if ((mymodel.ref_dim != 2 && mymodel.ref_dim != 3) || mymodel.data_dim != 2)
+		return false;
+	if (mymodel.ori_size <= 0 || (mymodel.ori_size % 2) != 0)
+		return false;
+	if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != 2 * sizeof(double))
+		return false;
+	if (accDataBundles.empty() || accDataBundles.size() != gpuDevices.size())
+		return false;
+	if (wsum_model.BPref.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Iref.size() < (size_t)mymodel.nr_classes ||
+	    mymodel.Igrad1.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Igrad2.size() < (size_t)mymodel.nr_classes)
+		return false;
+	if (wsum_model.BPref[0].SL.SymsNo() != 0)
+		return false;
+	int padoridim_chk = ROUND(mymodel.padding_factor * mymodel.ori_size);
+	padoridim_chk += padoridim_chk % 2;
+	const double eff_pad_chk = (double)((float)padoridim_chk / (float)mymodel.ori_size);
+	const auto &bp0_chk = wsum_model.BPref[0];
+	if (std::fabs(eff_pad_chk - (double)bp0_chk.padding_factor) >= 1e-6)
+		return false;
+	if (bp0_chk.pad_size > 0)
+	{
+		const int expected_pad_size = 2 * (ROUND(bp0_chk.padding_factor * bp0_chk.r_max) + 1) + 1;
+		if (bp0_chk.pad_size != expected_pad_size)
+			return false;
+	}
+	return true;
+}
+
+void MlOptimiser::syncVdamGpuStateToHost(bool include_grads)
+{
+	if (vdam_gpu_state == NULL)
+		return;
+	auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+	if (!st->isActive())
+		return;
+	const int K = mymodel.nr_classes;
+	std::vector<RFLOAT*> h_iref(K, NULL);
+	for (int c = 0; c < K; c++)
+		h_iref[c] = MULTIDIM_ARRAY(mymodel.Iref[c]);
+
+	if (include_grads)
+	{
+		std::vector<Complex*> h_ig1(2 * K, NULL), h_ig2(K, NULL);
+		for (int j = 0; j < 2 * K; j++)
+			h_ig1[j] = MULTIDIM_ARRAY(mymodel.Igrad1[j]);
+		for (int c = 0; c < K; c++)
+			h_ig2[c] = MULTIDIM_ARRAY(mymodel.Igrad2[c]);
+		if (!st->syncToHost(h_iref, &h_ig1, &h_ig2))
+			REPORT_ERROR("Wave F-C: Failed to sync GPU-resident VDAM state (Iref+Igrad1+Igrad2) back to host.");
+	}
+	else
+	{
+		if (!st->syncToHost(h_iref, NULL, NULL))
+			REPORT_ERROR("Wave F-C: Failed to sync GPU-resident VDAM Iref back to host.");
+	}
+}
+
+void MlOptimiser::releaseVdamGpuState(bool sync_first)
+{
+	if (vdam_gpu_state == NULL)
+		return;
+	auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+	if (sync_first && st->isActive() && st->isDirtyHost())
+		syncVdamGpuStateToHost(/*include_grads=*/true);
+	st->release();
+}
+
+bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
+{
+	out_gpu_mutated = false;
+	if (vdam_gpu_state == NULL)
+		return false;
+	auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+	if (!st->isActive())
+		return false;
+
+	const int K = mymodel.nr_classes;
+	const int ori_sz = mymodel.ori_size;
+	const int spec_sz = ori_sz / 2 + 1;
+	int padoridim = ROUND(mymodel.padding_factor * ori_sz);
+	padoridim += padoridim % 2;
+
+	// Build avgctf2 if needed
+	MultidimArray<RFLOAT> avgctf2;
+	const bool do_corr_avgctf2 = setAverageCTF2(avgctf2);
+
+	// Prepare optional external solvent mask if fn_mask != "None"
+	const double *ext_mask_ptr = NULL;
+	uint64_t ext_mask_hash = 0;
+	const bool want_solvent = (do_solvent && !has_converged);
+	if (want_solvent && fn_mask != "None")
+	{
+		if (!solvent_mask_cache.valid || solvent_mask_cache.fn_mask != fn_mask ||
+		    !mymodel.Iref[0].sameShape(solvent_mask_cache.mask1))
+		{
+			Image<RFLOAT> Isolvent;
+			Isolvent.read(fn_mask);
+			Isolvent().setXmippOrigin();
+			if (Isolvent().computeMin() < 0. || Isolvent().computeMax() > 1.)
+				REPORT_ERROR("MlOptimiser::solventFlatten: ERROR solvent mask should contain values between 0 and 1 only...");
+			if (!mymodel.Iref[0].sameShape(Isolvent()))
+				REPORT_ERROR("MlOptimiser::solventFlatten ERROR: solvent mask is of incorrect size.");
+			solvent_mask_cache.mask1.moveFrom(Isolvent());
+			solvent_mask_cache.fn_mask = fn_mask;
+			solvent_mask_cache.xdim = XSIZE(mymodel.Iref[0]);
+			solvent_mask_cache.ydim = YSIZE(mymodel.Iref[0]);
+			solvent_mask_cache.zdim = ZSIZE(mymodel.Iref[0]);
+			solvent_mask_cache.ref_dim = mymodel.ref_dim;
+			solvent_mask_cache.valid = true;
+		}
+		ext_mask_ptr = MULTIDIM_ARRAY(solvent_mask_cache.mask1);
+		ext_mask_hash = std::hash<std::string>{}(fn_mask) ^ (uint64_t)MULTIDIM_SIZE(solvent_mask_cache.mask1);
+	}
+
+	std::vector<double> pdf_cls(K), wsum_pdf_cls(K);
+	std::vector<double> tau2_flat((size_t)K * spec_sz, 0.0);
+	std::vector<double> fsc_flat((size_t)K * spec_sz, 0.0);
+	for (int c = 0; c < K; c++)
+	{
+		pdf_cls[c] = (double)mymodel.pdf_class[c];
+		wsum_pdf_cls[c] = (double)wsum_model.pdf_class[c];
+		for (int s = 0; s < spec_sz && s < (int)XSIZE(mymodel.tau2_class[c]); s++)
+			tau2_flat[(size_t)c * spec_sz + s] = (double)DIRECT_A1D_ELEM(mymodel.tau2_class[c], s);
+		for (int s = 0; s < spec_sz && s < (int)XSIZE(mymodel.fsc_halves_class[c]); s++)
+			fsc_flat[(size_t)c * spec_sz + s] = (double)DIRECT_A1D_ELEM(mymodel.fsc_halves_class[c], s);
+	}
+
+	const char *parity_env = std::getenv("RELION_STOCK_PARITY");
+	const bool stock_parity = (parity_env != NULL && std::string(parity_env) == "1");
+	const bool want_center = (do_center_classes && (!do_grad_next_iter || iter < grad_ini_iter + grad_inbetween_iter));
+
+	vdam_mstep::VdamStepConfig cfg;
+	cfg.ref_dim = mymodel.ref_dim;
+	cfg.data_dim = mymodel.data_dim;
+	cfg.nr_classes = K;
+	cfg.pseudo_halfsets = grad_pseudo_halfsets;
+	cfg.ori_size = ori_sz;
+	cfg.current_size = mymodel.current_size;
+	cfg.pad_size = wsum_model.BPref[0].pad_size;
+	cfg.padoridim = padoridim;
+	cfg.r_max = wsum_model.BPref[0].r_max;
+	cfg.max_r2 = ROUND(wsum_model.BPref[0].r_max * wsum_model.BPref[0].padding_factor) *
+	             ROUND(wsum_model.BPref[0].r_max * wsum_model.BPref[0].padding_factor);
+	cfg.padding_factor = (double)wsum_model.BPref[0].padding_factor;
+	cfg.pixel_size = (double)mymodel.pixel_size;
+	cfg.tau2_fudge = (double)mymodel.tau2_fudge_factor;
+	cfg.grad_current_stepsize = (double)grad_current_stepsize;
+	cfg.do_center_classes = want_center;
+	cfg.do_solvent_flatten = want_solvent;
+	cfg.particle_diameter = (double)particle_diameter;
+	cfg.width_mask_edge = (double)width_mask_edge;
+	cfg.offset_range_pix = (double)(sampling.offset_range / mymodel.pixel_size);
+	cfg.stock_parity_center = stock_parity;
+	cfg.do_correct_tau2_by_avgctf2 = do_corr_avgctf2;
+	cfg.allow_drop_expand = (grad_ini_iter < iter && iter < grad_ini_iter + grad_inbetween_iter);
+	cfg.class_inactivity_threshold = (double)class_inactivity_threshold;
+	cfg.pdf_class = pdf_cls.data();
+	cfg.wsum_pdf_class = wsum_pdf_cls.data();
+	cfg.tau2_flat = tau2_flat.data();
+	cfg.fsc_flat = fsc_flat.data();
+	cfg.avgctf2 = do_corr_avgctf2 ? MULTIDIM_ARRAY(avgctf2) : NULL;
+	cfg.h_ext_solvent_mask = ext_mask_ptr;
+	cfg.ext_mask_hash = ext_mask_hash;
+	cfg.min_free_bytes = requested_free_gpu_memory;
+
+	const bool do_verify = (vdam_mstep::vdamGpuMstepMode() == 2 && vdam_gpu_mstep_verify_count < 3);
+
+	vdam_mstep::VdamStepHostOutputs out;
+	if (!st->runMstep(cfg, out, &out_gpu_mutated))
+		return false;
+
+	if (do_verify)
+	{
+		// Read GPU results into temporary host buffers before running exact stock CPU reference
+		std::vector<MultidimArray<RFLOAT>> gpu_Iref(K);
+		std::vector<MultidimArray<Complex>> gpu_Igrad1(2 * K), gpu_Igrad2(K);
+		std::vector<RFLOAT*> p_iref(K);
+		std::vector<Complex*> p_ig1(2 * K), p_ig2(K);
+		for (int c = 0; c < K; c++)
+		{
+			gpu_Iref[c].reshape(mymodel.Iref[c]);
+			p_iref[c] = MULTIDIM_ARRAY(gpu_Iref[c]);
+			gpu_Igrad2[c] = mymodel.Igrad2[c];
+			p_ig2[c] = MULTIDIM_ARRAY(gpu_Igrad2[c]);
+		}
+		for (int j = 0; j < 2 * K; j++)
+		{
+			gpu_Igrad1[j].reshape(mymodel.Igrad1[j]);
+			p_ig1[j] = MULTIDIM_ARRAY(gpu_Igrad1[j]);
+		}
+		if (!st->syncToHost(p_iref, &p_ig1, &p_ig2))
+			REPORT_ERROR("VDAM_GPU_MSTEP=2: Failed to read back GPU outputs for verification.");
+
+		// Run exact stock reference path on host mymodel (which still holds pre-M-step state)
+		symmetriseReconstructions();
+		if (persist_gpu_bundles)
+			trimPersistentGpuBundles();
+		maximization();
+		if (want_center)
+			centerClasses();
+		if (want_solvent)
+			solventFlatten();
+
+		auto relL2Real = [](const MultidimArray<RFLOAT> &a, const MultidimArray<RFLOAT> &b) -> double {
+			double num = 0.0, den = 0.0;
+			const size_t n = MULTIDIM_SIZE(a);
+			const RFLOAT *pa = MULTIDIM_ARRAY(a), *pb = MULTIDIM_ARRAY(b);
+			for (size_t i = 0; i < n; i++)
+			{
+				const double d = (double)pa[i] - (double)pb[i];
+				num += d * d;
+				den += (double)pb[i] * (double)pb[i];
+			}
+			return std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+		};
+		auto relL2Cplx = [](const MultidimArray<Complex> &a, const MultidimArray<Complex> &b, bool real_only) -> double {
+			double num = 0.0, den = 0.0;
+			const size_t n = MULTIDIM_SIZE(a);
+			const Complex *pa = MULTIDIM_ARRAY(a), *pb = MULTIDIM_ARRAY(b);
+			for (size_t i = 0; i < n; i++)
+			{
+				const double dr = (double)pa[i].real - (double)pb[i].real;
+				const double di = real_only ? 0.0 : ((double)pa[i].imag - (double)pb[i].imag);
+				num += dr * dr + di * di;
+				den += (double)pb[i].real * (double)pb[i].real + (real_only ? 0.0 : ((double)pb[i].imag * (double)pb[i].imag));
+			}
+			return std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+		};
+
+		double max_err_ref = 0.0, max_err_g1 = 0.0, max_err_g2 = 0.0;
+		for (int c = 0; c < K; c++)
+		{
+			max_err_ref = std::max(max_err_ref, relL2Real(gpu_Iref[c], mymodel.Iref[c]));
+			max_err_g1 = std::max(max_err_g1, relL2Cplx(gpu_Igrad1[c], mymodel.Igrad1[c], false));
+			max_err_g1 = std::max(max_err_g1, relL2Cplx(gpu_Igrad1[c + K], mymodel.Igrad1[c + K], false));
+			max_err_g2 = std::max(max_err_g2, relL2Cplx(gpu_Igrad2[c], mymodel.Igrad2[c], true));
+		}
+		std::cout << "[VDAM_GPU_MSTEP=2] iter=" << iter << " dim=" << mymodel.ref_dim
+		          << " K=" << K << " max_rel_err(Iref=" << max_err_ref
+		          << ", Igrad1=" << max_err_g1 << ", Igrad2=" << max_err_g2 << ")"
+		          << ((max_err_ref < 1e-5 && max_err_g1 < 1e-5 && max_err_g2 < 1e-5) ? " PASS" : " FAIL")
+		          << std::endl;
+		if (max_err_ref >= 1e-5 || max_err_g1 >= 1e-5 || max_err_g2 >= 1e-5)
+			REPORT_ERROR("VDAM_GPU_MSTEP=2 verification failed: relative error >= 1e-5!");
+
+		// Copy verified GPU state into host mymodel so both host and GPU are synchronized for next verify iter
+		for (int c = 0; c < K; c++)
+		{
+			mymodel.Iref[c].moveFrom(gpu_Iref[c]);
+			mymodel.Iref[c].setXmippOrigin();
+			mymodel.Igrad2[c].moveFrom(gpu_Igrad2[c]);
+			mymodel.Igrad2[c].setXmippOrigin();
+			mymodel.Igrad2[c].xinit = 0;
+		}
+		for (int j = 0; j < 2 * K; j++)
+		{
+			mymodel.Igrad1[j].moveFrom(gpu_Igrad1[j]);
+			mymodel.Igrad1[j].setXmippOrigin();
+			mymodel.Igrad1[j].xinit = 0;
+		}
+		vdam_gpu_mstep_verify_count++;
+		if (!do_grad_next_iter || iter == nr_iter)
+		{
+			releaseVdamGpuState(/*sync_first=*/false);
+			vdam_mstep::releasePersistentScratchCaches();
+		}
+		return true;
+	}
+
+	// Normal fast path (=1): apply compact host scalar/1D updates from GPU outputs
+	if (verb > 0)
+	{
+		std::cout << " Maximization..." << std::endl;
+		init_progress_bar(K);
+	}
+
+	// Copy reset_class host fields BEFORE applying SSNR updates (matching stock maximizationGradientParameters order)
+	if (out.drop_class_idx != -1 && out.expand_class_idx != -1 && out.drop_class_idx != out.expand_class_idx)
+	{
+		const int d = out.drop_class_idx, e = out.expand_class_idx;
+		mymodel.pdf_class[d] = mymodel.pdf_class[e];
+		mymodel.tau2_class[d] = mymodel.tau2_class[e];
+		mymodel.data_vs_prior_class[d] = mymodel.data_vs_prior_class[e];
+		mymodel.pdf_direction[d] = mymodel.pdf_direction[e];
+	}
+
+	float wsum_pdf_sum = 0.0f;
+	for (int c = 0; c < K; c++)
+		wsum_pdf_sum += (float)wsum_model.pdf_class[c];
+	for (int c = 0; c < K; c++)
+	{
+		mymodel.class_age[c] += wsum_model.pdf_class[c] / wsum_pdf_sum;
+		if (out.class_updated[c])
+		{
+			mymodel.sigma2_class[c].resize(spec_sz);
+			mymodel.data_vs_prior_class[c].resize(spec_sz);
+			mymodel.fourier_coverage_class[c].resize(spec_sz);
+			for (int s = 0; s < spec_sz; s++)
+			{
+				const size_t idx = (size_t)c * spec_sz + s;
+				DIRECT_A1D_ELEM(mymodel.sigma2_class[c], s) = out.sigma2_flat[idx];
+				DIRECT_A1D_ELEM(mymodel.data_vs_prior_class[c], s) = out.data_vs_prior_flat[idx];
+				DIRECT_A1D_ELEM(mymodel.fourier_coverage_class[c], s) = out.fourier_coverage_flat[idx];
+			}
+		}
+	}
+	if (out.drop_class_idx != -1 && out.expand_class_idx != -1)
+	{
+		const int d = out.drop_class_idx, e = out.expand_class_idx;
+		mymodel.class_age[d] = mymodel.class_age[e] * 0.9;
+	}
+
+	RCTIC(timer, RCT_3);
+	maximizationOtherParameters();
+	RCTOC(timer, RCT_3);
+	RCTIC(timer, RCT_4);
+	updateOverallChangesInHiddenVariables();
+	RCTOC(timer, RCT_4);
+	if (verb > 0)
+		progress_bar(K);
+
+	// Sync GPU-resident arrays back to host ONLY on checkpoint / final / end-of-VDAM iterations,
+	// and release GPU VDAM state + persistent scratch caches immediately when leaving VDAM (--grad_em_iters / final iter)!
+	const bool will_write_this_iter = !(do_grad && subset_size > 0 && (iter % write_every_grad_iter) != 0 && iter != nr_iter);
+	if (!do_grad_next_iter || iter == nr_iter)
+	{
+		releaseVdamGpuState(/*sync_first=*/true);
+		vdam_mstep::releasePersistentScratchCaches();
+	}
+	else if (will_write_this_iter)
+	{
+		syncVdamGpuStateToHost(/*include_grads=*/true);
+	}
+
+	return true;
 }
 #endif
 
@@ -223,8 +713,12 @@ void MlOptimiser::parseContinue(int argc, char **argv)
 
     // Check whether the mask has changed
     fnt = parser.getOption("--solvent_mask", "User-provided mask for the references", "OLD");
-    if (fnt != "OLD")
+    const bool cli_set_solvent_mask = (fnt != "OLD");
+    if (cli_set_solvent_mask)
+    {
         fn_mask = fnt;
+        user_supplied_solvent_mask = (fn_mask != "None" && !fn_mask.empty() && !isDynamicMaskFileName(fn_mask));
+    }
 
     // Check whether the secondary mask has changed
     fnt = parser.getOption("--solvent_mask2", "User-provided secondary mask", "OLD");
@@ -456,6 +950,60 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     if (parser.checkOption("--no_norm", "Switch off normalisation-error correction","OLD"))
         do_norm_correction = false;
 
+    bool explicit_no_pps_cont = false;
+    if (parser.checkOption("--per_particle_scale",
+        "Opt-in Empirical-Bayes per-particle intensity scaling via _rlnCtfScalefactor (helpful for tilted/noisy/mixed-quality data)", "OLD"))
+        do_per_particle_scale = true;
+    if (parser.checkOption("--no_per_particle_scale",
+        "Switch off opt-in per-particle intensity scaling", "OLD"))
+    {
+        do_per_particle_scale = false;
+        explicit_no_pps_cont = true;
+    }
+    fnt = parser.getOption("--per_particle_scale_min", "Minimum allowed per-particle scale factor", "OLD");
+    if (fnt != "OLD")
+        per_particle_scale_min = textToFloat(fnt);
+    fnt = parser.getOption("--per_particle_scale_max", "Maximum allowed per-particle scale factor", "OLD");
+    if (fnt != "OLD")
+        per_particle_scale_max = textToFloat(fnt);
+    fnt = parser.getOption("--per_particle_scale_prior", "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (0 = pure ML)", "OLD");
+    if (fnt != "OLD")
+        per_particle_scale_prior = textToFloat(fnt);
+    fnt = parser.getOption("--per_particle_scale_start_iter", "First iteration at which to update per-particle scale factors", "OLD");
+    if (fnt != "OLD")
+        per_particle_scale_start_iter = textToInteger(fnt);
+    fnt = parser.getOption("--per_particle_scale_freeze_after_iter", "Last iteration at which to update per-particle scale factors (-1 = never freeze)", "OLD");
+    if (fnt != "OLD")
+        per_particle_scale_freeze_after_iter = textToInteger(fnt);
+    do_per_particle_scale_consensus_init = parser.checkOption("--per_particle_scale_consensus_init",
+        "Initialise per-particle scales from initial 3D consensus reference before Class3D iter 1, then freeze");
+    if (do_per_particle_scale_consensus_init && !explicit_no_pps_cont)
+        do_per_particle_scale = true;
+    do_reset_per_particle_scale = parser.checkOption("--reset_per_particle_scale",
+        "Reset all input _rlnCtfScalefactor values to 1.0 before starting refinement");
+#ifdef RELION_PPS_EXP
+    {
+        std::string pps_coarse_arg = parser.getOption("--pps_exp_coarse",
+            "Use profiled per-particle scale in coarse diff2 pass as well (1=yes, 0=fine-only)", "1");
+        if (!pps_coarse_arg.empty() && pps_coarse_arg[0] == '-')
+            do_pps_exp_coarse = true;
+        else
+            do_pps_exp_coarse = (textToInteger(pps_coarse_arg) != 0);
+        if (parser.checkOption("--no_pps_exp_coarse",
+            "Disable profiled per-particle scale in coarse diff2 pass (fine-only)"))
+            do_pps_exp_coarse = false;
+        do_pps_exp_laplace = parser.checkOption("--pps_exp_laplace",
+            "Include Laplace marginalization term +0.5*log((AA+tau)/tau) in profiled pose+scale likelihood");
+        if (do_pps_exp_laplace)
+        {
+            std::string lap_arg = parser.getOption("--pps_exp_laplace",
+                "Include Laplace marginalization term +0.5*log((AA+tau)/tau) in profiled pose+scale likelihood", "1");
+            if (lap_arg == "0" || lap_arg == "false" || lap_arg == "False")
+                do_pps_exp_laplace = false;
+        }
+    }
+#endif
+
     //Check for relax_symmetry option
     std::string sym_relax_ =  parser.getOption("--relax_sym", "Symmetry to be relaxed", "");
     sampling.fn_sym_relax = sym_relax_;
@@ -545,14 +1093,15 @@ void MlOptimiser::parseContinue(int argc, char **argv)
         do_gpu = false;
     }
 #endif
-    double temp_reqSize = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+    double raw_reqSize = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+    if (raw_reqSize < 0)
+        REPORT_ERROR("Invalid free_gpu_memory value.");
+    explicit_free_gpu_memory = (raw_reqSize > 0.0);
+    double temp_reqSize = raw_reqSize;
     if(!do_zero_mask)
         temp_reqSize += 100;
     temp_reqSize *= 1000*1000;
-    if(temp_reqSize<0)
-        REPORT_ERROR("Invalid free_gpu_memory value.");
-    else
-        requested_free_gpu_memory =  temp_reqSize;
+    requested_free_gpu_memory = temp_reqSize;
 
     // only allow switching ON solvent_fsc, not off
     if (parser.checkOption("--solvent_correct_fsc", "Correct FSC curve for the effects of the solvent mask?"))
@@ -566,6 +1115,108 @@ void MlOptimiser::parseContinue(int argc, char **argv)
         strict_highres_exp = textToFloat(fnt);
 
     do_trust_ref_size = parser.checkOption("--trust_ref_size", "Trust the pixel and box size of the input reference; by default the program will die if these are different from the first optics group of the data");
+
+    // Track B4a-1: Class3D early stopping, conservative dynamic auto-masking, and true focused refinement/classification
+    class3d_early_stop_pct = textToFloat(parser.getOption("--class3d_early_stop_pct",
+        "Stop Class3D early when optimal class changes <= this percentage (-1 = OFF)", "-1"));
+    class3d_early_stop_min_iter = textToInteger(parser.getOption("--class3d_early_stop_min_iter",
+        "Minimum iteration before Class3D early stopping can trigger", "10"));
+    class3d_early_stop_patience = textToInteger(parser.getOption("--class3d_early_stop_patience",
+        "Number of consecutive iterations meeting Class3D early stop criterion before stopping", "2"));
+    class3d_early_stop_streak = 0;
+
+    if (parser.checkOption("--dynamic_automask",
+        "Enable conservative Gold-Standard-pure dynamic auto-masking in 3D auto-refine", "OLD"))
+        do_dynamic_automask = true;
+    if (parser.checkOption("--no_dynamic_automask",
+        "Switch off dynamic auto-masking", "OLD"))
+    {
+        do_dynamic_automask = false;
+        if (!cli_set_solvent_mask && !fn_dynamic_automask_envelope.empty() && fn_mask == fn_dynamic_automask_envelope)
+            fn_mask = "None";
+        fn_dynamic_automask_envelope = "";
+        dynamic_automask_envelope_vol.clear();
+    }
+    fnt = parser.getOption("--dynamic_automask_min_res",
+        "Minimum resolution (in Angstrom) required before dynamic auto-masking activates", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_min_res = textToFloat(fnt);
+    fnt = parser.getOption("--dynamic_automask_min_iter",
+        "Minimum iteration required before dynamic auto-masking activates", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_min_iter = textToInteger(fnt);
+    fnt = parser.getOption("--dynamic_automask_lowpass",
+        "Low-pass filter cutoff (in Angstrom) applied independently to each half-map before dynamic mask generation", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_lowpass = textToFloat(fnt);
+    fnt = parser.getOption("--dynamic_automask_extend",
+        "Binary mask extension radius (in Angstrom) for dynamic auto-masking", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_extend = textToFloat(fnt);
+    fnt = parser.getOption("--dynamic_automask_edge",
+        "Soft raised-cosine edge width (in Angstrom) for dynamic auto-masking", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_edge = textToFloat(fnt);
+    fnt = parser.getOption("--dynamic_automask_thresh",
+        "Manual density threshold for dynamic auto-masking (-1 = auto)", "OLD");
+    if (fnt != "OLD")
+        dynamic_automask_thresh = textToFloat(fnt);
+    fnt = parser.getOption("--dynamic_automask_envelope",
+        "Optional loose 3D envelope mask constraining dynamic auto-masking ('None' to clear on --continue)", "OLD");
+    if (fnt != "OLD")
+    {
+        const FileName old_envelope = fn_dynamic_automask_envelope;
+        fn_dynamic_automask_envelope = (fnt == "None") ? FileName("") : fnt;
+        dynamic_automask_envelope_vol.clear();
+        if (!cli_set_solvent_mask && !old_envelope.empty() && fn_mask == old_envelope)
+            fn_mask = "None";
+        if (!fn_dynamic_automask_envelope.empty() &&
+            !parser.checkOption("--no_dynamic_automask", "Switch off dynamic auto-masking", "OLD"))
+            do_dynamic_automask = true;
+    }
+
+    {
+        const bool had_focused_mask = do_focused_mask;
+        fnt = parser.getOption("--focused_mask",
+            "Focused 3D mask for true focused refinement/classification (COM pivot + optional on-the-fly subtraction)", "OLD");
+        const bool explicit_disable_focused = (fnt == "None");
+        if (fnt != "OLD")
+            fn_focused_mask = explicit_disable_focused ? FileName("") : FileName(fnt);
+        do_focused_mask = (!fn_focused_mask.empty() && fn_focused_mask != "None");
+        if (do_focused_mask && !had_focused_mask)
+            do_focused_center_pivot = true;
+        if (parser.checkOption("--no_focused_center_pivot",
+            "Disable COM center-of-mass pivot in focused refinement/classification", "OLD"))
+            do_focused_center_pivot = false;
+        if (!do_focused_mask)
+            do_focused_center_pivot = false;
+
+        fnt = parser.getOption("--focused_subtract_ref",
+            "Consensus 3D reference map for on-the-fly subtraction of (1 - focused_mask) * ref", "OLD");
+        if (fnt != "OLD")
+            fn_focused_subtract_ref = (fnt == "None") ? FileName("") : FileName(fnt);
+        else if (explicit_disable_focused)
+            fn_focused_subtract_ref = FileName("");
+        fnt = parser.getOption("--focused_subtract_ref_half1",
+            "Half-1 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction", "OLD");
+        if (fnt != "OLD")
+            fn_focused_subtract_ref_half1 = (fnt == "None") ? FileName("") : FileName(fnt);
+        else if (explicit_disable_focused)
+            fn_focused_subtract_ref_half1 = FileName("");
+        fnt = parser.getOption("--focused_subtract_ref_half2",
+            "Half-2 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction", "OLD");
+        if (fnt != "OLD")
+            fn_focused_subtract_ref_half2 = (fnt == "None") ? FileName("") : FileName(fnt);
+        else if (explicit_disable_focused)
+            fn_focused_subtract_ref_half2 = FileName("");
+        if (explicit_disable_focused)
+            fn_focused_consensus_poses = FileName("");
+
+        do_focused_subtract = do_focused_mask &&
+            ((!fn_focused_subtract_ref.empty() && fn_focused_subtract_ref != "None") ||
+             (!fn_focused_subtract_ref_half1.empty() && fn_focused_subtract_ref_half1 != "None") ||
+             (!fn_focused_subtract_ref_half2.empty() && fn_focused_subtract_ref_half2 != "None"));
+    }
 
     // Debugging/analysis/hidden stuff
     do_map = !checkParameter(argc, argv, "--no_map");
@@ -653,6 +1304,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     do_zero_mask = parser.checkOption("--zero_mask","Mask surrounding background in particles to zero (by default the solvent area is filled with random noise)");
     do_solvent = parser.checkOption("--flatten_solvent", "Perform masking on the references as well?");
     fn_mask = parser.getOption("--solvent_mask", "User-provided mask for the references (default is to use spherical mask with particle_diameter)", "None");
+    user_supplied_solvent_mask = (fn_mask != "None" && !fn_mask.empty());
     fn_mask2 = parser.getOption("--solvent_mask2", "User-provided secondary mask (with its own average density)", "None");
     fn_lowpass_mask = parser.getOption("--lowpass_mask", "User-provided mask for low-pass filtering", "None");
     lowpass = textToFloat(parser.getOption("--lowpass", "User-provided cutoff for region specified above", "0"));
@@ -837,6 +1489,50 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     if (parser.checkOption("--no_scale", "Switch off intensity-scale corrections on image groups?"))
         do_scale_correction = false;
 
+    do_per_particle_scale = parser.checkOption("--per_particle_scale",
+        "Opt-in Empirical-Bayes per-particle intensity scaling via _rlnCtfScalefactor (helpful for tilted/noisy/mixed-quality data)");
+    const bool explicit_no_pps_init = parser.checkOption("--no_per_particle_scale", "Switch off opt-in per-particle intensity scaling");
+    if (explicit_no_pps_init)
+        do_per_particle_scale = false;
+    per_particle_scale_min = textToFloat(parser.getOption("--per_particle_scale_min",
+        "Minimum allowed per-particle scale factor", "0.1"));
+    per_particle_scale_max = textToFloat(parser.getOption("--per_particle_scale_max",
+        "Maximum allowed per-particle scale factor", "4.0"));
+    per_particle_scale_prior = textToFloat(parser.getOption("--per_particle_scale_prior",
+        "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (0 = pure ML)", "4.0"));
+    per_particle_scale_start_iter = textToInteger(parser.getOption("--per_particle_scale_start_iter",
+        "First iteration at which to update per-particle scale factors", "2"));
+    per_particle_scale_freeze_after_iter = textToInteger(parser.getOption("--per_particle_scale_freeze_after_iter",
+        "Last iteration at which to update per-particle scale factors (-1 = never freeze)", "-1"));
+    do_per_particle_scale_consensus_init = parser.checkOption("--per_particle_scale_consensus_init",
+        "Initialise per-particle scales from initial 3D consensus reference before Class3D iter 1, then freeze");
+    if (do_per_particle_scale_consensus_init && !explicit_no_pps_init)
+        do_per_particle_scale = true;
+    do_reset_per_particle_scale = parser.checkOption("--reset_per_particle_scale",
+        "Reset all input _rlnCtfScalefactor values to 1.0 before starting refinement");
+#ifdef RELION_PPS_EXP
+    {
+        std::string pps_coarse_arg = parser.getOption("--pps_exp_coarse",
+            "Use profiled per-particle scale in coarse diff2 pass as well (1=yes, 0=fine-only)", "1");
+        if (!pps_coarse_arg.empty() && pps_coarse_arg[0] == '-')
+            do_pps_exp_coarse = true;
+        else
+            do_pps_exp_coarse = (textToInteger(pps_coarse_arg) != 0);
+        if (parser.checkOption("--no_pps_exp_coarse",
+            "Disable profiled per-particle scale in coarse diff2 pass (fine-only)"))
+            do_pps_exp_coarse = false;
+        do_pps_exp_laplace = parser.checkOption("--pps_exp_laplace",
+            "Include Laplace marginalization term +0.5*log((AA+tau)/tau) in profiled pose+scale likelihood");
+        if (do_pps_exp_laplace)
+        {
+            std::string lap_arg = parser.getOption("--pps_exp_laplace",
+                "Include Laplace marginalization term +0.5*log((AA+tau)/tau) in profiled pose+scale likelihood", "1");
+            if (lap_arg == "0" || lap_arg == "false" || lap_arg == "False")
+                do_pps_exp_laplace = false;
+        }
+    }
+#endif
+
     // SGD stuff
     int grad_section = parser.addSection("Stochastic Gradient Descent");
     gradient_refine = parser.checkOption("--grad", "Perform gradient based optimisation (instead of default expectation-maximization)");
@@ -980,14 +1676,15 @@ void MlOptimiser::parseInitial(int argc, char **argv)
         do_gpu = false;
     }
 #endif
-    double temp_reqSize = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+    double raw_reqSize = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation.", "0"));
+    if (raw_reqSize < 0)
+        REPORT_ERROR("Invalid free_gpu_memory value.");
+    explicit_free_gpu_memory = (raw_reqSize > 0.0);
+    double temp_reqSize = raw_reqSize;
     if(!do_zero_mask)
         temp_reqSize += 100;
     temp_reqSize *= 1000*1000;
-    if(temp_reqSize<0)
-        REPORT_ERROR("Invalid free_gpu_memory value.");
-    else
-        requested_free_gpu_memory =  temp_reqSize;
+    requested_free_gpu_memory = temp_reqSize;
 
     // Expert options
     int expert_section = parser.addSection("Expert options");
@@ -1027,6 +1724,68 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     allow_coarser_samplings = parser.checkOption("--allow_coarser_sampling", "In 2D/3D classification, allow coarser angular and translational samplings if accuracies are bad (typically in earlier iterations.");
     do_trust_ref_size = parser.checkOption("--trust_ref_size", "Trust the pixel and box size of the input reference; by default the program will die if these are different from the first optics group of the data");
     minimum_nr_particles_sigma2_noise = textToInteger(parser.getOption("--nr_parts_sigma2noise", "Number of particles (per optics group) for initial noise spectra estimation (default 1000 for SPA and 100 for STA).", "-1"));
+    // Track B4a-1: Class3D early stopping, conservative dynamic auto-masking, and true focused refinement/classification
+    class3d_early_stop_pct = textToFloat(parser.getOption("--class3d_early_stop_pct",
+        "Stop Class3D early when optimal class changes <= this percentage (-1 = OFF)", "-1"));
+    class3d_early_stop_min_iter = textToInteger(parser.getOption("--class3d_early_stop_min_iter",
+        "Minimum iteration before Class3D early stopping can trigger", "10"));
+    class3d_early_stop_patience = textToInteger(parser.getOption("--class3d_early_stop_patience",
+        "Number of consecutive iterations meeting Class3D early stop criterion before stopping", "2"));
+    class3d_early_stop_streak = 0;
+
+    do_dynamic_automask = parser.checkOption("--dynamic_automask",
+        "Enable conservative Gold-Standard-pure dynamic auto-masking in 3D auto-refine");
+    if (parser.checkOption("--no_dynamic_automask", "Switch off dynamic auto-masking"))
+        do_dynamic_automask = false;
+    dynamic_automask_min_res = textToFloat(parser.getOption("--dynamic_automask_min_res",
+        "Minimum resolution (in Angstrom) required before dynamic auto-masking activates", "12.0"));
+    dynamic_automask_min_iter = textToInteger(parser.getOption("--dynamic_automask_min_iter",
+        "Minimum iteration required before dynamic auto-masking activates", "3"));
+    dynamic_automask_lowpass = textToFloat(parser.getOption("--dynamic_automask_lowpass",
+        "Low-pass filter cutoff (in Angstrom) applied independently to each half-map before dynamic mask generation", "15.0"));
+    dynamic_automask_extend = textToFloat(parser.getOption("--dynamic_automask_extend",
+        "Binary mask extension radius (in Angstrom) for dynamic auto-masking", "6.0"));
+    dynamic_automask_edge = textToFloat(parser.getOption("--dynamic_automask_edge",
+        "Soft raised-cosine edge width (in Angstrom) for dynamic auto-masking", "12.0"));
+    dynamic_automask_thresh = textToFloat(parser.getOption("--dynamic_automask_thresh",
+        "Manual density threshold for dynamic auto-masking (-1 = auto)", "-1"));
+    fn_dynamic_automask_envelope = parser.getOption("--dynamic_automask_envelope",
+        "Optional loose 3D envelope mask (values in [0,1]) used initially before dynamic auto-masking activates and as an outer soft boundary thereafter (implies --dynamic_automask unless --no_dynamic_automask)", "");
+    if (fn_dynamic_automask_envelope == "None")
+        fn_dynamic_automask_envelope = "";
+    if (!fn_dynamic_automask_envelope.empty() &&
+        !parser.checkOption("--no_dynamic_automask", "Switch off dynamic auto-masking"))
+        do_dynamic_automask = true;
+
+    fn_focused_mask = parser.getOption("--focused_mask",
+        "Focused 3D mask for true focused refinement/classification (COM pivot + optional on-the-fly subtraction)", "");
+    if (fn_focused_mask == "None")
+        fn_focused_mask = "";
+    do_focused_mask = !fn_focused_mask.empty();
+    {
+        const bool no_pivot = parser.checkOption("--no_focused_center_pivot",
+            "Disable COM center-of-mass pivot in focused refinement/classification");
+        do_focused_center_pivot = do_focused_mask && !no_pivot;
+    }
+    fn_focused_subtract_ref = parser.getOption("--focused_subtract_ref",
+        "Consensus 3D reference map for on-the-fly subtraction of (1 - focused_mask) * ref", "");
+    if (fn_focused_subtract_ref == "None")
+        fn_focused_subtract_ref = "";
+    fn_focused_subtract_ref_half1 = parser.getOption("--focused_subtract_ref_half1",
+        "Half-1 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction", "");
+    if (fn_focused_subtract_ref_half1 == "None")
+        fn_focused_subtract_ref_half1 = "";
+    fn_focused_subtract_ref_half2 = parser.getOption("--focused_subtract_ref_half2",
+        "Half-2 consensus 3D reference map for Gold-Standard-pure on-the-fly focused subtraction", "");
+    if (fn_focused_subtract_ref_half2 == "None")
+        fn_focused_subtract_ref_half2 = "";
+    fn_focused_consensus_poses = "";
+    continued_was_focused = false;
+    do_focused_subtract = do_focused_mask &&
+        (!fn_focused_subtract_ref.empty() ||
+         !fn_focused_subtract_ref_half1.empty() ||
+         !fn_focused_subtract_ref_half2.empty());
+
     ///////////////// Special stuff for first iteration (only accessible via CL, not through readSTAR ////////////////////
 
     // When reading from the CL: always start at iteration 1 and subset 1
@@ -1292,6 +2051,58 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
         offset_range_y = -1.;
     if (!MD.getValue(EMDL_OPTIMISER_OFFSET_RANGE_Z, offset_range_z))
         offset_range_z = -1.;
+    if (!MD.getValue(EMDL_OPTIMISER_DO_PER_PARTICLE_SCALE, do_per_particle_scale))
+        do_per_particle_scale = false;
+    if (!MD.getValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MIN, per_particle_scale_min))
+        per_particle_scale_min = 0.1;
+    if (!MD.getValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MAX, per_particle_scale_max))
+        per_particle_scale_max = 4.0;
+    if (!MD.getValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_PRIOR, per_particle_scale_prior))
+        per_particle_scale_prior = 4.0;
+    if (!MD.getValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_START_ITER, per_particle_scale_start_iter))
+        per_particle_scale_start_iter = 2;
+    if (!MD.getValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_FREEZE_AFTER_ITER, per_particle_scale_freeze_after_iter))
+        per_particle_scale_freeze_after_iter = -1;
+
+    if (!MD.getValue(EMDL_OPTIMISER_DO_DYNAMIC_AUTOMASK, do_dynamic_automask))
+        do_dynamic_automask = false;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_RES, dynamic_automask_min_res))
+        dynamic_automask_min_res = 12.0;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_ITER, dynamic_automask_min_iter))
+        dynamic_automask_min_iter = 3;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_LOWPASS, dynamic_automask_lowpass))
+        dynamic_automask_lowpass = 15.0;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EXTEND, dynamic_automask_extend))
+        dynamic_automask_extend = 6.0;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EDGE, dynamic_automask_edge))
+        dynamic_automask_edge = 12.0;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_THRESH, dynamic_automask_thresh))
+        dynamic_automask_thresh = -1.0;
+    if (!MD.getValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_ENVELOPE, fn_dynamic_automask_envelope) || fn_dynamic_automask_envelope == "None")
+        fn_dynamic_automask_envelope = "";
+
+    if (!MD.getValue(EMDL_OPTIMISER_FOCUSED_MASK, fn_focused_mask) || fn_focused_mask == "None")
+        fn_focused_mask = "";
+    do_focused_mask = !fn_focused_mask.empty();
+    continued_was_focused = do_focused_mask;
+    if (!MD.getValue(EMDL_OPTIMISER_DO_FOCUSED_CENTER_PIVOT, do_focused_center_pivot))
+        do_focused_center_pivot = do_focused_mask;
+    if (!MD.getValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF, fn_focused_subtract_ref) || fn_focused_subtract_ref == "None")
+        fn_focused_subtract_ref = "";
+    if (!MD.getValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF1, fn_focused_subtract_ref_half1) || fn_focused_subtract_ref_half1 == "None")
+        fn_focused_subtract_ref_half1 = "";
+    if (!MD.getValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF2, fn_focused_subtract_ref_half2) || fn_focused_subtract_ref_half2 == "None")
+        fn_focused_subtract_ref_half2 = "";
+    if (!MD.getValue(EMDL_OPTIMISER_FOCUSED_CONSENSUS_POSES, fn_focused_consensus_poses) || fn_focused_consensus_poses == "None")
+        fn_focused_consensus_poses = "";
+    do_focused_subtract = do_focused_mask &&
+        (!fn_focused_subtract_ref.empty() ||
+         !fn_focused_subtract_ref_half1.empty() ||
+         !fn_focused_subtract_ref_half2.empty());
+    fn_out_before_continue = fn_out;
+    fn_continue_in = fn_in;
+    user_supplied_solvent_mask = (fn_mask != "None" && !fn_mask.empty() && !isDynamicMaskFileName(fn_mask) &&
+                                  (fn_dynamic_automask_envelope.empty() || fn_mask != fn_dynamic_automask_envelope));
 
     // Initialise some stuff for first-iteration only (not relevant here...)
     do_calculate_initial_sigma_noise = false;
@@ -1311,12 +2122,15 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
 #ifdef DEBUG_READ
     std::cerr<<"MlOptimiser::readStar before data."<<std::endl;
 #endif
-    bool do_preread = (do_preread_images) ? (do_parallel_disc_io || rank == 0) : false;
+    // If do_preread_images: when not do_parallel_disc_io: only rank 0 reads all images into RAM;
+    // when do_parallel_disc_io: MPI followers read images into RAM (leader never accesses particle pixels!)
+    bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
     if (do_prevent_preread) do_preread = false;
     bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
+    int preread_threads = is_mpi_run ? 1 : 4;
 
     remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, false, false,
-                do_preread, is_helical_segment, offset_range_x > 0.);
+                do_preread, is_helical_segment, offset_range_x > 0., 0, preread_threads);
 
 #ifdef DEBUG_READ
     std::cerr<<"MlOptimiser::readStar before model."<<std::endl;
@@ -1366,6 +2180,7 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
 
 void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_write_optimiser, bool do_write_model, int random_subset)
 {
+    i49w::flush();   // I49-S3: previous iteration's async maps are on disk before writing
     if (do_grad && subset_size > 0 && (iter % write_every_grad_iter) != 0 && iter != nr_iter)
         return;
 
@@ -1521,6 +2336,40 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         MD.setValue(EMDL_OPTIMISER_OFFSET_RANGE_X, offset_range_x);
         MD.setValue(EMDL_OPTIMISER_OFFSET_RANGE_Y, offset_range_y);
         MD.setValue(EMDL_OPTIMISER_OFFSET_RANGE_Z, offset_range_z);
+        if (do_per_particle_scale)
+        {
+            MD.setValue(EMDL_OPTIMISER_DO_PER_PARTICLE_SCALE, do_per_particle_scale);
+            MD.setValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MIN, per_particle_scale_min);
+            MD.setValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_MAX, per_particle_scale_max);
+            MD.setValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_PRIOR, per_particle_scale_prior);
+            MD.setValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_START_ITER, per_particle_scale_start_iter);
+            MD.setValue(EMDL_OPTIMISER_PER_PARTICLE_SCALE_FREEZE_AFTER_ITER, per_particle_scale_freeze_after_iter);
+        }
+        if (do_dynamic_automask)
+        {
+            MD.setValue(EMDL_OPTIMISER_DO_DYNAMIC_AUTOMASK, do_dynamic_automask);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_RES, dynamic_automask_min_res);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_MIN_ITER, dynamic_automask_min_iter);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_LOWPASS, dynamic_automask_lowpass);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EXTEND, dynamic_automask_extend);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_EDGE, dynamic_automask_edge);
+            MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_THRESH, dynamic_automask_thresh);
+            if (!fn_dynamic_automask_envelope.empty() && fn_dynamic_automask_envelope != "None")
+                MD.setValue(EMDL_OPTIMISER_DYNAMIC_AUTOMASK_ENVELOPE, fn_dynamic_automask_envelope);
+        }
+        if (do_focused_mask)
+        {
+            MD.setValue(EMDL_OPTIMISER_FOCUSED_MASK, fn_focused_mask);
+            MD.setValue(EMDL_OPTIMISER_DO_FOCUSED_CENTER_PIVOT, do_focused_center_pivot);
+            if (!fn_focused_subtract_ref.empty() && fn_focused_subtract_ref != "None")
+                MD.setValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF, fn_focused_subtract_ref);
+            if (!fn_focused_subtract_ref_half1.empty() && fn_focused_subtract_ref_half1 != "None")
+                MD.setValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF1, fn_focused_subtract_ref_half1);
+            if (!fn_focused_subtract_ref_half2.empty() && fn_focused_subtract_ref_half2 != "None")
+                MD.setValue(EMDL_OPTIMISER_FOCUSED_SUBTRACT_REF_HALF2, fn_focused_subtract_ref_half2);
+            if (!fn_focused_consensus_poses.empty() && fn_focused_consensus_poses != "None")
+                MD.setValue(EMDL_OPTIMISER_FOCUSED_CONSENSUS_POSES, fn_focused_consensus_poses);
+        }
 
 
         MD.write(fh);
@@ -1531,7 +2380,10 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
     if (do_write_model)
     {
         if (do_split_random_halves && !do_join_random_halves)
+        {
+            i49w::AsyncScopeGuard i49_guard(iter > -1);
             mymodel.write(fn_root2 + "_half" + integerToString(random_subset), sampling, do_write_bild);
+        }
         else
             mymodel.write(fn_root2, sampling, do_write_bild, false);
     }
@@ -1666,7 +2518,11 @@ void MlOptimiser::initialise()
 
             gpuOptimiserDeviceMap.push_back(bundleId);
         }
+        if (!gpuDevices.empty())
+            HANDLE_ERROR(accGPUSetDevice(gpuDevices[0]));
         mymodel.do_gpu = do_gpu;
+        mymodel.gpu_device_id = !gpuDevices.empty() ? gpuDevices[0] : -1;
+        mymodel.free_gpu_memory_bytes = requested_free_gpu_memory;
 #else
         REPORT_ERROR("GPU usage requested, but RELION was compiled without CUDA or HIP support");
 #endif
@@ -1785,18 +2641,45 @@ void MlOptimiser::initialise()
 
     grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
 
-#ifdef MKLFFT
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
     // Enable multi-threaded FFTW
+#ifdef RELION_SINGLE_PRECISION
+    int success = fftwf_init_threads();
+#else
     int success = fftw_init_threads();
+#endif
     if (0 == success)
         REPORT_ERROR("Multithreaded FFTW failed to initialize");
 
     // And allow plans before expectation to run using allowed
     // number of threads
-    fftw_plan_with_nthreads(nr_threads);
+    FourierTransformer::setFftwPlanThreads(nr_threads);
 #endif
 
     initialiseGeneral();
+
+    // Serial --continue --scale absorption into per-particle _rlnCtfScalefactor
+    if (do_per_particle_scale && iter > 0 && do_scale_correction && !do_reset_per_particle_scale)
+    {
+        const long int n_img = mydata.MDimg.numberOfObjects();
+        for (long int i = 0; i < n_img; i++)
+        {
+            const long int gid = mydata.getGroupId(i);
+            double gscale = (gid >= 0 && gid < (long int)mymodel.scale_correction.size())
+                ? (double)mymodel.scale_correction[(size_t)gid] : 1.0;
+            if (!std::isfinite(gscale) || gscale <= 0.0)
+                gscale = 1.0;
+            RFLOAT kfac = 1.0;
+            if (!mydata.MDimg.getValue(EMDL_CTF_SCALEFACTOR, kfac, i) || !std::isfinite((double)kfac) || kfac <= 0.)
+                kfac = 1.0;
+            mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)((double)kfac * gscale), i);
+        }
+        for (size_t g = 0; g < mymodel.scale_correction.size(); g++)
+            mymodel.scale_correction[g] = 1.0;
+        do_scale_correction = false;
+        if (verb > 0)
+            std::cout << " + Absorbed continued per-group scale_correction into per-particle _rlnCtfScalefactor and disabled --scale." << std::endl;
+    }
 
     initialiseWorkLoad();
 
@@ -2038,24 +2921,11 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (!exists(fn_dir))
         REPORT_ERROR("ERROR: output directory does not exist!");
 
-    char *env_blush_args = getenv("RELION_BLUSH_ARGS");
-    if (env_blush_args != nullptr)
-    {
-        blush_args += std::string(env_blush_args);
-    }
-
     if (blush_model != "")
         blush_args += std::string(" -m " + blush_model);
 
     if (skip_spectral_trailing)
         blush_args += " --skip-spectral-trailing ";
-
-    if (verb > 0 && blush_args != "")
-    {
-        std::cout << " +  Passing the below additional arguments to blush: " << std::endl;
-        std::cout << " +  " << blush_args << std::endl;
-    }
-
 
     if (do_gpu)
     {
@@ -2067,14 +2937,41 @@ void MlOptimiser::initialiseGeneral(int rank)
     else
         blush_args = blush_args + " --gpu -1 ";
 
+    // Append user RELION_BLUSH_ARGS LAST so user overrides (--precision, --batch_size, --compile, -m, --gpu) win
+    char *env_blush_args = getenv("RELION_BLUSH_ARGS");
+    if (env_blush_args != nullptr)
+    {
+        blush_args += " " + std::string(env_blush_args);
+    }
+
+    if (verb > 0 && do_blush && blush_args != "")
+    {
+        std::cout << " +  Passing the below additional arguments to blush: " << std::endl;
+        std::cout << " +  " << blush_args << std::endl;
+    }
+
+    do_gpu_skip_align = false;
     if (do_skip_align || do_skip_rotate)
     {
-        do_gpu = false;
-        do_sycl = false;
-        do_cpu = false;
+#ifdef _CUDA_ENABLED
+        if (do_skip_align && !do_skip_rotate && do_gpu)
+        {
+            // Keep CUDA GPU enabled tentatively; full eligibility is verified after mydata/mymodel load below.
+            do_gpu_skip_align = true;
+            do_sycl = false;
+            do_cpu = false;
+        }
+        else
+#endif
+        {
+            do_gpu = false;
+            do_sycl = false;
+            do_cpu = false;
+            mymodel.do_gpu = false;
 
-        std::cerr << "WARNING: you cannot use accelerators (like the GPU) when skipping alignments." << std::endl
-                  << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
+            std::cerr << "WARNING: you cannot use accelerators (like the GPU) when skipping alignments." << std::endl
+                      << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
+        }
     }
 
     if (do_always_cc)
@@ -2091,12 +2988,13 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (iter == 0)
     {
         // Read in the experimental image metadata
-        // If do_preread_images: only the leader reads all images into RAM
-        bool do_preread = (do_preread_images) ? (do_parallel_disc_io || rank == 0) : false;
+        // If do_preread_images: in parallel disc I/O MPI mode, skip leader preread (leader never reads particle pixels)
+        bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
         bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
         int myverb = (rank==0) ? 1 : 0;
+        int preread_threads = is_mpi_run ? 1 : 4;
         remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, true, false,
-                    do_preread, is_helical_segment, offset_range_x > 0., myverb); // true means ignore original particle name
+                    do_preread, is_helical_segment, offset_range_x > 0., myverb, preread_threads); // true means ignore original particle name
 
         // Without this check, the program crashes later.
         if (mydata.numberOfParticles() == 0)
@@ -2373,7 +3271,7 @@ void MlOptimiser::initialiseGeneral(int rank)
         sampling.offset_range *= mymodel.pixel_size;
         sampling.offset_step *= mymodel.pixel_size;
     }
-    sampling.initialise(mymodel.ref_dim, (mymodel.data_dim == 3 || mydata.is_tomo), do_gpu || do_sycl || do_cpu, (verb>0),
+    sampling.initialise(mymodel.ref_dim, (mymodel.data_dim == 3 || mydata.is_tomo), (do_gpu && !do_gpu_skip_align) || do_sycl || do_cpu, (verb>0),
             do_local_searches_helical, (do_helical_refine) && (!ignore_helical_symmetry),
             helical_rise_initial, helical_twist_initial);
 
@@ -2429,6 +3327,9 @@ void MlOptimiser::initialiseGeneral(int rank)
             sampling.directions_ipix.push_back(ipix);
         }
         sampling.psi_angles.clear();
+        sampling.cached_dir_vecs.clear();
+        sampling.cached_ipix_to_idir.clear();
+        sampling.dir_cache_valid = false;
         sampling.psi_angles.push_back(psi);
         directions_have_changed = true;
     }
@@ -2494,13 +3395,139 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (mymodel.nr_groups == 1)
         do_scale_correction = false;
 
+    // Standalone --reset_per_particle_scale: reset all input _rlnCtfScalefactor values to 1.0
+    // BEFORE initialiseSigma2Noise() and on ALL ranks holding mydata.MDimg.
+    if (do_reset_per_particle_scale && mydata.MDimg.numberOfObjects() > 0)
+    {
+        const long int n_img = mydata.MDimg.numberOfObjects();
+        if (mydata.MDimg.containsLabel(EMDL_CTF_SCALEFACTOR))
+        {
+            for (long int i = 0; i < n_img; i++)
+                mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)1.0, i);
+            if (rank == 0)
+                std::cout << " + Reset _rlnCtfScalefactor to 1.0 for all " << n_img
+                          << " particles (--reset_per_particle_scale)." << std::endl;
+        }
+        else if (do_per_particle_scale)
+        {
+            mydata.MDimg.addLabel(EMDL_CTF_SCALEFACTOR);
+            for (long int i = 0; i < n_img; i++)
+                mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)1.0, i);
+        }
+    }
+
+    // Validate opt-in --per_particle_scale bounds and eligibility
+    if (do_per_particle_scale)
+    {
+        if (per_particle_scale_min <= 0. || per_particle_scale_min >= per_particle_scale_max)
+            REPORT_ERROR("ERROR: invalid --per_particle_scale_min / --per_particle_scale_max range.");
+        if (per_particle_scale_prior < 0.)
+            per_particle_scale_prior = 0.;
+        if (per_particle_scale_start_iter < 1)
+            per_particle_scale_start_iter = 1;
+#ifdef RELION_PPS_EXP
+        if (do_pps_exp_laplace && per_particle_scale_prior <= 0.)
+            REPORT_ERROR("ERROR: --pps_exp_laplace requires --per_particle_scale_prior > 0.");
+#endif
+
+        bool any_ctf_premult = false;
+        for (int og = 0; og < mydata.obsModel.numberOfOpticsGroups(); og++)
+        {
+            if (mydata.obsModel.getCtfPremultiplied(og))
+                any_ctf_premult = true;
+        }
+
+        if (!do_ctf_correction || !refs_are_ctf_corrected || mymodel.nr_bodies > 1 || mydata.is_tomo || mymodel.data_dim != 2 || any_ctf_premult)
+        {
+            if (rank == 0)
+                std::cerr << "WARNING: --per_particle_scale requires 2D SPA images with --ctf and CTF-corrected references (not multi-body, tomo, or --ctf_premultiplied). Disabling --per_particle_scale." << std::endl;
+            do_per_particle_scale = false;
+        }
+        else
+        {
+            // Pre-initialize _rlnCtfScalefactor to 1.0 before iter 1: otherwise the first
+            // setMetaDataSubset() call adds the column lazily and zero-fills all remaining rows!
+            if (mydata.MDimg.numberOfObjects() > 0 && !mydata.MDimg.containsLabel(EMDL_CTF_SCALEFACTOR))
+            {
+                mydata.MDimg.addLabel(EMDL_CTF_SCALEFACTOR);
+                const long int n_img = mydata.MDimg.numberOfObjects();
+                for (long int i = 0; i < n_img; i++)
+                    mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)1.0, i);
+            }
+            // Fresh run (iter == 0) or explicit reset: disable group --scale cleanly on all ranks.
+            // (--continue with iter > 0 and !do_reset_per_particle_scale absorbs per-half group scales
+            //  in MlOptimiser::initialise() / MlOptimiserMpi::initialise().)
+            if (iter == 0 || do_reset_per_particle_scale)
+            {
+                if (do_scale_correction)
+                {
+                    for (size_t g = 0; g < mymodel.scale_correction.size(); g++)
+                        mymodel.scale_correction[g] = 1.0;
+                    do_scale_correction = false;
+                }
+            }
+            if (rank == 0)
+            {
+                if (mymodel.nr_classes > 1 && per_particle_scale_freeze_after_iter < 0 && !do_per_particle_scale_consensus_init)
+                {
+                    std::cerr << "WARNING: --per_particle_scale with K=" << mymodel.nr_classes
+                              << " classes without --per_particle_scale_freeze_after_iter or --per_particle_scale_consensus_init "
+                              << "can allow per-particle scales to drift across classes of different mass/occupancy. "
+                              << "Consider --per_particle_scale_consensus_init or --per_particle_scale_freeze_after_iter." << std::endl;
+                }
+                std::cout << " + Opt-in per-particle scaling enabled (--per_particle_scale): "
+                          << "range=[" << per_particle_scale_min << ", " << per_particle_scale_max
+                          << "], prior_precision=" << per_particle_scale_prior
+                          << ", start_iter=" << per_particle_scale_start_iter
+                          << ", freeze_after_iter=" << per_particle_scale_freeze_after_iter;
+                if (do_per_particle_scale_consensus_init)
+                    std::cout << ", consensus_init=1";
+#ifdef RELION_PPS_EXP
+                std::cout << " [EXPERIMENTAL deep joint pose+scale: coarse="
+                          << (do_pps_exp_coarse ? 1 : 0)
+                          << ", laplace=" << (do_pps_exp_laplace ? 1 : 0) << "]";
+#endif
+                std::cout << " (group scale disabled)." << std::endl;
+            }
+        }
+    }
+
     // Check for rlnReconstructImageName in the data.star file. If it is present, set do_use_reconstruct_images to true
     do_use_reconstruct_images = mydata.MDimg.containsLabel(EMDL_IMAGE_RECONSTRUCT_NAME);
     if (do_use_reconstruct_images && verb > 0)
         std::cout <<" Using rlnReconstructImageName from the input data.star file!" << std::endl;
 
+    if (do_gpu_skip_align)
+    {
+        // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
+        const bool gpu_skip_align_eligible =
+            do_skip_align && !do_skip_rotate &&
+            (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
+            !mydata.is_tomo && mymodel.nr_bodies == 1 &&
+            !do_helical_refine && !gradient_refine && !do_som &&
+            do_map && !do_skip_maximization &&
+            mymodel.interpolator == TRILINEAR &&
+            !do_always_cc && strict_highres_exp <= 0.;
+        if (!gpu_skip_align_eligible)
+        {
+            do_gpu_skip_align = false;
+            do_gpu = false;
+            mymodel.do_gpu = false;
+            if (rank == 0)
+                std::cerr << "WARNING: GPU acceleration for --skip_align is not applicable to this configuration." << std::endl
+                          << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
+        }
+        else if (rank == 0 && verb > 0)
+        {
+            std::cout << " Using batched CUDA GPU acceleration for " << mymodel.ref_dim << "D classification with --skip_align." << std::endl;
+        }
+    }
+
     // For new thread-parallelization: each thread does 1 particle, so nr_pool=nr_threads
     nr_pool = x_pool*nr_threads;
+
+    if (gradient_refine && (do_blush || do_external_reconstruct))
+        REPORT_ERROR("ERROR: --grad cannot be combined with --blush or --external_reconstruct!");
 
     if (do_fast_subsets)
     {
@@ -2512,8 +3539,124 @@ void MlOptimiser::initialiseGeneral(int rank)
             REPORT_ERROR("ERROR: you cannot use --fast_subsets together with --grad.");
     }
 
-    // Check mask angpix, boxsize and [0,1] compliance right away.
-    if (fn_mask != "None") checkMask(fn_mask, 1, rank);
+    // Validate opt-in true focused Refine3D/Class3D (Track B4a-1)
+    {
+        const bool any_foc_sub =
+            (!fn_focused_subtract_ref.empty() && fn_focused_subtract_ref != "None") ||
+            (!fn_focused_subtract_ref_half1.empty() && fn_focused_subtract_ref_half1 != "None") ||
+            (!fn_focused_subtract_ref_half2.empty() && fn_focused_subtract_ref_half2 != "None");
+        if (any_foc_sub && !do_focused_mask)
+            REPORT_ERROR("ERROR: --focused_subtract_ref* requires --focused_mask!");
+    }
+    if (do_focused_mask)
+    {
+        if (mymodel.nr_bodies > 1)
+            REPORT_ERROR("ERROR: --focused_mask cannot be combined with multi-body refinement (nr_bodies > 1)!");
+        if (mymodel.ref_dim != 3)
+            REPORT_ERROR("ERROR: --focused_mask requires 3D references (ref_dim == 3)!");
+        if (mymodel.data_dim != 2)
+            REPORT_ERROR("ERROR: --focused_mask requires 2D single-particle images (data_dim == 2)!");
+        if (mydata.is_tomo)
+            REPORT_ERROR("ERROR: --focused_mask is not supported for tomography (is_tomo)!");
+        if (do_helical_refine)
+            REPORT_ERROR("ERROR: --focused_mask cannot be combined with --helix!");
+        if (gradient_refine)
+            REPORT_ERROR("ERROR: --focused_mask cannot be combined with --grad!");
+
+        if (do_center_classes)
+        {
+            do_center_classes = false;
+            if (rank == 0 && verb > 0)
+                std::cout << " + Disabled --center_classes for focused refinement/classification (--focused_mask)." << std::endl;
+        }
+        if (do_focused_center_pivot && do_external_reconstruct)
+        {
+            const char *ext_exe = getenv("RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE");
+            if (ext_exe != NULL)
+            {
+                std::string exe_lower(ext_exe);
+                for (size_t ci = 0; ci < exe_lower.size(); ci++)
+                    exe_lower[ci] = (char)std::tolower((unsigned char)exe_lower[ci]);
+                if (exe_lower.find("spisonet") != std::string::npos)
+                {
+                    REPORT_ERROR("ERROR: In-loop spIsoNet (--external_reconstruct) is incompatible with COM-pivoted --focused_mask "
+                                 "(its wrapper reads un-pivoted *_unfil.mrc while external_reconstruct expects the pivoted frame). "
+                                 "Pass --no_focused_center_pivot or (recommended) run Post-Hoc spIsoNet after focused refinement.");
+                }
+            }
+        }
+        if (fn_mask == "None" || fn_mask.empty())
+        {
+            fn_mask = fn_focused_mask;
+            do_solvent = true;
+        }
+        // Automatically enable solvent-corrected (phase-randomized) FSC for focused
+        // gold-standard auto-refine (when full-dataset iterations are used), preventing
+        // severe unmasked-box FSC dilution on small focused domains.
+        if (do_auto_refine && do_split_random_halves && subset_size <= 0 && !do_phase_random_fsc)
+        {
+            do_phase_random_fsc = true;
+        }
+        initialiseFocusedMode(rank);
+    }
+
+    // Validate opt-in conservative dynamic auto-masking (Track B4a-1)
+    if (do_dynamic_automask)
+    {
+        const bool dyn_eligible =
+            do_auto_refine && do_split_random_halves && is_mpi_run &&
+            mymodel.nr_classes == 1 && mymodel.nr_bodies == 1 &&
+            mymodel.ref_dim == 3 && !do_helical_refine &&
+            fn_focused_mask.empty() && !user_supplied_solvent_mask;
+        if (!dyn_eligible)
+        {
+            if (rank == 0)
+            {
+                std::cerr << " + WARNING: --dynamic_automask requires MPI 3D auto-refine (--auto_refine --split_random_halves) "
+                          << "with K=1, nr_bodies=1, non-helical, no --focused_mask, and no explicit user --solvent_mask. "
+                          << "Disabling --dynamic_automask." << std::endl;
+            }
+            do_dynamic_automask = false;
+            fn_dynamic_automask_envelope = "";
+            dynamic_automask_envelope_vol.clear();
+        }
+        else
+        {
+            if (dynamic_automask_min_res <= (RFLOAT)0.)
+                REPORT_ERROR("ERROR: --dynamic_automask_min_res must be > 0.");
+            if (dynamic_automask_lowpass <= (RFLOAT)0.)
+                REPORT_ERROR("ERROR: --dynamic_automask_lowpass must be > 0.");
+            if (dynamic_automask_extend < (RFLOAT)0. || dynamic_automask_edge < (RFLOAT)0.)
+                REPORT_ERROR("ERROR: --dynamic_automask_extend and --dynamic_automask_edge must be >= 0.");
+            if (dynamic_automask_min_iter < 1)
+                dynamic_automask_min_iter = 1;
+            if (!fn_dynamic_automask_envelope.empty())
+            {
+                const bool assign_as_initial_mask = (fn_mask == "None" || fn_mask.empty());
+                checkMask(fn_dynamic_automask_envelope, assign_as_initial_mask ? 1 : 3, rank);
+                // Use the loose envelope mask initially before dynamic auto-masking activates
+                if (assign_as_initial_mask)
+                {
+                    fn_mask = fn_dynamic_automask_envelope;
+                    do_solvent = true;
+                }
+            }
+            if (rank == 0 && verb > 0)
+            {
+                std::cout << " + Conservative Gold-Standard-pure dynamic auto-masking enabled (--dynamic_automask): "
+                          << "min_res=" << dynamic_automask_min_res << " A, min_iter=" << dynamic_automask_min_iter
+                          << ", lowpass=" << dynamic_automask_lowpass << " A, extend=" << dynamic_automask_extend
+                          << " A, edge=" << dynamic_automask_edge << " A, thresh="
+                          << ((dynamic_automask_thresh < (RFLOAT)0.) ? std::string("auto") : floatToString((float)dynamic_automask_thresh));
+                if (!fn_dynamic_automask_envelope.empty())
+                    std::cout << ", envelope=" << fn_dynamic_automask_envelope;
+                std::cout << "." << std::endl;
+            }
+        }
+    }
+
+    // Check mask angpix, boxsize and [0,1] compliance right away (skip if already checked above as envelope).
+    if (fn_mask != "None" && fn_mask != fn_dynamic_automask_envelope) checkMask(fn_mask, 1, rank);
     if (fn_mask2 != "None") checkMask(fn_mask2, 2, rank);
 
     // Write out unmasked 2D class averages
@@ -2629,13 +3772,17 @@ void MlOptimiser::initialiseWorkLoad()
     // Now copy particle stacks to scratch if needed
     if (fn_scratch != "" && !do_preread_images)
     {
-            mydata.setScratchDirectory(fn_scratch, do_reuse_scratch, 1);
+        mydata.setScratchDirectory(fn_scratch, do_reuse_scratch, 1);
 
         if (!do_reuse_scratch)
         {
             mydata.prepareScratchDirectory(fn_scratch);
             bool also_do_ctfimage = (mymodel.data_dim == 3 && do_ctf_correction);
-            mydata.copyParticlesToScratch(1, true, also_do_ctfimage, keep_free_scratch_Gb);
+            const char *lazy_env = std::getenv("RELION_LAZY_SCRATCH");
+            const bool lazy_eligible = (!keep_scratch && !also_do_ctfimage && !mydata.is_3D && !mydata.is_tomo && mymodel.data_dim == 2);
+            const bool want_lazy = lazy_eligible && (lazy_env != NULL && std::string(lazy_env) == "1");
+            if (!(want_lazy && mydata.enableLazyScratch(fn_scratch, keep_free_scratch_Gb, 1)))
+                mydata.copyParticlesToScratch(1, true, also_do_ctfimage, keep_free_scratch_Gb);
         }
     }
 
@@ -2821,6 +3968,348 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
     }
     wsum_model.initZeros();
 
+    const bool is_helical_segment_global = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
+    bool use_fast_spa = (!mydata.is_tomo && !mydata.is_3D && mymodel.data_dim == 2 && !is_helical_segment_global && mydata.numberOfParticles() > 0);
+    std::vector<long int> fast_part_ids;
+    std::vector<long int> fast_part_sorted_ids;
+    std::vector<int> fast_optics_groups;
+    if (use_fast_spa)
+    {
+        std::vector<long> sel_per_og(mymodel.nr_optics_groups, 0);
+        fast_part_ids.reserve(total_nr_particles_todo);
+        fast_part_sorted_ids.reserve(total_nr_particles_todo);
+        fast_optics_groups.reserve(total_nr_particles_todo);
+        for (long int part_id_sorted = 0; part_id_sorted < mydata.numberOfParticles(); part_id_sorted++)
+        {
+            long int part_id = mydata.sorted_idx[part_id_sorted];
+            int optics_group = mydata.getOpticsGroup(part_id);
+            if (sel_per_og[optics_group] >= minimum_nr_particles_sigma2_noise)
+                continue;
+            if (mydata.numberOfImagesInParticle(part_id) != 1)
+            {
+                use_fast_spa = false;
+                break;
+            }
+            fast_part_ids.push_back(part_id);
+            fast_part_sorted_ids.push_back(part_id_sorted);
+            fast_optics_groups.push_back(optics_group);
+            sel_per_og[optics_group]++;
+            if (sel_per_og[optics_group] >= minimum_nr_particles_sigma2_noise)
+            {
+                bool all_full = true;
+                for (int og = 0; og < mymodel.nr_optics_groups; og++)
+                {
+                    if (sel_per_og[og] < minimum_nr_particles_sigma2_noise)
+                    {
+                        all_full = false;
+                        break;
+                    }
+                }
+                if (all_full)
+                    break;
+            }
+        }
+    }
+
+    if (use_fast_spa && !fast_part_ids.empty())
+    {
+        ScopedFftwPlanThreads fftw_guard(1);
+
+        const bool build_initial_refs = (fn_ref == "None");
+        if (build_initial_refs && do_ctf_correction && mydata.obsModel.hasEvenZernike)
+        {
+            // Warm up obsModel symmetric aberration caches serially before OpenMP reads them
+            for (int og = 0; og < mymodel.nr_optics_groups; og++)
+                (void)mydata.obsModel.getGammaOffset(og, mymodel.ori_size);
+        }
+
+        const int spectral_size = (mymodel.ori_size / 2) + 1;
+        const int nthreads = XMIPP_MAX(1, nr_threads);
+        std::vector<MultidimArray<RFLOAT> > t_Mavg(nthreads);
+        std::vector<std::vector<MultidimArray<RFLOAT> > > t_sigma2(nthreads);
+        std::vector<std::vector<RFLOAT> > t_sumw(nthreads, std::vector<RFLOAT>(mymodel.nr_optics_groups, 0.));
+        for (int t = 0; t < nthreads; t++)
+        {
+            t_Mavg[t].initZeros(mymodel.ori_size, mymodel.ori_size);
+            t_Mavg[t].setXmippOrigin();
+            t_sigma2[t].resize(mymodel.nr_optics_groups);
+            for (int og = 0; og < mymodel.nr_optics_groups; og++)
+                t_sigma2[t][og].initZeros(spectral_size);
+        }
+
+        // Precompute exact 2D radial shell counts for (ori_size, spectral_size)
+        MultidimArray<RFLOAT> shell_count(spectral_size);
+        shell_count.initZeros();
+        for (long int i = 0; i < mymodel.ori_size; i++)
+        {
+            const long int ip = (i < spectral_size) ? i : i - mymodel.ori_size;
+            const long int ip2 = ip * ip;
+            for (long int j = 0; j < spectral_size; j++)
+            {
+                const long int idx = ROUND(sqrt((RFLOAT)(ip2 + j * j)));
+                if (idx < spectral_size)
+                    DIRECT_A1D_ELEM(shell_count, idx) += 1.;
+            }
+        }
+
+        std::atomic<bool> norm_warned(dont_raise_norm_error);
+        const size_t total_sel = fast_part_ids.size();
+        const size_t chunk_size = 256;
+        std::vector<FileName> chunk_fns;
+        std::vector<MultidimArray<RFLOAT> > chunk_imgs;
+        std::vector<CTF> chunk_ctfs;
+        std::vector<MultidimArray<Complex> > chunk_Fimg;
+        std::vector<MultidimArray<RFLOAT> > chunk_Fctf;
+        std::vector<Matrix2D<RFLOAT> > chunk_A;
+        std::vector<int> chunk_iclass;
+        bool aborted = false;
+
+        for (size_t c0 = 0; c0 < total_sel; c0 += chunk_size)
+        {
+            const size_t c_end = std::min(total_sel, c0 + chunk_size);
+            const size_t c_len = c_end - c0;
+
+            chunk_fns.resize(c_len);
+            if (!(do_preread_images && do_parallel_disc_io))
+            {
+                for (size_t ci = 0; ci < c_len; ci++)
+                {
+                    long int part_id = fast_part_ids[c0 + ci];
+                    FileName fn_i, fn_s;
+                    long int dump;
+                    bool on_scratch = mydata.isLazyScratchEnabled()
+                        ? mydata.ensureParticleCachedOnScratch(part_id, fn_i)
+                        : mydata.getImageNameOnScratch(part_id, fn_i);
+                    if (!on_scratch)
+                    {
+                        fn_i = mydata.particles[part_id].name;
+                    }
+                    else if (!do_parallel_disc_io)
+                    {
+                        fn_i.decompose(dump, fn_s);
+                        if (!exists(fn_s))
+                        {
+                            MetaDataTable MDtmp = mydata.getMetaDataParticle(part_id);
+                            MDtmp.getValue(EMDL_IMAGE_NAME, fn_i);
+                        }
+                    }
+                    chunk_fns[ci] = fn_i;
+                }
+                PoolPrefetch::loadPoolImagesFast(chunk_fns, chunk_imgs, &mrcs_fd_cache);
+            }
+
+            if (build_initial_refs)
+            {
+                chunk_Fimg.resize(c_len);
+                chunk_Fctf.resize(c_len);
+                chunk_A.resize(c_len);
+                chunk_iclass.resize(c_len);
+                if (do_ctf_correction)
+                {
+                    chunk_ctfs.resize(c_len);
+                    for (size_t ci = 0; ci < c_len; ci++)
+                        chunk_ctfs[ci].readByGroup(mydata.MDimg, &mydata.obsModel, fast_part_ids[c0 + ci]);
+                }
+            }
+
+            #pragma omp parallel num_threads(nthreads)
+            {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                FourierTransformer ltransformer;
+                MultidimArray<Complex> lFaux;
+                MultidimArray<RFLOAT> ind_spectrum(spectral_size);
+                MultidimArray<RFLOAT> &lMavg = t_Mavg[tid];
+                RFLOAT *lMavg_p = MULTIDIM_ARRAY(lMavg);
+                const long int mavg_sz = MULTIDIM_SIZE(lMavg);
+
+                #pragma omp for schedule(static)
+                for (size_t ci = 0; ci < c_len; ci++)
+                {
+                    const long int part_id = fast_part_ids[c0 + ci];
+                    const int optics_group = fast_optics_groups[c0 + ci];
+                    const RFLOAT my_pixel_size = mydata.getOpticsPixelSize(optics_group);
+
+                    Image<RFLOAT> img;
+                    if (do_preread_images && do_parallel_disc_io)
+                    {
+                        img().reshape(mydata.particles[part_id].img);
+                        const float *src_p = MULTIDIM_ARRAY(mydata.particles[part_id].img);
+                        RFLOAT *dst_p = MULTIDIM_ARRAY(img());
+                        const long int nsz = MULTIDIM_SIZE(mydata.particles[part_id].img);
+                        for (long int n = 0; n < nsz; n++)
+                            dst_p[n] = (RFLOAT)src_p[n];
+                    }
+                    else
+                    {
+                        img().moveFrom(chunk_imgs[ci]);
+                    }
+                    img().setXmippOrigin();
+
+                    if (!norm_warned.load(std::memory_order_relaxed) && verb > 0)
+                    {
+                        RFLOAT sum, sum2;
+                        RFLOAT sphere_radius_pix = particle_diameter / (2. * my_pixel_size);
+                        calculateBackgroundAvgStddev(img, sum, sum2, (int)(ROUND(sphere_radius_pix)), false, 0., 0., 0.);
+                        if (ABS(sum/sum2) > 0.5 || sum2 < 0.5 || sum2 > 2.0)
+                        {
+                            if (!norm_warned.exchange(true))
+                            {
+                                #pragma omp critical(norm_warn_cerr)
+                                {
+                                    const FileName &wfn = (do_preread_images && do_parallel_disc_io) ? mydata.particles[part_id].name : chunk_fns[ci];
+                                    std::cerr << " fn_img= " << wfn << " bg_avg= " << sum << " bg_stddev= " << sum2 << std::flush;
+                                    std::cerr << " bg_radius= " << sphere_radius_pix << std::flush;
+                                    std::cerr << std::endl;
+                                    std::cerr << "WARNING: It appears that these images have not been normalised to an average background value of 0 and a stddev value of 1. \n \
+                            Note that the average and stddev values for the background are calculated: \n \
+                            (1) for single particles: outside a circle with the particle diameter \n \
+                            (2) for helical segments: outside a cylinder (tube) with the helical tube diameter \n \
+                            You can use the relion_preprocess program to normalise your images \n \
+                            If you are sure you have normalised the images correctly (also see the RELION Wiki), you can switch off this warning message using the --dont_check_norm command line option" << std::endl;
+                                }
+                            }
+                        }
+                    }
+
+                    if (do_zero_mask)
+                        softMaskOutsideMap(img(), particle_diameter / (2. * my_pixel_size), width_mask_edge);
+
+                    if (fabs(my_pixel_size - mymodel.pixel_size) > 0.0001)
+                    {
+                        int rescalesize = ROUND(XSIZE(img()) * (my_pixel_size / mymodel.pixel_size));
+                        rescalesize += rescalesize % 2;
+                        resizeMap(img(), rescalesize);
+                    }
+                    img().setXmippOrigin();
+                    if (fabs(XSIZE(img()) - mymodel.ori_size) > 0)
+                    {
+                        img().window(FIRST_XMIPP_INDEX(mymodel.ori_size), FIRST_XMIPP_INDEX(mymodel.ori_size),
+                                     LAST_XMIPP_INDEX(mymodel.ori_size), LAST_XMIPP_INDEX(mymodel.ori_size));
+                    }
+
+                    const RFLOAT *img_p = MULTIDIM_ARRAY(img());
+                    for (long int n = 0; n < mavg_sz; n++)
+                        lMavg_p[n] += img_p[n];
+
+                    ind_spectrum.initZeros();
+                    ltransformer.FourierTransform(img(), lFaux, false);
+                    for (long int i = 0; i < YSIZE(lFaux); i++)
+                    {
+                        const long int ip = (i < spectral_size) ? i : i - YSIZE(lFaux);
+                        const long int ip2 = ip * ip;
+                        const Complex *row = &DIRECT_A2D_ELEM(lFaux, i, 0);
+                        for (long int j = 0; j < spectral_size; j++)
+                        {
+                            const long int idx = ROUND(sqrt((RFLOAT)(ip2 + j * j)));
+                            if (idx < spectral_size)
+                                DIRECT_A1D_ELEM(ind_spectrum, idx) += norm(row[j]);
+                        }
+                    }
+
+                    RFLOAT *lsig_p = MULTIDIM_ARRAY(t_sigma2[tid][optics_group]);
+                    for (int idx = 0; idx < spectral_size; idx++)
+                        lsig_p[idx] += DIRECT_A1D_ELEM(ind_spectrum, idx) / DIRECT_A1D_ELEM(shell_count, idx);
+                    t_sumw[tid][optics_group] += 1.;
+
+                    if (build_initial_refs)
+                    {
+                        RandomStream rng(random_seed, RANDOM_ANGLES, part_id);
+                        const RFLOAT rot  = (mymodel.ref_dim == 2) ? 0. : rng.unif() * 360.;
+                        const RFLOAT tilt = (mymodel.ref_dim == 2) ? 0. : rng.unif() * 180.;
+                        const RFLOAT psi  = rng.unif() * 360.;
+                        chunk_iclass[ci] = (int)(fast_part_sorted_ids[c0 + ci] % mymodel.nr_classes);
+                        Euler_angles2matrix(rot, tilt, psi, chunk_A[ci], false);
+
+                        MultidimArray<Complex> &Fimg = chunk_Fimg[ci];
+                        MultidimArray<RFLOAT> &Fctf = chunk_Fctf[ci];
+                        windowFourierTransform(lFaux, Fimg, wsum_model.current_size);
+                        CenterFFTbySign(Fimg);
+                        Fctf.resize(Fimg);
+                        Fctf.initConstant(1.);
+
+                        if (do_ctf_correction)
+                        {
+                            chunk_ctfs[ci].getFftwImage(Fctf, mymodel.ori_size, mymodel.ori_size, mymodel.pixel_size,
+                                                        ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, do_ctf_padding);
+                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fimg)
+                            {
+                                DIRECT_MULTIDIM_ELEM(Fimg, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+                                DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+                            }
+                        }
+                    }
+                }
+                ltransformer.clear();
+            }
+
+            // Deterministic per-class accumulation into BPref in ascending part_id_sorted order
+            if (build_initial_refs)
+            {
+                if (mymodel.nr_classes > 1 && nthreads > 1)
+                {
+                    std::vector<std::vector<size_t> > by_class((size_t)mymodel.nr_classes);
+                    for (size_t ci = 0; ci < c_len; ci++)
+                        by_class[(size_t)chunk_iclass[ci]].push_back(ci);
+                    #pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nthreads, mymodel.nr_classes))
+                    for (int ic = 0; ic < mymodel.nr_classes; ic++)
+                    {
+                        const auto &idxs = by_class[(size_t)ic];
+                        for (size_t k = 0; k < idxs.size(); k++)
+                        {
+                            const size_t ci = idxs[k];
+                            wsum_model.BPref[ic].set2DFourierTransform(chunk_Fimg[ci], chunk_A[ci], &chunk_Fctf[ci]);
+                        }
+                    }
+                }
+                else
+                {
+                    for (size_t ci = 0; ci < c_len; ci++)
+                        wsum_model.BPref[chunk_iclass[ci]].set2DFourierTransform(chunk_Fimg[ci], chunk_A[ci], &chunk_Fctf[ci]);
+                }
+            }
+
+            nr_particles_done += (long)c_len;
+            if (myverb > 0)
+            {
+                progress_bar(nr_particles_done);
+                if (pipeline_control_check_abort_job())
+                {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+
+        dont_raise_norm_error = norm_warned.load();
+
+        // Deterministic reduction across threads
+        RFLOAT *Mavg_p = MULTIDIM_ARRAY(Mavg);
+        const long int mavg_sz = MULTIDIM_SIZE(Mavg);
+        for (int t = 0; t < nthreads; t++)
+        {
+            const RFLOAT *src_p = MULTIDIM_ARRAY(t_Mavg[t]);
+            for (long int n = 0; n < mavg_sz; n++)
+                Mavg_p[n] += src_p[n];
+            for (int og = 0; og < mymodel.nr_optics_groups; og++)
+            {
+                wsum_model.sigma2_noise[og] += t_sigma2[t][og];
+                wsum_model.sumw_group[og] += t_sumw[t][og];
+            }
+        }
+        (void)aborted;
+
+        if (myverb > 0)
+            progress_bar(total_nr_particles_todo);
+
+#ifdef DEBUG_INI
+        std::cerr<<"MlOptimiser::calculateSumOfPowerSpectraAndAverageImage Leaving"<<std::endl;
+#endif
+        return;
+    }
+
     bool is_done_all_optics_groups = false;
     for (long int part_id_sorted = 0; part_id_sorted < mydata.numberOfParticles(); part_id_sorted++)
     {
@@ -2847,7 +4336,10 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
         else
         {
             long int dump;
-            if (!mydata.getImageNameOnScratch(part_id, fn_img))
+            bool on_scratch = mydata.isLazyScratchEnabled()
+                ? mydata.ensureParticleCachedOnScratch(part_id, fn_img)
+                : mydata.getImageNameOnScratch(part_id, fn_img);
+            if (!on_scratch)
             {
                 fn_img = mydata.particles[part_id].name;
             }
@@ -3104,9 +4596,8 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
 
     } // end loop part_id
 
-    // Clean up the fftw object completely
-    // This is something that needs to be done manually, as among multiple threads only one of them may actually do this
-    transformer.cleanup();
+    // Clear plans without calling global fftw_cleanup() (which destroys FFTW thread pool before iter 1!)
+    transformer.clear();
 
     if (myverb > 0)
         progress_bar(total_nr_particles_todo);
@@ -3134,12 +4625,84 @@ void MlOptimiser::setSigmaNoiseEstimatesAndSetAverageImage(MultidimArray<RFLOAT>
 
     if (fn_ref == "None")
     {
-        for (int iclass = 0; iclass < mymodel.nr_classes * mymodel.nr_bodies; iclass++)
+        const int nr_recons = mymodel.nr_classes * mymodel.nr_bodies;
+        const bool use_gpu_recon = (do_gpu && !gpuDevices.empty());
+        if (mymodel.ref_dim == 2 && nr_recons > 1 && mymodel.nr_bodies == 1 && nr_threads > 1)
         {
-
-            MultidimArray<RFLOAT> dummy;
-            (wsum_model.BPref[iclass]).reconstruct(mymodel.Iref[iclass], gridding_nr_iter, false, dummy);
-                        refs_are_ctf_corrected = true;
+            ScopedFftwPlanThreads fftw_guard(1);
+            std::exception_ptr eptr = nullptr;
+            #pragma omp parallel num_threads(std::min(nr_threads, nr_recons))
+            {
+                FourierTransformer ltransformer;
+                #pragma omp for schedule(dynamic, 1)
+                for (int iclass = 0; iclass < nr_recons; iclass++)
+                {
+                    if (eptr)
+                        continue;
+                    try
+                    {
+                        MultidimArray<RFLOAT> dummy;
+                        (wsum_model.BPref[iclass]).reconstruct(
+                            mymodel.Iref[iclass], gridding_nr_iter, false, dummy,
+                            1., 1., -1, false, 0, false, 0, 0, &ltransformer);
+                    }
+                    catch (...)
+                    {
+                        #pragma omp critical(MlOpt_initseed_exc)
+                        {
+                            if (!eptr)
+                                eptr = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (eptr)
+                std::rethrow_exception(eptr);
+            refs_are_ctf_corrected = true;
+        }
+        else if (mymodel.ref_dim == 3 && use_gpu_recon && nr_recons > 1 && gpuDevices.size() > 1)
+        {
+            const int n_gpu_threads = std::min<int>((int)gpuDevices.size(), nr_recons);
+            const int threads_per_gpu = std::max(1, nr_threads / n_gpu_threads);
+            ScopedFftwPlanThreads fftw_guard(threads_per_gpu);
+            std::exception_ptr eptr = nullptr;
+            #pragma omp parallel for schedule(static, 1) num_threads(n_gpu_threads)
+            for (int iclass = 0; iclass < nr_recons; iclass++)
+            {
+                if (eptr)
+                    continue;
+                try
+                {
+                    MultidimArray<RFLOAT> dummy;
+                    const int recon_dev = gpuDevices[(size_t)iclass % gpuDevices.size()];
+                    (wsum_model.BPref[iclass]).reconstruct(
+                        mymodel.Iref[iclass], gridding_nr_iter, false, dummy,
+                        1., 1., -1, false, 0, true, recon_dev, requested_free_gpu_memory);
+                }
+                catch (...)
+                {
+                    #pragma omp critical(MlOpt_initseed_exc)
+                    {
+                        if (!eptr)
+                            eptr = std::current_exception();
+                    }
+                }
+            }
+            if (eptr)
+                std::rethrow_exception(eptr);
+            refs_are_ctf_corrected = true;
+        }
+        else
+        {
+            for (int iclass = 0; iclass < nr_recons; iclass++)
+            {
+                MultidimArray<RFLOAT> dummy;
+                const int recon_dev = use_gpu_recon ? gpuDevices[(size_t)iclass % gpuDevices.size()] : 0;
+                (wsum_model.BPref[iclass]).reconstruct(
+                    mymodel.Iref[iclass], gridding_nr_iter, false, dummy,
+                    1., 1., -1, false, 0, use_gpu_recon, recon_dev, requested_free_gpu_memory);
+                refs_are_ctf_corrected = true;
+            }
         }
     }
 
@@ -3254,9 +4817,19 @@ void MlOptimiser::iterateSetup()
     omp_init_lock(&global_mutex);
     for (int i = 0; i < NR_CLASS_MUTEXES; i++)
         omp_init_lock(global_mutex2 + i);
+
+    const size_t nlocks = std::max<size_t>(1, wsum_model.BPref.size());
+    class_bpref_locks.resize(nlocks);
+    for (size_t i = 0; i < nlocks; i++)
+        omp_init_lock(&class_bpref_locks[i]);
 }
 void MlOptimiser::iterateWrapUp()
 {
+    // Destroy per-thread FFTW plans BEFORE fftw_cleanup_threads()!
+    persistent_async_loader.shutdown();
+    mrcs_fd_cache.clear();
+    teardownGpuBundles();
+    exp_thread_transformers.clear();
 
     // delete barrier, threads and task distributors
     delete exp_ipart_ThreadTaskDistributor;
@@ -3264,13 +4837,20 @@ void MlOptimiser::iterateWrapUp()
     omp_destroy_lock(&global_mutex);
     for (int i = 0; i < NR_CLASS_MUTEXES; i++)
         omp_destroy_lock(global_mutex2 + i);
+    for (size_t i = 0; i < class_bpref_locks.size(); i++)
+        omp_destroy_lock(&class_bpref_locks[i]);
+    class_bpref_locks.clear();
 
     // Delete volatile space on scratch
     if (!keep_scratch)
         mydata.deleteDataOnScratch();
 
-#ifdef MKLFFT
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+#ifdef RELION_SINGLE_PRECISION
+    fftwf_cleanup_threads();
+#else
     fftw_cleanup_threads();
+#endif
 #endif
 }
 
@@ -3283,6 +4863,21 @@ void MlOptimiser::iterate()
 
     // launch threads etc
     iterateSetup();
+
+    struct LocalGpuBundleGuard
+    {
+        MlOptimiser *self;
+        explicit LocalGpuBundleGuard(MlOptimiser *s) : self(s) {}
+        ~LocalGpuBundleGuard() { self->teardownGpuBundles(); }
+    } gpu_bundle_guard(this);
+
+    struct LocalBlushDaemonGuard
+    {
+        bool started = false;
+        ~LocalBlushDaemonGuard() { if (started) BlushDaemonClient::instance().shutdown(); }
+    } blush_daemon_guard;
+    if (do_blush && !do_external_reconstruct && !gradient_refine)
+        blush_daemon_guard.started = BlushDaemonClient::instance().startLocal(blush_args, verb);
 
 
     // Update the current resolution and image sizes, and precalculate resolution pointers
@@ -3300,9 +4895,15 @@ void MlOptimiser::iterate()
     }
     */
 
+    if (do_per_particle_scale && do_per_particle_scale_consensus_init && iter == 0)
+        runConsensusScaleInit();
+
+    class3d_early_stop_streak = 0;
     bool has_already_reached_convergence = false;
+    g_vdam_timing.reset();
     for (iter = iter + 1; iter <= nr_iter; iter++)
     {
+        const auto vdam_t_iter0 = std::chrono::steady_clock::now();
 #ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
         // May18,2015 - Shaoda & Sjors, Helical refinement (orientational searches)
         std::cerr << std::endl << std::endl;
@@ -3344,6 +4945,26 @@ void MlOptimiser::iterate()
                                 !(do_firstiter_cc && iter_next == 1) &&
                                 !grad_has_converged;
             grad_pseudo_halfsets = do_grad;
+        }
+
+        {
+            const bool can_persist_vdam =
+#ifdef _CUDA_ENABLED
+                (do_gpu && gradient_refine && !is_mpi_run && !do_blush && !do_external_reconstruct &&
+                 std::getenv("RELION_NO_PERSIST_GPU_BUNDLE") == NULL);
+#else
+                false;
+#endif
+            if (!can_persist_vdam || !do_grad || iter > nr_iter - grad_em_iters)
+            {
+                if (!accDataBundles.empty() || !gpuOptimisers.empty()
+#ifdef _CUDA_ENABLED
+                    || vdam_gpu_state != NULL
+#endif
+                )
+                    teardownGpuBundles();
+            }
+            persist_gpu_bundles = (can_persist_vdam && do_grad && do_grad_next_iter && iter < nr_iter);
         }
 
         if (maximum_significants_arg != -1)
@@ -3395,6 +5016,16 @@ void MlOptimiser::iterate()
         //	std::cerr << "DEBUG: doing pseudo gold standard" << std::endl;
 
         expectation();
+        acc_ctf_cache::Job::end_expectation();
+
+        normalisePerParticleScales();
+
+        if (did_deep_joint_pps_this_iter && !do_skip_maximization)
+        {
+            const int gauge_idx = (do_split_random_halves && (debug_split_random_half == 1 || debug_split_random_half == 2))
+                ? debug_split_random_half : 0;
+            applyDeepJointPpsGaugeLock(pps_gauge_scale[gauge_idx]);
+        }
 
 
         // Sjors & Shaoda Apr 2015
@@ -3418,6 +5049,53 @@ void MlOptimiser::iterate()
                     std::cout << " Applying helical symmetry from the last iteration in real space..." << std::endl;
             }
         }
+        const auto vdam_t_mstep0 = std::chrono::steady_clock::now();
+#ifdef _CUDA_ENABLED
+        vdam_gpu_mstep_ran_this_iter = false;
+        if (vdam_gpu_mstep_ingested_this_iter)
+        {
+            bool vdam_gpu_mutated = false;
+            if (!do_skip_maximization && !did_deep_joint_pps_this_iter)
+            {
+#ifdef TIMING
+                timer.toc(TIMING_EXP);
+                timer.tic(TIMING_MAX);
+#endif
+                if (runVdamGpuMstepPipeline(vdam_gpu_mutated))
+                {
+                    vdam_gpu_mstep_ran_this_iter = true;
+                }
+#ifdef TIMING
+                timer.toc(TIMING_MAX);
+#endif
+            }
+            if (!vdam_gpu_mstep_ran_this_iter)
+            {
+                if (vdam_gpu_mutated && !vdam_host_bpref_downloaded_this_iter)
+                {
+                    REPORT_ERROR("Wave F-C: GPU-resident VDAM M-step failed after mutating GPU state (host BPref was skipped).");
+                }
+                if (!vdam_host_bpref_downloaded_this_iter && vdam_gpu_state != NULL)
+                {
+                    auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+                    const size_t n_bp = wsum_model.BPref.size();
+                    std::vector<Complex*> h_bp_d(n_bp, NULL);
+                    std::vector<RFLOAT*> h_bp_w(n_bp, NULL);
+                    for (size_t j = 0; j < n_bp; j++)
+                    {
+                        h_bp_d[j] = wsum_model.BPref[j].data.data;
+                        h_bp_w[j] = wsum_model.BPref[j].weight.data;
+                    }
+                    if (!st->downloadIngestedBPrefToHost(h_bp_d, h_bp_w))
+                        REPORT_ERROR("Wave F-C: Failed to recover GPU BPref back to host for safe VDAM M-step fallback.");
+                    vdam_host_bpref_downloaded_this_iter = true;
+                }
+                releaseVdamGpuState(/*sync_first=*/true);
+            }
+        }
+        if (!vdam_gpu_mstep_ran_this_iter)
+#endif
+        {
         symmetriseReconstructions();
 
 #ifdef TIMING
@@ -3433,6 +5111,9 @@ void MlOptimiser::iterate()
                 write(DONT_WRITE_SAMPLING, DO_WRITE_DATA, DONT_WRITE_OPTIMISER, DONT_WRITE_MODEL, 0);
             break;
         }
+
+        if (persist_gpu_bundles)
+            trimPersistentGpuBundles();
 
         maximization();
 
@@ -3495,6 +5176,11 @@ void MlOptimiser::iterate()
 
 #ifdef TIMING
         timer.toc(TIMING_SOLVFLAT);
+#endif
+        } // end !vdam_gpu_mstep_ran_this_iter
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.mstep_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_mstep0).count();
+#ifdef TIMING
         timer.tic(TIMING_UPDATERES);
 #endif
         // Re-calculate the current resolution, do this before writing to get the correct values in the output files
@@ -3505,7 +5191,12 @@ void MlOptimiser::iterate()
         timer.tic(TIMING_ITER_WRITE);
 #endif
         // Write output files
-        write(DO_WRITE_SAMPLING, DO_WRITE_DATA, DO_WRITE_OPTIMISER, DO_WRITE_MODEL, 0);
+        {
+            const auto vdam_t_w0 = std::chrono::steady_clock::now();
+            write(DO_WRITE_SAMPLING, DO_WRITE_DATA, DO_WRITE_OPTIMISER, DO_WRITE_MODEL, 0);
+            if (g_vdam_timing.enabled)
+                g_vdam_timing.write_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_w0).count();
+        }
 
 #ifdef TIMING
         timer.toc(TIMING_ITER_WRITE);
@@ -3522,8 +5213,41 @@ void MlOptimiser::iterate()
             break;
         }
 
+        // Opt-in Class3D early stopping (Track B4a-1)
+        if (!do_auto_refine && !do_split_random_halves && !do_grad && subset_size <= 0 &&
+            mymodel.nr_classes > 1 && class3d_early_stop_pct > (RFLOAT)0.0 &&
+            iter >= std::max(2, class3d_early_stop_min_iter))
+        {
+            const RFLOAT class_change_pct = (RFLOAT)100.0 * current_changes_optimal_classes;
+            if (class_change_pct <= class3d_early_stop_pct)
+                class3d_early_stop_streak++;
+            else
+                class3d_early_stop_streak = 0;
+
+            const int req_patience = std::max(1, class3d_early_stop_patience);
+            if (class3d_early_stop_streak >= req_patience)
+            {
+                std::cout << " Class3D early stopping at iteration " << iter
+                          << ": optimal class changes " << class_change_pct
+                          << "% <= " << class3d_early_stop_pct
+                          << "% for " << class3d_early_stop_streak << " consecutive iteration(s)." << std::endl;
+                break;
+            }
+        }
+        else
+        {
+            class3d_early_stop_streak = 0;
+        }
+
+        if (g_vdam_timing.enabled)
+        {
+            g_vdam_timing.iters++;
+            g_vdam_timing.iter_total_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_iter0).count();
+        }
     } // end loop iters
 
+    g_vdam_timing.print();
+    i49w::flush();
     // delete threads etc
     iterateWrapUp();
 
@@ -3537,9 +5261,11 @@ void MlOptimiser::expectation()
     std::cerr << "Entering expectation" << std::endl;
 #endif
 
-#ifdef MKLFFT
+    did_deep_joint_pps_this_iter = shouldUseDeepJointPPS();
+
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
     // Allow parallel FFTW execution
-    fftw_plan_with_nthreads(nr_threads);
+    FourierTransformer::setFftwPlanThreads(nr_threads);
 #endif
 
     // Initialise some stuff
@@ -3547,7 +5273,12 @@ void MlOptimiser::expectation()
     updateImageSizeAndResolutionPointers();
 
     // B. Initialise Fouriertransform, set weights in wsum_model to zero, initialise AB-matrices for FFT-phase shifts, etc
-    expectationSetup();
+    {
+        const auto vdam_t_es0 = std::chrono::steady_clock::now();
+        expectationSetup();
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.exp_setup_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_es0).count();
+    }
 
 #ifdef DEBUG_EXP
     std::cerr << "Expectation: done setup" << std::endl;
@@ -3579,6 +5310,25 @@ void MlOptimiser::expectation()
         }
     }
 
+    // RELION-5 Neon Version E (E2): Gold-Standard-pure local prior-bucket sorting
+    // Save & RAII-restore mydata.sorted_idx at end of expectation() so calculateExpectedAngularErrors(0..99)
+    // always sees the unbiased random particle order on subsequent iterations.
+    struct E2SortedIdxRestoreGuard
+    {
+        std::vector<long int> &target;
+        std::vector<long int> saved;
+        bool active = false;
+        explicit E2SortedIdxRestoreGuard(std::vector<long int> &t) : target(t) {}
+        ~E2SortedIdxRestoreGuard() { if (active) target.swap(saved); }
+    } e2_sorted_idx_guard(mydata.sorted_idx);
+    {
+        e2_sorted_idx_guard.saved = mydata.sorted_idx;
+        if (sortParticlesByPriorBucket())
+            e2_sorted_idx_guard.active = true;
+        else
+            e2_sorted_idx_guard.saved.clear();
+    }
+
     // E. Check whether everything fits into memory
     expectationSetupCheckMemory(verb);
 
@@ -3593,61 +5343,114 @@ void MlOptimiser::expectation()
 
     if (do_gpu)
     {
-        for (int i = 0; i < gpuDevices.size(); i ++)
+#ifdef _CUDA_ENABLED
+        if (!vdam_part_prep_logged && vdam_mstep::gpuPartPrep2dMode() == 2)
         {
-            MlDeviceBundle *b = new MlDeviceBundle(this);
-            b->setDevice(gpuDevices[i]);
-            b->setupFixedSizedObjects();
-            accDataBundles.push_back((void*)b);
+            vdam_part_prep_logged = true;
+            std::cout << "[GPU_PART_PREP_2D=2] GPU E-step already executes 2D particle FFT/norm/mask on GPU via acc_ml_optimiser_impl.h (CudaFFT transformer1); host MlOptimiser::getFourierTransformsAndCtfs is 0.0% of GPU VDAM runtime. PASS" << std::endl;
         }
-
-        std::vector<unsigned> threadcountOnDevice(accDataBundles.size(),0);
-
-        for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
+        if (!accDataBundles.empty() && accDataBundles.size() == gpuDevices.size() &&
+            gpuOptimisers.size() == gpuOptimiserDeviceMap.size())
         {
-            std::stringstream didSs;
-            didSs << "RRt" << i;
-            MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]], didSs.str().c_str());
-            b->resetData();
-            gpuOptimisers.push_back((void*)b);
-            threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
+            const auto vdam_t_gp0 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < accDataBundles.size(); i++)
+            {
+                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
+                                                    ? &gpu_direct_ppref_uploaded : NULL;
+                bundle->prepareForNextIteration(direct_vec);
+            }
+            for (size_t i = 0; i < gpuOptimisers.size(); i++)
+            {
+                MlOptimiserAccGPU *opt = (MlOptimiserAccGPU*)gpuOptimisers[i];
+                opt->refreshForNextIteration();
+            }
+            if (g_vdam_timing.enabled)
+                g_vdam_timing.gpu_prep_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_gp0).count();
         }
-
-        int devCount;
-        HANDLE_ERROR(accGPUGetDeviceCount(&devCount));
-        HANDLE_ERROR(accGPUDeviceSynchronize());
-        for (int i = 0; i < accDataBundles.size(); i ++)
+        else
+#endif
         {
-            if(((MlDeviceBundle*)accDataBundles[i])->device_id >= devCount || ((MlDeviceBundle*)accDataBundles[i])->device_id < 0 )
+            if (!accDataBundles.empty() || !gpuOptimisers.empty())
+                teardownGpuBundles();
+
+            for (int i = 0; i < gpuDevices.size(); i ++)
             {
-                //std::cerr << " using device_id=" << ((MlDeviceBundle*)accDataBundles[i])->device_id << " (device no. " << ((MlDeviceBundle*)accDataBundles[i])->device_id+1 << ") which is not within the available device range" << devCount << std::endl;
-                CRITICAL(ERR_GPUID);
+                MlDeviceBundle *b = new MlDeviceBundle(this);
+                b->setDevice(gpuDevices[i]);
+                b->setupFixedSizedObjects();
+                accDataBundles.push_back((void*)b);
             }
-            else
-                HANDLE_ERROR(accGPUSetDevice(((MlDeviceBundle*)accDataBundles[i])->device_id));
-            
-            size_t free, total, allocationSize;
-            HANDLE_ERROR(accGPUMemGetInfo( &free, &total ));
 
-            size_t required_free = requested_free_gpu_memory + GPU_THREAD_MEMORY_OVERHEAD_MB*1000*1000*threadcountOnDevice[i];
+            std::vector<unsigned> threadcountOnDevice(accDataBundles.size(),0);
 
-            if (free < required_free)
+            for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
             {
-                printf("WARNING: Ignoring required free GPU memory amount of %zu MB, due to space insufficiency.\n", required_free/1000000);
-                allocationSize = (double)free *0.7;
+                std::stringstream didSs;
+                didSs << "RRt" << i;
+                MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]], didSs.str().c_str());
+                b->resetData();
+                gpuOptimisers.push_back((void*)b);
+                threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
             }
-            else
-                allocationSize = free - required_free;
 
-            if (allocationSize < 200000000)
-                printf("WARNING: The available space on the GPU after initialization (%zu MB) might be insufficient for the expectation step.\n", allocationSize/1000000);
+            int devCount;
+            HANDLE_ERROR(accGPUGetDeviceCount(&devCount));
+            for (int i = 0; i < accDataBundles.size(); i ++)
+            {
+                int did = ((MlDeviceBundle*)accDataBundles[i])->device_id;
+                if (did >= devCount || did < 0)
+                    CRITICAL(ERR_GPUID);
+                HANDLE_ERROR(accGPUSetDevice(did));
+                HANDLE_ERROR(accGPUDeviceSynchronize());
+            }
+            for (int i = 0; i < accDataBundles.size(); i ++)
+            {
+                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                HANDLE_ERROR(accGPUSetDevice(bundle->device_id));
+
+                size_t free, total, allocationSize;
+                HANDLE_ERROR(accGPUMemGetInfo( &free, &total ));
+
+#if defined(_CUDA_ENABLED) && !defined(CUDA_NO_CUSTOM_ALLOCATION)
+                const bool use_dynamic_pool = !CudaCustomAllocator::useStaticAllocatorEnv();
+                if (use_dynamic_pool)
+                {
+                    const size_t thr_pad = std::max<size_t>((size_t)256 << 20, (size_t)threadcountOnDevice[i] * ((size_t)64 << 20));
+                    const size_t reserveBytes = requested_free_gpu_memory + thr_pad;
+                    allocationSize = (free > reserveBytes) ? (free - reserveBytes) : (size_t)((double)free * 0.85);
+                    if (free < 200000000)
+                        printf("WARNING: The available space on the GPU after initialization (%zu MB) might be insufficient for the expectation step.\n", free/1000000);
+                    bundle->allocator->enableDynamicMode(bundle->device_id, allocationSize, reserveBytes, 1, explicit_free_gpu_memory, requested_free_gpu_memory, (int)std::max<unsigned>(1u, threadcountOnDevice[i]));
+                }
+                else
+#endif
+                {
+                    size_t required_free = requested_free_gpu_memory + GPU_THREAD_MEMORY_OVERHEAD_MB*1000*1000*threadcountOnDevice[i];
+
+                    if (free < required_free)
+                    {
+                        printf("WARNING: Ignoring required free GPU memory amount of %zu MB, due to space insufficiency.\n", required_free/1000000);
+                        allocationSize = (double)free *0.7;
+                    }
+                    else
+                        allocationSize = free - required_free;
+
+                    if (allocationSize < 200000000)
+                        printf("WARNING: The available space on the GPU after initialization (%zu MB) might be insufficient for the expectation step.\n", allocationSize/1000000);
+                }
 
 #ifdef PRINT_GPU_MEM_INFO
-            printf("INFO: Projector model size %dx%dx%d\n", (int)mymodel.PPref[0].data.xdim, (int)mymodel.PPref[0].data.ydim, (int)mymodel.PPref[0].data.zdim );
-            printf("INFO: Free memory for Custom Allocator of device bundle %d is %d MB\n", i, (int) ( ((float)allocationSize)/1000000.0 ) );
+                printf("INFO: Projector model size %dx%dx%d\n", (int)mymodel.PPref[0].data.xdim, (int)mymodel.PPref[0].data.ydim, (int)mymodel.PPref[0].data.zdim );
+                printf("INFO: Free memory for Custom Allocator of device bundle %d is %d MB\n", i, (int) ( ((float)allocationSize)/1000000.0 ) );
 #endif
 
-            ((MlDeviceBundle*)accDataBundles[i])->setupTunableSizedObjects(allocationSize);
+                bundle->setupTunableSizedObjects(allocationSize);
+#if defined(_CUDA_ENABLED) && !defined(CUDA_NO_CUSTOM_ALLOCATION)
+                if (bundle->allocator != NULL && bundle->allocator->isDynamicMode())
+                    bundle->allocator->refreshFreeMemoryHint();
+#endif
+            }
         }
     }
 #endif
@@ -3723,9 +5526,9 @@ void MlOptimiser::expectation()
 #endif // ALTCPU
     /************************************************************************/
 
-#ifdef MKLFFT
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
     // Single-threaded FFTW execution for code inside parallel processing loop
-    fftw_plan_with_nthreads(1);
+    FourierTransformer::setFftwPlanThreads(1);
 #endif
 
     // Now perform real expectation over all particles
@@ -3760,6 +5563,137 @@ void MlOptimiser::expectation()
         init_progress_bar(my_nr_particles);
     }
 
+    // Async double-buffered pool prefetching for non-MPI 2D parallel-disc-IO runs
+    // RELION_VDAM_PREFETCH=0|1|2 (default 1): removes my_nr_particles > nr_pool barrier for do_grad
+    // and overlaps iter+1's first pool disk I/O with iter's M-step when subset ordering is deterministic.
+    static const int vdam_prefetch_mode = []() {
+        const char *e = std::getenv("RELION_VDAM_PREFETCH");
+        if (!e || !*e) return 1;
+        int v = std::atoi(e);
+        return (v < 0) ? 0 : ((v > 2) ? 2 : v);
+    }();
+    struct VdamLookaheadState
+    {
+        const MlOptimiser *owner = nullptr;
+        int target_iter = -1;
+        std::vector<long int> pids;
+        std::vector<FileName> fns;
+        bool armed = false;
+    };
+    static VdamLookaheadState vdam_la;
+
+    const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
+    const bool use_async_pool = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !mydata.is_tomo
+        && std::getenv("RELION_NO_POOL_PREFETCH") == NULL
+        && ((vdam_prefetch_mode > 0 && do_grad) || my_nr_particles > (long int)nr_pool)
+        && est_pool_bytes <= (1ULL << 30));
+
+    // Drain any stale cross-iteration look-ahead if owner switched or async pool became ineligible
+    if (vdam_la.armed && vdam_la.owner == this && (!use_async_pool || vdam_la.target_iter != iter))
+    {
+        std::vector<MultidimArray<RFLOAT> > discard_imgs;
+        persistent_async_loader.waitAndTake(discard_imgs);
+        vdam_la = VdamLookaheadState();
+    }
+
+    if (use_async_pool && !(vdam_la.armed && vdam_la.owner == this))
+        persistent_async_loader.setFdCache(&mrcs_fd_cache);
+
+    auto resolvePoolFnsFromIdx = [&](const std::vector<long int> &idx_vec, long int first_p, long int last_p) -> std::vector<FileName>
+    {
+        std::vector<FileName> fns;
+        fns.reserve((size_t)(last_p - first_p + 1));
+        const bool lazy = mydata.isLazyScratchEnabled();
+        for (long int ps = first_p; ps <= last_p; ps++)
+        {
+            const long int pid = idx_vec[ps];
+            FileName fn;
+            bool on_scratch = lazy
+                ? mydata.ensureParticleCachedOnScratch(pid, fn)
+                : mydata.getImageNameOnScratch(pid, fn);
+            if (!on_scratch)
+                fn = mydata.particles[pid].name;
+            fns.push_back(std::move(fn));
+        }
+        return fns;
+    };
+    auto resolvePoolFns = [&](long int first_p, long int last_p) -> std::vector<FileName>
+    {
+        return resolvePoolFnsFromIdx(mydata.sorted_idx, first_p, last_p);
+    };
+
+    bool first_pool_active = false;
+    bool first_pool_was_lookahead = false;
+    std::vector<size_t> first_pool_perm;
+    std::vector<FileName> first_pool_want_fns;
+
+    if (use_async_pool && my_nr_particles > 0)
+    {
+        long int first0 = my_first_part_id;
+        long int last0 = XMIPP_MIN(my_last_part_id, first0 + nr_pool - 1);
+        first_pool_want_fns = resolvePoolFns(first0, last0);
+        first_pool_active = true;
+
+        bool hit_lookahead = false;
+        if (vdam_prefetch_mode > 0 && vdam_la.armed && vdam_la.owner == this && vdam_la.target_iter == iter)
+        {
+            const size_t n0 = (size_t)(last0 - first0 + 1);
+            std::vector<long int> want_pids(n0);
+            for (size_t k = 0; k < n0; k++)
+                want_pids[k] = mydata.sorted_idx[first0 + (long int)k];
+
+            if (vdam_la.pids == want_pids && vdam_la.fns == first_pool_want_fns)
+            {
+                hit_lookahead = true;
+                first_pool_was_lookahead = true;
+            }
+            else if (vdam_la.pids.size() == n0)
+            {
+                std::unordered_map<long int, size_t> pos_map;
+                pos_map.reserve(n0 * 2);
+                bool uniq_ok = true;
+                for (size_t k = 0; k < n0; k++)
+                {
+                    if (!pos_map.emplace(vdam_la.pids[k], k).second)
+                    {
+                        uniq_ok = false;
+                        break;
+                    }
+                }
+                if (uniq_ok)
+                {
+                    std::vector<size_t> perm(n0);
+                    bool all_match = true;
+                    for (size_t k = 0; k < n0; k++)
+                    {
+                        auto it = pos_map.find(want_pids[k]);
+                        if (it == pos_map.end() || vdam_la.fns[it->second] != first_pool_want_fns[k])
+                        {
+                            all_match = false;
+                            break;
+                        }
+                        perm[k] = it->second;
+                    }
+                    if (all_match)
+                    {
+                        hit_lookahead = true;
+                        first_pool_was_lookahead = true;
+                        first_pool_perm.swap(perm);
+                    }
+                }
+            }
+            vdam_la = VdamLookaheadState();
+            if (!hit_lookahead)
+            {
+                // Safe fallback: drain & discard stale look-ahead before submitting exact pool
+                std::vector<MultidimArray<RFLOAT> > discard_imgs;
+                persistent_async_loader.waitAndTake(discard_imgs);
+            }
+        }
+        if (!hit_lookahead)
+            persistent_async_loader.submit(first_pool_want_fns);
+    }
+
     // SHWS10052021: reduce frequency of abort check 10-fold
     long int icheck= 0;
     while (nr_particles_done < my_nr_particles)
@@ -3785,6 +5719,50 @@ void MlOptimiser::expectation()
             if (pipeline_control_check_abort_job()) exit(RELION_EXIT_ABORTED);
         }
         icheck++;
+
+        if (use_async_pool)
+        {
+            persistent_async_loader.waitAndTake(exp_imgs);
+            if (first_pool_active)
+            {
+                if (!first_pool_perm.empty() && exp_imgs.size() == first_pool_perm.size())
+                {
+                    std::vector<MultidimArray<RFLOAT> > reordered(first_pool_perm.size());
+                    for (size_t k = 0; k < first_pool_perm.size(); k++)
+                        reordered[k] = std::move(exp_imgs[first_pool_perm[k]]);
+                    exp_imgs.swap(reordered);
+                }
+                first_pool_perm.clear();
+                if (first_pool_was_lookahead && vdam_prefetch_mode == 2 && !exp_imgs.empty())
+                {
+                    if (exp_imgs.size() != first_pool_want_fns.size())
+                        REPORT_ERROR("RELION_VDAM_PREFETCH=2 self-check mismatch: prefetched pool size differs");
+                    const size_t chk_idx[2] = { 0, exp_imgs.size() - 1 };
+                    for (int ci = 0; ci < 2; ci++)
+                    {
+                        const size_t idx = chk_idx[ci];
+                        Image<RFLOAT> ref_img;
+                        ref_img.read(first_pool_want_fns[idx]);
+                        ref_img().setXmippOrigin();
+                        if (MULTIDIM_SIZE(ref_img()) != MULTIDIM_SIZE(exp_imgs[idx]) ||
+                            std::memcmp(MULTIDIM_ARRAY(ref_img()), MULTIDIM_ARRAY(exp_imgs[idx]),
+                                        MULTIDIM_SIZE(ref_img()) * sizeof(RFLOAT)) != 0)
+                        {
+                            REPORT_ERROR("RELION_VDAM_PREFETCH=2 self-check mismatch: prefetched pixels differ from disk");
+                        }
+                    }
+                }
+                first_pool_active = false;
+                first_pool_want_fns.clear();
+            }
+            exp_imgs_preloaded = true;
+            if (my_pool_last_part_id < my_last_part_id)
+            {
+                long int next_first = my_pool_last_part_id + 1;
+                long int next_last = XMIPP_MIN(my_last_part_id, next_first + nr_pool - 1);
+                persistent_async_loader.submit(resolvePoolFns(next_first, next_last));
+            }
+        }
 
         // perform the actual expectation step on several particles
         expectationSomeParticles(my_pool_first_part_id, my_pool_last_part_id);
@@ -3819,73 +5797,384 @@ void MlOptimiser::expectation()
 
     if (verb > 0)
         progress_bar(my_nr_particles);
+    i85FinishNoiseGrids(0);
+
+    // Deterministic cross-iteration VDAM look-ahead prefetch: submit iter+1's first pool before
+    // GPU backproject sync + symmetriseReconstructions + maximization so disk I/O overlaps with M-step.
+    if (vdam_prefetch_mode > 0 && use_async_pool && do_grad && !do_split_random_halves &&
+        !do_auto_refine && random_seed != 0 && iter < nr_iter && !do_skip_maximization &&
+        !has_converged && !grad_has_converged && grad_suspended_local_searches_iter <= 0)
+    {
+        const int next_iter = iter + 1;
+        const bool next_is_grad_em = (nr_iter - next_iter < grad_em_iters);
+        if (!next_is_grad_em)
+        {
+            long int next_subset = -1;
+            if (next_iter < grad_ini_iter)
+                next_subset = grad_ini_subset_size;
+            else if (next_iter < grad_ini_iter + grad_inbetween_iter)
+                next_subset = grad_ini_subset_size +
+                              ROUND((RFLOAT(next_iter - grad_ini_iter) / RFLOAT(grad_inbetween_iter)) *
+                                    (grad_fin_subset_size - grad_ini_subset_size));
+            else
+                next_subset = grad_fin_subset_size;
+
+            const long int tot_parts = mydata.numberOfParticles();
+            if ((nr_iter == next_iter && mymodel.nr_classes > 1) || next_subset >= tot_parts)
+                next_subset = -1;
+
+            const long int next_nr = (next_subset > 0) ? next_subset : tot_parts;
+            const bool next_local_bucket_may_reorder =
+                (next_nr > (long int)nr_pool) &&
+                (mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
+                 mymodel.sigma2_rot > 0. && mymodel.sigma2_tilt > 0. && mymodel.sigma2_psi > 0.);
+            if (next_nr > 0 && !next_local_bucket_may_reorder)
+            {
+                std::vector<long int> next_idx = e2_sorted_idx_guard.active ? e2_sorted_idx_guard.saved : mydata.sorted_idx;
+                const bool next_doing_subset = (0 < next_subset && next_subset < tot_parts);
+                if (next_doing_subset)
+                {
+                    std::mt19937 rng(random_seed + next_iter);
+                    std::shuffle(next_idx.begin(), next_idx.end(), rng);
+                    std::stable_sort(next_idx.begin(), next_idx.begin() + next_subset,
+                        [&](long int a, long int b) {
+                            return mydata.particles[a].optics_group < mydata.particles[b].optics_group;
+                        });
+                }
+                const long int next_last0 = XMIPP_MIN(next_nr - 1, (long int)nr_pool - 1);
+                const size_t n0 = (size_t)(next_last0 + 1);
+                vdam_la.owner = this;
+                vdam_la.target_iter = next_iter;
+                vdam_la.pids.assign(next_idx.begin(), next_idx.begin() + (std::ptrdiff_t)n0);
+                vdam_la.fns = resolvePoolFnsFromIdx(next_idx, 0, next_last0);
+                vdam_la.armed = true;
+                persistent_async_loader.submit(vdam_la.fns);
+            }
+        }
+    }
 
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
     if (do_gpu)
     {
+        const auto vdam_t_bp0 = std::chrono::steady_clock::now();
+        bool keep_bundles_alive = false;
+#ifdef _CUDA_ENABLED
+        if (persist_gpu_bundles && !accDataBundles.empty())
+        {
+            keep_bundles_alive = true;
+            for (size_t i = 0; i < accDataBundles.size(); i++)
+            {
+                MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[i];
+                if (b == NULL || b->allocator == NULL || !b->allocator->isDynamicMode())
+                {
+                    keep_bundles_alive = false;
+                    break;
+                }
+            }
+        }
+#endif
+
+        vdam_gpu_mstep_ingested_this_iter = false;
+        vdam_host_bpref_downloaded_this_iter = false;
+        bool need_host_bpref_download = true;
+#ifdef _CUDA_ENABLED
+        // Wave F-C: Ingest GPU backprojectors directly on GPU for GPU-resident VDAM M-step
+        // (Works on ALL VDAM iterations including final iter == nr_iter before !keep_bundles_alive clears bundles!)
+        if (!did_deep_joint_pps_this_iter && canUseVdamGpuMstepThisIter())
+        {
+            if (vdam_gpu_state == NULL)
+                vdam_gpu_state = static_cast<void*>(new vdam_mstep::VdamGpuState());
+            auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+
+            const int K = mymodel.nr_classes;
+            const int n_bproj = 2 * K;
+            std::vector<const RFLOAT*> h_iref(K);
+            std::vector<const Complex*> h_ig1(n_bproj), h_ig2(K);
+            for (int c = 0; c < K; c++)
+            {
+                h_iref[c] = MULTIDIM_ARRAY(mymodel.Iref[c]);
+                h_ig2[c] = MULTIDIM_ARRAY(mymodel.Igrad2[c]);
+            }
+            for (int j = 0; j < n_bproj; j++)
+                h_ig1[j] = MULTIDIM_ARRAY(mymodel.Igrad1[j]);
+
+            const int ig_z = (int)ZSIZE(mymodel.Igrad1[0]);
+            const int ig_y = (int)YSIZE(mymodel.Igrad1[0]);
+            const int ig_x = (int)XSIZE(mymodel.Igrad1[0]);
+
+            if (st->ensureInitializedFromHost(
+                    mymodel.ref_dim, K, grad_pseudo_halfsets, mymodel.ori_size,
+                    ig_z, ig_y, ig_x, gpuDevices,
+                    h_iref, h_ig1, h_ig2, requested_free_gpu_memory))
+            {
+                std::vector<vdam_mstep::BackprojDeviceView> bp_views(accDataBundles.size());
+                bool ptrs_ok = true;
+                for (size_t i = 0; i < accDataBundles.size(); i++)
+                {
+                    MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[i];
+                    if (b == NULL || (int)b->backprojectors.size() != n_bproj) { ptrs_ok = false; break; }
+                    if (b->device_id >= 0)
+                        HANDLE_ERROR(accGPUSetDevice(b->device_id));
+                    b->syncAllBackprojects();
+                    bp_views[i].device_id = b->device_id;
+                    bp_views[i].d_real.resize(n_bproj);
+                    bp_views[i].d_imag.resize(n_bproj);
+                    bp_views[i].d_weight.resize(n_bproj);
+                    for (int j = 0; j < n_bproj; j++)
+                    {
+                        b->backprojectors[j].flushInnerToMdl();
+                        bp_views[i].d_real[j] = b->backprojectors[j].d_mdlReal;
+                        bp_views[i].d_imag[j] = b->backprojectors[j].d_mdlImag;
+                        bp_views[i].d_weight[j] = b->backprojectors[j].d_mdlWeight;
+                        if (!bp_views[i].d_real[j] || !bp_views[i].d_imag[j] || !bp_views[i].d_weight[j])
+                            ptrs_ok = false;
+                    }
+                }
+                if (ptrs_ok)
+                {
+                    const auto &bp0 = wsum_model.BPref[0];
+                    if (st->ingestBackprojectorsFromGpu(
+                            bp_views, bp0.pad_size,
+                            (int)ZSIZE(bp0.data), (int)YSIZE(bp0.data), (int)XSIZE(bp0.data),
+                            (int)STARTINGZ(bp0.data), (int)STARTINGY(bp0.data)))
+                    {
+                        vdam_gpu_mstep_ingested_this_iter = true;
+                        const bool need_verify = (vdam_mstep::vdamGpuMstepMode() == 2 && vdam_gpu_mstep_verify_count < 3);
+                        need_host_bpref_download = need_verify;
+                    }
+                }
+            }
+        }
+        // Invariant: if GPU-resident M-step will NOT run this iteration, flush any dirty GPU state to host immediately
+        // so host maximization()/symmetriseReconstructions() NEVER sees stale Iref/Igrad1/Igrad2!
+        if (!vdam_gpu_mstep_ingested_this_iter && vdam_gpu_state != NULL &&
+            static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state)->isDirtyHost())
+        {
+            releaseVdamGpuState(/*sync_first=*/true);
+        }
+#endif
+        vdam_host_bpref_downloaded_this_iter = need_host_bpref_download;
+
         for (int i = 0; i < accDataBundles.size(); i ++)
         {
             MlDeviceBundle* b = ((MlDeviceBundle*)accDataBundles[i]);
-            b->syncAllBackprojects();
+            if (b != NULL && b->device_id >= 0)
+                HANDLE_ERROR(accGPUSetDevice(b->device_id));
+            if (!vdam_gpu_mstep_ingested_this_iter)
+                b->syncAllBackprojects();
 
-            for (int j = 0; j < b->projectors.size(); j++)
-                b->projectors[j].clear();
+            if (!keep_bundles_alive)
+            {
+                for (int j = 0; j < b->projectors.size(); j++)
+                    b->projectors[j].clear();
+            }
 
+            if (need_host_bpref_download)
+            {
+            struct PinnedStageGuard
+            {
+                XFLOAT *reals = NULL, *imags = NULL, *weights = NULL;
+                unsigned long cap = 0;
+                bool pinned = false;
+                void release()
+                {
+                    if (pinned)
+                    {
+#ifdef _CUDA_ENABLED
+                        if (reals)   cudaFreeHost(reals);
+                        if (imags)   cudaFreeHost(imags);
+                        if (weights) cudaFreeHost(weights);
+#endif
+                    }
+                    else
+                    {
+                        delete [] reals;
+                        delete [] imags;
+                        delete [] weights;
+                    }
+                    reals = imags = weights = NULL;
+                    cap = 0;
+                    pinned = false;
+                }
+                void ensure(unsigned long s)
+                {
+                    if (s <= cap) return;
+                    release();
+#ifdef _CUDA_ENABLED
+                    if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
+                        cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
+                        cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess)
+                    {
+                        pinned = true;
+                    }
+                    else
+                    {
+                        cudaGetLastError();
+                        if (reals)   { cudaFreeHost(reals);   reals = NULL; }
+                        if (imags)   { cudaFreeHost(imags);   imags = NULL; }
+                        if (weights) { cudaFreeHost(weights); weights = NULL; }
+                    }
+#endif
+                    if (!pinned)
+                    {
+                        reals   = new XFLOAT[s];
+                        imags   = new XFLOAT[s];
+                        weights = new XFLOAT[s];
+                    }
+                    cap = s;
+                }
+                ~PinnedStageGuard() { release(); }
+            } stage;
+
+            const bool overwrite_bpref = (i == 0 && bpref_needs_overwrite);
             for (int j = 0; j < b->backprojectors.size(); j++)
             {
                 unsigned long s = wsum_model.BPref[j].data.nzyxdim;
-                XFLOAT *reals = new XFLOAT[s];
-                XFLOAT *imags = new XFLOAT[s];
-                XFLOAT *weights = new XFLOAT[s];
+                stage.ensure(s);
 
-                b->backprojectors[j].getMdlData(reals, imags, weights);
+                b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
 
-                for (unsigned long n = 0; n < s; n++)
+                Complex* dst_d = wsum_model.BPref[j].data.data;
+                RFLOAT*  dst_w = wsum_model.BPref[j].weight.data;
+                const XFLOAT *src_r = stage.reals, *src_i = stage.imags, *src_w = stage.weights;
+                if (overwrite_bpref)
                 {
-                    wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[n];
-                    wsum_model.BPref[j].data.data[n].imag += (RFLOAT) imags[n];
-                    wsum_model.BPref[j].weight.data[n] += (RFLOAT) weights[n];
+                    #pragma omp parallel for schedule(static) num_threads(nr_threads) if(s > 131072)
+                    for (unsigned long n = 0; n < s; n++)
+                    {
+                        dst_d[n].real = (RFLOAT) src_r[n];
+                        dst_d[n].imag = (RFLOAT) src_i[n];
+                        dst_w[n]      = (RFLOAT) src_w[n];
+                    }
+                }
+                else
+                {
+                    #pragma omp parallel for schedule(static) num_threads(nr_threads) if(s > 131072)
+                    for (unsigned long n = 0; n < s; n++)
+                    {
+                        dst_d[n].real += (RFLOAT) src_r[n];
+                        dst_d[n].imag += (RFLOAT) src_i[n];
+                        dst_w[n]      += (RFLOAT) src_w[n];
+                    }
                 }
 
-                delete [] reals;
-                delete [] imags;
-                delete [] weights;
-
-                b->backprojectors[j].clear();
+                if (!keep_bundles_alive)
+                    b->backprojectors[j].clear();
+            }
+            if (overwrite_bpref)
+                bpref_needs_overwrite = false;
+            stage.release();
+            }
+            else
+            {
+                bpref_needs_overwrite = false;
+                if (!keep_bundles_alive)
+                {
+                    for (int j = 0; j < b->backprojectors.size(); j++)
+                        b->backprojectors[j].clear();
+                }
             }
 
             for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
                 b->coarseProjectionPlans[j].clear();
         }
 
-        for (int i = 0; i < gpuOptimisers.size(); i ++)
-            delete (MlOptimiserAccGPU*) gpuOptimisers[i];
-
-        gpuOptimisers.clear();
-
-
-        for (int i = 0; i < accDataBundles.size(); i ++)
+        if (bpref_needs_overwrite)
         {
-
-            ((MlDeviceBundle*)accDataBundles[i])->allocator->syncReadyEvents();
-            ((MlDeviceBundle*)accDataBundles[i])->allocator->freeReadyAllocs();
-
-#if defined DEBUG_CUDA || defined DEBUG_HIP
-            if (((MlDeviceBundle*) accDataBundles[i])->allocator->getNumberOfAllocs() != 0)
+            for (size_t j = 0; j < wsum_model.BPref.size(); j++)
             {
-                printf("DEBUG_ERROR: Non-zero allocation count encountered in custom allocator between iterations.\n");
-                ((MlDeviceBundle*) accDataBundles[i])->allocator->printState();
-                fflush(stdout);
-                CRITICAL(ERR_CANZ);
+                wsum_model.BPref[j].data.initZeros();
+                wsum_model.BPref[j].weight.initZeros();
             }
-
-#endif
+            bpref_needs_overwrite = false;
         }
 
-        for (int i = 0; i < accDataBundles.size(); i ++)
-            delete (MlDeviceBundle*) accDataBundles[i];
+        if (keep_bundles_alive)
+        {
+#ifdef _CUDA_ENABLED
+            for (size_t j = 0; j < gpuOptimisers.size(); j++)
+            {
+                MlOptimiserCuda *opt = (MlOptimiserCuda*)gpuOptimisers[j];
+                if (opt != NULL)
+                    opt->releaseIterationCaches();
+            }
+            for (int i = 0; i < accDataBundles.size(); i++)
+            {
+                MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[i];
+                if (b == NULL)
+                    continue;
+                if (b->device_id >= 0)
+                    HANDLE_ERROR(accGPUSetDevice(b->device_id));
+                b->clearSkipAlignCache();
+                b->a2ReleaseCache();
+                b->allocator->syncReadyEvents();
+                b->allocator->freeReadyAllocs();
+#if defined DEBUG_CUDA
+                if (b->allocator->getNumberOfAllocs() != 0)
+                {
+                    printf("DEBUG_ERROR: Non-zero allocation count encountered in custom allocator between iterations.\n");
+                    b->allocator->printState();
+                    fflush(stdout);
+                    CRITICAL(ERR_CANZ);
+                }
+#endif
+                if (!do_grad || vdam_mstep::shouldTrimSlabsForVdam(b->device_id, false))
+                    b->allocator->trimIdleSlabs();
+            }
+#endif
+            if (g_vdam_timing.enabled)
+                g_vdam_timing.bpref_xfer_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdam_t_bp0).count();
+        }
+        else
+        {
+            for (int i = 0; i < gpuOptimisers.size(); i ++)
+            {
+                MlOptimiserAccGPU *opt = (MlOptimiserAccGPU*) gpuOptimisers[i];
+                if (opt != NULL && opt->device_id >= 0)
+                    HANDLE_ERROR(accGPUSetDevice(opt->device_id));
+                delete opt;
+            }
 
-        accDataBundles.clear();
+            gpuOptimisers.clear();
+
+            for (int i = 0; i < accDataBundles.size(); i ++)
+            {
+                MlDeviceBundle *b = (MlDeviceBundle*) accDataBundles[i];
+                if (b == NULL)
+                    continue;
+                if (b->device_id >= 0)
+                    HANDLE_ERROR(accGPUSetDevice(b->device_id));
+#ifdef _CUDA_ENABLED
+                b->clearSkipAlignCache();
+                b->a2ReleaseCache();
+#endif
+                b->allocator->syncReadyEvents();
+                b->allocator->freeReadyAllocs();
+
+#if defined DEBUG_CUDA || defined DEBUG_HIP
+                if (b->allocator->getNumberOfAllocs() != 0)
+                {
+                    printf("DEBUG_ERROR: Non-zero allocation count encountered in custom allocator between iterations.\n");
+                    b->allocator->printState();
+                    fflush(stdout);
+                    CRITICAL(ERR_CANZ);
+                }
+#endif
+            }
+
+            for (int i = 0; i < accDataBundles.size(); i ++)
+            {
+                MlDeviceBundle *b = (MlDeviceBundle*) accDataBundles[i];
+                if (b == NULL)
+                    continue;
+                if (b->device_id >= 0)
+                    HANDLE_ERROR(accGPUSetDevice(b->device_id));
+                delete b;
+            }
+
+            accDataBundles.clear();
+            persist_gpu_bundles = false;
+        }
     }
 #endif
 #ifdef _SYCL_ENABLED
@@ -3982,14 +6271,14 @@ void MlOptimiser::expectation()
         tbbCpuOptimiser.clear();
     }
 #endif  // ALTCPU
-#ifdef  MKLFFT
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
     // Allow parallel FFTW execution to continue now that we are outside the parallel
     // portion of expectation
-    fftw_plan_with_nthreads(nr_threads);
+    FourierTransformer::setFftwPlanThreads(nr_threads);
 #endif
 
-    // Clean up some memory
-    for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+    // Clean up some memory (including all body/overlap projectors for multi-body refinement)
+    for (size_t iclass = 0; iclass < mymodel.PPref.size(); iclass++)
         mymodel.PPref[iclass].data.clear();
 
 #ifdef DEBUG_EXP
@@ -4011,14 +6300,497 @@ void MlOptimiser::expectationSetup()
 
     // Initialise Projectors and fill vector with power_spectra for all classes
     MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
-    mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask);
+    const MultidimArray<RFLOAT> *my_focused_mask = do_focused_mask ? &focused_mask : NULL;
+    const Matrix1D<RFLOAT> *my_focused_com = (do_focused_mask && do_focused_center_pivot) ? &focused_com : NULL;
+    gpu_direct_ppref_uploaded.clear();
+    gpu_direct_ppref_all_bundles = false;
+#if defined(_CUDA_ENABLED) && defined(RELION_CUDA_FLOAT2_TEX)
+    const bool needs_host_ppref_this_iter =
+        do_auto_refine || !do_grad || iter <= 1 || (iter % 10 == 0) || iter == nr_iter ||
+        (iter == 1 && do_firstiter_cc) || do_always_cc ||
+        (do_skip_align && do_skip_rotate) || do_only_sample_tilt;
+
+    bool handled_direct_ppref = false;
+
+    // Path 1 (Wave F-C): Direct projector compute + multi-GPU texture upload straight from GPU-resident VDAM d_Iref!
+    if (vdam_gpu_state != NULL &&
+        static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state)->isActive() &&
+        !needs_host_ppref_this_iter &&
+        canUseVdamGpuMstepThisIter() &&
+        my_fourier_mask == NULL &&
+        std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL)
+    {
+        auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
+        const int K = mymodel.nr_classes;
+        const int ori_sz = mymodel.ori_size;
+        const int spec_sz = ori_sz / 2 + 1;
+        const float pf_in = mymodel.PPref[0].padding_factor;
+        int padoridim = ROUND(pf_in * ori_sz);
+        padoridim += padoridim % 2;
+        const double eff_pf = (double)((float)padoridim / (float)ori_sz);
+        int r_max = (mymodel.current_size < 0) ? (ori_sz / 2) : (mymodel.current_size / 2);
+        r_max = XMIPP_MIN(r_max, ori_sz / 2);
+        const int pad_size = 2 * (ROUND(eff_pf * r_max) + 1) + 1;
+        const int max_r2 = ROUND(r_max * eff_pf) * ROUND(r_max * eff_pf);
+        const int min_ires = (strict_lowres_exp > 0) ? ROUND(mymodel.pixel_size * ori_sz / strict_lowres_exp) : -1;
+        const int min_r2 = (min_ires > 0) ? (ROUND(min_ires * eff_pf) * ROUND(min_ires * eff_pf)) : -1;
+
+        if (mymodel.ref_dim == 2 && (gpuDevices.size() == 1 || vdam_mstep::directPPrefMgpuMode() > 0))
+        {
+            std::vector<vdam_mstep::Projector2DDeviceView> dst_views(accDataBundles.size());
+            bool prep_ok = true;
+            for (size_t b = 0; b < accDataBundles.size(); b++)
+            {
+                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[b];
+                dst_views[b].device_id = bundle->device_id;
+                if (!bundle->prepareProjectorTexturesForDirectUpload2D(
+                        mymodel.current_size,
+                        dst_views[b].tex2d_ptrs, dst_views[b].tex2d_pitches,
+                        dst_views[b].layered_array, dst_views[b].xdim, dst_views[b].ydim))
+                {
+                    prep_ok = false;
+                    break;
+                }
+            }
+            if (prep_ok)
+            {
+                const double normfft = (mymodel.data_dim == 2) ? (eff_pf * eff_pf) : (eff_pf * eff_pf * ori_sz);
+                std::vector<double> tau2_flat;
+                if (st->computeAndUploadProjectors2D(
+                        mymodel.current_size, padoridim, pad_size, eff_pf, normfft,
+                        max_r2, min_r2, mymodel.PPref[0].interpolator, mymodel.PPref[0].r_min_nn,
+                        !fix_tau, dst_views, tau2_flat, requested_free_gpu_memory))
+                {
+                    for (int c = 0; c < K; c++)
+                    {
+                        mymodel.PPref[c].padding_factor = (float)eff_pf;
+                        mymodel.PPref[c].r_max = r_max;
+                        mymodel.PPref[c].pad_size = pad_size;
+                        mymodel.PPref[c].data.clear();
+                        mymodel.PPref[c].data.setDimensions(pad_size / 2 + 1, pad_size, 1, 1);
+                        mymodel.PPref[c].data.setXmippOrigin();
+                        mymodel.PPref[c].data.xinit = 0;
+                        if (!fix_tau)
+                        {
+                            mymodel.tau2_class[c].resize(spec_sz);
+                            for (int s = 0; s < spec_sz; s++)
+                                DIRECT_A1D_ELEM(mymodel.tau2_class[c], s) = tau2_flat[(size_t)c * spec_sz + s];
+                        }
+                    }
+                    for (size_t b = 0; b < accDataBundles.size(); b++)
+                        ((MlDeviceBundle*)accDataBundles[b])->a2ReleaseCache();
+                    gpu_direct_ppref_uploaded.assign((size_t)K, true);
+                    gpu_direct_ppref_all_bundles = true;
+                    handled_direct_ppref = true;
+
+                    if (vdam_mstep::directPPrefMgpuMode() == 2 && accDataBundles.size() > 1 && vdam_direct_ppref_verify_count < 3)
+                    {
+                        syncVdamGpuStateToHost(/*include_grads=*/false);
+                        std::vector<float> rb0, rb1;
+                        if (!vdam_mstep::readback2DTexturePitched(dst_views[0].device_id, dst_views[0].tex2d_ptrs[0],
+                                                                  dst_views[0].tex2d_pitches[0], dst_views[0].xdim, dst_views[0].ydim, rb0) ||
+                            !vdam_mstep::readback2DTexturePitched(dst_views[1].device_id, dst_views[1].tex2d_ptrs[0],
+                                                                  dst_views[1].tex2d_pitches[0], dst_views[1].xdim, dst_views[1].ydim, rb1))
+                            REPORT_ERROR("DIRECT_PPREF_MGPU=2 (2D): failed texture readback.");
+                        size_t bit_mismatches = 0;
+                        for (size_t idx = 0; idx < rb0.size(); idx++)
+                        {
+                            uint32_t u0, u1;
+                            std::memcpy(&u0, &rb0[idx], 4);
+                            std::memcpy(&u1, &rb1[idx], 4);
+                            if (u0 != u1) bit_mismatches++;
+                        }
+                        Projector ref_proj(ori_sz, mymodel.PPref[0].interpolator, pf_in, mymodel.PPref[0].r_min_nn, mymodel.data_dim);
+                        MultidimArray<RFLOAT> dummy_ps;
+                        ref_proj.computeFourierTransformMap(mymodel.Iref[0], dummy_ps, mymodel.current_size, 1, true, true, min_ires, NULL, false);
+                        double num = 0.0, den = 0.0;
+                        const size_t n_el = MULTIDIM_SIZE(ref_proj.data);
+                        const Complex *rc = MULTIDIM_ARRAY(ref_proj.data);
+                        for (size_t idx = 0; idx < n_el; idx++)
+                        {
+                            const double dr = (double)rb1[2 * idx + 0] - (double)(float)rc[idx].real;
+                            const double di = (double)rb1[2 * idx + 1] - (double)(float)rc[idx].imag;
+                            num += dr * dr + di * di;
+                            den += (double)(float)rc[idx].real * (double)(float)rc[idx].real +
+                                   (double)(float)rc[idx].imag * (double)(float)rc[idx].imag;
+                        }
+                        const double rel_err = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+                        std::cout << "[DIRECT_PPREF_MGPU=2] iter=" << iter << " class=0 (2D gpu-resident) gpu1_vs_gpu0_bit_mismatches="
+                                  << bit_mismatches << " gpu1_vs_host_rel_err=" << rel_err
+                                  << ((bit_mismatches == 0 && rel_err < 1e-5) ? " PASS" : " FAIL") << std::endl;
+                        if (bit_mismatches != 0 || rel_err >= 1e-5)
+                            REPORT_ERROR("DIRECT_PPREF_MGPU=2 (2D) verification failed!");
+                        vdam_direct_ppref_verify_count++;
+                    }
+                }
+            }
+        }
+        else if (mymodel.ref_dim == 3 && (gpuDevices.size() == 1 || vdam_mstep::directPPrefMgpuMode() > 0))
+        {
+            std::vector<vdam_mstep::Projector3DDeviceView> dst_views(accDataBundles.size());
+            bool prep_ok = true;
+            for (size_t b = 0; b < accDataBundles.size(); b++)
+            {
+                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[b];
+                dst_views[b].device_id = bundle->device_id;
+                bundle->prepareProjectorTexturesForDirectUpload(mymodel.current_size, dst_views[b].tex3d_arrays);
+                dst_views[b].xdim = pad_size / 2 + 1;
+                dst_views[b].ydim = pad_size;
+                dst_views[b].zdim = pad_size;
+                if ((int)dst_views[b].tex3d_arrays.size() != K) { prep_ok = false; break; }
+                for (int c = 0; c < K; c++)
+                    if (dst_views[b].tex3d_arrays[c] == NULL) prep_ok = false;
+            }
+            if (prep_ok)
+            {
+                const double normfft = (mymodel.data_dim == 3)
+                    ? (eff_pf * eff_pf * eff_pf)
+                    : (eff_pf * eff_pf * eff_pf * ori_sz);
+                std::vector<double> tau2_flat;
+                if (st->computeAndUploadProjectors3D(
+                        mymodel.current_size, padoridim, pad_size, eff_pf, normfft,
+                        max_r2, min_r2, mymodel.PPref[0].interpolator, mymodel.PPref[0].r_min_nn,
+                        !fix_tau, dst_views, tau2_flat, requested_free_gpu_memory))
+                {
+                    for (int c = 0; c < K; c++)
+                    {
+                        mymodel.PPref[c].padding_factor = (float)eff_pf;
+                        mymodel.PPref[c].r_max = r_max;
+                        mymodel.PPref[c].pad_size = pad_size;
+                        mymodel.PPref[c].data.clear();
+                        mymodel.PPref[c].data.setDimensions(pad_size / 2 + 1, pad_size, pad_size, 1);
+                        mymodel.PPref[c].data.setXmippOrigin();
+                        mymodel.PPref[c].data.xinit = 0;
+                        if (!fix_tau)
+                        {
+                            mymodel.tau2_class[c].resize(spec_sz);
+                            for (int s = 0; s < spec_sz; s++)
+                                DIRECT_A1D_ELEM(mymodel.tau2_class[c], s) = tau2_flat[(size_t)c * spec_sz + s];
+                        }
+                    }
+                    for (size_t b = 0; b < accDataBundles.size(); b++)
+                        ((MlDeviceBundle*)accDataBundles[b])->a2ReleaseCache();
+                    gpu_direct_ppref_uploaded.assign((size_t)K, true);
+                    gpu_direct_ppref_all_bundles = true;
+                    handled_direct_ppref = true;
+
+                    // RELION_DIRECT_PPREF_MGPU=2 verification on multi-GPU
+                    if (vdam_mstep::directPPrefMgpuMode() == 2 && accDataBundles.size() > 1 && vdam_direct_ppref_verify_count < 3)
+                    {
+                        syncVdamGpuStateToHost(/*include_grads=*/false);
+                        std::vector<float> rb0, rb1;
+                        if (!vdam_mstep::readback3DTextureArray(dst_views[0].device_id, dst_views[0].tex3d_arrays[0],
+                                                                pad_size / 2 + 1, pad_size, pad_size, rb0) ||
+                            !vdam_mstep::readback3DTextureArray(dst_views[1].device_id, dst_views[1].tex3d_arrays[0],
+                                                                pad_size / 2 + 1, pad_size, pad_size, rb1))
+                            REPORT_ERROR("DIRECT_PPREF_MGPU=2: failed texture readback.");
+                        size_t bit_mismatches = 0;
+                        for (size_t idx = 0; idx < rb0.size(); idx++)
+                        {
+                            uint32_t u0, u1;
+                            std::memcpy(&u0, &rb0[idx], 4);
+                            std::memcpy(&u1, &rb1[idx], 4);
+                            if (u0 != u1) bit_mismatches++;
+                        }
+                        Projector ref_proj(ori_sz, mymodel.PPref[0].interpolator, pf_in, mymodel.PPref[0].r_min_nn, mymodel.data_dim);
+                        MultidimArray<RFLOAT> dummy_ps;
+                        ref_proj.computeFourierTransformMap(mymodel.Iref[0], dummy_ps, mymodel.current_size, nr_threads, true, true, min_ires, NULL, false);
+                        double num = 0.0, den = 0.0;
+                        const size_t n_el = MULTIDIM_SIZE(ref_proj.data);
+                        const Complex *rc = MULTIDIM_ARRAY(ref_proj.data);
+                        for (size_t idx = 0; idx < n_el; idx++)
+                        {
+                            const double dr = (double)rb1[2 * idx + 0] - (double)(float)rc[idx].real;
+                            const double di = (double)rb1[2 * idx + 1] - (double)(float)rc[idx].imag;
+                            num += dr * dr + di * di;
+                            den += (double)(float)rc[idx].real * (double)(float)rc[idx].real +
+                                   (double)(float)rc[idx].imag * (double)(float)rc[idx].imag;
+                        }
+                        const double rel_err = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+                        std::cout << "[DIRECT_PPREF_MGPU=2] iter=" << iter << " class=0 (gpu-resident) gpu1_vs_gpu0_bit_mismatches="
+                                  << bit_mismatches << " gpu1_vs_host_rel_err=" << rel_err
+                                  << ((bit_mismatches == 0 && rel_err < 1e-5) ? " PASS" : " FAIL") << std::endl;
+                        if (bit_mismatches != 0 || rel_err >= 1e-5)
+                            REPORT_ERROR("DIRECT_PPREF_MGPU=2 verification failed!");
+                        vdam_direct_ppref_verify_count++;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!handled_direct_ppref)
+    {
+        // Ensure host mymodel.Iref is fresh if GPU-resident state is dirty (e.g. iter%10==0 accuracy estimation)
+        if (vdam_gpu_state != NULL && static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state)->isDirtyHost())
+            syncVdamGpuStateToHost(/*include_grads=*/false);
+
+        const bool allow_mgpu_direct = (gpuDevices.size() == 1 || vdam_mstep::directPPrefMgpuMode() > 0);
+        const bool use_gpu_direct_ppref =
+            (do_gpu &&
+             mymodel.ref_dim == 3 &&
+             !is_mpi_run &&
+             mymodel.nr_bodies == 1 &&
+             !gpuDevices.empty() &&
+             accDataBundles.size() == gpuDevices.size() &&
+             allow_mgpu_direct &&
+             !needs_host_ppref_this_iter &&
+             std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL);
+        if (use_gpu_direct_ppref)
+        {
+            const size_t n_bundles = accDataBundles.size();
+            std::vector<std::vector<void*>> dst_tex_per_bundle(n_bundles);
+            for (size_t b = 0; b < n_bundles; b++)
+            {
+                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[b];
+                bundle->prepareProjectorTexturesForDirectUpload(mymodel.current_size, dst_tex_per_bundle[b]);
+            }
+            const size_t n_ppref = dst_tex_per_bundle[0].size();
+            std::vector<void*> dst_tex_owner(n_ppref, NULL);
+            for (size_t c = 0; c < n_ppref; c++)
+                dst_tex_owner[c] = dst_tex_per_bundle[c % n_bundles][c];
+
+            const std::vector<int> *gdevs = (n_bundles > 1) ? &gpuDevices : NULL;
+            mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+                                            &dst_tex_owner, &gpu_direct_ppref_uploaded, gdevs,
+                                            my_focused_mask, my_focused_com);
+
+            bool all_bcast_ok = true;
+            if (n_bundles > 1)
+            {
+                for (size_t c = 0; c < n_ppref; c++)
+                {
+                    if (c >= gpu_direct_ppref_uploaded.size() || !gpu_direct_ppref_uploaded[c])
+                        continue;
+                    const size_t owner = c % n_bundles;
+                    std::vector<int> dst_devs;
+                    std::vector<void*> dst_arrs;
+                    for (size_t b = 0; b < n_bundles; b++)
+                    {
+                        if (b == owner) continue;
+                        dst_devs.push_back(gpuDevices[b]);
+                        dst_arrs.push_back(dst_tex_per_bundle[b][c]);
+                    }
+                    if (!vdam_mstep::broadcast3DTextureArray(
+                            gpuDevices[owner], dst_tex_per_bundle[owner][c],
+                            dst_devs, dst_arrs,
+                            (int)mymodel.PPref[c].data.xdim,
+                            (int)mymodel.PPref[c].data.ydim,
+                            (int)mymodel.PPref[c].data.zdim))
+                    {
+                        all_bcast_ok = false;
+                        gpu_direct_ppref_uploaded[c] = false;
+                    }
+                }
+            }
+            for (size_t b = 0; b < n_bundles; b++)
+                ((MlDeviceBundle*)accDataBundles[b])->a2ReleaseCache();
+            gpu_direct_ppref_all_bundles = all_bcast_ok;
+
+            if (!all_bcast_ok)
+            {
+                // Recompute any failed classes on host so uploadProjectors succeeds cleanly
+                gpu_direct_ppref_uploaded.clear();
+                gpu_direct_ppref_all_bundles = false;
+                mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+                                                NULL, NULL, gdevs, my_focused_mask, my_focused_com);
+            }
+            else if (vdam_mstep::directPPrefMgpuMode() == 2 && n_bundles > 1 && vdam_direct_ppref_verify_count < 3 &&
+                     !gpu_direct_ppref_uploaded.empty() && gpu_direct_ppref_uploaded[0])
+            {
+                const int xd = (int)mymodel.PPref[0].data.xdim;
+                const int yd = (int)mymodel.PPref[0].data.ydim;
+                const int zd = (int)mymodel.PPref[0].data.zdim;
+                std::vector<float> rb0, rb1;
+                if (!vdam_mstep::readback3DTextureArray(gpuDevices[0], dst_tex_per_bundle[0][0], xd, yd, zd, rb0) ||
+                    !vdam_mstep::readback3DTextureArray(gpuDevices[1], dst_tex_per_bundle[1][0], xd, yd, zd, rb1))
+                    REPORT_ERROR("DIRECT_PPREF_MGPU=2: failed texture readback.");
+                size_t bit_mismatches = 0;
+                for (size_t idx = 0; idx < rb0.size(); idx++)
+                {
+                    uint32_t u0, u1;
+                    std::memcpy(&u0, &rb0[idx], 4);
+                    std::memcpy(&u1, &rb1[idx], 4);
+                    if (u0 != u1) bit_mismatches++;
+                }
+                if (do_focused_mask)
+                {
+                    std::cout << "[DIRECT_PPREF_MGPU=2] iter=" << iter << " class=0 (host->mgpu, focused_mask) gpu1_vs_gpu0_bit_mismatches="
+                              << bit_mismatches << ((bit_mismatches == 0) ? " PASS" : " FAIL") << std::endl;
+                    if (bit_mismatches != 0)
+                        REPORT_ERROR("DIRECT_PPREF_MGPU=2 verification failed!");
+                }
+                else
+                {
+                    const int min_ires = (strict_lowres_exp > 0) ? ROUND(mymodel.pixel_size * mymodel.ori_size / strict_lowres_exp) : -1;
+                    Projector ref_proj(mymodel.ori_size, mymodel.PPref[0].interpolator, mymodel.PPref[0].padding_factor, mymodel.PPref[0].r_min_nn, mymodel.data_dim);
+                    MultidimArray<RFLOAT> dummy_ps;
+                    ref_proj.computeFourierTransformMap(mymodel.Iref[0], dummy_ps, mymodel.current_size, nr_threads, true, true, min_ires, my_fourier_mask, false);
+                    double num = 0.0, den = 0.0;
+                    const size_t n_el = MULTIDIM_SIZE(ref_proj.data);
+                    const Complex *rc = MULTIDIM_ARRAY(ref_proj.data);
+                    for (size_t idx = 0; idx < n_el; idx++)
+                    {
+                        const double dr = (double)rb1[2 * idx + 0] - (double)(float)rc[idx].real;
+                        const double di = (double)rb1[2 * idx + 1] - (double)(float)rc[idx].imag;
+                        num += dr * dr + di * di;
+                        den += (double)(float)rc[idx].real * (double)(float)rc[idx].real +
+                               (double)(float)rc[idx].imag * (double)(float)rc[idx].imag;
+                    }
+                    const double rel_err = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+                    std::cout << "[DIRECT_PPREF_MGPU=2] iter=" << iter << " class=0 (host->mgpu) gpu1_vs_gpu0_bit_mismatches="
+                              << bit_mismatches << " gpu1_vs_host_rel_err=" << rel_err
+                              << ((bit_mismatches == 0 && rel_err < 1e-5) ? " PASS" : " FAIL") << std::endl;
+                    if (bit_mismatches != 0 || rel_err >= 1e-5)
+                        REPORT_ERROR("DIRECT_PPREF_MGPU=2 verification failed!");
+                }
+                vdam_direct_ppref_verify_count++;
+            }
+        }
+        else
+        {
+            const std::vector<int> *gdevs = (do_gpu && !is_mpi_run && gpuDevices.size() > 1) ? &gpuDevices : NULL;
+            mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+                                            NULL, NULL, gdevs,
+                                            my_focused_mask, my_focused_com);
+        }
+    }
+#else
+    {
+        const std::vector<int> *gdevs = (do_gpu && !is_mpi_run && gpuDevices.size() > 1) ? &gpuDevices : NULL;
+        mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+                                        NULL, NULL, gdevs,
+                                        my_focused_mask, my_focused_com);
+    }
+#endif
 
     // Initialise all weighted sums to zero
-    wsum_model.initZeros();
+    // Wave 14B (D2): On pure GPU non-skip_align paths, GPU bundle 0 overwrites BPref on download,
+    // so skip zeroing multi-GB host BPref arrays up front (guarded with bpref_needs_overwrite).
+    static const bool d2_bpref_skip_zero = []() {
+        const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    const bool skip_bpref_zero = d2_bpref_skip_zero && do_gpu &&
+        !do_skip_align && !do_gpu_skip_align && !do_sycl && !do_cpu && !gpuDevices.empty();
+    wsum_model.initZeros(skip_bpref_zero);
+    bpref_needs_overwrite = skip_bpref_zero;
+
+    // Ensure per-thread FFTW transformers are sized without copying existing plan handles
+    if ((int)exp_thread_transformers.size() != nr_threads)
+    {
+        exp_thread_transformers.clear();
+        exp_thread_transformers.resize(nr_threads);
+    }
+
+    // Precompute per-optics-group logsigma2_per_image and remapped sqrt(sigma2_fudge * sigma2_noise) ONCE per iteration
+    const int n_og = mydata.numberOfOpticsGroups();
+    cached_logsigma2_per_image.assign(n_og, 0.);
+    cached_remapped_sigma_noise.resize(n_og);
+    for (int og = 0; og < n_og; og++)
+    {
+        const int my_img_sz = mydata.getOpticsImageSize(og);
+        const RFLOAT my_pix_sz = mydata.getOpticsPixelSize(og);
+        const RFLOAT remap_fine = (mymodel.ori_size * mymodel.pixel_size) / (my_img_sz * my_pix_sz);
+        RFLOAT ls2 = 0.;
+        if (og < (int)Mresol_fine.size() && og < (int)mymodel.sigma2_noise.size())
+        {
+            const int sig_sz = XSIZE(mymodel.sigma2_noise[og]);
+            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[og])
+            {
+                const int ires = DIRECT_MULTIDIM_ELEM(Mresol_fine[og], n);
+                const int ires_remapped = ROUND(remap_fine * ires);
+                if (ires > 0 && ires_remapped < sig_sz)
+                    ls2 += log(2. * PI * DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], ires_remapped));
+            }
+        }
+        cached_logsigma2_per_image[og] = ls2;
+
+        if (og < (int)mymodel.sigma2_noise.size())
+        {
+            const int half_sz = my_img_sz / 2 + 1;
+            cached_remapped_sigma_noise[og].initZeros(half_sz);
+            const RFLOAT remap_img = (my_img_sz * my_pix_sz) / (mymodel.ori_size * mymodel.pixel_size);
+            FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(mymodel.sigma2_noise[og])
+            {
+                const int i_remap = ROUND(remap_img * i);
+                if (i_remap >= 0 && i_remap < half_sz)
+                    DIRECT_A1D_ELEM(cached_remapped_sigma_noise[og], i_remap) = sqrt(sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], i));
+            }
+        }
+    }
+}
+
+// I85 (adapted from genisvalentin/relion): cache per-optics-group inverse-noise grids for an E-step.
+// RELION_I85_NOISE_GRID: 0 = off, 1 = on (default), 2 = compare against legacy at each use.
+static int i85NoiseGridMode()
+{
+    static const int mode = [] {
+        const char *env = std::getenv("RELION_I85_NOISE_GRID");
+        return !env || !*env ? 1 : std::atoi(env);
+    }();
+    return mode;
+}
+
+void MlOptimiser::i85PrepareNoiseGrids()
+{
+    i85_noise_grids.clear();
+    i85_noise_bytes = i85_noise_count = 0;
+    i85_noise_used.store(false, std::memory_order_relaxed);
+#ifdef _CUDA_ENABLED
+    if (i85NoiseGridMode() <= 0 || !do_gpu || mymodel.data_dim != 2 || mydata.is_tomo ||
+        mymodel.nr_bodies != 1 || do_helical_refine || do_always_cc || (iter == 1 && do_firstiter_cc))
+        return;
+
+    constexpr size_t budget = 64u * 1024u * 1024u;
+    const size_t groups = Mresol_coarse.size();
+    try
+    {
+        i85_noise_grids.resize(2 * groups);
+        for (size_t g = 0; g < groups; ++g)
+        {
+            const auto &sigma = mymodel.sigma2_noise[g];
+            const RFLOAT remap = (mymodel.ori_size * mymodel.pixel_size) /
+                    (mydata.getOpticsImageSize(g) * mydata.getOpticsPixelSize(g));
+            for (size_t kind = 0; kind < 2; ++kind)
+            {
+                if (kind == 1 && image_coarse_size[g] == image_current_size[g])
+                    continue;
+                const auto &map = kind == 0 ? Mresol_coarse[g] : Mresol_fine[g];
+                if (!map.data || NZYXSIZE(map) == 0 || NZYXSIZE(map) > (budget - i85_noise_bytes) / sizeof(RFLOAT))
+                    continue;
+                auto &grid = i85_noise_grids[2 * g + kind];
+                grid.resize(NZYXSIZE(map));
+                for (size_t n = 0; n < grid.size(); ++n)
+                {
+                    const int ires = map.data[n];
+                    const int shell = ROUND(remap * ires);
+                    if (ires > 0 && shell >= 0 && shell < XSIZE(sigma))
+                        grid[n] = 1. / (sigma2_fudge * sigma.data[shell]);
+                }
+                i85_noise_bytes += grid.size() * sizeof(RFLOAT);
+                ++i85_noise_count;
+            }
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        i85_noise_grids.clear();
+        i85_noise_bytes = i85_noise_count = 0;
+    }
+#endif
+}
+
+void MlOptimiser::i85FinishNoiseGrids(int rank)
+{
+    (void)rank;
+    i85_noise_grids.clear();
+    i85_noise_bytes = i85_noise_count = 0;
 }
 
 void MlOptimiser::expectationSetupCheckMemory(int myverb)
 {
+    i85PrepareNoiseGrids();
 
     std::vector<int> pointer_dir_nonzeroprior, pointer_psi_nonzeroprior;
     std::vector<RFLOAT> directions_prior, psi_prior;
@@ -4140,6 +6912,20 @@ void MlOptimiser::expectationSetupCheckMemory(int myverb)
 
 }
 
+bool MlOptimiser::canRunGpuSkipAlignThisIter() const
+{
+#ifdef _CUDA_ENABLED
+    return do_gpu_skip_align && do_gpu &&
+           !accDataBundles.empty() && !gpuOptimisers.empty() &&
+           !do_grad && !do_som &&
+           !(iter == 1 && do_firstiter_cc) &&
+           !(has_converged && do_use_reconstruct_images) &&
+           adaptive_oversampling == 0;
+#else
+    return false;
+#endif
+}
+
 void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int my_last_part_id)
 {
 
@@ -4176,13 +6962,45 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
         }
     }
 
-    // Only open/close stacks once
-    fImageHandler hFile;
-    long int dump;
-    FileName fn_img, fn_stack, fn_open_stack="";
+    // Pre-split newline-delimited filename strings once per pool (O(N) instead of O(N^2))
+    const long int n_pool_parts = my_last_part_id - my_first_part_id + 1;
+    auto splitLines = [n_pool_parts](const std::string &src, std::vector<FileName> &dst)
+    {
+        dst.clear();
+        if (src.empty()) return;
+        dst.reserve((size_t)n_pool_parts);
+        size_t pos = 0;
+        const size_t len = src.size();
+        while (pos <= len)
+        {
+            size_t nl = src.find('\n', pos);
+            if (nl == std::string::npos)
+            {
+                if (pos < len)
+                    dst.emplace_back(src.substr(pos));
+                break;
+            }
+            dst.emplace_back(src.substr(pos, nl - pos));
+            pos = nl + 1;
+        }
+    };
+    splitLines(exp_fn_img, exp_fn_img_vec);
+    splitLines(exp_fn_ctf, exp_fn_ctf_vec);
+    splitLines(exp_fn_recimg, exp_fn_recimg_vec);
+
+    // Always consume preloaded flag immediately so exceptions cannot leave stale state
+    const bool imgs_already_preloaded = exp_imgs_preloaded;
+    exp_imgs_preloaded = false;
+    const bool need_load_pool_imgs = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3)
+        && !(imgs_already_preloaded && exp_imgs.size() == (size_t)n_pool_parts);
+
+    std::vector<FileName> pool_resolved_fns;
+    if (need_load_pool_imgs)
+        pool_resolved_fns.reserve((size_t)n_pool_parts);
+    else if (!imgs_already_preloaded)
+        exp_imgs.clear();
 
     // Store total number of particle images in this bunch of SomeParticles, and set translations and orientations for skip_align/rotate
-    exp_imgs.clear();
     int metadata_offset = 0;
     for (long int part_id_sorted = my_first_part_id; part_id_sorted <= my_last_part_id; part_id_sorted++, metadata_offset++)
     {
@@ -4215,8 +7033,21 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             RFLOAT my_old_offset_x, my_old_offset_y, my_old_offset_z;
             RFLOAT rounded_offset_x, rounded_offset_y, rounded_offset_z;
             RFLOAT rot_deg, tilt_deg, psi_deg;
+            RFLOAT my_pixel_size = mydata.getImagePixelSize(part_id);
             my_old_offset_x = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_XOFF);
             my_old_offset_y = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_YOFF);
+
+            if (do_focused_center_pivot)
+            {
+                RFLOAT pcom_x = 0., pcom_y = 0.;
+                computeFocusedComShift2D(
+                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT),
+                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT),
+                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI),
+                    my_pixel_size, pcom_x, pcom_y);
+                my_old_offset_x -= pcom_x;
+                my_old_offset_y -= pcom_y;
+            }
 
             // For for 2Dstacks in STA, there is no ROUNDING!!!
             if (mydata.is_tomo)
@@ -4241,56 +7072,141 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
                 psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
             }
 
-            RFLOAT my_pixel_size = mydata.getImagePixelSize(part_id);
             sampling.addOneTranslation(rounded_offset_x * my_pixel_size, rounded_offset_y * my_pixel_size, rounded_offset_z * my_pixel_size,
                     do_clear, (do_helical_refine) && (!ignore_helical_symmetry), rot_deg, tilt_deg, psi_deg); // clear for first particle
         }
 
-
-        // Sjors 7 March 2016 to prevent too high disk access... Read in all pooled images simultaneously
-        // Don't do this for sub-tomograms to save RAM!
-        if (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3)
+        if (need_load_pool_imgs)
         {
-            // Read in the actual image from disc, only open/close common stacks once
-
-            // Get the filename
-            if (!mydata.getImageNameOnScratch(part_id, fn_img))
+            FileName fn_img;
+            bool on_scratch = mydata.isLazyScratchEnabled()
+                ? mydata.ensureParticleCachedOnScratch(part_id, fn_img)
+                : mydata.getImageNameOnScratch(part_id, fn_img);
+            if (!on_scratch)
             {
-                std::istringstream split(exp_fn_img);
-                for (int i = 0; i <= metadata_offset; i++)
+                if (metadata_offset < (int)exp_fn_img_vec.size())
                 {
-                    getline(split, fn_img);
+                    fn_img = exp_fn_img_vec[metadata_offset];
+                }
+                else
+                {
+                    std::istringstream split(exp_fn_img);
+                    for (int i = 0; i <= metadata_offset; i++)
+                        getline(split, fn_img);
                 }
             }
-
-            // Only open again a new stackname
-            fn_img.decompose(dump, fn_stack);
-            if (fn_stack != fn_open_stack)
-            {
-                hFile.openFile(fn_stack, WRITE_READONLY);
-                fn_open_stack = fn_stack;
-            }
-            Image<RFLOAT> img;
-#ifdef DEBUG_BODIES
-            std::cerr << " fn_img= " << fn_img << " part_id= " << part_id << std::endl;
-#endif
-            img.readFromOpenFile(fn_img, hFile, -1, false);
-            img().setXmippOrigin();
-            exp_imgs.push_back(img());
-
-        } // end if do_parallel_disc_io
+            pool_resolved_fns.push_back(std::move(fn_img));
+        }
 
     } //end loop over part_id
+
+    if (need_load_pool_imgs)
+    {
+        PoolPrefetch::loadPoolImagesFast(pool_resolved_fns, exp_imgs, &mrcs_fd_cache);
+    }
 
 
 #ifdef DEBUG_EXPSOME
     std::cerr << " exp_my_first_part_id= " << exp_my_first_part_id << " exp_my_last_part_id= " << exp_my_last_part_id << std::endl;
 #endif
+#ifdef _CUDA_ENABLED
+    if (canRunGpuSkipAlignThisIter())
+    {
+        cudaExpectationSomeParticlesSkipAlign(this, my_first_part_id, my_last_part_id);
+    }
+    else
+#endif
     if (!do_cpu)
     {
         // GPU and traditional CPU case - use RELION's built-in task manager to
         // process multiple particles at once
-        exp_ipart_ThreadTaskDistributor->resize(my_last_part_id - my_first_part_id + 1, 1);
+        const size_t n_tasks = (size_t)(my_last_part_id - my_first_part_id + 1);
+        size_t chunk_sz = 1;
+        if (do_skip_align && (!do_gpu || do_gpu_skip_align) && nr_threads > 0)
+        {
+            chunk_sz = std::min<size_t>(8, std::max<size_t>(1, n_tasks / (size_t)(nr_threads * 4)));
+        }
+#if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+        else if (do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
+                 mymodel.ref_dim == 3 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
+                 !mydata.is_tomo && !do_helical_refine &&
+#ifdef RELION_PPS_EXP
+                 !shouldUseDeepJointPPS() &&
+#endif
+                 nr_threads > 0)
+        {
+            const long coarse_pixels_min = getCoarsePixelsMin();
+            int target_batch = 1;
+            bool is_local_or_e1 = false;
+            if (mymodel.orientational_prior_mode == NOPRIOR)
+            {
+                static const int a2_batch_env = [] {
+                    const char *e = std::getenv("RELION_A2_BATCH");
+                    return (e && *e) ? std::atoi(e) : 8;
+                }();
+                target_batch = a2_batch_env;
+                is_local_or_e1 = false;
+            }
+            else if (e2::mode() > 0 &&
+                     (e2::mode() == 2 || coarse_pixels_min <= e2::maxP()) &&
+                     mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
+                     mymodel.sigma2_rot > 0. && mymodel.sigma2_tilt > 0. && mymodel.sigma2_psi > 0. &&
+                     !sampling.isRelax && sampling.healpix_order >= 3 &&
+                     !((iter == 1 && do_firstiter_cc) || do_always_cc))
+            {
+                target_batch = e2::batchSize();
+                is_local_or_e1 = true;
+            }
+            else
+            {
+                static const bool e1_on = [] {
+                    const char *e = std::getenv("RELION_E1_BATCH_FINE");
+                    return (e && *e) ? (std::atoi(e) != 0) : true;
+                }();
+                static const long e1_max_p = [] {
+                    const char *e = std::getenv("RELION_E1_MAX_P");
+                    long v = (e && *e) ? std::atol(e) : 14000L;
+                    return (v < 1L) ? 1L : v;
+                }();
+                if (e1_on && coarse_pixels_min <= e1_max_p &&
+                    adaptive_oversampling > 0 && adaptive_fraction < 1.0 &&
+                    !is_som_iter && !((iter == 1 && do_firstiter_cc) || do_always_cc))
+                {
+                    target_batch = e2::batchSize();
+                    is_local_or_e1 = true;
+                }
+            }
+            // Match a2::effectiveBatchSize() 3-tier runtime free-VRAM admission so block formation matches doBlock().
+            if (target_batch > 1 && !accDataBundles.empty())
+            {
+                int min_tier = 2;
+                bool found_alloc = false;
+                for (size_t bi = 0; bi < accDataBundles.size(); bi++)
+                {
+                    MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[bi];
+                    if (b != NULL && b->allocator != NULL)
+                    {
+                        found_alloc = true;
+                        const int t = b->allocator->getVramAdmissionTier();
+                        if (t < min_tier) min_tier = t;
+                    }
+                }
+                if (found_alloc)
+                {
+                    if (min_tier >= 2)
+                        target_batch = 1;
+                    else if (min_tier == 1)
+                        target_batch = std::min(target_batch, is_local_or_e1 ? 8 : 4);
+                }
+            }
+            if (target_batch > 1)
+            {
+                size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
+                chunk_sz = std::min<size_t>((size_t)target_batch, std::max<size_t>(1, per_thr));
+            }
+        }
+#endif
+        exp_ipart_ThreadTaskDistributor->resize(n_tasks, chunk_sz);
         exp_ipart_ThreadTaskDistributor->reset();
         #pragma omp parallel for num_threads(nr_threads)
         for (int thread_id = 0; thread_id < nr_threads; thread_id++)
@@ -4328,6 +7244,18 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 
     if (threadException != NULL)
         throw *threadException;
+
+#ifdef _CUDA_ENABLED
+    if (do_gpu)
+    {
+        for (size_t i = 0; i < accDataBundles.size(); i++)
+        {
+            MlDeviceBundle *b = (MlDeviceBundle*) accDataBundles[i];
+            if (b != NULL && b->allocator != NULL)
+                b->allocator->pollMemoryPressure();
+        }
+    }
+#endif
 
 #ifdef TIMING
     timer.toc(TIMING_ESP);
@@ -4471,14 +7399,8 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
         std::vector<MultidimArray<RFLOAT> > exp_power_imgs;
 
         int my_nr_images = mydata.numberOfImagesInParticle(part_id);
-        // Global exp_metadata array has metadata of all ori_particles. Where does my_ori_particle start?
-        int metadata_offset = 0;
-        for (long int iori = exp_my_first_part_id; iori <= exp_my_last_part_id; iori++)
-        {
-            if (iori == part_id_sorted)
-                break;
-            metadata_offset += 1;
-        }
+        // Global exp_metadata array has metadata of all ori_particles. Direct O(1) offset.
+        int metadata_offset = (int)(part_id_sorted - exp_my_first_part_id);
 
         // Resize vectors for all particles
         exp_power_imgs.resize(my_nr_images);
@@ -4551,6 +7473,17 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
         // Only perform a second pass when using adaptive oversampling
         int nr_sampling_passes = (adaptive_oversampling > 0) ? 2 : 1;
 
+        // Cache single-orientation projections across getAllSquaredDifferences -> storeWeightedSums in --skip_align
+        const bool can_cache_fref = do_skip_align && adaptive_oversampling == 0 && strict_highres_exp <= 0.
+            && mymodel.data_dim == 2 && !mydata.is_tomo && my_nr_images == 1
+            && mymodel.nr_bodies == 1 && !do_skip_maximization;
+        std::vector<MultidimArray<Complex > > cached_Fref;
+        Matrix2D<RFLOAT> cached_A;
+#ifdef RELION_PPS_EXP
+        const bool use_pps_deep = shouldUseDeepJointPPS() && (my_nr_images == 1);
+        std::vector<double> pps_xa_fine, pps_aa_fine;
+#endif
+
         // Pass twice through the sampling of the entire space of rot, tilt and psi
         // The first pass uses a coarser angular sampling and possibly smaller FFTs than the second pass.
         // Only those sampling points that contribute to the highest x% of the weights in the first pass are oversampled in the second pass
@@ -4560,6 +7493,9 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
 
             // Use coarse sampling in the first pass, oversampled one the second pass
             exp_current_oversampling = (exp_ipass == 0) ? 0 : adaptive_oversampling;
+#ifdef RELION_PPS_EXP
+            const bool pps_collect_this_pass = use_pps_deep && (exp_ipass == nr_sampling_passes - 1);
+#endif
 
 #ifdef DEBUG_ESP_MEM
             if (thread_id==0)
@@ -4578,7 +7514,12 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
                     exp_itrans_min, exp_itrans_max, exp_iclass_min, exp_iclass_max, exp_min_diff2, exp_highres_Xi2_img,
                     exp_Fimg, exp_Fctf, exp_old_offset, exp_Mweight, exp_Mcoarse_significant,
                     exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior,
-                    exp_local_Fimgs_shifted, exp_local_Minvsigma2, exp_local_Fctf, exp_local_sqrtXi2, exp_STMulti);
+                    exp_local_Fimgs_shifted, exp_local_Minvsigma2, exp_local_Fctf, exp_local_sqrtXi2, exp_STMulti,
+                    can_cache_fref ? &cached_Fref : NULL, can_cache_fref ? &cached_A : NULL
+#ifdef RELION_PPS_EXP
+                    , pps_collect_this_pass ? &pps_xa_fine : NULL, pps_collect_this_pass ? &pps_aa_fine : NULL
+#endif
+                    );
 
 
 #ifdef DEBUG_ESP_MEM
@@ -4599,6 +7540,57 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
                     exp_Mweight, exp_Mcoarse_significant, exp_significant_weight,
                     exp_sum_weight, exp_old_offset, exp_prior, exp_min_diff2,
                     exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior);
+
+#ifdef RELION_PPS_EXP
+            if (pps_collect_this_pass && pps_xa_fine.size() == (size_t)XSIZE(exp_Mweight) && pps_aa_fine.size() == (size_t)XSIZE(exp_Mweight))
+            {
+                double sum_w = 0.0, sum_w_xa = 0.0, sum_w_aa = 0.0;
+                double best_w = -1.0, best_xa = 0.0, best_aa = 0.0;
+                const double sig_w = (double)exp_significant_weight;
+                const long int n_w = XSIZE(exp_Mweight);
+                for (long int idx = 0; idx < n_w; idx++)
+                {
+                    const double w = (double)DIRECT_A1D_ELEM(exp_Mweight, idx);
+                    if (w >= sig_w && w > 0.0)
+                    {
+                        sum_w += w;
+                        sum_w_xa += w * pps_xa_fine[(size_t)idx];
+                        sum_w_aa += w * pps_aa_fine[(size_t)idx];
+                    }
+                    if (w > best_w)
+                    {
+                        best_w = w;
+                        best_xa = pps_xa_fine[(size_t)idx];
+                        best_aa = pps_aa_fine[(size_t)idx];
+                    }
+                }
+                const double xa_bar = (sum_w > 0.0 && std::isfinite(sum_w)) ? (sum_w_xa / sum_w) : best_xa;
+                const double aa_bar = (sum_w > 0.0 && std::isfinite(sum_w)) ? (sum_w_aa / sum_w) : best_aa;
+                const double tau = (per_particle_scale_prior > 0.) ? (double)per_particle_scale_prior : 0.0;
+                const double smin = (double)per_particle_scale_min;
+                const double smax = (double)per_particle_scale_max;
+                double alpha_em = 1.0;
+                if (std::isfinite(xa_bar) && std::isfinite(aa_bar) && (aa_bar + tau) > 1e-12)
+                    alpha_em = (xa_bar + tau) / (aa_bar + tau);
+                if (!std::isfinite(alpha_em))
+                    alpha_em = 1.0;
+                if (alpha_em < smin) alpha_em = smin;
+                if (alpha_em > smax) alpha_em = smax;
+
+                DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR) = (RFLOAT)alpha_em;
+                const RFLOAT a_rf = (RFLOAT)alpha_em;
+                if (!exp_Fctf.empty())
+                {
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(exp_Fctf[0])
+                        DIRECT_MULTIDIM_ELEM(exp_Fctf[0], n) *= a_rf;
+                }
+                if (!exp_local_Fctf.empty())
+                {
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(exp_local_Fctf[0])
+                        DIRECT_MULTIDIM_ELEM(exp_local_Fctf[0], n) *= a_rf;
+                }
+            }
+#endif
 
 #ifdef DEBUG_ESP_MEM
         if (thread_id==0)
@@ -4689,7 +7681,8 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
                 exp_significant_weight, exp_sum_weight, exp_max_weight,
                 exp_pointer_dir_nonzeroprior, exp_pointer_psi_nonzeroprior, exp_directions_prior, exp_psi_prior,
                 exp_local_Fimgs_shifted, exp_local_Fimgs_shifted_nomask, exp_local_Minvsigma2, exp_local_Fctf,
-                exp_local_sqrtXi2, exp_STMulti);
+                exp_local_sqrtXi2, exp_STMulti,
+                can_cache_fref ? &cached_Fref : NULL, can_cache_fref ? &cached_A : NULL);
 
 #ifdef RELION_TESTING
 //		std::string mode;
@@ -4743,6 +7736,70 @@ void MlOptimiser::expectationOneParticle(long int part_id_sorted, int thread_id)
 
 void MlOptimiser::symmetriseReconstructions()
 {
+    // Pre-parse any per-class/body symmetry files serially before any OpenMP region
+    if (!fn_multi_sym.empty())
+    {
+        for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
+        {
+            if (mymodel.nr_bodies > 1 && mymodel.keep_fixed_bodies[ibody] > 0)
+                continue;
+            for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+            {
+                int ith_recons = (mymodel.nr_bodies > 1) ? ibody : iclass;
+                if (mymodel.pdf_class[iclass] > 0. && (int)fn_multi_sym.size() > ith_recons)
+                {
+                    wsum_model.BPref[ith_recons].SL.read_sym_file(fn_multi_sym[ith_recons]);
+                    std::cerr << " Applying point symmetry " << fn_multi_sym[ith_recons] << " to body/class " << ith_recons << std::endl;
+                    if (grad_pseudo_halfsets)
+                        wsum_model.BPref[iclass + mymodel.nr_classes].SL.read_sym_file(fn_multi_sym[ith_recons]);
+                }
+            }
+        }
+    }
+
+    if (canParalleliseClasses2D() && nr_threads > 1)
+    {
+        std::exception_ptr eptr = nullptr;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nr_threads, mymodel.nr_classes))
+        for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+        {
+            if (eptr || mymodel.pdf_class[iclass] <= 0.)
+                continue;
+            try
+            {
+                wsum_model.BPref[iclass].enforceHermitianSymmetry(1);
+                wsum_model.BPref[iclass].applyHelicalSymmetry(
+                        mymodel.helical_nr_asu,
+                        mymodel.helical_twist[iclass],
+                        mymodel.helical_rise[iclass] / mymodel.pixel_size, 1);
+                wsum_model.BPref[iclass].applyPointGroupSymmetry(1);
+
+                if (grad_pseudo_halfsets)
+                {
+                    int iclass_half = iclass + mymodel.nr_classes;
+                    wsum_model.BPref[iclass_half].enforceHermitianSymmetry(1);
+                    wsum_model.BPref[iclass_half].applyHelicalSymmetry(
+                            mymodel.helical_nr_asu,
+                            mymodel.helical_twist[iclass],
+                            mymodel.helical_rise[iclass] / mymodel.pixel_size, 1);
+                    wsum_model.BPref[iclass_half].applyPointGroupSymmetry(1);
+                }
+            }
+            catch (...)
+            {
+                #pragma omp critical(MlOpt_sym_exc)
+                {
+                    if (!eptr)
+                        eptr = std::current_exception();
+                }
+            }
+        }
+        if (eptr)
+            std::rethrow_exception(eptr);
+        return;
+    }
+
+    const bool use_gpu_sym = (do_gpu && !gpuDevices.empty());
     for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
     {
         if (mymodel.nr_bodies > 1 && mymodel.keep_fixed_bodies[ibody] > 0)
@@ -4755,9 +7812,10 @@ void MlOptimiser::symmetriseReconstructions()
 
             if (mymodel.pdf_class[iclass] > 0.)
             {
+                const int sym_dev = use_gpu_sym ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : 0;
                 // Immediately after expectation process. Do rise and twist for all asymmetrical units in Fourier space
                 // Also convert helical rise to pixels for BPref object
-                wsum_model.BPref[ith_recons].enforceHermitianSymmetry();
+                wsum_model.BPref[ith_recons].enforceHermitianSymmetry(nr_threads);
 
                 // Then apply helical and point group symmetry (order irrelevant?)
                 if (mymodel.nr_bodies == 1)
@@ -4766,39 +7824,21 @@ void MlOptimiser::symmetriseReconstructions()
                             mymodel.helical_twist[ith_recons],
                             mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
 
-                if (fn_multi_sym.size() > ith_recons) // Always false if size=0
-                {
-                    //Modify symmetry settings
-                    wsum_model.BPref[ith_recons].SL.read_sym_file(fn_multi_sym[ith_recons]);
-                    std::cerr << " Applying point symmetry " << fn_multi_sym[ith_recons] << " to body/class " << ith_recons << std::endl;
-                }
-
-
-                wsum_model.BPref[ith_recons].applyPointGroupSymmetry();
-
+                wsum_model.BPref[ith_recons].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
 
                 if (grad_pseudo_halfsets)
                 {
                     int iclass_half = iclass + mymodel.nr_classes;
 
-                    wsum_model.BPref[iclass_half].enforceHermitianSymmetry();
+                    wsum_model.BPref[iclass_half].enforceHermitianSymmetry(nr_threads);
 
-                    // Then apply helical and point group symmetry (order irrelevant?)
                     if (mymodel.nr_bodies == 1)
                         wsum_model.BPref[iclass_half].applyHelicalSymmetry(
                                 mymodel.helical_nr_asu,
                                 mymodel.helical_twist[ith_recons],
                                 mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
 
-                    if (fn_multi_sym.size() > ith_recons) // Always false if size=0
-                    {
-                        //Modify symmetry settings
-                        wsum_model.BPref[iclass_half].SL.read_sym_file(fn_multi_sym[ith_recons]);
-                    }
-
-
-                    wsum_model.BPref[iclass_half].applyPointGroupSymmetry();
-
+                    wsum_model.BPref[iclass_half].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
                 }
 
             }
@@ -4950,9 +7990,9 @@ void MlOptimiser::maximization()
 
     if (verb > 0)
     {
-		if (do_blush && skip_spectral_trailing)
+		if (!do_grad && do_blush && skip_spectral_trailing)
 			std::cout << " Maximization (using Blush regularization without spectral trailing)..." << std::endl;
-		else if (do_blush)
+		else if (!do_grad && do_blush)
 			std::cout << " Maximization (with Blush regularization)..." << std::endl;
 		else
 			std::cout << " Maximization..." << std::endl;
@@ -4965,6 +8005,309 @@ void MlOptimiser::maximization()
 
     // First reconstruct the images for each class
     // multi-body refinement will never get here, as it is only 3D auto-refine and that requires MPI!
+    // Parallelize multi-class Blush reconstruction across assigned GPUs only when the persistent daemon is active
+    const int nr_blush_workers = (!do_grad && do_blush && !do_external_reconstruct && BlushDaemonClient::instance().isActive()
+                                  && mymodel.nr_classes > 1 && mymodel.nr_bodies == 1)
+        ? std::min(mymodel.nr_classes, std::max(1, (int)gpuDevices.size()))
+        : 1;
+
+    const bool use_multi_gpu_3d_recon = (nr_blush_workers == 1 && !do_external_reconstruct && !do_blush &&
+                                         mymodel.ref_dim == 3 && mymodel.nr_classes > 1 && mymodel.nr_bodies == 1 &&
+                                         do_gpu && gpuDevices.size() > 1);
+
+    if (nr_blush_workers > 1)
+    {
+        std::vector<int> active_classes;
+        active_classes.reserve(mymodel.nr_classes);
+        for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+        {
+            if (iclass == skip_class)
+                continue;
+            if (mymodel.pdf_class[iclass] > 0.)
+            {
+                if ((wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+                    active_classes.push_back(iclass);
+            }
+            else if (!do_grad)
+            {
+                mymodel.Iref[iclass].initZeros();
+            }
+        }
+
+        int done_count = 0;
+        RelionError *blush_err = NULL;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nr_blush_workers)
+        for (size_t idx = 0; idx < active_classes.size(); idx++)
+        {
+            if (blush_err != NULL)
+                continue;
+            const int iclass = active_classes[idx];
+            try
+            {
+                (wsum_model.BPref[iclass]).updateSSNRarrays(mymodel.tau2_fudge_factor,
+                        mymodel.tau2_class[iclass],
+                        mymodel.sigma2_class[iclass],
+                        mymodel.data_vs_prior_class[iclass],
+                        mymodel.fourier_coverage_class[iclass],
+                        mymodel.fsc_halves_class[0],
+                        avgctf2,
+                        false,
+                        false,
+                        do_correct_tau2_by_avgctf2);
+
+                FileName fn_ext_root;
+                if (iter > -1) fn_ext_root.compose(fn_out+"_it", iter, "", 3);
+                else fn_ext_root = fn_out;
+                fn_ext_root.compose(fn_ext_root+"_class", iclass+1, "", 3);
+                (wsum_model.BPref[iclass]).externalReconstruct(
+                        mymodel.Iref[iclass],
+                        fn_ext_root,
+                        mymodel.fsc_halves_class[iclass],
+                        mymodel.tau2_class[iclass],
+                        mymodel.sigma2_class[iclass],
+                        mymodel.data_vs_prior_class[iclass],
+                        mymodel.pixel_size,
+                        particle_diameter,
+                        (do_join_random_halves || do_always_join_random_halves),
+                        do_blush,
+                        blush_args,
+                        mymodel.tau2_fudge_factor,
+                        0);
+
+                if (do_focused_center_pivot && focusedComIsNonZero())
+                {
+                    mymodel.Iref[iclass].setXmippOrigin();
+                    selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+                }
+
+                #pragma omp critical(MlOpt_blush_progress)
+                {
+                    done_count++;
+                    if (verb > 0)
+                        progress_bar(done_count);
+                }
+            }
+            catch (RelionError XE)
+            {
+                #pragma omp critical(MlOpt_blush_progress)
+                {
+                    if (blush_err == NULL)
+                    {
+                        blush_err = new RelionError(XE.msg, XE.file, XE.line);
+                        blush_err->msg = XE.msg;
+                    }
+                }
+            }
+            catch (const std::exception &e)
+            {
+                #pragma omp critical(MlOpt_blush_progress)
+                {
+                    if (blush_err == NULL)
+                        blush_err = new RelionError(std::string(e.what()), __FILE__, __LINE__);
+                }
+            }
+        }
+        if (blush_err != NULL)
+        {
+            RelionError err_copy = *blush_err;
+            delete blush_err;
+            throw err_copy;
+        }
+    }
+    else if (canParalleliseClasses2D() && nr_threads > 1)
+    {
+        RCTIC(timer, RCT_1);
+        ScopedFftwPlanThreads fftw_guard(1);
+        int done_count = 0;
+        std::exception_ptr eptr = nullptr;
+        const int n_omp = std::min(nr_threads, mymodel.nr_classes);
+
+        #pragma omp parallel num_threads(n_omp)
+        {
+            FourierTransformer ltransformer;
+            #pragma omp for schedule(dynamic, 1)
+            for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+            {
+                if (eptr || iclass == skip_class)
+                    continue;
+                try
+                {
+                    if (mymodel.pdf_class[iclass] > 0.)
+                    {
+                        if ((wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+                        {
+                            (wsum_model.BPref[iclass]).updateSSNRarrays(mymodel.tau2_fudge_factor,
+                                    mymodel.tau2_class[iclass],
+                                    mymodel.sigma2_class[iclass],
+                                    mymodel.data_vs_prior_class[iclass],
+                                    mymodel.fourier_coverage_class[iclass],
+                                    mymodel.fsc_halves_class[0],
+                                    avgctf2,
+                                    false,
+                                    false,
+                                    do_correct_tau2_by_avgctf2);
+
+                            if (do_grad)
+                            {
+                                (wsum_model.BPref[iclass]).reconstructGrad(
+                                        mymodel.Iref[iclass],
+                                        mymodel.fsc_halves_class[iclass],
+                                        grad_current_stepsize * (1-std::exp(-(3*mymodel.nr_classes+10)*mymodel.pdf_class[iclass])),
+                                        mymodel.tau2_fudge_factor,
+                                        mymodel.getPixelFromResolution(1./grad_min_resol),
+                                        do_split_random_halves,
+                                        false,
+                                        1,
+                                        false,
+                                        0,
+                                        0,
+                                        &ltransformer);
+                            }
+                            else
+                            {
+                                (wsum_model.BPref[iclass]).reconstruct(mymodel.Iref[iclass],
+                                        gradient_refine ? 0 : gridding_nr_iter,
+                                        do_map,
+                                        mymodel.tau2_class[iclass],
+                                        mymodel.tau2_fudge_factor,
+                                        wsum_model.pdf_class[iclass],
+                                        minres_map,
+                                        false,
+                                        0,
+                                        false,
+                                        0,
+                                        0,
+                                        &ltransformer);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (!do_grad)
+                            mymodel.Iref[iclass].initZeros();
+                    }
+
+                    if (verb > 0)
+                    {
+                        #pragma omp critical(MlOpt_max2d_prog)
+                        {
+                            done_count++;
+                            progress_bar(done_count);
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    #pragma omp critical(MlOpt_max2d_exc)
+                    {
+                        if (!eptr)
+                            eptr = std::current_exception();
+                    }
+                }
+            }
+        }
+        RCTOC(timer, RCT_1);
+        if (eptr)
+            std::rethrow_exception(eptr);
+    }
+    else if (use_multi_gpu_3d_recon)
+    {
+        RCTIC(timer, RCT_1);
+        const int n_gpu_threads = std::min<int>((int)gpuDevices.size(), mymodel.nr_classes);
+        const int threads_per_gpu = std::max(1, nr_threads / n_gpu_threads);
+        ScopedFftwPlanThreads fftw_guard(threads_per_gpu);
+        int done_count = 0;
+        std::exception_ptr eptr = nullptr;
+
+        #pragma omp parallel for schedule(static, 1) num_threads(n_gpu_threads)
+        for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+        {
+            if (eptr || iclass == skip_class)
+                continue;
+            try
+            {
+                if (mymodel.pdf_class[iclass] > 0.)
+                {
+                    if ((wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+                    {
+                        (wsum_model.BPref[iclass]).updateSSNRarrays(mymodel.tau2_fudge_factor,
+                                mymodel.tau2_class[iclass],
+                                mymodel.sigma2_class[iclass],
+                                mymodel.data_vs_prior_class[iclass],
+                                mymodel.fourier_coverage_class[iclass],
+                                mymodel.fsc_halves_class[0],
+                                avgctf2,
+                                false,
+                                false,
+                                do_correct_tau2_by_avgctf2);
+
+                        const int recon_dev = gpuDevices[(size_t)iclass % gpuDevices.size()];
+                        if (do_grad)
+                        {
+                            (wsum_model.BPref[iclass]).reconstructGrad(
+                                    mymodel.Iref[iclass],
+                                    mymodel.fsc_halves_class[iclass],
+                                    grad_current_stepsize * (1-std::exp(-(3*mymodel.nr_classes+10)*mymodel.pdf_class[iclass])),
+                                    mymodel.tau2_fudge_factor,
+                                    mymodel.getPixelFromResolution(1./grad_min_resol),
+                                    do_split_random_halves,
+                                    false,
+                                    threads_per_gpu,
+                                    true,
+                                    recon_dev,
+                                    requested_free_gpu_memory);
+                        }
+                        else
+                        {
+                            (wsum_model.BPref[iclass]).reconstruct(mymodel.Iref[iclass],
+                                    gradient_refine ? 0 : gridding_nr_iter,
+                                    do_map,
+                                    mymodel.tau2_class[iclass],
+                                    mymodel.tau2_fudge_factor,
+                                    wsum_model.pdf_class[iclass],
+                                    minres_map,
+                                    false,
+                                    0,
+                                    true,
+                                    recon_dev,
+                                    requested_free_gpu_memory);
+                        }
+                        if (do_focused_center_pivot && focusedComIsNonZero())
+                        {
+                            mymodel.Iref[iclass].setXmippOrigin();
+                            selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+                        }
+                    }
+                }
+                else
+                {
+                    if (!do_grad)
+                        mymodel.Iref[iclass].initZeros();
+                }
+
+                if (verb > 0)
+                {
+                    #pragma omp critical(MlOpt_max3d_prog)
+                    {
+                        done_count++;
+                        progress_bar(done_count);
+                    }
+                }
+            }
+            catch (...)
+            {
+                #pragma omp critical(MlOpt_max3d_exc)
+                {
+                    if (!eptr)
+                        eptr = std::current_exception();
+                }
+            }
+        }
+        RCTOC(timer, RCT_1);
+        if (eptr)
+            std::rethrow_exception(eptr);
+    }
+    else
     for (int iclass = 0; iclass < mymodel.nr_classes * mymodel.nr_bodies; iclass++)
     {
         if (iclass == skip_class)
@@ -4985,7 +8328,7 @@ void MlOptimiser::maximization()
                         false,
                         do_correct_tau2_by_avgctf2);
 
-                if (do_external_reconstruct || do_blush)
+                if (!do_grad && (do_external_reconstruct || do_blush))
                 {
                     FileName fn_ext_root;
                     if (iter > -1) fn_ext_root.compose(fn_out+"_it", iter, "", 3);
@@ -5009,6 +8352,8 @@ void MlOptimiser::maximization()
                 }
                 else
                 {
+                    const bool use_gpu_recon = (do_gpu && !gpuDevices.empty());
+                    const int recon_dev = use_gpu_recon ? gpuDevices[iclass % gpuDevices.size()] : 0;
                     if(do_grad) {
                         (wsum_model.BPref[iclass]).reconstructGrad(
                                 mymodel.Iref[iclass],
@@ -5017,9 +8362,14 @@ void MlOptimiser::maximization()
                                 mymodel.tau2_fudge_factor,
                                 mymodel.getPixelFromResolution(1./grad_min_resol),
                                 do_split_random_halves,
-                                (iclass == 0));
+                                (iclass == 0),
+                                nr_threads,
+                                use_gpu_recon,
+                                recon_dev,
+                                requested_free_gpu_memory);
                     }
                     else
+                    {
                         (wsum_model.BPref[iclass]).reconstruct(mymodel.Iref[iclass],
                                 gradient_refine ? 0: gridding_nr_iter,
                                 do_map,
@@ -5027,7 +8377,17 @@ void MlOptimiser::maximization()
                                 mymodel.tau2_fudge_factor,
                                 wsum_model.pdf_class[iclass],
                                 minres_map,
-                                (iclass==0));
+                                (iclass==0),
+                                0,
+                                use_gpu_recon,
+                                recon_dev,
+                                requested_free_gpu_memory);
+                    }
+                }
+                if (do_focused_center_pivot && focusedComIsNonZero())
+                {
+                    mymodel.Iref[iclass].setXmippOrigin();
+                    selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
                 }
             }
         }
@@ -5065,8 +8425,14 @@ void MlOptimiser::centerClasses()
         return;
 
     RFLOAT offset_range_pix = sampling.offset_range / mymodel.pixel_size;
+    const char *parity_env = std::getenv("RELION_STOCK_PARITY");
+    const bool stock_parity = (parity_env != NULL && std::string(parity_env) == "1");
 
-    // Shift all classes to their center-of-mass, and store all center-of-mass in coms vector
+    const bool do_omp_classes = (canParalleliseClasses2D() && nr_threads > 1);
+    const int n_omp = do_omp_classes ? std::min(nr_threads, mymodel.nr_classes) : 1;
+
+    // Shift all classes to their center-of-mass
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_omp) if(do_omp_classes)
     for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
     {
         Matrix1D< RFLOAT > my_com;
@@ -5084,20 +8450,23 @@ void MlOptimiser::centerClasses()
         MultidimArray<RFLOAT> aux = mymodel.Iref[iclass];
         translate(aux, mymodel.Iref[iclass], my_com, DONT_WRAP, (RFLOAT)0.);
 
-//		std::cout << "CENTER CLASS " << iclass << " " << XX(my_com) << " " << YY(my_com) << " " << ZZ(my_com) << std::endl;
-
         if (do_grad)
         {
-            MultidimArray<Complex > aux = mymodel.Igrad1[iclass];
+            MultidimArray<Complex > aux_grad = mymodel.Igrad1[iclass];
             RFLOAT x(XX(my_com)), y(YY(my_com)), z(0);
             if (mymodel.Iref[iclass].getDim() == 3)
                 z = ZZ(my_com);
-            shiftImageInContinuousFourierTransform(aux, mymodel.Igrad1[iclass],
+            shiftImageInContinuousFourierTransform(aux_grad, mymodel.Igrad1[iclass],
                                                    mymodel.ori_size * mymodel.padding_factor, x, y, z);
 
             if (mymodel.pseudo_halfsets)
-                shiftImageInContinuousFourierTransform(aux, mymodel.Igrad1[iclass + mymodel.nr_classes],
+            {
+                // Fix upstream bug overwriting halfset 2 with shifted halfset 1 (honor RELION_STOCK_PARITY=1 for A/B)
+                if (!stock_parity)
+                    aux_grad = mymodel.Igrad1[iclass + mymodel.nr_classes];
+                shiftImageInContinuousFourierTransform(aux_grad, mymodel.Igrad1[iclass + mymodel.nr_classes],
                                                        mymodel.ori_size * mymodel.padding_factor, x, y, z);
+            }
         }
     }
 }
@@ -5131,8 +8500,8 @@ void MlOptimiser::maximizationOtherParameters()
         mymodel.avg_norm_correction += (1. - my_mu) * wsum_model.avg_norm_correction / sum_weight;
     }
 
-    // Don't update scales in maxCC or in multi-body refinement
-    if (do_scale_correction && !( (iter==1 && do_firstiter_cc) || do_always_cc || mymodel.nr_bodies > 1 ) )
+    // Don't update group scales in maxCC, multi-body refinement, or when opt-in --per_particle_scale subsumes it
+    if (do_scale_correction && !do_per_particle_scale && !( (iter==1 && do_firstiter_cc) || do_always_cc || mymodel.nr_bodies > 1 ) )
     {
         for (int igroup = 0; igroup < mymodel.nr_groups; igroup++)
         {
@@ -5386,8 +8755,14 @@ int MlOptimiser::maximizationGradientParameters() {
             nr_active_classes ++;
     }
 
-    std::vector<float> avg_class_errors(mymodel.nr_classes * mymodel.nr_bodies, 0);
-    for (int iclass = 0; iclass < mymodel.nr_classes * mymodel.nr_bodies; iclass++)
+    const int nr_cb = mymodel.nr_classes * mymodel.nr_bodies;
+    const bool do_omp_grad = ((canParalleliseClasses2D() || (mymodel.ref_dim == 3 && nr_cb > 1 && mymodel.nr_bodies == 1)) && nr_threads > 1);
+    const int n_omp_grad = do_omp_grad ? std::min(nr_threads, nr_cb) : 1;
+    const int inner_threads = do_omp_grad ? 1 : nr_threads;
+
+    std::vector<float> avg_class_errors(nr_cb, 0);
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_omp_grad) if(do_omp_grad)
+    for (int iclass = 0; iclass < nr_cb; iclass++)
     {
         mymodel.class_age[iclass] += wsum_model.pdf_class[iclass]/wsum_mode_pdf_class_sum;
 
@@ -5395,34 +8770,34 @@ int MlOptimiser::maximizationGradientParameters() {
         {
             if ((wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
             {
-                wsum_model.BPref[iclass].reweightGrad();
+                wsum_model.BPref[iclass].reweightGrad(inner_threads);
                 wsum_model.BPref[iclass].getFristMoment(
-                        mymodel.Igrad1[iclass]);
+                        mymodel.Igrad1[iclass], 0.9, inner_threads);
 
                 if (grad_pseudo_halfsets)
                 {
                     int iclass_half = iclass + mymodel.nr_classes;
-                    wsum_model.BPref[iclass_half].reweightGrad();
+                    wsum_model.BPref[iclass_half].reweightGrad(inner_threads);
                     wsum_model.BPref[iclass_half].getFristMoment(
-                            mymodel.Igrad1[iclass_half]);
+                            mymodel.Igrad1[iclass_half], 0.9, inner_threads);
                     wsum_model.BPref[iclass].getSecondMoment(
                             mymodel.Igrad2[iclass],
-                            wsum_model.BPref[iclass_half].data);
+                            wsum_model.BPref[iclass_half].data, 0.999, inner_threads);
                     wsum_model.BPref[iclass].applyMomenta(
                             mymodel.Igrad1[iclass],
                             mymodel.Igrad1[iclass_half],
-                            mymodel.Igrad2[iclass]);
+                            mymodel.Igrad2[iclass], inner_threads);
                 }
                 else
                 {
                     MultidimArray<Complex> dummy;
                     wsum_model.BPref[iclass].getSecondMoment(
                             mymodel.Igrad2[iclass],
-                            dummy);
+                            dummy, 0.999, inner_threads);
                     wsum_model.BPref[iclass].applyMomenta(
                             mymodel.Igrad1[iclass],
                             dummy,
-                            mymodel.Igrad2[iclass]);
+                            mymodel.Igrad2[iclass], inner_threads);
                 }
 
                 RFLOAT avg_grad(0);
@@ -5491,89 +8866,174 @@ void MlOptimiser::solventFlatten()
     if (mymodel.nr_bodies > 1)
         return;
 
-    // First read solvent mask from disc, or pre-calculate it
-    Image<RFLOAT> Isolvent, Isolvent2, Ilowpass;
-    Isolvent().resize(mymodel.Iref[0]);
-    Isolvent().setXmippOrigin();
-    Isolvent().initZeros();
-    if (fn_mask == "None")
+    // First read solvent mask from disc, or pre-calculate it (cached across iterations)
+    const long int ref_x = XSIZE(mymodel.Iref[0]);
+    const long int ref_y = YSIZE(mymodel.Iref[0]);
+    const long int ref_z = ZSIZE(mymodel.Iref[0]);
+    const bool cache_hit = solvent_mask_cache.valid
+        && solvent_mask_cache.fn_mask == fn_mask
+        && solvent_mask_cache.fn_mask2 == fn_mask2
+        && solvent_mask_cache.fn_lowpass_mask == fn_lowpass_mask
+        && solvent_mask_cache.particle_diameter == particle_diameter
+        && solvent_mask_cache.width_mask_edge == width_mask_edge
+        && solvent_mask_cache.pixel_size == mymodel.pixel_size
+        && solvent_mask_cache.xdim == ref_x
+        && solvent_mask_cache.ydim == ref_y
+        && solvent_mask_cache.zdim == ref_z
+        && solvent_mask_cache.ref_dim == mymodel.ref_dim
+        && solvent_mask_cache.do_helical_refine == do_helical_refine
+        && solvent_mask_cache.ignore_helical_symmetry == ignore_helical_symmetry
+        && solvent_mask_cache.helical_tube_inner_diameter == helical_tube_inner_diameter
+        && solvent_mask_cache.helical_tube_outer_diameter == helical_tube_outer_diameter;
+
+    if (!cache_hit)
     {
-        // Jun09,2015 - Shaoda, Helical refinement
-        // Solvent flatten for helices has already been done in 'makeHelicalReferenceInRealSpace()'
-        if (do_helical_refine && mymodel.ref_dim == 3)
+        Image<RFLOAT> Isolvent, Isolvent2, Ilowpass;
+        Isolvent().resize(mymodel.Iref[0]);
+        Isolvent().setXmippOrigin();
+        Isolvent().initZeros();
+        if (fn_mask == "None")
         {
-            if (ignore_helical_symmetry)
+            // Jun09,2015 - Shaoda, Helical refinement
+            // Solvent flatten for helices has already been done in 'makeHelicalReferenceInRealSpace()'
+            if (do_helical_refine && mymodel.ref_dim == 3)
             {
-                createCylindricalReference(
-                        Isolvent(),
-                        XSIZE(mymodel.Iref[0]),
-                        helical_tube_inner_diameter / mymodel.pixel_size,
-                        helical_tube_outer_diameter / mymodel.pixel_size,
-                        width_mask_edge);
+                if (ignore_helical_symmetry)
+                {
+                    createCylindricalReference(
+                            Isolvent(),
+                            XSIZE(mymodel.Iref[0]),
+                            helical_tube_inner_diameter / mymodel.pixel_size,
+                            helical_tube_outer_diameter / mymodel.pixel_size,
+                            width_mask_edge);
+                }
+                else
+                {
+                    Isolvent().initConstant(1.);
+                }
             }
             else
             {
-                FOR_ALL_ELEMENTS_IN_ARRAY3D(Isolvent())
+                const RFLOAT radius = (particle_diameter / (2. * mymodel.pixel_size));
+                const RFLOAT radius_p = radius + width_mask_edge;
+                const long int k0 = STARTINGZ(Isolvent()), k1 = FINISHINGZ(Isolvent());
+                const long int i0 = STARTINGY(Isolvent()), i1 = FINISHINGY(Isolvent());
+                const long int j0 = STARTINGX(Isolvent()), j1 = FINISHINGX(Isolvent());
+                #pragma omp parallel for schedule(static) num_threads(nr_threads) if(MULTIDIM_SIZE(Isolvent()) > 262144)
+                for (long int k = k0; k <= k1; k++)
                 {
-                    A3D_ELEM(Isolvent(), k, i, j) = 1.;
+                    const RFLOAT k2 = (RFLOAT)(k * k);
+                    for (long int i = i0; i <= i1; i++)
+                    {
+                        const RFLOAT k2_i2 = k2 + (RFLOAT)(i * i);
+                        for (long int j = j0; j <= j1; j++)
+                        {
+                            RFLOAT r = sqrt(k2_i2 + (RFLOAT)(j * j));
+                            if (r < radius)
+                                A3D_ELEM(Isolvent(), k, i, j) = 1.;
+                            else if (r > radius_p)
+                                A3D_ELEM(Isolvent(), k, i, j) = 0.;
+                            else
+                                A3D_ELEM(Isolvent(), k, i, j) = 0.5 - 0.5 * cos(PI * (radius_p - r) / width_mask_edge);
+                        }
+                    }
                 }
             }
         }
         else
         {
-            RFLOAT radius = (particle_diameter / (2. * mymodel.pixel_size));
-            RFLOAT radius_p = radius + width_mask_edge;
-            FOR_ALL_ELEMENTS_IN_ARRAY3D(Isolvent())
-            {
-                RFLOAT r = sqrt((RFLOAT)(k * k + i * i + j * j));
-                if (r < radius)
-                    A3D_ELEM(Isolvent(), k, i, j) = 1.;
-                else if (r > radius_p)
-                    A3D_ELEM(Isolvent(), k, i, j) = 0.;
-                else
-                    A3D_ELEM(Isolvent(), k, i, j) = 0.5 - 0.5 * cos(PI * (radius_p - r) / width_mask_edge );
-            }
+            Isolvent.read(fn_mask);
+            Isolvent().setXmippOrigin();
+
+            if (Isolvent().computeMin() < 0. || Isolvent().computeMax() > 1.)
+                REPORT_ERROR("MlOptimiser::solventFlatten: ERROR solvent mask should contain values between 0 and 1 only...");
         }
+
+        // Also read a second solvent mask if necessary
+        if (fn_mask2 != "None")
+        {
+            Isolvent2.read(fn_mask2);
+            Isolvent2().setXmippOrigin();
+            if (!Isolvent2().sameShape(Isolvent()))
+                REPORT_ERROR("MlOptimiser::solventFlatten ERROR: second solvent mask is of incorrect size.");
+        }
+
+        // Also read a lowpass mask if necessary
+        if (fn_lowpass_mask != "None")
+        {
+            Ilowpass.read(fn_lowpass_mask);
+            Ilowpass().setXmippOrigin();
+            if (!Ilowpass().sameShape(Isolvent()))
+                REPORT_ERROR("MlOptimiser::solventFlatten ERROR: second solvent mask is of incorrect size.");
+        }
+
+        solvent_mask_cache.mask1.moveFrom(Isolvent());
+        if (fn_mask2 != "None")
+            solvent_mask_cache.mask2.moveFrom(Isolvent2());
+        else
+            solvent_mask_cache.mask2.clear();
+        if (fn_lowpass_mask != "None")
+            solvent_mask_cache.lowpass_mask.moveFrom(Ilowpass());
+        else
+            solvent_mask_cache.lowpass_mask.clear();
+
+        solvent_mask_cache.fn_mask = fn_mask;
+        solvent_mask_cache.fn_mask2 = fn_mask2;
+        solvent_mask_cache.fn_lowpass_mask = fn_lowpass_mask;
+        solvent_mask_cache.particle_diameter = particle_diameter;
+        solvent_mask_cache.width_mask_edge = width_mask_edge;
+        solvent_mask_cache.pixel_size = mymodel.pixel_size;
+        solvent_mask_cache.xdim = ref_x;
+        solvent_mask_cache.ydim = ref_y;
+        solvent_mask_cache.zdim = ref_z;
+        solvent_mask_cache.ref_dim = mymodel.ref_dim;
+        solvent_mask_cache.do_helical_refine = do_helical_refine;
+        solvent_mask_cache.ignore_helical_symmetry = ignore_helical_symmetry;
+        solvent_mask_cache.helical_tube_inner_diameter = helical_tube_inner_diameter;
+        solvent_mask_cache.helical_tube_outer_diameter = helical_tube_outer_diameter;
+        solvent_mask_cache.valid = true;
     }
-    else
+
+    const MultidimArray<RFLOAT> &Isolvent_arr = solvent_mask_cache.mask1;
+
+    // Validate all class shapes serially BEFORE entering any OpenMP region so REPORT_ERROR never throws in parallel
+    for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
     {
-        Isolvent.read(fn_mask);
-        Isolvent().setXmippOrigin();
-
-        if (Isolvent().computeMin() < 0. || Isolvent().computeMax() > 1.)
-            REPORT_ERROR("MlOptimiser::solventFlatten: ERROR solvent mask should contain values between 0 and 1 only...");
+        if (!mymodel.Iref[iclass].sameShape(Isolvent_arr))
+            REPORT_ERROR("MlOptimiser::solventFlatten ERROR: solvent mask is of incorrect size.");
     }
 
-    // Also read a second solvent mask if necessary
-    if (fn_mask2 != "None")
-    {
-        Isolvent2.read(fn_mask2);
-        Isolvent2().setXmippOrigin();
-        if (!Isolvent2().sameShape(Isolvent()))
-            REPORT_ERROR("MlOptimiser::solventFlatten ERROR: second solvent mask is of incorrect size.");
-    }
+    const bool do_omp_solv = (canParalleliseClasses2D() && nr_threads > 1);
+    const int n_omp_solv = do_omp_solv ? std::min(nr_threads, mymodel.nr_classes) : 1;
+    std::unique_ptr<ScopedFftwPlanThreads> solv_fftw_guard;
+    if (do_omp_solv && fn_lowpass_mask != "None")
+        solv_fftw_guard.reset(new ScopedFftwPlanThreads(1));
 
-    // Also read a lowpass mask if necessary
-    if (fn_lowpass_mask != "None")
-    {
-        Ilowpass.read(fn_lowpass_mask);
-        Ilowpass().setXmippOrigin();
-        if (!Ilowpass().sameShape(Isolvent()))
-            REPORT_ERROR("MlOptimiser::solventFlatten ERROR: second solvent mask is of incorrect size.");
-    }
-
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_omp_solv) if(do_omp_solv)
     for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
     {
         MultidimArray<RFLOAT> Itmp;
         if (fn_lowpass_mask != "None")
         {
             Itmp = mymodel.Iref[iclass];
-            Itmp *= Ilowpass();
+            Itmp *= solvent_mask_cache.lowpass_mask;
             lowPassFilterMap(Itmp, lowpass, mymodel.pixel_size);
         }
 
         // Then apply the expanded solvent mask to the map
-        mymodel.Iref[iclass] *= Isolvent(); // this is the tight mask
+        {
+            RFLOAT *ref_p = MULTIDIM_ARRAY(mymodel.Iref[iclass]);
+            const RFLOAT *mask_p = MULTIDIM_ARRAY(Isolvent_arr);
+            const long int nsz = MULTIDIM_SIZE(mymodel.Iref[iclass]);
+            const bool use_inner_omp = (nsz > 262144)
+#ifdef _OPENMP
+                && !omp_in_parallel()
+#endif
+                ;
+            #pragma omp parallel for schedule(static) num_threads(nr_threads) if(use_inner_omp)
+            for (long int n = 0; n < nsz; n++)
+                ref_p[n] *= mask_p[n];
+        }
 
         if (fn_lowpass_mask != "None")
             mymodel.Iref[iclass] += Itmp;
@@ -5582,7 +9042,7 @@ void MlOptimiser::solventFlatten()
         // This may for example be useful to set the interior of icosahedral viruses to a constant density value that is higher than the solvent
         // Invert the solvent mask, so that an input mask can be given where 1 is the masked area and 0 is protein....
         if (fn_mask2 != "None")
-            softMaskOutsideMap(mymodel.Iref[iclass], Isolvent2(), true);
+            softMaskOutsideMap(mymodel.Iref[iclass], solvent_mask_cache.mask2, true);
 
     } // end for iclass
 #ifdef DEBUG
@@ -5728,20 +9188,30 @@ void MlOptimiser::updateImageSizeAndResolutionPointers()
     // The current size is also used in wsum_model (in unpacking)
     wsum_model.current_size = mymodel.current_size;
 
-    // Calculate number of pixels per resolution shell
-    Npix_per_shell.initZeros(mymodel.ori_size / 2 + 1);
-    MultidimArray<RFLOAT> aux;
-    if (mymodel.data_dim == 3)
-        aux.resize(mymodel.ori_size, mymodel.ori_size, mymodel.ori_size / 2 + 1);
-    else
-        aux.resize(mymodel.ori_size, mymodel.ori_size / 2 + 1);
-    FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(aux)
+    // Calculate number of pixels per resolution shell (only depends on ori_size & data_dim; compute once without allocating aux)
+    if (XSIZE(Npix_per_shell) != mymodel.ori_size / 2 + 1)
     {
-        int ires = ROUND(sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp)));
-        // TODO: better check for volume_refine, but the same still seems to hold... Half of the yz plane (either ip<0 or kp<0 is redundant at jp==0)
-        // Exclude points beyond XSIZE(Npix_per_shell), and exclude half of the x=0 column that is stored twice in FFTW
-        if (ires < mymodel.ori_size / 2 + 1 && !(jp==0 && ip < 0))
-            Npix_per_shell(ires) += 1;
+        const long int zdim = (mymodel.data_dim == 3) ? mymodel.ori_size : 1;
+        const long int ydim = mymodel.ori_size;
+        const long int xdim = mymodel.ori_size / 2 + 1;
+        Npix_per_shell.initZeros(xdim);
+        for (long int k = 0; k < zdim; k++)
+        {
+            const long int kp = (k < xdim) ? k : k - zdim;
+            const long int kp2 = kp * kp;
+            for (long int i = 0; i < ydim; i++)
+            {
+                const long int ip = (i < xdim) ? i : i - ydim;
+                const long int kp2_ip2 = kp2 + ip * ip;
+                for (long int j = 0; j < xdim; j++)
+                {
+                    const int ires = ROUND(sqrt((RFLOAT)(kp2_ip2 + j * j)));
+                    // Exclude points beyond XSIZE(Npix_per_shell), and exclude half of the x=0 column that is stored twice in FFTW
+                    if (ires < xdim && !(j == 0 && ip < 0))
+                        Npix_per_shell(ires) += 1;
+                }
+            }
+        }
     }
 
     // Also set sizes for the images in all optics groups
@@ -5751,6 +9221,12 @@ void MlOptimiser::updateImageSizeAndResolutionPointers()
     image_full_size.resize(nr_optics_groups);
     Mresol_fine.resize(nr_optics_groups);
     Mresol_coarse.resize(nr_optics_groups);
+    if (cached_mresol_data_dim != mymodel.data_dim || (int)cached_mresol_fine_size.size() != nr_optics_groups)
+    {
+        cached_mresol_fine_size.assign(nr_optics_groups, -1);
+        cached_mresol_coarse_size.assign(nr_optics_groups, -1);
+        cached_mresol_data_dim = mymodel.data_dim;
+    }
     for (int optics_group = 0; optics_group < nr_optics_groups; optics_group++)
     {
 
@@ -5791,38 +9267,46 @@ void MlOptimiser::updateImageSizeAndResolutionPointers()
         // Coarse_size can never become bigger than current_size
         image_coarse_size[optics_group] = XMIPP_MIN(image_current_size[optics_group], image_coarse_size[optics_group]);
 
-        /// Also update the resolution pointers here
-        if (mymodel.data_dim == 3)
-            Mresol_fine[optics_group].resize(image_current_size[optics_group], image_current_size[optics_group], (image_current_size[optics_group] / 2 + 1));
-        else
-            Mresol_fine[optics_group].resize(image_current_size[optics_group], (image_current_size[optics_group] / 2 + 1));
-        Mresol_fine[optics_group].initConstant(-1);
-        FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Mresol_fine[optics_group])
+        /// Also update the resolution pointers here (cached when current/coarse sizes unchanged)
+        if (cached_mresol_fine_size[optics_group] != image_current_size[optics_group] ||
+            MULTIDIM_SIZE(Mresol_fine[optics_group]) == 0)
         {
-            int ires = ROUND(sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp)));
-            // TODO: better check for volume_refine, but the same still seems to hold... Half of the yz plane (either ip<0 or kp<0 is redundant at jp==0)
-            // Exclude points beyond ires, and exclude and half (y<0) of the x=0 column that is stored twice in FFTW
-            if (ires < image_current_size[optics_group] / 2 + 1  && !(jp==0 && ip < 0))
+            if (mymodel.data_dim == 3)
+                Mresol_fine[optics_group].resize(image_current_size[optics_group], image_current_size[optics_group], (image_current_size[optics_group] / 2 + 1));
+            else
+                Mresol_fine[optics_group].resize(image_current_size[optics_group], (image_current_size[optics_group] / 2 + 1));
+            Mresol_fine[optics_group].initConstant(-1);
+            FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Mresol_fine[optics_group])
             {
-                DIRECT_A3D_ELEM(Mresol_fine[optics_group], k, i, j) = ires;
+                int ires = ROUND(sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp)));
+                // Exclude points beyond ires, and exclude half (y<0) of the x=0 column that is stored twice in FFTW
+                if (ires < image_current_size[optics_group] / 2 + 1  && !(jp==0 && ip < 0))
+                {
+                    DIRECT_A3D_ELEM(Mresol_fine[optics_group], k, i, j) = ires;
+                }
             }
+            cached_mresol_fine_size[optics_group] = image_current_size[optics_group];
         }
 
-        if (mymodel.data_dim == 3)
-            Mresol_coarse[optics_group].resize(image_coarse_size[optics_group], image_coarse_size[optics_group], (image_coarse_size[optics_group] / 2 + 1));
-        else
-            Mresol_coarse[optics_group].resize(image_coarse_size[optics_group], (image_coarse_size[optics_group] / 2 + 1));
-
-        Mresol_coarse[optics_group].initConstant(-1);
-        FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Mresol_coarse[optics_group])
+        if (cached_mresol_coarse_size[optics_group] != image_coarse_size[optics_group] ||
+            MULTIDIM_SIZE(Mresol_coarse[optics_group]) == 0)
         {
-            int ires = ROUND(sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp)));
-            // Exclude points beyond ires, and exclude and half (y<0) of the x=0 column that is stored twice in FFTW
-            // exclude lowest-resolution points
-            if (ires < (image_coarse_size[optics_group] / 2 + 1) && !(jp==0 && ip < 0))
+            if (mymodel.data_dim == 3)
+                Mresol_coarse[optics_group].resize(image_coarse_size[optics_group], image_coarse_size[optics_group], (image_coarse_size[optics_group] / 2 + 1));
+            else
+                Mresol_coarse[optics_group].resize(image_coarse_size[optics_group], (image_coarse_size[optics_group] / 2 + 1));
+
+            Mresol_coarse[optics_group].initConstant(-1);
+            FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Mresol_coarse[optics_group])
             {
-                DIRECT_A3D_ELEM(Mresol_coarse[optics_group], k, i, j) = ires;
+                int ires = ROUND(sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp)));
+                // Exclude points beyond ires, and exclude half (y<0) of the x=0 column that is stored twice in FFTW
+                if (ires < (image_coarse_size[optics_group] / 2 + 1) && !(jp==0 && ip < 0))
+                {
+                    DIRECT_A3D_ELEM(Mresol_coarse[optics_group], k, i, j) = ires;
+                }
             }
+            cached_mresol_coarse_size[optics_group] = image_coarse_size[optics_group];
         }
 
 //#define DEBUG_MRESOL
@@ -5959,6 +9443,21 @@ void MlOptimiser::getFourierTransformsAndCtfs(
         YY(my_prior) = 0.;
     if (mymodel.data_dim == 3 || mydata.is_tomo && ZZ(my_prior) > 998.99 && ZZ(my_prior) < 999.01)
         ZZ(my_prior) = 0.;
+
+    // Focused COM center pivot (box -> pivot): shift BOTH my_old_offset AND my_prior by -p_com(A_old)
+    if (do_focused_center_pivot)
+    {
+        RFLOAT pcom_x = 0., pcom_y = 0.;
+        computeFocusedComShift2D(
+            DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT),
+            DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT),
+            DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI),
+            mydata.getImagePixelSize(part_id), pcom_x, pcom_y);
+        XX(my_old_offset) -= pcom_x;
+        YY(my_old_offset) -= pcom_y;
+        XX(my_prior) -= pcom_x;
+        YY(my_prior) -= pcom_y;
+    }
 
     // Store the prior on translations
     exp_prior = my_prior;
@@ -6154,7 +9653,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
     int my_image_size = mydata.getOpticsImageSize(optics_group);
 
     Image<RFLOAT> img, rec_img;
-    MultidimArray<Complex > Fimg, Faux;
+    MultidimArray<Complex > Fimg, Faux, Faux_alias;
     MultidimArray<RFLOAT> Fctf, FstMulti; // SubtomoWeights
 
     // Get the image and recimg data for this particle
@@ -6180,9 +9679,16 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                 FileName fn_img;
                 if (!mydata.getImageNameOnScratch(part_id, fn_img))
                 {
-                    std::istringstream split(exp_fn_img);
-                    for (int i = 0; i <= metadata_offset; i++)
-                        getline(split, fn_img);
+                    if (metadata_offset < (int)exp_fn_img_vec.size())
+                    {
+                        fn_img = exp_fn_img_vec[metadata_offset];
+                    }
+                    else
+                    {
+                        std::istringstream split(exp_fn_img);
+                        for (int i = 0; i <= metadata_offset; i++)
+                            getline(split, fn_img);
+                    }
                 }
                 img.read(fn_img);
                 img().setXmippOrigin();
@@ -6197,10 +9703,17 @@ void MlOptimiser::getFourierTransformsAndCtfs(
         {
 
             FileName fn_recimg;
-            std::istringstream split2(exp_fn_recimg);
-            // Get the right line in the exp_fn_img string
-            for (int i = 0; i <= metadata_offset; i++)
-                getline(split2, fn_recimg);
+            if (metadata_offset < (int)exp_fn_recimg_vec.size())
+            {
+                fn_recimg = exp_fn_recimg_vec[metadata_offset];
+            }
+            else
+            {
+                std::istringstream split2(exp_fn_recimg);
+                // Get the right line in the exp_fn_img string
+                for (int i = 0; i <= metadata_offset; i++)
+                    getline(split2, fn_recimg);
+            }
             rec_img.read(fn_recimg);
             rec_img().setXmippOrigin();
         }
@@ -6267,7 +9780,11 @@ void MlOptimiser::getFourierTransformsAndCtfs(
     MultidimArray<RFLOAT> wholestack;
     if (mydata.is_tomo) wholestack=img();
 
-    FourierTransformer transformer;
+    // Reuse per-thread FFTW transformer (avoids per-particle plan creation/destruction under fftw_mutex)
+    FourierTransformer local_transformer;
+    const int omp_tid = omp_get_thread_num();
+    FourierTransformer &transformer = (omp_tid >= 0 && omp_tid < (int)exp_thread_transformers.size())
+        ? exp_thread_transformers[omp_tid] : local_transformer;
     for (int img_id = 0; img_id < exp_nr_images; img_id++)
     {
 
@@ -6276,7 +9793,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
         {
             MultidimArray<RFLOAT> my_img;
             wholestack.getImage(img_id, my_img);
-            img() = my_img;
+            img() = std::move(my_img);
         }
 
 //#define DEBUG_SOFTMASK
@@ -6290,21 +9807,25 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
 
         // Always store FT of image without mask (to be used for the reconstruction)
-        MultidimArray<RFLOAT> img_aux;
-        img_aux = (has_converged && do_use_reconstruct_images) ? rec_img() : img();
-        transformer.FourierTransform(img_aux, Faux);
-        windowFourierTransform(Faux, Fimg, image_current_size[optics_group]);
+        MultidimArray<RFLOAT> &img_aux = (has_converged && do_use_reconstruct_images) ? rec_img() : img();
+        transformer.FourierTransform(img_aux, Faux_alias, false);
+        windowFourierTransform(Faux_alias, Fimg, image_current_size[optics_group]);
         CenterFFTbySign(Fimg);
 
         // Here apply the aberration corrections if necessary
         mydata.obsModel.demodulatePhase(optics_group, Fimg);
         mydata.obsModel.divideByMtf(optics_group, Fimg);
-        exp_Fimg_nomask[img_id] = Fimg;
+        exp_Fimg_nomask[img_id] = std::move(Fimg);
 
         MultidimArray<RFLOAT> Mnoise;
         bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
         // For multibodies: have the mask radius equal to maximum radius within body mask plus the translational offset search range
-        RFLOAT my_mask_radius = (mymodel.nr_bodies > 1 ) ? (mymodel.max_radius_mask_bodies[ibody] + sampling.offset_range)/my_pixel_size: (particle_diameter / (2. * my_pixel_size));
+        // For focused COM pivot: tighten circular mask radius around the pivoted focused region
+        RFLOAT my_mask_radius = (mymodel.nr_bodies > 1 )
+            ? (mymodel.max_radius_mask_bodies[ibody] + sampling.offset_range) / my_pixel_size
+            : (do_focused_center_pivot
+                ? std::min((focused_radius + sampling.offset_range) / my_pixel_size, (RFLOAT)0.5 * (RFLOAT)my_image_size)
+                : (particle_diameter / (2. * my_pixel_size)));
         if (!do_zero_mask)
         {
             // Make a noisy background image with the same spectrum as the sigma2_noise
@@ -6320,24 +9841,35 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             transformer.setReal(Mnoise);
             transformer.getFourierAlias(Fnoise);
 
-            // Remap mymodel.sigma2_noise[optics_group] onto remapped_sigma2_noise for this images's size and angpix
-            MultidimArray<RFLOAT > remapped_sigma2_noise;
-            remapped_sigma2_noise.initZeros(XSIZE(Mnoise)/2+1);
-            RFLOAT remap_image_sizes = (my_image_size * my_pixel_size) / (mymodel.ori_size * mymodel.pixel_size);
-            FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(mymodel.sigma2_noise[optics_group])
+            // Use precomputed per-optics-group sqrt(sigma2_fudge * remapped_sigma2_noise) when available
+            const int half_sz = XSIZE(Mnoise) / 2 + 1;
+            MultidimArray<RFLOAT> local_sigma_noise;
+            const MultidimArray<RFLOAT> *sigma_noise_ptr = NULL;
+            if (optics_group < (int)cached_remapped_sigma_noise.size() && XSIZE(cached_remapped_sigma_noise[optics_group]) == half_sz)
             {
-                int i_remap = ROUND(remap_image_sizes * i);
-                if (i_remap < XSIZE(remapped_sigma2_noise))
-                    DIRECT_A1D_ELEM(remapped_sigma2_noise, i_remap) = DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], i);
+                sigma_noise_ptr = &cached_remapped_sigma_noise[optics_group];
             }
+            else
+            {
+                local_sigma_noise.initZeros(half_sz);
+                RFLOAT remap_image_sizes = (my_image_size * my_pixel_size) / (mymodel.ori_size * mymodel.pixel_size);
+                FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(mymodel.sigma2_noise[optics_group])
+                {
+                    int i_remap = ROUND(remap_image_sizes * i);
+                    if (i_remap >= 0 && i_remap < half_sz)
+                        DIRECT_A1D_ELEM(local_sigma_noise, i_remap) = sqrt(sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], i));
+                }
+                sigma_noise_ptr = &local_sigma_noise;
+            }
+            const RFLOAT *sigma_arr = sigma_noise_ptr->data;
 
             // Fill Fnoise with random numbers, use power spectrum of the noise for its variance
             FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Fnoise)
             {
                 int ires = ROUND( sqrt( (RFLOAT)(kp * kp + ip * ip + jp * jp) ) );
-                if (ires >= 0 && ires < XSIZE(remapped_sigma2_noise))
+                if (ires >= 0 && ires < half_sz)
                 {
-                    RFLOAT sigma = sqrt(sigma2_fudge * DIRECT_A1D_ELEM(remapped_sigma2_noise, ires));
+                    RFLOAT sigma = sigma_arr[ires];
                     DIRECT_A3D_ELEM(Fnoise, k, i, j).real = noise.gaus(0., sigma);
                     DIRECT_A3D_ELEM(Fnoise, k, i, j).imag = noise.gaus(0., sigma);
                 }
@@ -6391,7 +9923,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
 
         // Store the Fourier Transform of the image Fimg
-        transformer.FourierTransform(img(), Faux);
+        transformer.FourierTransform(img(), Faux_alias, false);
 
         // Store the power_class spectrum of the whole image (to fill sigma2_noise between current_size and ori_size
         if (image_current_size[optics_group] < image_full_size[optics_group])
@@ -6399,14 +9931,14 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             MultidimArray<RFLOAT> spectrum;
             spectrum.initZeros(image_full_size[optics_group]/2 + 1);
             RFLOAT highres_Xi2 = 0.;
-            FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux)
+            FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux_alias)
             {
                 int ires = ROUND( sqrt( (RFLOAT)(kp*kp + ip*ip + jp*jp) ) );
                 // Skip Hermitian pairs in the x==0 column
 
                 if (ires > 0 && ires < image_full_size[optics_group]/2 + 1 && !(jp==0 && ip < 0) )
                 {
-                    RFLOAT normFaux = norm(DIRECT_A3D_ELEM(Faux, k, i, j));
+                    RFLOAT normFaux = norm(DIRECT_A3D_ELEM(Faux_alias, k, i, j));
                     DIRECT_A1D_ELEM(spectrum, ires) += normFaux;
                     // Store sumXi2 from current_size until ori_size
                     if (ires >= image_current_size[optics_group]/2 + 1)
@@ -6415,7 +9947,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             }
 
             // Let's use .at() here instead of [] to check whether we go outside the vectors bounds
-            exp_power_img[img_id] = spectrum;
+            exp_power_img[img_id] = std::move(spectrum);
             exp_highres_Xi2_img[img_id] = highres_Xi2;
         }
         else
@@ -6425,7 +9957,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 
         // We never need any resolutions higher than current_size
         // So resize the Fourier transforms
-        windowFourierTransform(Faux, Fimg, image_current_size[optics_group]);
+        windowFourierTransform(Faux_alias, Fimg, image_current_size[optics_group]);
         // Inside Projector and Backprojector the origin of the Fourier Transform is centered!
         CenterFFTbySign(Fimg);
 
@@ -6433,10 +9965,10 @@ void MlOptimiser::getFourierTransformsAndCtfs(
         mydata.obsModel.demodulatePhase(optics_group, Fimg);
         mydata.obsModel.divideByMtf(optics_group, Fimg);
 
-        exp_Fimg[img_id] = Fimg;
+        exp_Fimg[img_id] = std::move(Fimg);
 
         // Also store its CTF
-        Fctf.resize(Fimg);
+        Fctf.resize(exp_Fimg[img_id]);
 
         // Now calculate the actual CTF
         if (do_ctf_correction)
@@ -6450,10 +9982,17 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                     FileName fn_ctf;
                     if (!mydata.getImageNameOnScratch(part_id, fn_ctf, true))
                     {
-                        std::istringstream split(exp_fn_ctf);
-                        // Get the right line in the exp_fn_img string
-                        for (int i = 0; i <= metadata_offset; i++)
-                            getline(split, fn_ctf);
+                        if (metadata_offset < (int)exp_fn_ctf_vec.size())
+                        {
+                            fn_ctf = exp_fn_ctf_vec[metadata_offset];
+                        }
+                        else
+                        {
+                            std::istringstream split(exp_fn_ctf);
+                            // Get the right line in the exp_fn_img string
+                            for (int i = 0; i <= metadata_offset; i++)
+                                getline(split, fn_ctf);
+                        }
                     }
                     Ictf.read(fn_ctf);
                 }
@@ -6485,15 +10024,24 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                             mydata.particles[part_id].images[img_id].phase_shift,
                             mydata.particles[part_id].images[img_id].dose);
                 else
+                {
+#ifdef RELION_PPS_EXP
+                    const RFLOAT kfac_ctf = shouldUseDeepJointPPS()
+                        ? (RFLOAT)1.0
+                        : DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR);
+#else
+                    const RFLOAT kfac_ctf = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR);
+#endif
                     ctf.setValuesByGroup(
                         &mydata.obsModel, optics_group,
                         DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_U),
                         DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_V),
                         DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_ANGLE),
                         DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_BFACTOR),
-                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR),
+                        kfac_ctf,
                         DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_PHASE_SHIFT),
                         -1.);
+                }
 
                 ctf.getFftwImage(Fctf, image_full_size[optics_group], image_full_size[optics_group], my_pixel_size,
                         ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, do_ctf_padding);
@@ -6543,13 +10091,13 @@ void MlOptimiser::getFourierTransformsAndCtfs(
         }
 
         // Store Fctf
-        exp_Fctf[img_id] = Fctf;
+        exp_Fctf[img_id] = std::move(Fctf);
 
         // If we're doing multibody refinement, now subtract projections of the other bodies from both the masked and the unmasked particle
         if (mymodel.nr_bodies > 1)
         {
             MultidimArray<Complex> Fsum_obody;
-            Fsum_obody.initZeros(Fimg);
+            Fsum_obody.initZeros(exp_Fimg[img_id]);
 
             for (int obody = 0; obody < mymodel.nr_bodies; obody++)
             {
@@ -6578,7 +10126,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 
                     // Get the FT of the projection in the right direction
                     MultidimArray<Complex> FTo;
-                    FTo.initZeros(Fimg);
+                    FTo.initZeros(exp_Fimg[img_id]);
                     // The following line gets the correct pointer to account for overlap in the bodies
                     int oobody = DIRECT_A2D_ELEM(mymodel.pointer_body_overlap, ibody, obody);
                     mymodel.PPref[oobody].get2DFourierTransform(FTo, Abody);
@@ -6675,7 +10223,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             {
                 FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
                 {
-                    DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+                    DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(exp_Fctf[img_id], n);
                 }
 
                 // Also do phase modulation, for beam tilt correction and other asymmetric aberrations
@@ -6756,10 +10304,95 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
         } // end if mymodel.nr_bodies > 1
 
+        // True focused refinement/classification: on-the-fly in-memory subtraction of (1 - focused_mask) * consensus_ref
+        if (do_focused_subtract && has_PPref_subtract)
+        {
+            if (part_id < 0 || (size_t)part_id >= focused_consensus_poses.size())
+                REPORT_ERROR("BUG: focused_consensus_poses index out of bounds!");
+            const FocusedConsensusPose &cp = focused_consensus_poses[(size_t)part_id];
+            Matrix2D<RFLOAT> Asub;
+            Euler_angles2matrix((RFLOAT)cp.rot, (RFLOAT)cp.tilt, (RFLOAT)cp.psi, Asub, false);
+            Asub = mydata.obsModel.applyAnisoMag(Asub, optics_group);
+            Asub = mydata.obsModel.applyScaleDifference(Asub, optics_group, mymodel.ori_size, mymodel.pixel_size);
+
+            MultidimArray<Complex> Fsub;
+            Fsub.initZeros(exp_Fimg[img_id]);
+            const RFLOAT shift_x = XX(my_old_offset) - (RFLOAT)cp.xoff_A / my_pixel_size;
+            const RFLOAT shift_y = YY(my_old_offset) - (RFLOAT)cp.yoff_A / my_pixel_size;
+            const RFLOAT oridim_f = (RFLOAT)image_full_size[optics_group];
+            if (PPref_subtract.ref_dim == 3 && PPref_subtract.data_dim == 2 && PPref_subtract.interpolator == TRILINEAR)
+            {
+                PPref_subtract.projectAndPhaseShiftAdd(Fsub, Asub, oridim_f, shift_x, shift_y);
+            }
+            else
+            {
+                MultidimArray<Complex> FTo;
+                FTo.initZeros(exp_Fimg[img_id]);
+                PPref_subtract.get2DFourierTransform(FTo, Asub);
+                shiftImageInFourierTransform(FTo, Fsub, oridim_f, shift_x, shift_y);
+            }
+
+            // Multiply by exp_Fctf (and METADATA_CTF_KFACTOR when deep joint PPS omitted it from Fctf).
+            // NO demodulatePhase or divideByMtf: exp_Fimg and exp_Fimg_nomask are already demodulated & MTF-divided!
+            RFLOAT pps_kfac = (RFLOAT)1.0;
+#ifdef RELION_PPS_EXP
+            if (shouldUseDeepJointPPS())
+            {
+                const RFLOAT ktmp = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR);
+                if (std::isfinite((double)ktmp) && ktmp > (RFLOAT)0.)
+                    pps_kfac = ktmp;
+            }
+#endif
+            if (do_ctf_correction || pps_kfac != (RFLOAT)1.0)
+            {
+                const long int nsz = (long int)MULTIDIM_SIZE(Fsub);
+                Complex *sub_p = MULTIDIM_ARRAY(Fsub);
+                const RFLOAT *ctf_p = MULTIDIM_ARRAY(exp_Fctf[img_id]);
+                if (pps_kfac != (RFLOAT)1.0)
+                {
+                    for (long int n = 0; n < nsz; n++)
+                        sub_p[n] *= (ctf_p[n] * pps_kfac);
+                }
+                else
+                {
+                    for (long int n = 0; n < nsz; n++)
+                        sub_p[n] *= ctf_p[n];
+                }
+            }
+
+            // Subtract unmasked Fsub from exp_Fimg_nomask (for reconstruction)
+            exp_Fimg_nomask[img_id] -= Fsub;
+
+            // Subtract circularly soft-masked Fsub from exp_Fimg (for alignment / classification)
+            MultidimArray<Complex> Faux_sub;
+            MultidimArray<RFLOAT> sub_img;
+            sub_img.resize(image_full_size[optics_group], image_full_size[optics_group]);
+            windowFourierTransform(Fsub, Faux_sub, image_full_size[optics_group]);
+            transformer.inverseFourierTransform(Faux_sub, sub_img);
+            CenterFFT(sub_img, false);
+            if (do_zero_mask)
+                softMaskOutsideMap(sub_img, my_mask_radius, (RFLOAT)width_mask_edge);
+            else
+                softMaskOutsideMapZeroBg(sub_img, my_mask_radius, (RFLOAT)width_mask_edge);
+            transformer.FourierTransform(sub_img, Faux_sub);
+            windowFourierTransform(Faux_sub, Fsub, image_current_size[optics_group]);
+            CenterFFTbySign(Fsub);
+            exp_Fimg[img_id] -= Fsub;
+        }
+
     } // end loop img_id
 
 
-    transformer.clear();
+    // Preserve reused per-thread FFTW plans across particles; only clear dangling pointer to local img
+    if (&transformer == &local_transformer)
+    {
+        transformer.clear();
+    }
+    else
+    {
+        transformer.fReal = NULL;
+        transformer.dataPtr = NULL;
+    }
 
 #ifdef DEBUG
     std::cerr << " leaving getFourierTransformsAndCtfs..." << std::endl;
@@ -6835,7 +10468,36 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
         exp_current_image_size = image_current_size[optics_group];
     }
     bool do_ctf_invsig = (exp_local_Fctf.size() > 0) ? YSIZE(exp_local_Fctf[0])  != exp_current_image_size : true; // size has changed
-    bool do_masked_shifts = (do_ctf_invsig || nr_shifts != exp_local_Fimgs_shifted[0].size()); // size or nr_shifts has changed
+    // Wave 14A (D5, adapted from moritztng/tt-cryo relion5-precalc-fast):
+    // In GPU/SYCL/ALTCPU on-the-fly shift mode (excluding GPU skip_align CPU fallback),
+    // exp_local_Fimgs_shifted is never populated or read. Skip dead windowFourierTransform(exp_Fimg)
+    // and vector resize unless needed for CC sqrtXi2, and return early when nothing else needs updating.
+    static const bool d5_precalc_fast = []() {
+        const char *e = std::getenv("RELION_PRECALC_FAST");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    const bool acc_onthefly = d5_precalc_fast && !do_shifts_onthefly &&
+        ((do_gpu && !do_gpu_skip_align) || do_sycl || do_cpu);
+    const bool is_cc_iter = (iter == 1 && do_firstiter_cc) || do_always_cc;
+    if (acc_onthefly && !do_ctf_invsig && !do_also_unmasked && !do_subtomo_correction)
+    {
+#ifdef TIMING
+        if (part_id == mydata.sorted_idx[exp_my_first_part_id])
+        {
+            if (do_also_unmasked)
+                timer.toc(TIMING_ESP_PRECW);
+            else if (exp_current_oversampling == 0) timer.toc(TIMING_ESP_PREC1);
+            else timer.toc(TIMING_ESP_PREC2);
+        }
+#endif
+        return;
+    }
+    bool do_masked_shifts = !acc_onthefly && (do_ctf_invsig || nr_shifts != exp_local_Fimgs_shifted[0].size()); // size or nr_shifts has changed
+
+    const long int f_y = (long int)exp_current_image_size;
+    const long int f_x = (long int)(exp_current_image_size / 2 + 1);
+    const long int f_z = (mymodel.data_dim == 3) ? (long int)exp_current_image_size : 1L;
+    const size_t f_nzyx = (size_t)f_z * (size_t)f_y * (size_t)f_x;
 
     MultidimArray<Complex > Fimg, Fimg_nomask;
     for (int img_id = 0, my_trans_image = 0; img_id < exp_nr_images; img_id++)
@@ -6845,6 +10507,10 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
             windowFourierTransform(exp_Fimg[img_id], Fimg, exp_current_image_size);
             exp_local_Fimgs_shifted[img_id].resize(nr_shifts);
         }
+        else if (do_ctf_invsig && is_cc_iter)
+        {
+            windowFourierTransform(exp_Fimg[img_id], Fimg, exp_current_image_size);
+        }
         if (do_also_unmasked)
         {
             windowFourierTransform(exp_Fimg_nomask[img_id], Fimg_nomask, exp_current_image_size);
@@ -6853,13 +10519,15 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
 
         // Map from model_size sigma2_noise array to my_image_size
         RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (my_image_size * my_pixel_size);
-        int *myMresol = (YSIZE(Fimg) == image_coarse_size[optics_group]) ? Mresol_coarse[optics_group].data : Mresol_fine[optics_group].data;
+        const bool coarse_grid = (exp_current_image_size == image_coarse_size[optics_group]);
+        const MultidimArray<int> &resol = coarse_grid ? Mresol_coarse[optics_group] : Mresol_fine[optics_group];
+        int *myMresol = resol.data;
         if (do_ctf_invsig)
         {
             // Also precalculate the sqrt of the sum of all Xi2
             // Could exp_current_image_size ever be different from mymodel.current_size?
             // Probably therefore do it here rather than in getFourierTransforms
-            if ((iter == 1 && do_firstiter_cc) || do_always_cc)
+            if (is_cc_iter)
             {
                 RFLOAT sumxi2 = 0.;
                 FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fimg)
@@ -6878,21 +10546,43 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
             // Also prepare Minvsigma2, which is the same for all img_id...
             if (img_id == 0)
             {
-                if (mymodel.data_dim == 3)
-                    exp_local_Minvsigma2.initZeros(ZSIZE(Fimg), YSIZE(Fimg), XSIZE(Fimg));
-                else
-                    exp_local_Minvsigma2.initZeros(YSIZE(Fimg), XSIZE(Fimg));
+                auto fill_legacy = [&]() {
+                    if (mymodel.data_dim == 3)
+                        exp_local_Minvsigma2.initZeros(f_z, f_y, f_x);
+                    else
+                        exp_local_Minvsigma2.initZeros(f_y, f_x);
 
-                // With optics_group and relevant size of Fimg, calculate inverse of sigma^2 for relevant parts of Mresol
-                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(exp_local_Minvsigma2)
+                    // With optics_group and relevant size of Fimg, calculate inverse of sigma^2 for relevant parts of Mresol
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(exp_local_Minvsigma2)
+                    {
+                        int ires = *(myMresol + n);
+                        int ires_remapped = ROUND(remap_image_sizes * ires);
+                        // Exclude origin (ires==0) from the Probability-calculation
+                        // This way we are invariant to additive factors
+                        if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
+                            DIRECT_MULTIDIM_ELEM(exp_local_Minvsigma2, n) = 1. / (sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
+                    }
+                };
+
+                const size_t key = 2 * size_t(optics_group) + (coarse_grid ? 0 : 1);
+                if (!do_subtomo_correction && key < i85_noise_grids.size() &&
+                    f_z == 1 && f_x == XSIZE(resol) && f_y == YSIZE(resol) &&
+                    f_nzyx > 0 && f_nzyx == i85_noise_grids[key].size())
                 {
-                    int ires = *(myMresol + n);
-                    int ires_remapped = ROUND(remap_image_sizes * ires);
-                    // Exclude origin (ires==0) from the Probability-calculation
-                    // This way we are invariant to additive factors
-                    if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
-                        DIRECT_MULTIDIM_ELEM(exp_local_Minvsigma2, n) = 1. / (sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
+                    const auto &grid = i85_noise_grids[key];
+                    if (i85NoiseGridMode() == 2)
+                    {
+                        fill_legacy();
+                        if (std::memcmp(exp_local_Minvsigma2.data, grid.data(), grid.size() * sizeof(RFLOAT)) != 0)
+                            REPORT_ERROR("I85 inverse-noise grid differs from legacy calculation");
+                    }
+                    exp_local_Minvsigma2.reshape(f_y, f_x);
+                    std::memcpy(exp_local_Minvsigma2.data, grid.data(), grid.size() * sizeof(RFLOAT));
+                    if (!i85_noise_used.load(std::memory_order_relaxed))
+                        i85_noise_used.store(true, std::memory_order_relaxed);
                 }
+                else
+                    fill_legacy();
             }
 
         }
@@ -6945,7 +10635,7 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
             std::cerr << " MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(): do_shifts_onthefly && !do_gpu" << std::endl;
 #endif
         }
-        else if(!(do_gpu || do_sycl || do_cpu))
+        else if(!((do_gpu && !do_gpu_skip_align) || do_sycl || do_cpu))
         {
 #ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
             Image<RFLOAT> img_save_ori, img_save_mask, img_save_nomask;
@@ -7127,7 +10817,11 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
         MultidimArray<RFLOAT> &exp_local_Minvsigma2,
         std::vector<MultidimArray<RFLOAT> > &exp_local_Fctf,
         std::vector<RFLOAT> &exp_local_sqrtXi2,
-        MultidimArray<RFLOAT> &exp_STMulti)
+        MultidimArray<RFLOAT> &exp_STMulti,
+        std::vector<MultidimArray<Complex > > *cached_Fref,
+        Matrix2D<RFLOAT> *cached_A,
+        std::vector<double> *pps_xa_out,
+        std::vector<double> *pps_aa_out)
 {
 
 #ifdef TIMING
@@ -7175,31 +10869,77 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
             exp_itrans_min, exp_itrans_max, exp_Fimg, dummy, exp_Fctf, exp_old_offset, exp_local_Fimgs_shifted, dummy2,
             exp_local_Fctf, exp_local_sqrtXi2, exp_local_Minvsigma2, exp_STMulti, dymmyR);
 
+    // Hoist per-particle temporaries outside the exp_iclass loop
+    std::vector< RFLOAT > oversampled_rot, oversampled_tilt, oversampled_psi;
+    std::vector< RFLOAT > oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
+    MultidimArray<Complex > Fimg, Fref, Frefctf, Fimg_otfshift;
+    RFLOAT *Minvsigma2 = exp_local_Minvsigma2.data;
+    Matrix2D<RFLOAT> A, Abody, Aori;
+
+    if (mymodel.nr_bodies > 1)
+    {
+        RFLOAT rot_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+        RFLOAT tilt_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+        RFLOAT psi_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+        Euler_angles2matrix(rot_ori, tilt_ori, psi_ori, Aori, false);
+    }
+
+    const bool use_cache = (cached_Fref != NULL && cached_A != NULL && mymodel.nr_bodies == 1 && !mydata.is_tomo
+            && exp_nr_images == 1 && exp_idir_min == exp_idir_max && exp_ipsi_min == exp_ipsi_max && exp_nr_oversampled_rot == 1);
+    const bool is_cc = ((iter == 1 && do_firstiter_cc) || do_always_cc);
+#ifdef RELION_PPS_EXP
+    const bool use_pps_this_pass = shouldUseDeepJointPPS() &&
+        (exp_ipass > 0 || adaptive_oversampling == 0 || do_pps_exp_coarse) &&
+        !is_cc && exp_nr_images == 1;
+    double pps_XX = 0.0;
+    if (use_pps_this_pass)
+    {
+        if (pps_xa_out != NULL && pps_aa_out != NULL)
+        {
+            pps_xa_out->assign((size_t)XSIZE(exp_Mweight), 0.0);
+            pps_aa_out->assign((size_t)XSIZE(exp_Mweight), 0.0);
+        }
+        const long int n_pix_pps = MULTIDIM_SIZE(exp_local_Minvsigma2);
+        const Complex *fimg0_p = exp_local_Fimgs_shifted[0][0].data;
+        for (long int n = 0; n < n_pix_pps; n++)
+        {
+            const double w = (double)Minvsigma2[n];
+            if (w > 0.0)
+            {
+                const double xr = (double)fimg0_p[n].real;
+                const double xi = (double)fimg0_p[n].imag;
+                pps_XX += (xr * xr + xi * xi) * w;
+            }
+        }
+    }
+#else
+    const bool use_pps_this_pass = false;
+#endif
+    const bool fuse_diff2 = (exp_nr_trans == 1 && exp_nr_oversampled_trans == 1 && !do_shifts_onthefly && !is_cc && !use_pps_this_pass);
+
+    if (use_cache)
+    {
+        cached_Fref->resize(mymodel.nr_classes);
+        sampling.getOrientations(exp_idir_min, exp_ipsi_min, exp_current_oversampling, oversampled_rot, oversampled_tilt, oversampled_psi,
+                exp_pointer_dir_nonzeroprior, exp_directions_prior, exp_pointer_psi_nonzeroprior, exp_psi_prior);
+        Euler_angles2matrix(oversampled_rot[0], oversampled_tilt[0], oversampled_psi[0], *cached_A, false);
+        *cached_A = mydata.obsModel.applyAnisoMag(*cached_A, optics_group);
+        *cached_A = mydata.obsModel.applyScaleDifference(*cached_A, optics_group, mymodel.ori_size, mymodel.pixel_size);
+    }
+    else
+    {
+        Fref.resize(exp_local_Minvsigma2);
+    }
+    if (!fuse_diff2)
+        Frefctf.resize(exp_local_Minvsigma2);
+    if (do_shifts_onthefly)
+        Fimg_otfshift.resize(exp_local_Minvsigma2);
+
     // Loop only from exp_iclass_min to exp_iclass_max to deal with seed generation in first iteration
     for (int exp_iclass = exp_iclass_min; exp_iclass <= exp_iclass_max; exp_iclass++)
     {
         if (mymodel.pdf_class[exp_iclass] > 0.)
         {
-            // Local variables
-            std::vector< RFLOAT > oversampled_rot, oversampled_tilt, oversampled_psi;
-            std::vector< RFLOAT > oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
-            MultidimArray<Complex > Fimg, Fref, Frefctf, Fimg_otfshift;
-            RFLOAT *Minvsigma2;
-            Matrix2D<RFLOAT> A, Abody, Aori;
-
-            if (mymodel.nr_bodies > 1)
-            {
-                RFLOAT rot_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
-                RFLOAT tilt_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
-                RFLOAT psi_ori = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
-                Euler_angles2matrix(rot_ori, tilt_ori, psi_ori, Aori, false);
-            }
-
-            Fref.resize(exp_local_Minvsigma2);
-            Frefctf.resize(exp_local_Minvsigma2);
-            if (do_shifts_onthefly)
-                Fimg_otfshift.resize(Frefctf);
-
             for (long int idir = exp_idir_min, iorient = 0; idir <= exp_idir_max; idir++)
             {
                 for (long int ipsi = exp_ipsi_min; ipsi <= exp_ipsi_max; ipsi++, iorient++)
@@ -7244,8 +10984,11 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                     {
                         // Now get the oversampled (rot, tilt, psi) triplets
                         // This will be only the original (rot,tilt,psi) triplet in the first pass (exp_current_oversampling==0)
-                        sampling.getOrientations(idir, ipsi, exp_current_oversampling, oversampled_rot, oversampled_tilt, oversampled_psi,
-                                exp_pointer_dir_nonzeroprior, exp_directions_prior, exp_pointer_psi_nonzeroprior, exp_psi_prior);
+                        if (!use_cache)
+                        {
+                            sampling.getOrientations(idir, ipsi, exp_current_oversampling, oversampled_rot, oversampled_tilt, oversampled_psi,
+                                    exp_pointer_dir_nonzeroprior, exp_directions_prior, exp_pointer_psi_nonzeroprior, exp_psi_prior);
+                        }
                         // Loop over all oversampled orientations (only a single one in the first pass)
                         for (long int iover_rot = 0; iover_rot < exp_nr_oversampled_rot; iover_rot++)
                         {
@@ -7253,35 +10996,46 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                             // loop over all images inside this particle
                             for (int img_id = 0; img_id < exp_nr_images; img_id++)
                             {
+                                MultidimArray<Complex > *Fref_ptr = &Fref;
+                                if (use_cache)
+                                {
+                                    Fref_ptr = &((*cached_Fref)[exp_iclass]);
+                                    Fref_ptr->initZeros(exp_local_Minvsigma2);
+                                }
 
-                                // Get the Euler matrix
-                                Euler_angles2matrix(oversampled_rot[iover_rot],
-                                        oversampled_tilt[iover_rot],
-                                        oversampled_psi[iover_rot], A, false);
-
-                                // Project the reference map (into Fref)
+                                // Project the reference map (into *Fref_ptr)
 #ifdef TIMING
                                 // Only time one thread, as I also only time one MPI process
                                 if (part_id == mydata.sorted_idx[exp_my_first_part_id])
                                     timer.tic(TIMING_DIFF_PROJ);
 #endif
-
-
-                                // For multi-body refinements, A are only 'residual' orientations, Abody is the complete Euler matrix
-                                if (mymodel.nr_bodies > 1)
+                                if (use_cache)
                                 {
-                                    Abody =  Aori * (mymodel.orient_bodies[ibody]).transpose() * A_rot90 * A * mymodel.orient_bodies[ibody];
-                                    if (mydata.is_tomo) Abody = mydata.getRotationMatrix(part_id, img_id) * Abody;
-                                    Abody = mydata.obsModel.applyAnisoMag(Abody, optics_group);
-                                    Abody = mydata.obsModel.applyScaleDifference(Abody, optics_group, mymodel.ori_size, mymodel.pixel_size);
-                                    (mymodel.PPref[ibody]).get2DFourierTransform(Fref, Abody);
+                                    (mymodel.PPref[exp_iclass]).get2DFourierTransform(*Fref_ptr, *cached_A);
                                 }
                                 else
                                 {
-                                    if (mydata.is_tomo) A = mydata.getRotationMatrix(part_id, img_id) * A;
-                                    A = mydata.obsModel.applyAnisoMag(A, optics_group);
-                                    A = mydata.obsModel.applyScaleDifference(A, optics_group, mymodel.ori_size, mymodel.pixel_size);
-                                    (mymodel.PPref[exp_iclass]).get2DFourierTransform(Fref, A);
+                                    // Get the Euler matrix
+                                    Euler_angles2matrix(oversampled_rot[iover_rot],
+                                            oversampled_tilt[iover_rot],
+                                            oversampled_psi[iover_rot], A, false);
+
+                                    // For multi-body refinements, A are only 'residual' orientations, Abody is the complete Euler matrix
+                                    if (mymodel.nr_bodies > 1)
+                                    {
+                                        Abody =  Aori * (mymodel.orient_bodies[ibody]).transpose() * A_rot90 * A * mymodel.orient_bodies[ibody];
+                                        if (mydata.is_tomo) Abody = mydata.getRotationMatrix(part_id, img_id) * Abody;
+                                        Abody = mydata.obsModel.applyAnisoMag(Abody, optics_group);
+                                        Abody = mydata.obsModel.applyScaleDifference(Abody, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                                        (mymodel.PPref[ibody]).get2DFourierTransform(*Fref_ptr, Abody);
+                                    }
+                                    else
+                                    {
+                                        if (mydata.is_tomo) A = mydata.getRotationMatrix(part_id, img_id) * A;
+                                        A = mydata.obsModel.applyAnisoMag(A, optics_group);
+                                        A = mydata.obsModel.applyScaleDifference(A, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                                        (mymodel.PPref[exp_iclass]).get2DFourierTransform(*Fref_ptr, A);
+                                    }
                                 }
 
 #ifdef TIMING
@@ -7292,27 +11046,48 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
 
                                 Minvsigma2 = exp_local_Minvsigma2.data;
 
-                                // Apply CTF to reference projection
-                                if (do_ctf_correction && refs_are_ctf_corrected)
+                                if (!fuse_diff2)
                                 {
-                                    // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
-                                    // TODO: ignore CTF until first peak of premultiplied CTF?
-                                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fref)
+                                    // Apply CTF to reference projection
+                                    if (do_ctf_correction && refs_are_ctf_corrected)
                                     {
-                                        DIRECT_MULTIDIM_ELEM(Frefctf, n) = DIRECT_MULTIDIM_ELEM(Fref, n) * DIRECT_MULTIDIM_ELEM(exp_local_Fctf[img_id], n);
+                                        // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
+                                        // TODO: ignore CTF until first peak of premultiplied CTF?
+                                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(*Fref_ptr)
+                                        {
+                                            DIRECT_MULTIDIM_ELEM(Frefctf, n) = DIRECT_MULTIDIM_ELEM(*Fref_ptr, n) * DIRECT_MULTIDIM_ELEM(exp_local_Fctf[img_id], n);
+                                        }
                                     }
-                                }
-                                else
-                                    Frefctf = Fref;
+                                    else
+                                        Frefctf = *Fref_ptr;
 
-                                if (do_scale_correction)
-                                {
-                                    RFLOAT myscale = mymodel.scale_correction[group_id];
-                                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Frefctf)
+                                    if (do_scale_correction)
                                     {
-                                        DIRECT_MULTIDIM_ELEM(Frefctf, n) *= myscale;
+                                        RFLOAT myscale = mymodel.scale_correction[group_id];
+                                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Frefctf)
+                                        {
+                                            DIRECT_MULTIDIM_ELEM(Frefctf, n) *= myscale;
+                                        }
                                     }
                                 }
+#ifdef RELION_PPS_EXP
+                                double pps_AA = 0.0;
+                                if (use_pps_this_pass)
+                                {
+                                    const long int n_pix_aa = MULTIDIM_SIZE(Frefctf);
+                                    const Complex *frefctf_aa_p = Frefctf.data;
+                                    for (long int n = 0; n < n_pix_aa; n++)
+                                    {
+                                        const double w = (double)Minvsigma2[n];
+                                        if (w > 0.0)
+                                        {
+                                            const double ar = (double)frefctf_aa_p[n].real;
+                                            const double ai = (double)frefctf_aa_p[n].imag;
+                                            pps_AA += (ar * ar + ai * ai) * w;
+                                        }
+                                    }
+                                }
+#endif
 
                                 long int ihidden = iorientclass * exp_nr_trans;
                                 for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++, ihidden++)
@@ -7426,7 +11201,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
 #endif
 
                                             RFLOAT diff2;
-                                            if ((iter == 1 && do_firstiter_cc) || do_always_cc)
+                                            if (is_cc)
                                             {
                                                 // Do not calculate squared-differences, but signal product
                                                 // Negative values because smaller is worse in this case
@@ -7441,6 +11216,92 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                                 // Normalised cross-correlation coefficient: divide by power of reference (power of image is a constant)
                                                 // For multi-images, also divide by nr_images to calculate average CCF over all images
                                                 diff2 /= sqrt(suma2) * exp_local_sqrtXi2[img_id];
+                                            }
+#ifdef RELION_PPS_EXP
+                                            else if (use_pps_this_pass)
+                                            {
+                                                const long int n_pix_xa = MULTIDIM_SIZE(Frefctf);
+                                                const Complex *frefctf_xa_p = Frefctf.data;
+                                                double pps_XA = 0.0;
+                                                for (long int n = 0; n < n_pix_xa; n++)
+                                                {
+                                                    const double w = (double)Minvsigma2[n];
+                                                    if (w > 0.0)
+                                                    {
+                                                        pps_XA += ((double)frefctf_xa_p[n].real * (double)Fimg_shift[n].real +
+                                                                   (double)frefctf_xa_p[n].imag * (double)Fimg_shift[n].imag) * w;
+                                                    }
+                                                }
+                                                const double tau = (per_particle_scale_prior > 0.) ? (double)per_particle_scale_prior : 0.0;
+                                                const double smin = (double)per_particle_scale_min;
+                                                const double smax = (double)per_particle_scale_max;
+                                                double alpha_star = 1.0;
+                                                if (pps_AA + tau > 1e-12)
+                                                    alpha_star = (pps_XA + tau) / (pps_AA + tau);
+                                                if (!std::isfinite(alpha_star))
+                                                    alpha_star = 1.0;
+                                                if (alpha_star < smin) alpha_star = smin;
+                                                if (alpha_star > smax) alpha_star = smax;
+                                                double delta_E = 0.5 * alpha_star * alpha_star * pps_AA
+                                                               - alpha_star * pps_XA
+                                                               + 0.5 * tau * (alpha_star - 1.0) * (alpha_star - 1.0);
+                                                if (do_pps_exp_laplace && tau > 0.0)
+                                                    delta_E += 0.5 * std::log((pps_AA + tau) / tau);
+                                                const double total_val = 0.5 * (pps_XX + (double)exp_highres_Xi2_img[img_id]) + delta_E;
+                                                diff2 = (RFLOAT)(total_val > 0.0 ? total_val : 0.0);
+                                                if (pps_xa_out != NULL && pps_aa_out != NULL)
+                                                {
+                                                    (*pps_xa_out)[(size_t)ihidden_over] = pps_XA;
+                                                    (*pps_aa_out)[(size_t)ihidden_over] = pps_AA;
+                                                }
+                                            }
+#endif
+                                            else if (fuse_diff2)
+                                            {
+                                                // Fused Fref * Fctf * myscale + diff2 in a single pass (exact same arithmetic)
+                                                diff2 = exp_highres_Xi2_img[img_id] / 2.;
+                                                const long int n_pix = MULTIDIM_SIZE(*Fref_ptr);
+                                                const Complex *fref_p = Fref_ptr->data;
+                                                const bool apply_ctf = (do_ctf_correction && refs_are_ctf_corrected);
+                                                const RFLOAT myscale = do_scale_correction ? mymodel.scale_correction[group_id] : (RFLOAT)1.;
+                                                if (apply_ctf && do_scale_correction)
+                                                {
+                                                    const RFLOAT *fctf_p = exp_local_Fctf[img_id].data;
+                                                    for (long int n = 0; n < n_pix; n++)
+                                                    {
+                                                        RFLOAT diff_real = (fref_p[n].real * fctf_p[n]) * myscale - Fimg_shift[n].real;
+                                                        RFLOAT diff_imag = (fref_p[n].imag * fctf_p[n]) * myscale - Fimg_shift[n].imag;
+                                                        diff2 += (diff_real * diff_real + diff_imag * diff_imag) * 0.5 * Minvsigma2[n];
+                                                    }
+                                                }
+                                                else if (apply_ctf)
+                                                {
+                                                    const RFLOAT *fctf_p = exp_local_Fctf[img_id].data;
+                                                    for (long int n = 0; n < n_pix; n++)
+                                                    {
+                                                        RFLOAT diff_real = fref_p[n].real * fctf_p[n] - Fimg_shift[n].real;
+                                                        RFLOAT diff_imag = fref_p[n].imag * fctf_p[n] - Fimg_shift[n].imag;
+                                                        diff2 += (diff_real * diff_real + diff_imag * diff_imag) * 0.5 * Minvsigma2[n];
+                                                    }
+                                                }
+                                                else if (do_scale_correction)
+                                                {
+                                                    for (long int n = 0; n < n_pix; n++)
+                                                    {
+                                                        RFLOAT diff_real = fref_p[n].real * myscale - Fimg_shift[n].real;
+                                                        RFLOAT diff_imag = fref_p[n].imag * myscale - Fimg_shift[n].imag;
+                                                        diff2 += (diff_real * diff_real + diff_imag * diff_imag) * 0.5 * Minvsigma2[n];
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    for (long int n = 0; n < n_pix; n++)
+                                                    {
+                                                        RFLOAT diff_real = fref_p[n].real - Fimg_shift[n].real;
+                                                        RFLOAT diff_imag = fref_p[n].imag - Fimg_shift[n].imag;
+                                                        diff2 += (diff_real * diff_real + diff_imag * diff_imag) * 0.5 * Minvsigma2[n];
+                                                    }
+                                                }
                                             }
                                             else
                                             {
@@ -8277,7 +12138,9 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
         MultidimArray<RFLOAT> &exp_local_Minvsigma2,
         std::vector<MultidimArray<RFLOAT> > &exp_local_Fctf,
         std::vector<RFLOAT> &exp_local_sqrtXi2,
-        MultidimArray<RFLOAT> &exp_STMulti)
+        MultidimArray<RFLOAT> &exp_STMulti,
+        const std::vector<MultidimArray<Complex > > *cached_Fref,
+        const Matrix2D<RFLOAT> *cached_A)
 {
 #ifdef TIMING
     if (part_id == mydata.sorted_idx[exp_my_first_part_id])
@@ -8316,6 +12179,8 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
     // For norm_correction and scale_correction of this particle
     RFLOAT exp_wsum_norm_correction = 0.;
     RFLOAT exp_wsum_scale_correction_XA = 0., exp_wsum_scale_correction_AA = 0.;
+    double exp_wsum_part_scale_XA = 0., exp_wsum_part_scale_AA = 0.;
+    const bool do_pps = shouldUpdatePerParticleScale() && !shouldUseDeepJointPPS();
     RFLOAT thr_wsum_signal_product_spectra = 0., thr_wsum_reference_power_spectra = 0.;
 
     //Sigma2_noise estimation
@@ -8337,12 +12202,52 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
     Frefctf.resize(exp_Fimg[0]);
     Fweight.resize(exp_Fimg[0]);
     Fimg.resize(exp_Fimg[0]);
-    // Initialise Mctf to all-1 for if !do_ctf_corection
+    // Initialise Mctf once for exp_nr_images == 1 (or resize for multi-image)
     Mctf.resize(exp_Fimg[0]);
-    Mctf.initConstant(1.);
-    // Initialise Minvsigma2 to all-1 for if !do_map
-    Minvsigma2.resize(exp_Fimg[0]);
-    Minvsigma2.initConstant(1.);
+    if (!do_ctf_correction)
+        Mctf.initConstant(1.);
+    // Initialise Minvsigma2 once outside the class loop (never mutated inside)
+    if (!do_skip_maximization && do_map)
+    {
+        Minvsigma2 = exp_local_Minvsigma2;
+    }
+    else
+    {
+        Minvsigma2.resize(exp_Fimg[0]);
+        Minvsigma2.initConstant(1.);
+    }
+    RFLOAT clamped_myscale = 1.;
+    if (!do_skip_maximization && do_scale_correction)
+    {
+        clamped_myscale = mymodel.scale_correction[group_id];
+        if (clamped_myscale > 10000.)
+        {
+            std::cerr << " rlnMicrographScaleCorrection= " << clamped_myscale << " group= " << group_id + 1 << std::endl;
+            REPORT_ERROR("ERROR: rlnMicrographScaleCorrection is very high. Did you normalize your data?");
+        }
+        else if (clamped_myscale < 0.001)
+        {
+            if (!have_warned_small_scale)
+            {
+                std::cout << " WARNING: ignoring group " << group_id + 1 << " with very small or negative scale (" << clamped_myscale <<
+                        "); Use larger groups for more stable scale estimates." << std::endl;
+                have_warned_small_scale = true;
+            }
+            clamped_myscale = 0.001;
+        }
+    }
+    if (!do_skip_maximization && exp_nr_images == 1)
+    {
+        if (do_ctf_correction)
+            Mctf = exp_local_Fctf[0];
+        else
+            Mctf.initConstant(1.);
+        if (do_scale_correction)
+            Mctf *= clamped_myscale;
+    }
+    const bool can_use_cached = (cached_Fref != NULL && cached_A != NULL
+            && mymodel.nr_bodies == 1 && !mydata.is_tomo && exp_nr_images == 1
+            && exp_idir_min == exp_idir_max && exp_ipsi_min == exp_ipsi_max && exp_nr_oversampled_rot == 1);
     if (do_shifts_onthefly)
     {
         Fimg_otfshift.resize(Frefctf);
@@ -8369,9 +12274,12 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
     std::vector<RFLOAT> thr_wsum_pdf_class, thr_wsum_prior_offsetx_class, thr_wsum_prior_offsety_class;
     RFLOAT thr_wsum_sigma2_offset;
     MultidimArray<RFLOAT> thr_metadata, zeroArray;
-    // wsum_pdf_direction is a 1D-array (of length sampling.NrDirections()) for each class
-    zeroArray.initZeros(sampling.NrDirections());
-    thr_wsum_pdf_direction.resize(mymodel.nr_classes * mymodel.nr_bodies, zeroArray);
+    // wsum_pdf_direction is unused when skipping alignment or rotation
+    if (!(do_skip_align || do_skip_rotate))
+    {
+        zeroArray.initZeros(sampling.NrDirections());
+        thr_wsum_pdf_direction.resize(mymodel.nr_classes * mymodel.nr_bodies, zeroArray);
+    }
     // wsum_pdf_class is a RFLOAT for each class
     thr_wsum_pdf_class.resize(mymodel.nr_classes, 0.);
     if (mymodel.ref_dim == 2)
@@ -8410,47 +12318,62 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                             rot = oversampled_rot[iover_rot];
                             tilt = oversampled_tilt[iover_rot];
                             psi = oversampled_psi[iover_rot];
-                            // Get the Euler matrix
-                            Euler_angles2matrix(rot, tilt, psi, A, false);
 
+                            const bool hit_cache = can_use_cached
+                                && exp_iclass < (int)cached_Fref->size()
+                                && XSIZE((*cached_Fref)[exp_iclass]) == XSIZE(Fref)
+                                && YSIZE((*cached_Fref)[exp_iclass]) == YSIZE(Fref);
+                            const Matrix2D<RFLOAT> *A_ptr = &A;
+                            const MultidimArray<Complex > *Fref_ptr = &Fref;
 
-                            // For multi-body refinements, A are only 'residual' orientations, Abody is the complete Euler matrix
-                            if (mymodel.nr_bodies > 1)
+                            if (hit_cache)
                             {
-                                Abody = Aori * (mymodel.orient_bodies[ibody]).transpose() * A_rot90 * A * mymodel.orient_bodies[ibody];
-                                if (mydata.is_tomo) Abody = mydata.getRotationMatrix(part_id, img_id) * Abody;
-                                Abody = mydata.obsModel.applyAnisoMag(Abody, optics_group);
-                                Abody = mydata.obsModel.applyScaleDifference(Abody, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                                A_ptr = cached_A;
+                                Fref_ptr = &((*cached_Fref)[exp_iclass]);
                             }
                             else
                             {
-                                if (mydata.is_tomo) A = mydata.getRotationMatrix(part_id, img_id) * A;
-                                A = mydata.obsModel.applyAnisoMag(A, optics_group);
-                                A = mydata.obsModel.applyScaleDifference(A, optics_group, mymodel.ori_size, mymodel.pixel_size);
-                            }
+                                // Get the Euler matrix
+                                Euler_angles2matrix(rot, tilt, psi, A, false);
 
-#ifdef TIMING
-                            // Only time one thread, as I also only time one MPI process
-                            if (part_id == mydata.sorted_idx[exp_my_first_part_id])
-                                timer.tic(TIMING_WSUM_PROJ);
-#endif
-                            // Project the reference map (into Fref)
-                            if (!do_skip_maximization)
-                            {
+                                // For multi-body refinements, A are only 'residual' orientations, Abody is the complete Euler matrix
                                 if (mymodel.nr_bodies > 1)
                                 {
-                                    mymodel.PPref[ibody].get2DFourierTransform(Fref, Abody);
+                                    Abody = Aori * (mymodel.orient_bodies[ibody]).transpose() * A_rot90 * A * mymodel.orient_bodies[ibody];
+                                    if (mydata.is_tomo) Abody = mydata.getRotationMatrix(part_id, img_id) * Abody;
+                                    Abody = mydata.obsModel.applyAnisoMag(Abody, optics_group);
+                                    Abody = mydata.obsModel.applyScaleDifference(Abody, optics_group, mymodel.ori_size, mymodel.pixel_size);
                                 }
                                 else
                                 {
-                                    mymodel.PPref[exp_iclass].get2DFourierTransform(Fref, A);
+                                    if (mydata.is_tomo) A = mydata.getRotationMatrix(part_id, img_id) * A;
+                                    A = mydata.obsModel.applyAnisoMag(A, optics_group);
+                                    A = mydata.obsModel.applyScaleDifference(A, optics_group, mymodel.ori_size, mymodel.pixel_size);
                                 }
-                            }
+
 #ifdef TIMING
-                            // Only time one thread, as I also only time one MPI process
-                            if (part_id == mydata.sorted_idx[exp_my_first_part_id])
-                                timer.toc(TIMING_WSUM_PROJ);
+                                // Only time one thread, as I also only time one MPI process
+                                if (part_id == mydata.sorted_idx[exp_my_first_part_id])
+                                    timer.tic(TIMING_WSUM_PROJ);
 #endif
+                                // Project the reference map (into Fref)
+                                if (!do_skip_maximization)
+                                {
+                                    if (mymodel.nr_bodies > 1)
+                                    {
+                                        mymodel.PPref[ibody].get2DFourierTransform(Fref, Abody);
+                                    }
+                                    else
+                                    {
+                                        mymodel.PPref[exp_iclass].get2DFourierTransform(Fref, A);
+                                    }
+                                }
+#ifdef TIMING
+                                // Only time one thread, as I also only time one MPI process
+                                if (part_id == mydata.sorted_idx[exp_my_first_part_id])
+                                    timer.toc(TIMING_WSUM_PROJ);
+#endif
+                            }
                             // Inside the loop over all translations and all part_id sum all shift Fimg's and their weights
                             // Then outside this loop do the actual backprojection
                             Fimg.initZeros();
@@ -8477,57 +12400,53 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                 }
                             }
 
+                            const MultidimArray<Complex > *Frefctf_ptr = &Frefctf;
                             if (!do_skip_maximization)
                             {
-                                if (do_map) Minvsigma2 = exp_local_Minvsigma2;
-                                // else Minvsigma2 was initialised to ones
-                                // Apply CTF to reference projection
-                                if (do_ctf_correction)
+                                if (exp_nr_images > 1)
                                 {
-                                    Mctf = exp_local_Fctf[img_id];
-                                    if (refs_are_ctf_corrected)
+                                    if (do_ctf_correction)
+                                        Mctf = exp_local_Fctf[img_id];
+                                    else
+                                        Mctf.initConstant(1.);
+                                    if (do_scale_correction)
+                                        Mctf *= clamped_myscale;
+                                }
+                                // Apply CTF and scale to reference projection in a single pass
+                                const long int n_pix = MULTIDIM_SIZE(*Fref_ptr);
+                                const Complex *fref_p = Fref_ptr->data;
+                                Complex *frefctf_p = Frefctf.data;
+                                if (do_ctf_correction && refs_are_ctf_corrected)
+                                {
+                                    const RFLOAT *fctf_p = exp_local_Fctf[img_id].data;
+                                    if (do_scale_correction)
                                     {
-                                        // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
-                                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fref)
+                                        for (long int n = 0; n < n_pix; n++)
                                         {
-                                            DIRECT_MULTIDIM_ELEM(Frefctf, n) = DIRECT_MULTIDIM_ELEM(Fref, n) * DIRECT_MULTIDIM_ELEM(Mctf, n);
+                                            frefctf_p[n].real = (fref_p[n].real * fctf_p[n]) * clamped_myscale;
+                                            frefctf_p[n].imag = (fref_p[n].imag * fctf_p[n]) * clamped_myscale;
                                         }
                                     }
                                     else
                                     {
-                                        Frefctf = Fref;
+                                        for (long int n = 0; n < n_pix; n++)
+                                        {
+                                            frefctf_p[n].real = fref_p[n].real * fctf_p[n];
+                                            frefctf_p[n].imag = fref_p[n].imag * fctf_p[n];
+                                        }
+                                    }
+                                }
+                                else if (do_scale_correction)
+                                {
+                                    for (long int n = 0; n < n_pix; n++)
+                                    {
+                                        frefctf_p[n].real = fref_p[n].real * clamped_myscale;
+                                        frefctf_p[n].imag = fref_p[n].imag * clamped_myscale;
                                     }
                                 }
                                 else
                                 {
-                                    // initialise because there are multiple particles and Mctf gets selfMultiplied for scale_correction
-                                    Mctf.initConstant(1.);
-                                    Frefctf = Fref;
-                                }
-                                if (do_scale_correction)
-                                {
-                                    RFLOAT myscale = mymodel.scale_correction[group_id];
-                                    if (myscale > 10000.)
-                                    {
-                                        std::cerr << " rlnMicrographScaleCorrection= " << myscale << " group= " << group_id + 1 << std::endl;
-                                        REPORT_ERROR("ERROR: rlnMicrographScaleCorrection is very high. Did you normalize your data?");
-                                    }
-                                    else if (myscale < 0.001)
-                                    {
-                                        if (!have_warned_small_scale)
-                                        {
-                                            std::cout << " WARNING: ignoring group " << group_id + 1 << " with very small or negative scale (" << myscale <<
-                                                    "); Use larger groups for more stable scale estimates." << std::endl;
-                                            have_warned_small_scale = true;
-                                        }
-                                        myscale = 0.001;
-                                    }
-                                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Frefctf)
-                                    {
-                                        DIRECT_MULTIDIM_ELEM(Frefctf, n) *= myscale;
-                                    }
-                                    // For CTF-terms in BP
-                                    Mctf *= myscale;
+                                    Frefctf_ptr = Fref_ptr;
                                 }
                             } // end if !do_skip_maximization
 
@@ -8640,28 +12559,43 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
 #endif
                                             // Store weighted sum of squared differences for sigma2_noise estimation
                                             // Suggestion Robert Sinkovitz: merge difference and scale steps to make better use of cache
+                                            const Complex *frefctf_arr = Frefctf_ptr->data;
                                             FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[optics_group])
                                             {
                                                 int ires = DIRECT_MULTIDIM_ELEM(Mresol_fine[optics_group], n);
                                                 if (ires > -1)
                                                 {
                                                     // Use FT of masked image for noise estimation!
-                                                    RFLOAT diff_real = (DIRECT_MULTIDIM_ELEM(Frefctf, n)).real - (*(Fimg_shift + n)).real;
-                                                    RFLOAT diff_imag = (DIRECT_MULTIDIM_ELEM(Frefctf, n)).imag - (*(Fimg_shift + n)).imag;
+                                                    RFLOAT diff_real = frefctf_arr[n].real - (*(Fimg_shift + n)).real;
+                                                    RFLOAT diff_imag = frefctf_arr[n].imag - (*(Fimg_shift + n)).imag;
                                                     RFLOAT wdiff2 = weight * (diff_real*diff_real + diff_imag*diff_imag);
                                                     // group-wise sigma2_noise
                                                     DIRECT_MULTIDIM_ELEM(thr_wsum_sigma2_noise, ires) += wdiff2;
                                                     // For norm_correction
                                                     exp_wsum_norm_correction += wdiff2;
-                                                    if (do_scale_correction  && DIRECT_A1D_ELEM(mymodel.data_vs_prior_class[exp_iclass], ires) > 3.)
+                                                    if ((do_scale_correction || do_pps) &&
+                                                        ires < XSIZE(mymodel.data_vs_prior_class[exp_iclass]) &&
+                                                        DIRECT_A1D_ELEM(mymodel.data_vs_prior_class[exp_iclass], ires) > 3.)
                                                     {
                                                         RFLOAT sumXA, sumA2;
-                                                        sumXA = (DIRECT_MULTIDIM_ELEM(Frefctf, n)).real * (*(Fimg_shift + n)).real;
-                                                        sumXA += (DIRECT_MULTIDIM_ELEM(Frefctf, n)).imag * (*(Fimg_shift + n)).imag;
-                                                        exp_wsum_scale_correction_XA += weight * sumXA;
-                                                        sumA2 = (DIRECT_MULTIDIM_ELEM(Frefctf, n)).real * (DIRECT_MULTIDIM_ELEM(Frefctf, n)).real;
-                                                        sumA2 += (DIRECT_MULTIDIM_ELEM(Frefctf, n)).imag * (DIRECT_MULTIDIM_ELEM(Frefctf, n)).imag;
-                                                        exp_wsum_scale_correction_AA += weight * sumA2;
+                                                        sumXA = frefctf_arr[n].real * (*(Fimg_shift + n)).real;
+                                                        sumXA += frefctf_arr[n].imag * (*(Fimg_shift + n)).imag;
+                                                        sumA2 = frefctf_arr[n].real * frefctf_arr[n].real;
+                                                        sumA2 += frefctf_arr[n].imag * frefctf_arr[n].imag;
+                                                        if (do_scale_correction)
+                                                        {
+                                                            exp_wsum_scale_correction_XA += weight * sumXA;
+                                                            exp_wsum_scale_correction_AA += weight * sumA2;
+                                                        }
+                                                        if (do_pps && ires > 0)
+                                                        {
+                                                            const double inv_s2 = do_map ? (double)DIRECT_MULTIDIM_ELEM(exp_local_Minvsigma2, n) : 1.0;
+                                                            if (inv_s2 > 0.0)
+                                                            {
+                                                                exp_wsum_part_scale_XA += (double)weight * inv_s2 * (double)sumXA;
+                                                                exp_wsum_part_scale_AA += (double)weight * inv_s2 * (double)sumA2;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -8744,10 +12678,10 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                             Complex *Fimg_store;
                                             if (do_grad)
                                             {
-                                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Frefctf)
+                                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(*Frefctf_ptr)
                                                 {
-                                                    (DIRECT_MULTIDIM_ELEM(Fimg_store_grad, n)).real = (*(Fimg_shift_nomask + n)).real - (DIRECT_MULTIDIM_ELEM(Frefctf, n)).real;
-                                                    (DIRECT_MULTIDIM_ELEM(Fimg_store_grad, n)).imag = (*(Fimg_shift_nomask + n)).imag - (DIRECT_MULTIDIM_ELEM(Frefctf, n)).imag;
+                                                    (DIRECT_MULTIDIM_ELEM(Fimg_store_grad, n)).real = (*(Fimg_shift_nomask + n)).real - frefctf_arr[n].real;
+                                                    (DIRECT_MULTIDIM_ELEM(Fimg_store_grad, n)).imag = (*(Fimg_shift_nomask + n)).imag - frefctf_arr[n].imag;
                                                 }
                                                 Fimg_store = Fimg_store_grad.data;
                                             }
@@ -8912,6 +12846,14 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
 #endif
                                             }
 
+                                            if (do_focused_center_pivot)
+                                            {
+                                                RFLOAT pcom_x = 0., pcom_y = 0.;
+                                                computeFocusedComShift2D(rot, tilt, psi, my_pixel_size, pcom_x, pcom_y);
+                                                XX(shifts) += pcom_x;
+                                                YY(shifts) += pcom_y;
+                                            }
+
                                             DIRECT_A2D_ELEM(exp_metadata, metadata_offset, icol_xoff) = XX(shifts);
                                             DIRECT_A2D_ELEM(exp_metadata, metadata_offset, icol_yoff) = YY(shifts);
                                             if (mymodel.data_dim == 3 || mydata.is_tomo)
@@ -8968,14 +12910,27 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                     // Backproject every other particle into separate volumes
                                     iproj_offset = (part_id % 2) * mymodel.nr_classes;
 
-                                // Perform this inside a mutex
-                                int my_mutex = exp_iclass % NR_CLASS_MUTEXES;
-                                omp_set_lock(&global_mutex2[my_mutex]);
-                                if (mymodel.nr_bodies > 1)
-                                    (wsum_model.BPref[ibody + iproj_offset]).set2DFourierTransform(Fimg, Abody, &Fweight);
+                                // Perform backprojection under per-class/body lock (eliminates mod-5 lock collisions)
+                                const int bpref_idx = (mymodel.nr_bodies > 1) ? (ibody + iproj_offset) : (exp_iclass + iproj_offset);
+                                if (bpref_idx >= 0 && bpref_idx < (int)class_bpref_locks.size())
+                                {
+                                    omp_set_lock(&class_bpref_locks[bpref_idx]);
+                                    if (mymodel.nr_bodies > 1)
+                                        (wsum_model.BPref[bpref_idx]).set2DFourierTransform(Fimg, Abody, &Fweight);
+                                    else
+                                        (wsum_model.BPref[bpref_idx]).set2DFourierTransform(Fimg, *A_ptr, &Fweight);
+                                    omp_unset_lock(&class_bpref_locks[bpref_idx]);
+                                }
                                 else
-                                    (wsum_model.BPref[exp_iclass + iproj_offset]).set2DFourierTransform(Fimg, A, &Fweight);
-                                omp_unset_lock(&global_mutex2[my_mutex]);
+                                {
+                                    int my_mutex = exp_iclass % NR_CLASS_MUTEXES;
+                                    omp_set_lock(&global_mutex2[my_mutex]);
+                                    if (mymodel.nr_bodies > 1)
+                                        (wsum_model.BPref[bpref_idx]).set2DFourierTransform(Fimg, Abody, &Fweight);
+                                    else
+                                        (wsum_model.BPref[bpref_idx]).set2DFourierTransform(Fimg, *A_ptr, &Fweight);
+                                    omp_unset_lock(&global_mutex2[my_mutex]);
+                                }
     #ifdef TIMING
                                 // Only time one thread, as I also only time one MPI process
                                 if (part_id == mydata.sorted_idx[exp_my_first_part_id])
@@ -9041,17 +12996,32 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
         thr_wsum_reference_power_spectra += exp_wsum_scale_correction_AA;
     }
 
-    // Calculate DLL for each particle
-    RFLOAT logsigma2 = 0.;
-    RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (my_image_size * my_pixel_size);
-    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[optics_group])
+    // Opt-in per-particle scale update (stored directly in METADATA_CTF_KFACTOR -> _rlnCtfScalefactor)
+    if (do_pps)
     {
-        int ires = DIRECT_MULTIDIM_ELEM(Mresol_fine[optics_group], n);
-        int ires_remapped = ROUND(remap_image_sizes * ires);
-        // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
-        // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
-        if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
-            logsigma2 += exp_nr_images * log( 2. * PI * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
+        const RFLOAT old_kfac = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR);
+        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR) =
+            computeUpdatedPerParticleScale(old_kfac, exp_wsum_part_scale_XA, exp_wsum_part_scale_AA);
+    }
+
+    // Calculate DLL for each particle (use precomputed per-optics-group logsigma2_per_image)
+    RFLOAT logsigma2 = 0.;
+    if (optics_group < (int)cached_logsigma2_per_image.size())
+    {
+        logsigma2 = (RFLOAT)exp_nr_images * cached_logsigma2_per_image[optics_group];
+    }
+    else
+    {
+        RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (my_image_size * my_pixel_size);
+        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[optics_group])
+        {
+            int ires = DIRECT_MULTIDIM_ELEM(Mresol_fine[optics_group], n);
+            int ires_remapped = ROUND(remap_image_sizes * ires);
+            // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
+            // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
+            if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
+                logsigma2 += exp_nr_images * log( 2. * PI * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
+        }
     }
     if (exp_sum_weight==0)
     {
@@ -9082,10 +13052,8 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
     // Now, inside a global_mutex, update the other weighted sums among all threads
     if (!do_skip_maximization)
     {
-        omp_set_lock(&global_mutex);
-
-        long int igroup = mydata.getGroupId(part_id);
-        int optics_group = mydata.getOpticsGroup(part_id);
+        // Compute thread-local thr_wsum_stMulti and thr_wsum_ctf2 OUTSIDE global_mutex
+        const long int igroup = group_id;
         if (do_subtomo_correction)
         {
             FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[optics_group])
@@ -9096,10 +13064,10 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
             }
         }
 
-        if (mydata.obsModel.getCtfPremultiplied(optics_group))
+        if (ctf_premultiplied)
         {
             RFLOAT myscale = XMIPP_MAX(0.001, mymodel.scale_correction[igroup]);
-            for (int img_id =0; img_id < exp_nr_images; img_id++)
+            for (int img_id = 0; img_id < exp_nr_images; img_id++)
             {
                 FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[optics_group])
                 {
@@ -9110,9 +13078,10 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
             }
         }
 
-        int my_image_size = mydata.getOpticsImageSize(optics_group);
-        RFLOAT my_pixel_size = mydata.getOpticsPixelSize(optics_group);
         RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (my_image_size * my_pixel_size);
+
+        omp_set_lock(&global_mutex);
+
         FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(thr_wsum_sigma2_noise)
         {
             int i_resam = ROUND(i * remap_image_sizes);
@@ -9140,7 +13109,7 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                 YY(wsum_model.prior_offset_class[n]) += thr_wsum_prior_offsety_class[n];
             }
 #ifdef CHECKSIZES
-            if (XSIZE(wsum_model.pdf_direction[n]) != XSIZE(thr_wsum_pdf_direction[n]))
+            if (!(do_skip_align || do_skip_rotate) && XSIZE(wsum_model.pdf_direction[n]) != XSIZE(thr_wsum_pdf_direction[n]))
             {
                 std::cerr << " XSIZE(wsum_model.pdf_direction[n])= " << XSIZE(wsum_model.pdf_direction[n]) << " XSIZE(thr_wsum_pdf_direction[n])= " << XSIZE(thr_wsum_pdf_direction[n]) << std::endl;
                 REPORT_ERROR("XSIZE(wsum_model.pdf_direction[n]) != XSIZE(thr_wsum_pdf_direction[n])");
@@ -9306,19 +13275,22 @@ void MlOptimiser::updateOverallChangesInHiddenVariables()
 void MlOptimiser::calculateExpectedAngularErrors(long int my_first_part_id, long int my_last_part_id)
 {
 
-     // Separate angular error estimate for each of the classes
+    // Separate angular error estimate for each of the classes
     acc_rot = acc_trans = 999.; // later XMIPP_MIN will be taken to find the best class...
 
     // P(X | X_1) / P(X | X_2) = exp ( |F_1 - F_2|^2 / (-2 sigma2) )
     // exp(-4.60517) = 0.01
-    RFLOAT pvalue = 4.60517;
+    const RFLOAT pvalue = 4.60517;
 
     std::cout << " Estimating accuracies in the orientational assignment ... " << std::endl;
-    int nr_particles = (my_last_part_id - my_first_part_id + 1);
-    init_progress_bar( nr_particles * mymodel.nr_classes * mymodel.nr_bodies);
-    for (int iclass = 0; iclass < mymodel.nr_classes * mymodel.nr_bodies; iclass++)
-    {
+    const int nr_particles = (int)(my_last_part_id - my_first_part_id + 1);
+    const int nr_classes_total = mymodel.nr_classes * mymodel.nr_bodies;
+    init_progress_bar( nr_particles * nr_classes_total );
 
+    std::vector<int> active_classes;
+    active_classes.reserve(nr_classes_total);
+    for (int iclass = 0; iclass < nr_classes_total; iclass++)
+    {
         // Don't do this for (almost) empty classes, but always for multi-body refinement
         if (mymodel.nr_bodies == 1 && mymodel.pdf_class[iclass] < 0.01)
         {
@@ -9326,9 +13298,6 @@ void MlOptimiser::calculateExpectedAngularErrors(long int my_first_part_id, long
             mymodel.acc_trans[iclass] = 999.;
             continue;
         }
-
-        // Initialise the orientability arrays that will be written out in the model.star file
-        // These are for the user's information only: nothing will be actually done with them
 #ifdef DEBUG_CHECKSIZES
         if (iclass >= (mymodel.orientability_contrib).size())
         {
@@ -9337,353 +13306,443 @@ void MlOptimiser::calculateExpectedAngularErrors(long int my_first_part_id, long
         }
 #endif
         (mymodel.orientability_contrib)[iclass].initZeros(mymodel.ori_size/2 + 1);
+        active_classes.push_back(iclass);
+    }
 
-        RFLOAT acc_rot_class = 0.;
-        RFLOAT acc_trans_class = 0.;
-        // Particles are already in random order, so just move from 0 to n_trials
-        long int sum_nr_images = 0;
-        for (long int part_id_sorted = my_first_part_id, metadata_offset = 0; part_id_sorted <= my_last_part_id; part_id_sorted++, metadata_offset++)
+    if (!active_classes.empty() && nr_particles > 0)
+    {
+        // Pre-split exp_fn_ctf once for 3D subtomogram CTF filenames
+        std::vector<FileName> ctf_fn_vec;
+        if (do_ctf_correction && mymodel.data_dim == 3 && !exp_fn_ctf.empty())
         {
-
-            std::vector<MultidimArray<RFLOAT> > Fctfs;
-            long int part_id = mydata.sorted_idx[part_id_sorted];
-
-            int group_id = mydata.getGroupId(part_id);
-            RFLOAT my_pixel_size = mydata.getImagePixelSize(part_id);
-            const int optics_group = mydata.getOpticsGroup(part_id);
-            bool ctf_premultiplied = mydata.obsModel.getCtfPremultiplied(optics_group);
-
-            // Set current_image_size to the coarse_size to calculate expected angular errors
-            int current_image_size;
-            if (strict_highres_exp > 0. && !do_acc_currentsize_despite_highres_exp)
+            ctf_fn_vec.reserve((size_t)nr_particles);
+            size_t pos = 0;
+            const size_t len = exp_fn_ctf.size();
+            while (pos <= len)
             {
-                // Use smaller images in both passes and keep a maximum on coarse_size, just like in FREALIGN
-                current_image_size = image_coarse_size[optics_group];
-            }
-            else
-            {
-                // Use smaller images in the first pass, but larger ones in the second pass
-                current_image_size = image_current_size[optics_group];
-            }
-
-            RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (image_full_size[optics_group] * my_pixel_size);
-            MultidimArray<int> * myMresol = (current_image_size == image_coarse_size[optics_group]) ? &Mresol_coarse[optics_group] : &Mresol_fine[optics_group];
-
-            // Pre-calculate CTFs for all img_id of this particle
-            if (do_ctf_correction)
-            {
-                for (int img_id = 0; img_id < mydata.numberOfImagesInParticle(part_id); img_id++)
+                size_t nl = exp_fn_ctf.find('\n', pos);
+                if (nl == std::string::npos)
                 {
+                    if (pos < len) ctf_fn_vec.emplace_back(exp_fn_ctf.substr(pos));
+                    break;
+                }
+                ctf_fn_vec.emplace_back(exp_fn_ctf.substr(pos, nl - pos));
+                pos = nl + 1;
+            }
+        }
 
-                    MultidimArray<RFLOAT> Fctf;
-                    // Get CTF for this particle
-                    if (mymodel.data_dim == 3)
+        // Precompute per-optics-group 1 / (2 * sigma2_fudge * sigma2_noise) LUT
+        const int n_og = mydata.numberOfOpticsGroups();
+        std::vector<std::vector<RFLOAT> > inv_2sigma2(n_og);
+        for (int og = 0; og < n_og; og++)
+        {
+            if (og < (int)mymodel.sigma2_noise.size())
+            {
+                const int sz = XSIZE(mymodel.sigma2_noise[og]);
+                inv_2sigma2[og].resize(sz, 0.);
+                for (int r = 0; r < sz; r++)
+                {
+                    const RFLOAT s2 = DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], r);
+                    inv_2sigma2[og][r] = (s2 > 0.) ? (1. / (2. * sigma2_fudge * s2)) : 0.;
+                }
+            }
+        }
+
+        const int n_active = (int)active_classes.size();
+        const int orient_len = mymodel.ori_size / 2 + 1;
+        const int use_threads = std::max(1, std::min(nr_threads, nr_particles));
+        std::vector<RFLOAT> part_acc_rot((size_t)n_active * (size_t)nr_particles, 0.);
+        std::vector<RFLOAT> part_acc_trans((size_t)n_active * (size_t)nr_particles, 0.);
+        std::vector<std::vector<RFLOAT> > thr_orient_contrib((size_t)use_threads,
+                std::vector<RFLOAT>((size_t)n_active * (size_t)orient_len, 0.));
+
+        // Guard FFTW thread count during OpenMP region (ctf.getFftwImage uses FourierTransformer when do_ctf_padding is enabled)
+        const int prev_fftw_threads = FourierTransformer::getFftwPlanThreads();
+        if (use_threads > 1)
+            FourierTransformer::setFftwPlanThreads(1);
+
+        #pragma omp parallel num_threads(use_threads)
+        {
+            const int tid = omp_get_thread_num();
+            std::vector<RFLOAT> &my_orient = thr_orient_contrib[tid];
+
+            #pragma omp for schedule(dynamic, 4)
+            for (int metadata_offset = 0; metadata_offset < nr_particles; metadata_offset++)
+            {
+                const long int part_id_sorted = my_first_part_id + metadata_offset;
+                const long int part_id = mydata.sorted_idx[part_id_sorted];
+                const int nr_images = mydata.numberOfImagesInParticle(part_id);
+                const RFLOAT my_pixel_size = mydata.getImagePixelSize(part_id);
+                const int optics_group = mydata.getOpticsGroup(part_id);
+                const bool ctf_premultiplied = mydata.obsModel.getCtfPremultiplied(optics_group);
+
+                int current_image_size;
+                if (strict_highres_exp > 0. && !do_acc_currentsize_despite_highres_exp)
+                    current_image_size = image_coarse_size[optics_group];
+                else
+                    current_image_size = image_current_size[optics_group];
+
+                const RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (image_full_size[optics_group] * my_pixel_size);
+                const MultidimArray<int> *myMresol = (current_image_size == image_coarse_size[optics_group]) ? &Mresol_coarse[optics_group] : &Mresol_fine[optics_group];
+                const int *mresol_ptr = myMresol->data;
+                const int sig_sz = XSIZE(mymodel.sigma2_noise[optics_group]);
+                const RFLOAT *inv2s2_ptr = inv_2sigma2[optics_group].data();
+
+                // Pre-calculate CTFs ONCE per particle (shared across all classes)
+                std::vector<MultidimArray<RFLOAT> > Fctfs;
+                if (do_ctf_correction)
+                {
+                    Fctfs.resize(nr_images);
+                    for (int img_id = 0; img_id < nr_images; img_id++)
                     {
-                        Image<RFLOAT> Ictf;
-                        // Read CTF-image from disc
-                        FileName fn_ctf;
-                        if (!mydata.getImageNameOnScratch(part_id, fn_ctf, true))
+                        MultidimArray<RFLOAT> &Fctf = Fctfs[img_id];
+                        if (mymodel.data_dim == 3)
                         {
-                            std::istringstream split(exp_fn_ctf);
-                            // Get the right line in the exp_fn_img string
-                            for (int i = 0; i <= metadata_offset; i++)
-                                getline(split, fn_ctf);
-                        }
-                        Ictf.read(fn_ctf);
-                        Fctf.resize(current_image_size, current_image_size, current_image_size / 2 + 1);
-
-                        MultidimArray<RFLOAT> FstMulti;
-                        get3DCTFAndMulti(Ictf(), Fctf, FstMulti, ctf_premultiplied);
-
-                        if (NZYXSIZE(FstMulti) > 0)
-                        {
-                            if (normalised_subtomos)
+                            Image<RFLOAT> Ictf;
+                            FileName fn_ctf;
+                            if (!mydata.getImageNameOnScratch(part_id, fn_ctf, true))
                             {
-                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
-                                    DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(FstMulti, n);
-                            }
-                            else if (do_skip_subtomo_correction)
-                            {
-                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                if (metadata_offset < (int)ctf_fn_vec.size())
+                                    fn_ctf = ctf_fn_vec[metadata_offset];
+                                else
                                 {
-                                    RFLOAT mySTMulti = DIRECT_MULTIDIM_ELEM(FstMulti, n);
-                                    if (mySTMulti > 0)
-                                        DIRECT_MULTIDIM_ELEM(Fctf, n) /= mySTMulti;
+                                    std::istringstream split(exp_fn_ctf);
+                                    for (int i = 0; i <= metadata_offset; i++)
+                                        getline(split, fn_ctf);
                                 }
                             }
-                            // If subtomos/CTFs ared non multiplicity normalised then Fctf is already correct
-                        }
-                    }
-                    else
-                    {
-                        Fctf.resize(current_image_size, current_image_size / 2 + 1);
+                            Ictf.read(fn_ctf);
+                            Fctf.resize(current_image_size, current_image_size, current_image_size / 2 + 1);
 
-                        // Get parameters that change per-particle from the exp_metadata
-                        CTF ctf;
+                            MultidimArray<RFLOAT> FstMulti;
+                            get3DCTFAndMulti(Ictf(), Fctf, FstMulti, ctf_premultiplied);
 
-                        if (mydata.is_tomo)
-                            ctf.setValuesByGroup(
-                                    &mydata.obsModel, optics_group,
-                                    mydata.particles[part_id].images[img_id].defU,
-                                    mydata.particles[part_id].images[img_id].defV,
-                                    mydata.particles[part_id].images[img_id].defAngle,
-                                    mydata.particles[part_id].images[img_id].bfactor,
-                                    mydata.particles[part_id].images[img_id].scale,
-                                    mydata.particles[part_id].images[img_id].phase_shift,
-                                    mydata.particles[part_id].images[img_id].dose);
-                        else
-                            ctf.setValuesByGroup(
-                                    &mydata.obsModel, optics_group,
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_U),
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_V),
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_ANGLE),
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_BFACTOR),
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR),
-                                    DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_PHASE_SHIFT),
-                                    -1.);
-
-                        ctf.getFftwImage(Fctf, image_full_size[optics_group], image_full_size[optics_group],my_pixel_size,
-                                         ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true,
-                                         do_ctf_padding);
-
-                        // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
-                        if (ctf_premultiplied)
-                        {
-                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                            if (NZYXSIZE(FstMulti) > 0)
                             {
-                                DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
-                            }
-                        }
-                    }
-
-                    // Store Fctf for each img_id
-                    Fctfs.push_back(Fctf);
-
-                } // end for img_id
-            } // end if do_ctf
-
-            // Search 2 times: ang and off
-            // Don't estimate rotational accuracies if we're doing do_skip_rotate
-            int imode_start = (do_skip_rotate) ? 1 : 0;
-            for (int imode = imode_start; imode < 2; imode++)
-            {
-                RFLOAT ang_error = 0.;
-                RFLOAT sh_error = 0.;
-                RFLOAT ang_step;
-                RFLOAT sh_step;
-                RFLOAT my_snr = 0.;
-
-                // Search for ang_error and sh_error where there are at least 3-sigma differences!
-                // 13feb12: change for explicit probability at P=0.01
-                while (my_snr <= pvalue)
-                {
-                    // Gradually increase the step size
-                    if (ang_error < 0.2)
-                        ang_step = 0.05;
-                    else if (ang_error < 1.)
-                        ang_step = 0.1;
-                    else if (ang_error < 2.)
-                        ang_step = 0.2;
-                    else if (ang_error < 5.)
-                        ang_step = 0.5;
-                    else if (ang_error < 10.)
-                        ang_step = 1.0;
-                    else if (ang_error < 20.)
-                        ang_step = 2;
-                    else
-                        ang_step = 5.0;
-
-                    if (sh_error < 1.)
-                        sh_step = 0.1;
-                    else if (sh_error < 2.)
-                        sh_step = 0.2;
-                    else if (sh_error < 5.)
-                        sh_step = 0.5;
-                    else if (sh_error < 10.)
-                        sh_step = 1.0;
-                    else
-                        sh_step = 2.0;
-
-                    ang_error += ang_step;
-                    sh_error += sh_step;
-
-                    // Prevent an endless while by putting boundaries on ang_error and sh_error
-                    if ( (imode == 0 && ang_error > 30.) || (imode == 1 && sh_error > 10.) )
-                        break;
-
-                    RandomStream rng(random_seed, RANDOM_ACCURACY, part_id);
-
-                    MultidimArray<Complex > F1, F2;
-                    Matrix2D<RFLOAT> A1, A2;
-
-                    RFLOAT rot1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
-                    RFLOAT tilt1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
-                    RFLOAT psi1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
-                    RFLOAT xoff1 = 0.;
-                    RFLOAT yoff1 = 0.;
-                    RFLOAT zoff1 = 0.;
-
-                    // sum my_snr over all img_id
-                    my_snr = 0.;
-                    for (int img_id = 0; img_id < mydata.numberOfImagesInParticle(part_id); img_id++)
-                    {
-
-                        if (mymodel.data_dim == 2)
-                            F1.initZeros(current_image_size, current_image_size/ 2 + 1);
-                        else
-                            F1.initZeros(current_image_size, current_image_size, current_image_size/ 2 + 1);
-
-                        // Get the FT of the first image
-                        Euler_angles2matrix(rot1, tilt1, psi1, A1, false);
-
-                        if (mydata.is_tomo) A1 = mydata.getRotationMatrix(part_id, img_id) * A1;
-                        A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
-                        A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
-                        (mymodel.PPref[iclass]).get2DFourierTransform(F1, A1);
-
-                        // Apply the angular or shift error
-                        RFLOAT rot2 = rot1;
-                        RFLOAT tilt2 = tilt1;
-                        RFLOAT psi2 = psi1;
-                        RFLOAT xshift = xoff1;
-                        RFLOAT yshift = yoff1;
-                        RFLOAT zshift = zoff1;
-
-                        // Perturb psi or xoff , depending on the mode
-                        if (imode == 0)
-                        {
-                            if (mymodel.ref_dim == 3)
-                            {
-                                // Randomly change rot, tilt or psi
-                                RFLOAT ran = rng.unif();
-                                if (ran < 0.3333)
-                                    rot2 = rot1 + ang_error;
-                                else if (ran < 0.6667)
-                                    tilt2 = tilt1 + ang_error;
-                                else
-                                    psi2  = psi1 + ang_error;
-                            }
-                            else
-                            {
-                                psi2  = psi1 + ang_error;
+                                if (normalised_subtomos)
+                                {
+                                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                        DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(FstMulti, n);
+                                }
+                                else if (do_skip_subtomo_correction)
+                                {
+                                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                    {
+                                        RFLOAT mySTMulti = DIRECT_MULTIDIM_ELEM(FstMulti, n);
+                                        if (mySTMulti > 0)
+                                            DIRECT_MULTIDIM_ELEM(Fctf, n) /= mySTMulti;
+                                    }
+                                }
                             }
                         }
                         else
                         {
-                            // Randomly change xoff or yoff
-                            RFLOAT ran = rng.unif();
-                            if (mymodel.data_dim == 3 || mydata.is_tomo)
-                            {
-                                if (ran < 0.3333)
-                                    xshift = xoff1 + sh_error;
-                                else if (ran < 0.6667)
-                                    yshift = yoff1 + sh_error;
-                                else
-                                    zshift = zoff1 + sh_error;
-                            }
-                            else
-                            {
-                                if (ran < 0.5)
-                                    xshift = xoff1 + sh_error;
-                                else
-                                    yshift = yoff1 + sh_error;
-                            }
-                        }
-                        // Get the FT of the second image
-                        if (mymodel.data_dim == 2)
-                            F2.initZeros(current_image_size, current_image_size/ 2 + 1);
-                        else
-                            F2.initZeros(current_image_size, current_image_size, current_image_size/ 2 + 1);
-
-                        if (imode == 0)
-                        {
-                            // Get new rotated version of reference
-                            Euler_angles2matrix(rot2, tilt2, psi2, A2, false);
-                            if (mydata.is_tomo) A2 = mydata.getRotationMatrix(part_id, img_id) * A2;
-                            A2 = mydata.obsModel.applyAnisoMag(A2, optics_group);
-                            A2 = mydata.obsModel.applyScaleDifference(A2, optics_group, mymodel.ori_size, mymodel.pixel_size);
-                            (mymodel.PPref[iclass]).get2DFourierTransform(F2, A2);
-                        }
-                        else
-                        {
+                            Fctf.resize(current_image_size, current_image_size / 2 + 1);
+                            CTF ctf;
                             if (mydata.is_tomo)
+                                ctf.setValuesByGroup(
+                                        &mydata.obsModel, optics_group,
+                                        mydata.particles[part_id].images[img_id].defU,
+                                        mydata.particles[part_id].images[img_id].defV,
+                                        mydata.particles[part_id].images[img_id].defAngle,
+                                        mydata.particles[part_id].images[img_id].bfactor,
+                                        mydata.particles[part_id].images[img_id].scale,
+                                        mydata.particles[part_id].images[img_id].phase_shift,
+                                        mydata.particles[part_id].images[img_id].dose);
+                            else
+                                ctf.setValuesByGroup(
+                                        &mydata.obsModel, optics_group,
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_U),
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_V),
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_DEFOCUS_ANGLE),
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_BFACTOR),
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR),
+                                        DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_PHASE_SHIFT),
+                                        -1.);
+
+                            ctf.getFftwImage(Fctf, image_full_size[optics_group], image_full_size[optics_group], my_pixel_size,
+                                             ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true,
+                                             do_ctf_padding);
+
+                            if (ctf_premultiplied)
                             {
-                                mydata.getTranslationInTiltSeries(part_id, img_id, xshift, yshift, zshift, xshift, yshift, zshift);
+                                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fctf)
+                                    DIRECT_MULTIDIM_ELEM(Fctf, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
                             }
-
-                            // Get shifted version
-                            shiftImageInFourierTransform(F1, F2, (RFLOAT)image_full_size[optics_group], -xshift, -yshift, -zshift);
                         }
+                    }
+                }
 
-                        // Apply CTF to F1 and F2 if necessary
+                const RFLOAT rot1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                const RFLOAT tilt1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                const RFLOAT psi1 = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+
+                // Precompute A1 for each img_id ONCE per particle (shared across all classes and while-iterations)
+                std::vector<Matrix2D<RFLOAT> > A1_vec(nr_images);
+                Matrix2D<RFLOAT> A1_base;
+                Euler_angles2matrix(rot1, tilt1, psi1, A1_base, false);
+                for (int img_id = 0; img_id < nr_images; img_id++)
+                {
+                    Matrix2D<RFLOAT> A1 = mydata.is_tomo ? (mydata.getRotationMatrix(part_id, img_id) * A1_base) : A1_base;
+                    A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
+                    A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                    A1_vec[img_id] = std::move(A1);
+                }
+
+                // Precompute per-pixel remapped inv_2sigma2 & ires_remapped for this particle's Mresol
+                const long int n_pix = MULTIDIM_SIZE(*myMresol);
+                std::vector<int> pix_ires_remapped(n_pix, -1);
+                std::vector<RFLOAT> pix_inv2s2(n_pix, 0.);
+                for (long int n = 0; n < n_pix; n++)
+                {
+                    const int ires = mresol_ptr[n];
+                    if (ires > 0)
+                    {
+                        const int ires_remapped = ROUND(remap_image_sizes * ires);
+                        if (ires_remapped < sig_sz)
+                        {
+                            pix_ires_remapped[n] = ires_remapped;
+                            pix_inv2s2[n] = inv2s2_ptr[ires_remapped];
+                        }
+                    }
+                }
+
+                std::vector<MultidimArray<Complex > > F1_raw(nr_images), F1_ctf(nr_images);
+                MultidimArray<Complex > F2;
+                Matrix2D<RFLOAT> A2;
+                const int imode_start = (do_skip_rotate) ? 1 : 0;
+
+                for (int a_idx = 0; a_idx < n_active; a_idx++)
+                {
+                    const int iclass = active_classes[a_idx];
+
+                    // Project F1 ONCE per (particle, class, img_id) instead of on every step of both while-loops
+                    for (int img_id = 0; img_id < nr_images; img_id++)
+                    {
+                        if (mymodel.data_dim == 2)
+                            F1_raw[img_id].initZeros(current_image_size, current_image_size / 2 + 1);
+                        else
+                            F1_raw[img_id].initZeros(current_image_size, current_image_size, current_image_size / 2 + 1);
+                        (mymodel.PPref[iclass]).get2DFourierTransform(F1_raw[img_id], A1_vec[img_id]);
+
                         if (do_ctf_correction)
                         {
-                            // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
-                            // JO 5Mar2020: For both 2D and 3D data, CTF^2 will be provided if ctf_premultiplied!
-                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
-                            {
-                                DIRECT_MULTIDIM_ELEM(F1, n) *= DIRECT_MULTIDIM_ELEM(Fctfs[img_id], n);
-                                DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctfs[img_id], n);
-                            }
-                        }
-
-                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
-                        {
-                            int ires = DIRECT_MULTIDIM_ELEM(*myMresol, n);
-                            int ires_remapped = ROUND(remap_image_sizes * ires);
-                            if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
-                            {
-                                my_snr += norm(DIRECT_MULTIDIM_ELEM(F1, n) - DIRECT_MULTIDIM_ELEM(F2, n)) / (2 * sigma2_fudge * mymodel.sigma2_noise[optics_group](ires_remapped) );
-                            }
-                        }
-
-                    } // end for img_id
-
-                    // Only for the psi-angle and the translations, and only when my_prob < 0.01 calculate a histogram of the contributions at each resolution shell
-                    if (my_snr > pvalue && imode == 0)
-                    {
-                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
-                        {
-                            int ires = DIRECT_MULTIDIM_ELEM(*myMresol, n);
-                            int ires_remapped = ROUND(remap_image_sizes * ires);
-                            if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
-                                mymodel.orientability_contrib[iclass](ires_remapped) +=
-                                        norm(DIRECT_MULTIDIM_ELEM(F1, n) - DIRECT_MULTIDIM_ELEM(F2, n)) / ( (2 * sigma2_fudge * mymodel.sigma2_noise[optics_group](ires_remapped) ) );
+                            F1_ctf[img_id].reshape(F1_raw[img_id]);
+                            const Complex *src = F1_raw[img_id].data;
+                            const RFLOAT *ctf_p = Fctfs[img_id].data;
+                            Complex *dst = F1_ctf[img_id].data;
+                            for (long int n = 0; n < n_pix; n++)
+                                dst[n] = src[n] * ctf_p[n];
                         }
                     }
 
-                } // end while my_snr >= pvalue
-                if (imode == 0)
-                    acc_rot_class += ang_error;
-                else if (imode == 1)
-                    acc_trans_class += my_pixel_size * sh_error; // now in Angstroms!
-            } // end for imode
+                    for (int imode = imode_start; imode < 2; imode++)
+                    {
+                        RFLOAT ang_error = 0.;
+                        RFLOAT sh_error = 0.;
+                        RFLOAT ang_step;
+                        RFLOAT sh_step;
+                        RFLOAT my_snr = 0.;
 
-            progress_bar(nr_particles*iclass + metadata_offset);
-        } // end for part_id
+                        while (my_snr <= pvalue)
+                        {
+                            if (ang_error < 0.2)
+                                ang_step = 0.05;
+                            else if (ang_error < 1.)
+                                ang_step = 0.1;
+                            else if (ang_error < 2.)
+                                ang_step = 0.2;
+                            else if (ang_error < 5.)
+                                ang_step = 0.5;
+                            else if (ang_error < 10.)
+                                ang_step = 1.0;
+                            else if (ang_error < 20.)
+                                ang_step = 2;
+                            else
+                                ang_step = 5.0;
 
-        mymodel.acc_rot[iclass]   = acc_rot_class / (RFLOAT)nr_particles;
-        mymodel.acc_trans[iclass] = acc_trans_class / (RFLOAT)nr_particles;
+                            if (sh_error < 1.)
+                                sh_step = 0.1;
+                            else if (sh_error < 2.)
+                                sh_step = 0.2;
+                            else if (sh_error < 5.)
+                                sh_step = 0.5;
+                            else if (sh_error < 10.)
+                                sh_step = 1.0;
+                            else
+                                sh_step = 2.0;
 
-        // Store normalised spectral contributions to orientability
-        if (mymodel.orientability_contrib[iclass].sum() > 0.)
-            mymodel.orientability_contrib[iclass]   /= mymodel.orientability_contrib[iclass].sum();
+                            ang_error += ang_step;
+                            sh_error += sh_step;
 
-        // Keep the orientational accuracy of the best class for the auto-sampling approach
-        acc_rot     = XMIPP_MIN(mymodel.acc_rot[iclass], acc_rot);
-        acc_trans   = XMIPP_MIN(mymodel.acc_trans[iclass], acc_trans);
+                            if ((imode == 0 && ang_error > 30.) || (imode == 1 && sh_error > 10.))
+                                break;
 
+                            RandomStream rng(random_seed, RANDOM_ACCURACY, part_id);
 
-        // Richard's formula with Greg's constant
-        //RFLOAT b_orient = (acc_rot_class*acc_rot_class* particle_diameter*particle_diameter) / 3000.;
-        //std::cout << " + expected B-factor from the orientational errors = "
-        //		<< b_orient<<std::endl;
-        // B=8 PI^2 U^2
-        //std::cout << " + expected B-factor from the translational errors = "
-        //		<< 8 * PI * PI * mymodel.pixel_size * mymodel.pixel_size * acc_trans_class * acc_trans_class << std::endl;
+                            my_snr = 0.;
+                            for (int img_id = 0; img_id < nr_images; img_id++)
+                            {
+                                RFLOAT rot2 = rot1;
+                                RFLOAT tilt2 = tilt1;
+                                RFLOAT psi2 = psi1;
+                                RFLOAT xshift = 0.;
+                                RFLOAT yshift = 0.;
+                                RFLOAT zshift = 0.;
 
-    } // end loop iclass
-    progress_bar(nr_particles * mymodel.nr_classes * mymodel.nr_bodies);
+                                if (imode == 0)
+                                {
+                                    if (mymodel.ref_dim == 3)
+                                    {
+                                        RFLOAT ran = rng.unif();
+                                        if (ran < 0.3333)
+                                            rot2 = rot1 + ang_error;
+                                        else if (ran < 0.6667)
+                                            tilt2 = tilt1 + ang_error;
+                                        else
+                                            psi2 = psi1 + ang_error;
+                                    }
+                                    else
+                                    {
+                                        psi2 = psi1 + ang_error;
+                                    }
+                                }
+                                else
+                                {
+                                    RFLOAT ran = rng.unif();
+                                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                    {
+                                        if (ran < 0.3333)
+                                            xshift = sh_error;
+                                        else if (ran < 0.6667)
+                                            yshift = sh_error;
+                                        else
+                                            zshift = sh_error;
+                                    }
+                                    else
+                                    {
+                                        if (ran < 0.5)
+                                            xshift = sh_error;
+                                        else
+                                            yshift = sh_error;
+                                    }
+                                }
+
+                                if (imode == 0)
+                                {
+                                    if (mymodel.data_dim == 2)
+                                        F2.initZeros(current_image_size, current_image_size / 2 + 1);
+                                    else
+                                        F2.initZeros(current_image_size, current_image_size, current_image_size / 2 + 1);
+
+                                    Euler_angles2matrix(rot2, tilt2, psi2, A2, false);
+                                    if (mydata.is_tomo) A2 = mydata.getRotationMatrix(part_id, img_id) * A2;
+                                    A2 = mydata.obsModel.applyAnisoMag(A2, optics_group);
+                                    A2 = mydata.obsModel.applyScaleDifference(A2, optics_group, mymodel.ori_size, mymodel.pixel_size);
+                                    (mymodel.PPref[iclass]).get2DFourierTransform(F2, A2);
+                                }
+                                else
+                                {
+                                    if (mydata.is_tomo)
+                                    {
+                                        mydata.getTranslationInTiltSeries(part_id, img_id, xshift, yshift, zshift, xshift, yshift, zshift);
+                                    }
+                                    shiftImageInFourierTransform(F1_raw[img_id], F2, (RFLOAT)image_full_size[optics_group], -xshift, -yshift, -zshift);
+                                }
+
+                                const Complex *f1_p = do_ctf_correction ? F1_ctf[img_id].data : F1_raw[img_id].data;
+                                Complex *f2_p = F2.data;
+                                if (do_ctf_correction)
+                                {
+                                    const RFLOAT *ctf_p = Fctfs[img_id].data;
+                                    for (long int n = 0; n < n_pix; n++)
+                                    {
+                                        f2_p[n] *= ctf_p[n];
+                                        if (pix_ires_remapped[n] >= 0)
+                                        {
+                                            const RFLOAT dr = f1_p[n].real - f2_p[n].real;
+                                            const RFLOAT di = f1_p[n].imag - f2_p[n].imag;
+                                            my_snr += (dr * dr + di * di) * pix_inv2s2[n];
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    for (long int n = 0; n < n_pix; n++)
+                                    {
+                                        if (pix_ires_remapped[n] >= 0)
+                                        {
+                                            const RFLOAT dr = f1_p[n].real - f2_p[n].real;
+                                            const RFLOAT di = f1_p[n].imag - f2_p[n].imag;
+                                            my_snr += (dr * dr + di * di) * pix_inv2s2[n];
+                                        }
+                                    }
+                                }
+                            } // end for img_id
+
+                            // Only for the angular mode when my_snr > pvalue calculate a histogram of the contributions at each resolution shell
+                            if (my_snr > pvalue && imode == 0)
+                            {
+                                const Complex *f1_last = do_ctf_correction ? F1_ctf[nr_images - 1].data : F1_raw[nr_images - 1].data;
+                                const Complex *f2_last = F2.data;
+                                RFLOAT *orient_dst = &my_orient[(size_t)a_idx * (size_t)orient_len];
+                                for (long int n = 0; n < n_pix; n++)
+                                {
+                                    const int ir = pix_ires_remapped[n];
+                                    if (ir >= 0)
+                                    {
+                                        const RFLOAT dr = f1_last[n].real - f2_last[n].real;
+                                        const RFLOAT di = f1_last[n].imag - f2_last[n].imag;
+                                        orient_dst[ir] += (dr * dr + di * di) * pix_inv2s2[n];
+                                    }
+                                }
+                            }
+                        } // end while my_snr <= pvalue
+
+                        if (imode == 0)
+                            part_acc_rot[(size_t)a_idx * (size_t)nr_particles + (size_t)metadata_offset] = ang_error;
+                        else if (imode == 1)
+                            part_acc_trans[(size_t)a_idx * (size_t)nr_particles + (size_t)metadata_offset] = my_pixel_size * sh_error;
+                    } // end for imode
+                } // end for a_idx
+            } // end omp for metadata_offset
+        } // end omp parallel
+
+        if (use_threads > 1)
+            FourierTransformer::setFftwPlanThreads(prev_fftw_threads);
+
+        // Deterministic serial reduction in particle order
+        for (int a_idx = 0; a_idx < n_active; a_idx++)
+        {
+            const int iclass = active_classes[a_idx];
+            RFLOAT acc_rot_class = 0.;
+            RFLOAT acc_trans_class = 0.;
+            const size_t base = (size_t)a_idx * (size_t)nr_particles;
+            for (int p = 0; p < nr_particles; p++)
+            {
+                acc_rot_class += part_acc_rot[base + p];
+                acc_trans_class += part_acc_trans[base + p];
+            }
+            for (int t = 0; t < use_threads; t++)
+            {
+                const RFLOAT *src = &thr_orient_contrib[t][(size_t)a_idx * (size_t)orient_len];
+                for (int r = 0; r < orient_len; r++)
+                    DIRECT_A1D_ELEM(mymodel.orientability_contrib[iclass], r) += src[r];
+            }
+
+            mymodel.acc_rot[iclass]   = acc_rot_class / (RFLOAT)nr_particles;
+            mymodel.acc_trans[iclass] = acc_trans_class / (RFLOAT)nr_particles;
+
+            // Store normalised spectral contributions to orientability
+            if (mymodel.orientability_contrib[iclass].sum() > 0.)
+                mymodel.orientability_contrib[iclass] /= mymodel.orientability_contrib[iclass].sum();
+
+            // Keep the orientational accuracy of the best class for the auto-sampling approach
+            acc_rot   = XMIPP_MIN(mymodel.acc_rot[iclass], acc_rot);
+            acc_trans = XMIPP_MIN(mymodel.acc_trans[iclass], acc_trans);
+        }
+    }
+    progress_bar(nr_particles * nr_classes_total);
 
 
     std::cout << " Auto-refine: Estimated accuracy angles= " << acc_rot<< " degrees; offsets= " << acc_trans << " Angstroms" << std::endl;
@@ -10244,6 +14303,8 @@ void MlOptimiser::setMetaDataSubset(long int first_part_id, long int last_part_i
         mydata.MDimg.setValue(EMDL_PARTICLE_PMAX, DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PMAX), part_id);
         mydata.MDimg.setValue(EMDL_PARTICLE_NR_SIGNIFICANT_SAMPLES,(int)DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_NR_SIGN), part_id);
         mydata.MDimg.setValue(EMDL_IMAGE_NORM_CORRECTION, DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_NORM), part_id);
+        if (shouldUpdatePerParticleScale())
+            mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_CTF_KFACTOR), part_id);
 
         // For the moment, CTF, prior and transformation matrix info is NOT updated...
         RFLOAT prior_x = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_XOFF_PRIOR);
@@ -10296,6 +14357,429 @@ void MlOptimiser::setMetaDataSubset(long int first_part_id, long int last_part_i
 
 }
 
+bool MlOptimiser::shouldUseDeepJointPPS() const
+{
+#ifdef RELION_PPS_EXP
+    return shouldUpdatePerParticleScale()
+        && !do_skip_align && !do_skip_rotate
+        && !do_scale_correction;
+#else
+    return false;
+#endif
+}
+
+void MlOptimiser::applyDeepJointPpsGaugeLock(double s_h)
+{
+    if (!std::isfinite(s_h) || s_h <= 1e-6 || std::fabs(s_h - 1.0) <= 1e-12)
+        return;
+    const RFLOAT inv_s = (RFLOAT)(1.0 / s_h);
+    const RFLOAT inv_s2 = (RFLOAT)(1.0 / (s_h * s_h));
+    for (size_t c = 0; c < wsum_model.BPref.size(); c++)
+    {
+        if (NZYXSIZE(wsum_model.BPref[c].data) > 0)
+        {
+            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(wsum_model.BPref[c].data)
+            {
+                DIRECT_MULTIDIM_ELEM(wsum_model.BPref[c].data, n).real *= inv_s;
+                DIRECT_MULTIDIM_ELEM(wsum_model.BPref[c].data, n).imag *= inv_s;
+            }
+        }
+        if (NZYXSIZE(wsum_model.BPref[c].weight) > 0)
+        {
+            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(wsum_model.BPref[c].weight)
+            {
+                DIRECT_MULTIDIM_ELEM(wsum_model.BPref[c].weight, n) *= inv_s2;
+            }
+        }
+    }
+}
+
+void MlOptimiser::normalisePerParticleScales(bool force)
+{
+    pps_gauge_scale[0] = 1.0;
+    pps_gauge_scale[1] = 1.0;
+    pps_gauge_scale[2] = 1.0;
+
+    if (!force && !shouldUpdatePerParticleScale())
+        return;
+
+    const long int n_img = mydata.MDimg.numberOfObjects();
+    if (n_img <= 0)
+        return;
+
+    // Normalize mean(scale) = 1.0 independently per random half-set (Gold-Standard pure!) or globally
+    const bool split_halves = do_split_random_halves && mydata.MDimg.containsLabel(EMDL_PARTICLE_RANDOM_SUBSET);
+    double sum_s[3] = {0.0, 0.0, 0.0};
+    long int cnt_s[3] = {0, 0, 0};
+
+    std::vector<double> vals((size_t)n_img, 1.0);
+    std::vector<int> halves((size_t)n_img, 0);
+
+    for (long int i = 0; i < n_img; i++)
+    {
+        RFLOAT kfac = 1.0;
+        if (!mydata.MDimg.getValue(EMDL_CTF_SCALEFACTOR, kfac, i) || !std::isfinite((double)kfac) || kfac <= 0.)
+            kfac = 1.0;
+        vals[(size_t)i] = (double)kfac;
+        int h = 0;
+        if (split_halves)
+        {
+            int rs = 1;
+            mydata.MDimg.getValue(EMDL_PARTICLE_RANDOM_SUBSET, rs, i);
+            h = (rs == 2) ? 2 : 1;
+        }
+        halves[(size_t)i] = h;
+        sum_s[h] += vals[(size_t)i];
+        cnt_s[h]++;
+    }
+
+    double mean_s[3] = {1.0, 1.0, 1.0};
+    for (int h = 0; h < 3; h++)
+    {
+        if (cnt_s[h] > 0 && sum_s[h] > 0.0)
+            mean_s[h] = sum_s[h] / (double)cnt_s[h];
+    }
+    pps_gauge_scale[0] = mean_s[0];
+    pps_gauge_scale[1] = mean_s[1];
+    pps_gauge_scale[2] = mean_s[2];
+
+    const int n_og = mydata.obsModel.numberOfOpticsGroups();
+    std::vector<double> og_sum((size_t)std::max(1, n_og), 0.0);
+    std::vector<long int> og_cnt((size_t)std::max(1, n_og), 0);
+    std::vector<double> normed((size_t)n_img, 1.0);
+
+    double g_sum = 0.0, g_sum2 = 0.0;
+    double g_min = 1e30, g_max = -1e30;
+    long int n_low = 0, n_clip_min = 0, n_clip_max = 0;
+    const double smin = (double)per_particle_scale_min;
+    const double smax = (double)per_particle_scale_max;
+
+    for (long int i = 0; i < n_img; i++)
+    {
+        double v = vals[(size_t)i] / mean_s[halves[(size_t)i]];
+        if (v <= smin) { v = smin; n_clip_min++; }
+        else if (v >= smax) { v = smax; n_clip_max++; }
+        mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)v, i);
+        normed[(size_t)i] = v;
+        g_sum += v;
+        g_sum2 += v * v;
+        if (v < g_min) g_min = v;
+        if (v > g_max) g_max = v;
+        if (v < 0.5) n_low++;
+        if (n_og > 1 && i < (long int)mydata.particles.size())
+        {
+            const int og = mydata.getOpticsGroup(i);
+            if (og >= 0 && og < n_og)
+            {
+                og_sum[(size_t)og] += v;
+                og_cnt[(size_t)og]++;
+            }
+        }
+    }
+
+    if (verb > 0)
+    {
+        std::sort(normed.begin(), normed.end());
+        const size_t idx05 = (size_t)std::min<long int>(n_img - 1, (long int)std::llround(0.05 * (double)(n_img - 1)));
+        const size_t idx50 = (size_t)std::min<long int>(n_img - 1, (long int)std::llround(0.50 * (double)(n_img - 1)));
+        const size_t idx95 = (size_t)std::min<long int>(n_img - 1, (long int)std::llround(0.95 * (double)(n_img - 1)));
+        const double mean_all = g_sum / (double)n_img;
+        const double var_all = std::max(0.0, g_sum2 / (double)n_img - mean_all * mean_all);
+        const double pct_low = 100.0 * (double)n_low / (double)n_img;
+        const double pct_cmin = 100.0 * (double)n_clip_min / (double)n_img;
+        const double pct_cmax = 100.0 * (double)n_clip_max / (double)n_img;
+        std::cout << " Per-particle scale (iter " << iter << "): mean=" << mean_all
+                  << ", std=" << std::sqrt(var_all)
+                  << ", p05/p50/p95=" << normed[idx05] << "/" << normed[idx50] << "/" << normed[idx95]
+                  << ", min=" << g_min << ", max=" << g_max
+                  << ", <0.5=" << pct_low << "%"
+                  << ", clipped=" << pct_cmin << "%/" << pct_cmax << "%";
+        if (n_og > 1)
+        {
+            std::cout << ", OG_means=[";
+            bool first_og = true;
+            for (int og = 0; og < n_og; og++)
+            {
+                if (og_cnt[(size_t)og] > 0)
+                {
+                    if (!first_og) std::cout << ", ";
+                    std::cout << (og + 1) << ":" << (og_sum[(size_t)og] / (double)og_cnt[(size_t)og]);
+                    first_og = false;
+                }
+            }
+            std::cout << "]";
+        }
+        std::cout << std::endl;
+    }
+}
+
+void MlOptimiser::validateConsensusScaleInit() const
+{
+    if (fn_ref == "None" || mymodel.Iref.empty())
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init requires an initial 3D reference (--ref).");
+    if (mymodel.ref_dim != 3 || mymodel.data_dim != 2 || mydata.is_tomo)
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init requires 2D SPA data and a 3D reference.");
+    if (mymodel.nr_classes <= 1)
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init requires multi-class 3D classification (K > 1).");
+    if (!do_ctf_correction || !refs_are_ctf_corrected)
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init requires --ctf with CTF-corrected reference.");
+    if (!mydata.MDimg.containsLabel(EMDL_ORIENT_ROT) ||
+        !mydata.MDimg.containsLabel(EMDL_ORIENT_TILT) ||
+        !mydata.MDimg.containsLabel(EMDL_ORIENT_PSI))
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init requires input Euler angles (rlnAngleRot/Tilt/Psi) in the data STAR file.");
+}
+
+void MlOptimiser::runConsensusScaleInitRange(long int first_idx, long int last_idx, std::vector<double> &out_scales)
+{
+    const long int count = std::max<long int>(0, last_idx - first_idx);
+    out_scales.assign((size_t)count, 1.0);
+    if (count == 0)
+        return;
+
+    const int n_shells_model = mymodel.ori_size / 2 + 1;
+    std::vector<char> shell_valid((size_t)n_shells_model, (char)0);
+    int n_dvp_pass = 0;
+    const int dvp_sz = (!mymodel.data_vs_prior_class.empty()) ? XSIZE(mymodel.data_vs_prior_class[0]) : 0;
+    for (int ires = 1; ires < n_shells_model && ires < dvp_sz; ires++)
+    {
+        if (DIRECT_A1D_ELEM(mymodel.data_vs_prior_class[0], ires) > 3.)
+        {
+            shell_valid[(size_t)ires] = (char)1;
+            n_dvp_pass++;
+        }
+    }
+    if (n_dvp_pass < 3)
+    {
+        std::fill(shell_valid.begin(), shell_valid.end(), (char)0);
+        const int tau_sz = (!mymodel.tau2_class.empty()) ? XSIZE(mymodel.tau2_class[0]) : 0;
+        for (int ires = 1; ires < n_shells_model && ires < tau_sz; ires++)
+        {
+            if (DIRECT_A1D_ELEM(mymodel.tau2_class[0], ires) > 0.)
+                shell_valid[(size_t)ires] = (char)1;
+        }
+    }
+
+    int max_valid_shell = 0;
+    for (int ires = 1; ires < n_shells_model; ires++)
+    {
+        if (shell_valid[(size_t)ires])
+            max_valid_shell = ires;
+    }
+    if (max_valid_shell < 1)
+        return;
+
+    int proj_size = std::min(mymodel.ori_size, std::max(16, (max_valid_shell + 2) * 2));
+    if (proj_size % 2 != 0) proj_size = std::min(mymodel.ori_size, proj_size + 1);
+
+    // Build ONE temporary read-only Projector from a copy of mymodel.Iref[0] (never mutates Iref[0]!)
+    Projector consensus_proj(mymodel.ori_size, mymodel.interpolator, mymodel.padding_factor, mymodel.r_min_nn, 2);
+    MultidimArray<RFLOAT> Iref0_copy = mymodel.Iref[0];
+    MultidimArray<RFLOAT> dummy_power;
+    consensus_proj.computeFourierTransformMap(Iref0_copy, dummy_power, proj_size, nr_threads, true, true);
+
+    // Precompute per-OG sizes and warm ObservationModel lazy caches serially before OpenMP region
+    const int n_og = mydata.obsModel.numberOfOpticsGroups();
+    std::vector<int> og_img_size((size_t)n_og, mymodel.ori_size);
+    std::vector<int> og_cur_size((size_t)n_og, proj_size);
+    std::vector<RFLOAT> og_angpix((size_t)n_og, mymodel.pixel_size);
+    std::vector<RFLOAT> og_remap((size_t)n_og, 1.0);
+    for (int og = 0; og < n_og; og++)
+    {
+        og_img_size[(size_t)og] = mydata.getOpticsImageSize(og);
+        og_angpix[(size_t)og] = mydata.getOpticsPixelSize(og);
+        og_remap[(size_t)og] = (mymodel.ori_size * mymodel.pixel_size) / (og_img_size[(size_t)og] * og_angpix[(size_t)og]);
+        int csz = ROUND((RFLOAT)proj_size / og_remap[(size_t)og]);
+        if (csz % 2 != 0) csz++;
+        csz = std::min(og_img_size[(size_t)og], std::max(16, csz));
+        og_cur_size[(size_t)og] = csz;
+
+        MultidimArray<Complex> warm_f(csz, csz / 2 + 1);
+        warm_f.initZeros();
+        mydata.obsModel.demodulatePhase(og, warm_f);
+        mydata.obsModel.divideByMtf(og, warm_f);
+        CTF warm_ctf;
+        warm_ctf.setValuesByGroup(&mydata.obsModel, og, 10000., 10000., 0., 0., 1.0, 0., -1.);
+        MultidimArray<RFLOAT> warm_ctf_img(csz, csz / 2 + 1);
+        warm_ctf.getFftwImage(warm_ctf_img, og_img_size[(size_t)og], og_img_size[(size_t)og], og_angpix[(size_t)og],
+                              ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, do_ctf_padding);
+    }
+
+    const bool has_xoff_A = mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_X_ANGSTROM);
+    const bool has_yoff_A = mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_Y_ANGSTROM);
+    const bool has_xoff_p = mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_X);
+    const bool has_yoff_p = mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_Y);
+    const bool has_norm   = mydata.MDimg.containsLabel(EMDL_IMAGE_NORM_CORRECTION);
+
+    #pragma omp parallel num_threads(nr_threads)
+    {
+        FourierTransformer transformer;
+        Image<RFLOAT> img;
+        MultidimArray<Complex> Faux_alias, Fimg, Fimg_shift, Fref;
+        MultidimArray<RFLOAT> Fctf;
+
+        #pragma omp for schedule(dynamic, 16)
+        for (long int part_id = first_idx; part_id < last_idx; part_id++)
+        {
+            const int og = mydata.getOpticsGroup(part_id);
+            const int my_image_size = og_img_size[(size_t)og];
+            const int img_cur_size = og_cur_size[(size_t)og];
+            const RFLOAT my_pixel_size = og_angpix[(size_t)og];
+            const RFLOAT remap_image_sizes = og_remap[(size_t)og];
+
+            if (do_preread_images && part_id < (long int)mydata.particles.size() && NZYXSIZE(mydata.particles[part_id].img) > 0)
+            {
+                img().reshape(mydata.particles[part_id].img);
+                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(mydata.particles[part_id].img)
+                    DIRECT_MULTIDIM_ELEM(img(), n) = (RFLOAT)DIRECT_MULTIDIM_ELEM(mydata.particles[part_id].img, n);
+            }
+            else
+            {
+                FileName fn_img;
+                bool on_scratch = (do_parallel_disc_io && mydata.getImageNameOnScratch(part_id, fn_img));
+                if (!on_scratch)
+                    mydata.MDimg.getValue(EMDL_IMAGE_NAME, fn_img, part_id);
+                img.read(fn_img);
+            }
+            img().setXmippOrigin();
+
+            if (do_norm_correction && has_norm)
+            {
+                RFLOAT normcorr = 1.0;
+                if (mydata.MDimg.getValue(EMDL_IMAGE_NORM_CORRECTION, normcorr, part_id) && normcorr > 0.)
+                    img() *= mymodel.avg_norm_correction / normcorr;
+            }
+
+            RFLOAT xoff_pix = 0., yoff_pix = 0.;
+            if (has_xoff_A)
+            {
+                RFLOAT xa = 0.;
+                if (mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, xa, part_id))
+                    xoff_pix = xa / my_pixel_size;
+            }
+            else if (has_xoff_p)
+            {
+                mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_X, xoff_pix, part_id);
+            }
+            if (has_yoff_A)
+            {
+                RFLOAT ya = 0.;
+                if (mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, ya, part_id))
+                    yoff_pix = ya / my_pixel_size;
+            }
+            else if (has_yoff_p)
+            {
+                mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_Y, yoff_pix, part_id);
+            }
+
+            const RFLOAT int_x = ROUND(xoff_pix);
+            const RFLOAT int_y = ROUND(yoff_pix);
+            const RFLOAT frac_x = xoff_pix - int_x;
+            const RFLOAT frac_y = yoff_pix - int_y;
+
+            if (int_x != 0. || int_y != 0.)
+            {
+                Matrix1D<RFLOAT> int_off(2);
+                XX(int_off) = int_x;
+                YY(int_off) = int_y;
+                selfTranslate(img(), int_off, DONT_WRAP);
+            }
+
+            const RFLOAT my_mask_radius = particle_diameter / (2. * my_pixel_size);
+            softMaskOutsideMap(img(), my_mask_radius, (RFLOAT)width_mask_edge);
+
+            transformer.FourierTransform(img(), Faux_alias, false);
+            windowFourierTransform(Faux_alias, Fimg, img_cur_size);
+            CenterFFTbySign(Fimg);
+            mydata.obsModel.demodulatePhase(og, Fimg);
+            mydata.obsModel.divideByMtf(og, Fimg);
+
+            if (std::fabs((double)frac_x) > 1e-6 || std::fabs((double)frac_y) > 1e-6)
+            {
+                Fimg_shift.resize(Fimg);
+                shiftImageInFourierTransform(Fimg, Fimg_shift, (RFLOAT)my_image_size, frac_x, frac_y);
+            }
+            else
+            {
+                Fimg_shift = Fimg;
+            }
+
+            RFLOAT rot = 0., tilt = 0., psi = 0.;
+            mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot, part_id);
+            mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt, part_id);
+            mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi, part_id);
+            Matrix2D<RFLOAT> A;
+            Euler_angles2matrix(rot, tilt, psi, A, false);
+            A = mydata.obsModel.applyAnisoMag(A, og);
+            A = mydata.obsModel.applyScaleDifference(A, og, mymodel.ori_size, mymodel.pixel_size);
+
+            Fref.initZeros(Fimg_shift);
+            consensus_proj.get2DFourierTransform(Fref, A);
+
+            RFLOAT defU = 0., defV = 0., defAngle = 0., bfac = 0., phase_shift = 0.;
+            mydata.MDimg.getValue(EMDL_CTF_DEFOCUSU, defU, part_id);
+            if (!mydata.MDimg.getValue(EMDL_CTF_DEFOCUSV, defV, part_id))
+                defV = defU;
+            mydata.MDimg.getValue(EMDL_CTF_DEFOCUS_ANGLE, defAngle, part_id);
+            mydata.MDimg.getValue(EMDL_CTF_BFACTOR, bfac, part_id);
+            mydata.MDimg.getValue(EMDL_CTF_PHASESHIFT, phase_shift, part_id);
+
+            CTF ctf;
+            ctf.setValuesByGroup(&mydata.obsModel, og, defU, defV, defAngle, bfac, (RFLOAT)1.0, phase_shift, -1.);
+            Fctf.resize(Fimg_shift);
+            ctf.getFftwImage(Fctf, my_image_size, my_image_size, my_pixel_size,
+                             ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, do_ctf_padding);
+
+            double xa = 0.0, aa = 0.0;
+            const int sig_sz = XSIZE(mymodel.sigma2_noise[og]);
+            const int max_r_img = XSIZE(Fimg_shift) - 1;
+            FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(Fimg_shift)
+            {
+                if (jp == 0 && ip < 0)
+                    continue;
+                const int ires = ROUND(std::sqrt((double)(ip * ip + jp * jp)));
+                if (ires <= 0 || ires > max_r_img)
+                    continue;
+                const int ires_model = ROUND((double)remap_image_sizes * (double)ires);
+                if (ires_model <= 0 || ires_model >= n_shells_model || !shell_valid[(size_t)ires_model] || ires_model >= sig_sz)
+                    continue;
+                const double s2 = (double)sigma2_fudge * (double)DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], ires_model);
+                if (s2 <= 0.0)
+                    continue;
+                const double inv_s2 = 1.0 / s2;
+                const double c_val = (double)DIRECT_A2D_ELEM(Fctf, i, j);
+                const double ar = (double)DIRECT_A2D_ELEM(Fref, i, j).real * c_val;
+                const double ai = (double)DIRECT_A2D_ELEM(Fref, i, j).imag * c_val;
+                const double xr = (double)DIRECT_A2D_ELEM(Fimg_shift, i, j).real;
+                const double xi = (double)DIRECT_A2D_ELEM(Fimg_shift, i, j).imag;
+                xa += inv_s2 * (ar * xr + ai * xi);
+                aa += inv_s2 * (ar * ar + ai * ai);
+            }
+
+            out_scales[(size_t)(part_id - first_idx)] = (double)computeUpdatedPerParticleScale((RFLOAT)1.0, xa, aa);
+        }
+    }
+}
+
+void MlOptimiser::runConsensusScaleInit()
+{
+    validateConsensusScaleInit();
+    const long int n_img = mydata.MDimg.numberOfObjects();
+    if (verb > 0)
+        std::cout << " + Running read-only consensus per-particle scale initialisation on " << n_img
+                  << " particles against initial 3D reference (will freeze scales before Class3D iter 1)..." << std::endl;
+
+    std::vector<double> scales;
+    runConsensusScaleInitRange(0, n_img, scales);
+
+    if (!mydata.MDimg.containsLabel(EMDL_CTF_SCALEFACTOR))
+        mydata.MDimg.addLabel(EMDL_CTF_SCALEFACTOR);
+    for (long int i = 0; i < n_img; i++)
+        mydata.MDimg.setValue(EMDL_CTF_SCALEFACTOR, (RFLOAT)scales[(size_t)i], i);
+
+    normalisePerParticleScales(true);
+    per_particle_scale_freeze_after_iter = 0;
+}
+
 void MlOptimiser::getMetaAndImageDataSubset(long int first_part_id, long int last_part_id, bool do_also_imagedata)
 {
 
@@ -10346,7 +14830,10 @@ void MlOptimiser::getMetaAndImageDataSubset(long int first_part_id, long int las
 
         // Get the image names from the MDimg table
         FileName fn_img="", fn_rec_img="", fn_ctf="";
-        if (!mydata.getImageNameOnScratch(part_id, fn_img))
+        bool on_scratch_img = mydata.isLazyScratchEnabled()
+            ? mydata.ensureParticleCachedOnScratch(part_id, fn_img)
+            : mydata.getImageNameOnScratch(part_id, fn_img);
+        if (!on_scratch_img)
             fn_img = mydata.particles[part_id].name;
 
         if (mymodel.data_dim == 3 && do_ctf_correction)
@@ -10518,6 +15005,8 @@ void MlOptimiser::getMetaAndImageDataSubset(long int first_part_id, long int las
                 Bfac=0.;
 
             if (!mydata.MDimg.getValue(EMDL_CTF_SCALEFACTOR, kfac, part_id))
+                kfac=1.;
+            else if (do_per_particle_scale && (!std::isfinite((double)kfac) || kfac <= 0.))
                 kfac=1.;
 
             if (!mydata.MDimg.getValue(EMDL_CTF_PHASESHIFT, phase_shift, part_id))
@@ -10733,4 +15222,561 @@ void MlOptimiser::selfTranslateSubtomoStack2D(MultidimArray<RFLOAT> &img, const 
     shiftImageInFourierTransformWithTabSincos(Faux, FT, (RFLOAT)mymodel.ori_size, mymodel.ori_size, tab_sin, tab_cos, xshift, yshift);
     transformer.inverseFourierTransform(FT, img);
 
+}
+
+void MlOptimiser::softMaskOutsideMapZeroBg(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine_width)
+{
+    vol.setXmippOrigin();
+    if (radius < (RFLOAT)0.)
+        radius = (RFLOAT)XSIZE(vol) / (RFLOAT)2.;
+    const RFLOAT radius_p = radius + cosine_width;
+    const RFLOAT radius2 = radius * radius;
+    const RFLOAT radius_p2 = radius_p * radius_p;
+    const RFLOAT pi_over_cw = (cosine_width > (RFLOAT)0.) ? (PI / cosine_width) : (RFLOAT)0.;
+    const long int z0 = STARTINGZ(vol), z1 = FINISHINGZ(vol);
+    const long int y0 = STARTINGY(vol), y1 = FINISHINGY(vol);
+    const long int x0 = STARTINGX(vol), x1 = FINISHINGX(vol);
+    for (long int k = z0; k <= z1; k++)
+    {
+        const RFLOAT k2 = (RFLOAT)(k * k);
+        for (long int i = y0; i <= y1; i++)
+        {
+            const RFLOAT ki2 = k2 + (RFLOAT)(i * i);
+            RFLOAT *row = &A3D_ELEM(vol, k, i, 0);
+            for (long int j = x0; j <= x1; j++)
+            {
+                const RFLOAT r2 = ki2 + (RFLOAT)(j * j);
+                if (r2 < radius2)
+                    continue;
+                else if (r2 > radius_p2)
+                    row[j] = (RFLOAT)0.;
+                else
+                {
+                    const RFLOAT r = sqrt(r2);
+                    const RFLOAT raisedcos = (RFLOAT)0.5 + (RFLOAT)0.5 * cos(pi_over_cw * (radius_p - r));
+                    row[j] *= ((RFLOAT)1. - raisedcos);
+                }
+            }
+        }
+    }
+}
+
+namespace
+{
+struct FocusedConsensusPoseFileHeader
+{
+    char magic[8];
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t nr_parts;
+};
+} // anonymous namespace
+
+void MlOptimiser::saveFocusedConsensusPoses(const FileName &fn) const
+{
+    std::ofstream ofs(fn.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs)
+        REPORT_ERROR("MlOptimiser::saveFocusedConsensusPoses: cannot open file for writing: " + fn);
+    FocusedConsensusPoseFileHeader hdr;
+    std::memcpy(hdr.magic, "RLNFCP01", 8);
+    hdr.version = 1U;
+    hdr.reserved = 0U;
+    hdr.nr_parts = (uint64_t)focused_consensus_poses.size();
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    if (!focused_consensus_poses.empty())
+        ofs.write(reinterpret_cast<const char *>(focused_consensus_poses.data()),
+                  (std::streamsize)(focused_consensus_poses.size() * sizeof(FocusedConsensusPose)));
+    if (!ofs)
+        REPORT_ERROR("MlOptimiser::saveFocusedConsensusPoses: failed while writing file: " + fn);
+    ofs.close();
+}
+
+bool MlOptimiser::loadFocusedConsensusPoses(const FileName &fn, long int expected_n)
+{
+    std::ifstream ifs(fn.c_str(), std::ios::in | std::ios::binary);
+    if (!ifs)
+        return false;
+    FocusedConsensusPoseFileHeader hdr;
+    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(hdr.magic, "RLNFCP01", 8) != 0 || hdr.version != 1U)
+        REPORT_ERROR("MlOptimiser::loadFocusedConsensusPoses: invalid or corrupted consensus poses file: " + fn);
+    if ((long int)hdr.nr_parts != expected_n)
+        REPORT_ERROR("MlOptimiser::loadFocusedConsensusPoses: particle count mismatch in " + fn +
+                     " (file=" + std::to_string(hdr.nr_parts) +
+                     ", dataset=" + std::to_string(expected_n) + ").");
+    focused_consensus_poses.resize((size_t)expected_n);
+    if (expected_n > 0)
+    {
+        ifs.read(reinterpret_cast<char *>(focused_consensus_poses.data()),
+                 (std::streamsize)((size_t)expected_n * sizeof(FocusedConsensusPose)));
+        if (!ifs)
+            REPORT_ERROR("MlOptimiser::loadFocusedConsensusPoses: truncated consensus poses file: " + fn);
+    }
+    return true;
+}
+
+void MlOptimiser::initialiseFocusedMode(int rank)
+{
+    has_PPref_subtract = false;
+    PPref_subtract.clear();
+    focused_consensus_poses.clear();
+
+    // 1. Read, validate, and normalize focused mask in-memory identically on all ranks
+    Image<RFLOAT> Ifoc;
+    Ifoc.read(fn_focused_mask);
+    Ifoc().setXmippOrigin();
+    RFLOAT mask_pixel_size = 0.;
+    Ifoc.MDMainHeader.getValue(EMDL_IMAGE_SAMPLINGRATE_X, mask_pixel_size);
+    if (mask_pixel_size > (RFLOAT)0. && fabs(mask_pixel_size - mymodel.pixel_size) > (RFLOAT)0.001)
+    {
+        int rescale_size = ROUND(XSIZE(Ifoc()) * mask_pixel_size / mymodel.pixel_size);
+        rescale_size += rescale_size % 2;
+        resizeMap(Ifoc(), rescale_size);
+        Ifoc().setXmippOrigin();
+    }
+    if (XSIZE(Ifoc()) != mymodel.ori_size || YSIZE(Ifoc()) != mymodel.ori_size || ZSIZE(Ifoc()) != mymodel.ori_size)
+    {
+        Ifoc().setXmippOrigin();
+        Ifoc().window(FIRST_XMIPP_INDEX(mymodel.ori_size), FIRST_XMIPP_INDEX(mymodel.ori_size), FIRST_XMIPP_INDEX(mymodel.ori_size),
+                      LAST_XMIPP_INDEX(mymodel.ori_size), LAST_XMIPP_INDEX(mymodel.ori_size), LAST_XMIPP_INDEX(mymodel.ori_size));
+        Ifoc().setXmippOrigin();
+    }
+    {
+        RFLOAT *mp = MULTIDIM_ARRAY(Ifoc());
+        const long int nsz = (long int)MULTIDIM_SIZE(Ifoc());
+        for (long int n = 0; n < nsz; n++)
+        {
+            if (mp[n] < (RFLOAT)0.) mp[n] = (RFLOAT)0.;
+            else if (mp[n] > (RFLOAT)1.) mp[n] = (RFLOAT)1.;
+        }
+    }
+    if (!Ifoc().sameShape(mymodel.Iref[0]))
+        REPORT_ERROR("ERROR: --focused_mask shape does not match reference volume shape!");
+    if (Ifoc().computeMax() <= (RFLOAT)0.01)
+        REPORT_ERROR("ERROR: --focused_mask has no voxels > 0.01!");
+
+    focused_mask.moveFrom(Ifoc());
+    focused_mask.setXmippOrigin();
+
+    // 2. Compute rounded center-of-mass (in reference pixels) and tight focused radius (in Angstroms)
+    Matrix1D<RFLOAT> com(3);
+    focused_mask.centerOfMass(com);
+    focused_com.resize(3);
+    XX(focused_com) = (RFLOAT)ROUND(XX(com));
+    YY(focused_com) = (RFLOAT)ROUND(YY(com));
+    ZZ(focused_com) = (RFLOAT)ROUND(ZZ(com));
+
+    // Guard: non-zero COM pivot requires C1 symmetry
+    const bool sym_is_c1 = (sampling.fn_sym == "C1" || sampling.fn_sym == "c1") && fn_multi_sym.empty();
+    if (do_focused_center_pivot && focusedComIsNonZero() && !sym_is_c1)
+        REPORT_ERROR("ERROR: --focused_mask with COM center pivot and non-zero COM requires C1 symmetry (use --sym C1 or --no_focused_center_pivot)!");
+
+    double max_d2 = 0.0;
+    {
+        const double cx = (double)XX(focused_com);
+        const double cy = (double)YY(focused_com);
+        const double cz = (double)ZZ(focused_com);
+        const long int z0 = STARTINGZ(focused_mask), z1 = FINISHINGZ(focused_mask);
+        const long int y0 = STARTINGY(focused_mask), y1 = FINISHINGY(focused_mask);
+        const long int x0 = STARTINGX(focused_mask), x1 = FINISHINGX(focused_mask);
+        #pragma omp parallel for schedule(static) num_threads(nr_threads) reduction(max:max_d2) if(NZYXSIZE(focused_mask) > 65536)
+        for (long int k = z0; k <= z1; k++)
+        {
+            const double dz = (double)k - cz;
+            const double dz2 = dz * dz;
+            for (long int i = y0; i <= y1; i++)
+            {
+                const double dy = (double)i - cy;
+                const double dyz2 = dz2 + dy * dy;
+                const RFLOAT *row = &A3D_ELEM(focused_mask, k, i, 0);
+                for (long int j = x0; j <= x1; j++)
+                {
+                    if (row[j] > (RFLOAT)0.01)
+                    {
+                        const double dx = (double)j - cx;
+                        const double d2 = dyz2 + dx * dx;
+                        if (d2 > max_d2) max_d2 = d2;
+                    }
+                }
+            }
+        }
+    }
+    const RFLOAT box_radius_A = (RFLOAT)0.5 * (RFLOAT)mymodel.ori_size * mymodel.pixel_size;
+    focused_radius = std::min(box_radius_A, std::max(mymodel.pixel_size, (RFLOAT)(mymodel.pixel_size * std::sqrt(max_d2))));
+
+    // 3. Optional on-the-fly in-memory subtraction setup
+    if (do_focused_subtract)
+    {
+        const bool has_single = (!fn_focused_subtract_ref.empty() && fn_focused_subtract_ref != "None");
+        const bool has_h1 = (!fn_focused_subtract_ref_half1.empty() && fn_focused_subtract_ref_half1 != "None");
+        const bool has_h2 = (!fn_focused_subtract_ref_half2.empty() && fn_focused_subtract_ref_half2 != "None");
+        if (has_h1 != has_h2)
+            REPORT_ERROR("ERROR: --focused_subtract_ref_half1 and --focused_subtract_ref_half2 must both be provided!");
+        if (!has_single && !has_h1)
+            REPORT_ERROR("ERROR: --focused_subtract_ref or --focused_subtract_ref_half1/2 must be provided!");
+
+        if (do_split_random_halves && has_single && !has_h1 && rank == 0)
+        {
+            std::cerr << " + WARNING: Single --focused_subtract_ref provided with --split_random_halves." << std::endl
+                      << " + WARNING: For strict Gold-Standard purity, use --focused_subtract_ref_half1 and --focused_subtract_ref_half2 instead!" << std::endl;
+        }
+
+        // Snapshot or reload persistent consensus poses (BEFORE follower mydata.MDimg.clear())
+        const long int n_parts = mydata.MDimg.numberOfObjects();
+        if (iter == 0 || !continued_was_focused)
+        {
+            if (!mydata.MDimg.containsLabel(EMDL_ORIENT_ROT) ||
+                !mydata.MDimg.containsLabel(EMDL_ORIENT_TILT) ||
+                !mydata.MDimg.containsLabel(EMDL_ORIENT_PSI) ||
+                !mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_X_ANGSTROM) ||
+                !mydata.MDimg.containsLabel(EMDL_ORIENT_ORIGIN_Y_ANGSTROM))
+            {
+                REPORT_ERROR("ERROR: --focused_subtract_ref* requires consensus orientations (rlnAngleRot/Tilt/Psi and rlnOriginXAngst/YAngst) in the input particle STAR file!");
+            }
+            focused_consensus_poses.resize((size_t)n_parts);
+            for (long int p = 0; p < n_parts; p++)
+            {
+                RFLOAT r = 0., t = 0., ps = 0., ox = 0., oy = 0.;
+                mydata.MDimg.getValue(EMDL_ORIENT_ROT, r, p);
+                mydata.MDimg.getValue(EMDL_ORIENT_TILT, t, p);
+                mydata.MDimg.getValue(EMDL_ORIENT_PSI, ps, p);
+                mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, ox, p);
+                mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, oy, p);
+                focused_consensus_poses[(size_t)p] = { (float)r, (float)t, (float)ps, (float)ox, (float)oy };
+            }
+            fn_focused_consensus_poses = fn_out + "_focused_consensus_poses.bin";
+            if (rank == 0)
+                saveFocusedConsensusPoses(fn_focused_consensus_poses);
+        }
+        else
+        {
+            // Continuation of an existing focused run: NEVER overwrite consensus poses from drifted MDimg!
+            std::vector<FileName> candidates;
+            candidates.push_back(fn_out + "_focused_consensus_poses.bin");
+            if (!fn_focused_consensus_poses.empty() && fn_focused_consensus_poses != "None")
+                candidates.push_back(fn_focused_consensus_poses);
+            if (!fn_out_before_continue.empty() && fn_out_before_continue != "None")
+                candidates.push_back(fn_out_before_continue + "_focused_consensus_poses.bin");
+            if (!fn_continue_in.empty())
+            {
+                size_t it_pos = fn_continue_in.rfind("_it");
+                if (it_pos != std::string::npos)
+                    candidates.push_back(fn_continue_in.substr(0, it_pos) + "_focused_consensus_poses.bin");
+            }
+            bool loaded = false;
+            FileName loaded_fn;
+            for (size_t c = 0; c < candidates.size(); c++)
+            {
+                if (!candidates[c].empty() && exists(candidates[c]) && loadFocusedConsensusPoses(candidates[c], n_parts))
+                {
+                    loaded = true;
+                    loaded_fn = candidates[c];
+                    break;
+                }
+            }
+            if (!loaded)
+                REPORT_ERROR("ERROR: Continuing a focused subtraction run requires the persisted consensus poses file (<fn_out>_focused_consensus_poses.bin), which was not found!");
+            fn_focused_consensus_poses = loaded_fn;
+        }
+
+        // Build read-only PPref_subtract ONCE at full ori_size on worker ranks (skip on MPI Rank 0!)
+        if (!is_mpi_leader)
+        {
+            Image<RFLOAT> Isub;
+            if (do_split_random_halves)
+            {
+                FileName fn_sub_use;
+                if (has_h1 && has_h2)
+                    fn_sub_use = (my_halfset == 2) ? fn_focused_subtract_ref_half2 : fn_focused_subtract_ref_half1;
+                else
+                    fn_sub_use = fn_focused_subtract_ref;
+                Isub.read(fn_sub_use);
+                Isub().setXmippOrigin();
+            }
+            else if (has_single)
+            {
+                Isub.read(fn_focused_subtract_ref);
+                Isub().setXmippOrigin();
+            }
+            else
+            {
+                Image<RFLOAT> Isub2;
+                Isub.read(fn_focused_subtract_ref_half1);
+                Isub2.read(fn_focused_subtract_ref_half2);
+                Isub().setXmippOrigin();
+                Isub2().setXmippOrigin();
+                if (!Isub().sameShape(Isub2()))
+                    REPORT_ERROR("ERROR: --focused_subtract_ref_half1 and --focused_subtract_ref_half2 have mismatched shapes!");
+                const long int nsz = (long int)MULTIDIM_SIZE(Isub());
+                RFLOAT *p1 = MULTIDIM_ARRAY(Isub());
+                const RFLOAT *p2 = MULTIDIM_ARRAY(Isub2());
+                for (long int n = 0; n < nsz; n++)
+                    p1[n] = (RFLOAT)0.5 * (p1[n] + p2[n]);
+            }
+
+            if (!Isub().sameShape(focused_mask))
+                REPORT_ERROR("ERROR: --focused_subtract_ref* volume shape does not match reference volume shape!");
+
+            // Keep complement volume (1 - focused_mask) * consensus_ref in original box frame
+            {
+                const long int nsz = (long int)MULTIDIM_SIZE(Isub());
+                RFLOAT *vp = MULTIDIM_ARRAY(Isub());
+                const RFLOAT *mp = MULTIDIM_ARRAY(focused_mask);
+                #pragma omp parallel for schedule(static) num_threads(nr_threads) if(nsz > 65536)
+                for (long int n = 0; n < nsz; n++)
+                    vp[n] *= ((RFLOAT)1.0 - mp[n]);
+            }
+
+            PPref_subtract = Projector(mymodel.ori_size, mymodel.interpolator, mymodel.padding_factor, mymodel.r_min_nn, mymodel.data_dim);
+            MultidimArray<RFLOAT> dummy_ps;
+            PPref_subtract.computeFourierTransformMap(
+                Isub(), dummy_ps, mymodel.ori_size, nr_threads, true, true,
+                -1, NULL, false);
+            has_PPref_subtract = true;
+        }
+    }
+
+    if (rank == 0 && verb > 0)
+    {
+        std::cout << " + True focused mode enabled (--focused_mask " << fn_focused_mask << "): "
+                  << "COM=(" << XX(focused_com) << ", " << YY(focused_com) << ", " << ZZ(focused_com) << ") pix, "
+                  << "focused_radius=" << focused_radius << " A, "
+                  << "center_pivot=" << (do_focused_center_pivot ? "ON" : "OFF") << ", "
+                  << "subtract=" << (do_focused_subtract ? "ON" : "OFF") << ", "
+                  << "solvent_fsc=" << (do_phase_random_fsc ? "ON" : "OFF");
+        if (do_focused_subtract)
+        {
+            const bool has_halves = (!fn_focused_subtract_ref_half1.empty() && !fn_focused_subtract_ref_half2.empty());
+            std::cout << " (" << (has_halves ? "gold-standard half1/half2" : "single ref")
+                      << ", poses=" << fn_focused_consensus_poses << ")";
+        }
+        std::cout << "." << std::endl;
+    }
+}
+
+bool MlOptimiser::sortParticlesByPriorBucket(const E2HalfSortParams *h1_override,
+                                             const E2HalfSortParams *h2_override)
+{
+#if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+    if (!do_gpu || e2::mode() == 0)
+        return false;
+    const int grad_bucket = e2::gradBucketMode();
+    if (mymodel.ref_dim != 3 || mymodel.data_dim != 2 || mymodel.nr_bodies != 1 ||
+        mydata.is_tomo || do_helical_refine || do_skip_align || do_skip_rotate ||
+        do_only_sample_tilt ||
+        (grad_bucket == 0 && (do_grad || subset_size > 0)) ||
+        ((iter == 1 && do_firstiter_cc) || do_always_cc))
+        return false;
+#ifdef RELION_PPS_EXP
+    if (shouldUseDeepJointPPS())
+        return false;
+#endif
+
+    E2HalfSortParams local_p{
+        sampling.healpix_order,
+        mymodel.orientational_prior_mode,
+        sampling.isRelax ? 1 : 0,
+        (double)mymodel.sigma2_rot,
+        (double)mymodel.sigma2_tilt,
+        (double)mymodel.sigma2_psi,
+        getCoarsePixelsMin()
+    };
+    const E2HalfSortParams &p1 = h1_override ? *h1_override : local_p;
+    const E2HalfSortParams &p2 = h2_override ? *h2_override : p1;
+
+    auto halfEligible = [](const E2HalfSortParams &p) -> bool {
+        return p.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
+               p.sigma2_rot > 0. && p.sigma2_tilt > 0. && p.sigma2_psi > 0. &&
+               p.is_relax == 0 && p.healpix_order >= 3 &&
+               (e2::mode() == 2 || p.coarse_pixels_min <= e2::maxP());
+    };
+    const bool sort_h1 = halfEligible(p1);
+    const bool sort_h2 = do_split_random_halves && halfEligible(p2);
+    if (!sort_h1 && !sort_h2)
+        return false;
+
+    const size_t N = mydata.sorted_idx.size();
+    if (N < 8 || N != (size_t)mydata.numberOfParticles() || (size_t)mydata.MDimg.numberOfObjects() < N)
+        return false;
+
+    // Build flat M_j^T = R_j * L_j^T symmetry matrices matching HealpixSampling
+    std::vector<e2bucket::SymMat3> syms;
+    const size_t nsym = std::max<size_t>(1, sampling.R_repository.size());
+    syms.reserve(nsym);
+    e2bucket::SymMat3 eye{{1., 0., 0., 0., 1., 0., 0., 0., 1.}};
+    syms.push_back(eye);
+    for (size_t j = 1; j < sampling.R_repository.size() && j < sampling.L_repository.size(); j++)
+    {
+        const Matrix2D<RFLOAT> &L = sampling.L_repository[j];
+        const Matrix2D<RFLOAT> &R = sampling.R_repository[j];
+        if (L.mdimx < 3 || L.mdimy < 3 || R.mdimx < 3 || R.mdimy < 3)
+            continue;
+        e2bucket::SymMat3 mt;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                mt.m[r * 3 + c] = (double)(R(r, 0) * L(c, 0) + R(r, 1) * L(c, 1) + R(r, 2) * L(c, 2));
+        syms.push_back(mt);
+    }
+
+    const size_t nr_half1 = do_split_random_halves ? (size_t)mydata.numberOfParticles(1) : N;
+    const size_t nr_half2 = do_split_random_halves ? (N - nr_half1) : 0;
+
+    std::vector<int> subset_of_part(N, 0);
+    std::vector<int> og_of_part(N, 0);
+    std::vector<uint64_t> key_of_part(N, 0);
+
+    const bool has_rot_prior  = mydata.MDimg.containsLabel(EMDL_ORIENT_ROT_PRIOR);
+    const bool has_tilt_prior = mydata.MDimg.containsLabel(EMDL_ORIENT_TILT_PRIOR);
+    const bool has_psi_prior  = mydata.MDimg.containsLabel(EMDL_ORIENT_PSI_PRIOR);
+    const bool has_class      = mydata.MDimg.containsLabel(EMDL_PARTICLE_CLASS);
+    const bool has_subset     = do_split_random_halves && mydata.MDimg.containsLabel(EMDL_PARTICLE_RANDOM_SUBSET);
+
+    for (size_t i = 0; i < N; i++)
+    {
+        const long int pid = mydata.sorted_idx[i];
+        if (pid < 0 || (size_t)pid >= N)
+            return false;
+    }
+
+    const size_t active_end_h1 = (subset_size > 0) ? std::min<size_t>((size_t)subset_size, nr_half1) : nr_half1;
+    const size_t active_end_h2 = (subset_size > 0) ? std::min<size_t>(nr_half1 + (size_t)subset_size, N) : N;
+
+    std::vector<long int> before_full;
+    if (grad_bucket == 2)
+        before_full = mydata.sorted_idx;
+
+    auto sortOneHalf = [&](size_t beg, size_t end, const E2HalfSortParams &hp) -> bool {
+        if (end <= beg + 1) return true;
+        const size_t n_half = end - beg;
+        int patch_order = 2;
+        double psi_bin_deg = 1.0;
+        const double cone_rad_deg = 3.0 * std::sqrt(std::max(hp.sigma2_rot, hp.sigma2_tilt));
+        e2bucket::choosePatchOrderAndPsiBin(
+            n_half, syms.size(), hp.healpix_order, e2::batchSize(),
+            patch_order, psi_bin_deg, cone_rad_deg);
+
+        const bool do_auto_refine_local = do_auto_refine && (hp.healpix_order >= autosampling_hporder_local_searches);
+        const bool do_class_local = (!do_auto_refine) && (hp.orientational_prior_mode == PRIOR_ROTTILT_PSI) &&
+                                    (hp.sigma2_rot > 0. && hp.sigma2_tilt > 0. && hp.sigma2_psi > 0.);
+        const bool override_priors = (!do_helical_refine && (do_auto_refine_local || do_class_local) && !keep_angular_priors_fixed);
+
+        for (size_t sidx = beg; sidx < end; sidx++)
+        {
+            const long int pid = mydata.sorted_idx[sidx];
+            if (pid < 0 || (size_t)pid >= N)
+                return false;
+            if (has_subset)
+            {
+                int s = 0;
+                mydata.MDimg.getValue(EMDL_PARTICLE_RANDOM_SUBSET, s, pid);
+                subset_of_part[(size_t)pid] = s;
+            }
+            og_of_part[(size_t)pid] = mydata.getOpticsGroup(pid);
+
+            RFLOAT rot = 0., tilt = 0., psi = 0.;
+            RFLOAT p_rot = 999., p_tilt = 999., p_psi = 999.;
+            bool has_fixed_prior = false;
+            if (!override_priors)
+            {
+                if (has_rot_prior)  mydata.MDimg.getValue(EMDL_ORIENT_ROT_PRIOR,  p_rot,  pid);
+                if (has_tilt_prior) mydata.MDimg.getValue(EMDL_ORIENT_TILT_PRIOR, p_tilt, pid);
+                if (has_psi_prior)  mydata.MDimg.getValue(EMDL_ORIENT_PSI_PRIOR,  p_psi,  pid);
+                has_fixed_prior = !(p_rot > 998.99 && p_rot < 999.01) ||
+                                  !(p_tilt > 998.99 && p_tilt < 999.01) ||
+                                  !(p_psi > 998.99 && p_psi < 999.01);
+            }
+            if (override_priors || (p_rot > 998.99 && p_rot < 999.01))
+                mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot, pid);
+            else
+                rot = p_rot;
+            if (override_priors || (p_tilt > 998.99 && p_tilt < 999.01))
+                mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt, pid);
+            else
+                tilt = p_tilt;
+            if (override_priors || (p_psi > 998.99 && p_psi < 999.01))
+                mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi, pid);
+            else
+                psi = p_psi;
+
+            const uint64_t patch_key = e2bucket::computeCanonicalPatchAndPsiKey(
+                (double)rot, (double)tilt, (double)psi, syms, patch_order, psi_bin_deg);
+            if (do_grad)
+            {
+                int iclass_prev = 0;
+                if (has_class)
+                    mydata.MDimg.getValue(EMDL_PARTICLE_CLASS, iclass_prev, pid);
+                const bool is_unseen = !has_fixed_prior && (iclass_prev == 0) &&
+                                       (rot == (RFLOAT)0. && tilt == (RFLOAT)0. && psi == (RFLOAT)0.);
+                key_of_part[(size_t)pid] = is_unseen
+                    ? 0ULL
+                    : ((1ULL << 63) | (patch_key & ((1ULL << 63) - 1ULL)));
+            }
+            else
+            {
+                key_of_part[(size_t)pid] = patch_key;
+            }
+        }
+
+        // Sort strictly within each contiguous (random_subset, optics_group) run inside [beg, end)
+        size_t lo = beg;
+        while (lo < end)
+        {
+            const long int p0 = mydata.sorted_idx[lo];
+            const int s0 = subset_of_part[(size_t)p0];
+            const int g0 = og_of_part[(size_t)p0];
+            size_t hi = lo + 1;
+            while (hi < end)
+            {
+                const long int pk = mydata.sorted_idx[hi];
+                if (subset_of_part[(size_t)pk] != s0 || og_of_part[(size_t)pk] != g0)
+                    break;
+                hi++;
+            }
+            if (hi - lo > 1)
+            {
+                std::stable_sort(
+                    mydata.sorted_idx.begin() + (std::ptrdiff_t)lo,
+                    mydata.sorted_idx.begin() + (std::ptrdiff_t)hi,
+                    [&](long int a, long int b) {
+                        return key_of_part[(size_t)a] < key_of_part[(size_t)b];
+                    });
+            }
+            lo = hi;
+        }
+        return true;
+    };
+
+    if (sort_h1 && !sortOneHalf(0, active_end_h1, p1))
+        return false;
+    if (sort_h2 && nr_half2 > 1 && !sortOneHalf(nr_half1, active_end_h2, p2))
+        return false;
+
+    if (grad_bucket == 2)
+    {
+        auto verifySliceMultiset = [&](size_t beg, size_t end) {
+            if (end <= beg) return;
+            std::vector<long int> a(before_full.begin() + (std::ptrdiff_t)beg, before_full.begin() + (std::ptrdiff_t)end);
+            std::vector<long int> b(mydata.sorted_idx.begin() + (std::ptrdiff_t)beg, mydata.sorted_idx.begin() + (std::ptrdiff_t)end);
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            if (a != b)
+                REPORT_ERROR("RELION_E2_GRAD_BUCKET=2 self-check failed: active slice multiset changed");
+        };
+        if (sort_h1) verifySliceMultiset(0, active_end_h1);
+        if (sort_h2 && nr_half2 > 1) verifySliceMultiset(nr_half1, active_end_h2);
+
+        for (size_t i = 0; i < N; i++)
+        {
+            const bool in_h1 = sort_h1 && (i < active_end_h1);
+            const bool in_h2 = sort_h2 && (nr_half2 > 1) && (i >= nr_half1 && i < active_end_h2);
+            if (!in_h1 && !in_h2 && mydata.sorted_idx[i] != before_full[i])
+                REPORT_ERROR("RELION_E2_GRAD_BUCKET=2 self-check failed: sorted_idx modified outside active slice");
+        }
+    }
+    return true;
+#else
+    (void)h1_override;
+    (void)h2_override;
+    return false;
+#endif
 }

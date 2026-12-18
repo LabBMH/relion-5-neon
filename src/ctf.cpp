@@ -48,8 +48,194 @@
 #include "src/metadata_table.h"
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/gravis/t2Matrix.h>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <utility>
 
 using namespace gravis;
+
+namespace
+{
+
+void *allocAligned64(size_t bytes)
+{
+	void *ptr = nullptr;
+	const size_t sz = (bytes > 0) ? bytes : 64;
+	if (posix_memalign(&ptr, 64, sz) != 0)
+		return nullptr;
+	return ptr;
+}
+
+// Process-lifetime mutex-protected cache of 1-threaded, 64-byte-aligned 2D FFTW plans
+// for CTF::getFftwImage(do_ctf_padding=true). Intentionally immortal so process exit
+// never invokes OpenMP or fftw_destroy_plan after fftw_cleanup_threads().
+class CtfPadPlanCache
+{
+public:
+#ifdef RELION_SINGLE_PRECISION
+	using PlanT = fftwf_plan;
+#else
+	using PlanT = fftw_plan;
+#endif
+	struct PlanPair
+	{
+		PlanT fwd = nullptr;
+		PlanT bwd = nullptr;
+	};
+
+	PlanPair get(int pdim, int odim)
+	{
+		const std::pair<int, int> key(pdim, odim);
+		std::lock_guard<std::mutex> lock(mtx_);
+		auto it = plans_.find(key);
+		if (it != plans_.end())
+			return it->second;
+
+		const size_t pad_real_sz = static_cast<size_t>(pdim) * static_cast<size_t>(pdim);
+		const size_t pad_ft_sz   = static_cast<size_t>(pdim) * static_cast<size_t>(pdim / 2 + 1);
+		const size_t out_ft_sz   = static_cast<size_t>(odim) * static_cast<size_t>(odim / 2 + 1);
+		const size_t out_real_sz = static_cast<size_t>(odim) * static_cast<size_t>(odim);
+
+		RFLOAT  *dr_pad = static_cast<RFLOAT *>(allocAligned64(pad_real_sz * sizeof(RFLOAT)));
+		Complex *dc_pad = static_cast<Complex *>(allocAligned64(pad_ft_sz * sizeof(Complex)));
+		Complex *dc_out = static_cast<Complex *>(allocAligned64(out_ft_sz * sizeof(Complex)));
+		RFLOAT  *dr_out = static_cast<RFLOAT *>(allocAligned64(out_real_sz * sizeof(RFLOAT)));
+
+		if (!dr_pad || !dc_pad || !dc_out || !dr_out)
+		{
+			std::free(dr_pad);
+			std::free(dc_pad);
+			std::free(dc_out);
+			std::free(dr_out);
+			REPORT_ERROR("CtfPadPlanCache: failed to allocate aligned FFTW planning buffers.");
+		}
+
+		PlanPair pair;
+		#pragma omp critical(FourierTransformer_fftw_plan)
+		{
+			const int savedThreads = FourierTransformer::getFftwPlanThreads();
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+			if (savedThreads != 1)
+			{
+#ifdef RELION_SINGLE_PRECISION
+				fftwf_plan_with_nthreads(1);
+#else
+				fftw_plan_with_nthreads(1);
+#endif
+			}
+#endif
+#ifdef RELION_SINGLE_PRECISION
+			pair.fwd = fftwf_plan_dft_r2c_2d(pdim, pdim, dr_pad, reinterpret_cast<fftwf_complex *>(dc_pad), FFTW_ESTIMATE);
+			pair.bwd = fftwf_plan_dft_c2r_2d(odim, odim, reinterpret_cast<fftwf_complex *>(dc_out), dr_out, FFTW_ESTIMATE);
+#else
+			pair.fwd = fftw_plan_dft_r2c_2d(pdim, pdim, dr_pad, reinterpret_cast<fftw_complex *>(dc_pad), FFTW_ESTIMATE);
+			pair.bwd = fftw_plan_dft_c2r_2d(odim, odim, reinterpret_cast<fftw_complex *>(dc_out), dr_out, FFTW_ESTIMATE);
+#endif
+#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+			if (savedThreads != 1)
+			{
+#ifdef RELION_SINGLE_PRECISION
+				fftwf_plan_with_nthreads(savedThreads);
+#else
+				fftw_plan_with_nthreads(savedThreads);
+#endif
+			}
+#endif
+			if (!pair.fwd || !pair.bwd)
+			{
+#ifdef RELION_SINGLE_PRECISION
+				if (pair.fwd) { fftwf_destroy_plan(pair.fwd); pair.fwd = nullptr; }
+				if (pair.bwd) { fftwf_destroy_plan(pair.bwd); pair.bwd = nullptr; }
+#else
+				if (pair.fwd) { fftw_destroy_plan(pair.fwd); pair.fwd = nullptr; }
+				if (pair.bwd) { fftw_destroy_plan(pair.bwd); pair.bwd = nullptr; }
+#endif
+			}
+		}
+
+		std::free(dr_pad);
+		std::free(dc_pad);
+		std::free(dc_out);
+		std::free(dr_out);
+
+		if (!pair.fwd || !pair.bwd)
+			REPORT_ERROR("CtfPadPlanCache: failed to create FFTW plans.");
+
+		plans_[key] = pair;
+		return pair;
+	}
+
+private:
+	std::mutex mtx_;
+	std::map<std::pair<int, int>, PlanPair> plans_;
+};
+
+CtfPadPlanCache &getCtfPadPlanCache()
+{
+	static CtfPadPlanCache *cache = new CtfPadPlanCache();
+	return *cache;
+}
+
+// Thread-local 64-byte-aligned scratch workspace for CTF::getFftwImage(do_ctf_padding=true).
+// Destructor ONLY frees aligned scratch memory with zero OpenMP or FFTW calls.
+struct CtfPadFftWorkspace
+{
+	int pad_dim = 0;
+	int out_dim = 0;
+	MultidimArray<RFLOAT> Fctf;
+	RFLOAT *d_pad_real = nullptr;
+	Complex *d_pad_ft = nullptr;
+	Complex *d_out_ft = nullptr;
+	RFLOAT *d_out_real = nullptr;
+	CtfPadPlanCache::PlanPair plans;
+
+	~CtfPadFftWorkspace()
+	{
+		release();
+	}
+
+	void release()
+	{
+		if (d_pad_real != nullptr) { std::free(d_pad_real); d_pad_real = nullptr; }
+		if (d_pad_ft != nullptr)   { std::free(d_pad_ft);   d_pad_ft = nullptr; }
+		if (d_out_ft != nullptr)   { std::free(d_out_ft);   d_out_ft = nullptr; }
+		if (d_out_real != nullptr) { std::free(d_out_real); d_out_real = nullptr; }
+		plans.fwd = nullptr;
+		plans.bwd = nullptr;
+		pad_dim = 0;
+		out_dim = 0;
+	}
+
+	void ensure(int pdim, int odim)
+	{
+		if (pad_dim == pdim && out_dim == odim && plans.fwd != nullptr && plans.bwd != nullptr)
+			return;
+		release();
+
+		const size_t pad_real_sz = static_cast<size_t>(pdim) * static_cast<size_t>(pdim);
+		const size_t pad_ft_sz   = static_cast<size_t>(pdim) * static_cast<size_t>(pdim / 2 + 1);
+		const size_t out_ft_sz   = static_cast<size_t>(odim) * static_cast<size_t>(odim / 2 + 1);
+		const size_t out_real_sz = static_cast<size_t>(odim) * static_cast<size_t>(odim);
+
+		d_pad_real = static_cast<RFLOAT *>(allocAligned64(pad_real_sz * sizeof(RFLOAT)));
+		d_pad_ft   = static_cast<Complex *>(allocAligned64(pad_ft_sz * sizeof(Complex)));
+		d_out_ft   = static_cast<Complex *>(allocAligned64(out_ft_sz * sizeof(Complex)));
+		d_out_real = static_cast<RFLOAT *>(allocAligned64(out_real_sz * sizeof(RFLOAT)));
+		if (!d_pad_real || !d_pad_ft || !d_out_ft || !d_out_real)
+		{
+			release();
+			REPORT_ERROR("CtfPadFftWorkspace: failed to allocate aligned FFTW buffers.");
+		}
+
+		plans = getCtfPadPlanCache().get(pdim, odim);
+		pad_dim = pdim;
+		out_dim = odim;
+	}
+};
+
+} // anonymous namespace
 
 /* Read -------------------------------------------------------------------- */
 void CTF::readByGroup(const MetaDataTable &partMdt, ObservationModel* obs, long int particle)
@@ -272,10 +458,7 @@ RFLOAT CTF::getLowOrderGamma(RFLOAT X, RFLOAT Y) const
 		Y = YY;
 	}
 
-	RFLOAT u2 = X * X + Y * Y;
-	RFLOAT u4 = u2 * u2;
-
-	return K1 * (Axx * X * X + 2.0 * Axy * X * Y + Ayy * Y * Y) + K2 * u4 - K5 - K3;
+	return getLowOrderGammaNoMag(X, Y);
 }
 
 RFLOAT CTF::getCtfFreq(RFLOAT X, RFLOAT Y)
@@ -300,14 +483,7 @@ t2Vector<RFLOAT> CTF::getGammaGrad(RFLOAT X, RFLOAT Y) const
 		Y = YY;
 	}
 
-	RFLOAT u2 = X * X + Y * Y;
-	//RFLOAT u4 = u2 * u2;
-
-	// u4 = (X² + Y²)²
-	// du4/dx = 2 (X² + Y²) 2 X = 4 (X³ + XY²) = 4 u2 X
-
-	return t2Vector<RFLOAT>(2.0 * K1 * Axx * X + 2.0 * K1 * Axy * Y + 4.0 * K2 * u2 * X,
-	                        2.0 * K1 * Ayy * Y + 2.0 * K1 * Axy * X + 4.0 * K2 * u2 * Y);
+	return getGammaGradNoMag(X, Y);
 }
 
 /* Generate a complete CTF Image ------------------------------------------------------ */
@@ -336,69 +512,177 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 			oriydim_pad *= 2;
 		}
 
-		MultidimArray<RFLOAT> Fctf(oriydim_pad, orixdim_pad/2 + 1);
-
-		getFftwImage(Fctf, orixdim_pad, oriydim_pad, angpix, do_abs,
-		             do_only_flip_phases, do_intact_until_first_peak, do_damping, false, do_intact_after_first_peak);
-
-		// From half to whole
-		MultidimArray<RFLOAT> Mctf(oriydim_pad, orixdim_pad);
-		Mctf.setXmippOrigin();
-		for (int i = 0 ; i<YSIZE(Fctf); i++)
+		if (orixdim == oriydim)
 		{
-			// Don't take the middle row of the half-transform
-			if (i != YSIZE(Fctf)/2)
+			thread_local CtfPadFftWorkspace ws;
+			ws.ensure(orixdim_pad, orixdim);
+
+			const int pad_hx = orixdim_pad / 2 + 1;
+			if (ws.Fctf.ydim != oriydim_pad || ws.Fctf.xdim != pad_hx)
+				ws.Fctf.resizeNoCp(1, 1, oriydim_pad, pad_hx);
+
+			getFftwImage(ws.Fctf, orixdim_pad, oriydim_pad, angpix, do_abs,
+			             do_only_flip_phases, do_intact_until_first_peak, do_damping, false, do_intact_after_first_peak);
+
+			// From half to whole into aligned d_pad_real (with XmippOrigin offset = orixdim_pad / 2)
+			const int pad_origin = orixdim_pad / 2;
+			std::memset(ws.d_pad_real, 0, static_cast<size_t>(oriydim_pad) * static_cast<size_t>(orixdim_pad) * sizeof(RFLOAT));
+
+			for (int i = 0; i < oriydim_pad; i++)
 			{
-				int ip = (i < XSIZE(Fctf)) ? i : i - YSIZE(Fctf);
-				// Don't take the last column from the half-transform
-				for (int j = 0; j<XSIZE(Fctf)-1; j++)
+				if (i != pad_origin)
 				{
-					if (ctf_premultiplied)
+					const int ip = (i < pad_hx) ? i : (i - oriydim_pad);
+					RFLOAT *row_pos = ws.d_pad_real + static_cast<size_t>(ip + pad_origin) * static_cast<size_t>(orixdim_pad);
+					RFLOAT *row_neg = ws.d_pad_real + static_cast<size_t>(-ip + pad_origin) * static_cast<size_t>(orixdim_pad);
+					const RFLOAT *f_row = &DIRECT_A2D_ELEM(ws.Fctf, i, 0);
+					for (int j = 0; j < pad_hx - 1; j++)
 					{
-						A2D_ELEM(Mctf, ip, j) = DIRECT_A2D_ELEM(Fctf, i, j) * DIRECT_A2D_ELEM(Fctf, i, j);
-						A2D_ELEM(Mctf, -ip, -j) = DIRECT_A2D_ELEM(Fctf, i, j) * DIRECT_A2D_ELEM(Fctf, i, j);
+						const RFLOAT v = ctf_premultiplied ? (f_row[j] * f_row[j]) : f_row[j];
+						row_pos[j + pad_origin] = v;
+						row_neg[-j + pad_origin] = v;
 					}
-					else
+				}
+			}
+
+			// Forward 2D FFT (1-threaded, aligned)
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft_r2c(ws.plans.fwd, ws.d_pad_real, reinterpret_cast<fftwf_complex *>(ws.d_pad_ft));
+#else
+			fftw_execute_dft_r2c(ws.plans.fwd, ws.d_pad_real, reinterpret_cast<fftw_complex *>(ws.d_pad_ft));
+#endif
+
+			// Downsize windowFourierTransform + 1/(orixdim_pad * oriydim_pad) normalization
+			const int out_hx = orixdim / 2 + 1;
+			const RFLOAT inv_pad_n = (RFLOAT)1.0 / static_cast<RFLOAT>(static_cast<size_t>(orixdim_pad) * static_cast<size_t>(oriydim_pad));
+			for (int i = 0; i < orixdim; i++)
+			{
+				const int ip = (i < out_hx) ? i : (i - orixdim);
+				const int ii = (ip < 0) ? (ip + oriydim_pad) : ip;
+				const Complex *src_row = ws.d_pad_ft + static_cast<size_t>(ii) * static_cast<size_t>(pad_hx);
+				Complex *dst_row = ws.d_out_ft + static_cast<size_t>(i) * static_cast<size_t>(out_hx);
+				for (int j = 0; j < out_hx; j++)
+				{
+					dst_row[j].real = src_row[j].real * inv_pad_n;
+					dst_row[j].imag = src_row[j].imag * inv_pad_n;
+				}
+			}
+
+			// Inverse 2D FFT (1-threaded, aligned)
+#ifdef RELION_SINGLE_PRECISION
+			fftwf_execute_dft_c2r(ws.plans.bwd, reinterpret_cast<fftwf_complex *>(ws.d_out_ft), ws.d_out_real);
+#else
+			fftw_execute_dft_c2r(ws.plans.bwd, reinterpret_cast<fftw_complex *>(ws.d_out_ft), ws.d_out_real);
+#endif
+
+			// From whole to half (with XmippOrigin offset = orixdim / 2)
+			const int out_origin = orixdim / 2;
+			const int rydim = YSIZE(result);
+			const int rxdim = XSIZE(result);
+			for (int i = 0; i < rydim; i++)
+			{
+				if (i != rydim / 2)
+				{
+					const int ip = (i < rxdim) ? i : (i - rydim);
+					const RFLOAT *src_row = ws.d_out_real + static_cast<size_t>(ip + out_origin) * static_cast<size_t>(orixdim);
+					RFLOAT *dst_row = &DIRECT_A2D_ELEM(result, i, 0);
+					for (int j = 0; j < rxdim - 1; j++)
 					{
-						A2D_ELEM(Mctf, ip, j) = DIRECT_A2D_ELEM(Fctf, i, j);
-						A2D_ELEM(Mctf, -ip, -j) = DIRECT_A2D_ELEM(Fctf, i, j);
+						const RFLOAT val = src_row[j + out_origin];
+						if (ctf_premultiplied)
+						{
+							if (val < 0.)
+								dst_row[j] = 0.;
+							else if (val > 1.)
+								dst_row[j] = 1.;
+							else
+								dst_row[j] = sqrt(val);
+						}
+						else
+							dst_row[j] = val;
 					}
 				}
 			}
 		}
-
-		resizeMap(Mctf, orixdim);
-		Mctf.setXmippOrigin();
-
-		// From whole to half
-		for (int i = 0 ; i<YSIZE(result); i++)
+		else
 		{
-			// Don't take the middle row of the half-transform
-			if (i != YSIZE(result)/2)
+			MultidimArray<RFLOAT> Fctf(oriydim_pad, orixdim_pad/2 + 1);
+
+			getFftwImage(Fctf, orixdim_pad, oriydim_pad, angpix, do_abs,
+			             do_only_flip_phases, do_intact_until_first_peak, do_damping, false, do_intact_after_first_peak);
+
+			// From half to whole
+			MultidimArray<RFLOAT> Mctf(oriydim_pad, orixdim_pad);
+			Mctf.setXmippOrigin();
+			for (int i = 0 ; i<YSIZE(Fctf); i++)
 			{
-				int ip = (i < XSIZE(result)) ? i : i - YSIZE(result);
-				// Don't take the last column from the half-transform
-				for (int j = 0; j<XSIZE(result)-1; j++)
+				if (i != YSIZE(Fctf)/2)
 				{
-					if (ctf_premultiplied)
+					int ip = (i < XSIZE(Fctf)) ? i : i - YSIZE(Fctf);
+					for (int j = 0; j<XSIZE(Fctf)-1; j++)
 					{
-						if (A2D_ELEM(Mctf, ip, j) < 0.)
-							DIRECT_A2D_ELEM(result, i, j) = 0.;
-						else if (A2D_ELEM(Mctf, ip, j) > 1.)
-							DIRECT_A2D_ELEM(result, i, j) = 1.;
+						if (ctf_premultiplied)
+						{
+							A2D_ELEM(Mctf, ip, j) = DIRECT_A2D_ELEM(Fctf, i, j) * DIRECT_A2D_ELEM(Fctf, i, j);
+							A2D_ELEM(Mctf, -ip, -j) = DIRECT_A2D_ELEM(Fctf, i, j) * DIRECT_A2D_ELEM(Fctf, i, j);
+						}
 						else
-							DIRECT_A2D_ELEM(result, i, j) = sqrt(A2D_ELEM(Mctf, ip, j));
+						{
+							A2D_ELEM(Mctf, ip, j) = DIRECT_A2D_ELEM(Fctf, i, j);
+							A2D_ELEM(Mctf, -ip, -j) = DIRECT_A2D_ELEM(Fctf, i, j);
+						}
 					}
-					else
-						DIRECT_A2D_ELEM(result, i, j) = A2D_ELEM(Mctf, ip, j);
+				}
+			}
+
+			resizeMap(Mctf, orixdim);
+			Mctf.setXmippOrigin();
+
+			// From whole to half
+			for (int i = 0 ; i<YSIZE(result); i++)
+			{
+				if (i != YSIZE(result)/2)
+				{
+					int ip = (i < XSIZE(result)) ? i : i - YSIZE(result);
+					for (int j = 0; j<XSIZE(result)-1; j++)
+					{
+						if (ctf_premultiplied)
+						{
+							if (A2D_ELEM(Mctf, ip, j) < 0.)
+								DIRECT_A2D_ELEM(result, i, j) = 0.;
+							else if (A2D_ELEM(Mctf, ip, j) > 1.)
+								DIRECT_A2D_ELEM(result, i, j) = 1.;
+							else
+								DIRECT_A2D_ELEM(result, i, j) = sqrt(A2D_ELEM(Mctf, ip, j));
+						}
+						else
+							DIRECT_A2D_ELEM(result, i, j) = A2D_ELEM(Mctf, ip, j);
+					}
 				}
 			}
 		}
 	}
 	else
 	{
-		RFLOAT xs = (RFLOAT)orixdim * angpix;
-		RFLOAT ys = (RFLOAT)oriydim * angpix;
+		const RFLOAT inv_xs = (RFLOAT)1.0 / ((RFLOAT)orixdim * angpix);
+		const RFLOAT inv_ys = (RFLOAT)1.0 / ((RFLOAT)oriydim * angpix);
+		const bool hasMag = (obsModel != 0 && obsModel->hasMagMatrices);
+		RFLOAT M00 = 1.0, M01 = 0.0, M10 = 0.0, M11 = 1.0;
+		if (hasMag)
+		{
+			const Matrix2D<RFLOAT>& M = obsModel->getMagMatrix(opticsGroup);
+			M00 = M(0, 0); M01 = M(0, 1);
+			M10 = M(1, 0); M11 = M(1, 1);
+		}
+		const bool apply_dose_damp = do_damping && (dose >= 0.0);
+		const bool apply_bfac_damp = do_damping && (dose < 0.0) && (K4 != 0.0);
+		const bool fast_path = !hasMag && !apply_dose_damp && !apply_bfac_damp &&
+		                       !do_abs && !do_only_flip_phases &&
+		                       !do_intact_until_first_peak && !do_intact_after_first_peak;
+		const RFLOAT K1_Axx = K1 * Axx;
+		const RFLOAT K1_2Axy = K1 * (RFLOAT)2.0 * Axy;
+		const RFLOAT K1_Ayy = K1 * Ayy;
+		const RFLOAT gamma_const = -K5 - K3;
 
 		if (obsModel != 0 && obsModel->hasEvenZernike)
 		{
@@ -423,31 +707,148 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 			}
 
 			const BufferedImage<RFLOAT>& gammaOffset = obsModel->getGammaOffset(opticsGroup, oriydim);
+			const int rydim = result.ydim;
+			const int rxdim = result.xdim;
+			const int half_y = rydim / 2;
 
-			for (int y1 = 0; y1 < result.ydim; y1++)
-			for (int x1 = 0; x1 < result.xdim; x1++)
+			if (fast_path)
 			{
-				RFLOAT x = x1 / xs;
-				RFLOAT y = y1 <= result.ydim/2? y1 / ys : (y1 - result.ydim) / ys;
-
-				const int x0 = x1;
-				const int y0 = y1 <= result.ydim/2? y1 : gammaOffset.ydim + y1 - result.ydim;
-
-				DIRECT_A2D_ELEM(result, y1, x1) = getCTF(
-					x, y, do_abs, do_only_flip_phases,
-					do_intact_until_first_peak, do_damping,
-					gammaOffset(x0,y0), do_intact_after_first_peak);
+				for (int y1 = 0; y1 < rydim; y1++)
+				{
+					const RFLOAT y = (y1 <= half_y) ? (y1 * inv_ys) : ((y1 - rydim) * inv_ys);
+					const RFLOAT y2 = y * y;
+					const RFLOAT y_quad = K1_Ayy * y2 + gamma_const;
+					const RFLOAT y_lin = K1_2Axy * y;
+					const int y0 = (y1 <= half_y) ? y1 : (gammaOffset.ydim + y1 - rydim);
+					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, y1, 0);
+					for (int x1 = 0; x1 < rxdim; x1++)
+					{
+						const RFLOAT x = x1 * inv_xs;
+						const RFLOAT u2 = x * x + y2;
+						const RFLOAT gamma = K1_Axx * x * x + y_lin * x + y_quad + K2 * (u2 * u2) + gammaOffset(x1, y0);
+						RFLOAT retval = -sin(gamma) * scale;
+						if (fabs(retval) < 1e-8)
+							retval = SGN(retval) * 1e-8;
+						out_row[x1] = retval;
+					}
+				}
+			}
+			else
+			{
+				for (int y1 = 0; y1 < rydim; y1++)
+				{
+					const RFLOAT y_raw = (y1 <= half_y) ? (y1 * inv_ys) : ((y1 - rydim) * inv_ys);
+					const int y0 = (y1 <= half_y) ? y1 : (gammaOffset.ydim + y1 - rydim);
+					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, y1, 0);
+					for (int x1 = 0; x1 < rxdim; x1++)
+					{
+						RFLOAT x = x1 * inv_xs;
+						RFLOAT y = y_raw;
+						if (hasMag)
+						{
+							const RFLOAT xd = M00 * x + M01 * y;
+							const RFLOAT yd = M10 * x + M11 * y;
+							x = xd; y = yd;
+						}
+						const RFLOAT u2 = x * x + y * y;
+						const RFLOAT gamma = K1_Axx * x * x + K1_2Axy * x * y + K1_Ayy * y * y + K2 * (u2 * u2) + gamma_const + gammaOffset(x1, y0);
+						RFLOAT retval;
+						if ((do_intact_until_first_peak && ABS(gamma) < PI/2.) ||
+						    (do_intact_after_first_peak && ABS(gamma) > PI/2.))
+							retval = 1.;
+						else
+							retval = -sin(gamma);
+						if (apply_dose_damp)
+						{
+							RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+							retval *= exp(-0.5 * dose / d0);
+						}
+						else if (apply_bfac_damp)
+						{
+							retval *= exp(K4 * u2);
+						}
+						if (do_abs)
+							retval = ABS(retval);
+						else if (do_only_flip_phases)
+							retval = (retval < 0.) ? -1. : 1.;
+						retval *= scale;
+						if (fabs(retval) < 1e-8)
+							retval = SGN(retval) * 1e-8;
+						out_row[x1] = retval;
+					}
+				}
 			}
 		}
 		else
 		{
-			FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(result)
+			const long int rydim = YSIZE(result);
+			const long int rxdim = XSIZE(result);
+			if (fast_path)
 			{
-				RFLOAT x = (RFLOAT)jp / xs;
-				RFLOAT y = (RFLOAT)ip / ys;
-
-				DIRECT_A2D_ELEM(result, i, j) = getCTF(x, y, do_abs, do_only_flip_phases,
-				                                       do_intact_until_first_peak, do_damping, 0.0, do_intact_after_first_peak);
+				for (long int i = 0; i < rydim; i++)
+				{
+					const long int ip = (i < rxdim) ? i : (i - rydim);
+					const RFLOAT y = (RFLOAT)ip * inv_ys;
+					const RFLOAT y2 = y * y;
+					const RFLOAT y_quad = K1_Ayy * y2 + gamma_const;
+					const RFLOAT y_lin = K1_2Axy * y;
+					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, i, 0);
+					for (long int j = 0; j < rxdim; j++)
+					{
+						const RFLOAT x = (RFLOAT)j * inv_xs;
+						const RFLOAT u2 = x * x + y2;
+						const RFLOAT gamma = K1_Axx * x * x + y_lin * x + y_quad + K2 * (u2 * u2);
+						RFLOAT retval = -sin(gamma) * scale;
+						if (fabs(retval) < 1e-8)
+							retval = SGN(retval) * 1e-8;
+						out_row[j] = retval;
+					}
+				}
+			}
+			else
+			{
+				for (long int i = 0; i < rydim; i++)
+				{
+					const long int ip = (i < rxdim) ? i : (i - rydim);
+					const RFLOAT y_raw = (RFLOAT)ip * inv_ys;
+					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, i, 0);
+					for (long int j = 0; j < rxdim; j++)
+					{
+						RFLOAT x = (RFLOAT)j * inv_xs;
+						RFLOAT y = y_raw;
+						if (hasMag)
+						{
+							const RFLOAT xd = M00 * x + M01 * y;
+							const RFLOAT yd = M10 * x + M11 * y;
+							x = xd; y = yd;
+						}
+						const RFLOAT u2 = x * x + y * y;
+						const RFLOAT gamma = K1_Axx * x * x + K1_2Axy * x * y + K1_Ayy * y * y + K2 * (u2 * u2) + gamma_const;
+						RFLOAT retval;
+						if ((do_intact_until_first_peak && ABS(gamma) < PI/2.) ||
+						    (do_intact_after_first_peak && ABS(gamma) > PI/2.))
+							retval = 1.;
+						else
+							retval = -sin(gamma);
+						if (apply_dose_damp)
+						{
+							RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+							retval *= exp(-0.5 * dose / d0);
+						}
+						else if (apply_bfac_damp)
+						{
+							retval *= exp(K4 * u2);
+						}
+						if (do_abs)
+							retval = ABS(retval);
+						else if (do_only_flip_phases)
+							retval = (retval < 0.) ? -1. : 1.;
+						retval *= scale;
+						if (fabs(retval) < 1e-8)
+							retval = SGN(retval) * 1e-8;
+						out_row[j] = retval;
+					}
+				}
 			}
 		}
 	}
@@ -473,6 +874,10 @@ void CTF::getCTFPImage(MultidimArray<Complex> &result, int orixdim, int oriydim,
 
 	RFLOAT xs = (RFLOAT)orixdim * angpix;
 	RFLOAT ys = (RFLOAT)oriydim * angpix;
+
+	bool hasMag;
+	RFLOAT m00, m01, m10, m11;
+	getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
 
 	if (obsModel != 0 && obsModel->hasEvenZernike)
 	{
@@ -501,10 +906,16 @@ void CTF::getCTFPImage(MultidimArray<Complex> &result, int orixdim, int oriydim,
 			const int x0 = x1;
 			const int y0 = y1 <= result.ydim/2? y1 : gammaOffset.ydim + y1 - result.ydim;
 
+			RFLOAT xm = x, ym = y;
+			if (hasMag)
+			{
+				xm = m00 * x + m01 * y;
+				ym = m10 * x + m11 * y;
+			}
 			if (myangle >= anglerad)
-				DIRECT_A2D_ELEM(result, y1, x1) = getCTFP(x, y, is_positive, gammaOffset(x0, y0));
+				DIRECT_A2D_ELEM(result, y1, x1) = getCTFPNoMag(xm, ym, is_positive, gammaOffset(x0, y0));
 			else
-				DIRECT_A2D_ELEM(result, y1, x1) = getCTFP(x, y, !is_positive, gammaOffset(x0, y0));
+				DIRECT_A2D_ELEM(result, y1, x1) = getCTFPNoMag(xm, ym, !is_positive, gammaOffset(x0, y0));
 		}
 	}
 	else
@@ -515,13 +926,19 @@ void CTF::getCTFPImage(MultidimArray<Complex> &result, int orixdim, int oriydim,
 			RFLOAT y = (RFLOAT)ip / ys;
 			RFLOAT myangle = (x * x + y * y > 0) ? acos(y / sqrt(x * x + y * y)) : 0; // dot-product with Y-axis: (0,1)
 
+			RFLOAT xm = x, ym = y;
+			if (hasMag)
+			{
+				xm = m00 * x + m01 * y;
+				ym = m10 * x + m11 * y;
+			}
 			if (myangle >= anglerad)
 			{
-				DIRECT_A2D_ELEM(result, i, j) = getCTFP(x, y, is_positive);
+				DIRECT_A2D_ELEM(result, i, j) = getCTFPNoMag(xm, ym, is_positive);
 			}
 			else
 			{
-				DIRECT_A2D_ELEM(result, i, j) = getCTFP(x, y, !is_positive);
+				DIRECT_A2D_ELEM(result, i, j) = getCTFPNoMag(xm, ym, !is_positive);
 			}
 		}
 	}
@@ -545,11 +962,21 @@ void CTF::getCenteredImage(MultidimArray<RFLOAT> &result, RFLOAT Tm,
 	RFLOAT xs = (RFLOAT)XSIZE(result) * Tm;
 	RFLOAT ys = (RFLOAT)YSIZE(result) * Tm;
 
+	bool hasMag;
+	RFLOAT m00, m01, m10, m11;
+	getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
+
 	FOR_ALL_ELEMENTS_IN_ARRAY2D(result)
 	{
 		RFLOAT x = (RFLOAT)j / xs;
 		RFLOAT y = (RFLOAT)i / ys;
-		A2D_ELEM(result, i, j) = getCTF(x, y, do_abs, do_only_flip_phases, do_intact_until_first_peak, do_damping, 0.0, do_intact_after_first_peak);
+		if (hasMag)
+		{
+			const RFLOAT xd = m00 * x + m01 * y;
+			const RFLOAT yd = m10 * x + m11 * y;
+			x = xd; y = yd;
+		}
+		A2D_ELEM(result, i, j) = getCTFNoMag(x, y, do_abs, do_only_flip_phases, do_intact_until_first_peak, do_damping, 0.0, do_intact_after_first_peak);
 	}
 }
 
@@ -560,11 +987,21 @@ void CTF::get1DProfile(MultidimArray < RFLOAT > &result, RFLOAT angle, RFLOAT Tm
 	result.setXmippOrigin();
 	RFLOAT xs = (RFLOAT)XSIZE(result) * Tm; // assuming result is at the image size!
 
+	bool hasMag;
+	RFLOAT m00, m01, m10, m11;
+	getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
+
 	FOR_ALL_ELEMENTS_IN_ARRAY1D(result)
 	{
 		RFLOAT x = (COSD(angle) * (RFLOAT)i) / xs;
 		RFLOAT y = (SIND(angle) * (RFLOAT)i) / xs;
-		A1D_ELEM(result, i) = getCTF(x, y, do_abs, do_only_flip_phases, do_intact_until_first_peak, do_damping, 0.0, do_intact_after_first_peak);
+		if (hasMag)
+		{
+			const RFLOAT xd = m00 * x + m01 * y;
+			const RFLOAT yd = m10 * x + m11 * y;
+			x = xd; y = yd;
+		}
+		A1D_ELEM(result, i) = getCTFNoMag(x, y, do_abs, do_only_flip_phases, do_intact_until_first_peak, do_damping, 0.0, do_intact_after_first_peak);
 	}
 }
 
@@ -574,24 +1011,17 @@ void CTF::applyWeightEwaldSphereCurvature(MultidimArray<RFLOAT>& result, int ori
 	RFLOAT xs = (RFLOAT)orixdim * angpix;
 	RFLOAT ys = (RFLOAT)oriydim * angpix;
 
-	Matrix2D<RFLOAT> M(2,2);
-
-	if (obsModel != 0 && obsModel->hasMagMatrices)
-	{
-		M = obsModel->getMagMatrix(opticsGroup);
-	}
-	else
-	{
-		M.initIdentity();
-	}
+	bool hasMag;
+	RFLOAT m00, m01, m10, m11;
+	getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
 
 	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(result)
 	{
 		RFLOAT xu = (RFLOAT)jp / xs;
 		RFLOAT yu = (RFLOAT)ip / ys;
 
-		RFLOAT x = M(0,0) * xu + M(0,1) * yu;
-		RFLOAT y = M(1,0) * xu + M(1,1) * yu;
+		RFLOAT x = m00 * xu + m01 * yu;
+		RFLOAT y = m10 * xu + m11 * yu;
 
 		const RFLOAT astigDefocus = Axx * x * x + 2.0 * Axy * x * y + Ayy * y * y;
 		RFLOAT u2 = x * x + y * y;
@@ -617,14 +1047,24 @@ void CTF::applyWeightEwaldSphereCurvature_new(MultidimArray<RFLOAT>& result, int
 	const double as = angpix * s;
 	const double Dpx = particle_diameter / angpix;
 
+	bool hasMag;
+	RFLOAT m00, m01, m10, m11;
+	getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
+
 	for (int yi = 0; yi < s;  yi++)
 	for (int xi = 0; xi < sh; xi++)
 	{
-		const double x = xi / as;
-		const double y = yi < sh? yi / as : (yi - s) / as;
+		double x = xi / as;
+		double y = yi < sh? yi / as : (yi - s) / as;
+		if (hasMag)
+		{
+			const double xd = m00 * x + m01 * y;
+			const double yd = m10 * x + m11 * y;
+			x = xd; y = yd;
+		}
 
 		// shift of this frequency resulting from CTF:
-		const t2Vector<RFLOAT> shift2D = RFLOAT(1.0 / (2 * angpix * PI)) * getGammaGrad(x, y);
+		const t2Vector<RFLOAT> shift2D = RFLOAT(1.0 / (2 * angpix * PI)) * getGammaGradNoMag(x, y);
 		const double shift1D = 2.0 * shift2D.length();
 
 		// angle between the intersection points of the two circles and the center
@@ -634,7 +1074,7 @@ void CTF::applyWeightEwaldSphereCurvature_new(MultidimArray<RFLOAT>& result, int
 		RFLOAT A = (alpha == 0.0)? 0.0 : (1.0/PI) * (alpha - sin(alpha));
 
 		// abs. value of CTFR (no damping):
-		const double ctf_val = getCTF(x, y, true, false, false, false, 0.0);
+		const double ctf_val = getCTFNoMag(x, y, true, false, false, false, 0.0);
 
 		DIRECT_A2D_ELEM(result, yi, xi) = 1.0 + A * (2.0 * ctf_val - 1.0);
 

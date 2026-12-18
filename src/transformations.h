@@ -48,6 +48,11 @@
 
 #include "src/multidim_array.h"
 #include "src/euler.h"
+#include <algorithm>
+#include <cmath>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 
 #define IS_INV true
@@ -280,6 +285,69 @@ void applyGeometry(const MultidimArray<T>& V1,
         return;
     }
 
+    // For scalings the output matrix is resized outside to the final
+    // size instead of being resized inside the routine with the
+    // same size as the input matrix
+    if (XSIZE(V2) == 0)
+        V2.resize(V1);
+
+    // Fast exact 3D pure integer translation path (detected BEFORE A.inv() 4x4 SVD):
+    // bit-exact with trilinear interpolation (wx=wy=wz=0), zero-branch slice copy/fill, OpenMP-parallel.
+    if (V1.getDim() == 3 && !wrap
+        && V1.xdim == V2.xdim && V1.ydim == V2.ydim && V1.zdim == V2.zdim
+        && A(0, 0) == (RFLOAT)1. && A(1, 1) == (RFLOAT)1. && A(2, 2) == (RFLOAT)1. && A(3, 3) == (RFLOAT)1.
+        && A(0, 1) == (RFLOAT)0. && A(0, 2) == (RFLOAT)0.
+        && A(1, 0) == (RFLOAT)0. && A(1, 2) == (RFLOAT)0.
+        && A(2, 0) == (RFLOAT)0. && A(2, 1) == (RFLOAT)0.
+        && A(3, 0) == (RFLOAT)0. && A(3, 1) == (RFLOAT)0. && A(3, 2) == (RFLOAT)0.
+        && std::isfinite((double)A(0, 3)) && std::trunc((double)A(0, 3)) == (double)A(0, 3) && std::fabs((double)A(0, 3)) < 1e15
+        && std::isfinite((double)A(1, 3)) && std::trunc((double)A(1, 3)) == (double)A(1, 3) && std::fabs((double)A(1, 3)) < 1e15
+        && std::isfinite((double)A(2, 3)) && std::trunc((double)A(2, 3)) == (double)A(2, 3) && std::fabs((double)A(2, 3)) < 1e15)
+    {
+        const long long dx = inv ? (long long)A(0, 3) : -(long long)A(0, 3);
+        const long long dy = inv ? (long long)A(1, 3) : -(long long)A(1, 3);
+        const long long dz = inv ? (long long)A(2, 3) : -(long long)A(2, 3);
+        const long long xdim = (long long)V2.xdim;
+        const long long ydim = (long long)V2.ydim;
+        const long long zdim = (long long)V2.zdim;
+        const long long j_begin = std::max(0LL, std::min(xdim, -dx));
+        const long long j_end   = std::max(0LL, std::min(xdim, xdim - dx));
+        const long long copy_len = (j_end > j_begin) ? (j_end - j_begin) : 0LL;
+        const bool use_omp = (V2.nzyxdim > 65536)
+#ifdef _OPENMP
+            && !omp_in_parallel()
+#endif
+            ;
+
+        #pragma omp parallel for schedule(static) if(use_omp)
+        for (long long k = 0; k < zdim; k++)
+        {
+            const long long o1 = k + dz;
+            if (o1 < 0 || o1 >= zdim || copy_len == 0)
+            {
+                std::fill_n(&DIRECT_A3D_ELEM(V2, k, 0, 0), (size_t)(ydim * xdim), outside);
+                continue;
+            }
+            for (long long i = 0; i < ydim; i++)
+            {
+                T *dst_row = &DIRECT_A3D_ELEM(V2, k, i, 0);
+                const long long n1 = i + dy;
+                if (n1 < 0 || n1 >= ydim)
+                {
+                    std::fill_n(dst_row, (size_t)xdim, outside);
+                    continue;
+                }
+                if (j_begin > 0)
+                    std::fill_n(dst_row, (size_t)j_begin, outside);
+                const T *src_row = &DIRECT_A3D_ELEM(V1, o1, n1, j_begin + dx);
+                std::copy_n(src_row, (size_t)copy_len, dst_row + j_begin);
+                if (j_end < xdim)
+                    std::fill_n(dst_row + j_end, (size_t)(xdim - j_end), outside);
+            }
+        }
+        return;
+    }
+
     Matrix2D<RFLOAT> Ainv;
     const Matrix2D<RFLOAT> * Aptr=&A;
     if (!inv)
@@ -288,12 +356,6 @@ void applyGeometry(const MultidimArray<T>& V1,
         Aptr=&Ainv;
     }
     const Matrix2D<RFLOAT> &Aref=*Aptr;
-
-    // For scalings the output matrix is resized outside to the final
-    // size instead of being resized inside the routine with the
-    // same size as the input matrix
-    if (XSIZE(V2) == 0)
-        V2.resize(V1);
 
     if (V1.getDim() == 2)
     {
@@ -457,11 +519,8 @@ void applyGeometry(const MultidimArray<T>& V1,
     {
         // 3D transformation
 
-        int m1, n1, o1, m2, n2, o2;
-        RFLOAT x, y, z, xp, yp, zp;
         RFLOAT minxp, minyp, maxxp, maxyp, minzp, maxzp;
         int cen_x, cen_y, cen_z, cen_xp, cen_yp, cen_zp;
-        RFLOAT wx, wy, wz;
 
         // Find center of MultidimArray
         cen_z = (int)(V2.zdim / 2);
@@ -496,7 +555,17 @@ void applyGeometry(const MultidimArray<T>& V1,
         // this value at the output voxel
 
         // V2 is not initialised to 0 because all its pixels are rewritten
+        const bool use_omp_3d = (V2.nzyxdim > 65536)
+#ifdef _OPENMP
+            && !omp_in_parallel()
+#endif
+            ;
+        #pragma omp parallel for schedule(static) if(use_omp_3d)
         for (int k = 0; k < V2.zdim; k++)
+        {
+            int m1, n1, o1, m2, n2, o2;
+            RFLOAT x, y, z, xp, yp, zp;
+            RFLOAT wx, wy, wz;
             for (int i = 0; i < V2.ydim; i++)
             {
                 // Calculate position of the beginning of the row in the output
@@ -668,6 +737,7 @@ void applyGeometry(const MultidimArray<T>& V1,
                     zp += Aref(2, 0);
                 }
             }
+        }
     }
 }
 

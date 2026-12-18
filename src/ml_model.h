@@ -232,6 +232,8 @@ public:
 
 	// Process data on GPU
 	bool do_gpu;
+	int gpu_device_id;
+	size_t free_gpu_memory_bytes;
 
 	bool pseudo_halfsets;
 
@@ -277,6 +279,8 @@ public:
 		som(),
 		last_som_add_iter(0),
 		do_gpu(false),
+		gpu_device_id(-1),
+		free_gpu_memory_bytes(0),
 		pseudo_halfsets(false)
 	{
 		clear();
@@ -363,6 +367,8 @@ public:
 			helical_twist = MD.helical_twist;
 			helical_rise = MD.helical_rise;
 			do_gpu = MD.do_gpu;
+			gpu_device_id = MD.gpu_device_id;
+			free_gpu_memory_bytes = MD.free_gpu_memory_bytes;
 			pseudo_halfsets = MD.pseudo_halfsets;
 			ref_names = MD.ref_names;
 	        }
@@ -456,7 +462,12 @@ public:
 	// Set FourierTransforms in Projector of each class
 	// current_size will determine the size of the transform (in number of Fourier shells) to be held in the projector ( thisClass == -1  => do all classes this call)
 	void setFourierTransformMaps(bool update_tau2_spectra, int nr_threads = 1, RFLOAT strict_lowres_exp = -1,
-			   const MultidimArray<RFLOAT> *fourier_mask = NULL );
+			   const MultidimArray<RFLOAT> *fourier_mask = NULL,
+			   const std::vector<void*> *dst_tex_arrays_3d = NULL,
+			   std::vector<bool> *did_direct_uploads = NULL,
+			   const std::vector<int> *gpu_devices = NULL,
+			   const MultidimArray<RFLOAT> *focused_mask = NULL,
+			   const Matrix1D<RFLOAT> *focused_com = NULL );
 
 	// current_size will determine the size of the transform (in number of Fourier shells) to be held in the projector ( thisClass == -1  => do all classes this call)
 	void setFourierTransformMaps(bool update_tau2_spectra, std::vector<bool> ListCheapSetup, int nr_threads = 1, RFLOAT strict_lowres_exp = -1);
@@ -523,17 +534,20 @@ public:
 	void initialise(MlModel &_model, FileName fn_sym = "c1", bool asymmetric_padding = false, bool _skip_gridding = false, bool _pseudo_halfsets = false);
 
 	// Initialize all weighted sums to zero (with resizing the BPrefs to current_size)
-	void initZeros();
+	// Initialize all weighted sums to zero (with resizing the BPrefs to current_size)
+	// When skip_bpref_zero is true (pure GPU non-skip_align path), BPref data/weight are sized
+	// without zeroing because GPU bundle 0 overwrites them on download.
+	void initZeros(bool skip_bpref_zero = false);
 
-	// Return the current pack size
-	unsigned long long getPackSize();
+	// Return the current pack size (with_volumes=false packs only non-BPref scalars/spectra/pdf_direction)
+	unsigned long long getPackSize(bool with_volumes = true);
 
-	// Pack entire structure into one large MultidimArray<RFLOAT> for reading/writing to disc
-	// To save memory, the model itself will be cleared after packing.
-	void pack(MultidimArray<RFLOAT> &packed);
+	// Pack entire structure into one large MultidimArray<RFLOAT> for reading/writing to disc or MPI.
+	// When with_volumes=false, BPref data/weight are left untouched (used by D2 peer-memory reduction).
+	void pack(MultidimArray<RFLOAT> &packed, bool with_volumes = true);
 
 	// Fill the model again using unpack (this is the inverse operation from pack)
-	void unpack(MultidimArray<RFLOAT> &packed);
+	void unpack(MultidimArray<RFLOAT> &packed, bool with_volumes = true);
 
 	// Pack entire structure into one large MultidimArray<RFLOAT> for shipping over with MPI
 	// To save memory, the model itself will be cleared after packing.
@@ -544,6 +558,20 @@ public:
 	// Fill the model again using unpack (this is the inverse operation from pack)
 	void unpack(MultidimArray<RFLOAT> &packed, int piece, bool do_clear=true);
 
+};
+
+// RAII guard for safely overriding FourierTransformer global FFTW plan thread count around parallel regions
+struct ScopedFftwPlanThreads
+{
+	int prev_threads;
+	explicit ScopedFftwPlanThreads(int nthreads) : prev_threads(FourierTransformer::getFftwPlanThreads())
+	{
+		FourierTransformer::setFftwPlanThreads(nthreads);
+	}
+	~ScopedFftwPlanThreads()
+	{
+		FourierTransformer::setFftwPlanThreads(prev_threads);
+	}
 };
 
 #endif /* ML_MODEL_H_ */

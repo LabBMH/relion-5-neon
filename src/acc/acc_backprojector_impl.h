@@ -9,6 +9,9 @@
 //#include "src/acc/settings.h"
 //#include "src/acc/acc_backprojector.h"
 #include "src/acc/acc_projector.h"
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+#include "src/acc/cuda/e3_bp8_inner.cuh"
+#endif
 
 size_t AccBackprojector::setMdlDim(
 #ifdef _SYCL_ENABLED
@@ -18,9 +21,10 @@ size_t AccBackprojector::setMdlDim(
 			int inity, int initz,
 			int max_r, XFLOAT paddingFactor)
 {
+	const int eff_zdim = (zdim < 1) ? 1 : zdim;
 	if (xdim != mdlX ||
 		ydim != mdlY ||
-		zdim != mdlZ ||
+		eff_zdim != mdlZ ||
 		inity != mdlInitY ||
 		initz != mdlInitZ ||
 		max_r != maxR ||
@@ -30,9 +34,8 @@ size_t AccBackprojector::setMdlDim(
 
 		mdlX = xdim;
 		mdlY = ydim;
-		mdlZ = zdim;
-		if (mdlZ < 1) mdlZ = 1;
-		mdlXYZ = (size_t)xdim*(size_t)ydim*(size_t)zdim;
+		mdlZ = eff_zdim;
+		mdlXYZ = (size_t)xdim*(size_t)ydim*(size_t)mdlZ;
 		mdlInitY = inity;
 		mdlInitZ = initz;
 		maxR = max_r;
@@ -44,6 +47,26 @@ size_t AccBackprojector::setMdlDim(
 		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlReal,   mdlXYZ * sizeof(XFLOAT)));
 		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlImag,   mdlXYZ * sizeof(XFLOAT)));
 		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlWeight, mdlXYZ * sizeof(XFLOAT)));
+#ifndef ACC_DOUBLE_PRECISION
+		{
+			int dev = 0;
+			if (cudaGetDevice(&dev) != cudaSuccess)
+				dev = 0;
+			e3inner::computeInnerDims(mdlX, mdlInitY, mdlInitZ, mdlZ, innerNrBproj, dev, innerR, innerRep, innerXYZ, mdlY);
+			if (innerR > 0 && innerXYZ > 0)
+			{
+				const size_t inner_bytes = (size_t)innerRep * innerXYZ * sizeof(float4);
+				if (cudaMalloc((void**)&d_inner, inner_bytes) != cudaSuccess)
+				{
+					cudaGetLastError(); // graceful disable on OOM
+					d_inner = NULL;
+					innerR = 0;
+					innerRep = 1;
+					innerXYZ = 0;
+				}
+			}
+		}
+#endif
 #elif _HIP_ENABLED
 		HANDLE_ERROR(hipMalloc( (void**) &d_mdlReal,   mdlXYZ * sizeof(XFLOAT)));
 		HANDLE_ERROR(hipMalloc( (void**) &d_mdlImag,   mdlXYZ * sizeof(XFLOAT)));
@@ -87,6 +110,10 @@ void AccBackprojector::initMdl()
 	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT)));
 	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT)));
 	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT)));
+#ifndef ACC_DOUBLE_PRECISION
+	if (d_inner != NULL && innerXYZ > 0)
+		DEBUG_HANDLE_ERROR(cudaMemset(d_inner, 0, (size_t)innerRep * innerXYZ * sizeof(float4)));
+#endif
 #elif _HIP_ENABLED
 	DEBUG_HANDLE_ERROR(hipMemset( d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT)));
 	DEBUG_HANDLE_ERROR(hipMemset( d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT)));
@@ -105,11 +132,71 @@ void AccBackprojector::initMdl()
     voxelCount = mdlXYZ;
 }
 
+void AccBackprojector::resetMdl()
+{
+	if (mdlXYZ == 0 || d_mdlReal == NULL)
+		return;
+#ifdef _CUDA_ENABLED
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT), stream));
+#ifndef ACC_DOUBLE_PRECISION
+	if (d_inner != NULL && innerXYZ > 0)
+		DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_inner, 0, (size_t)innerRep * innerXYZ * sizeof(float4), stream));
+#endif
+#elif _HIP_ENABLED
+	DEBUG_HANDLE_ERROR(hipMemsetAsync(d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(hipMemsetAsync(d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(hipMemsetAsync(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT), stream));
+#elif _SYCL_ENABLED
+	stream->syclMemset(d_mdlReal, 0, mdlXYZ * sizeof(XFLOAT));
+	stream->syclMemset(d_mdlImag, 0, mdlXYZ * sizeof(XFLOAT));
+	stream->syclMemset(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT));
+	stream->waitAll();
+#else
+	memset(d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT));
+	memset(d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT));
+	memset(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT));
+#endif
+	voxelCount = mdlXYZ;
+}
+
+
+void AccBackprojector::flushInnerToMdl()
+{
+#ifdef _CUDA_ENABLED
+#ifndef ACC_DOUBLE_PRECISION
+	if (d_inner != NULL && innerR > 0 && innerXYZ > 0)
+	{
+		DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+		DEBUG_HANDLE_ERROR(cudaDeviceSynchronize());
+		DEBUG_HANDLE_ERROR(e3inner::launchFlushInnerToMdl(
+				d_inner, innerR, innerRep, innerXYZ,
+				d_mdlReal, d_mdlImag, d_mdlWeight,
+				(size_t)mdlX, (size_t)mdlX * (size_t)mdlY,
+				mdlInitY, mdlInitZ, stream));
+		DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+	}
+#endif
+#endif
+}
 
 void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
 {
 #ifdef _CUDA_ENABLED
 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
+#ifndef ACC_DOUBLE_PRECISION
+	if (d_inner != NULL && innerR > 0 && innerXYZ > 0)
+	{
+		// Non-atomic bijective flush requires all non-blocking classStreams to have completed BP8 writes
+		DEBUG_HANDLE_ERROR(cudaDeviceSynchronize());
+		DEBUG_HANDLE_ERROR(e3inner::launchFlushInnerToMdl(
+				d_inner, innerR, innerRep, innerXYZ,
+				d_mdlReal, d_mdlImag, d_mdlWeight,
+				(size_t)mdlX, (size_t)mdlX * (size_t)mdlY,
+				mdlInitY, mdlInitZ, stream));
+	}
+#endif
 
 	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( r, d_mdlReal,   mdlXYZ * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
 	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( i, d_mdlImag,   mdlXYZ * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
@@ -158,6 +245,7 @@ void AccBackprojector::clear()
 	maxR2 = 0;
 	padding_factor = 0;
 	allocaton_size = 0;
+	voxelCount = 0;
 
 	if (d_mdlReal != NULL)
 	{
@@ -179,10 +267,21 @@ void AccBackprojector::clear()
 		free(d_mdlImag);
 		free(d_mdlWeight);
 		delete [] mutexes;
+		mutexes = NULL;
 #endif
 
 		d_mdlReal = d_mdlImag = d_mdlWeight = NULL;
 	}
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	if (d_inner != NULL)
+	{
+		DEBUG_HANDLE_ERROR(cudaFree(d_inner));
+		d_inner = NULL;
+	}
+	innerR = 0;
+	innerRep = 1;
+	innerXYZ = 0;
+#endif
 }
 
 AccBackprojector::~AccBackprojector()
