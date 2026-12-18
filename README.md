@@ -8,22 +8,26 @@
 
 ---
 
-## Key Changes (`v5.0.0`)
+## What Is Different from Stock RELION 5.1.1?
 
-- **Dynamic GPU VRAM Allocation (Zero `--free_gpu_memory` Tuning)**: Replaces RELION's static pre-allocated GPU pool with a 0-byte 3-tier dynamic VRAM slab allocator and cross-process PCI-bus memory pressure coordination. Peak VRAM drops from `23.3 GiB` stock to `3.0-9.5 GiB` on 24 GiB GPUs (and from `9.7-10.8 GiB` to `2.4-6.4 GiB` on 11-12 GiB GPUs) across tested 2D, 3D, and InitialModel jobs, allowing `512^3` refinements and concurrent multi-job sharing without manual memory flags.
-- **Single Unified Multi-Arch Binary (`sm_75` / `sm_86` / `sm_89` / `sm_120`)**: Automatically inspects each GPU's L2 cache size and live free VRAM at runtime to select the E-step kernel policy, avoiding small-L2 stalls on 11-12 GiB Turing/Ampere GPUs while utilizing 72 MiB L2 Ada/Blackwell GPUs.
-- **Single-Particle Pipeline Acceleration (Measured vs Stock RELION 5.1.1)**:
-  - **3D Auto-Refine & Class3D**: On EMPIAR-10028 80S Ribosome (`360^3`, 105,247 particles, 2x RTX 4090, full convergence to `3.22-3.26 A`): **8.17x** iso-I/O (`--preread_images`, 29 vs 31 iters) and **9.68x** with NVMe streaming (`31` iters exact iso-iter, `134.5m -> 13.9m`) for Standard `Refine3D`; **14.64x** (`35` vs `36` iters, `329.3m -> 22.5m`, `3.1x` less host RAM) for `Refine3D + Blush`. Speedups are smaller on lower-L2/FP32-only GPUs (e.g., `2.50x` to `3.91x` across an 8-job 3D suite on 11-12 GiB Turing/Ampere cards).
-  - **2D Classification (`Class2D` VDAM & EM)**: **9.12x** on `Class2D VDAM` (`K=100`, 200 iters, `25.0m -> 2.7m`), **3.66x** on `Class2D EM` (first 3 full 105k iters), and **5.95x** on converged 25-iter `Class2D EM` (10k subset, `7.20 A`) via multi-class batched 2D GEMM, sparse coarse-to-fine candidates, tiled 2D backprojection, and a GPU-resident FP64 VDAM M-step.
-  - **De Novo `InitialModel` (3D VDAM)**: **10.22x** (`K=3`, 200 iters, 105k particles, `79.2m -> 7.7m`, 3D M-step `28.8x` faster) via resilient 3D gradient batching, gradient-enabled `BP8`, and multi-GPU peer-to-peer projector updates.
-  - **Bayesian Polishing (Default CPU + Opt-In GPU)**: **15.0x** on a 24-core CPU (`229.9s -> 15.3s`, 24 native `uint16` DEFLATE movies, bit-exact `0.0` determinism, CC `0.999994`) and **12.1x** with opt-in 2-GPU MPI `--gpu`. On high-core-count CPUs, the default CPU path is faster than `--gpu`; `--gpu` is primarily useful on low-core-count CPUs (4-8 cores) or shared hosts.
-  - **SPA Preprocessing & Utilities**: Opt-in GPU acceleration for `MotionCorr`, `Extract`, `Subtract`, `Reconstruct`, `CtfRefine`, `LocalRes`, `MaskCreate`, `PostProcess`, plus persistent `/dev/shm` `Blush` and `Topaz` daemons and native `CTFFIND 5.0.2` integration.
-- **Strictly Math-Preserving & Runtime Self-Checkable**: All performance optimizations preserve Gold-Standard half-set isolation (`0 / 105,247` subset mismatches, Half-2 corruption canary Half-1 pose diff `0.0000`, official Stock 5.1.1 PostProcess `3.25946 A`, masked map CC `0.9975-0.999998`). Every major optimization exposes a `RELION_*=0|1|2` environment toggle (`0` = disable, `1` = enable, `2` = live numerical self-check against the reference path).
-- **Strictly Opt-In Algorithmic Extensions (OFF by Default)**: Includes per-particle intensity scaling (`--per_particle_scale`), Huber-IRLS spatially regularized per-particle defocus (`--reg_defocus_sigma`), conservative dynamic auto-masking (`--dynamic_automask`), COM-pivoted RAM-subtracted focused refinement (`--focused_mask`, 0 GB disk bloat), Class3D early stopping, and out-of-process ecosystem tools (`Blush`, `SideSplitter GPU`, `spIsoNet`, `RECOVAR`, `Topaz`, `CTFFIND5`, `pyem`, `relion_neon_diag`). When omitted, behavior matches Stock RELION 5.1.1 algorithms.
+RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with four main differences:
+
+1. **Dynamic GPU Memory & Unified Multi-Arch Binary (No `--free_gpu_memory` Tuning)**
+   - Replaces Stock RELION's static GPU pre-allocation with a 0-byte 3-tier dynamic VRAM slab pool and cross-process GPU memory coordination, avoiding OOMs on 11-24 GiB GPUs, enabling concurrent multi-job GPU sharing, and fitting `512^3` refinements without manual memory flags.
+   - Compiles into a single binary across Turing (`sm_75`), Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`) GPUs and adapts kernel dispatch at runtime to each GPU's L2 cache size and live free VRAM.
+2. **Full-Pipeline GPU & CPU Acceleration (Math-Preserving, Default ON)**
+   - Accelerates `Refine3D`, `Class3D`, `MultiBody`, `Class2D` (VDAM & EM), `InitialModel` (3D VDAM), and Bayesian Polishing (hardened multi-core CPU engine by default plus opt-in `--gpu`), alongside opt-in `--gpu` utilities (`MotionCorr`, `Extract`, `Subtract`, `Reconstruct`, `CtfRefine`, `MaskCreate`, `PostProcess`, `LocalRes`).
+   - Reduces load on shared network file servers (NFS) and host RAM via local NVMe streaming (`--scratch_dir`), persistent `/dev/shm` Blush and Topaz daemons, buffered sequential I/O, and direct reading of native compressed `uint16` TIFF movies.
+3. **Strict Gold-Standard Parity, Built-In Self-Checks & Full Compatibility**
+   - Preserves Stock RELION 5.1.1 Gold-Standard half-set isolation (`0 / 105,247` subset mismatches, Half-2 corruption canary Half-1 pose diff `0.0000`, official Stock 5.1.1 PostProcess `3.25946 A`, masked map CC `0.9975-0.999998`), EM/VDAM math, Friedel symmetry, handedness, and CTF conventions.
+   - Every major optimization exposes a `RELION_*=0|1|2` runtime toggle (`0` = disable, `1` = enable, `2` = live side-by-side self-check against the reference path).
+   - Fully compatible in both directions with Stock RELION 5 projects, STAR files, half-maps, and masks.
+4. **Strictly Opt-In Algorithmic Extensions & Companion Tools (OFF by Default)**
+   - Additional modern SPA methods and out-of-process ecosystem tools are detailed in [New Opt-In Features & Companion Tools](#new-opt-in-features--companion-tools) below. When omitted, RELION-5 Neon runs Stock RELION 5.1.1 algorithms identically.
 
 ---
 
-## Summary of Benchmarks Across All Major SPA Jobs (vs Stock RELION 5.1.1)
+## Benchmarks vs Stock RELION 5.1.1 (All Major SPA Jobs)
 
 > **Transparency & Scope Note:** These benchmarks cover a **limited set of datasets and a limited number of `-np`, `--j`, and `--pool` configurations** on two test workstations. Real-world speedups and optimal thread/MPI settings will vary with dataset size, box size, symmetry, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for exact CLI flags, full-run vs fixed-iteration scope, iso-I/O vs streaming decompositions, CPU-only vs `--gpu` splits, and local NVMe vs NFS comparisons.
 
