@@ -27,9 +27,9 @@ RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with f
 
 ---
 
-## Benchmarks vs Stock RELION 5.1.1 (All Major SPA Jobs)
+## Benchmarks & Validation vs Stock RELION 5.1.1 (All Major SPA Jobs)
 
-> **Transparency & Scope Note:** These benchmarks cover a **limited set of datasets and a limited number of `-np`, `--j`, and `--pool` configurations** on two test workstations. Real-world speedups and optimal thread/MPI settings will vary with dataset size, box size, symmetry, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for exact CLI flags, full-run vs fixed-iteration scope, iso-I/O vs streaming decompositions, CPU-only vs `--gpu` splits, and local NVMe vs NFS comparisons.
+> **Transparency, Scope & Open Data Note:** These benchmarks cover a **limited set of datasets and a limited number of `-np`, `--j`, and `--pool` configurations** on our test workstations. Real-world speedups and optimal thread/MPI settings will vary with dataset size, box size, symmetry, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). Additional 100% public-dataset benchmarks (expanding GPU/CPU workstation coverage, large-box `448^3`/`512^3` scaling, Multi-Body, preprocessing/utilities, opt-in extensions, and controlled NVMe vs NFS runs) are actively being added, and the complete set of final output maps, 2D class averages, STAR files, and verification summaries will be uploaded publicly to **Zenodo** for independent inspection. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for exact CLI flags, full-run vs fixed-iteration scope, iso-I/O vs streaming decompositions, CPU-only vs `--gpu` splits, and local NVMe vs NFS comparisons.
 
 | Pipeline Stage | Scope | Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
 |---|---|---|---|---:|---:|---:|---|
