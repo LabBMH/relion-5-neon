@@ -1,0 +1,1634 @@
+--- a/pyem/cli/angdist.py
++++ b/pyem/cli/angdist.py
+@@ -105,7 +105,7 @@
+ 
+ 
+ def compute_histogram(data, bins=36):
+-    h, x, y = np.histogram2d(data[data.columns[0]], data[data.columns[1]], bins=bins, normed=True)
++    h, x, y = np.histogram2d(data[data.columns[0]], data[data.columns[1]], bins=bins, density=True)
+     xc = (x[:-1] + x[1:]) / 2
+     yc = (y[:-1] + y[1:]) / 2
+     coords = np.array([(xi, yi) for xi in xc for yi in yc])
+--- a/pyem/cli/csparc2star.py
++++ b/pyem/cli/csparc2star.py
+@@ -76,7 +76,11 @@
+             df = metadata.parse_cryosparc_2_cs(cs, passthroughs=args.input[1:], minphic=args.minphic,
+                                                boxsize=args.boxsize, swapxy=args.noswapxy,
+                                                invertx=args.invertx, inverty=args.inverty,
+-                                               max_header_size=args.max_header_size, allow_pickle=args.allow_pickle)
++                                               max_header_size=args.max_header_size, allow_pickle=args.allow_pickle,
++                                               copy_alpha=args.copy_alpha, copy_alpha_min=args.copy_alpha_min,
++                                               copy_anisomag=args.copy_anisomag,
++                                               auto_shift_psize=args.auto_shift_psize)
++            del cs
+         except (KeyError, ValueError) as e:
+             log.error(e, exc_info=True)
+             log.error("Required fields could not be mapped. Are you using the right input file(s)?")
+@@ -185,6 +189,16 @@
+     parser.add_argument("--allow-pickle", help="Use pickle for large .cs files - PERMITS ARBITRARY CODE EXECUTION",
+                         action="store_true")
+     parser.add_argument("--max-header-size", help="Set max header size for large .cs files", type=int, default=100000)
++    parser.add_argument("--copy-alpha", help="Copy alignments3D/alpha to rlnCtfScalefactor (opt-in)",
++                        action="store_true")
++    parser.add_argument("--copy-alpha-min", help="Copy alignments3D/alpha_min to rlnCtfScalefactor (opt-in)",
++                        action="store_true")
++    parser.add_argument("--copy-anisomag",
++                        help="Copy ctf/anisomag as I + M into rlnMagMat00..11, omitting isotropic zeros (opt-in)",
++                        action="store_true")
++    parser.add_argument("--auto-shift-psize",
++                        help="Automatically rescale shifts when alignments3D/psize_A differs from blob/psize_A (opt-in)",
++                        action="store_true")
+     parser.add_argument("--loglevel", "-l", type=str, default="WARNING", help="Logging level and debug output")
+     sys.exit(main(parser.parse_args()))
+ 
+--- a/pyem/cli/reconstruct.py
++++ b/pyem/cli/reconstruct.py
+@@ -21,7 +21,10 @@
+ import shlex
+ import subprocess
+ import sys
+-from pathos.multiprocessing import ProcessPool as Pool
++try:
++    from pathos.multiprocessing import ProcessPool as Pool
++except ImportError:
++    from multiprocessing import Pool
+ 
+ 
+ def main(args):
+--- a/pyem/cli/stack.py
++++ b/pyem/cli/stack.py
+@@ -17,6 +17,7 @@
+ #
+ # You should have received a copy of the GNU General Public License
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
++from collections import OrderedDict
+ import logging
+ import numpy as np
+ import os.path
+@@ -57,14 +58,29 @@
+                 if args.resort:
+                     df = df.sort_values([star.UCSF.IMAGE_ORIGINAL_PATH,
+                                          star.UCSF.IMAGE_ORIGINAL_INDEX])
+-                for idx, row in df.iterrows():
+-                    if args.stack_path is not None:
+-                        input_stack_path = os.path.join(args.stack_path, row[star.UCSF.IMAGE_ORIGINAL_PATH])
+-                    else:
+-                        input_stack_path = row[star.UCSF.IMAGE_ORIGINAL_PATH]
+-                    with mrc.ZSliceReader(input_stack_path) as reader:
+-                        i = row[star.UCSF.IMAGE_ORIGINAL_INDEX]
+-                        writer.write(reader.read(i))
++                paths = df[star.UCSF.IMAGE_ORIGINAL_PATH].to_numpy()
++                indices = df[star.UCSF.IMAGE_ORIGINAL_INDEX].to_numpy()
++                reader_cache = OrderedDict()
++                max_open = 64
++                try:
++                    for raw_path, slc_idx in zip(paths.tolist(), indices.tolist()):
++                        if args.stack_path is not None:
++                            input_stack_path = os.path.join(args.stack_path, raw_path)
++                        else:
++                            input_stack_path = raw_path
++                        reader = reader_cache.get(input_stack_path)
++                        if reader is None:
++                            if len(reader_cache) >= max_open:
++                                _, old_reader = reader_cache.popitem(last=False)
++                                old_reader.close()
++                            reader = mrc.ZSliceReader(input_stack_path)
++                            reader_cache[input_stack_path] = reader
++                        else:
++                            reader_cache.move_to_end(input_stack_path)
++                        writer.write(reader.read(slc_idx))
++                finally:
++                    for rdr in reader_cache.values():
++                        rdr.close()
+             elif fn.endswith(".par"):
+                 if args.stack_path is None:
+                     log.error(".par file input requires --stack-path")
+--- a/pyem/cli/star2bild.py
++++ b/pyem/cli/star2bild.py
+@@ -19,7 +19,46 @@
+ import numpy as np
+ import pandas as pd
+ import sys
+-from healpy import pix2ang
++try:
++    from healpy import pix2ang
++except ImportError:
++    def pix2ang(nside, ipix):
++        """Pure-NumPy HEALPix RING pix2ang(nside, ipix) matching healpy."""
++        ipix = np.asarray(ipix, dtype=np.int64)
++        npix = 12 * nside * nside
++        ncap = 2 * nside * (nside - 1)
++        z = np.empty(ipix.shape, dtype=np.float64)
++        phi = np.empty(ipix.shape, dtype=np.float64)
++
++        north = ipix < ncap
++        if np.any(north):
++            ip = ipix[north]
++            ph = (ip + 1) * 0.5
++            iring = np.floor(np.sqrt(ph - np.sqrt(np.floor(ph)))).astype(np.int64) + 1
++            iphi = (ip + 1) - 2 * iring * (iring - 1)
++            z[north] = 1.0 - (iring * iring) / (3.0 * nside * nside)
++            phi[north] = (iphi - 0.5) * np.pi / (2.0 * iring)
++
++        south = ipix >= (npix - ncap)
++        if np.any(south):
++            ip = npix - ipix[south]
++            ph = ip * 0.5
++            iring = np.floor(np.sqrt(ph - np.sqrt(np.floor(ph)))).astype(np.int64) + 1
++            iphi = 4 * iring + 1 - (ip - 2 * iring * (iring - 1))
++            z[south] = -1.0 + (iring * iring) / (3.0 * nside * nside)
++            phi[south] = (iphi - 0.5) * np.pi / (2.0 * iring)
++
++        eq = (~north) & (~south)
++        if np.any(eq):
++            ip = ipix[eq] - ncap
++            iring = ip // (4 * nside) + nside
++            iphi = (ip % (4 * nside)) + 1
++            shift = np.where(((iring - nside) & 1) == 0, 0.5, 1.0)
++            z[eq] = (2 * nside - iring) * (2.0 / (3.0 * nside))
++            phi[eq] = (iphi - shift) * (np.pi / (2.0 * nside))
++
++        theta = np.arccos(np.clip(z, -1.0, 1.0))
++        return theta, phi
+ from pyem import geom
+ from pyem import star
+ from pyem import util
+@@ -41,15 +80,30 @@
+         args.apix = star.calculate_apix(df)
+     if args.sym is not None:
+         args.sym = util.relion_symmetry_group(args.sym)
+-        df[star.Relion.ANGLEPSI] = 0
+-        rots = geom.e2r_vec(np.deg2rad(df[star.Relion.ANGLES].values))
+-        dfs = [star.transform_star(df, op, rots=rots) for op in args.sym]
+-        dfi = pd.concat(dfs, axis=0, keys=np.arange(len(args.sym)))
+-        newrots = np.array([geom.e2r_vec(np.deg2rad(x[star.Relion.ANGLES].values)) for x in dfs])
+-        mag = np.array([geom.phi5(r) for r in newrots.reshape(-1, 3, 3)]).reshape(len(args.sym), -1)
+-        idx = np.argmin(mag, axis=0)
+-        midx = [(i, a) for a, i in enumerate(idx)]
+-        df = dfi.loc[midx]
++        angles_rad = np.deg2rad(df[star.Relion.ANGLES].to_numpy(copy=True))
++        angles_rad[:, 2] = 0.0
++        rots = geom.e2r_vec(angles_rad)
++        ops = np.asarray(args.sym, dtype=np.float64)
++        eye3 = np.eye(3, dtype=np.float64)
++        best_mag = None
++        best_rots = None
++        for op in ops:
++            cand = np.matmul(rots, op)
++            diff = cand - eye3
++            mag = np.sqrt(np.sum(diff * diff, axis=(1, 2)))
++            if best_mag is None:
++                best_mag = mag
++                best_rots = cand
++            else:
++                better = mag < best_mag
++                best_mag[better] = mag[better]
++                best_rots[better] = cand[better]
++        best_eulers = np.rad2deg(geom.rot2euler(np.ascontiguousarray(best_rots)))
++        rot_deg = best_eulers[:, 0]
++        tilt_deg = best_eulers[:, 1]
++    else:
++        rot_deg = df[star.Relion.ANGLEROT].to_numpy()
++        tilt_deg = df[star.Relion.ANGLETILT].to_numpy()
+     nside = 2**args.healpix_order
+     angular_sampling = np.sqrt(3 / np.pi) * 60 / nside
+     theta, phi = pix2ang(nside, np.arange(12 * nside ** 2))
+@@ -58,10 +112,10 @@
+                           np.sin(theta) * np.sin(phi),
+                           np.cos(theta)))
+     kdtree = cKDTree(hp)
+-    st = np.sin(np.deg2rad(df[star.Relion.ANGLETILT]))
+-    ct = np.cos(np.deg2rad(df[star.Relion.ANGLETILT]))
+-    sp = np.sin(np.deg2rad(df[star.Relion.ANGLEROT]))
+-    cp = np.cos(np.deg2rad(df[star.Relion.ANGLEROT]))
++    st = np.sin(np.deg2rad(tilt_deg))
++    ct = np.cos(np.deg2rad(tilt_deg))
++    sp = np.sin(np.deg2rad(rot_deg))
++    cp = np.cos(np.deg2rad(rot_deg))
+     ptcls = np.column_stack((st * cp, st * sp, ct))
+     _, idx = kdtree.query(ptcls)
+     cnts = np.bincount(idx, minlength=theta.size)
+@@ -93,10 +147,12 @@
+     bild = np.hstack((base1, base2, np.ones((base1.shape[0], 1)) * width))
+     fmt_color = ".color %f 0 %f\n"
+     fmt_cyl = ".cylinder %f %f %f %f %f %f %f\n"
+-    with open(args.output, "w") as f:
++    with open(args.output, "w", buffering=4 * 1024 * 1024) as f:
++        lines = []
+         for i in idx:
+-            f.write(fmt_color % (color_scale[i], 1 - color_scale[i]))
+-            f.write(fmt_cyl % tuple(bild[i]))
++            lines.append(fmt_color % (color_scale[i], 1 - color_scale[i]))
++            lines.append(fmt_cyl % tuple(bild[i]))
++        f.write("".join(lines))
+     return 0
+ 
+ 
+--- a/pyem/cli/star.py
++++ b/pyem/cli/star.py
+@@ -17,7 +17,6 @@
+ #
+ # You should have received a copy of the GNU General Public License
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+-from six import iteritems
+ import glob
+ import json
+ import numpy as np
+@@ -45,7 +44,7 @@
+             c = df[star.Relion.CLASS].value_counts()
+             print("%s particles in %d classes" % ("{:,}".format(df.shape[0]), len(c)))
+             print("    ".join(['%d: %s (%.2f%%)' % (i, "{:,}".format(s), 100. * s / c.sum())
+-                               for i, s in iteritems(c.sort_index())]))
++                               for i, s in c.sort_index().items()]))
+         elif star.is_particle_star(df):
+             print("%s particles" % "{:,}".format(df.shape[0]))
+         if star.Relion.MICROGRAPH_NAME in df.columns:
+--- a/pyem/cli/subparticles.py
++++ b/pyem/cli/subparticles.py
+@@ -154,21 +154,25 @@
+         ops = [ops[k] for k in subgroups]
+         log.info("Subgroup search found %d operators" % len(subgroups))
+ 
+-    dfs = list(subparticle_expansion(df, ops, d, rotate=args.shift_only, invert=args.invert, adjust_defocus=args.adjust_defocus))
+- 
+-    if args.recenter:
+-        for s in dfs:
+-            star.recenter(s, inplace=True)
+-    
++    exp_gen = subparticle_expansion(
++        df, ops, d, rotate=args.shift_only, invert=args.invert, adjust_defocus=args.adjust_defocus)
++
+     if args.suffix is None and not args.skip_join:
++        dfs = list(exp_gen)
++        if args.recenter:
++            for s in dfs:
++                star.recenter(s, inplace=True)
+         if len(dfs) > 1:
+             df = util.interleave(dfs)
+         else:
+             df = dfs[0]
++        del dfs
+         df = star.compatible(df, relion2=args.relion2, inplace=True)
+         star.write_star(args.output, df, optics=(not args.relion2))
+     else:
+-        for i, s in enumerate(dfs):
++        for i, s in enumerate(exp_gen):
++            if args.recenter:
++                star.recenter(s, inplace=True)
+             s = star.compatible(s, relion2=args.relion2, inplace=True)
+             star.write_star(os.path.join(args.output, args.suffix + "_%d" % i), s, optics=(not args.relion2))
+     return 0
+--- a/pyem/geom/convert_numba.py
++++ b/pyem/geom/convert_numba.py
+@@ -15,11 +15,58 @@
+ #
+ # You should have received a copy of the GNU General Public License
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
++import os
++
++
++def _configure_numba_cache():
++    env_dir = os.environ.get("NUMBA_CACHE_DIR")
++    if env_dir:
++        try:
++            os.makedirs(env_dir, exist_ok=True)
++            return (os.access(env_dir, os.W_OK), env_dir)
++        except OSError:
++            return (False, None)
++    pkg_dir = os.path.dirname(os.path.abspath(__file__))
++    pycache = os.path.join(pkg_dir, "__pycache__")
++    pkg_writable = os.access(pycache, os.W_OK) if os.path.isdir(pycache) else os.access(pkg_dir, os.W_OK)
++    if pkg_writable:
++        return (True, None)
++    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
++    user_cache = os.path.join(base, "pyem-neon-numba")
++    try:
++        os.makedirs(user_cache, exist_ok=True)
++        if os.access(user_cache, os.W_OK):
++            os.environ["NUMBA_CACHE_DIR"] = user_cache
++            return (True, user_cache)
++    except OSError:
++        pass
++    return (False, None)
++
++
++# Configure NUMBA_CACHE_DIR BEFORE importing numba so numba.config.CACHE_DIR picks it up
++# on read-only installs; also update numba.config.CACHE_DIR if numba was imported earlier.
++_NUMBA_CAN_CACHE, _NUMBA_FALLBACK_CACHE_DIR = _configure_numba_cache()
++
+ import numba
+ import numpy as np
+ 
++if _NUMBA_FALLBACK_CACHE_DIR and not getattr(numba.config, "CACHE_DIR", ""):
++    numba.config.CACHE_DIR = _NUMBA_FALLBACK_CACHE_DIR
+ 
+-@numba.jit(nopython=True, nogil=True)
++
++def _safe_njit(**kwargs):
++    use_cache = kwargs.pop("cache", _NUMBA_CAN_CACHE)
++    def decorator(fn):
++        if use_cache:
++            try:
++                return numba.jit(nopython=True, cache=True, **kwargs)(fn)
++            except (RuntimeError, OSError):
++                pass
++        return numba.jit(nopython=True, cache=False, **kwargs)(fn)
++    return decorator
++
++
++@_safe_njit(nogil=True)
+ def rot2euler(r, out=None):
+     """Decompose rotation matrix into Euler angles"""
+     # assert(isrotation(r))
+@@ -192,7 +239,7 @@
+     return alpha, beta, gamma
+ 
+ 
+-@numba.jit(nopython=True, nogil=True)
++@_safe_njit(nogil=True)
+ def expmap(e, out=None):
+     """Convert axis-angle vector into 3D rotation matrix"""
+     # theta = np.linalg.norm(e)
+@@ -275,7 +322,146 @@
+     return g
+ 
+ 
+-@numba.jit(nopython=True, nogil=True, fastmath=True)
++@_safe_njit(nogil=True, parallel=True)
++def _expmap_to_euler_rad_f32(e, out):
++    epsilon = 1e-16
++    for i in numba.prange(len(e)):
++        theta = np.linalg.norm(e[i, ...])
++        if theta < 1e-16:
++            r00 = np.float32(1.0)
++            r02 = np.float32(0.0)
++            r10 = np.float32(0.0)
++            r12 = np.float32(0.0)
++            r20 = np.float32(0.0)
++            r21 = np.float32(0.0)
++            r22 = np.float32(1.0)
++        else:
++            wx = e[i, 0] / theta
++            wy = e[i, 1] / theta
++            wz = e[i, 2] / theta
++            s = np.sin(theta)
++            c = 1 - np.cos(theta)
++            w0 = s * wx
++            w1 = s * wy
++            w2 = s * wz
++            w00 = -(wx ** 2)
++            w11 = -(wy ** 2)
++            w22 = -(wz ** 2)
++            w01 = c * wx * wy
++            w02 = c * wx * wz
++            w12 = c * wy * wz
++            # Cast rotation matrix entries to float32 before rot2euler to match stock expmap(float32)
++            r00 = np.float32(1 + c * (w22 + w11))
++            r02 = np.float32(-w1 + w02)
++            r10 = np.float32(-w2 + w01)
++            r12 = np.float32(w0 + w12)
++            r20 = np.float32(w1 + w02)
++            r21 = np.float32(-w0 + w12)
++            r22 = np.float32(1 + c * (w11 + w00))
++
++        abs_sb = np.sqrt(r02 ** 2 + r12 ** 2)
++        if abs_sb > 16 * epsilon:
++            gamma = np.arctan2(r12, -r02)
++            alpha = np.arctan2(r21, r20)
++            if np.abs(np.sin(gamma)) < epsilon:
++                sign_sb = np.sign(-r02) / np.cos(gamma)
++            else:
++                sign_sb = np.sign(r12) if np.sin(gamma) > 0 else -np.sign(r12)
++            beta = np.arctan2(sign_sb * abs_sb, r22)
++        else:
++            if np.sign(r22) > 0:
++                alpha = np.float32(0.0)
++                beta = np.float32(0.0)
++                gamma = np.arctan2(-r10, r00)
++            else:
++                alpha = np.float32(0.0)
++                beta = np.float32(np.pi)
++                gamma = np.arctan2(r10, -r00)
++        out[i, 0] = alpha
++        out[i, 1] = beta
++        out[i, 2] = gamma
++    return out
++
++
++@_safe_njit(nogil=True, parallel=True)
++def _expmap_to_euler_rad_f64(e, out):
++    epsilon = 1e-16
++    for i in numba.prange(len(e)):
++        theta = np.linalg.norm(e[i, ...])
++        if theta < 1e-16:
++            r00 = 1.0
++            r02 = 0.0
++            r10 = 0.0
++            r12 = 0.0
++            r20 = 0.0
++            r21 = 0.0
++            r22 = 1.0
++        else:
++            wx = e[i, 0] / theta
++            wy = e[i, 1] / theta
++            wz = e[i, 2] / theta
++            s = np.sin(theta)
++            c = 1 - np.cos(theta)
++            w0 = s * wx
++            w1 = s * wy
++            w2 = s * wz
++            w00 = -(wx ** 2)
++            w11 = -(wy ** 2)
++            w22 = -(wz ** 2)
++            w01 = c * wx * wy
++            w02 = c * wx * wz
++            w12 = c * wy * wz
++            r00 = 1 + c * (w22 + w11)
++            r02 = -w1 + w02
++            r10 = -w2 + w01
++            r12 = w0 + w12
++            r20 = w1 + w02
++            r21 = -w0 + w12
++            r22 = 1 + c * (w11 + w00)
++
++        abs_sb = np.sqrt(r02 ** 2 + r12 ** 2)
++        if abs_sb > 16 * epsilon:
++            gamma = np.arctan2(r12, -r02)
++            alpha = np.arctan2(r21, r20)
++            if np.abs(np.sin(gamma)) < epsilon:
++                sign_sb = np.sign(-r02) / np.cos(gamma)
++            else:
++                sign_sb = np.sign(r12) if np.sin(gamma) > 0 else -np.sign(r12)
++            beta = np.arctan2(sign_sb * abs_sb, r22)
++        else:
++            if np.sign(r22) > 0:
++                alpha = 0.0
++                beta = 0.0
++                gamma = np.arctan2(-r10, r00)
++            else:
++                alpha = 0.0
++                beta = np.pi
++                gamma = np.arctan2(r10, -r00)
++        out[i, 0] = alpha
++        out[i, 1] = beta
++        out[i, 2] = gamma
++    return out
++
++
++def expmap_to_euler_deg(e, out=None):
++    """Fused parallel Rodrigues axis-angle -> RELION Euler angles (degrees).
++    Preserves exact stock e.dtype rotation-matrix cast before rot2euler (never fastmath)."""
++    e = np.ascontiguousarray(np.atleast_2d(e))
++    if e.dtype == np.float32:
++        if out is None:
++            out = np.empty((len(e), 3), dtype=np.float32)
++        _expmap_to_euler_rad_f32(e, out)
++        np.rad2deg(out, out=out)
++        return out
++    e64 = e.astype(np.float64, copy=False)
++    if out is None:
++        out = np.empty((len(e64), 3), dtype=np.float64)
++    _expmap_to_euler_rad_f64(e64, out)
++    np.rad2deg(out, out=out)
++    return out
++
++
++@_safe_njit(nogil=True)
+ def e2r_vec(eu, out=None):
+     eu = np.atleast_2d(eu)
+     if out is None:
+--- a/pyem/geom/__init__.py
++++ b/pyem/geom/__init__.py
+@@ -1,7 +1,24 @@
+ # Copyright (C) 2018 Daniel Asarnow
+ # University of California, San Francisco
+-from .geom import *
+-from .geom_numba import *
+-from .convert_numba import *
+-from .quat import *
+-from .quat_numba import *
++import importlib
++
++_SUBMODULES = ("convert_numba", "geom", "geom_numba", "quat", "quat_numba", "convert")
++_CACHE = {}
++
++
++def __getattr__(name):
++    if name in _SUBMODULES:
++        mod = importlib.import_module("." + name, __name__)
++        globals()[name] = mod
++        return mod
++    for sub in _SUBMODULES:
++        mod = _CACHE.get(sub)
++        if mod is None:
++            mod = importlib.import_module("." + sub, __name__)
++            _CACHE[sub] = mod
++        if hasattr(mod, name):
++            val = getattr(mod, name)
++            globals()[name] = val
++            return val
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++
+--- a/pyem/__init__.py
++++ b/pyem/__init__.py
+@@ -1,8 +1,19 @@
+ # Copyright (C) 2016-2018 Daniel Asarnow
+ # University of Calfornia, San Francisco
+-from . import metadata
+-from . import mrc
+-from . import star
+-from . import util
+-from . import vop
++import importlib
++
++__all__ = ["algo", "ctf", "geom", "metadata", "mrc", "plot", "star", "util", "vop"]
++
++
++def __getattr__(name):
++    if name in __all__:
++        mod = importlib.import_module("." + name, __name__)
++        globals()[name] = mod
++        return mod
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++
++
++def __dir__():
++    return sorted(list(globals().keys()) + __all__)
++
+ 
+--- a/pyem/metadata/cryosparc2.py
++++ b/pyem/metadata/cryosparc2.py
+@@ -21,7 +21,6 @@
+ import numpy as np
+ import os.path
+ import pandas as pd
+-from pyem import geom
+ from pyem import star
+ from pyem import util
+ 
+@@ -117,14 +116,24 @@
+         pass
+         # df[star.Relion.EVENZERNIKE] = cs['ctf/tetra_A']
+     if 'ctf/anisomag' in cs.dtype.names:
+-        df[star.Relion.MAGMAT00] = cs['ctf/anisomag'][:, 0]
+-        df[star.Relion.MAGMAT01] = cs['ctf/anisomag'][:, 1]
+-        df[star.Relion.MAGMAT10] = cs['ctf/anisomag'][:, 2]
+-        df[star.Relion.MAGMAT11] = cs['ctf/anisomag'][:, 3]
++        anisomag = cs['ctf/anisomag']
++        if not np.all(anisomag == 0):
++            df[star.Relion.MAGMAT00] = 1.0 + anisomag[:, 0]
++            df[star.Relion.MAGMAT01] = anisomag[:, 1]
++            df[star.Relion.MAGMAT10] = anisomag[:, 2]
++            df[star.Relion.MAGMAT11] = 1.0 + anisomag[:, 3]
+     return df
+ 
+ 
+-def cryosparc_2_cs_model_parameters(cs, df=None, minphic=0):
++def _assign_field(df, cols, arr):
++    if isinstance(cols, (list, tuple)):
++        for j, c in enumerate(cols):
++            df[c] = arr[:, j]
++    else:
++        df[cols] = arr
++
++
++def cryosparc_2_cs_model_parameters(cs, df=None, minphic=0, copy_alpha=False, copy_alpha_min=False):
+     model = {u'split': star.Relion.RANDOMSUBSET,
+              u'shift': star.Relion.ORIGINS,
+              u'pose': star.Relion.ANGLES,
+@@ -134,7 +143,8 @@
+              u'slice_pow': None,
+              u'image_pow': None,
+              u'cross_cor': None,
+-             u'alpha': None,
++             u'alpha': star.Relion.CTFSCALEFACTOR if (copy_alpha and not copy_alpha_min) else None,
++             u'alpha_min': star.Relion.CTFSCALEFACTOR if copy_alpha_min else None,
+              u'weight': None,
+              u'pose_ess': None,
+              u'shift_ess': None,
+@@ -150,18 +160,23 @@
+         for k in model:
+             if model[k] is not None:
+                 name = u'alignments3D/' + k
+-                df[model[k]] = pd.DataFrame(cs[name])
++                if name in cs.dtype.names:
++                    _assign_field(df, model[k], cs[name])
+     # CryoSPARC v4.5+
+     elif u'alignments3D_multi/class_posterior' in cs.dtype.names:
+         log.info("Assigning pose from most likely 3D classes using alignments3D_multi columns")
+         cls = np.argmax(cs['alignments3D_multi/class_posterior'], axis=1)
+-        cls_prob = cs['alignments3D_multi/class_posterior'][range(cls.shape[0]), cls]
++        row_idx = np.arange(cls.shape[0])
++        cls_prob = cs['alignments3D_multi/class_posterior'][row_idx, cls]
+         for k in model:
+             if model[k] is not None:
+                 if k == u'split':  # singleton column
+-                    df[model[k]] = pd.DataFrame(cs['alignments3D_multi/split'])
++                    if 'alignments3D_multi/split' in cs.dtype.names:
++                        _assign_field(df, model[k], cs['alignments3D_multi/split'])
+                 else:
+-                    df[model[k]] = pd.DataFrame(cs['alignments3D_multi/' + k][range(cls.shape[0]), cls, ...])
++                    name = 'alignments3D_multi/' + k
++                    if name in cs.dtype.names:
++                        _assign_field(df, model[k], cs[name][row_idx, cls, ...])
+ 
+         if minphic > 0:
+             df.drop(df.loc[cls_prob < minphic].index, inplace=True)
+@@ -170,12 +185,14 @@
+         log.info("Assigning pose from most likely 3D classes")
+         phic = np.array([cs[p] for p in phic_names if u'alignments2D' not in p])
+         cls = np.argmax(phic, axis=0)
+-        cls_prob = phic[cls, range(cls.shape[0])]
++        row_idx = np.arange(cls.shape[0])
++        cls_prob = phic[cls, row_idx]
+         for k in model:
+             if model[k] is not None:
+                 names = [n for n in cs.dtype.names if n.endswith(k)]
+-                df[model[k]] = pd.DataFrame(np.array(
+-                    [cs[names[c]][i] for i, c in enumerate(cls)]))
++                if len(names) > 0:
++                    stacked = np.stack([cs[nm] for nm in names], axis=0)
++                    _assign_field(df, model[k], stacked[cls, row_idx])
+         if minphic > 0:
+             df.drop(df.loc[cls_prob < minphic].index, inplace=True)
+     elif u'alignments2D/class_posterior' in cs.dtype.names:
+@@ -185,7 +202,8 @@
+         for k in model:
+             if model[k] is not None:
+                 name = "alignments2D/" + k
+-                df[model[k]] = pd.DataFrame(cs[name])
++                if name in cs.dtype.names:
++                    _assign_field(df, model[k], cs[name])
+     else:
+         log.info("Particle poses not found")
+     return df
+@@ -294,16 +312,36 @@
+ 
+ 
+ def parse_cryosparc_2_cs(csfile, passthroughs=None, minphic=0, boxsize=None,
+-                         swapxy=False, invertx=False, inverty=False, max_header_size=100000, allow_pickle=False):
++                         swapxy=False, invertx=False, inverty=False, max_header_size=100000, allow_pickle=False,
++                         copy_alpha=False, copy_alpha_min=False, copy_anisomag=False, auto_shift_psize=False):
+ 
+     log = logging.getLogger('root')
+     log.info("Reading primary input file")
+     cs = csfile if type(csfile) is np.ndarray else np.load(csfile, max_header_size=max_header_size, allow_pickle=allow_pickle)
++    cs_names = set(cs.dtype.names)
+     df = util.dataframe_from_records_mapped(cs, general)
+     df = cryosparc_2_cs_particle_locations(cs, df, swapxy=swapxy, invertx=invertx, inverty=inverty)
+-    df = cryosparc_2_cs_model_parameters(cs, df, minphic=minphic)
++    if u'alignments3D/psize_A' in cs_names:
++        df["__align_psize__"] = cs[u'alignments3D/psize_A']
++    elif u'alignments3D_multi/psize_A' in cs_names and u'alignments3D_multi/class_posterior' in cs_names:
++        ap = cs[u'alignments3D_multi/psize_A']
++        if ap.ndim == 2:
++            cls_tmp = np.argmax(cs['alignments3D_multi/class_posterior'], axis=1)
++            df["__align_psize__"] = ap[np.arange(cls_tmp.shape[0]), cls_tmp]
++        else:
++            df["__align_psize__"] = ap
++    if copy_anisomag and 'ctf/anisomag' in cs_names:
++        anisomag = cs['ctf/anisomag']
++        if not np.all(anisomag == 0):
++            df[star.Relion.MAGMAT00] = 1.0 + anisomag[:, 0]
++            df[star.Relion.MAGMAT01] = anisomag[:, 1]
++            df[star.Relion.MAGMAT10] = anisomag[:, 2]
++            df[star.Relion.MAGMAT11] = 1.0 + anisomag[:, 3]
+     df = cryosparc_2_cs_array_parameters(cs, df)
+     df = cryosparc_2_cs_filament_parameters(cs, df)
++    df = cryosparc_2_cs_model_parameters(cs, df, minphic=minphic,
++                                         copy_alpha=copy_alpha, copy_alpha_min=copy_alpha_min)
++    del cs
+     if passthroughs is not None:
+         for passthrough in passthroughs:
+             if type(passthrough) is np.ndarray:
+@@ -312,21 +350,41 @@
+             else:
+                 log.info("Reading auxiliary file %s" % passthrough)
+                 pt = np.load(passthrough, max_header_size=max_header_size, allow_pickle=allow_pickle)
+-            names = [n for n in pt.dtype.names if n != 'uid' and n not in cs.dtype.names]
++            names = [n for n in pt.dtype.names if n != 'uid' and n not in cs_names]
+             if len(names) > 0:
+                 ptdf = util.dataframe_from_records_mapped(pt, {**general, **micrograph})
+                 ptdf = cryosparc_2_cs_particle_locations(pt, ptdf, swapxy=swapxy, invertx=invertx, inverty=inverty)
+                 # ptdf = cryosparc_2_cs_model_parameters(pt, ptdf, minphic=minphic)
+                 ptdf = cryosparc_2_cs_array_parameters(pt, ptdf)
+                 ptdf = cryosparc_2_cs_filament_parameters(pt, ptdf)
++                if copy_anisomag and 'ctf/anisomag' in pt.dtype.names and star.Relion.MAGMAT00 not in df.columns:
++                    anisomag = pt['ctf/anisomag']
++                    if not np.all(anisomag == 0):
++                        ptdf[star.Relion.MAGMAT00] = 1.0 + anisomag[:, 0]
++                        ptdf[star.Relion.MAGMAT01] = anisomag[:, 1]
++                        ptdf[star.Relion.MAGMAT10] = anisomag[:, 2]
++                        ptdf[star.Relion.MAGMAT11] = 1.0 + anisomag[:, 3]
++                del pt
+                 key = star.UCSF.UID
+                 log.info("Trying to merge: %s" % ", ".join(names))
+                 fields = [c for c in ptdf.columns if c not in df.columns]
+                 log.info("Merging: %s" % ", ".join(fields))
+-                df = star.smart_merge(df, ptdf, fields=fields, key=key)
++                if len(fields) > 0:
++                    if (len(df) == len(ptdf)
++                            and star.UCSF.UID in df.columns
++                            and star.UCSF.UID in ptdf.columns
++                            and np.array_equal(df[star.UCSF.UID].to_numpy(), ptdf[star.UCSF.UID].to_numpy())):
++                        for c in fields:
++                            df[c] = ptdf[c].to_numpy()
++                    else:
++                        df = star.smart_merge(df, ptdf, fields=fields, key=key)
++                del ptdf
+             else:
++                del pt
+                 log.info("This file contains no new information and will be ignored")
+ 
++    align_psize = df.pop("__align_psize__").to_numpy() if "__align_psize__" in df.columns else None
++
+     if sys.version_info >= (3, 0):
+         df = star.decode_byte_strings(df, fmt='UTF-8', inplace=True)
+ 
+@@ -346,8 +404,27 @@
+         log.info("Converting PHASESHIFT from degrees to radians")
+         df[star.Relion.PHASESHIFT] = np.rad2deg(df[star.Relion.PHASESHIFT])
+ 
++    if align_psize is not None and star.Relion.IMAGEPIXELSIZE in df.columns and len(df) > 0:
++        blob_psize = df[star.Relion.IMAGEPIXELSIZE].to_numpy()
++        if not np.allclose(align_psize, blob_psize, rtol=1e-4, atol=1e-6):
++            log.warning(
++                "alignments3D/psize_A (%.6f) differs from blob/psize_A (%.6f); "
++                "refinement pixel size differs from extracted particle pixel size "
++                "(use --auto-shift-psize or --boxsize to rescale shifts if needed)",
++                float(align_psize[0]), float(blob_psize[0]))
++            if auto_shift_psize and boxsize is None and star.Relion.ORIGINX in df.columns:
++                scale = (align_psize / blob_psize).astype(df[star.Relion.ORIGINX].dtype, copy=False)
++                df[star.Relion.ORIGINX] = df[star.Relion.ORIGINX].to_numpy() * scale
++                df[star.Relion.ORIGINY] = df[star.Relion.ORIGINY].to_numpy() * scale
++                log.info("Rescaled particle shifts by alignments3D/psize_A / blob/psize_A")
++
+     if star.Relion.ORIGINX in df.columns and boxsize is not None:
+-        df[star.Relion.ORIGINS] *= cs["blob/shape"][0] / boxsize
++        if star.Relion.IMAGESIZE in df.columns:
++            scale = df[star.Relion.IMAGESIZE].to_numpy() / boxsize
++            df[star.Relion.ORIGINX] = df[star.Relion.ORIGINX].to_numpy() * scale
++            df[star.Relion.ORIGINY] = df[star.Relion.ORIGINY].to_numpy() * scale
++        else:
++            log.warning("Cannot rescale shifts for --boxsize %s: blob/shape (rlnImageSize) not found", str(boxsize))
+ 
+     if star.Relion.RANDOMSUBSET in df.columns:
+         log.info("Changing RANDOMSUBSET to 1-based index")
+@@ -365,8 +442,11 @@
+         df[star.Relion.OPTICSGROUP] += 1
+ 
+     if df.columns.intersection(star.Relion.ANGLES).size == len(star.Relion.ANGLES):
++        from pyem import geom
+         log.info("Converting Rodrigues coordinates to Euler angles")
+-        df[star.Relion.ANGLES] = np.rad2deg(geom.rot2euler(geom.expmap(df[star.Relion.ANGLES].values)))
++        eulers_deg = geom.expmap_to_euler_deg(df[star.Relion.ANGLES].to_numpy())
++        for j, col in enumerate(star.Relion.ANGLES):
++            df[col] = eulers_deg[:, j]
+         log.info("Converted Rodrigues coordinates to Euler angles")
+     elif star.Relion.ANGLEPSI in df:
+         log.info("Converting ANGLEPSI from degrees to radians")
+@@ -374,11 +454,22 @@
+     elif star.is_particle_star(df):
+         log.warning("Angular alignment parameters not found")
+ 
+-    # for cases where the incoming .cs file was exported by CryoSPARC
++    # for cases where the incoming .cs file was exported by CryoSPARC (scan ALL unique paths)
+     for path_field in [*star.Relion.PATH_FIELDS, *star.UCSF.PATH_FIELDS]:
+-        if path_field in df:
+-            if '>' in df[path_field].iloc[0]:
+-                df[path_field] = df[path_field].apply(lambda x: x.replace('>', '', 1))
++        if path_field in df and len(df) > 0:
++            codes, uniques = pd.factorize(df[path_field].to_numpy(), sort=False)
++            if any(isinstance(u, str) and '>' in u for u in uniques):
++                cleaned = np.array(
++                    [u.replace('>', '', 1) if isinstance(u, str) else u for u in uniques],
++                    dtype=object)
++                if (codes < 0).any():
++                    out = np.empty(len(codes), dtype=object)
++                    mask = codes >= 0
++                    out[mask] = cleaned[codes[mask]]
++                    out[~mask] = None
++                    df[path_field] = out
++                else:
++                    df[path_field] = cleaned[codes]
+                 log.info(f"Removed '>' from paths in field {path_field}")
+ 
+     return df
+--- a/pyem/metadata/__init__.py
++++ b/pyem/metadata/__init__.py
+@@ -1,4 +1,23 @@
+ # Copyright (C) 2022 Daniel Asarnow
+-from .cistem import *
+-from .cryosparc0 import *
+-from .cryosparc2 import *
++import importlib
++
++_SUBMODULES = ("cryosparc2", "cryosparc0", "cistem")
++_CACHE = {}
++
++
++def __getattr__(name):
++    if name in _SUBMODULES:
++        mod = importlib.import_module("." + name, __name__)
++        globals()[name] = mod
++        return mod
++    for sub in _SUBMODULES:
++        mod = _CACHE.get(sub)
++        if mod is None:
++            mod = importlib.import_module("." + sub, __name__)
++            _CACHE[sub] = mod
++        if hasattr(mod, name):
++            val = getattr(mod, name)
++            globals()[name] = val
++            return val
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++
+--- a/pyem/mrc.py
++++ b/pyem/mrc.py
+@@ -212,7 +212,7 @@
+ class ZSliceReader:
+     def __init__(self, fname):
+         self.path = fname
+-        self.f = open(self.path)
++        self.f = open(self.path, 'rb', buffering=4 * 1024 * 1024)
+         self.nx, self.ny, self.nz, datatype = np.fromfile(self.f, dtype=np.int32, count=4)
+         self.shape = (self.nx, self.ny)
+         self.size = self.nx * self.ny
+@@ -223,7 +223,7 @@
+         self.i = 0
+ 
+     def read(self, i):
+-        self.i = i
++        self.i = int(i)
+         if self.i >= self.nz:
+             raise IOError("Index %d out of bounds for stack of size %d" % (i, self.nz))
+         self.f.seek(HEADER_LEN + self.i * self.dtype.itemsize * self.size)
+@@ -238,7 +238,7 @@
+         self.i = 0
+         return self
+ 
+-    def next(self):
++    def __next__(self):
+         try:
+             item = self.read(self.i)
+         except IOError:
+@@ -246,6 +246,8 @@
+         self.i += 1
+         return item
+ 
++    next = __next__
++
+     def __enter__(self):
+         return self
+ 
+@@ -280,7 +282,7 @@
+             self.i = self.i0 = int(hdr["nz"])
+             self.f.seek(0, os.SEEK_END)
+         else:
+-            self.f = open(self.path, 'wb')
++            self.f = open(self.path, 'wb', buffering=4 * 1024 * 1024)
+             # self.f.seek(HEADER_LEN)  # Results in a sparse file?
+             self.f.write(b'\x00' * HEADER_LEN)
+ 
+--- a/pyem/star/io.py
++++ b/pyem/star/io.py
+@@ -16,58 +16,119 @@
+ #
+ # You should have received a copy of the GNU General Public License
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
++import os
+ import re
+-import pandas as pd
+-import starfile
+ import sys
++import numpy as np
++import pandas as pd
+ from pyem.star.star import Relion, augment_star_ucsf, check_defaults, sort_fields, sort_records, simplify_star_ucsf, \
+     is_particle_star
+ 
++_IO_BUFFER_SIZE = 4 * 1024 * 1024  # 4 MiB buffered I/O
++_WRITE_CHUNK_ROWS = 65536
++_DATA_STOP_RE = re.compile(rb'^[ \t\r\f\v]*\r?\n|^[ \t]*data', re.MULTILINE)
++
+ 
+-def star_table_offsets(star_path):
++def star_table_offsets(star_path, nrows=None):
+     tables = {}
+-    with open(star_path) as f:
+-        l = f.readline()  # Current line
+-        ln = 0  # Current line number.
+-        offset = 0  # Char offset of current table.
+-        cnt = 0  # Number of tables.
+-        data_line = 0  # First line of a table's data.
+-        in_table = False  # True if file cursor is inside a table.
+-        in_loop = False  # True if file cursor is inside a loop header.
+-        blank_terminates = False  # True if a blank line should terminate a table.
++    early_nrows = nrows if (nrows is not None and nrows < sys.maxsize) else None
++    with open(star_path, 'rb') as f:
++        ln = 0  # Current line number
++        offset = 0  # Byte offset of current table
++        lineno = 0
++        data_line = 0  # First line of a table's data
++        in_table = False
++        in_loop = False
++        blank_terminates = False
+         table_name = None
+-        while l:
+-            if l.lstrip().startswith("data"):
+-                if table_name is not None and table_name not in tables:  # Unterminated table without a loop.
++
++        file_pos = 0  # Byte offset in file corresponding to start of `buf`
++        carry = b''
++
++        while True:
++            raw = f.read(_IO_BUFFER_SIZE)
++            eof = (len(raw) == 0)
++            if eof:
++                if not carry:
++                    break
++                buf = carry
++                carry = b''
++                limit = len(buf)
++            else:
++                buf = carry + raw if carry else raw
++                last_nl = buf.rfind(b'\n')
++                if last_nl == -1:
++                    carry = buf
++                    continue
++                limit = last_nl + 1
++                carry = buf[limit:]
++
++            pos = 0
++            while pos < limit:
++                if in_table and blank_terminates:
++                    # Fast C-speed scan across loop data rows until blank line or next data_ block
++                    m = _DATA_STOP_RE.search(buf, pos, limit)
++                    stop = m.start() if m is not None else limit
++                    tail_no_nl = False
++                    if stop > pos and stop == limit and eof and buf[stop - 1:stop] != b'\n':
++                        last_nl_in = buf.rfind(b'\n', pos, stop)
++                        tail_start = (last_nl_in + 1) if last_nl_in != -1 else pos
++                        if buf[tail_start:stop].strip():
++                            tail_no_nl = True
++                        else:
++                            stop = tail_start
++                    if stop > pos:
++                        n_rows = buf.count(b'\n', pos, stop) + (1 if tail_no_nl else 0)
++                        ln += n_rows
++                        pos = stop
++                        if (early_nrows is not None
++                                and table_name != Relion.OPTICDATA
++                                and (Relion.OPTICDATA in tables or table_name == "data_")
++                                and (ln - data_line) >= early_nrows):
++                            tables[table_name] = (offset, lineno, data_line + early_nrows, early_nrows)
++                            return tables
++                        if pos >= limit:
++                            break
++
++                nl = buf.find(b'\n', pos, limit)
++                line_end = (nl + 1) if nl != -1 else limit
++                line_b = buf[pos:line_end]
++                ls = line_b.lstrip()
++
++                if ls.startswith(b'data'):
++                    if table_name is not None and table_name not in tables:  # Unterminated table without a loop.
++                        in_table = False
++                        tables[table_name] = (offset, lineno, ln - 1, ln - data_line - 1)
++                    table_name = line_b.strip().decode('utf-8', errors='replace')
++                    if in_table:
++                        tables[table_name] = (offset, lineno, ln - 1, ln - data_line - 1)
++                    in_table = True
++                    in_loop = False
++                    blank_terminates = False
++                    offset = file_pos + line_end  # Record byte offset right after data_ line
++                    lineno = ln
++                if ls.startswith(b'loop'):
++                    in_loop = True
++                elif in_loop and not line_b.startswith(b'_'):
++                    in_loop = False
++                    blank_terminates = True
++                    data_line = ln
++                if blank_terminates and in_table and len(ls) == 0:  # Allow blank line to terminate table.
+                     in_table = False
+-                    tables[table_name] = (offset, lineno, ln - 1, ln - data_line - 1)
+-                table_name = l.strip()
+-                if in_table:
+-                    tables[table_name] = (offset, lineno, ln - 1, ln - data_line - 1)
+-                in_table = True
+-                in_loop = False
+-                blank_terminates = False
+-                offset = f.tell()  # Record byte offset of table.
+-                lineno = ln  # Record start line of table.
+-                cnt += 1  # Increment table count.
+-            if l.lstrip().startswith("loop"):
+-                in_loop = True
+-            elif in_loop and not l.startswith("_"):
+-                in_loop = False
+-                blank_terminates = True
+-                data_line = ln
+-            if blank_terminates and in_table and l.isspace():  # Allow blankline to terminate table.
+-                in_table = False
+-                tables[table_name] = (offset, lineno, ln - 1, ln - data_line)
+-            l = f.readline()  # Read next line.
+-            ln += 1  # Increment line number.
++                    tables[table_name] = (offset, lineno, ln - 1, ln - data_line)
++
++                pos = line_end
++                ln += 1
++
++            file_pos += limit
++
+         if in_table and table_name not in tables:
+             tables[table_name] = (offset, lineno, ln, ln - data_line)
+         return tables
+ 
+ 
+ def parse_star(star_path, keep_index=False, augment=True, nrows=sys.maxsize):
+-    tables = star_table_offsets(star_path)
++    tables = star_table_offsets(star_path, nrows=nrows if nrows < sys.maxsize else None)
+     dfs = {t: parse_star_table(star_path, offset=tables[t][0], nrows=min(tables[t][3], nrows), keep_index=keep_index)
+            for t in tables}
+     if Relion.OPTICDATA in dfs:
+@@ -92,7 +153,7 @@
+ 
+ 
+ def parse_star_tables(star_path, keep_index=False, nrows=sys.maxsize):
+-    tables = star_table_offsets(star_path)
++    tables = star_table_offsets(star_path, nrows=nrows if nrows < sys.maxsize else None)
+     dfs = {}
+     for t in tables:
+         if tables[t][2] == tables[t][3]:
+@@ -106,9 +167,9 @@
+ 
+ def parse_star_table(star_path, offset=0, nrows=None, keep_index=False):
+     headers, ln = parse_star_table_header(star_path, offset=offset, keep_index=keep_index)
+-    with open(star_path, 'r') as f:
++    with open(star_path, 'r', buffering=_IO_BUFFER_SIZE) as f:
+         f.seek(offset)
+-        df = pd.read_csv(f, delimiter='\s+', header=None, skiprows=ln, nrows=nrows)
++        df = pd.read_csv(f, sep=r'\s+', header=None, skiprows=ln, nrows=nrows)
+     df.columns = headers
+     return df
+ 
+@@ -136,24 +197,89 @@
+     return headers, ln
+ 
+ 
++def _write_df_chunked(f, df, chunk_rows=_WRITE_CHUNK_ROWS):
++    n_rows = len(df)
++    if n_rows == 0:
++        return
++
++    col_specs = []
++    fmts = []
++    all_fast_dtypes = True
++    for c in df.columns:
++        arr = df[c].to_numpy()
++        dt = arr.dtype
++        if np.issubdtype(dt, np.floating):
++            col_specs.append(('f', arr))
++            fmts.append('%.6f')
++        elif np.issubdtype(dt, np.integer) and not np.issubdtype(dt, np.bool_):
++            col_specs.append(('i', arr))
++            fmts.append('%d')
++        elif dt == object or np.issubdtype(dt, np.str_):
++            col_specs.append(('s', arr))
++            fmts.append('%s')
++        else:
++            all_fast_dtypes = False
++            break
++
++    if not all_fast_dtypes:
++        for start in range(0, n_rows, chunk_rows):
++            df.iloc[start:min(n_rows, start + chunk_rows)].to_csv(
++                f, sep=' ', header=False, index=False, float_format='%.6f')
++        return
++
++    row_fmt = ' '.join(fmts) + '\n'
++    for start in range(0, n_rows, chunk_rows):
++        end = min(n_rows, start + chunk_rows)
++        chunk_ok = True
++        col_lists = []
++        for kind, arr in col_specs:
++            sub = arr[start:end]
++            if kind == 'f':
++                if not np.isfinite(sub).all():
++                    chunk_ok = False
++                    break
++                col_lists.append(sub.tolist())
++            elif kind == 'i':
++                col_lists.append(sub.tolist())
++            else:
++                sub_list = sub.tolist()
++                if any((not isinstance(x, str)) or (' ' in x) or ('"' in x) or ('\n' in x) or ('\r' in x)
++                       for x in sub_list):
++                    chunk_ok = False
++                    break
++                col_lists.append(sub_list)
++        if chunk_ok:
++            if len(col_lists) == 1:
++                f.write(''.join(map(row_fmt.__mod__, col_lists[0])))
++            else:
++                f.write(''.join(map(row_fmt.__mod__, zip(*col_lists))))
++        else:
++            df.iloc[start:end].to_csv(f, sep=' ', header=False, index=False, float_format='%.6f')
++
++
+ def write_star_table(star_path, df, table="data_", resort_fields=True, mode='w'):
+-    indexed = re.search("#\d+$", df.columns[0]) is not None  # Check first column for '#N' index.
++    indexed = re.search(r"#\d+$", df.columns[0]) is not None  # Check first column for '#N' index.
+     if not indexed:
+         if resort_fields:
+             df = sort_fields(df, inplace=True)
+         names = [idx + " #%d" % (i + 1) for i, idx in enumerate(df.columns)]
+     else:
+         names = df.columns
+-    with open(star_path, mode) as f:
+-        f.write('\n')
+-        f.write(table + '\n')
+-        f.write('\n')
+-        f.write("loop_" + '\n')
+-        for name in names:
+-            line = name + " \n"
+-            line = line if line.startswith('_') else '_' + line
+-            f.write(line)
+-    df.to_csv(star_path, mode='a', sep=' ', header=False, index=False, float_format='%.6f')
++
++    header_lines = ['\n', table + '\n', '\n', 'loop_\n']
++    for name in names:
++        line = name + " \n"
++        line = line if line.startswith('_') else '_' + line
++        header_lines.append(line)
++    header_str = ''.join(header_lines)
++
++    if isinstance(star_path, (str, bytes, os.PathLike)):
++        with open(star_path, mode, buffering=_IO_BUFFER_SIZE) as f:
++            f.write(header_str)
++            _write_df_chunked(f, df)
++    else:
++        star_path.write(header_str)
++        _write_df_chunked(star_path, df)
+ 
+ 
+ def write_star_series(star_path, series, table="data_general", resort_fields=True, mode='w'):
+@@ -161,23 +287,30 @@
+     if resort_fields:
+         series = series.sort_index()
+     series.index = [i if i.startswith("_") else "_" + i for i in series.index]
+-    with open(star_path, mode) as f:
+-        f.write('\n')
+-        f.write(table + '\n')
+-        f.write('\n')
+-        series.to_csv(f, sep=' ', header=False, float_format='%.6f')
+-        f.write('\n')
++    if isinstance(star_path, (str, bytes, os.PathLike)):
++        with open(star_path, mode, buffering=_IO_BUFFER_SIZE) as f:
++            f.write('\n')
++            f.write(table + '\n')
++            f.write('\n')
++            series.to_csv(f, sep=' ', header=False, float_format='%.6f')
++            f.write('\n')
++    else:
++        star_path.write('\n')
++        star_path.write(table + '\n')
++        star_path.write('\n')
++        series.to_csv(star_path, sep=' ', header=False, float_format='%.6f')
++        star_path.write('\n')
+ 
+ 
+ def write_star_tables(star_path, dfs, resort_fields=True):
+-    for i, t in enumerate(dfs):
+-        mode = 'w' if i == 0 else 'a+'
+-        if isinstance(dfs[t], pd.DataFrame):
+-            write_star_table(star_path, dfs[t], table=t, resort_fields=resort_fields, mode=mode)
+-        elif isinstance(dfs[t], pd.Series):
+-            write_star_series(star_path, dfs[t], table=t, resort_fields=resort_fields, mode=mode)
+-        else:
+-            raise TypeError("STAR table must have type DataFrame or Series")
++    with open(star_path, 'w', buffering=_IO_BUFFER_SIZE) as f:
++        for t in dfs:
++            if isinstance(dfs[t], pd.DataFrame):
++                write_star_table(f, dfs[t], table=t, resort_fields=resort_fields)
++            elif isinstance(dfs[t], pd.Series):
++                write_star_series(f, dfs[t], table=t, resort_fields=resort_fields)
++            else:
++                raise TypeError("STAR table must have type DataFrame or Series")
+ 
+ 
+ def write_star(star_path, df, resort_fields=True, resort_records=False, simplify=True, optics=True):
+@@ -191,9 +324,18 @@
+     if optics:
+         if Relion.OPTICSGROUP not in df:
+             df[Relion.OPTICSGROUP] = 1
+-        gb = df.groupby(Relion.OPTICSGROUP)
+-        df_optics = gb[df.columns.intersection(Relion.OPTICSGROUPTABLE)].first().reset_index(drop=False)
+-        df = df.drop(columns=Relion.OPTICSGROUPTABLE, errors="ignore")
++        optics_cols = [c for c in df.columns if c in Relion.OPTICSGROUPTABLE]
++        og_vals = df[Relion.OPTICSGROUP].to_numpy()
++        if (len(og_vals) > 0
++                and (og_vals == og_vals[0]).all()
++                and (not optics_cols or not df.iloc[0][optics_cols].isna().any())):
++            df_optics = df.iloc[[0]][[Relion.OPTICSGROUP] + optics_cols].reset_index(drop=True)
++        else:
++            gb = df.groupby(Relion.OPTICSGROUP, sort=True)
++            df_optics = gb[optics_cols].first().reset_index(drop=False)
++        optics_set = set(Relion.OPTICSGROUPTABLE)
++        keep_cols = [c for c in df.columns if c not in optics_set]
++        df = df[keep_cols]
+         data_table = Relion.PARTICLEDATA if is_particle_star(df) else Relion.MICROGRAPHDATA
+         dfs = {Relion.OPTICDATA: df_optics, data_table: df}
+         write_star_tables(star_path, dfs, resort_fields=resort_fields)
+@@ -228,6 +370,7 @@
+ 
+ 
+ def parse_starfile(star_path, augment=True):
++    import starfile
+     dfs = starfile.read(star_path, always_dict=True)
+     df = denormalize_star_tables(dfs, augment=augment)
+     return df
+@@ -250,6 +393,7 @@
+ 
+ 
+ def write_starfile(star_path, df, resort_fields=True, resort_records=False, simplify=True, optics=True):
++    import starfile
+     if not star_path.endswith(".star"):
+         star_path += ".star"
+     if resort_records:
+--- a/pyem/star/star.py
++++ b/pyem/star/star.py
+@@ -22,9 +22,22 @@
+ import numpy as np
+ import pandas as pd
+ from math import modf
+-from pyem.geom import e2r_vec
+-from pyem.geom import rot2euler
+-from pyem.util import natsort_values
++from pyem.util import natsort_values, index_natsorted_compat
++
++
++def _map_unique_strings(series, fn):
++    vals = series.to_numpy()
++    if len(vals) == 0:
++        return vals
++    codes, uniques = pd.factorize(vals, sort=False)
++    mapped = np.array([fn(u) for u in uniques], dtype=object)
++    if (codes < 0).any():
++        out = np.empty(len(codes), dtype=object)
++        mask = codes >= 0
++        out[mask] = mapped[codes[mask]]
++        out[~mask] = None
++        return out
++    return mapped[codes]
+ 
+ 
+ class Relion:
+@@ -324,8 +337,7 @@
+ 
+ def replace_field_path(df, path, field=Relion.MICROGRAPH_NAME, inplace=False):
+     df = df if inplace else df.copy()
+-    df[field] = df[field].apply(
+-        lambda x: os.path.join(path, os.path.basename(x)))
++    df[field] = _map_unique_strings(df[field], lambda x: os.path.join(path, os.path.basename(x)))
+     return df
+ 
+ def set_original_fields(df, inplace=False):
+@@ -464,6 +476,7 @@
+         newstar = df.copy()
+ 
+     if rots is None:
++        from pyem.geom import e2r_vec
+         rots = e2r_vec(np.deg2rad(df[Relion.ANGLES].values))
+ 
+     if invert:
+@@ -474,6 +487,7 @@
+     else:
+         newrots = np.dot(rots, r)  # Works with 3D array and list of 2D arrays.
+     if rotate:
++        from pyem.geom import rot2euler
+         angles = np.rad2deg(rot2euler(newrots))
+         newstar[Relion.ANGLES] = angles
+ 
+@@ -519,13 +533,13 @@
+             df[UCSF.IMAGE_ORIGINAL_INDEX] = pd.to_numeric(df[UCSF.IMAGE_ORIGINAL_INDEX]) - 1
+ 
+     if UCSF.IMAGE_PATH in df:
+-        df[UCSF.IMAGE_BASENAME] = df[UCSF.IMAGE_PATH].apply(os.path.basename)
++        df[UCSF.IMAGE_BASENAME] = _map_unique_strings(df[UCSF.IMAGE_PATH], os.path.basename)
+ 
+     if UCSF.IMAGE_ORIGINAL_PATH in df:
+-        df[UCSF.IMAGE_ORIGINAL_BASENAME] = df[UCSF.IMAGE_ORIGINAL_PATH].apply(os.path.basename)
++        df[UCSF.IMAGE_ORIGINAL_BASENAME] = _map_unique_strings(df[UCSF.IMAGE_ORIGINAL_PATH], os.path.basename)
+ 
+     if Relion.MICROGRAPH_NAME in df:
+-        df[UCSF.MICROGRAPH_BASENAME] = df[Relion.MICROGRAPH_NAME].apply(os.path.basename)
++        df[UCSF.MICROGRAPH_BASENAME] = _map_unique_strings(df[Relion.MICROGRAPH_NAME], os.path.basename)
+ 
+     if Relion.MICROGRAPHPIXELSIZE in df and Relion.IMAGEPIXELSIZE in df:
+         df[UCSF.PARTICLEBINNING] = df[Relion.IMAGEPIXELSIZE] / df[Relion.MICROGRAPHPIXELSIZE]
+@@ -533,15 +547,27 @@
+     return df
+ 
+ 
++def _compose_image_name(idx_series, path_series):
++    idx_arr = idx_series.to_numpy()
++    path_arr = path_series.to_numpy()
++    if len(idx_arr) == 0:
++        return np.empty(0, dtype=object)
++    if np.issubdtype(idx_arr.dtype, np.integer):
++        idx_1 = idx_arr + 1
++        if int(idx_1.min()) >= 0:
++            return [f"{i:06d}@{p}" for i, p in zip(idx_1.tolist(), path_arr.tolist())]
++        return ["%.6d@%s" % (i, p) for i, p in zip(idx_1.tolist(), path_arr.tolist())]
++    return idx_series.map(lambda x: "%.6d" % (x + 1)).str.cat(path_series, sep="@")
++
++
+ def simplify_star_ucsf(df, resort_index=False, inplace=True, drop=True):
+     df = df if inplace else df.copy()
+     if UCSF.IMAGE_ORIGINAL_INDEX in df and UCSF.IMAGE_ORIGINAL_PATH in df:
+-        df[Relion.IMAGE_ORIGINAL_NAME] = df[UCSF.IMAGE_ORIGINAL_INDEX].map(
+-            lambda x: "%.6d" % (x + 1)).str.cat(df[UCSF.IMAGE_ORIGINAL_PATH],
+-                                                sep="@")
++        df[Relion.IMAGE_ORIGINAL_NAME] = _compose_image_name(
++            df[UCSF.IMAGE_ORIGINAL_INDEX], df[UCSF.IMAGE_ORIGINAL_PATH])
+     if UCSF.IMAGE_INDEX in df and UCSF.IMAGE_PATH in df:
+-        df[Relion.IMAGE_NAME] = df[UCSF.IMAGE_INDEX].map(
+-            lambda x: "%.6d" % (x + 1)).str.cat(df[UCSF.IMAGE_PATH], sep="@")
++        df[Relion.IMAGE_NAME] = _compose_image_name(
++            df[UCSF.IMAGE_INDEX], df[UCSF.IMAGE_PATH])
+ 
+     if pd.Series(UCSF.ZERNIKE_COEFS_ODD).isin(df.columns).all():
+         df[Relion.ODDZERNIKE] = df[UCSF.ZERNIKE_COEFS_ODD].astype(str).agg(",".join, axis=1)
+@@ -575,11 +601,55 @@
+ 
+ def sort_records(df, inplace=False):
+     df = df if inplace else df.copy()
++    if len(df) <= 1:
++        return df
+     if is_particle_star(df):
+-        if UCSF.IMAGE_INDEX in df:
+-            # df.sort_values([UCSF.IMAGE_PATH, UCSF.IMAGE_INDEX], inplace=True)
++        if UCSF.IMAGE_INDEX in df and UCSF.IMAGE_PATH in df:
++            idx = df[UCSF.IMAGE_INDEX].to_numpy()
++            paths = df[UCSF.IMAGE_PATH].to_numpy()
++            codes, uniques = pd.factorize(paths, sort=False)
++            can_fast = (
++                np.issubdtype(idx.dtype, np.integer)
++                and int(idx.min()) >= 0
++                and not (codes < 0).any()
++                and all(isinstance(u, str) for u in uniques)
++            )
++            if can_fast:
++                u_order = index_natsorted_compat([u + "_" for u in uniques])
++                sorted_u = uniques[u_order]
++                # Fast path is provably exact iff no adjacent sorted unique paths have a
++                # prefix + "_" conflict or an identical natsort numeric key (e.g. "a01" vs "a1").
++                _ns_re = re.compile(r"(\d+)")
++                def _nk(s):
++                    parts = _ns_re.split(s)
++                    return tuple(int(tok) if (i & 1) else tok for i, tok in enumerate(parts))
++                has_conflict = False
++                if len(sorted_u) > 1:
++                    prev_u = sorted_u[0]
++                    prev_nk = _nk(prev_u)
++                    for k in range(1, len(sorted_u)):
++                        cur_u = sorted_u[k]
++                        cur_nk = _nk(cur_u)
++                        if cur_u.startswith(prev_u + "_") or cur_nk == prev_nk:
++                            has_conflict = True
++                            break
++                        prev_u = cur_u
++                        prev_nk = cur_nk
++                if not has_conflict:
++                    rank = np.empty(len(uniques), dtype=np.int64)
++                    rank[u_order] = np.arange(len(uniques), dtype=np.int64)
++                    order = np.lexsort((idx, rank[codes]))
++                    return df.iloc[order].copy(deep=False)
+             df = natsort_values(df, df[UCSF.IMAGE_PATH] + "_" + df[UCSF.IMAGE_INDEX].astype(str), inplace=True)
+     elif Relion.MICROGRAPH_NAME in df:
++        vals = df[Relion.MICROGRAPH_NAME].to_numpy()
++        codes, uniques = pd.factorize(vals, sort=False)
++        if not (codes < 0).any() and len(uniques) < len(vals):
++            u_order = index_natsorted_compat(uniques)
++            rank = np.empty(len(uniques), dtype=np.int64)
++            rank[u_order] = np.arange(len(uniques), dtype=np.int64)
++            order = np.argsort(rank[codes], kind="mergesort")
++            return df.iloc[order].copy(deep=False)
+         df = natsort_values(df, Relion.MICROGRAPH_NAME, inplace=True)
+     return df
+ 
+@@ -619,7 +689,7 @@
+         df[Relion.IMAGEDIMENSION] = 2
+ 
+     if Relion.OPTICSGROUPNAME in df and Relion.OPTICSGROUP not in df:
+-        df[Relion.OPTICSGROUP] = df[Relion.OPTICSGROUPNAME].astype('category').cat.codes
++        df[Relion.OPTICSGROUP] = df[Relion.OPTICSGROUPNAME].astype('category').cat.codes + 1
+     elif Relion.OPTICSGROUP in df and Relion.OPTICSGROUPNAME not in df:
+         df[Relion.OPTICSGROUPNAME] = "opticsGroup" + df[Relion.OPTICSGROUP].astype(str)
+ 
+@@ -682,13 +752,18 @@
+ 
+ def strip_path_uids(df, inplace=False, count=-1):
+     df = df if inplace else df.copy()
++    if count == 0:
++        return df
+     pat = re.compile("[0-9]{21}_")
++    sub_count = 0 if count < 0 else count
+     if UCSF.IMAGE_PATH in df:
+-        df[UCSF.IMAGE_PATH] = df[UCSF.IMAGE_PATH].str.replace(pat, "", regex=True, n=count)
++        df[UCSF.IMAGE_PATH] = _map_unique_strings(
++            df[UCSF.IMAGE_PATH], lambda s: pat.sub("", s, count=sub_count) if isinstance(s, str) else s)
+     elif Relion.IMAGE_NAME in df:
+         df[Relion.IMAGE_NAME] = df[Relion.IMAGE_NAME].str.replace(pat, "", regex=True, n=count)
+     if Relion.MICROGRAPH_NAME in df:
+-        df[Relion.MICROGRAPH_NAME] = df[Relion.MICROGRAPH_NAME].str.replace(pat, "", regex=True, n=count)
++        df[Relion.MICROGRAPH_NAME] = _map_unique_strings(
++            df[Relion.MICROGRAPH_NAME], lambda s: pat.sub("", s, count=sub_count) if isinstance(s, str) else s)
+     return df
+ 
+ 
+@@ -698,7 +773,8 @@
+                    UCSF.IMAGE_PATH]
+     for f in byte_fields:
+         if f in df:
+-            df[f] = df[f].apply(lambda x: x.decode(fmt))
++            df[f] = _map_unique_strings(
++                df[f], lambda x: x.decode(fmt) if isinstance(x, (bytes, bytearray, np.bytes_)) else x)
+     return df
+ 
+ 
+--- a/pyem/util/__init__.py
++++ b/pyem/util/__init__.py
+@@ -1,7 +1,25 @@
+ # Copyright (C) 2018 Daniel Asarnow
+ # University of California, San Francisco
+ from .util import *
+-from ..geom.convert import *
+-from ..geom.quat_numba import *
+-from ..geom.quat import normq
+-from ..geom.quat import meanq
++
++_LAZY_GEOM_EXPORTS = None
++
++
++def __getattr__(name):
++    global _LAZY_GEOM_EXPORTS
++    if _LAZY_GEOM_EXPORTS is None:
++        from ..geom import convert, quat_numba, quat
++        exports = {}
++        for mod in (convert, quat_numba):
++            for k in dir(mod):
++                if not k.startswith("_"):
++                    exports[k] = getattr(mod, k)
++        exports["normq"] = quat.normq
++        exports["meanq"] = quat.meanq
++        _LAZY_GEOM_EXPORTS = exports
++    if name in _LAZY_GEOM_EXPORTS:
++        val = _LAZY_GEOM_EXPORTS[name]
++        globals()[name] = val
++        return val
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++
+--- a/pyem/util/util.py
++++ b/pyem/util/util.py
+@@ -18,19 +18,34 @@
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ from __future__ import absolute_import
+ import bisect
+-import natsort
++import re
++try:
++    import natsort
++except ImportError:
++    natsort = None
+ import numpy as np
+ import pandas as pd
+ import subprocess
+ from shutil import which
+-from .. import geom
+-from .. import mrc
+-from .. import vop
++
++_NATSORT_SPLIT_RE = re.compile(r"(\d+)")
++
++
++def _natsort_key(s):
++    parts = _NATSORT_SPLIT_RE.split(s)
++    return (tuple(int(tok) if (i & 1) else tok for i, tok in enumerate(parts)), s)
++
++
++def index_natsorted_compat(seq):
++    if natsort is not None:
++        return np.asarray(natsort.index_natsorted(seq), dtype=np.int64)
++    keys = [_natsort_key(str(x)) for x in seq]
++    return np.asarray(sorted(range(len(keys)), key=keys.__getitem__), dtype=np.int64)
+ 
+ 
+ def cent2edge(bins):
+     """Convert bin centers to bin edges"""
+-    return np.r_[-np.Inf, 0.5 * (bins[:-1] + bins[1:]), np.Inf]
++    return np.r_[-np.inf, 0.5 * (bins[:-1] + bins[1:]), np.inf]
+ 
+ 
+ def relion_symmetry_group(sym):
+@@ -65,6 +80,21 @@
+ 
+ 
+ def interleave(dfs, drop=True):
++    if len(dfs) == 0:
++        return pd.DataFrame()
++    if len(dfs) == 1:
++        return dfs[0].reset_index(drop=drop)
++    n0 = len(dfs[0])
++    idx0 = dfs[0].index
++    if all(len(d) == n0 and d.index.equals(idx0) for d in dfs[1:]):
++        k = len(dfs)
++        out = pd.concat(dfs, ignore_index=True)
++        order = np.arange(k * n0, dtype=np.int64).reshape(k, n0).T.ravel()
++        out = out.iloc[order]
++        if drop:
++            return out.reset_index(drop=True)
++        out.index = np.repeat(idx0.to_numpy(), k)
++        return out
+     return pd.concat(dfs).sort_index(kind="mergesort").reset_index(drop=drop)
+ 
+ 
+@@ -80,10 +110,22 @@
+ 
+ 
+ def dataframe_from_records_mapped(rec, field_dict):
+-    names = list(set([str(k) for k in field_dict if field_dict[k] is not None and k in rec.dtype.names]))
+-    df = pd.DataFrame.from_records(rec[names])
+-    df.columns = [field_dict[k] for k in names]
+-    return df
++    rec_names = set(rec.dtype.names)
++    data = {}
++    for k, v in field_dict.items():
++        if v is not None and k in rec_names:
++            arr = rec[k]
++            if arr.ndim == 1:
++                if arr.dtype.kind == 'S' and len(arr) > 256:
++                    uniques, inv = np.unique(arr, return_inverse=True)
++                    u_obj = np.empty(len(uniques), dtype=object)
++                    u_obj[:] = uniques.tolist()
++                    data[v] = u_obj[inv]
++                else:
++                    data[v] = arr
++            else:
++                data[v] = list(arr)
++    return pd.DataFrame(data)
+ 
+ 
+ def nearest_good_box_size(n):
+@@ -126,6 +168,7 @@
+ 
+ 
+ def write_q_series(vol, qarr, basename, psz=1., order=1):
++    from .. import geom, mrc, vop
+     for i, q in enumerate(qarr):
+         r = geom.quat2rot(q / np.linalg.norm(q))
+         decoy = vop.resample_volume(vol, r=r, order=order)
+@@ -134,14 +177,9 @@
+ 
+ def natsort_values(df, col, inplace=False):
+     df = df if inplace else df.copy()
+-    if type(col) is str:
+-        idx = np.array(natsort.index_natsorted(df[col]))
+-    else:
+-        idx = np.array(natsort.index_natsorted(col))
+-    df["__natsort_key__"] = np.argsort(idx)
+-    df.sort_values("__natsort_key__", inplace=True)
+-    df.drop("__natsort_key__", axis=1, inplace=True)
+-    return df
++    seq = df[col] if isinstance(col, str) else col
++    idx = index_natsorted_compat(seq)
++    return df.iloc[idx].copy(deep=False)
+ 
+ 
+ def sortby(a, order=(0, 1, 2)):
+--- a/pyem/vop/vop.py
++++ b/pyem/vop/vop.py
+@@ -19,7 +19,14 @@
+ import numpy as np
+ import numpy.ma as ma
+ from scipy.ndimage import map_coordinates
+-from pyfftw.interfaces.numpy_fft import rfftn
++try:
++    from pyfftw.interfaces.numpy_fft import rfftn as _pyfftw_rfftn
++    def rfftn(a, s=None, axes=None, threads=1, **kwargs):
++        return _pyfftw_rfftn(a, s=s, axes=axes, threads=threads, **kwargs)
++except ImportError:
++    from numpy.fft import rfftn as _np_rfftn
++    def rfftn(a, s=None, axes=None, threads=1, **kwargs):
++        return _np_rfftn(a, s=s, axes=axes)
+ from .vop_numba import fill_ft
+ 
+ 
+@@ -111,7 +118,7 @@
+     mcoords = mcoords[:, pr.reshape(-1) < nhalf]
+     pvals = map_coordinates(np.real(f3d), mcoords, order=1, mode="wrap") + \
+              1j * map_coordinates(np.imag(f3d), mcoords, order=1, mode="wrap")
+-    pslice = np.zeros(pr.shape, dtype=np.complex)
++    pslice = np.zeros(pr.shape, dtype=np.complex128)
+     pslice[pr < nhalf] = pvals
+     return pslice
+ 

@@ -1,0 +1,1713 @@
+# Upstream source: timothygrant80/cisTEM (CTFFIND 5.0.2 @ 455de9a1)
+# License: The Janelia Research Campus Software License 1.2 (Copyright (c) 2017 Howard Hughes Medical Institute)
+# See neon_tools/ctffind5/LICENSE for verbatim terms. Compiled binaries linked with FFTW3 are GPL-2.0-or-later.
+
+# Origin: RELION-5 Neon (Wave 9B-1)
+# Upstream-Base: timothygrant80/cisTEM CTFFIND 5.0.2 @ 455de9a
+# Scope: Strictly math-preserving CPU performance optimizations, memory-leak fixes,
+#        thread-safe const OpenMP CTFTilt, identity-FFT skip on amplitude-spectrum input,
+#        and opt-in --batch-stdin persistent worker mode for standalone FFTW3 CTFFIND 5.0.2.
+#
+--- a/src/core/defines.h
++++ b/src/core/defines.h
+@@ -61,6 +61,18 @@
+ #define MyPrintfCyan(...)  {wxPrintf(ANSI_COLOR_CYAN); wxPrintf(__VA_ARGS__); wxPrintf(ANSI_COLOR_RESET);}
+ #define MyPrintfRed(...)  {wxPrintf(ANSI_COLOR_RED); wxPrintf(__VA_ARGS__); wxPrintf(ANSI_COLOR_RESET);}
+ 
++struct BatchJobAbortException {
++    int  status;
++    bool fatal;
++
++    BatchJobAbortException(int wanted_status = 1, bool wanted_fatal = false)
++        : status(wanted_status), fatal(wanted_fatal) {}
++};
++
++struct BatchJobEofException {};
++
++extern bool g_cistem_batch_stdin_mode;
++
+ #ifdef DEBUG
+ #define MyDebugWarnThreadSafety(cond, ...) {if (cond) { wxLogWarning("Potential thread safety issue detected, this object should be declared private or explicitly constructed in thread parallel region %s:%i\n%s\n", __FILE__,__LINE__,__PRETTY_FUNCTION__); }}
+ #define MyDebugPrintWithDetails(...)	{wxPrintf(__VA_ARGS__); wxPrintf("From %s:%i\n%s\n\n", __FILE__,__LINE__,__PRETTY_FUNCTION__); StackDump dump(NULL); dump.Walk(2);}
+@@ -76,7 +88,7 @@
+ #define MyDebugPrint(...)
+ #define MyDebugAssertTrue(cond, msg, ...)
+ #define MyDebugAssertFalse(cond, msg, ...)
+-#define DEBUG_ABORT exit(-1);
++#define DEBUG_ABORT { if ( g_cistem_batch_stdin_mode ) throw BatchJobAbortException(1, false); exit(-1); }
+ #endif
+ 
+ // Asserts that must be true/false always.
+--- a/src/core/globals.cpp
++++ b/src/core/globals.cpp
+@@ -1,6 +1,7 @@
+ #include "core_headers.h"
+ 
+ RandomNumberGenerator global_random_number_generator(-1);
++bool                  g_cistem_batch_stdin_mode = false;
+ 
+ #include <wx/arrimpl.cpp> // this is a magic incantation which must be done!
+ WX_DEFINE_OBJARRAY(wxArrayFloat);
+--- a/src/core/myapp.h
++++ b/src/core/myapp.h
+@@ -201,6 +201,7 @@
+     }
+ 
+     virtual void AddCommandLineOptions( );
++    virtual bool SupportsBatchStdin( ) const { return false; }
+ 
+     void SendError(wxString error_message);
+     void SendErrorAndCrash(wxString error_message);
+--- a/src/core/myapp.cpp
++++ b/src/core/myapp.cpp
+@@ -1,5 +1,9 @@
+ #include "core_headers.h"
+ #include <wx/evtloop.h>
++#ifdef __linux__
++#include <signal.h>
++#include <sys/prctl.h>
++#endif
+ 
+ wxDEFINE_EVENT(wxEVT_COMMAND_MYTHREAD_COMPLETED, wxThreadEvent);
+ wxDEFINE_EVENT(wxEVT_COMMAND_MYTHREAD_ENDING, wxThreadEvent);
+@@ -110,11 +114,59 @@
+ 
+         if ( number_of_arguments == 0 ) {
+             is_running_locally = true;
+-            DoInteractiveUserInput( );
+-            stopwatch.Start( );
+-            DoCalculation( );
+-            total_milliseconds_spent_on_threads += stopwatch.Time( );
+-            MyInteractiveProgramCleanup( );
++            if ( SupportsBatchStdin( ) && command_line_parser.FoundSwitch("batch-stdin") ) {
++                g_cistem_batch_stdin_mode = true;
++#ifdef __linux__
++                prctl(PR_SET_PDEATHSIG, SIGTERM);
++#endif
++                while ( true ) {
++                    int next_ch = std::cin.peek( );
++                    if ( next_ch == std::char_traits<char>::eof( ) ) {
++                        break;
++                    }
++                    int  job_status = 0;
++                    bool fatal_err  = false;
++                    try {
++                        DoInteractiveUserInput( );
++                    }
++                    catch ( const BatchJobEofException& ) {
++                        break;
++                    }
++                    catch ( const BatchJobAbortException& ex ) {
++                        job_status = (ex.status != 0) ? ex.status : 1;
++                        fatal_err  = true;
++                    }
++                    if ( job_status == 0 ) {
++                        try {
++                            stopwatch.Start( );
++                            bool ok = DoCalculation( );
++                            total_milliseconds_spent_on_threads += stopwatch.Time( );
++                            MyInteractiveProgramCleanup( );
++                            if ( ! ok )
++                                job_status = 1;
++                        }
++                        catch ( const BatchJobAbortException& ex ) {
++                            job_status = (ex.status != 0) ? ex.status : 1;
++                            fatal_err  = ex.fatal;
++                        }
++                    }
++                    std::cout.flush( );
++                    fflush(stdout);
++                    fflush(stderr);
++                    wxPrintf("<<<CTFFIND_BATCH_END status=%d>>>\n", job_status);
++                    fflush(stdout);
++                    if ( fatal_err ) {
++                        break;
++                    }
++                }
++            }
++            else {
++                DoInteractiveUserInput( );
++                stopwatch.Start( );
++                DoCalculation( );
++                total_milliseconds_spent_on_threads += stopwatch.Time( );
++                MyInteractiveProgramCleanup( );
++            }
+             fftwf_cleanup( ); // this is needed to stop valgrind reporting memory leaks..
+             exit(0);
+         }
+--- a/src/core/userinput.cpp
++++ b/src/core/userinput.cpp
+@@ -77,11 +77,20 @@
+ 
+     std::cin.getline(received_input, 1000);
+ 
+-    if ( received_input[0] == '*' )
++    if ( g_cistem_batch_stdin_mode && std::cin.eof( ) && received_input[0] == 0 ) {
++        throw BatchJobEofException( );
++    }
++
++    if ( received_input[0] == '*' ) {
++        if ( g_cistem_batch_stdin_mode )
++            throw BatchJobEofException( );
+         exit(0); // user request exit
++    }
+     else if ( received_input[0] == 0 ) {
+         if ( input_is_a_tty == false ) {
+             wxPrintf("\n Error: Blank answer in scripted mode, exiting...\n\n");
++            if ( g_cistem_batch_stdin_mode )
++                throw BatchJobAbortException(1, true);
+             exit(-1);
+         }
+         else
+@@ -501,6 +510,8 @@
+ 
+     if ( input_is_a_tty == false ) {
+         wxPrintf("\n Error: Running as script, and answer is not recognized...\n\n");
++        if ( g_cistem_batch_stdin_mode )
++            throw BatchJobAbortException(1, true);
+         exit(-1);
+     }
+ }
+--- a/src/core/ctf.h
++++ b/src/core/ctf.h
+@@ -204,3 +204,23 @@
+ void Renormalize1DSpectrumForFRC(int number_of_bins, double average[], double fit[], float number_of_extrema_profile[]);
+ void ComputeFRCBetween1DSpectrumAndFit(int number_of_bins, double average[], double fit[], float number_of_extrema_profile[], double frc[], double frc_sigma[], int first_fit_bin);
+ int  ReturnSpectrumBinNumber(int number_of_bins, float number_of_extrema_profile[], Image* number_of_extrema, long address, Image* ctf_values, float ctf_values_profile[]);
++
++class SpectrumBinLookup {
++  public:
++    static constexpr int kMaxBucketExtrema = 4096;
++
++    SpectrumBinLookup(int wanted_number_of_bins, const float* wanted_extrema_profile, const float* wanted_ctf_profile);
++    int Lookup(float num_extrema, float ctf_val, Image* number_of_extrema, long address, Image* ctf_values);
++
++  private:
++    int                             number_of_bins;
++    const float*                    extrema_profile;
++    const float*                    ctf_profile;
++    float                           last_extrema;
++    int                             max_table_e;
++    std::vector<uint8_t>            built;
++    std::vector<std::vector<int>>   bucket_bins;
++    std::vector<std::vector<float>> bucket_ctf;
++
++    void BuildBucket(int e);
++};
+--- a/src/core/ctf.cpp
++++ b/src/core/ctf.cpp
+@@ -938,4 +938,74 @@
+     }
+ 
+     return -1;
++}
++
++SpectrumBinLookup::SpectrumBinLookup(int wanted_number_of_bins, const float* wanted_extrema_profile, const float* wanted_ctf_profile)
++    : number_of_bins(wanted_number_of_bins),
++      extrema_profile(wanted_extrema_profile),
++      ctf_profile(wanted_ctf_profile),
++      last_extrema(0.0f),
++      max_table_e(-1) {
++    if ( number_of_bins > 0 ) {
++        last_extrema = extrema_profile[number_of_bins - 1];
++        if ( std::isfinite(last_extrema) && last_extrema >= 0.0f ) {
++            max_table_e = (last_extrema >= static_cast<float>(kMaxBucketExtrema))
++                                  ? kMaxBucketExtrema
++                                  : static_cast<int>(floorf(last_extrema));
++            built.assign(max_table_e + 1, 0);
++            bucket_bins.resize(max_table_e + 1);
++            bucket_ctf.resize(max_table_e + 1);
++        }
++    }
++}
++
++void SpectrumBinLookup::BuildBucket(int e) {
++    auto&       bins = bucket_bins[e];
++    auto&       ctfp = bucket_ctf[e];
++    const float fe   = static_cast<float>(e);
++    for ( int current_bin = 0; current_bin < number_of_bins; current_bin++ ) {
++        const float diff_cur  = fabs(fe - extrema_profile[current_bin]);
++        const float diff_prev = (current_bin > 0) ? fabs(fe - extrema_profile[current_bin - 1]) : std::numeric_limits<float>::max( );
++        const float diff_next = (current_bin < number_of_bins - 1) ? fabs(fe - extrema_profile[current_bin + 1]) : std::numeric_limits<float>::max( );
++        if ( diff_cur <= 0.01 || (diff_cur < diff_prev &&
++                                  diff_cur <= diff_next &&
++                                  extrema_profile[std::max(current_bin - 1, 0)] != extrema_profile[std::min(current_bin + 1, number_of_bins - 1)]) ) {
++            bins.push_back(current_bin);
++            ctfp.push_back(ctf_profile[current_bin]);
++        }
++    }
++    built[e] = 1;
++}
++
++int SpectrumBinLookup::Lookup(float num_extrema, float ctf_val, Image* number_of_extrema, long address, Image* ctf_values) {
++    if ( number_of_bins <= 0 )
++        return -1;
++    if ( ! std::isfinite(num_extrema) )
++        return ReturnSpectrumBinNumber(number_of_bins, const_cast<float*>(extrema_profile), number_of_extrema, address, ctf_values, const_cast<float*>(ctf_profile));
++    if ( num_extrema > last_extrema )
++        return number_of_bins - 1;
++
++    if ( max_table_e >= 0 && num_extrema >= 0.0f && num_extrema <= static_cast<float>(max_table_e) ) {
++        const int e = static_cast<int>(num_extrema);
++        if ( e >= 0 && e <= max_table_e && static_cast<float>(e) == num_extrema ) {
++        if ( ! built[e] ) {
++            BuildBucket(e);
++        }
++        const auto& bins                      = bucket_bins[e];
++        const auto& ctfp                      = bucket_ctf[e];
++        const int   len                       = static_cast<int>(bins.size( ));
++        float       ctf_diff_from_current_bin = std::numeric_limits<float>::max( );
++        int         chosen_bin                = -1;
++        for ( int k = 0; k < len; k++ ) {
++            const float ctf_diff_from_current_bin_old = ctf_diff_from_current_bin;
++            ctf_diff_from_current_bin                 = fabs(ctf_val - ctfp[k]);
++            if ( ctf_diff_from_current_bin < ctf_diff_from_current_bin_old ) {
++                chosen_bin = bins[k];
++            }
++        }
++        return chosen_bin;
++        }
++    }
++
++    return ReturnSpectrumBinNumber(number_of_bins, const_cast<float*>(extrema_profile), number_of_extrema, address, ctf_values, const_cast<float*>(ctf_profile));
+ }
+\ No newline at end of file
+--- a/src/core/spectrum_image.cpp
++++ b/src/core/spectrum_image.cpp
+@@ -281,11 +281,12 @@
+         }
+ 
+         // Now we can loop over the spectrum again and decide to which bin to add each component
++        SpectrumBinLookup bin_lookup(number_of_bins, number_of_extrema_profile, ctf_values_profile);
+         address = 0;
+         for ( j = 0; j < this->logical_y_dimension; j++ ) {
+             for ( i = 0; i < this->logical_x_dimension; i++ ) {
+                 ctf_diff_from_current_bin = std::numeric_limits<float>::max( );
+-                chosen_bin                = ReturnSpectrumBinNumber(number_of_bins, number_of_extrema_profile, number_of_extrema, address, ctf_values, ctf_values_profile);
++                chosen_bin                = bin_lookup.Lookup(number_of_extrema->real_values[address], ctf_values->real_values[address], number_of_extrema, address, ctf_values);
+                 if ( chosen_bin >= 0 ) {
+                     average[chosen_bin] += this->real_values[address];
+                     number_of_values[chosen_bin]++;
+@@ -434,10 +435,11 @@
+         if ( actually_do_rescaling ) {
+             min_scale_factor = 0.2;
+             rescale_peaks_to = 0.75;
++            SpectrumBinLookup bin_lookup(number_of_bins, number_of_extrema_profile, ctf_values_profile);
+             address          = 0;
+             for ( j = 0; j < this->logical_y_dimension; j++ ) {
+                 for ( i = 0; i < this->logical_x_dimension; i++ ) {
+-                    chosen_bin = ReturnSpectrumBinNumber(number_of_bins, number_of_extrema_profile, number_of_extrema, address, ctf_values, ctf_values_profile);
++                    chosen_bin = bin_lookup.Lookup(number_of_extrema->real_values[address], ctf_values->real_values[address], number_of_extrema, address, ctf_values);
+                     if ( chosen_bin >= 0 ) {
+                         if ( chosen_bin <= last_bin_to_rescale ) {
+                             this->real_values[address] -= background[chosen_bin]; // This alone makes the spectrum look very nice already
+--- a/src/programs/ctffind/ctffind.h
++++ b/src/programs/ctffind/ctffind.h
+@@ -61,6 +61,30 @@
+     bool        debug;
+     wxJSONValue debug_json_output;
+     std::string debug_json_output_filename;
++    int         desired_number_of_threads = 1;
++
++    // Precomputed half-plane geometry and constant tile power sums for const thread-safe ScoreValues
++    bool                score_cache_ready = false;
++    std::vector<float>  mode0_r2;
++    std::vector<float>  mode0_az;
++    std::vector<uint8_t> mode0_mult;
++    std::vector<double> mode0_power;
++    double              cached_sum_power_0    = 0.0;
++    double              cached_sum_power_sq_0 = 0.0;
++    long                cached_counter_0      = 0;
++
++    std::vector<float>   mode1_r2;
++    std::vector<float>   mode1_az;
++    std::vector<uint8_t> mode1_mult;
++    std::vector<double>  mode1_tile_power; // [n_tiles * mode1_r2.size()]
++    std::vector<float>   tile_x_coord;
++    std::vector<float>   tile_y_coord;
++    int                  n_tiles               = 0;
++    double               cached_sum_power_1    = 0.0;
++    double               cached_sum_power_sq_1 = 0.0;
++    long                 cached_counter_1      = 0;
++
++    void PrepareScoreCache( );
+ 
+   public:
+     // Provide empty default constructor for when tilt is not going to be estimated
+@@ -68,7 +92,7 @@
+     ~CTFTilt( );
+     void   Init(ImageFile& wanted_input_file, float wanted_high_res_limit_ctf_fit, float wanted_high_res_limit_tilt_fit, float wanted_minimum_defocus, float wanted_maximum_defocus,
+                 float wanted_pixel_size, float wanted_acceleration_voltage_in_kV, float wanted_spherical_aberration_in_mm, float wanted_amplitude_contrast, float wanted_additional_phase_shift_in_radians,
+-                bool wanted_debug = false, std::string wanted_debug_json_output_filename = "");
++                bool wanted_debug = false, std::string wanted_debug_json_output_filename = "", int wanted_desired_number_of_threads = 1);
+     void   CalculatePowerSpectra(bool subtract_average = false);
+     void   UpdateInputImage(Image* wanted_input_image);
+     float  FindRoughDefocus( );
+@@ -77,7 +101,8 @@
+     float  RefineTiltAxisAndAngle( );
+     float  CalculateTiltCorrectedSpectra(bool resample_if_pixel_too_small, float pixel_size_of_input_image, float target_pixel_size_after_resampling,
+                                          int box_size, Image* resampled_spectrum);
+-    double ScoreValues(double[]);
++    double ScoreValues(const double[], int mode, bool allow_tile_omp = false) const;
++    double ScoreValues(double[]) const;
+     double ScoreValuesFixedDefocus(double[]);
+ 
+     float defocus_1;
+@@ -128,11 +153,11 @@
+ 
+ class CurveCTFComparison {
+   public:
+-    float* curve; // Usually the 1D rotational average of the amplitude spectrum of an image
+-    int    number_of_bins;
+-    float  reciprocal_pixel_size; // In reciprocal pixels
++    float* curve                    = nullptr; // Usually the 1D rotational average of the amplitude spectrum of an image
++    int    number_of_bins           = 0;
++    float  reciprocal_pixel_size    = 0.0f; // In reciprocal pixels
+     CTF    ctf;
+-    bool   find_phase_shift;
++    bool   find_phase_shift         = false;
+     bool   find_thickness_nodes     = false;
+     bool   fit_nodes_rounded_square = false;
+ };
+@@ -163,6 +188,7 @@
+     std::string         debug_filename;
+     bool                use_rounded_square;
+     bool                downweight_nodes;
++    int                 desired_number_of_threads = 1;
+ };
+ 
+ struct CTFNodeFitOuput {
+--- a/src/programs/ctffind/ctffind_image_ctf_comparison.cpp
++++ b/src/programs/ctffind/ctffind_image_ctf_comparison.cpp
+@@ -46,6 +46,12 @@
+ }
+ 
+ void ImageCTFComparison::SetupQuickCorrelation( ) {
++    delete[] azimuths;
++    delete[] spatial_frequency_squared;
++    delete[] addresses;
++    azimuths                  = NULL;
++    spatial_frequency_squared = NULL;
++    addresses                 = NULL;
+     img[0].SetupQuickCorrelationWithCTF(ctf, number_to_correlate, norm_image, image_mean, NULL, NULL, NULL);
+     azimuths                  = new float[number_to_correlate];
+     spatial_frequency_squared = new float[number_to_correlate];
+--- a/src/programs/ctffind/ctffind_thickness_nodes.cpp
++++ b/src/programs/ctffind/ctffind_thickness_nodes.cpp
+@@ -2,7 +2,7 @@
+ #include "./ctffind.h"
+ 
+ // Helper function to write the current spectrum and fit into the debug json object
+-void write_fit_result_JSON_debug(wxJSONValue& debug_json_output, char* name, int number_of_bins_in_1d_spectra, double* rotational_average_astig, double* rotational_average_astig_fit, double* spatial_frequency = nullptr) {
++void write_fit_result_JSON_debug(wxJSONValue& debug_json_output, const char* name, int number_of_bins_in_1d_spectra, double* rotational_average_astig, double* rotational_average_astig_fit, double* spatial_frequency = nullptr) {
+     if ( spatial_frequency != nullptr ) {
+         debug_json_output["spatial_frequency"] = wxJSONValue(wxJSONTYPE_ARRAY);
+         for ( int counter = 0; counter < number_of_bins_in_1d_spectra; counter++ ) {
+@@ -53,17 +53,19 @@
+         score = 0.0;
+     }
+     else {
+-        float weights[comparison_object->number_to_correlate];
+-        int   adress = 0;
+-        float squared_spatial_frequency;
+-        for ( int i = 0; i < comparison_object->number_to_correlate; i++ ) {
+-            weights[i] = 1.0f;
+-            if ( comparison_object->fit_nodes_downweight_nodes )
+-                weights[i] = fabs(my_ctf.IntegratedDefocusModulationRoundedSquare(comparison_object->spatial_frequency_squared[i])) > 0.99 ? 1.0f : 0.0f;
+-        }
+-
+         if ( comparison_object->number_to_correlate ) {
+-            score = -comparison_object->img[0].QuickCorrelationWithCTFThickness(my_ctf, comparison_object->number_to_correlate, comparison_object->norm_image, comparison_object->image_mean, comparison_object->addresses, comparison_object->spatial_frequency_squared, comparison_object->azimuths, weights, comparison_object->fit_nodes_rounded_square);
++            if ( comparison_object->fit_nodes_downweight_nodes ) {
++                std::vector<float> weights(comparison_object->number_to_correlate);
++                for ( int i = 0; i < comparison_object->number_to_correlate; i++ ) {
++                    weights[i] = fabs(my_ctf.IntegratedDefocusModulationRoundedSquare(comparison_object->spatial_frequency_squared[i])) > 0.99 ? 1.0f : 0.0f;
++                }
++                score = -comparison_object->img[0].QuickCorrelationWithCTFThickness(my_ctf, comparison_object->number_to_correlate, comparison_object->norm_image, comparison_object->image_mean, comparison_object->addresses, comparison_object->spatial_frequency_squared, comparison_object->azimuths, weights.data( ), comparison_object->fit_nodes_rounded_square);
++            }
++            else {
++                // Fast path when fit_nodes_downweight_nodes == false: weights are uniformly 1.0,
++                // and QuickCorrelationWithCTFThickness treats weights == nullptr as all-ones.
++                score = -comparison_object->img[0].QuickCorrelationWithCTFThickness(my_ctf, comparison_object->number_to_correlate, comparison_object->norm_image, comparison_object->image_mean, comparison_object->addresses, comparison_object->spatial_frequency_squared, comparison_object->azimuths, nullptr, comparison_object->fit_nodes_rounded_square);
++            }
+         }
+         else {
+             score = -comparison_object->img[0].GetCorrelationWithCTF(my_ctf);
+@@ -89,6 +91,8 @@
+     input->comparison_object_1D->find_thickness_nodes     = true;
+     input->comparison_object_1D->ctf                      = my_ctf;
+     input->comparison_object_1D->fit_nodes_rounded_square = input->use_rounded_square;
++    input->comparison_object_1D->number_of_bins           = input->number_of_bins_in_1d_spectra;
++    input->comparison_object_1D->reciprocal_pixel_size    = input->average_spectrum->fourier_voxel_size_x;
+     float defocus_start                                   = my_ctf.DefocusGivenAzimuth(azimuth_for_1d_plots);
+     float def1_offset                                     = my_ctf.GetDefocus1( ) - defocus_start;
+     float def2_offset                                     = my_ctf.GetDefocus2( ) - defocus_start;
+@@ -103,24 +107,29 @@
+ 
+     // Actually run the BF search
+     BruteForceSearch* brute_force_search = new BruteForceSearch( );
+-    brute_force_search->Init(&CtffindCurveObjectiveFunction, input->comparison_object_1D, number_of_search_dimensions, bf_midpoint, bf_halfrange, bf_stepsize, false, false, 1);
+-    float* all_values = nullptr;
+-    float* all_scores = nullptr;
+-    int    num_values;
+-    int    num_scores;
+-    brute_force_search->Run(&all_values, &all_scores, &num_values, &num_scores);
+-
+-    debug_json_output["1D_brute_force_search"]               = wxJSONValue(wxJSONTYPE_OBJECT);
+-    debug_json_output["1D_brute_force_search"]["all_values"] = wxJSONValue(wxJSONTYPE_ARRAY);
+-    for ( int counter = 0; counter < num_values; counter++ ) {
+-        debug_json_output["1D_brute_force_search"]["all_values"].Append(all_values[counter] * input->pixel_size_for_fitting);
+-    }
+-    debug_json_output["1D_brute_force_search"]["all_scores"] = wxJSONValue(wxJSONTYPE_ARRAY);
+-    for ( int counter = 0; counter < num_scores; counter++ ) {
+-        debug_json_output["1D_brute_force_search"]["all_scores"].Append(all_scores[counter]);
++    brute_force_search->Init(&CtffindCurveObjectiveFunction, input->comparison_object_1D, number_of_search_dimensions, bf_midpoint, bf_halfrange, bf_stepsize, false, false, input->desired_number_of_threads);
++    if ( input->debug ) {
++        float* all_values = nullptr;
++        float* all_scores = nullptr;
++        int    num_values;
++        int    num_scores;
++        brute_force_search->Run(&all_values, &all_scores, &num_values, &num_scores);
++
++        debug_json_output["1D_brute_force_search"]               = wxJSONValue(wxJSONTYPE_OBJECT);
++        debug_json_output["1D_brute_force_search"]["all_values"] = wxJSONValue(wxJSONTYPE_ARRAY);
++        for ( int counter = 0; counter < num_values; counter++ ) {
++            debug_json_output["1D_brute_force_search"]["all_values"].Append(all_values[counter] * input->pixel_size_for_fitting);
++        }
++        debug_json_output["1D_brute_force_search"]["all_scores"] = wxJSONValue(wxJSONTYPE_ARRAY);
++        for ( int counter = 0; counter < num_scores; counter++ ) {
++            debug_json_output["1D_brute_force_search"]["all_scores"].Append(all_scores[counter]);
++        }
++        delete[] all_values;
++        delete[] all_scores;
++    }
++    else {
++        brute_force_search->Run( );
+     }
+-    //delete[] all_values;
+-    //delete[] all_scores;
+ 
+     input->current_ctf->SetSampleThickness(brute_force_search->GetBestValue(0));
+     input->current_ctf->SetDefocus(brute_force_search->GetBestValue(1) + def1_offset, brute_force_search->GetBestValue(1) + def2_offset, input->current_ctf->GetAstigmatismAzimuth( ));
+@@ -134,7 +143,8 @@
+         debug_json_output["thickness_estimates"]["after_1D_brute_force"] = brute_force_search->GetBestValue(0) * input->pixel_size_for_fitting;
+     }
+     delete brute_force_search;
+-    delete input->comparison_object_1D->curve;
++    delete[] input->comparison_object_1D->curve;
++    input->comparison_object_1D->curve = nullptr;
+ }
+ 
+ void do_2D_refinement(CTFNodeFitInput* input, wxJSONValue& debug_json_output) {
+@@ -177,7 +187,7 @@
+     delete conjugate_gradient_minimizer;
+ }
+ 
+-void recalculate_1D_spectra(CTFNodeFitInput* input, double* rotational_average_astig_renormalized, float* number_of_extrema_profile, wxJSONValue debug_json_output) {
++void recalculate_1D_spectra(CTFNodeFitInput* input, double* rotational_average_astig_renormalized, float* number_of_extrema_profile, const wxJSONValue& debug_json_output) {
+     input->average_spectrum->ComputeEquiPhaseAverageOfPowerSpectrum(input->current_ctf, &(input->equiphase_average_pre_max), &(input->equiphase_average_post_max));
+     // Replace the old curve with EPA values
+     //double* rotational_average_astig_renormalized = new double[input->number_of_bins_in_1d_spectra];
+@@ -317,7 +327,7 @@
+     }
+ }
+ 
+-int calculate_new_frc(CTFNodeFitInput* input, double* rotational_average_astig_renormalized, float* number_of_extrema_profile, wxJSONValue debug_json_output) {
++int calculate_new_frc(CTFNodeFitInput* input, double* rotational_average_astig_renormalized, float* number_of_extrema_profile, const wxJSONValue& debug_json_output) {
+     int          last_bin_with_good_fit;
+     static float low_threshold              = 0.1;
+     static float frc_significance_threshold = 0.5; // In analogy to the usual criterion when comparing experimental results to the atomic model
+--- a/src/programs/ctffind/ctftilt.cpp
++++ b/src/programs/ctffind/ctftilt.cpp
+@@ -3,9 +3,11 @@
+ 
+ void CTFTilt::Init(ImageFile& wanted_input_file, float wanted_high_res_limit_ctf_fit, float wanted_high_res_limit_tilt_fit, float wanted_minimum_defocus, float wanted_maximum_defocus,
+                    float wanted_pixel_size, float wanted_acceleration_voltage_in_kV, float wanted_spherical_aberration_in_mm, float wanted_amplitude_contrast, float wanted_additional_phase_shift_in_radians,
+-                   bool wanted_debug, std::string wanted_debug_json_output_filename) {
+-    box_size  = 128;
+-    tile_size = 128;
++                   bool wanted_debug, std::string wanted_debug_json_output_filename, int wanted_desired_number_of_threads) {
++    box_size                  = 128;
++    tile_size                 = 128;
++    desired_number_of_threads = std::max(1, wanted_desired_number_of_threads);
++    score_cache_ready         = false;
+ 
+     // check below for n_sections
+     n_steps                        = 2;
+@@ -133,10 +135,26 @@
+ 
+     // Power spectrum for rough CTF fit
+     temp_image.Allocate(resampled_power_spectrum_binned_image.logical_x_dimension, resampled_power_spectrum_binned_image.logical_y_dimension, false);
+-    input_image_binned.Allocate(micrograph_square_dimension, micrograph_square_dimension, true);
+-    input_image.ClipInto(&input_image_binned);
+-    input_image_binned.ForwardFFT( );
+-    input_image_binned.Resize(micrograph_binned_dimension_for_ctf, micrograph_binned_dimension_for_ctf, 1);
++    // Reuse the full-frame forward FFT for the tiled tilt-fit path ONLY when input_image
++    // is already square and matches micrograph_square_dimension (never on non-square inputs).
++    const bool can_reuse_input_fft = (input_image.logical_x_dimension == input_image.logical_y_dimension &&
++                                      input_image.logical_x_dimension == micrograph_square_dimension);
++    if ( can_reuse_input_fft ) {
++        input_image.ForwardFFT( );
++        if ( micrograph_binned_dimension_for_ctf == micrograph_square_dimension ) {
++            input_image_binned.CopyFrom(&input_image);
++        }
++        else {
++            input_image_binned.Allocate(micrograph_binned_dimension_for_ctf, micrograph_binned_dimension_for_ctf, 1, false);
++            input_image.ClipInto(&input_image_binned);
++        }
++    }
++    else {
++        input_image_binned.Allocate(micrograph_square_dimension, micrograph_square_dimension, true);
++        input_image.ClipInto(&input_image_binned);
++        input_image_binned.ForwardFFT( );
++        input_image_binned.Resize(micrograph_binned_dimension_for_ctf, micrograph_binned_dimension_for_ctf, 1);
++    }
+     input_image_binned.complex_values[0] = 0.0f + I * 0.0f;
+     input_image_binned.BackwardFFT( );
+     input_image_binned.CosineRectangularMask(0.9f * input_image_binned.physical_address_of_box_center_x, 0.9f * input_image_binned.physical_address_of_box_center_y, 0.0f, 0.1f * input_image_binned.logical_x_dimension);
+@@ -162,20 +180,77 @@
+ 
+     // Power spectra for tilted CTF fit
+     temp_image.Allocate(resampled_power_spectra[0].logical_x_dimension, resampled_power_spectra[0].logical_y_dimension, false);
+-    input_image.ForwardFFT( );
++    if ( ! can_reuse_input_fft ) {
++        input_image.ForwardFFT( );
++    }
+     input_image.Resize(myroundint(input_image.logical_x_dimension / tilt_binning_factor), myroundint(input_image.logical_y_dimension / tilt_binning_factor), 1);
+     input_image.complex_values[0] = 0.0f + I * 0.0f;
+     input_image.BackwardFFT( );
+     if ( debug && subtract_average ) {
+         debug_json_output["search_tiles"] = wxJSONValue(wxJSONTYPE_ARRAY);
+     }
+-    // for ( iy = -(n_sections_y - 1) * n_steps / 2; iy <= (n_sections_y - 1) * n_steps / 2; iy++ ) {
+-    //     for ( ix = -(n_sections_x - 1) * n_steps / 2; ix <= (n_sections_x - 1) * n_steps / 2; ix++ ) {
+-    // int tmp_count = 0;
++
++    struct TileJob {
++        int ix;
++        int iy;
++        int section_idx;
++    };
++    std::vector<TileJob> tile_jobs;
+     for ( iy = -(n_sections_y - 1) * n_steps; iy <= (n_sections_y - 1) * n_steps; iy += 2 ) {
+         for ( ix = -(n_sections_x - 1) * n_steps; ix <= (n_sections_x - 1) * n_steps; ix += 2 ) {
+-            //			pointer_to_original_image->QuickAndDirtyWriteSlice("binned_input_image.mrc", 1);
+-            // tmp_count++;
++            tile_jobs.push_back({ix, iy, section_counter});
++            section_counter++;
++        }
++    }
++
++    const int num_threads = (! debug && desired_number_of_threads > 1) ? CheckNumberOfThreads(desired_number_of_threads) : 1;
++    if ( num_threads > 1 && tile_jobs.size( ) > 1 ) {
++        const float min_conv_radius = float(resampled_power_spectra[0].logical_x_dimension) * tilt_fit_pixel_size / low_res_limit;
++        const int   spec_dim_x      = resampled_power_spectra[0].logical_x_dimension;
++        const int   spec_dim_y      = resampled_power_spectra[0].logical_y_dimension;
++
++#pragma omp parallel num_threads(num_threads)
++        {
++            Image local_sub_section;
++            Image local_ps_sub_section;
++            Image local_temp_image;
++            Image local_avg_spectrum;
++            local_sub_section.Allocate(tile_size, tile_size, 1, true);
++            local_ps_sub_section.Allocate(tile_size, tile_size, 1);
++            local_temp_image.Allocate(spec_dim_x, spec_dim_y, false);
++            if ( subtract_average ) {
++                local_avg_spectrum.Allocate(box_size, box_size, 1);
++            }
++
++#pragma omp for schedule(static)
++            for ( int t = 0; t < static_cast<int>(tile_jobs.size( )); t++ ) {
++                const int t_ix  = tile_jobs[t].ix;
++                const int t_iy  = tile_jobs[t].iy;
++                const int s_idx = tile_jobs[t].section_idx;
++
++                input_image.ClipInto(&local_sub_section, 0.0f, false, 0.0f, float(t_ix) / 2.0 * sub_section_dimension_x / float(n_steps), float(t_iy) / 2.0 * sub_section_dimension_y / float(n_steps), 0);
++                local_sub_section.CosineRectangularMask(0.9f * local_sub_section.physical_address_of_box_center_x, 0.9f * local_sub_section.physical_address_of_box_center_y, 0.0f, 0.1f * local_sub_section.logical_x_dimension);
++                local_sub_section.MultiplyByConstant(sqrtf(1.0f / local_sub_section.ReturnVarianceOfRealValues( )));
++                local_sub_section.ForwardFFT( );
++                local_sub_section.ComputeAmplitudeSpectrumFull2D(&local_ps_sub_section);
++                for ( long p = 0; p < local_ps_sub_section.real_memory_allocated; p++ )
++                    local_ps_sub_section.real_values[p] = powf(local_ps_sub_section.real_values[p], 2);
++                local_ps_sub_section.ForwardFFT( );
++                local_ps_sub_section.ClipInto(&local_temp_image);
++                local_temp_image.BackwardFFT( );
++                resampled_power_spectra[s_idx].AddImage(&local_temp_image);
++                if ( subtract_average ) {
++                    resampled_power_spectra[s_idx].SpectrumBoxConvolution(&local_avg_spectrum, box_convolution, min_conv_radius);
++                    resampled_power_spectra[s_idx].SubtractImage(&local_avg_spectrum);
++                }
++            }
++        }
++    }
++    else {
++        for ( size_t t = 0; t < tile_jobs.size( ); t++ ) {
++            ix              = tile_jobs[t].ix;
++            iy              = tile_jobs[t].iy;
++            section_counter = tile_jobs[t].section_idx;
+             input_image.ClipInto(&sub_section, 0.0f, false, 0.0f, float(ix) / 2.0 * sub_section_dimension_x / float(n_steps), float(iy) / 2.0 * sub_section_dimension_y / float(n_steps), 0);
+             if ( debug && subtract_average ) {
+                 debug_json_output["search_tiles"].Append(wxJSONValue(wxJSONTYPE_OBJECT));
+@@ -195,22 +270,151 @@
+                 power_spectrum_sub_section.real_values[i] = powf(power_spectrum_sub_section.real_values[i], 2);
+             power_spectrum_sub_section.ForwardFFT( );
+             power_spectrum_sub_section.ClipInto(&temp_image);
+-            //			resampled_power_spectra[section_counter].CosineMask(0.45f, 0.1f);
+             temp_image.BackwardFFT( );
+             resampled_power_spectra[section_counter].AddImage(&temp_image);
+             if ( subtract_average ) {
+                 resampled_power_spectra[section_counter].SpectrumBoxConvolution(&average_spectrum, box_convolution, float(resampled_power_spectra[0].logical_x_dimension) * tilt_fit_pixel_size / low_res_limit);
+                 resampled_power_spectra[section_counter].SubtractImage(&average_spectrum);
+             }
+-            //			resampled_power_spectrum.CosineMask(resampled_power_spectrum.logical_x_dimension * 0.45f, resampled_power_spectrum.logical_x_dimension * 0.1f);
+-            //			resampled_power_spectra[section_counter].QuickAndDirtyWriteSlice("power_spectra.mrc", 1 + section_counter);
+-            section_counter++;
+         }
+     }
+-    // wxPrintf("-------------------------------------------------------------------");
+-    // wxPrintf("the tiles real boxed: %d\n", tmp_count);
+ 
+     power_spectra_calculated = true;
++    score_cache_ready        = false;
++    if ( subtract_average ) {
++        PrepareScoreCache( );
++    }
++}
++
++void CTFTilt::PrepareScoreCache( ) {
++    const int  nx     = ctf_image.logical_x_dimension;
++    const int  ny     = ctf_image.logical_y_dimension;
++    const int  cx     = ctf_image.physical_address_of_box_center_x;
++    const int  cy     = ctf_image.physical_address_of_box_center_y;
++    const int  pad    = ctf_image.padding_jump_value;
++    const int  hx_max = ctf_transform.physical_upper_bound_complex_x;
++    const int  hy_max = ctf_transform.physical_upper_bound_complex_y;
++    const long n_half = static_cast<long>(hx_max + 1) * static_cast<long>(hy_max + 1);
++
++    std::vector<float> all_r2(n_half);
++    std::vector<float> all_az(n_half);
++    long               pixel_counter = 0;
++    for ( int hy = 0; hy <= hy_max; hy++ ) {
++        const float y_coord_2d = ctf_transform.ReturnFourierLogicalCoordGivenPhysicalCoord_Y(hy) * ctf_transform.fourier_voxel_size_y;
++        const float y_coord_sq = powf(y_coord_2d, 2);
++        for ( int hx = 0; hx <= hx_max; hx++ ) {
++            const float x_coord_2d = hx * ctf_transform.fourier_voxel_size_x;
++            all_az[pixel_counter]  = (hx == 0 && hy == 0) ? 0.0f : atan2f(y_coord_2d, x_coord_2d);
++            all_r2[pixel_counter]  = powf(x_coord_2d, 2) + y_coord_sq;
++            pixel_counter++;
++        }
++    }
++
++    // Mode 0 precomputation (bit-exact half-plane mapping at Nyquist + Hermitian symmetry)
++    const float           min_r2_0 = powf(float(resampled_power_spectrum.logical_x_dimension) * ctf_fit_pixel_size / low_res_limit, 2);
++    std::vector<uint8_t>  mult0(n_half, 0);
++    std::vector<double>   power0(n_half, 0.0);
++    cached_sum_power_0    = 0.0;
++    cached_sum_power_sq_0 = 0.0;
++    cached_counter_0      = 0;
++
++    long pointer = 0;
++    for ( int j = 0; j < ny; j++ ) {
++        for ( int i = 0; i < nx; i++ ) {
++            const float radius_sq = float((i - cx) * (i - cx) + (j - cy) * (j - cy));
++            if ( radius_sq > min_r2_0 ) {
++                const long   h_idx = ctf_transform.ReturnFourier1DAddressFromLogicalCoord(i - cx, j - cy, 0);
++                const double p     = static_cast<double>(resampled_power_spectrum_binned_image.real_values[pointer]);
++                mult0[h_idx]++;
++                power0[h_idx] += p;
++                cached_sum_power_0 += p;
++                cached_sum_power_sq_0 += pow(resampled_power_spectrum_binned_image.real_values[pointer], 2);
++                cached_counter_0++;
++            }
++            pointer++;
++        }
++        pointer += pad;
++    }
++
++    mode0_r2.clear( );
++    mode0_az.clear( );
++    mode0_mult.clear( );
++    mode0_power.clear( );
++    for ( long h = 0; h < n_half; h++ ) {
++        if ( mult0[h] > 0 ) {
++            mode0_r2.push_back(all_r2[h]);
++            mode0_az.push_back(all_az[h]);
++            mode0_mult.push_back(mult0[h]);
++            mode0_power.push_back(power0[h]);
++        }
++    }
++
++    // Mode 1 precomputation (exact tile coordinates + constant tile power sums in section_counter order)
++    tile_x_coord.clear( );
++    tile_y_coord.clear( );
++    for ( int iy = -(n_sections_y - 1) * n_steps; iy <= (n_sections_y - 1) * n_steps; iy += 2 ) {
++        for ( int ix = -(n_sections_x - 1) * n_steps; ix <= (n_sections_x - 1) * n_steps; ix += 2 ) {
++            tile_x_coord.push_back(float(ix) / 2.0 * sub_section_dimension_x / float(n_steps) * tilt_fit_pixel_size);
++            tile_y_coord.push_back(float(iy) / 2.0 * sub_section_dimension_y / float(n_steps) * tilt_fit_pixel_size);
++        }
++    }
++    n_tiles = static_cast<int>(tile_x_coord.size( ));
++
++    const float          min_r2_1 = powf(float(resampled_power_spectrum.logical_x_dimension) * tilt_fit_pixel_size / low_res_limit, 2);
++    std::vector<uint8_t> mult1(n_half, 0);
++    std::vector<long>    active_ptrs;
++    std::vector<long>    active_h_idx;
++    active_ptrs.reserve(nx * ny);
++    active_h_idx.reserve(nx * ny);
++
++    pointer = 0;
++    for ( int j = 0; j < ny; j++ ) {
++        for ( int i = 0; i < nx; i++ ) {
++            const float radius_sq = float((i - cx) * (i - cx) + (j - cy) * (j - cy));
++            if ( radius_sq > min_r2_1 ) {
++                const long h_idx = ctf_transform.ReturnFourier1DAddressFromLogicalCoord(i - cx, j - cy, 0);
++                mult1[h_idx]++;
++                active_ptrs.push_back(pointer);
++                active_h_idx.push_back(h_idx);
++            }
++            pointer++;
++        }
++        pointer += pad;
++    }
++
++    std::vector<int> h_to_compact(n_half, -1);
++    mode1_r2.clear( );
++    mode1_az.clear( );
++    mode1_mult.clear( );
++    for ( long h = 0; h < n_half; h++ ) {
++        if ( mult1[h] > 0 ) {
++            h_to_compact[h] = static_cast<int>(mode1_r2.size( ));
++            mode1_r2.push_back(all_r2[h]);
++            mode1_az.push_back(all_az[h]);
++            mode1_mult.push_back(mult1[h]);
++        }
++    }
++
++    const size_t n1 = mode1_r2.size( );
++    mode1_tile_power.assign(static_cast<size_t>(n_tiles) * n1, 0.0);
++    cached_sum_power_1    = 0.0;
++    cached_sum_power_sq_1 = 0.0;
++    cached_counter_1      = 0;
++
++    for ( int t = 0; t < n_tiles; t++ ) {
++        const float* tile_vals = resampled_power_spectra[t].real_values;
++        double*      tp        = mode1_tile_power.data( ) + static_cast<size_t>(t) * n1;
++        for ( size_t p_idx = 0; p_idx < active_ptrs.size( ); p_idx++ ) {
++            const float v  = tile_vals[active_ptrs[p_idx]];
++            const int   ch = h_to_compact[active_h_idx[p_idx]];
++            tp[ch] += static_cast<double>(v);
++            cached_sum_power_1 += v;
++            cached_sum_power_sq_1 += pow(v, 2);
++            cached_counter_1++;
++        }
++    }
++
++    score_cache_ready = true;
+ }
+ 
+ void CTFTilt::UpdateInputImage(Image* wanted_input_image) {
+@@ -220,26 +424,40 @@
+     image_buffer_counter++;
+     input_image.CopyFrom(wanted_input_image);
+     power_spectra_calculated = false;
++    score_cache_ready        = false;
+ }
+ 
+ float CTFTilt::FindRoughDefocus( ) {
+-    float  variance;
+-    float  variance_max = -FLT_MAX;
+-    float  defocus;
+-    float  average_defocus;
+-    double start_values[4];
++    if ( ! score_cache_ready )
++        PrepareScoreCache( );
++
++    float variance_max    = -FLT_MAX;
++    float average_defocus = minimum_defocus;
+ 
+     refine_mode = 0;
+ 
+-    for ( defocus = minimum_defocus; defocus < maximum_defocus; defocus += 100.0f ) {
+-        start_values[1] = defocus;
+-        start_values[2] = defocus;
+-        start_values[3] = 0.0f;
+-        variance        = -ScoreValues(start_values);
++    std::vector<float> defoci;
++    for ( float defocus = minimum_defocus; defocus < maximum_defocus; defocus += 100.0f ) {
++        defoci.push_back(defocus);
++    }
+ 
+-        if ( variance > variance_max ) {
+-            variance_max    = variance;
+-            average_defocus = defocus;
++    std::vector<float> scores(defoci.size( ), -FLT_MAX);
++    const int          num_threads = (desired_number_of_threads > 1) ? CheckNumberOfThreads(desired_number_of_threads) : 1;
++
++#pragma omp parallel for schedule(static) num_threads(num_threads) if(num_threads > 1 && defoci.size( ) > 1)
++    for ( int idx = 0; idx < static_cast<int>(defoci.size( )); idx++ ) {
++        double local_values[4];
++        local_values[0] = 0.0;
++        local_values[1] = defoci[idx];
++        local_values[2] = defoci[idx];
++        local_values[3] = 0.0;
++        scores[idx]     = static_cast<float>(-ScoreValues(local_values, 0, false));
++    }
++
++    for ( size_t idx = 0; idx < defoci.size( ); idx++ ) {
++        if ( scores[idx] > variance_max ) {
++            variance_max    = scores[idx];
++            average_defocus = defoci[idx];
+         }
+     }
+ 
+@@ -253,6 +471,8 @@
+ 
+ float CTFTilt::FindDefocusAstigmatism( ) {
+     MyDebugAssertTrue(rough_defocus_determined, "Error: Rough defocus not yet determined\n");
++    if ( ! score_cache_ready )
++        PrepareScoreCache( );
+ 
+     DownhillSimplex simplex_minimzer(3);
+ 
+@@ -307,40 +527,58 @@
+ float CTFTilt::SearchTiltAxisAndAngle( ) {
+     MyDebugAssertTrue(power_spectra_calculated, "Error: Power spectra not calculated\n");
+     MyDebugAssertTrue(defocus_astigmatism_determined, "Error: Defocus astigmatism not yet determined\n");
++    if ( ! score_cache_ready )
++        PrepareScoreCache( );
+ 
+-    float  variance;
+-    float  variance_max = -FLT_MAX;
+-    float  axis_step    = 20.0f;
+-    float  angle_step   = 10.0f;
+-    float  tilt_angle;
+-    float  tilt_axis;
+-    float  average_defocus = (defocus_1 + defocus_2) / 2.0f;
+-    double start_values[4];
+-
+-    //	if (! power_spectra_calculated) CalculatePowerSpectra();
++    float variance_max    = -FLT_MAX;
++    float axis_step       = 20.0f;
++    float angle_step      = 10.0f;
++    float average_defocus = (defocus_1 + defocus_2) / 2.0f;
+ 
+     refine_mode = 1;
+     if ( debug ) {
+         debug_json_output["tilt_axis_and_angle_search"] = wxJSONValue(wxJSONTYPE_ARRAY);
+     }
+-    for ( tilt_angle = 0.0f; tilt_angle <= 80.0f; tilt_angle += angle_step ) {
+-        for ( tilt_axis = 0.0f; tilt_axis < 360.0f; tilt_axis += axis_step ) {
+-            start_values[1] = tilt_axis;
+-            start_values[2] = tilt_angle;
+-            start_values[3] = average_defocus;
+-            variance        = -ScoreValues(start_values);
+-            if ( debug ) {
+-                debug_json_output["tilt_axis_and_angle_search"].Append(wxJSONValue(wxJSONTYPE_ARRAY));
+-                debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(tilt_axis);
+-                debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(tilt_angle);
+-                debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(variance);
+-            }
+-            if ( variance > variance_max ) {
+-                variance_max    = variance;
+-                best_tilt_axis  = tilt_axis;
+-                best_tilt_angle = tilt_angle;
+-                MyDebugPrint("tilt axis, angle, var = %g %g %g\n", best_tilt_axis, best_tilt_angle, variance_max);
+-            }
++
++    struct GridPoint {
++        float tilt_axis;
++        float tilt_angle;
++    };
++    std::vector<GridPoint> grid;
++    grid.reserve(162);
++    for ( float tilt_angle = 0.0f; tilt_angle <= 80.0f; tilt_angle += angle_step ) {
++        for ( float tilt_axis = 0.0f; tilt_axis < 360.0f; tilt_axis += axis_step ) {
++            grid.push_back({tilt_axis, tilt_angle});
++        }
++    }
++
++    std::vector<float> grid_scores(grid.size( ), -FLT_MAX);
++    const int          num_threads = (desired_number_of_threads > 1) ? CheckNumberOfThreads(desired_number_of_threads) : 1;
++
++#pragma omp parallel for schedule(static) num_threads(num_threads) if(num_threads > 1 && grid.size( ) > 1)
++    for ( int g = 0; g < static_cast<int>(grid.size( )); g++ ) {
++        double local_values[4];
++        local_values[0] = 0.0;
++        local_values[1] = grid[g].tilt_axis;
++        local_values[2] = grid[g].tilt_angle;
++        local_values[3] = average_defocus;
++        grid_scores[g]  = static_cast<float>(-ScoreValues(local_values, 1, false));
++    }
++
++    // Deterministic serial '>' argmax over the 162 grid points in exact stock order
++    for ( size_t g = 0; g < grid.size( ); g++ ) {
++        const float variance = grid_scores[g];
++        if ( debug ) {
++            debug_json_output["tilt_axis_and_angle_search"].Append(wxJSONValue(wxJSONTYPE_ARRAY));
++            debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(grid[g].tilt_axis);
++            debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(grid[g].tilt_angle);
++            debug_json_output["tilt_axis_and_angle_search"][debug_json_output["tilt_axis_and_angle_search"].Size( ) - 1].Append(variance);
++        }
++        if ( variance > variance_max ) {
++            variance_max    = variance;
++            best_tilt_axis  = grid[g].tilt_axis;
++            best_tilt_angle = grid[g].tilt_angle;
++            MyDebugPrint("tilt axis, angle, var = %g %g %g\n", best_tilt_axis, best_tilt_angle, variance_max);
+         }
+     }
+     return variance_max;
+@@ -401,6 +639,8 @@
+ float CTFTilt::RefineTiltAxisAndAngle( ) {
+     MyDebugAssertTrue(power_spectra_calculated, "Error: Power spectra not calculated\n");
+     MyDebugAssertTrue(defocus_astigmatism_determined, "Error: Defocus astigmatism not yet determined\n");
++    if ( ! score_cache_ready )
++        PrepareScoreCache( );
+ 
+     DownhillSimplex simplex_minimzer(3);
+     // defocus_1              = 20884.36;
+@@ -524,51 +764,85 @@
+ 
+     //	int section_counter = 0;
+     MyDebugPrint("Calculating tilt corrected spectra with image_buffer_counter = %i, n_sec = %i, n_stp = %i\n", image_buffer_counter, n_sec, n_stp);
++    const int num_threads = (desired_number_of_threads > 1) ? CheckNumberOfThreads(desired_number_of_threads) : 1;
++
++    struct TiltCorrectedTile {
++        int   image_counter;
++        int   ix;
++        int   iy;
++        float stretch_factor;
++    };
++    std::vector<TiltCorrectedTile> tiles;
++    const float                    tan_best_tilt = tanf(deg_2_rad(best_tilt_angle));
+     for ( image_counter = 0; image_counter < image_buffer_counter; image_counter++ ) {
+-        //		wxPrintf("working on frame %i\n", image_counter);
+         for ( iy = -(n_sec - 1) * n_stp / 2; iy <= (n_sec - 1) * n_stp / 2; iy++ ) {
+             for ( ix = -(n_sec - 1) * n_stp / 2; ix <= (n_sec - 1) * n_stp / 2; ix++ ) {
+                 x_coordinate_2d = float(ix) * sub_section_x / float(n_stp) * pixel_size_of_input_image;
+                 y_coordinate_2d = float(iy) * sub_section_y / float(n_stp) * pixel_size_of_input_image;
+                 rotation_angle.euler_matrix.RotateCoords2D(x_coordinate_2d, y_coordinate_2d, x_rotated, y_rotated);
+-                height = y_rotated * tanf(deg_2_rad(best_tilt_angle));
++                height = y_rotated * tan_best_tilt;
+                 if ( average_defocus > 100.0f )
+                     stretch_factor = sqrtf(fabsf(average_defocus + height) / average_defocus);
+                 else
+                     stretch_factor = 1.0f;
+-                //				wxPrintf("x, y, x_coordinate_2d, y_coordinate_2d, stretch_factor = %i %i %g %g %g\n", ix, iy, x_coordinate_2d, y_coordinate_2d, stretch_factor);
++                tiles.push_back({image_counter, ix, iy, stretch_factor});
++            }
++        }
++    }
+ 
+-                input_image_buffer[image_counter].ClipInto(&section, 0.0f, false, 0.0f, myroundint(float(ix) * sub_section_x / float(n_stp)), myroundint(float(iy) * sub_section_y / float(n_stp)), 0);
+-                padding_value = section.ReturnAverageOfRealValues( );
+-                section.CosineRectangularMask(0.9f * section.physical_address_of_box_center_x, 0.9f * section.physical_address_of_box_center_y,
+-                                              0.0f, 0.1f * section.logical_x_dimension, false, true, padding_value);
+-                //				sigma = sqrtf(section.ReturnVarianceOfRealValues());
+-                //				if (sigma > 0.0f) section.MultiplyByConstant(1.0f / sigma);
+-                //				section.QuickAndDirtyWriteSlice("sections.mrc", section_counter + 1);
+-                section.ForwardFFT( );
+-                section.complex_values[0] = 0.0f + I * 0.0f;
+-                section.ComputeAmplitudeSpectrumFull2D(&power_spectrum);
+-                //				power_spectrum.QuickAndDirtyWriteSlice("spectrum.mrc", section_counter + 1);
+-                //				section_counter++;
+-                //				for (i = 0; i < power_spectrum_sub_section.real_memory_allocated; i++) power_spectrum_sub_section.real_values[i] = powf(power_spectrum_sub_section.real_values[i], 2);
+-
+-                PixelSizeForFitting(resample_if_pixel_too_small, pixel_size_of_input_image, target_pixel_size_after_resampling, box_size, &power_spectrum, &resampled_power_spectrum, true, stretch_factor);
+-
+-                //				power_spectrum.ForwardFFT();
+-                //				stretched_dimension = myroundint(resampled_spectrum->logical_x_dimension * stretch_factor);
+-                //				if (IsOdd(stretched_dimension)) stretched_dimension++;
+-                //				if (fabsf(stretched_dimension - resampled_spectrum->logical_x_dimension * stretch_factor) > fabsf(stretched_dimension - 2 - resampled_spectrum->logical_x_dimension * stretch_factor)) stretched_dimension -= 2;
+-                //				resampled_power_spectrum.Allocate(stretched_dimension, stretched_dimension, false);
+-                //				power_spectrum.ClipInto(&resampled_power_spectrum);
+-                //				resampled_power_spectrum.BackwardFFT();
+-                //				resampled_power_spectrum.Resize(resampled_spectrum->logical_x_dimension, resampled_spectrum->logical_y_dimension, 1, 0.0f);
+-                resampled_spectrum->AddImage(&resampled_power_spectrum);
+-                for ( i = 0; i < resampled_spectrum->real_memory_allocated; i++ )
+-                    if ( resampled_power_spectrum.real_values[i] != 0.0f )
+-                        counts_per_pixel.real_values[i] += 1.0f;
++    if ( num_threads > 1 && tiles.size( ) > 1 ) {
++        const size_t       chunk_cap = std::min<size_t>(tiles.size( ), static_cast<size_t>(num_threads) * 2);
++        std::vector<Image> chunk_spectra(chunk_cap);
++        for ( size_t base = 0; base < tiles.size( ); base += chunk_cap ) {
++            const size_t chunk_len = std::min(chunk_cap, tiles.size( ) - base);
++#pragma omp parallel num_threads(num_threads)
++            {
++                Image local_section;
++                Image local_power_spectrum;
++                local_section.Allocate(sub_section_dimension, sub_section_dimension, 1, true);
++                local_power_spectrum.Allocate(sub_section_dimension, sub_section_dimension, 1, true);
++
++#pragma omp for schedule(static)
++                for ( int c = 0; c < static_cast<int>(chunk_len); c++ ) {
++                    const TiltCorrectedTile& tile = tiles[base + c];
++                    input_image_buffer[tile.image_counter].ClipInto(&local_section, 0.0f, false, 0.0f, myroundint(float(tile.ix) * sub_section_x / float(n_stp)), myroundint(float(tile.iy) * sub_section_y / float(n_stp)), 0);
++                    const float local_padding = local_section.ReturnAverageOfRealValues( );
++                    local_section.CosineRectangularMask(0.9f * local_section.physical_address_of_box_center_x, 0.9f * local_section.physical_address_of_box_center_y,
++                                                        0.0f, 0.1f * local_section.logical_x_dimension, false, true, local_padding);
++                    local_section.ForwardFFT( );
++                    local_section.complex_values[0] = 0.0f + I * 0.0f;
++                    local_section.ComputeAmplitudeSpectrumFull2D(&local_power_spectrum);
++                    PixelSizeForFitting(resample_if_pixel_too_small, pixel_size_of_input_image, target_pixel_size_after_resampling, box_size, &local_power_spectrum, &chunk_spectra[c], true, tile.stretch_factor);
++                }
++            }
++            // Reduce chunk in exact (image_counter, iy, ix) order for bit-exact accumulation
++            for ( size_t c = 0; c < chunk_len; c++ ) {
++                resampled_spectrum->AddImage(&chunk_spectra[c]);
++                for ( long p = 0; p < resampled_spectrum->real_memory_allocated; p++ )
++                    if ( chunk_spectra[c].real_values[p] != 0.0f )
++                        counts_per_pixel.real_values[p] += 1.0f;
+             }
+         }
+     }
++    else {
++        for ( size_t t = 0; t < tiles.size( ); t++ ) {
++            const TiltCorrectedTile& tile = tiles[t];
++            input_image_buffer[tile.image_counter].ClipInto(&section, 0.0f, false, 0.0f, myroundint(float(tile.ix) * sub_section_x / float(n_stp)), myroundint(float(tile.iy) * sub_section_y / float(n_stp)), 0);
++            padding_value = section.ReturnAverageOfRealValues( );
++            section.CosineRectangularMask(0.9f * section.physical_address_of_box_center_x, 0.9f * section.physical_address_of_box_center_y,
++                                          0.0f, 0.1f * section.logical_x_dimension, false, true, padding_value);
++            section.ForwardFFT( );
++            section.complex_values[0] = 0.0f + I * 0.0f;
++            section.ComputeAmplitudeSpectrumFull2D(&power_spectrum);
++
++            PixelSizeForFitting(resample_if_pixel_too_small, pixel_size_of_input_image, target_pixel_size_after_resampling, box_size, &power_spectrum, &resampled_power_spectrum, true, tile.stretch_factor);
++
++            resampled_spectrum->AddImage(&resampled_power_spectrum);
++            for ( i = 0; i < resampled_spectrum->real_memory_allocated; i++ )
++                if ( resampled_power_spectrum.real_values[i] != 0.0f )
++                    counts_per_pixel.real_values[i] += 1.0f;
++        }
++    }
+     resampled_spectrum->DividePixelWise(counts_per_pixel);
+     //	resampled_spectrum.SpectrumBoxConvolution(&average_spectrum, box_convolution, float(resampled_power_spectra[0].logical_x_dimension) * tilt_fit_pixel_size / low_res_limit);
+     //	resampled_spectrum.SubtractImage(&average_spectrum);
+@@ -576,77 +850,42 @@
+     return pixel_size_for_fitting;
+ }
+ 
+-double CTFTilt::ScoreValues(double input_values[]) {
+-    // 0 = ignore, stupid code conversion
++double CTFTilt::ScoreValues(double input_values[]) const {
++    return ScoreValues(input_values, refine_mode, true);
++}
++
++double CTFTilt::ScoreValues(const double input_values[], int mode, bool allow_tile_omp) const {
++    // Strictly const: zero member buffer mutation, thread-safe for OpenMP grid & tile search.
++    // mode = 0: 1=defocus_1, 2=defocus_2, 3=astigmatic_angle
++    // mode = 1: 1=tilt_axis, 2=tilt_angle, 3=average_defocus
+ 
+-    // refine_mode = 0
+-    // 1 = defocus_1
+-    // 2 = defocus_2
+-    // 3 = astigmatic_angle
+-
+-    // refine_mode = 1
+-    // 1 = tilt_axis
+-    // 2 = tilt_angle
+-    // 3 = average_defocus
+-
+-    int    i, j;
+-    int    ix, iy;
+-    long   pointer;
+-    long   counter         = 0;
+-    int    section_counter = 0;
+-    float  fraction_of_nonzero_pixels;
+-    float  minimum_radius_sq;
+-    float  radius_sq;
+-    float  average_defocus;
+-    float  ddefocus;
+-    float  height;
+-    float  variance;
+-    float  x_coordinate_2d;
+-    float  y_coordinate_2d;
+-    float  x_rotated;
+-    float  y_rotated;
++    long   counter           = 0;
+     double sum_ctf           = 0.0;
+     double sum_power         = 0.0;
+     double sum_ctf_squared   = 0.0;
+     double sum_power_squared = 0.0;
+     double sum_ctf_power     = 0.0;
+-    double correlation_coefficient;
++    double correlation_coefficient = 0.0;
+ 
+-    AnglesAndShifts rotation_angle;
+-
+-    CTF input_ctf;
+-
+-    switch ( refine_mode ) {
++    switch ( mode ) {
+         // Fitting defocus 1, defocus 2, astigmatic angle
+-        case 0:
+-            minimum_radius_sq = powf(float(resampled_power_spectrum.logical_x_dimension) * ctf_fit_pixel_size / low_res_limit, 2);
+-            average_defocus   = (input_values[1] + input_values[2]) / 2.0f;
++        case 0: {
++            CTF input_ctf;
+             input_ctf.Init(acceleration_voltage_in_kV, spherical_aberration_in_mm, amplitude_contrast, input_values[1], input_values[2], input_values[3], ctf_fit_pixel_size, additional_phase_shift_in_radians);
+-            ctf_transform.CalculateCTFImage(input_ctf);
+-            ctf_transform.ComputeAmplitudeSpectrumFull2D(&ctf_image);
+-            //			ctf_image.CosineMask(ctf_image.logical_x_dimension * 0.4f, ctf_image.logical_x_dimension * 0.2f);
+-            for ( i = 0; i < ctf_image.real_memory_allocated; i++ )
+-                ctf_image.real_values[i] = powf(ctf_image.real_values[i], 4);
+-            resampled_power_spectrum.CopyFrom(&resampled_power_spectrum_binned_image);
+-            //			ctf_image.QuickAndDirtyWriteSlice("junk1.mrc", 1);
+-            //			resampled_power_spectrum.QuickAndDirtyWriteSlice("junk2.mrc", 1);
+-
+-            pointer = 0;
+-            for ( j = 0; j < ctf_image.logical_y_dimension; j++ ) {
+-                for ( i = 0; i < ctf_image.logical_x_dimension; i++ ) {
+-                    radius_sq = float((i - ctf_image.physical_address_of_box_center_x) * (i - ctf_image.physical_address_of_box_center_x) + (j - ctf_image.physical_address_of_box_center_y) * (j - ctf_image.physical_address_of_box_center_y));
+-                    if ( radius_sq > minimum_radius_sq ) {
+-                        sum_ctf += ctf_image.real_values[pointer];
+-                        sum_ctf_squared += pow(ctf_image.real_values[pointer], 2);
+-                        sum_power += resampled_power_spectrum.real_values[pointer];
+-                        sum_power_squared += pow(resampled_power_spectrum.real_values[pointer], 2);
+-                        sum_ctf_power += ctf_image.real_values[pointer] * resampled_power_spectrum.real_values[pointer];
+-                        counter++;
+-                    }
+-                    pointer++;
+-                }
+-                pointer += ctf_image.padding_jump_value;
++            const size_t n0 = mode0_r2.size( );
++            for ( size_t k = 0; k < n0; k++ ) {
++                const float  v  = input_ctf.Evaluate(mode0_r2[k], mode0_az[k]);
++                const float  v2 = v * v;
++                const float  c  = v2 * v2; // exact powf(fabsf(v), 4)
++                const double dc = static_cast<double>(c);
++                const double w  = static_cast<double>(mode0_mult[k]);
++                sum_ctf += w * dc;
++                sum_ctf_squared += w * (dc * dc);
++                sum_ctf_power += dc * mode0_power[k];
+             }
++            counter           = cached_counter_0;
++            sum_power         = cached_sum_power_0;
++            sum_power_squared = cached_sum_power_sq_0;
+ 
+             sum_ctf /= counter;
+             sum_ctf_squared /= counter;
+@@ -654,52 +893,64 @@
+             sum_power_squared /= counter;
+             sum_ctf_power /= counter;
+             correlation_coefficient = (sum_ctf_power - sum_ctf * sum_power) / sqrt(sum_ctf_squared - pow(sum_ctf, 2)) / sqrt(sum_power_squared - pow(sum_power, 2));
+-
+             break;
++        }
+ 
+         // Fitting tilt axis, tilt angle, average defocus
+-        case 1:
++        case 1: {
+             MyDebugAssertTrue(sub_section_dimension_x > 0 && sub_section_dimension_y > 0, "Error: sub_section_dimensions not set\n");
+ 
+-            minimum_radius_sq = powf(float(resampled_power_spectrum.logical_x_dimension) * tilt_fit_pixel_size / low_res_limit, 2);
++            AnglesAndShifts rotation_angle;
+             rotation_angle.GenerateRotationMatrix2D(input_values[1]);
+-
+-            for ( iy = -(n_sections_y - 1) * n_steps; iy <= (n_sections_y - 1) * n_steps; iy += 2 ) {
+-                for ( ix = -(n_sections_x - 1) * n_steps; ix <= (n_sections_x - 1) * n_steps; ix += 2 ) {
+-                    x_coordinate_2d = float(ix) / 2.0 * sub_section_dimension_x / float(n_steps) * tilt_fit_pixel_size;
+-                    y_coordinate_2d = float(iy) / 2.0 * sub_section_dimension_y / float(n_steps) * tilt_fit_pixel_size;
+-                    rotation_angle.euler_matrix.RotateCoords2D(x_coordinate_2d, y_coordinate_2d, x_rotated, y_rotated);
+-                    height = y_rotated * tanf(deg_2_rad(input_values[2]));
+-                    ;
+-
+-                    average_defocus = input_values[3] + height;
+-                    ddefocus        = average_defocus - (defocus_1 + defocus_2) / 2.0f;
+-                    input_ctf.Init(acceleration_voltage_in_kV, spherical_aberration_in_mm, amplitude_contrast, defocus_1 + ddefocus, defocus_2 + ddefocus, astigmatic_angle, tilt_fit_pixel_size, additional_phase_shift_in_radians);
+-                    ctf_transform.CalculateCTFImage(input_ctf);
+-                    ctf_transform.ComputeAmplitudeSpectrumFull2D(&ctf_image);
+-                    //					ctf_image.QuickAndDirtyWriteSlice("ctf_images.mrc", 1 + section_counter);
+-                    for ( i = 0; i < ctf_image.real_memory_allocated; i++ )
+-                        ctf_image.real_values[i] = powf(ctf_image.real_values[i], 2);
+-
+-                    pointer = 0;
+-                    for ( j = 0; j < ctf_image.logical_y_dimension; j++ ) {
+-                        for ( i = 0; i < ctf_image.logical_x_dimension; i++ ) {
+-                            radius_sq = float((i - ctf_image.physical_address_of_box_center_x) * (i - ctf_image.physical_address_of_box_center_x) + (j - ctf_image.physical_address_of_box_center_y) * (j - ctf_image.physical_address_of_box_center_y));
+-                            if ( radius_sq > minimum_radius_sq ) {
+-                                sum_ctf += ctf_image.real_values[pointer];
+-                                sum_ctf_squared += pow(ctf_image.real_values[pointer], 2);
+-                                sum_power += resampled_power_spectra[section_counter].real_values[pointer];
+-                                sum_power_squared += pow(resampled_power_spectra[section_counter].real_values[pointer], 2);
+-                                sum_ctf_power += ctf_image.real_values[pointer] * resampled_power_spectra[section_counter].real_values[pointer];
+-                                counter++;
+-                            }
+-                            pointer++;
+-                        }
+-                        pointer += ctf_image.padding_jump_value;
+-                    }
+-                    section_counter++;
++            const float  tan_tilt    = tanf(deg_2_rad(input_values[2]));
++            const float  avg_df_base = (defocus_1 + defocus_2) / 2.0f;
++            const size_t n1          = mode1_r2.size( );
++            const int    num_threads = (allow_tile_omp && desired_number_of_threads > 1) ? CheckNumberOfThreads(desired_number_of_threads) : 1;
++
++            std::vector<double> tile_sum_ctf(n_tiles, 0.0);
++            std::vector<double> tile_sum_ctf_sq(n_tiles, 0.0);
++            std::vector<double> tile_sum_ctf_power(n_tiles, 0.0);
++
++#pragma omp parallel for schedule(static) num_threads(num_threads) if(num_threads > 1 && n_tiles > 1)
++            for ( int t = 0; t < n_tiles; t++ ) {
++                float tx = tile_x_coord[t];
++                float ty = tile_y_coord[t];
++                float x_rotated, y_rotated;
++                rotation_angle.euler_matrix.RotateCoords2D(tx, ty, x_rotated, y_rotated);
++                const float height          = y_rotated * tan_tilt;
++                const float average_defocus = input_values[3] + height;
++                const float ddefocus        = average_defocus - avg_df_base;
++
++                CTF local_ctf;
++                local_ctf.Init(acceleration_voltage_in_kV, spherical_aberration_in_mm, amplitude_contrast, defocus_1 + ddefocus, defocus_2 + ddefocus, astigmatic_angle, tilt_fit_pixel_size, additional_phase_shift_in_radians);
++
++                const double* tp  = mode1_tile_power.data( ) + static_cast<size_t>(t) * n1;
++                double        sc  = 0.0;
++                double        sc2 = 0.0;
++                double        scp = 0.0;
++                for ( size_t k = 0; k < n1; k++ ) {
++                    const float  v  = local_ctf.Evaluate(mode1_r2[k], mode1_az[k]);
++                    const float  c  = v * v; // exact powf(fabsf(v), 2)
++                    const double dc = static_cast<double>(c);
++                    const double w  = static_cast<double>(mode1_mult[k]);
++                    sc += w * dc;
++                    sc2 += w * (dc * dc);
++                    scp += dc * tp[k];
+                 }
++                tile_sum_ctf[t]       = sc;
++                tile_sum_ctf_sq[t]    = sc2;
++                tile_sum_ctf_power[t] = scp;
++            }
++
++            // Reduce tile double sums in fixed section_counter order
++            for ( int t = 0; t < n_tiles; t++ ) {
++                sum_ctf += tile_sum_ctf[t];
++                sum_ctf_squared += tile_sum_ctf_sq[t];
++                sum_ctf_power += tile_sum_ctf_power[t];
+             }
++            counter           = cached_counter_1;
++            sum_power         = cached_sum_power_1;
++            sum_power_squared = cached_sum_power_sq_1;
+ 
+             sum_ctf /= counter;
+             sum_ctf_squared /= counter;
+@@ -707,13 +958,10 @@
+             sum_power_squared /= counter;
+             sum_ctf_power /= counter;
+             correlation_coefficient = (sum_ctf_power - sum_ctf * sum_power) / sqrt(sum_ctf_squared - pow(sum_ctf, 2)) / sqrt(sum_power_squared - pow(sum_power, 2));
+-            // Penalize tilt angles larger than 65 deg
+-            // if ( fabsf(float(input_values[2])) > 65.0f )
+-            //     correlation_coefficient -= (fabsf(float(input_values[2])) - 65.0f) / 5.0f;
+             if ( fabsf(float(input_values[2])) > 85.0f )
+                 correlation_coefficient -= (fabsf(float(input_values[2])) - 85.0f) / 5.0f;
+-
+             break;
++        }
+     }
+ 
+     return -correlation_coefficient;
+--- a/src/programs/ctffind/ctffind.cpp
++++ b/src/programs/ctffind/ctffind.cpp
+@@ -1,5 +1,6 @@
+ #include "../../core/core_headers.h"
+ #include "./ctffind.h"
++#include <memory>
+ 
+ //#define threshold_spectrum
+ 
+@@ -62,6 +63,7 @@
+     bool DoCalculation( );
+     void DoInteractiveUserInput( );
+     void AddCommandLineOptions( );
++    bool SupportsBatchStdin( ) const override { return true; }
+ 
+   private:
+ };
+@@ -222,6 +224,9 @@
+ 
+         // Line 1
+         std::cin.getline(buf, 4096);
++        if ( g_cistem_batch_stdin_mode && std::cin.eof( ) && buf[0] == '\0' ) {
++            throw BatchJobEofException( );
++        }
+         input_filename = buf;
+ 
+         // Line 2
+@@ -234,6 +239,8 @@
+         wxStringTokenizer tokenizer(my_string, ",");
+         if ( tokenizer.CountTokens( ) != 5 ) {
+             SendError(wxString::Format("Bad number of arguments (%i, expected %i) in line 3 of input\n", tokenizer.CountTokens( ), 5));
++            if ( g_cistem_batch_stdin_mode )
++                throw BatchJobAbortException(1, true);
+             exit(-1);
+         }
+         token_counter = -1;
+@@ -269,6 +276,8 @@
+         tokenizer.SetString(my_string, ",");
+         if ( tokenizer.CountTokens( ) != 7 ) {
+             SendError(wxString::Format("Bad number of arguments (%i, expected %i) in line 4 of input\n", tokenizer.CountTokens( ), 7));
++            if ( g_cistem_batch_stdin_mode )
++                throw BatchJobAbortException(1, true);
+             exit(-1);
+         }
+         token_counter = -1;
+@@ -324,6 +333,8 @@
+             tokenizer.SetString(my_string, ",");
+             if ( tokenizer.CountTokens( ) != 2 ) {
+                 SendError(wxString::Format("Bad number of arguments (%i, expected %i) in line 5 of input\n", tokenizer.CountTokens( ), 2));
++                if ( g_cistem_batch_stdin_mode )
++                    throw BatchJobAbortException(1, true);
+                 exit(-1);
+             }
+             while ( tokenizer.HasMoreTokens( ) ) {
+@@ -353,6 +364,8 @@
+             tokenizer.SetString(my_string, ",");
+             if ( tokenizer.CountTokens( ) != 4 ) {
+                 SendError(wxString::Format("Bad number of arguments (%i, expected %i) in line 6 of input\n", tokenizer.CountTokens( ), 4));
++                if ( g_cistem_batch_stdin_mode )
++                    throw BatchJobAbortException(1, true);
+                 exit(-1);
+             }
+             while ( tokenizer.HasMoreTokens( ) ) {
+@@ -404,6 +417,8 @@
+         if ( input_is_a_movie ) {
+             if ( input_file.ReturnZSize( ) < number_of_frames_to_average ) {
+                 SendError(wxString::Format("Input stack has %i images, so you cannot average %i frames together\n", input_file.ReturnZSize( ), number_of_frames_to_average));
++                if ( g_cistem_batch_stdin_mode )
++                    throw BatchJobAbortException(1, false);
+                 ExitMainLoop( );
+             }
+         }
+@@ -411,6 +426,8 @@
+             // We're not doing movie processing
+             if ( input_file.ReturnZSize( ) > 1 ) {
+                 SendError("Input stacks are only supported --old-school-input-ctffind4 if doing movie processing\n");
++                if ( g_cistem_batch_stdin_mode )
++                    throw BatchJobAbortException(1, false);
+                 ExitMainLoop( );
+             }
+         }
+@@ -418,6 +435,8 @@
+         if ( find_additional_phase_shift ) {
+             if ( minimum_additional_phase_shift > maximum_additional_phase_shift ) {
+                 SendError(wxString::Format("Minimum phase shift (%f) cannot be greater than maximum phase shift (%f)\n", minimum_additional_phase_shift, maximum_additional_phase_shift));
++                if ( g_cistem_batch_stdin_mode )
++                    throw BatchJobAbortException(1, false);
+                 ExitMainLoop( );
+             }
+         }
+@@ -427,7 +446,7 @@
+     } // end of test for old-school-input or old-school-input-ctffind4
+     else {
+ 
+-        UserInput* my_input = new UserInput("Ctffind", ctffind_version);
++        std::unique_ptr<UserInput> my_input(new UserInput("Ctffind", ctffind_version));
+ 
+         input_filename = my_input->GetFilenameFromUser("Input image file name", "Filename of input image", "input.mrc", true);
+ 
+@@ -599,8 +618,6 @@
+             eer_frames_per_image        = 0;
+             eer_super_res_factor        = 1;
+         }
+-
+-        delete my_input;
+     }
+ 
+     //	my_current_job.Reset(39);
+@@ -665,6 +682,7 @@
+     command_line_parser.AddLongSwitch("fast", "Skip computation of fit statistics as well as spectrum contrast enhancement");
+     command_line_parser.AddOption("j", "", "Desired number of threads. Overrides interactive user input. Is overriden by env var OMP_NUM_THREADS", wxCMD_LINE_VAL_NUMBER);
+     command_line_parser.AddLongSwitch("debug", "Write debug information to disk");
++    command_line_parser.AddLongSwitch("batch-stdin", "Process sequential interactive jobs from stdin until EOF, emitting a batch sentinel after each job");
+ }
+ 
+ // override the do calculation method which will be what is actually run..
+@@ -779,9 +797,9 @@
+     SpectrumImage*   average_spectrum        = new SpectrumImage( );
+     SpectrumImage*   average_spectrum_masked = new SpectrumImage( ); // This will contain a high-pass filtered version to recuce the effect of the high contrast at low frequencies
+     wxString         output_text_fn;
+-    ProgressBar*     my_progress_bar;
+-    NumericTextFile* output_text;
+-    NumericTextFile* output_text_avrot;
++    ProgressBar*     my_progress_bar         = nullptr;
++    NumericTextFile* output_text             = nullptr;
++    NumericTextFile* output_text_avrot       = nullptr;
+     int              current_micrograph_number;
+     int              number_of_tiles_used;
+     SpectrumImage*   current_power_spectrum = new SpectrumImage( );
+@@ -794,8 +812,8 @@
+     Image*           temp_image               = new Image( );
+     Image*           sum_image                = new Image( );
+     Image*           resampled_power_spectrum = new Image( );
+-    bool             resampling_is_necessary;
+-    CTF*             current_ctf = new CTF( );
++    bool             resampling_is_necessary  = false;
++    CTF*             current_ctf              = new CTF( );
+     float            average, sigma;
+     int              convolution_box_size;
+     // ImageCTFComparison  comparison_object_2D;
+@@ -807,9 +825,9 @@
+     float              cg_starting_point[4];
+     float              cg_accuracy[4];
+     int                number_of_search_dimensions;
+-    BruteForceSearch*  brute_force_search;
++    BruteForceSearch*  brute_force_search = nullptr;
+     int                counter;
+-    ConjugateGradient* conjugate_gradient_minimizer;
++    ConjugateGradient* conjugate_gradient_minimizer = nullptr;
+     int                current_output_location;
+     int                number_of_bins_in_1d_spectra;
+     Curve*             number_of_averaged_pixels                 = new Curve( );
+@@ -838,6 +856,100 @@
+     float              tilt_axis;
+     float              tilt_angle;
+ 
++    // RAII cleanup guard so batch-stdin exception unwinds never leak memory across micrographs
++    struct DoCalcCleanupGuard {
++        CTF*&                current_ctf;
++        SpectrumImage*&      average_spectrum;
++        SpectrumImage*&      average_spectrum_masked;
++        SpectrumImage*&      current_power_spectrum;
++        Image*&              current_input_image;
++        Image*&              current_input_image_square;
++        Image*&              temp_image;
++        Image*&              sum_image;
++        Image*&              resampled_power_spectrum;
++        Image*&              number_of_extrema_image;
++        Image*&              ctf_values_image;
++        Image*&              gain;
++        Image*&              dark;
++        double*&             values_to_write_out;
++        NumericTextFile*&    output_text;
++        NumericTextFile*&    output_text_avrot;
++        double*&             spatial_frequency;
++        double*&             rotational_average_astig;
++        double*&             rotational_average_astig_renormalized;
++        double*&             rotational_average_astig_fit;
++        float*&              number_of_extrema_profile;
++        float*&              ctf_values_profile;
++        double*&             fit_frc;
++        double*&             fit_frc_sigma;
++        ConjugateGradient*&  conjugate_gradient_minimizer;
++        Curve*&              number_of_averaged_pixels;
++        Curve*&              rotational_average;
++        ProgressBar*&        my_progress_bar;
++        bool                 armed = true;
++
++        ~DoCalcCleanupGuard( ) {
++            if ( ! armed )
++                return;
++            delete current_ctf;
++            delete average_spectrum;
++            delete average_spectrum_masked;
++            delete current_power_spectrum;
++            delete current_input_image;
++            delete current_input_image_square;
++            delete temp_image;
++            delete sum_image;
++            delete resampled_power_spectrum;
++            delete number_of_extrema_image;
++            delete ctf_values_image;
++            delete gain;
++            delete dark;
++            delete[] values_to_write_out;
++            delete output_text;
++            delete output_text_avrot;
++            delete[] spatial_frequency;
++            delete[] rotational_average_astig;
++            delete[] rotational_average_astig_renormalized;
++            delete[] rotational_average_astig_fit;
++            delete[] number_of_extrema_profile;
++            delete[] ctf_values_profile;
++            delete[] fit_frc;
++            delete[] fit_frc_sigma;
++            delete conjugate_gradient_minimizer;
++            delete number_of_averaged_pixels;
++            delete rotational_average;
++            delete my_progress_bar;
++        }
++    } cleanup_guard{
++            current_ctf,
++            average_spectrum,
++            average_spectrum_masked,
++            current_power_spectrum,
++            current_input_image,
++            current_input_image_square,
++            temp_image,
++            sum_image,
++            resampled_power_spectrum,
++            number_of_extrema_image,
++            ctf_values_image,
++            gain,
++            dark,
++            values_to_write_out,
++            output_text,
++            output_text_avrot,
++            spatial_frequency,
++            rotational_average_astig,
++            rotational_average_astig_renormalized,
++            rotational_average_astig_fit,
++            number_of_extrema_profile,
++            ctf_values_profile,
++            fit_frc,
++            fit_frc_sigma,
++            conjugate_gradient_minimizer,
++            number_of_averaged_pixels,
++            rotational_average,
++            my_progress_bar};
++
+     // Open the input file
+     bool input_file_is_valid = input_file.OpenFile(input_filename, false, false, false, eer_super_res_factor, eer_frames_per_image);
+     if ( ! input_file_is_valid ) {
+@@ -850,6 +962,8 @@
+     // Some argument checking
+     if ( determine_tilt && find_additional_phase_shift ) {
+         SendError(wxString::Format("Error: Finding additional phase shift and determining sample tilt cannot be active at the same time. Terminating."));
++        if ( g_cistem_batch_stdin_mode )
++            throw BatchJobAbortException(1, false);
+         ExitMainLoop( );
+     }
+     if ( determine_tilt && (amplitude_spectrum_input || filtered_amplitude_spectrum_input) ) {
+@@ -858,10 +972,14 @@
+     }
+     if ( minimum_resolution < maximum_resolution ) {
+         SendError(wxString::Format("Error: Minimum resolution (%f) higher than maximum resolution (%f). Terminating.", minimum_resolution, maximum_resolution));
++        if ( g_cistem_batch_stdin_mode )
++            throw BatchJobAbortException(1, false);
+         ExitMainLoop( );
+     }
+     if ( minimum_defocus > maximum_defocus ) {
+         SendError(wxString::Format("Minimum defocus must be less than maximum defocus. Terminating."));
++        if ( g_cistem_batch_stdin_mode )
++            throw BatchJobAbortException(1, false);
+         ExitMainLoop( );
+     }
+ 
+@@ -937,16 +1055,23 @@
+ 
+         if ( amplitude_spectrum_input || filtered_amplitude_spectrum_input ) {
+             current_power_spectrum->ReadSlice(&input_file, current_micrograph_number);
+-            current_power_spectrum->ForwardFFT( );
+-            average_spectrum->Allocate(box_size, box_size, 1, false);
+-            current_power_spectrum->ClipInto(average_spectrum);
+-            average_spectrum->BackwardFFT( );
++            if ( current_power_spectrum->logical_x_dimension == box_size && current_power_spectrum->logical_y_dimension == box_size ) {
++                average_spectrum->CopyFrom(current_power_spectrum);
++                average_spectrum->is_in_real_space         = true;
++                average_spectrum->object_is_centred_in_box = true;
++            }
++            else {
++                current_power_spectrum->ForwardFFT( );
++                average_spectrum->Allocate(box_size, box_size, 1, false);
++                current_power_spectrum->ClipInto(average_spectrum);
++                average_spectrum->BackwardFFT( );
++            }
+             average_spectrum_masked->CopyFrom(average_spectrum);
+         }
+         else {
+             CTFTilt tilt_scorer;
+             if ( determine_tilt ) {
+-                tilt_scorer.Init(input_file, 5.0f, 10.0f, minimum_defocus, maximum_defocus, pixel_size_of_input_image, acceleration_voltage, spherical_aberration, amplitude_contrast, 0.0f, dump_debug_files, debug_file_prefix + "_tilt.json");
++                tilt_scorer.Init(input_file, 5.0f, 10.0f, minimum_defocus, maximum_defocus, pixel_size_of_input_image, acceleration_voltage, spherical_aberration, amplitude_contrast, 0.0f, dump_debug_files, debug_file_prefix + "_tilt.json", desired_number_of_threads);
+             }
+             for ( current_first_frame_within_average = 1; current_first_frame_within_average <= number_of_movie_frames; current_first_frame_within_average += number_of_frames_to_average ) {
+                 for ( current_frame_within_average = 1; current_frame_within_average <= number_of_frames_to_average; current_frame_within_average++ ) {
+@@ -990,10 +1115,13 @@
+                             delete dark;
+                             delete[] values_to_write_out;
+ 
++                            cleanup_guard.armed = false;
+                             return true;
+                         }
+                         else {
+                             SendError(wxString::Format("Error: location %i of input file %s is blank", current_input_location, input_filename));
++                            if ( g_cistem_batch_stdin_mode )
++                                throw BatchJobAbortException(1, false);
+                             ExitMainLoop( );
+                         }
+                     }
+@@ -1004,6 +1132,8 @@
+                         profile_timing.start("Apply dark");
+                         if ( ! current_input_image->HasSameDimensionsAs(dark) ) {
+                             SendError(wxString::Format("Error: location %i of input file %s does not have same dimensions as the dark image", current_input_location, input_filename));
++                            if ( g_cistem_batch_stdin_mode )
++                                throw BatchJobAbortException(1, false);
+                             ExitMainLoop( );
+                         }
+ 
+@@ -1016,6 +1146,8 @@
+                         profile_timing.start("Apply gain");
+                         if ( ! current_input_image->HasSameDimensionsAs(gain) ) {
+                             SendError(wxString::Format("Error: location %i of input file %s does not have same dimensions as the gain image", current_input_location, input_filename));
++                            if ( g_cistem_batch_stdin_mode )
++                                throw BatchJobAbortException(1, false);
+                             ExitMainLoop( );
+                         }
+                         current_input_image->MultiplyPixelWise(*gain);
+@@ -1299,6 +1431,7 @@
+ 
+                 // Cleanup
+                 delete conjugate_gradient_minimizer;
++                conjugate_gradient_minimizer = nullptr;
+                 delete brute_force_search;
+                 delete[] comparison_object_1D.curve;
+                 profile_timing.lap("Optimize 1D search");
+@@ -1779,7 +1912,8 @@
+                     dump_debug_files,
+                     debug_file_prefix,
+                     fit_nodes_use_rounded_square,
+-                    fit_nodes_downweight_nodes};
++                    fit_nodes_downweight_nodes,
++                    desired_number_of_threads};
+ 
+             node_output            = fit_thickness_nodes(&node_fit_input);
+             last_bin_with_good_fit = node_output.last_bin_with_good_fit;
+@@ -1908,6 +2042,7 @@
+     } // End of loop over micrographs
+     if ( is_running_locally && (! old_school_input) && number_of_micrographs > 1 ) {
+         delete my_progress_bar;
++        my_progress_bar = nullptr;
+         wxPrintf("\n");
+     }
+ 
+@@ -1950,40 +2085,6 @@
+     results_array[9]  = tilt_axis;
+     results_array[10] = current_ctf->GetSampleThickness( ) * pixel_size_for_fitting; // Sample thickness (Angstroms)
+     my_result.SetResult(11, results_array);
+-    // Cleanup
+-    delete current_ctf;
+-    delete average_spectrum;
+-    delete average_spectrum_masked;
+-    delete current_power_spectrum;
+-    delete current_input_image;
+-    delete current_input_image_square;
+-    delete temp_image;
+-    delete sum_image;
+-    delete resampled_power_spectrum;
+-    delete number_of_extrema_image;
+-    delete ctf_values_image;
+-    delete gain;
+-    delete dark;
+-    delete[] values_to_write_out;
+-    if ( is_running_locally )
+-        delete output_text;
+-    if ( compute_extra_stats ) {
+-        delete[] spatial_frequency;
+-        delete[] rotational_average_astig;
+-        delete[] rotational_average_astig_renormalized;
+-        delete[] rotational_average_astig_fit;
+-        delete[] number_of_extrema_profile;
+-        delete[] ctf_values_profile;
+-        delete[] fit_frc;
+-        delete[] fit_frc_sigma;
+-        delete output_text_avrot;
+-    }
+-    if ( ! defocus_is_known )
+-        delete conjugate_gradient_minimizer;
+-
+-    delete number_of_averaged_pixels;
+-    delete rotational_average;
+-
+-    // Return
++    // Cleanup (handled cleanly by cleanup_guard on normal return or exception unwind)
+     return true;
+ }

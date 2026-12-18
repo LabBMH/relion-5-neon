@@ -1,0 +1,2950 @@
+diff -ruN tmp_orig/fouriers.c tmp_mod/fouriers.c
+--- a/fouriers.c	2026-12-12 19:27:21.688899237 +0100
++++ b/fouriers.c	2026-12-13 19:10:06.426399663 +0100
+@@ -11,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -22,141 +22,89 @@
+ #include "sidesplitter.h"
+ #include "fouriers.h"
+ 
+-// Add FFT in to FFT out
+-void add_fft(fftw_complex *in, fftw_complex *out, int32_t full, int32_t nthreads){
+-  int32_t size = full * full * (full / 2 + 1), i;
+-  pthread_t threads[nthreads];
+-  add_fft_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in = in;
+-    arg[i].out = out;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) add_fft_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
++static inline double pow8_fast(double x){
++  double t = x * x;
++  t *= t;
++  t *= t;
++  return t;
+ }
+ 
+-void add_fft_thread(add_fft_arg *arg){
+-  for(int32_t index = arg->thread; index < arg->size; index += arg->step){
+-    arg->out[index] += arg->in[index];
++// Add FFT in to FFT out
++void add_fft(fftw_complex *in, fftw_complex *out, int32_t full, int32_t nthreads){
++  (void) nthreads;
++  int64_t size = (int64_t) full * (int64_t) full * (int64_t) ((full / 2) + 1);
++  #pragma omp parallel for schedule(static)
++  for (int64_t index = 0; index < size; index++){
++    out[index] += in[index];
+   }
+   return;
+ }
+ 
+ // Calculate FSC over map
+ double calc_fsc(fftw_complex *half1, fftw_complex *half2, int32_t full, int32_t nthreads){
+-  int32_t size = full * full * (full / 2 + 1), i;
+-  pthread_t threads[nthreads];
+-  calc_fsc_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].half1 = half1;
+-    arg[i].half2 = half2;
+-    arg[i].numerator = 0.0;
+-    arg[i].denomin_2 = 0.0;
+-    arg[i].denomin_1 = 0.0;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) calc_fsc_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  long double numerator = 0.0;
+-  long double denomin_1 = 0.0;
+-  long double denomin_2 = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    numerator += arg[i].numerator;
+-    denomin_1 += arg[i].denomin_1;
+-    denomin_2 += arg[i].denomin_2;
++  (void) nthreads;
++  int64_t size = (int64_t) full * (int64_t) full * (int64_t) ((full / 2) + 1);
++  long double numerator = 0.0L;
++  long double denomin_1 = 0.0L;
++  long double denomin_2 = 0.0L;
++
++  #pragma omp parallel
++  {
++    long double l_num = 0.0L;
++    long double l_dn1 = 0.0L;
++    long double l_dn2 = 0.0L;
++    #pragma omp for schedule(static)
++    for (int64_t index = 0; index < size; index++){
++      fftw_complex c1 = half1[index];
++      fftw_complex c2 = half2[index];
++      double r1 = creal(c1), i1 = cimag(c1);
++      double r2 = creal(c2), i2 = cimag(c2);
++      l_num += (long double) (r1 * r2 + i1 * i2);
++      l_dn1 += (long double) (r1 * r1 + i1 * i1);
++      l_dn2 += (long double) (r2 * r2 + i2 * i2);
++    }
++    #pragma omp critical
++    {
++      numerator += l_num;
++      denomin_1 += l_dn1;
++      denomin_2 += l_dn2;
++    }
+   }
+-  return (double) (numerator / sqrtl(fabsl(denomin_1 * denomin_2)));
+-}
+ 
+-void calc_fsc_thread(calc_fsc_arg *arg){
+-  for(int32_t index = arg->thread; index < arg->size; index += arg->step){
+-    arg->numerator += creal(arg->half1[index] * conj(arg->half2[index]));
+-    arg->denomin_1 += creal(arg->half1[index] * conj(arg->half1[index]));
+-    arg->denomin_2 += creal(arg->half2[index] * conj(arg->half2[index]));
++  long double denom = sqrtl(fabsl(denomin_1 * denomin_2));
++  if (denom <= 0.0L){
++    return 0.0;
+   }
+-  return;
++  return (double) (numerator / denom);
+ }
+ 
+ // Apply bandpass to in and writes to out
+ void bandpass_filter(fftw_complex *in, fftw_complex *out, list *node, int32_t full, int32_t nthreads){
+-  double hires = node->res + node->stp;
+-  double lores = node->res;
++  (void) nthreads;
++  double hires = (double) (node->res + node->stp);
++  double lores = (double) node->res;
+   hires = hires * hires;
+   lores = lores * lores;
+   double dim = (double) full;
+-  int32_t size = (full / 2) + 1, i;
+-  int32_t full_size = full * size;
+-  pthread_t threads[nthreads];
+-  filter_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in = in;
+-    arg[i].out = out;
+-    arg[i].hires = hires;
+-    arg[i].lores = lores;
+-    arg[i].dim = dim;
+-    arg[i].full_size = full_size;
+-    arg[i].full = full;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) bandpass_filter_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
+-}
++  int64_t size = (int64_t) ((full / 2) + 1);
++  int64_t full_size = (int64_t) full * size;
+ 
+-void bandpass_filter_thread(filter_arg* arg){
+-  double norms, kd, jd, id;
+-  int32_t index;
+-  for(int _k = 0, k = 0; _k < arg->full; _k++, k = (_k < arg->size) ? _k : _k - arg->full){
+-    kd = ((double) k) / arg->dim;
+-    for(int _j = 0, j = 0; _j < arg->full; _j++, j = (_j < arg->size) ? _j : _j - arg->full){
+-      jd = ((double) j) / arg->dim;
+-      for(int _i = arg->thread, i = arg->thread; _i < arg->size; _i += arg->step, i = _i){
+-        id = ((double) i) / arg->dim;
+-        norms = kd * kd + jd * jd + id * id;
+-        index = _k * arg->full_size + _j * arg->size + _i;
+-        arg->out[index] = arg->in[index] * (sqrt(1.0 / (1.0 + pow((norms / arg->hires), 8.0))) - sqrt(1.0 / (1.0 + pow((norms / arg->lores), 8.0))));
++  #pragma omp parallel for schedule(static)
++  for (int64_t _k = 0; _k < (int64_t) full; _k++){
++    int64_t k = (_k < size) ? _k : (_k - (int64_t) full);
++    double kd = ((double) k) / dim;
++    double kd2 = kd * kd;
++    for (int64_t _j = 0; _j < (int64_t) full; _j++){
++      int64_t j = (_j < size) ? _j : (_j - (int64_t) full);
++      double jd = ((double) j) / dim;
++      double kj2 = kd2 + jd * jd;
++      int64_t row = _k * full_size + _j * size;
++      for (int64_t _i = 0; _i < size; _i++){
++        double id = ((double) _i) / dim;
++        double norms = kj2 + id * id;
++        double w = sqrt(1.0 / (1.0 + pow8_fast(norms / hires)))
++                 - sqrt(1.0 / (1.0 + pow8_fast(norms / lores)));
++        out[row + _i] = in[row + _i] * w;
+       }
+     }
+   }
+@@ -165,53 +113,28 @@
+ 
+ // Butterworth lowpass from in to out
+ void lowpass_filter(fftw_complex *in, fftw_complex *out, list *node, int32_t full, int32_t nthreads){
+-  double hires = node->res + node->stp;
++  (void) nthreads;
++  double hires = (double) (node->res + node->stp);
+   hires = hires * hires;
+   double dim = (double) full;
+-  int32_t size = (full / 2) + 1, i;
+-  int32_t full_size = full * size;
+-  pthread_t threads[nthreads];
+-  filter_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in = in;
+-    arg[i].out = out;
+-    arg[i].hires = hires;
+-    arg[i].dim = dim;
+-    arg[i].full_size = full_size;
+-    arg[i].full = full;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) lowpass_filter_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
+-}
++  int64_t size = (int64_t) ((full / 2) + 1);
++  int64_t full_size = (int64_t) full * size;
+ 
+-void lowpass_filter_thread(filter_arg *arg){
+-  double norms, kd, jd, id;
+-  int32_t index;
+-  for(int _k = 0, k = 0; _k < arg->full; _k++, k = (_k < arg->size) ? _k : _k - arg->full){
+-    kd = ((double) k) / arg->dim;
+-    for(int _j = 0, j = 0; _j < arg->full; _j++, j = (_j < arg->size) ? _j : _j - arg->full){
+-      jd = ((double) j) / arg->dim;
+-      for(int _i = arg->thread, i = arg->thread; _i < arg->size; _i += arg->step, i = _i){
+-        id = ((double) i) / arg->dim;
+-        norms = kd * kd + jd * jd + id * id;
+-        index = _k * arg->full_size + _j * arg->size + _i;
+-        arg->out[index] = arg->in[index] * sqrt(1.0 / (1.0 + pow((norms / arg->hires), 8.0)));
++  #pragma omp parallel for schedule(static)
++  for (int64_t _k = 0; _k < (int64_t) full; _k++){
++    int64_t k = (_k < size) ? _k : (_k - (int64_t) full);
++    double kd = ((double) k) / dim;
++    double kd2 = kd * kd;
++    for (int64_t _j = 0; _j < (int64_t) full; _j++){
++      int64_t j = (_j < size) ? _j : (_j - (int64_t) full);
++      double jd = ((double) j) / dim;
++      double kj2 = kd2 + jd * jd;
++      int64_t row = _k * full_size + _j * size;
++      for (int64_t _i = 0; _i < size; _i++){
++        double id = ((double) _i) / dim;
++        double norms = kj2 + id * id;
++        double w = sqrt(1.0 / (1.0 + pow8_fast(norms / hires)));
++        out[row + _i] = in[row + _i] * w;
+       }
+     }
+   }
+@@ -220,214 +143,199 @@
+ 
+ // Calculate spectrum over map
+ double get_spectrum(fftw_complex *half1, fftw_complex *half2, long double *spec1, long double *spec2, int32_t full, int32_t nthreads){
+-  double fsc, crf, cut = 0.0;
+-  double dim = (double) full;
+-  int32_t size = (full / 2) + 1, i, j;
+-  int32_t full_size = full * size;
+-  int32_t *n = calloc(full, sizeof(int32_t));
+-  long double *nom = calloc(full, sizeof(long double));
+-  long double *dn1 = calloc(full, sizeof(long double));
+-  long double *dn2 = calloc(full, sizeof(long double));
+-  pthread_t threads[nthreads];
+-  spec_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in1 = half1;
+-    arg[i].in2 = half2;
+-    arg[i].out1 = calloc(full, sizeof(long double));
+-    arg[i].out2 = calloc(full, sizeof(long double));
+-    arg[i].n = calloc(full, sizeof(int32_t));
+-    arg[i].nom = calloc(full, sizeof(long double));
+-    arg[i].dn1 = calloc(full, sizeof(long double));
+-    arg[i].dn2 = calloc(full, sizeof(long double));
+-    arg[i].dim = dim;
+-    arg[i].full_size = full_size;
+-    arg[i].full = full;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) get_spec_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    for (j = 0; j < full; j++){
+-      n[j] += arg[i].n[j];
+-      spec1[j] += arg[i].out1[j];
+-      spec2[j] += arg[i].out2[j];
+-      nom[j] += arg[i].nom[j];
+-      dn1[j] += arg[i].dn1[j];
+-      dn2[j] += arg[i].dn2[j];
+-    }
+-    free(arg[i].n);
+-    free(arg[i].out1);
+-    free(arg[i].out2);
+-    free(arg[i].nom);
+-    free(arg[i].dn1);
+-    free(arg[i].dn2);
++  (void) nthreads;
++  double cut = 0.0;
++  int64_t size = (int64_t) ((full / 2) + 1);
++  int64_t full_size = (int64_t) full * size;
++
++  int64_t *n = (int64_t *) calloc((size_t) full, sizeof(int64_t));
++  long double *nom = (long double *) calloc((size_t) full, sizeof(long double));
++  long double *dn1 = (long double *) calloc((size_t) full, sizeof(long double));
++  long double *dn2 = (long double *) calloc((size_t) full, sizeof(long double));
++
++  #pragma omp parallel
++  {
++    long double *l_out1 = (long double *) calloc((size_t) full, sizeof(long double));
++    long double *l_out2 = (long double *) calloc((size_t) full, sizeof(long double));
++    long double *l_nom  = (long double *) calloc((size_t) full, sizeof(long double));
++    long double *l_dn1  = (long double *) calloc((size_t) full, sizeof(long double));
++    long double *l_dn2  = (long double *) calloc((size_t) full, sizeof(long double));
++    int64_t     *l_n    = (int64_t *)     calloc((size_t) full, sizeof(int64_t));
++
++    #pragma omp for schedule(static)
++    for (int64_t _k = 0; _k < (int64_t) full; _k++){
++      int64_t k = (_k < size) ? _k : (_k - (int64_t) full);
++      double kd2 = (double) k * (double) k;
++      for (int64_t _j = 0; _j < (int64_t) full; _j++){
++        int64_t j = (_j < size) ? _j : (_j - (int64_t) full);
++        double kj2 = kd2 + (double) j * (double) j;
++        int64_t row = _k * full_size + _j * size;
++        for (int64_t _i = 0; _i < size; _i++){
++          double r2 = kj2 + (double) _i * (double) _i;
++          int32_t norms = (int32_t) round(sqrt(r2) * 2.0);
++          if (norms >= full){
++            continue;
++          }
++          int64_t index = row + _i;
++          fftw_complex c1 = half1[index];
++          fftw_complex c2 = half2[index];
++          double r1 = creal(c1), i1 = cimag(c1);
++          double r2c = creal(c2), i2c = cimag(c2);
++          long double p1 = (long double) (r1 * r1 + i1 * i1);
++          long double p2 = (long double) (r2c * r2c + i2c * i2c);
++          l_out1[norms] += sqrtl(fabsl(p1));
++          l_out2[norms] += sqrtl(fabsl(p2));
++          l_nom[norms]  += (long double) (r1 * r2c + i1 * i2c);
++          l_dn1[norms]  += p1;
++          l_dn2[norms]  += p2;
++          l_n[norms]++;
++        }
++      }
++    }
++
++    #pragma omp critical
++    {
++      for (int32_t s = 0; s < full; s++){
++        n[s]     += l_n[s];
++        spec1[s] += l_out1[s];
++        spec2[s] += l_out2[s];
++        nom[s]   += l_nom[s];
++        dn1[s]   += l_dn1[s];
++        dn2[s]   += l_dn2[s];
++      }
++    }
++
++    free(l_out1);
++    free(l_out2);
++    free(l_nom);
++    free(l_dn1);
++    free(l_dn2);
++    free(l_n);
+   }
+-  for (i = 0; i < full; i++){
++
++  for (int32_t i = 0; i < full; i++){
+     if (n[i] == 0){
+       continue;
+     }
+-    fsc = fabsl((fabsl(nom[i]) / sqrtl(fabsl(dn1[i]) * fabsl(dn2[i]))));
+-    crf = sqrt((2.0 * fsc) / (1.0 + fsc));
+-    spec1[i] = crf * (spec1[i] / (double) n[i]);
+-    spec2[i] = crf * (spec2[i] / (double) n[i]);
++    long double denom = sqrtl(fabsl(dn1[i]) * fabsl(dn2[i]));
++    double fsc = (denom > 0.0L) ? (double) fabsl(fabsl(nom[i]) / denom) : 0.0;
++    double crf = sqrt((2.0 * fsc) / (1.0 + fsc));
++    spec1[i] = (long double) crf * (spec1[i] / (long double) n[i]);
++    spec2[i] = (long double) crf * (spec2[i] / (long double) n[i]);
+     if ((cut == 0.0) && (fsc < 0.1)){
+-      cut = ((double) i) / (full * 2.0);
++      cut = ((double) i) / ((double) full * 2.0);
+     }
+   }
+   free(n);
+-  spec1[0] = creal(half1[0]);
+-  spec2[0] = creal(half2[0]);
++  free(nom);
++  free(dn1);
++  free(dn2);
++
++  spec1[0] = (long double) creal(half1[0]);
++  spec2[0] = (long double) creal(half2[0]);
+   if (cut == 0.0){
+     cut = 0.475;
+   }
+   return cut;
+ }
+ 
+-void get_spec_thread(spec_arg *arg){
+-  double kd, jd, id;
+-  int32_t index, norms;
+-  for(int _k = 0, k = 0; _k < arg->full; _k++, k = (_k < arg->size) ? _k : _k - arg->full){
+-    kd = (double) k;
+-    for(int _j = 0, j = 0; _j < arg->full; _j++, j = (_j < arg->size) ? _j : _j - arg->full){
+-      jd = (double) j;
+-      for(int _i = arg->thread, i = arg->thread; _i < arg->size; _i += arg->step, i = _i){
+-        id = (double) i;
+-        norms = (int32_t) round(sqrt(fabs(kd * kd + jd * jd + id * id)) * 2.0);
+-	if (norms >= arg->full){
+-	  continue;
+-	}
+-        index = _k * arg->full_size + _j * arg->size + _i;
+-        arg->out1[norms] += sqrtl(fabsl(creal(arg->in1[index] * conj(arg->in1[index]))));
+-	arg->out2[norms] += sqrtl(fabsl(creal(arg->in2[index] * conj(arg->in2[index]))));
+-	if (arg->nom && arg->dn1 && arg->dn2){
+-	  arg->nom[norms] += creal((arg->in1[index]) * conj(arg->in2[index]));
+-	  arg->dn1[norms] += creal((arg->in1[index]) * conj(arg->in1[index]));
+-	  arg->dn2[norms] += creal((arg->in2[index]) * conj(arg->in2[index]));
+-	}
+-	arg->n[norms]++;
++// Apply spectrum over map
++void apply_spectrum(fftw_complex *half1, fftw_complex *half2, long double *spec1, long double *spec2, double maxres, int32_t full, int32_t nthreads){
++  (void) nthreads;
++  int64_t size = (int64_t) ((full / 2) + 1);
++  int64_t full_size = (int64_t) full * size;
++
++  int64_t *n = (int64_t *) calloc((size_t) full, sizeof(int64_t));
++  long double *cor1 = (long double *) calloc((size_t) full, sizeof(long double));
++  long double *cor2 = (long double *) calloc((size_t) full, sizeof(long double));
++
++  #pragma omp parallel
++  {
++    long double *l_out1 = (long double *) calloc((size_t) full, sizeof(long double));
++    long double *l_out2 = (long double *) calloc((size_t) full, sizeof(long double));
++    int64_t     *l_n    = (int64_t *)     calloc((size_t) full, sizeof(int64_t));
++
++    #pragma omp for schedule(static)
++    for (int64_t _k = 0; _k < (int64_t) full; _k++){
++      int64_t k = (_k < size) ? _k : (_k - (int64_t) full);
++      double kd2 = (double) k * (double) k;
++      for (int64_t _j = 0; _j < (int64_t) full; _j++){
++        int64_t j = (_j < size) ? _j : (_j - (int64_t) full);
++        double kj2 = kd2 + (double) j * (double) j;
++        int64_t row = _k * full_size + _j * size;
++        for (int64_t _i = 0; _i < size; _i++){
++          double r2 = kj2 + (double) _i * (double) _i;
++          int32_t norms = (int32_t) round(sqrt(r2) * 2.0);
++          if (norms >= full){
++            continue;
++          }
++          int64_t index = row + _i;
++          fftw_complex c1 = half1[index];
++          fftw_complex c2 = half2[index];
++          double r1 = creal(c1), i1 = cimag(c1);
++          double r2c = creal(c2), i2c = cimag(c2);
++          l_out1[norms] += sqrtl(fabsl((long double) (r1 * r1 + i1 * i1)));
++          l_out2[norms] += sqrtl(fabsl((long double) (r2c * r2c + i2c * i2c)));
++          l_n[norms]++;
++        }
++      }
++    }
++
++    #pragma omp critical
++    {
++      for (int32_t s = 0; s < full; s++){
++        n[s]    += l_n[s];
++        cor1[s] += l_out1[s];
++        cor2[s] += l_out2[s];
+       }
+     }
++
++    free(l_out1);
++    free(l_out2);
++    free(l_n);
+   }
+-  return;
+-}
+ 
+-// Apply spectrum over map
+-void apply_spectrum(fftw_complex *half1, fftw_complex *half2, long double *spec1, long double *spec2, double maxres, int32_t full, int32_t nthreads){
+-  double dim = (double) full;
+-  int32_t size = (full / 2) + 1, i, j;
+-  int32_t full_size = full * size;
+-  int32_t *n = calloc(full, sizeof(int32_t));
+-  long double *cor1 = calloc(full, sizeof(long double));
+-  long double *cor2 = calloc(full, sizeof(long double));
+-  pthread_t threads[nthreads];
+-  spec_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in1 = half1;
+-    arg[i].in2 = half2;
+-    arg[i].out1 = calloc(full, sizeof(long double));
+-    arg[i].out2 = calloc(full, sizeof(long double));
+-    arg[i].n = calloc(full, sizeof(int32_t));
+-    arg[i].nom = NULL;
+-    arg[i].dn1 = NULL;
+-    arg[i].dn2 = NULL;
+-    arg[i].dim = dim;
+-    arg[i].full_size = full_size;
+-    arg[i].full = full;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) get_spec_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    for (j = 0; j < full; j++){
+-      n[j] += arg[i].n[j];
+-      cor1[j] += arg[i].out1[j];
+-      cor2[j] += arg[i].out2[j];
+-    }
+-    free(arg[i].n);
+-    free(arg[i].out1);
+-    free(arg[i].out2);
+-  }
+-  // Normalise
+-  int32_t cut = (int32_t) (maxres * full * 2.0);
+-  for (i = 0; i < full; i++){
+-    if (i < cut){
+-      cor1[i] = spec1[i] / (cor1[i] / (long double) n[i]);
+-      cor2[i] = spec2[i] / (cor2[i] / (long double) n[i]);
++  // Normalise with strict guards against empty/zero-amplitude shells
++  int32_t cut = (int32_t) (maxres * (double) full * 2.0);
++  for (int32_t i = 0; i < full; i++){
++    if (i < cut && n[i] > 0){
++      long double m1 = cor1[i] / (long double) n[i];
++      long double m2 = cor2[i] / (long double) n[i];
++      cor1[i] = (m1 > 0.0L) ? (spec1[i] / m1) : 0.0L;
++      cor2[i] = (m2 > 0.0L) ? (spec2[i] / m2) : 0.0L;
+     } else {
+-      cor1[i] = 0.0;
+-      cor2[i] = 0.0;
++      cor1[i] = 0.0L;
++      cor2[i] = 0.0L;
+     }
+   }
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].out1 = cor1;
+-    arg[i].out2 = cor2;
+-    if (pthread_create(&threads[i], NULL, (void*) apply_spec_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
++
++  #pragma omp parallel for schedule(static)
++  for (int64_t _k = 0; _k < (int64_t) full; _k++){
++    int64_t k = (_k < size) ? _k : (_k - (int64_t) full);
++    double kd2 = (double) k * (double) k;
++    for (int64_t _j = 0; _j < (int64_t) full; _j++){
++      int64_t j = (_j < size) ? _j : (_j - (int64_t) full);
++      double kj2 = kd2 + (double) j * (double) j;
++      int64_t row = _k * full_size + _j * size;
++      for (int64_t _i = 0; _i < size; _i++){
++        double r2 = kj2 + (double) _i * (double) _i;
++        int32_t norms = (int32_t) round(sqrt(r2) * 2.0);
++        int64_t index = row + _i;
++        if (norms >= full){
++          half1[index] = 0.0;
++          half2[index] = 0.0;
++          continue;
++        }
++        half1[index] *= (double) cor1[norms];
++        half2[index] *= (double) cor2[norms];
++      }
+     }
+   }
+-  half1[0] = spec1[0] + 0.0J;
+-  half2[0] = spec2[0] + 0.0J;
++
++  half1[0] = (double) spec1[0] + 0.0 * I;
++  half2[0] = (double) spec2[0] + 0.0 * I;
+   free(cor1);
+   free(cor2);
+   free(n);
+   return;
+ }
+-
+-void apply_spec_thread(spec_arg *arg){
+-  double kd, jd, id;
+-  int32_t index, norms;
+-  for(int _k = 0, k = 0; _k < arg->full; _k++, k = (_k < arg->size) ? _k : _k - arg->full){
+-    kd = (double) k;
+-    for(int _j = 0, j = 0; _j < arg->full; _j++, j = (_j < arg->size) ? _j : _j - arg->full){
+-      jd = (double) j;
+-      for(int _i = arg->thread, i = arg->thread; _i < arg->size; _i += arg->step, i = _i){
+-        id = (double) i;
+-        norms = (int32_t) round(sqrt(fabs(kd * kd + jd * jd + id * id)) * 2.0);
+-        index = _k * arg->full_size + _j * arg->size + _i;
+-	if (norms >= arg->full){
+-	  arg->in1[index] *= 0.0;
+-	  arg->in2[index] *= 0.0;
+-	  continue;
+-	}
+-        arg->in1[index] *= arg->out1[norms];
+-	arg->in2[index] *= arg->out2[norms];
+-      }
+-    }
+-  }
+-  return;
+-}
+diff -ruN tmp_orig/fouriers.h tmp_mod/fouriers.h
+--- a/fouriers.h	2026-12-12 19:27:21.688899237 +0100
++++ b/fouriers.h	2026-12-13 19:10:06.422399614 +0100
+@@ -11,101 +11,17 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+  *                                                                         
+  */
+ 
+-// Inclusions
+-#include <stdio.h>
+-#include <signal.h>
+-#include <math.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <float.h>
+-#include <stdint.h>
+-#include <pthread.h>
+-#include <unistd.h>
+-#include <complex.h>
+-#include <fftw3.h>
+-
+-// Add FFT thread arguments structure
+-typedef struct {
+-  fftw_complex  *in;
+-  fftw_complex *out;
+-  int32_t      size;
+-  int32_t      step;
+-  int32_t    thread;
+-} add_fft_arg;
+-
+-// Calc FSC thread arguments structure
+-typedef struct{
+-  fftw_complex   *half1;
+-  fftw_complex   *half2;
+-  long double numerator;
+-  long double denomin_1;
+-  long double denomin_2;
+-  int32_t          size;
+-  int32_t          step;
+-  int32_t        thread;
+-} calc_fsc_arg;
+-
+-// Filter map thread arguments structure
+-typedef struct{
+-  fftw_complex  *in;
+-  fftw_complex *out;
+-  double      hires;
+-  double      lores;
+-  double        dim;
+-  int32_t full_size;
+-  int32_t      full;
+-  int32_t      size;
+-  int32_t      step;
+-  int32_t    thread;
+-} filter_arg;
+-
+-// Spectrum thread arguments structure
+-typedef struct{
+-  fftw_complex *in1;
+-  fftw_complex *in2;
+-  long double *out1;
+-  long double *out2;
+-  long double  *nom;
+-  long double  *dn1;
+-  long double  *dn2;
+-  int32_t        *n;
+-  double        dim;
+-  int32_t full_size;
+-  int32_t      full;
+-  int32_t      size;
+-  int32_t      step;
+-  int32_t    thread;
+-} spec_arg;
++#ifndef SIDESPLITTER_FOURIERS_H_
++#define SIDESPLITTER_FOURIERS_H_
+ 
+-void add_fft_thread(add_fft_arg *arg);
+-// Add FFT in to out
+-// pthread function
+-
+-void bandpass_filter_thread(filter_arg *arg);
+-// Apply bandpass to in and writes to out
+-// List node specifies resolutions
+-// pthread function
+-
+-void lowpass_filter_thread(filter_arg *arg);
+-// Butterworth lowpass from in to out
+-// List node specifies resolution
+-// pthread function
+-
+-void calc_fsc_thread(calc_fsc_arg *arg);
+-// Calculate FSC over map
+-// pthread function
+-
+-void get_spec_thread(spec_arg *arg);
+-// Calculate spectrum over map
+-// pthread function
++// Inclusions
++#include "sidesplitter.h"
+ 
+-void apply_spec_thread(spec_arg *arg);
+-// Calculate spectrum over map
+-// pthread function
++#endif /* SIDESPLITTER_FOURIERS_H_ */
+diff -ruN tmp_orig/interact.c tmp_mod/interact.c
+--- a/interact.c	2026-12-12 19:27:21.688899237 +0100
++++ b/interact.c	2026-12-13 19:10:44.160862118 +0100
+@@ -11,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -31,7 +31,7 @@
+   }
+   if (nthreads < 1){
+     // If thread number still not set - try sysconf
+-    nthreads = sysconf(_SC_NPROCESSORS_ONLN);
++    nthreads = (int) sysconf(_SC_NPROCESSORS_ONLN);
+   }
+   if (nthreads < 1){
+     // If variables are both empty - use a single thread
+@@ -40,137 +40,82 @@
+   return nthreads;
+ }
+ 
+-arguments *parse_args(int argc, char **argv){
+-
+-  // Print usage and disclaimer
+-
+-  printf("\n\n\n");
+-
+-  char *splash =
+-
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                          #@#..*%@@@(                                                                                                          \n"
+-    "                                     .@#                .#@(                                    ,@@@(./#@@@(                                                   \n"
+-    "                                 %&                            &@*                          .@@               ,@%                                              \n"
+-    "                             *@,                                   @#                  ,@#  @                     @#                                           \n"
+-    "                          @%                                         .@.           .@/     @                         @                                         \n"
+-    "                         @                                             #(        @(       ,*                           #                                       \n"
+-    "                       .&                 *&*                     *@&    @    .@         /#                             %*                                     \n"
+-    "                      #,            (@,      &( /            (,.       /@*@   @         (/                                @                                    \n"
+-    "                      &    (    %@.(         *.,                      ,%   #*@         @.                                  *,                                  \n"
+-    "                      ( , @  %& (/          /%   *#&@@@@@&&&@@@@@%(    ( @  @         @                                     ,#                                 \n"
+-    "                     ,   % %/  .*,/                                 *&     @        %*                                       /,                                \n"
+-    "                     %   %@ /# .   ,/,,                           %       @        .                                          @                                \n"
+-    "                     @   @ .%#*@*                                @(     ,%                                                     @                               \n"
+-    "                     #  &   @.                                 @ &     %                                                        %                              \n"
+-    "                    /  ** @,      (,             .(         ,@   #    #                                                         ./                             \n"
+-    "                    @  @ @      /% *           @*&        %*   .,%@@@@(        #                                                 ,.                            \n"
+-    "                    / ,/&  @  ,,#%.   #%,..*@%% @       @   @( .//&,#@         @                                                  /                            \n"
+-    "                    @  %  %  @ .&  %/&%*..@* . @     /#  /.        @(%       & %                                                   **           &              \n"
+-    "                     @@   #*/  (,(      @*     @   .%               @/      .*.@&                                    @ &.            / .(&@@%/@#               \n"
+-    "                      &  %(           **      ./  &            , .( @       (   ##           @,    &                @  * @               ./@@,                 \n"
+-    "                     .,  @           @@&(#%@( *,@          @/@@&((@@@       @    @           #(    @ %,            %  #   @              /@                    \n"
+-    "                     %.  @         @& @     ,* @         %*    ,&   @       @     @         ,  @   (//& ,@@#.   (@&@  @   @                @&                  \n"
+-    "                     ,*           ,(* .(,  ##             @#  @*    @       @. #%/%@        *  (@*  &            , @   &  @                 @(                 \n"
+-    "                      &           &@       ,(#            #%@#,  .* (  /    &%%,%   @. /    # &( ,@  ,            ,%.  .# %                 ,@                 \n"
+-    "                    **@          @ @    ,        ,                  ,     (.@      %& *   #(  ,@,/&/            %%   . @                  .@                   \n"
+-    "                ,&    .&  *@    .*(&%/ % .      *&                   ( @ @ , ,&/   #   @*@  @   @# @/@@*           @    %  &.       #       (&                 \n"
+-    "                  ,@@@@  #@ . @    %   &      #*(  #(.             @/#  .@/@&@%   &   *&@ /@  @%  (*             &  %.@*   @      @#,     (,                   \n"
+-    "                    @   .@ % @  &   &   *   *                  .     ,@.  &  @/&&(/  %    #@%@# @&(   (,             @.*#@    @ %  .% (,   /@                  \n"
+-    "                   &*   @.(@/ /@@   @    ./ /      /% (%(,..  *@     .@/  @#   @*  &    ,    , .%@#(    %   #&       @,&.( &  / &  @   @   @                   \n"
+-    "                   @  %(   @,&( .,,  .(    &.      * ....,    #     @,#(% (.  #%.%% *@,            %      *,(@      (//(@ #    @/ @  , % .@,                   \n"
+-    "                   @ @       @@@   %   @    .@  &,         #&     &@#@   #@@  #* %       (         .      & @      ,&  /.*     @ @.   ,& //                    \n"
+-    "                   /&  .       (@*  #  /      */        .       @&&  %&      .    /@.                     @       *.  /&      %@* &      (&                    \n"
+-    "                  @,, #          &              (&  (%%*     (%#,&   % ,@(   ,     *   @(                 @      @   (&   /  .#  #      @,   ,@                \n"
+-    "             /(&(@     (      .%  ,.              @       (& .,.@     @.  @/  #   @     . @,              @    ,&   &    ,(      ,   ,@  *  ** ,.              \n"
+-    "           @    %   *        &  /.  %  *          @&   &@,     /       ,@   @ %  (,  @       @   ..       (,@@@%  .%     * ,    @   @        (@@%              \n"
+-    "          @     * (.  /     @,.  @   %            *,         @ @         @#   @#&(  /          @#          &     @      , .    ,  @*    (&       (@            \n"
+-    "         &      #  (   .   .,  %     **           ..        #.# %         *@   *@   %   *       ,@          ,&   @     / .     & @  /@*            (%          \n"
+-    "        #      %/%  (  @    %       @ (           *        ..  %@          //   @  (    (      %/#(       #@     %    #       @   #(          */     & .       \n"
+-    "        @,      , @ .%  ,   &   .,,/  @@         # @      .*  *.@           &   @. #    .    @,  .@     @/      %/           ,# &.        %.         #%        \n"
+-    "         @         @  &,@ ( %    @.(  (         @@  @    /.   / @            @  *,(        @*     @  &%         *@           & @      #@&*            @        \n"
+-    "         .(         % &(%**@    . (,   &       @@   @       /% /@            &    &      /@      ,@&            @,&          (@     .                 *,   .   \n"
+-    "          @             (@@      @@     .@      %   (#     %/ (*@            .&  /      .&    %( ,            @  @(         %@ @%,                     &       \n"
+-    "          %                      @@       &    &    (@    &,&  %@             @  @      @/    %*   & &      @    (.         , @,                       &       \n"
+-    "           ,         % .@*       @          @  @    @%@  &@    &@     ,@@@,  (@ .(          *  @  / %    %/       &         @                         @.       \n"
+-    "           @         .           #           *#&    @/*&@      @&   ,@,         @       .   (  @      ,@          @       #&                        /@         \n"
+-    "           @                    @              &.   &*( (      @   @(          @@           &  .                .  ,     @                         @/          \n"
+-    "           @(                  (*                ,@ /*( .     ,@, @           @ &           @ *,                   @   .@#@@&&,,                 &@ &          \n"
+-    "            .@@                @                     %* #     &%/@           & */           /@(.     &@(            % &                         @# @.          \n"
+-    "             .%               @                     %,  /     @%@           %. @       *     % (@                   %@*                   ,   %@* & (          \n"
+-    "              /.             @,                   /@          @#           @.  @       %     @   @                    @                   %  @@  &  @     .    \n"
+-    "               @           .@%                  /&@          ,(           @    @       %     .%  .%                   &                   # @*  @  #@     .    \n"
+-    "                *      ,@/  %                  % %@          &           @     @       #      @ @ @                   %                   &@   @  @.&          \n"
+-    "                @   @  .%  *                    & @    ,     @         /%      &       #        & (                   @                  @.   %  * &*          \n"
+-    "                 , ., #                        # #     &     @        &@@.     #       (       (,  %                  & @              .(.  &/ &   @           \n"
+-    "               / @ @  .  *                    /( @           @       @   @,    #       /       @   @                   %/            @#   %,( &   @*           \n"
+-    "          %@(    *  *&  .                     @ %,    .     ,#         *@,     /       *       @   @                               @(       %     @            \n"
+-    "          **      %     /                    %  @ /@%/.   %/        @@%     .,               &   /,                            @               %               \n"
+-    "           @(     @                         @  %.    #//    (/        / @     .*              /*    &                         .@                 @(            \n"
+-    "           %#      ,,                      @.  @            ,%          &%     &              &     @                       ##                   .@            \n"
+-    "            @        &&                  .&/  (/      * ,.   &           @,   .@              @     @                     @,                      (&           \n"
+-    "             %         .@                @%  ,@       %      @            @.  ,@ @@ @*        @     &*                #.@         *((/(//@,      @,(           \n"
+-    "             *#           @.            ,@   %&      .       &             @/ %@@   @*        @      @               %@.          ##,          .  .@           \n"
+-    "              (@            @,          @   ,/  #            (.               /    *@         @       *@            &%    (                 .     ,#           \n"
+-    "               %&             @*       ,%  &  .  #  *         &                    @@        #@          @         @                              %            \n"
+-    "                #@               *&@@@*   @  .     /          @                    @.       % @                %@&                              (%&            \n"
+-    "                 /@                     ,&//      #         *@@             (        .@@@&.   @                   .(                        *% . ,             \n"
+-    "                   @,                  @,    /@@&%/,*/#&@%*   *#          @(                  &,                   @                   /#                      \n"
+-    "                    @@               .@     &             .    @        #@                     @      .(%&*        &               .                           \n"
+-    "                      @@             / .@@, #            .&(&@ @      (@                        ((.   &    #        @                   .                      \n"
+-    "                        @@(        &         &/&/.  .*%%&*.         @@,                               %  .         &@                                          \n"
+-    "                          &@@@    &                               @(                             .    @@        .@@,                                           \n"
+-    "                             %@@@                              #&                                     ##  .,@&@@*                                              \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                            __   __   __    ____    __   ____   __    __  ______  ______  ____  _____                                          \n"
+-    "                                           /  /\\|  |\\|  \\  |   _|\\ /  /\\|    \\ |  |\\ |  ||      ||      ||   _||     \\                                         \n"
+-    "                                          /  / /|  |||   \\ |  |\\_\\/  / /|  >  ||  || |  ||__  __||_    _||  |\\ |  >  /\\                                        \n"
+-    "                                          \\  \\/ |  |||  , \\|   -| \\  \\/ |   _/\\|  || |  ||\\|  |\\_\\\\|  |\\\\|   -,|    / /                                        \n"
+-    "                                           \\  \\ |  |||  ` /|   -'\\ \\  \\ |  |\\\\/|  |_ |  || |  ||   |  || |   -\\|    \\/                                         \n"
+-    "                                           /  /\\|  |||   / |  |_\\/ /  /\\|  ||  |    ||  || |  ||   |  || |  |_\\|     \\                                         \n"
+-    "                                          /__/ /|__|||__/ /|____|\\/__/ /|__||  |____||__|| |__||   |__|| |____||__/\\__\\                                        \n"
+-    "                                          \\__\\/ \\__\\/\\__\\/ \\____\\/\\__\\/ \\__\\/  \\____\\\\__\\/ \\__\\/   \\__\\/ \\____\\/\\__\\\\__\\                                       \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n"
+-    "                                                                                                                                                               \n";
+-
+-
+-  printf("\n%s\n\n", splash);
+-
+-  if (argc < 7){
+-    printf("\n    Usage: %s --v1 half_map1.mrc --v2 half_map2.mrc --mask mask.mrc [ --spectrum || --rotfl ]\n\n", argv[0]);
+-  }
+-
++static void print_usage(const char *prog){
++  printf("\n    Usage: %s --v1 half_map1.mrc --v2 half_map2.mrc [--mask mask.mrc] [--spectrum | --rotfl] [--gpu [id]] [--j threads] [--wisdom file]\n\n", prog);
+   printf("    PLEASE NOTE: SIDESPLITTER requires the unfiltered halfmaps and mask from each iteration or your results will be invalid\n");
+   printf("                 Setting flag --spectrum outputs the natural SNR weighted spectrum rather than matching your input spectrum\n");
+   printf("                 Setting flag --rotfl performs SNR tapering, matching input density in real-space rather than Fourier-space\n");
++  printf("                 Setting flag --gpu [id] enables opt-in CUDA FP32 cuFFT + FP64 reduction acceleration (falls back to CPU OpenMP if VRAM insufficient)\n");
++  printf("                 Setting flag --j <N> overrides OMP_NUM_THREADS for CPU OpenMP/FFTW execution\n");
++  printf("                 Setting flag --wisdom <file> (or SIDESPLITTER_WISDOM) imports an optional FFTW3 wisdom file\n");
+   printf("                 Remember - Junk in = Junk out! Please report any bug or observation to c.aylett@imperial.ac.uk, good luck!\n\n");
+-  printf("    SIDESPLITTER V1.2: LAFTER algorithm for halfmaps - 06-06-2020 GNU Public Licensed - K Ramlaul, CM Palmer and CHS Aylett\n\n");
++  printf("    SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT): LAFTER algorithm for halfmaps - GNU GPLv3 - K Ramlaul, CM Palmer and CHS Aylett\n\n");
++}
++
++arguments *parse_args(int argc, char **argv){
++
++  // Fast clean --help / -h exit (does not print huge ASCII splash or fail with exit(1))
++  for (int i = 1; i < argc; i++){
++    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")){
++      print_usage(argv[0]);
++      exit(0);
++    }
++  }
++
++  // Print usage and disclaimer
++  print_usage(argv[0]);
+ 
+   // Capture user requested settings
+-  int i;
+-  arguments *args = malloc(sizeof(arguments));
+-  memset(args, 0, sizeof(arguments));
+-  for (i = 1; i < argc; i++){
++  arguments *args = (arguments *) calloc(1, sizeof(arguments));
++  if (!args){
++    printf("    Failed to allocate arguments struct!\n\n");
++    exit(1);
++  }
++  for (int i = 1; i < argc; i++){
+     if (!strcmp(argv[i], "--v1") && ((i + 1) < argc)){
+-      args->vol1 = argv[i + 1];
++      args->vol1 = argv[++i];
+     } else if (!strcmp(argv[i], "--v2") && ((i + 1) < argc)){
+-      args->vol2 = argv[i + 1];
++      args->vol2 = argv[++i];
+     } else if (!strcmp(argv[i], "--mask") && ((i + 1) < argc)){
+-      args->mask = argv[i + 1];
++      args->mask = argv[++i];
++    } else if ((!strcmp(argv[i], "--j") || !strcmp(argv[i], "--threads")) && ((i + 1) < argc)){
++      args->nthreads = atoi(argv[++i]);
++    } else if (!strcmp(argv[i], "--wisdom") && ((i + 1) < argc)){
++      args->wisdom = argv[++i];
+     } else if (!strcmp(argv[i], "--spectrum")){
+       args->spec = 1;
+     } else if (!strcmp(argv[i], "--rotfl")){
+       args->rotf = 1;
++    } else if (!strcmp(argv[i], "--gpu")){
++      args->use_gpu = 1;
++      args->gpu_id = 0;
++      if ((i + 1) < argc && argv[i + 1][0] != '-'){
++        const char *tok = argv[i + 1];
++        if (!strcmp(tok, "none") || !strcmp(tok, "NONE") ||
++            !strcmp(tok, "off")  || !strcmp(tok, "OFF")  ||
++            !strcmp(tok, "cpu")  || !strcmp(tok, "CPU")){
++          args->use_gpu = 0;
++          i++;
++        } else {
++          char *endptr = NULL;
++          long val = strtol(tok, &endptr, 10);
++          if (endptr != tok && *endptr == '\0' && val >= 0){
++            args->gpu_id = (int32_t) val;
++            i++;
++          }
++        }
++      }
++    }
++  }
++  if (!args->wisdom){
++    char *env_wisdom = getenv("SIDESPLITTER_WISDOM");
++    if (env_wisdom && env_wisdom[0] != '\0'){
++      args->wisdom = env_wisdom;
+     }
+   }
+   if (args->vol1 == NULL || args->vol2 == NULL){
+     printf("    Necessary maps not found or unspecified - SIDESPLITTER absolutely requires the two halfset volumes and any mask applied\n\n");
++    free(args);
+     exit(1);
+   }
+   return args;
+@@ -178,9 +123,9 @@
+ 
+ // Extend list by one using p-val
+ list *extend_list(list *current, double p){
+-  list *node = calloc(1, sizeof(list));
++  list *node = (list *) calloc(1, sizeof(list));
+   node->res = current->res + current->stp;
+-  node->stp = p * (node->res / 64.0);
++  node->stp = (long double) p * (node->res / 64.0L);
+   node->prv = current;
+   node->nxt = NULL;
+   current->nxt = node;
+@@ -189,11 +134,11 @@
+ 
+ // End list for overfitting calculation
+ list *end_list(list *current){
+-  list *node = calloc(1, sizeof(list));
++  list *node = (list *) calloc(1, sizeof(list));
+   node->res = current->res + current->stp;
+-  node->stp = 0.475 - (current->res + current->stp);
+-  if (node->stp < 0.0625){
+-    node->stp = 0.0625;
++  node->stp = 0.475L - (current->res + current->stp);
++  if (node->stp < 0.0625L){
++    node->stp = 0.0625L;
+   }
+   node->prv = current;
+   node->nxt = NULL;
+@@ -201,57 +146,114 @@
+   return node;
+ }
+ 
++void free_list(list *head){
++  if (!head) return;
++  list *cur = head->nxt;
++  while (cur != NULL){
++    list *nxt = cur->nxt;
++    free(cur);
++    cur = nxt;
++  }
++  head->nxt = NULL;
++}
++
++void free_mrc(r_mrc *mrc){
++  if (!mrc) return;
++  free(mrc->data);
++  free(mrc);
++}
++
+ // Read map header and data and return corresponding data structure
+ r_mrc *read_mrc(char *filename){
+ 
+-  FILE *f;
+-  int i;
+-  f = fopen(filename, "rb");
++  FILE *f = fopen(filename, "rb");
+   if (!f){
+     printf("\n\tError reading %s - bad file handle\n\n", filename);
+     exit(1);
+   }
+-  r_mrc *header = calloc(1, sizeof(r_mrc));
+-  fread(&header->n_crs, 4, 3, f);
+-  fread(&header->mode, 4, 1, f);
++  r_mrc *header = (r_mrc *) calloc(1, sizeof(r_mrc));
++  if (!header){
++    printf("Error reading %s - header not allocated\n", filename);
++    fclose(f);
++    exit(1);
++  }
++  if (fread(&header->n_crs, 4, 3, f) != 3 ||
++      fread(&header->mode,  4, 1, f) != 1){
++    printf("Error reading %s - truncated MRC header\n", filename);
++    fclose(f);
++    free(header);
++    exit(1);
++  }
+   /* We only accept mode 2 - c float32 / FORTRAN real - because implementing
+      checks for other data types would require pointer casting everywhere */
+   if (header->mode != 2){
+     printf("Error reading %s - not 32 bit data \n", filename);
++    fclose(f);
++    free(header);
+     exit(1);
+   }
+-  fread(&header->start_crs,  4, 3,   f);
+-  fread(&header->n_xyz,      4, 3,   f);
+-  fread(&header->length_xyz, 4, 3,   f);
+-  fread(&header->angle_xyz,  4, 3,   f);
+-  fread(&header->map_crs,    4, 3,   f);
+-  fread(&header->d_min,      4, 1,   f);
+-  fread(&header->d_max,      4, 1,   f);
+-  fread(&header->d_mean,     4, 1,   f);
+-  fread(&header->ispg,       4, 1,   f);
+-  fread(&header->nsymbt,     4, 1,   f);
+-  fread(&header->extra,      4, 25,  f);
+-  fread(&header->ori_xyz,    4, 3,   f);
+-  fread(&header->map,        1, 4,   f);
+-  fread(&header->machst,     1, 4,   f);
+-  fread(&header->rms,        4, 1,   f);
+-  fread(&header->nlabl,      4, 1,   f);
+-  fread(&header->label,      1, 800, f);
+-  // Check cube
+-  if (header->n_crs[0] != header->n_crs[1] || header->n_crs[0] != header->n_crs[2]){
+-    printf("Error reading %s - map is not a cube\n", filename);
++  size_t ok = 0;
++  ok += fread(&header->start_crs,  4, 3,   f);
++  ok += fread(&header->n_xyz,      4, 3,   f);
++  ok += fread(&header->length_xyz, 4, 3,   f);
++  ok += fread(&header->angle_xyz,  4, 3,   f);
++  ok += fread(&header->map_crs,    4, 3,   f);
++  ok += fread(&header->d_min,      4, 1,   f);
++  ok += fread(&header->d_max,      4, 1,   f);
++  ok += fread(&header->d_mean,     4, 1,   f);
++  ok += fread(&header->ispg,       4, 1,   f);
++  ok += fread(&header->nsymbt,     4, 1,   f);
++  ok += fread(&header->extra,      4, 25,  f);
++  ok += fread(&header->ori_xyz,    4, 3,   f);
++  ok += fread(&header->map,        1, 4,   f);
++  ok += fread(&header->machst,     1, 4,   f);
++  ok += fread(&header->rms,        4, 1,   f);
++  ok += fread(&header->nlabl,      4, 1,   f);
++  ok += fread(&header->label,      1, 800, f);
++  (void) ok;
++
++  // Skip extended MRC header if present (nsymbt bytes)
++  if (header->nsymbt > 0){
++    if (fseek(f, (long) header->nsymbt, SEEK_CUR) != 0){
++      printf("Error reading %s - failed to seek past nsymbt=%d extended header\n", filename, header->nsymbt);
++      fclose(f);
++      free(header);
++      exit(1);
++    }
++  }
++
++  // Check cube and positive dimensions
++  if (header->n_crs[0] <= 0 ||
++      header->n_crs[0] != header->n_crs[1] ||
++      header->n_crs[0] != header->n_crs[2]){
++    printf("Error reading %s - map is not a valid cube\n", filename);
++    fclose(f);
++    free(header);
+     exit(1);
+   }
++
+   /* Assign float array for data, initialize it to zero and read it in - note that the
+-     endianness is not corrected - architectures may therefore be cross-incompatible*/
+-  header->data = calloc((header->n_crs[0] * header->n_crs[1] * header->n_crs[2]), sizeof(float));
++     endianness is not corrected - architectures may therefore be cross-incompatible */
++  size_t nvox = (size_t) header->n_crs[0] * (size_t) header->n_crs[1] * (size_t) header->n_crs[2];
++  header->data = (float *) calloc(nvox, sizeof(float));
+   if (!header->data){
+     printf("Error reading %s - map not allocated\n", filename);
++    fclose(f);
++    free(header);
+     exit(1);
+   }
+-  fread(header->data, sizeof(float), (header->n_crs[0] * header->n_crs[1] * header->n_crs[2]), f);
++  size_t nread = fread(header->data, sizeof(float), nvox, f);
+   fclose(f);
+-  if (header->length_xyz[0] < 1e-9 || header->length_xyz[1] < 1e-9 || header->length_xyz[2] < 1e-9){
++  if (nread != nvox){
++    printf("Error reading %s - truncated voxel data (read %zu of %zu)\n", filename, nread, nvox);
++    free(header->data);
++    free(header);
++    exit(1);
++  }
++  if (header->n_xyz[0] <= 0) header->n_xyz[0] = header->n_crs[0];
++  if (header->n_xyz[1] <= 0) header->n_xyz[1] = header->n_crs[1];
++  if (header->n_xyz[2] <= 0) header->n_xyz[2] = header->n_crs[2];
++  if (header->length_xyz[0] < 1e-9f || header->length_xyz[1] < 1e-9f || header->length_xyz[2] < 1e-9f){
+     header->length_xyz[0] = (float) header->n_xyz[0];
+     header->length_xyz[1] = (float) header->n_xyz[1];
+     header->length_xyz[2] = (float) header->n_xyz[2];
+@@ -259,52 +261,39 @@
+   return header;
+ }
+ 
+-// Write MRC file given an mrc structure and corresponding data
+-void write_mrc(r_mrc* header, double *vol, char* filename, int32_t size){
++// Write MRC file given an mrc header template and float32 voxel data
++void write_mrc_float(r_mrc *header, const float *vol, const char *filename, int32_t size){
+ 
+-  int i;
+-  double total    = size * size * size;
+-  double current  = 0;
+-  double tmp, sum = 0;
+-
+-  float *hold = header->data;
+-  header->data = calloc(total, sizeof(float));
+-  if (!header->data){
+-    printf("Error reading %s - map not allocated\n", filename);
+-    exit(1);
+-  }
+-
+-  for (i = 0; i < total; i++){
+-    // Convert double map to float for writing out
+-    header->data[i] = (float) vol[i];
+-  }
+-
+-  // Calculate new min, max and mean figures for header
+-  header->d_min = header->data[0];
+-  header->d_max = header->data[0];
+-  for (i = 0; i < total; i++){
+-    current = (double) header->data[i];
+-    if (current < header->d_min){
+-      header->d_min = (float) current;
+-    }
+-    if (current > header->d_max){
+-      header->d_max = (float) current;
+-    }
+-    sum += current;
+-  }
+-  header->d_mean = (float) (sum / total);
++  size_t total = (size_t) size * (size_t) size * (size_t) size;
++  double sum = 0.0;
++  float d_min = (total > 0) ? vol[0] : 0.0f;
++  float d_max = (total > 0) ? vol[0] : 0.0f;
++
++  #pragma omp parallel for schedule(static) reduction(min:d_min) reduction(max:d_max) reduction(+:sum)
++  for (int64_t i = 0; i < (int64_t) total; i++){
++    float v = vol[i];
++    if (v < d_min) d_min = v;
++    if (v > d_max) d_max = v;
++    sum += (double) v;
++  }
++
++  header->d_min = d_min;
++  header->d_max = d_max;
++  header->d_mean = (total > 0) ? (float) (sum / (double) total) : 0.0f;
+ 
+   // Calculate RMSD to fill in the rms field for scaling
+-  sum = 0;
+-  for (i = 0; i < total; i++){
+-    tmp  = (double) (header->d_mean - header->data[i]);
+-    sum += tmp * tmp;
+-  }
+-  header->rms = (float) sqrt((sum / total));
+-
+-  // Write out 1024 byte header
+-  FILE * f;
+-  f = fopen(filename, "wb");
++  double mean_val = (double) header->d_mean;
++  double sq_sum = 0.0;
++  #pragma omp parallel for schedule(static) reduction(+:sq_sum)
++  for (int64_t i = 0; i < (int64_t) total; i++){
++    double tmp = mean_val - (double) vol[i];
++    sq_sum += tmp * tmp;
++  }
++  header->rms = (total > 0) ? (float) sqrt(sq_sum / (double) total) : 0.0f;
++
++  // Write out 1024 byte header (always nsymbt = 0 because no extended header is written)
++  int32_t zero_nsymbt = 0;
++  FILE *f = fopen(filename, "wb");
+   if (!f){
+     printf("Error writing %s - bad file handle\n", filename);
+     exit(1);
+@@ -324,7 +313,7 @@
+   fwrite(&header->d_max,      4, 1,   f);
+   fwrite(&header->d_mean,     4, 1,   f);
+   fwrite(&header->ispg,       4, 1,   f);
+-  fwrite(&header->nsymbt,     4, 1,   f);
++  fwrite(&zero_nsymbt,        4, 1,   f);
+   fwrite(&header->extra,      4, 25,  f);
+   fwrite(&header->ori_xyz,    4, 3,   f);
+   fwrite(&header->map,        1, 4,   f);
+@@ -334,21 +323,42 @@
+   fwrite(&header->label,      1, 800, f);
+ 
+   // Write data to file
+-  fwrite(header->data, 4, total, f);
++  size_t nwritten = fwrite(vol, sizeof(float), total, f);
+   fclose(f);
++  if (nwritten != total){
++    printf("Error writing %s - short write (%zu of %zu voxels)\n", filename, nwritten, total);
++    exit(1);
++  }
++  return;
++}
++
++// Write MRC file given an mrc structure and corresponding double data
++void write_mrc(r_mrc *header, double *vol, char *filename, int32_t size){
++
++  size_t total = (size_t) size * (size_t) size * (size_t) size;
++  float *buf = (float *) malloc(total * sizeof(float));
++  if (!buf){
++    printf("Error writing %s - map buffer not allocated\n", filename);
++    exit(1);
++  }
++
++  #pragma omp parallel for schedule(static)
++  for (int64_t i = 0; i < (int64_t) total; i++){
++    buf[i] = (float) vol[i];
++  }
+ 
+-  free(header->data);
+-  header->data = hold;
++  write_mrc_float(header, buf, filename, size);
++  free(buf);
+   return;
+ }
+ 
+ void strip_ext(char *fname){
+-  // Strip file extention
++  // Strip file extension (stopping at directory separator '/')
+   char *end = fname + strlen(fname);
+-  while (end > fname && *end != '.') {
++  while (end > fname && *end != '.' && *end != '/') {
+     --end;
+   }
+-  if (end > fname) {
++  if (end > fname && *end == '.' && *(end - 1) != '/') {
+     *end = '\0';
+   }
+ }
+diff -ruN tmp_orig/main.c tmp_mod/main.c
+--- a/main.c	2026-12-12 19:27:21.688899237 +0100
++++ b/main.c	2026-12-13 19:10:06.416399541 +0100
+@@ -11,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -24,12 +24,16 @@
+ // Main algorithm function
+ int main(int argc, char **argv){
+ 
+-  int32_t i, j;
+-
+   // Get arguments
+   arguments *args = parse_args(argc, argv);
+-  int32_t nthread = get_num_jobs();
+-  
++  int32_t nthread = (args->nthreads > 0) ? args->nthreads : get_num_jobs();
++  if (nthread < 1){
++    nthread = 1;
++  }
++#ifdef _OPENMP
++  omp_set_num_threads(nthread);
++#endif
++
+   // Read MRC inputs
+   r_mrc *vol1 = read_mrc(args->vol1);
+   r_mrc *vol2 = read_mrc(args->vol2);
+@@ -37,46 +41,121 @@
+   if (args->mask){
+     mask = read_mrc(args->mask);
+   } else {
+-    mask = make_msk(vol1, (double) vol1->n_crs[0] / 4, nthread);
++    mask = make_msk(vol1, (double) vol1->n_crs[0] / 4.0, nthread);
+   }
+-  double apix = vol1->length_xyz[0] / (float) vol1->n_xyz[0];
++  double apix = vol1->length_xyz[0] / (double) vol1->n_xyz[0];
+ 
+-  // Check map sizes and CPUs
++  // Check map sizes
+   int32_t xyz = mask->n_crs[0];
+-  if (xyz != vol1->n_crs[0] || xyz != vol2->n_crs[0]){
++  if (xyz <= 0 || xyz != vol1->n_crs[0] || xyz != vol2->n_crs[0]){
+     printf("\n\t MAPS MUST BE THE SAME SIZE! \n");
++    free_mrc(vol1);
++    free_mrc(vol2);
++    free_mrc(mask);
++    free(args);
++    return 1;
++  }
++
++  // Construct output filenames without mutating argv strings in place
++  char *vol1_copy = strdup(args->vol1);
++  char *vol2_copy = strdup(args->vol2);
++  if (!vol1_copy || !vol2_copy){
++    printf("\n\t Failed to allocate output filename buffers!\n");
++    free(vol1_copy);
++    free(vol2_copy);
++    free_mrc(vol1);
++    free_mrc(vol2);
++    free_mrc(mask);
++    free(args);
+     return 1;
+   }
++  strip_ext(vol1_copy);
++  strip_ext(vol2_copy);
++
++  size_t name1_len = (size_t) snprintf(NULL, 0, "%s%s", vol1_copy, "_sidesplitter.mrc") + 1;
++  char *name1 = (char *) malloc(name1_len);
++  snprintf(name1, name1_len, "%s%s", vol1_copy, "_sidesplitter.mrc");
++
++  size_t name2_len = (size_t) snprintf(NULL, 0, "%s%s", vol2_copy, "_sidesplitter.mrc") + 1;
++  char *name2 = (char *) malloc(name2_len);
++  snprintf(name2, name2_len, "%s%s", vol2_copy, "_sidesplitter.mrc");
++
++  free(vol1_copy);
++  free(vol2_copy);
++
++  // Opt-in CUDA GPU dispatch (strictly ZERO CUDA API calls unless --gpu was passed)
++  if (args->use_gpu){
++#ifdef HAVE_CUDA
++    int gpu_rc = run_sidesplitter_gpu(vol1, vol2, mask, name1, name2, args, apix);
++    if (gpu_rc == 0){
++      printf("\n\n\n\t ++++ ++++ That's All Folks! ++++ ++++ \n\n\n");
++      free(name1);
++      free(name2);
++      free_mrc(vol1);
++      free_mrc(vol2);
++      free_mrc(mask);
++      free(args);
++      return 0;
++    }
++    if (gpu_rc < 0){
++      free(name1);
++      free(name2);
++      free_mrc(vol1);
++      free_mrc(vol2);
++      free_mrc(mask);
++      free(args);
++      return 1;
++    }
++    printf("\n\t [SideSplitter Neon] Falling back to CPU OpenMP execution.\n");
++    fflush(stdout);
++#else
++    printf("\n\t [SideSplitter Neon] WARNING: Built without CUDA support; running on CPU OpenMP.\n");
++    fflush(stdout);
++#endif
++  }
+ 
+-  size_t r_st = xyz * xyz * xyz * sizeof(double);
+-  size_t k_st = xyz * xyz * ((xyz / 2) + 1) * sizeof(fftw_complex);
++  size_t total = (size_t) xyz * (size_t) xyz * (size_t) xyz;
++  size_t k_elems = (size_t) xyz * (size_t) xyz * (size_t) ((xyz / 2) + 1);
++  size_t r_st = total * sizeof(double);
++  size_t k_st = k_elems * sizeof(fftw_complex);
+ 
+   // FFTW set-up
+   printf("\n\t Setting up threads and maps\n");
+-  printf("\n\t Using %i threads. If you want to override this, set the OMP_NUM_THREADS environment variable.\n", nthread);
++  printf("\n\t Using %i threads. If you want to override this, set OMP_NUM_THREADS or pass --j.\n", nthread);
+   fftw_init_threads();
+   fftw_plan_with_nthreads(nthread);
+ 
++  // Optional FFTW wisdom cache import (fast FFTW_ESTIMATE automatically reuses matching wisdom)
++  if (args->wisdom && args->wisdom[0] != '\0'){
++    if (fftw_import_wisdom_from_filename(args->wisdom)){
++      printf("\t Imported FFTW wisdom from %s\n", args->wisdom);
++    }
++  }
++
+   // Allocate memory for maps
+-  double *ri1 = fftw_malloc(r_st);
+-  double *ri2 = fftw_malloc(r_st);
+-  double *ro1 = fftw_malloc(r_st);
+-  double *ro2 = fftw_malloc(r_st);
+-  fftw_complex *ki1 = fftw_malloc(k_st);
+-  fftw_complex *ki2 = fftw_malloc(k_st);
+-  fftw_complex *ko1 = fftw_malloc(k_st);
+-  fftw_complex *ko2 = fftw_malloc(k_st);
+-  
+-  // Make FFTW plans
++  double *ri1 = (double *) fftw_malloc(r_st);
++  double *ri2 = (double *) fftw_malloc(r_st);
++  double *ro1 = (double *) fftw_malloc(r_st);
++  double *ro2 = (double *) fftw_malloc(r_st);
++  fftw_complex *ki1 = (fftw_complex *) fftw_malloc(k_st);
++  fftw_complex *ki2 = (fftw_complex *) fftw_malloc(k_st);
++  fftw_complex *ko1 = (fftw_complex *) fftw_malloc(k_st);
++  fftw_complex *ko2 = (fftw_complex *) fftw_malloc(k_st);
++  if (!ri1 || !ri2 || !ro1 || !ro2 || !ki1 || !ki2 || !ko1 || !ko2){
++    printf("\n\t ERROR: Failed to allocate CPU FFTW buffers (box=%d)!\n", xyz);
++    return 1;
++  }
++
++  // Make FFTW plans using FFTW_ESTIMATE (eliminates slow per-iteration FFTW_MEASURE stalls)
+   printf("\n\t FFTW doing its thing - ");
+   fflush(stdout);
+-  fftw_plan fft_ro1_ki1 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro1, ki1, FFTW_MEASURE);
++  fftw_plan fft_ro1_ki1 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro1, ki1, FFTW_ESTIMATE);
+   printf("#");
+   fflush(stdout);
+   fftw_plan fft_ro2_ki2 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro2, ki2, FFTW_ESTIMATE);
+   printf("#");
+   fflush(stdout);
+-  fftw_plan fft_ko1_ri1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko1, ri1, FFTW_MEASURE);
++  fftw_plan fft_ko1_ri1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko1, ri1, FFTW_ESTIMATE);
+   printf("#");
+   fflush(stdout);
+   fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, FFTW_ESTIMATE);
+@@ -100,14 +179,14 @@
+   // Apply masks in situ
+   apply_mask(mask, ro1, nthread);
+   apply_mask(mask, ro2, nthread);
+-  
++
+   // Execute forward transform
+   fftw_execute(fft_ro1_ki1);
+   fftw_execute(fft_ro2_ki2);
+ 
+   // Obtain spectra
+-  long double *spec1 = calloc(xyz, sizeof(long double));
+-  long double *spec2 = calloc(xyz, sizeof(long double));
++  long double *spec1 = (long double *) calloc((size_t) xyz, sizeof(long double));
++  long double *spec2 = (long double *) calloc((size_t) xyz, sizeof(long double));
+   double maxres = get_spectrum(ki1, ki2, spec1, spec2, xyz, nthread);
+ 
+   // Report FSC cut-off
+@@ -130,29 +209,31 @@
+   fftw_complex *inpk2 = NULL;
+ 
+   if (args->rotf){
+-
+-    inpk1 = fftw_malloc(k_st);
+-    inpk2 = fftw_malloc(k_st);
+-
++    inpk1 = (fftw_complex *) fftw_malloc(k_st);
++    inpk2 = (fftw_complex *) fftw_malloc(k_st);
++    if (!inpk1 || !inpk2){
++      printf("\n\t ERROR: Failed to allocate --rotfl Fourier backup buffers!\n");
++      return 1;
++    }
+     memcpy(inpk1, ki1, k_st);
+     memcpy(inpk2, ki2, k_st);
+   }
+-  
++
+   // Zero fill maps
+   memset(ro1, 0, r_st);
+   memset(ro2, 0, r_st);
+ 
+   // Initialise list
+   list head;
+-  head.res = 0.000;
+-  head.stp = 0.025;
++  memset(&head, 0, sizeof(head));
++  head.res = 0.000L;
++  head.stp = 0.025L;
+   head.prv = NULL;
+   head.nxt = NULL;
+   head.crf = 0.00;
+   head.fsc = 1.00;
+ 
+   list *tail = &head;
+-
+   double mean_p;
+ 
+   // Noise suppression loop
+@@ -162,9 +243,8 @@
+   printf("\n\t # FSC indicates the Fourier Shell Correlation between half sets -\n\n");
+   fflush(stdout);
+ 
+-  i = 0;
+   do {
+-    if (tail->res == 0.0){
++    if (tail->res == 0.0L){
+       lowpass_filter(ki1, ko1, tail, xyz, nthread);
+       lowpass_filter(ki2, ko2, tail, xyz, nthread);
+     } else {
+@@ -173,19 +253,22 @@
+     }
+ 
+     tail->fsc = calc_fsc(ko1, ko2, xyz, nthread);
+-    tail->crf = sqrt(fabs((2.0 * tail->fsc) / (1.0 + tail->fsc)));
++    tail->crf = (1.0 + tail->fsc > 0.0)
++                  ? sqrt(fabs((2.0 * tail->fsc) / (1.0 + tail->fsc)))
++                  : 0.0;
+ 
+     fftw_execute(fft_ko1_ri1);
+     fftw_execute(fft_ko2_ri2);
+ 
+     mean_p = normalise(ri1, ri2, ro1, ro2, mask, tail, xyz, nthread);
+-    
+-    if (tail->res + tail->stp >= maxres || mean_p <= 0.05){
+-      maxres = tail->res + tail->stp;
++
++    if (tail->res + tail->stp >= (long double) maxres || mean_p <= 0.05){
++      maxres = (double) (tail->res + tail->stp);
+       break;
+     }
+-          
+-    printf("\t Resolution = %12.6Lf | MeanProb = %12.6f | FSC = %12.6f \n", apix / (tail->res + tail->stp), mean_p, tail->fsc);
++
++    printf("\t Resolution = %12.6Lf | MeanProb = %12.6f | FSC = %12.6f \n",
++           (long double) apix / (tail->res + tail->stp), mean_p, tail->fsc);
+     fflush(stdout);
+ 
+     tail = extend_list(tail, mean_p);
+@@ -206,34 +289,26 @@
+   printf("\n\t # This should reach at least 1.0 but will preferably end up considerably higher -\n\n");
+   fflush(stdout);
+ 
+-  strip_ext(args->vol1);
+-  size_t name_buffer = snprintf(NULL, 0, "%s%s", args->vol1, "_sidesplitter.mrc") + 1;
+-  char *name1 = malloc(name_buffer);
+-  sprintf(name1, "%s%s", args->vol1, "_sidesplitter.mrc");
+-  
+-  strip_ext(args->vol2);
+-  name_buffer = snprintf(NULL, 0, "%s%s", args->vol2, "_sidesplitter.mrc") + 1;
+-  char *name2 = malloc(name_buffer);
+-  sprintf(name2, "%s%s", args->vol2, "_sidesplitter.mrc");
+-
+   // Choose tapering loop if required
+   if (args->rotf){
+ 
+-    double *ori1 = fftw_malloc(r_st);
+-    double *ori2 = fftw_malloc(r_st);
++    double *ori1 = (double *) fftw_malloc(r_st);
++    double *ori2 = (double *) fftw_malloc(r_st);
++    fftw_complex *oki1 = (fftw_complex *) fftw_malloc(k_st);
++    fftw_complex *oki2 = (fftw_complex *) fftw_malloc(k_st);
++    if (!ori1 || !ori2 || !oki1 || !oki2){
++      printf("\n\t ERROR: Failed to allocate --rotfl Pass 2 buffers!\n");
++      return 1;
++    }
+ 
+     memset(ori1, 0, r_st);
+     memset(ori2, 0, r_st);
+-
+-    fftw_complex *oki1 = fftw_malloc(k_st);
+-    fftw_complex *oki2 = fftw_malloc(k_st);
+-
+     memset(oki1, 0, k_st);
+     memset(oki2, 0, k_st);
+ 
+     fftw_plan fft_oki1_ori1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki1, ori1, FFTW_ESTIMATE);
+     fftw_plan fft_oki2_ori2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki2, ori2, FFTW_ESTIMATE);
+-  
++
+     do {
+ 
+       lowpass_filter(ki1, ko1, tail, xyz, nthread);
+@@ -250,34 +325,66 @@
+ 
+       mean_p = taper_map(ri1, ri2, ro1, ro2, ori1, ori2, mask, tail, args, xyz, nthread);
+ 
+-      printf("\t Resolution = %12.6Lf | Recovery = %12.6f\n", apix / (tail->res + tail->stp), mean_p);
++      printf("\t Resolution = %12.6Lf | Recovery = %12.6f\n",
++             (long double) apix / (tail->res + tail->stp), mean_p);
+       fflush(stdout);
+-    
++
+       if (tail->prv == NULL){
+-	break;
+-      } else{
+-	tail = tail->prv;
++        break;
++      } else {
++        tail = tail->prv;
+       }
+ 
+     } while (1);
+ 
+     // Renormalise maps
+-    int32_t total = xyz * xyz * xyz;
+-
+-    for (i = 0; i < total; i++){
+-      ro1[i] /= (double) total;
+-      ro2[i] /= (double) total;
++    const double inv_total = 1.0 / (double) total;
++    #pragma omp parallel for schedule(static)
++    for (int64_t idx = 0; idx < (int64_t) total; idx++){
++      ro1[idx] *= inv_total;
++      ro2[idx] *= inv_total;
+     }
+ 
+     // Output maps if SNR tapering
+     write_mrc(vol1, ro1, name1, xyz);
+     write_mrc(vol2, ro2, name2, xyz);
+ 
++    fftw_destroy_plan(fft_oki1_ori1);
++    fftw_destroy_plan(fft_oki2_ori2);
++    fftw_free(ori1);
++    fftw_free(ori2);
++    fftw_free(oki1);
++    fftw_free(oki2);
++    fftw_free(inpk1);
++    fftw_free(inpk2);
++    fftw_destroy_plan(fft_ro1_ki1);
++    fftw_destroy_plan(fft_ro2_ki2);
++    fftw_destroy_plan(fft_ko1_ri1);
++    fftw_destroy_plan(fft_ko2_ri2);
++    fftw_free(ri1);
++    fftw_free(ri2);
++    fftw_free(ro1);
++    fftw_free(ro2);
++    fftw_free(ki1);
++    fftw_free(ki2);
++    fftw_free(ko1);
++    fftw_free(ko2);
++    free(spec1);
++    free(spec2);
++    free_list(&head);
++    free(name1);
++    free(name2);
++    free_mrc(vol1);
++    free_mrc(vol2);
++    free_mrc(mask);
++    free(args);
++    fftw_cleanup_threads();
++
+     // Over and out...
+     printf("\n\n\n\t ++++ ++++ That's All Folks! ++++ ++++ \n\n\n");
+ 
+     return 0;
+-    
++
+   } else {
+     do {
+ 
+@@ -289,13 +396,14 @@
+ 
+       mean_p = truncate_map(ri1, ri2, ro1, ro2, mask, tail, args, xyz, nthread);
+ 
+-      printf("\t Resolution = %12.6Lf | Recovery = %12.6f\n", apix / (tail->res + tail->stp), mean_p);
++      printf("\t Resolution = %12.6Lf | Recovery = %12.6f\n",
++             (long double) apix / (tail->res + tail->stp), mean_p);
+       fflush(stdout);
+-    
++
+       if (tail->prv == NULL){
+-	break;
+-      } else{
+-	tail = tail->prv;
++        break;
++      } else {
++        tail = tail->prv;
+       }
+ 
+     } while (1);
+@@ -314,9 +422,8 @@
+   printf("\n\t # Spectrum indicates the spectral power reapplied at the current resolution\n\n");
+   fflush(stdout);
+ 
+-  i = 0;
+   do {
+-    if (tail->res == 0.0){
++    if (tail->res == 0.0L){
+       lowpass_filter(ki1, ko1, tail, xyz, nthread);
+       lowpass_filter(ki2, ko2, tail, xyz, nthread);
+     } else {
+@@ -329,15 +436,16 @@
+ 
+     reverse_norm(ri1, ri2, ro1, ro2, mask, tail, xyz, nthread);
+ 
+-    printf("\t Resolution = %12.6Lf | Spectrum = %12.6Lf \n", apix / (tail->res + tail->stp), tail->pwr);
++    printf("\t Resolution = %12.6Lf | Spectrum = %12.6Lf \n",
++           (long double) apix / (tail->res + tail->stp), tail->pwr);
+     fflush(stdout);
+ 
+     if (tail->nxt == NULL){
+       break;
+-    } else{
++    } else {
+       tail = tail->nxt;
+     }
+-    
++
+   } while (1);
+ 
+   // Apply masks in situ
+@@ -347,7 +455,8 @@
+   // Output final volume
+   printf("\n\t Writing noise truncated MRC files\n");
+   fflush(stdout);
+-  
++
++  const double inv_total = 1.0 / (double) total;
+   if (!args->spec){
+ 
+     fftw_execute(fft_ro1_ki1);
+@@ -360,13 +469,15 @@
+ 
+     fftw_execute(fft_ki1_ri1);
+     fftw_execute(fft_ki2_ri2);
+-    
+-    // Renormalise maps
+-    int32_t total = xyz * xyz * xyz;
+ 
+-    for (i = 0; i < total; i++){
+-      ri1[i] /= (double) total;
+-      ri2[i] /= (double) total;
++    fftw_destroy_plan(fft_ki1_ri1);
++    fftw_destroy_plan(fft_ki2_ri2);
++
++    // Renormalise maps
++    #pragma omp parallel for schedule(static)
++    for (int64_t idx = 0; idx < (int64_t) total; idx++){
++      ri1[idx] *= inv_total;
++      ri2[idx] *= inv_total;
+     }
+ 
+     write_mrc(vol1, ri1, name1, xyz);
+@@ -375,11 +486,10 @@
+   } else {
+ 
+     // Renormalise maps
+-    int32_t total = xyz * xyz * xyz;
+-
+-    for (i = 0; i < total; i++){
+-      ro1[i] /= (double) total;
+-      ro2[i] /= (double) total;
++    #pragma omp parallel for schedule(static)
++    for (int64_t idx = 0; idx < (int64_t) total; idx++){
++      ro1[idx] *= inv_total;
++      ro2[idx] *= inv_total;
+     }
+ 
+     write_mrc(vol1, ro1, name1, xyz);
+@@ -387,6 +497,29 @@
+ 
+   }
+ 
++  fftw_destroy_plan(fft_ro1_ki1);
++  fftw_destroy_plan(fft_ro2_ki2);
++  fftw_destroy_plan(fft_ko1_ri1);
++  fftw_destroy_plan(fft_ko2_ri2);
++  fftw_free(ri1);
++  fftw_free(ri2);
++  fftw_free(ro1);
++  fftw_free(ro2);
++  fftw_free(ki1);
++  fftw_free(ki2);
++  fftw_free(ko1);
++  fftw_free(ko2);
++  free(spec1);
++  free(spec2);
++  free_list(&head);
++  free(name1);
++  free(name2);
++  free_mrc(vol1);
++  free_mrc(vol2);
++  free_mrc(mask);
++  free(args);
++  fftw_cleanup_threads();
++
+   // Over and out...
+   printf("\n\n\n\t ++++ ++++ That's All Folks! ++++ ++++ \n\n\n");
+ 
+diff -ruN tmp_orig/realspace.c tmp_mod/realspace.c
+--- a/realspace.c	2026-12-12 19:27:21.688899237 +0100
++++ b/realspace.c	2026-12-13 19:10:35.777759337 +0100
+@@ -11,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -22,130 +22,67 @@
+ #include "sidesplitter.h"
+ #include "realspace.h"
+ 
++static inline double pow8_fast_rs(double x){
++  double t = x * x;
++  t *= t;
++  t *= t;
++  return t;
++}
++
+ // Make mask from radius in voxels
+ r_mrc *make_msk(r_mrc *in, double rad, int32_t nthreads){
+-  r_mrc *out = malloc(sizeof(r_mrc));
+-  int32_t size = in->n_crs[0], i;
+-  double cen = (double) size / 2;
++  (void) nthreads;
++  r_mrc *out = (r_mrc *) malloc(sizeof(r_mrc));
++  int32_t size = in->n_crs[0];
++  size_t total = (size_t) size * (size_t) size * (size_t) size;
++  int64_t size_2 = (int64_t) size * (int64_t) size;
++  double cen = (double) size / 2.0;
++  double rad2 = rad * rad;
+   memcpy(out, in, sizeof(r_mrc));
+-  out->data = calloc(size * size * size, sizeof(float));
+-  pthread_t threads[nthreads];
+-  make_mask_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].rad = rad * rad;
+-    arg[i].out = out;
+-    arg[i].size = size;
+-    arg[i].size_2 = size * size;
+-    arg[i].cen = cen;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) make_mask_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return out;
+-}
+-
+-void make_mask_thread(make_mask_arg *arg){
+-  double i, j, k, norm;
+-  for(int32_t _k = 0; _k < arg->size; _k++){
+-    k = (double) _k - arg->cen;
+-    k = k * k;
+-    for(int32_t _j = 0; _j < arg->size; _j++){
+-      j = (double) _j - arg->cen;
+-      j = j * j;
+-      for(int32_t _i = arg->thread; _i < arg->size; _i += arg->step){
+-        i = (double) _i - arg->cen;
+-        i = i * i;
+-        norm = (double) k + j + i;
+-        arg->out->data[ _k * arg->size_2 + _j * arg->size + _i ] = 1.0 / sqrt(1.0 + pow((norm / arg->rad), 8.0));
++  out->data = (float *) calloc(total, sizeof(float));
++  if (!out->data){
++    printf("Error making default mask - out of memory\n");
++    exit(1);
++  }
++
++  #pragma omp parallel for schedule(static)
++  for (int64_t _k = 0; _k < (int64_t) size; _k++){
++    double dk = (double) _k - cen;
++    double k2 = dk * dk;
++    for (int64_t _j = 0; _j < (int64_t) size; _j++){
++      double dj = (double) _j - cen;
++      double kj2 = k2 + dj * dj;
++      int64_t row = _k * size_2 + _j * (int64_t) size;
++      for (int64_t _i = 0; _i < (int64_t) size; _i++){
++        double di = (double) _i - cen;
++        double norm = kj2 + di * di;
++        out->data[row + _i] = (float) (1.0 / sqrt(1.0 + pow8_fast_rs(norm / rad2)));
+       }
+     }
+   }
+-  return;
++  return out;
+ }
+ 
+ // Add MRC map in to out
+ void add_map(r_mrc *in, double *out, int32_t nthreads){
+-  int32_t size = in->n_crs[0] * in->n_crs[1] * in->n_crs[2], i;
+-  pthread_t threads[nthreads];
+-  map_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in = in;
+-    arg[i].out = out;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) add_map_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
+-}
+-
+-void add_map_thread(map_arg *arg){
+-  int32_t i;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    arg->out[i] += (double) arg->in->data[i];
++  (void) nthreads;
++  int64_t size = (int64_t) in->n_crs[0] * (int64_t) in->n_crs[1] * (int64_t) in->n_crs[2];
++  const float *src = in->data;
++  #pragma omp parallel for schedule(static)
++  for (int64_t i = 0; i < size; i++){
++    out[i] += (double) src[i];
+   }
+   return;
+ }
+ 
+ // Multiply out by in elementwise
+ void apply_mask(r_mrc *in, double *out, int32_t nthreads){
+-  int32_t size = in->n_crs[0] * in->n_crs[1] * in->n_crs[2], i;
+-  pthread_t threads[nthreads];
+-  map_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in = in;
+-    arg[i].out = out;
+-    arg[i].size = size;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) apply_mask_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
+-}
+-
+-void apply_mask_thread(map_arg *arg){
+-  int32_t i;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    arg->out[i] *= (double) arg->in->data[i];
++  (void) nthreads;
++  int64_t size = (int64_t) in->n_crs[0] * (int64_t) in->n_crs[1] * (int64_t) in->n_crs[2];
++  const float *msk = in->data;
++  #pragma omp parallel for schedule(static)
++  for (int64_t i = 0; i < size; i++){
++    out[i] *= (double) msk[i];
+   }
+   return;
+ }
+diff -ruN tmp_orig/realspace.h tmp_mod/realspace.h
+--- a/realspace.h	2026-12-12 19:27:21.688899237 +0100
++++ b/realspace.h	2026-12-13 19:10:35.773759288 +0100
+@@ -11,54 +11,17 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+  *                                                                         
+  */
+ 
+-// Inclusions
+-#include <stdio.h>
+-#include <signal.h>
+-#include <math.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <float.h>
+-#include <stdint.h>
+-#include <pthread.h>
+-#include <unistd.h>
+-#include <complex.h>
+-#include <fftw3.h>
+-
+-// Filter map thread arguments structure
+-typedef struct{
+-  r_mrc      *in;
+-  double    *out;
+-  int32_t   size;
+-  int32_t   step;
+-  int32_t thread;
+-} map_arg;
+-
+-// Mask making thread argument structure
+-typedef struct{
+-  r_mrc     *out;
+-  double     rad;
+-  double     cen;
+-  int32_t   size;
+-  int32_t size_2;
+-  int32_t   step;
+-  int32_t thread;
+-} make_mask_arg;
++#ifndef SIDESPLITTER_REALSPACE_H_
++#define SIDESPLITTER_REALSPACE_H_
+ 
+-void make_mask_thread(make_mask_arg *arg);
+-// Make mask at diameter
+-// pthread function
+-
+-void add_map_thread(map_arg *arg);
+-// Add MRC map in to out
+-// pthread function
++// Inclusions
++#include "sidesplitter.h"
+ 
+-void apply_mask_thread(map_arg *arg);
+-// Multiply out by in elementwise
+-// pthread function
++#endif /* SIDESPLITTER_REALSPACE_H_ */
+diff -ruN tmp_orig/sidesplitter.h tmp_mod/sidesplitter.h
+--- a/sidesplitter.h	2026-12-12 19:27:21.688899237 +0100
++++ b/sidesplitter.h	2026-12-13 19:10:06.412399492 +0100
+@@ -11,13 +11,16 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+  *                                                                         
+  */
+ 
++#ifndef SIDESPLITTER_H_
++#define SIDESPLITTER_H_
++
+ // Library header inclusion for linking                                  
+ #include <stdio.h>
+ #include <signal.h>
+@@ -26,10 +29,15 @@
+ #include <string.h>
+ #include <float.h>
+ #include <stdint.h>
+-#include <pthread.h>
++#include <stddef.h>
+ #include <unistd.h>
++#ifndef __cplusplus
+ #include <complex.h>
+ #include <fftw3.h>
++#endif
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ /* Type definitions */
+ 
+@@ -37,13 +45,21 @@
+ #define DEBUG
+ #endif
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ // Arguments
+ typedef struct {
+   char   *vol1;
+   char   *vol2;
+   char   *mask;
++  char   *wisdom;
+   int8_t  spec;
+   int8_t  rotf;
++  int8_t  use_gpu;
++  int32_t gpu_id;
++  int32_t nthreads;
+ } arguments;
+ 
+ // List node
+@@ -90,7 +106,7 @@
+ // Read and return arguments structure
+ // Exit if required args not specified
+ 
+-int get_num_jobs();
++int get_num_jobs(void);
+ // Returns number of processors
+ 
+ list *extend_list(list *node, double p);
+@@ -100,14 +116,23 @@
+ list *end_list(list *node);
+ // Finish list to 0.5 for overfit calculation
+ 
+-r_mrc *read_mrc(char* filename);
+-// Read mrc file and build struct
++void free_list(list *head);
++// Free all nodes linked after head
+ 
+-void write_mrc(r_mrc *mrc, double *map, char* filename, int32_t size);
++void free_mrc(r_mrc *mrc);
++// Free MRC struct and voxel buffer
++
++r_mrc *read_mrc(char *filename);
+ // Read mrc file and build struct
+ 
++void write_mrc_float(r_mrc *mrc, const float *map, const char *filename, int32_t size);
++// Write float32 map to MRC file
++
++void write_mrc(r_mrc *mrc, double *map, char *filename, int32_t size);
++// Write double map to MRC file as float32
++
+ void strip_ext(char *fname);
+-// Strip extention from filename
++// Strip extension from filename (stopping at '/')
+ 
+ r_mrc *make_msk(r_mrc *mrc, double rad, int32_t nthread);
+ // Make mask from radius in voxels
+@@ -115,6 +140,10 @@
+ void add_map(r_mrc *in, double *out, int32_t nthread);
+ // Add MRC map in to out
+ 
++void apply_mask(r_mrc *in, double *out, int32_t nthread);
++// Multiply out by in elementwise
++
++#ifndef __cplusplus
+ void add_fft(fftw_complex *in, fftw_complex *out, int32_t size, int32_t nthread);
+ // Add FFT in to out
+ 
+@@ -124,9 +153,6 @@
+ void apply_spectrum(fftw_complex *half1, fftw_complex *half2, long double *spec1, long double *spec2, double cutoff, int32_t full, int32_t nthreads);
+ // Reapply spectra to halves
+ 
+-void apply_mask(r_mrc *in, double *out, int32_t nthread);
+-// Multiply out by in elementwise
+-
+ void bandpass_filter(fftw_complex *in, fftw_complex *out, list *node, int32_t size, int32_t nthread);
+ // Apply bandpass to in and writes to out
+ // List node specifies resolutions
+@@ -138,6 +164,7 @@
+ double calc_fsc(fftw_complex *half1, fftw_complex *half2, int32_t size, int32_t nthread);
+ // Calculate FSC over map
+ // Returns FSC
++#endif
+ 
+ double normalise(double *in1, double *in2, double *out1, double *out2, r_mrc *mask, list *node, int32_t size, int32_t nthread);
+ // Suppress noise between in/out
+@@ -153,3 +180,19 @@
+ double taper_map(double *in1, double *in2, double *out1, double *out2, double *ori1, double *ori2, r_mrc *mask, list *node, arguments *args, int32_t size, int32_t nthread);
+ // Updates out if in1/2 over noise
+ // Returns fractional recovery
++
++#ifdef HAVE_CUDA
++// Run full SideSplitter pipeline on CUDA GPU using FP32 cuFFT + FP64 reductions.
++// Returns:  0 on success,
++//           1 if GPU is unavailable or VRAM is insufficient (caller falls back to CPU),
++//          -1 on fatal error.
++int run_sidesplitter_gpu(r_mrc *vol1, r_mrc *vol2, r_mrc *mask,
++                         const char *name1, const char *name2,
++                         arguments *args, double apix);
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* SIDESPLITTER_H_ */
+diff -ruN tmp_orig/suppress.c tmp_mod/suppress.c
+--- a/suppress.c	2026-12-12 19:27:21.688899237 +0100
++++ b/suppress.c	2026-12-13 19:10:35.785759435 +0100
+@@ -1,5 +1,4 @@
+ 
+-
+ /*                                                                         
+  * Copyright 14/08/2019 - Dr. Christopher H. S. Aylett                     
+  *                                                                         
+@@ -12,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -25,147 +24,84 @@
+ 
+ // Normalise between in/out
+ double normalise(double *in1, double *in2, double *out1, double *out2, r_mrc *mask, list *node, int32_t size, int32_t nthreads){
+-  int32_t i, max = size * size * size;
+-  pthread_t threads[nthreads];
+-  // Calculate mean noise and mean signal
+-  cns_arg arg1[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg1[i].mask = mask;
+-    arg1[i].in1 = in1;
+-    arg1[i].in2 = in2;
+-    arg1[i].count = 0.0;
+-    arg1[i].noise = 0.0;
+-    arg1[i].power = 0.0;
+-    arg1[i].size = max;
+-    arg1[i].step = nthreads;
+-    arg1[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) calc_noise_signal_thread, &arg1[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
++  (void) nthreads;
++  int64_t max = (int64_t) size * (int64_t) size * (int64_t) size;
++  double inv_max = 1.0 / (double) max;
++  const float *mdata = mask->data;
++
++  long double count = 0.0L;
++  long double noise = 0.0L;
++  long double power = 0.0L;
++
++  #pragma omp parallel
++  {
++    long double l_count = 0.0L;
++    long double l_noise = 0.0L;
++    long double l_power = 0.0L;
++    #pragma omp for schedule(static)
++    for (int64_t i = 0; i < max; i++){
++      // Normalise input transforms first
++      double v1 = in1[i] * inv_max;
++      double v2 = in2[i] * inv_max;
++      in1[i] = v1;
++      in2[i] = v2;
++      // Do not calculate statistics from voxels outside the mask
++      if ((double) mdata[i] < 0.99){
++        continue;
++      }
++      l_count += 1.0L;
++      double diff = v1 - v2;
++      l_noise += (long double) (diff * diff);
++      double sum = v1 + v2;
++      l_power += (long double) (sum * sum);
++    }
++    #pragma omp critical
++    {
++      count += l_count;
++      noise += l_noise;
++      power += l_power;
+     }
+   }
+-  long double count = 0.0;
+-  long double noise = 0.0;
+-  long double power = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    count += arg1[i].count;
+-    noise += arg1[i].noise;
+-    power += arg1[i].power;
++
++  // Guard against empty mask (count == 0) or zero signal power
++  if (count <= 0.0L){
++    node->pwr = 0.0L;
++    node->max = 0.0;
++    return 0.0;
+   }
++
+   noise /= count;
+   power /= count;
+-  double psnr = fabsl(1.0 - noise / power);
++  double psnr = (power > 0.0L) ? (double) fabsl(1.0L - noise / power) : 0.0;
+   node->pwr = sqrtl(power);
+-  // Correct according to probability and power
+-  prob_arg arg2[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg2[i].mask = mask;
+-    arg2[i].in1 = in1;
+-    arg2[i].in2 = in2;
+-    arg2[i].out1 = out1;
+-    arg2[i].out2 = out2;
+-    arg2[i].rstp = node->stp;
+-    arg2[i].rmsd = node->pwr;
+-    arg2[i].size = max;
+-    arg2[i].step = nthreads;
+-    arg2[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) probability_correct_thread, &arg2[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+   node->max = psnr;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return psnr;
+-}
+ 
+-void calc_noise_signal_thread(cns_arg *arg){
+-  int32_t i;
+-  double cur;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    // Normalise input transforms first
+-    arg->in1[i] = arg->in1[i] / arg->size;
+-    arg->in2[i] = arg->in2[i] / arg->size;
+-    // Do not calculate statistics from voxels outside the mask
+-    if (arg->mask->data[i] < 0.99){
+-      continue;
++  if (node->pwr > 0.0L){
++    double res_stp_sd = (double) (node->stp / node->pwr);
++    #pragma omp parallel for schedule(static)
++    for (int64_t i = 0; i < max; i++){
++      out1[i] += in1[i] * res_stp_sd;
++      out2[i] += in2[i] * res_stp_sd;
+     }
+-    arg->count += 1.0;
+-    cur = arg->in1[i] - arg->in2[i];
+-    arg->noise += cur * cur;
+-    cur = arg->in1[i] + arg->in2[i];
+-    arg->power += cur * cur;
+   }
+-  return;
+-}
+ 
+-void probability_correct_thread(prob_arg *arg){
+-  int32_t i;
+-  double res_stp_sd = arg->rstp / arg->rmsd;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    arg->out1[i] += arg->in1[i] * res_stp_sd;
+-    arg->out2[i] += arg->in2[i] * res_stp_sd;
+-  }
+-  return;
++  return psnr;
+ }
+ 
+ // Undo normalisation between in/out
+ void reverse_norm(double *in1, double *in2, double *out1, double *out2, r_mrc *mask, list *node, int32_t size, int32_t nthreads){
+-  int32_t i, max = size * size * size;
+-  pthread_t threads[nthreads];
+-  prob_arg arg[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg[i].in1 = in1;
+-    arg[i].in2 = in2;
+-    arg[i].out1 = out1;
+-    arg[i].out2 = out2;
+-    arg[i].rstp = node->stp;
+-    arg[i].rmsd = node->pwr;
+-    arg[i].size = max;
+-    arg[i].step = nthreads;
+-    arg[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) revert_thread, &arg[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
+-  return;
+-}
+-
+-void revert_thread(prob_arg *arg){
+-  int32_t i;
+-  double res_stp_sd = arg->rstp / arg->rmsd;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    // Correct output
+-    arg->out1[i] += arg->in1[i] / res_stp_sd;
+-    arg->out2[i] += arg->in2[i] / res_stp_sd;
++  (void) mask;
++  (void) nthreads;
++  if (node->pwr <= 0.0L || node->stp <= 0.0L){
++    return;
++  }
++  int64_t max = (int64_t) size * (int64_t) size * (int64_t) size;
++  double inv_res_stp_sd = (double) (node->pwr / node->stp);
++
++  #pragma omp parallel for schedule(static)
++  for (int64_t i = 0; i < max; i++){
++    out1[i] += in1[i] * inv_res_stp_sd;
++    out2[i] += in2[i] * inv_res_stp_sd;
+   }
+   return;
+ }
+diff -ruN tmp_orig/suppress.h tmp_mod/suppress.h
+--- a/suppress.h	2026-12-12 19:27:21.688899237 +0100
++++ b/suppress.h	2026-12-13 19:10:35.781759386 +0100
+@@ -11,61 +11,17 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+  *                                                                         
+  */
+ 
+-// Inclusions
+-#include <stdio.h>
+-#include <signal.h>
+-#include <math.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <float.h>
+-#include <stdint.h>
+-#include <pthread.h>
+-#include <unistd.h>
+-#include <complex.h>
+-#include <fftw3.h>
+-
+-// Noise and signal power thread arguments structure
+-typedef struct{
+-  r_mrc       *mask;
+-  double       *in1;
+-  double       *in2;
+-  long double count;
+-  long double noise;
+-  long double power;
+-  int32_t      size;
+-  int32_t      step;
+-  int32_t    thread;
+-} cns_arg;
+-
+-// Probabilistic correction thread arguments structure
+-typedef struct{
+-  r_mrc       *mask;
+-  double       *in1;
+-  double       *in2;
+-  double      *out1;
+-  double      *out2;
+-  long double  rstp;
+-  long double  rmsd;
+-  int32_t      size;
+-  int32_t      step;
+-  int32_t    thread;
+-} prob_arg;
++#ifndef SIDESPLITTER_SUPPRESS_H_
++#define SIDESPLITTER_SUPPRESS_H_
+ 
+-void calc_noise_signal_thread(cns_arg *arg);
+-// Calculate noise and signal power
+-// pthread function
+-
+-void probability_correct_thread(prob_arg *arg);
+-// Correct according to probability
+-// pthread function
++// Inclusions
++#include "sidesplitter.h"
+ 
+-void revert_thread(prob_arg *arg);
+-// Revert to original power
+-// pthread function
++#endif /* SIDESPLITTER_SUPPRESS_H_ */
+diff -ruN tmp_orig/truncate.c tmp_mod/truncate.c
+--- a/truncate.c	2026-12-12 19:27:21.688899237 +0100
++++ b/truncate.c	2026-12-13 19:10:35.793759533 +0100
+@@ -1,5 +1,4 @@
+ 
+-
+ /*                                                                         
+  * Copyright 14/08/2019 - Dr. Christopher H. S. Aylett                     
+  *                                                                         
+@@ -12,7 +11,7 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+@@ -23,224 +22,122 @@
+ #include "sidesplitter.h"
+ #include "truncate.h"
+ 
+-// Updates out if in1/2 over noise - returns fractional recovery
+-double truncate_map(double *in1, double *in2, double *out1, double *out2, r_mrc *mask, list *node, arguments *args, int32_t size, int32_t nthreads){
+-  int32_t i, m, n, full = size * size * size;
+-  double cor, cur;
+-  // Calculate max noise
+-  pthread_t threads[nthreads];
+-  max_arg arg1[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg1[i].mask = mask;
+-    arg1[i].in1 = in1;
+-    arg1[i].in2 = in2;
+-    arg1[i].noise = 0.0;
+-    arg1[i].sigma = 0.0;
+-    arg1[i].count = 0.0;
+-    arg1[i].size = full;
+-    arg1[i].step = nthreads;
+-    arg1[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) calc_max_noise_thread, &arg1[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
++static double calc_max_noise_omp(double *in1, double *in2, r_mrc *mask, int64_t full, double *count_out){
++  const double inv_full = 1.0 / (double) full;
++  const float *mdata = mask->data;
+   double count = 0.0;
+   double noise = 0.0;
+-  long double sigma = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    count += arg1[i].count;
+-    sigma += arg1[i].sigma;
+-    if (noise < arg1[i].noise){
+-      noise = arg1[i].noise;
+-    }
+-  }
+-  // Take normal estimate of maximum if higher
+-  sigma = sqrtl(sigma / (long double) count);
+-  sigma = sigma * sqrtl(2.0) * sqrtl(logl((long double) count));
+-  sigma = sigma * sigma;
+-  if (noise < (double) sigma){
+-    noise = (double) sigma;
+-  }
+-  // Pass through signal greater than noise
+-  ass_vox_arg arg2[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg2[i].in1 = in1;
+-    arg2[i].in2 = in2;
+-    arg2[i].out1 = out1;
+-    arg2[i].out2 = out2;
+-    arg2[i].noise = noise;
+-    arg2[i].rcv = 0.0;
+-    arg2[i].size = full;
+-    arg2[i].step = nthreads;
+-    arg2[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) assign_voxels_thread, &arg2[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
++  long double sigma = 0.0L;
++
++  #pragma omp parallel
++  {
++    double l_count = 0.0;
++    double l_noise = 0.0;
++    long double l_sigma = 0.0L;
++    #pragma omp for schedule(static)
++    for (int64_t i = 0; i < full; i++){
++      // Normalise input transforms first
++      double v1 = in1[i] * inv_full;
++      double v2 = in2[i] * inv_full;
++      in1[i] = v1;
++      in2[i] = v2;
++      // Do not calculate statistics from voxels outside the mask
++      if ((double) mdata[i] < 0.99){
++        continue;
++      }
++      l_count += 1.0;
++      double cur = 0.5 * (v1 - v2);
++      double cor = cur * cur;
++      if (cor > l_noise){
++        l_noise = cor;
++      }
++      l_sigma += (long double) cor;
++    }
++    #pragma omp critical
++    {
++      count += l_count;
++      sigma += l_sigma;
++      if (noise < l_noise){
++        noise = l_noise;
++      }
+     }
+   }
+-  double rcv = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
++
++  *count_out = count;
++  if (count <= 0.0){
++    return 0.0;
++  }
++
++  // Take normal estimate of maximum if higher (guard count > 1 so log(count) >= 0)
++  if (count > 1.0){
++    sigma = sqrtl(sigma / (long double) count);
++    sigma = sigma * sqrtl(2.0L) * sqrtl(logl((long double) count));
++    sigma = sigma * sigma;
++    if (noise < (double) sigma){
++      noise = (double) sigma;
+     }
+-    rcv += arg2[i].rcv;
+   }
+-  return rcv / count;
++  return noise;
+ }
+ 
+ // Updates out if in1/2 over noise - returns fractional recovery
+-double taper_map(double *in1, double *in2, double *out1, double *out2, double *ori1, double *ori2, r_mrc *mask, list *node, arguments *args, int32_t size, int32_t nthreads){
+-  int32_t i, m, n, full = size * size * size;
+-  double cor, cur;
+-  // Calculate max noise
+-  pthread_t threads[nthreads];
+-  max_arg arg1[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg1[i].mask = mask;
+-    arg1[i].in1 = in1;
+-    arg1[i].in2 = in2;
+-    arg1[i].noise = 0.0;
+-    arg1[i].sigma = 0.0;
+-    arg1[i].count = 0.0;
+-    arg1[i].size = full;
+-    arg1[i].step = nthreads;
+-    arg1[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) calc_max_noise_thread, &arg1[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-  }
++double truncate_map(double *in1, double *in2, double *out1, double *out2, r_mrc *mask, list *node, arguments *args, int32_t size, int32_t nthreads){
++  (void) node;
++  (void) args;
++  (void) nthreads;
++  int64_t full = (int64_t) size * (int64_t) size * (int64_t) size;
+   double count = 0.0;
+-  double noise = 0.0;
+-  long double sigma = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
+-    count += arg1[i].count;
+-    sigma += arg1[i].sigma;
+-    if (noise < arg1[i].noise){
+-      noise = arg1[i].noise;
+-    }
+-  }
+-  // Take normal estimate of maximum if higher
+-  sigma = sqrtl(sigma / (long double) count);
+-  sigma = sigma * sqrtl(2.0) * sqrtl(logl((long double) count));
+-  sigma = sigma * sigma;
+-  if (noise < (double) sigma){
+-    noise = (double) sigma;
+-  }
+-  // Pass through signal greater than noise
+-  ass_vox_arg arg2[nthreads];
+-  // Start threads
+-  for (i = 0; i < nthreads; i++){
+-    arg2[i].in1 = in1;
+-    arg2[i].in2 = in2;
+-    arg2[i].out1 = out1;
+-    arg2[i].out2 = out2;
+-    arg2[i].ori1 = ori1;
+-    arg2[i].ori2 = ori2;
+-    arg2[i].noise = noise;
+-    arg2[i].rcv = 0.0;
+-    arg2[i].size = full;
+-    arg2[i].step = nthreads;
+-    arg2[i].thread = i;
+-    if (pthread_create(&threads[i], NULL, (void*) taper_voxels_thread, &arg2[i])){
+-      printf("\nThread initialisation failed!\n");
+-      fflush(stdout);
+-      exit(1);
+-    }
++  double noise = calc_max_noise_omp(in1, in2, mask, full, &count);
++  if (count <= 0.0){
++    return 0.0;
+   }
++
+   double rcv = 0.0;
+-  // Join threads
+-  for (i = 0; i < nthreads; i++){
+-    if (pthread_join(threads[i], NULL)){
+-      printf("\nThread failed during run!\n");
+-      fflush(stdout);
+-      exit(1);
++  #pragma omp parallel for schedule(static) reduction(+:rcv)
++  for (int64_t i = 0; i < full; i++){
++    if (fabs(out1[i]) > 0.0){
++      rcv += 0.5;
++    } else if ((in1[i] * in1[i]) > noise){
++      out1[i] = in1[i];
++      rcv += 0.5;
++    }
++    if (fabs(out2[i]) > 0.0){
++      rcv += 0.5;
++    } else if ((in2[i] * in2[i]) > noise){
++      out2[i] = in2[i];
++      rcv += 0.5;
+     }
+-    rcv += arg2[i].rcv;
+   }
+   return rcv / count;
+ }
+ 
+-void calc_max_noise_thread(max_arg *arg){
+-  int32_t i;
+-  double cor, cur;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    // Normalise input transforms first
+-    arg->in1[i] = arg->in1[i] / arg->size;
+-    arg->in2[i] = arg->in2[i] / arg->size;
+-    // Do not calculate statistics from voxels outside the mask
+-    if (arg->mask->data[i] < 0.99){
+-      continue;
+-    }
+-    arg->count += 1.0;
+-    cur = 0.5 * (arg->in1[i] - arg->in2[i]);
+-    cor = cur * cur;
+-    if (cor > arg->noise){
+-      arg->noise = cor;
+-    }
+-    arg->sigma += (long double) cor;
+-  }
+-  return;
+-}
+-
+-void assign_voxels_thread(ass_vox_arg *arg){
+-  int32_t i;
+-  double cor, cur;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    if (fabs(arg->out1[i]) > 0.0){
+-      arg->rcv += 0.5;
+-    } else if ((arg->in1[i] * arg->in1[i]) > arg->noise){
+-      arg->out1[i] = arg->in1[i];
+-      arg->rcv += 0.5;
+-    }
+-    if (fabs(arg->out2[i]) > 0.0){
+-      arg->rcv += 0.5;
+-    } else if ((arg->in2[i] * arg->in2[i]) > arg->noise){
+-      arg->out2[i] = arg->in2[i];
+-      arg->rcv += 0.5;
+-    }
++// Updates out if in1/2 over noise - returns fractional recovery
++double taper_map(double *in1, double *in2, double *out1, double *out2, double *ori1, double *ori2, r_mrc *mask, list *node, arguments *args, int32_t size, int32_t nthreads){
++  (void) node;
++  (void) args;
++  (void) nthreads;
++  int64_t full = (int64_t) size * (int64_t) size * (int64_t) size;
++  double count = 0.0;
++  double noise = calc_max_noise_omp(in1, in2, mask, full, &count);
++  if (count <= 0.0){
++    return 0.0;
+   }
+-  return;
+-}
+ 
+-void taper_voxels_thread(ass_vox_arg *arg){
+-  int32_t i;
+-  double cor, cur;
+-  for (i = arg->thread; i < arg->size; i += arg->step){
+-    if (fabs(arg->out1[i]) > 0.0){
+-      arg->rcv += 0.5;
+-    } else if ((arg->in1[i] * arg->in1[i]) > arg->noise){
+-      arg->out1[i] = arg->ori1[i];
+-      arg->rcv += 0.5;
+-    }
+-    if (fabs(arg->out2[i]) > 0.0){
+-      arg->rcv += 0.5;
+-    } else if ((arg->in2[i] * arg->in2[i]) > arg->noise){
+-      arg->out2[i] = arg->ori2[i];
+-      arg->rcv += 0.5;
++  double rcv = 0.0;
++  #pragma omp parallel for schedule(static) reduction(+:rcv)
++  for (int64_t i = 0; i < full; i++){
++    if (fabs(out1[i]) > 0.0){
++      rcv += 0.5;
++    } else if ((in1[i] * in1[i]) > noise){
++      out1[i] = ori1[i];
++      rcv += 0.5;
++    }
++    if (fabs(out2[i]) > 0.0){
++      rcv += 0.5;
++    } else if ((in2[i] * in2[i]) > noise){
++      out2[i] = ori2[i];
++      rcv += 0.5;
+     }
+   }
+-  return;
++  return rcv / count;
+ }
+diff -ruN tmp_orig/truncate.h tmp_mod/truncate.h
+--- a/truncate.h	2026-12-12 19:27:21.688899237 +0100
++++ b/truncate.h	2026-12-13 19:10:35.789759484 +0100
+@@ -11,62 +11,17 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
+  * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
+  *                                                                         
+- * Program: SIDESPLITTER V1.2                                               
++ * Program: SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT edition)           
+  *                                                                         
+  * Authors: Chris Aylett                                                   
+  *          Colin Palmer                                                   
+  *                                                                         
+  */
+ 
+-// Inclusions
+-#include <stdio.h>
+-#include <signal.h>
+-#include <math.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <float.h>
+-#include <stdint.h>
+-#include <pthread.h>
+-#include <unistd.h>
+-#include <complex.h>
+-#include <fftw3.h>
+-
+-// Noise and signal power thread arguments structure
+-typedef struct{
+-  r_mrc    *mask;
+-  double    *in1;
+-  double    *in2;
+-  double   noise;
+-  double   count;
+-  int32_t   size;
+-  int32_t   step;
+-  int32_t thread;
+-  long double sigma;
+-} max_arg;
+-
+-// Probabilistic correction thread arguments structure
+-typedef struct{
+-  double    *in1;
+-  double    *in2;
+-  double   *out1;
+-  double   *out2;
+-  double   *ori1;
+-  double   *ori2;
+-  double   noise;
+-  double     rcv;
+-  int32_t   size;
+-  int32_t   step;
+-  int32_t thread;
+-} ass_vox_arg;
++#ifndef SIDESPLITTER_TRUNCATE_H_
++#define SIDESPLITTER_TRUNCATE_H_
+ 
+-void calc_max_noise_thread(max_arg *arg);
+-// Calculate noise and signal power
+-// pthread function
+-
+-void assign_voxels_thread(ass_vox_arg *arg);
+-// Correct according to probability
+-// pthread function
++// Inclusions
++#include "sidesplitter.h"
+ 
+-void taper_voxels_thread(ass_vox_arg *arg);
+-// Correct according to probability
+-// pthread function
++#endif /* SIDESPLITTER_TRUNCATE_H_ */

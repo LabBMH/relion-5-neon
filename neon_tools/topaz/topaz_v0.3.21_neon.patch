@@ -1,0 +1,2101 @@
+--- a/topaz/algorithms.py
++++ b/topaz/algorithms.py
+@@ -1,10 +1,256 @@
+ from __future__ import absolute_import, print_function, division
+ 
++import math
++import os
+ import numpy as np
+ from scipy.optimize import linear_sum_assignment
+ from typing import Tuple
+ 
+-def  match_coordinates(targets:np.ndarray, preds:np.ndarray, radius:float) -> Tuple[np.ndarray, np.ndarray]:
++_HAS_NUMBA = False
++_NUMBA_CACHE = False
++_nms_2d_numba_fn = None
++_nms_3d_numba_fn = None
++
++# Configure NUMBA_CACHE_DIR BEFORE importing numba so numba.config.CACHE_DIR picks it up
++# when topaz is installed on a read-only shared path (e.g. shared system install or read-only prefix).
++_resolved_numba_cache_dir = None
++_env_cache_dir = os.environ.get('NUMBA_CACHE_DIR')
++if _env_cache_dir:
++    try:
++        os.makedirs(_env_cache_dir, exist_ok=True)
++        if os.access(_env_cache_dir, os.W_OK):
++            _NUMBA_CACHE = True
++            _resolved_numba_cache_dir = _env_cache_dir
++    except OSError:
++        _NUMBA_CACHE = False
++else:
++    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
++    _pycache = os.path.join(_pkg_dir, '__pycache__')
++    if os.path.isdir(_pycache):
++        _NUMBA_CACHE = os.access(_pycache, os.W_OK)
++    else:
++        _NUMBA_CACHE = os.access(_pkg_dir, os.W_OK)
++    if not _NUMBA_CACHE:
++        try:
++            _uid = os.getuid() if hasattr(os, 'getuid') else 0
++            _user_cache = os.path.join('/tmp', f'topaz_numba_cache_{_uid}')
++            os.makedirs(_user_cache, exist_ok=True)
++            if os.access(_user_cache, os.W_OK):
++                os.environ['NUMBA_CACHE_DIR'] = _user_cache
++                _resolved_numba_cache_dir = _user_cache
++                _NUMBA_CACHE = True
++        except OSError:
++            _NUMBA_CACHE = False
++
++try:
++    import numba as _numba
++    _HAS_NUMBA = True
++    if _resolved_numba_cache_dir and not getattr(_numba.config, 'CACHE_DIR', ''):
++        _numba.config.CACHE_DIR = _resolved_numba_cache_dir
++except ImportError:
++    _numba = None
++    _NUMBA_CACHE = False
++
++
++def _compute_row_spans_2d(r: float) -> Tuple[int, np.ndarray]:
++    if r < 0:
++        return -1, np.empty(0, dtype=np.int32)
++    width = int(math.floor(r))
++    r2 = float(r) * float(r)
++    spans = np.empty(2 * width + 1, dtype=np.int32)
++    for dy in range(-width, width + 1):
++        rem = r2 - float(dy * dy)
++        if rem < 0.0:
++            spans[dy + width] = -1
++        else:
++            dxm = int(math.floor(math.sqrt(rem)))
++            while float((dxm + 1) * (dxm + 1)) <= rem:
++                dxm += 1
++            while dxm >= 0 and float(dxm * dxm) > rem:
++                dxm -= 1
++            spans[dy + width] = dxm
++    return width, spans
++
++
++def _nms_2d_numpy(A: np.ndarray, I: np.ndarray, H: int, W: int, width: int, spans: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
++    n_cand = I.shape[0]
++    suppressed = np.zeros(H * W, dtype=np.uint8)
++    scores = np.empty(n_cand, dtype=np.float32)
++    coords = np.empty((n_cand, 2), dtype=np.int32)
++    j = 0
++    for k in range(n_cand):
++        idx = int(I[k])
++        if suppressed[idx] != 0:
++            continue
++        yy = idx // W
++        xx = idx - yy * W
++        scores[j] = A[idx]
++        coords[j, 0] = xx
++        coords[j, 1] = yy
++        j += 1
++        if width >= 0:
++            y0 = yy - width
++            if y0 < 0:
++                y0 = 0
++            y1 = yy + width
++            if y1 >= H:
++                y1 = H - 1
++            for yc in range(y0, y1 + 1):
++                dxm = int(spans[yc - yy + width])
++                if dxm < 0:
++                    continue
++                x0 = xx - dxm
++                if x0 < 0:
++                    x0 = 0
++                x1 = xx + dxm + 1
++                if x1 > W:
++                    x1 = W
++                row_off = yc * W
++                suppressed[row_off + x0:row_off + x1] = 1
++    return scores[:j], coords[:j]
++
++
++def _nms_3d_numpy(A: np.ndarray, I: np.ndarray, D: int, H: int, W: int,
++                  dzs: np.ndarray, dys: np.ndarray, dxs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
++    n_cand = I.shape[0]
++    hw = H * W
++    suppressed = np.zeros(D * hw, dtype=np.uint8)
++    scores = np.empty(n_cand, dtype=np.float32)
++    coords = np.empty((n_cand, 3), dtype=np.int32)
++    n_off = dzs.shape[0]
++    j = 0
++    for k in range(n_cand):
++        idx = int(I[k])
++        if suppressed[idx] != 0:
++            continue
++        zz = idx // hw
++        rem = idx - zz * hw
++        yy = rem // W
++        xx = rem - yy * W
++        scores[j] = A[idx]
++        coords[j, 0] = xx
++        coords[j, 1] = yy
++        coords[j, 2] = zz
++        j += 1
++        for m in range(n_off):
++            zc = zz + int(dzs[m])
++            if zc < 0 or zc >= D:
++                continue
++            yc = yy + int(dys[m])
++            if yc < 0 or yc >= H:
++                continue
++            xc = xx + int(dxs[m])
++            if xc < 0 or xc >= W:
++                continue
++            suppressed[zc * hw + yc * W + xc] = 1
++    return scores[:j], coords[:j]
++
++
++def _get_nms_2d_numba():
++    global _nms_2d_numba_fn
++    if _nms_2d_numba_fn is not None:
++        return _nms_2d_numba_fn
++    if not _HAS_NUMBA:
++        return None
++
++    def _impl(A, I, H, W, width, spans):
++        n_cand = I.shape[0]
++        suppressed = np.zeros(H * W, dtype=np.uint8)
++        scores = np.empty(n_cand, dtype=np.float32)
++        coords = np.empty((n_cand, 2), dtype=np.int32)
++        j = 0
++        for k in range(n_cand):
++            idx = I[k]
++            if suppressed[idx] != 0:
++                continue
++            yy = idx // W
++            xx = idx - yy * W
++            scores[j] = A[idx]
++            coords[j, 0] = xx
++            coords[j, 1] = yy
++            j += 1
++            if width >= 0:
++                y0 = yy - width
++                if y0 < 0:
++                    y0 = 0
++                y1 = yy + width
++                if y1 >= H:
++                    y1 = H - 1
++                for yc in range(y0, y1 + 1):
++                    dxm = spans[yc - yy + width]
++                    if dxm < 0:
++                        continue
++                    x0 = xx - dxm
++                    if x0 < 0:
++                        x0 = 0
++                    x1 = xx + dxm + 1
++                    if x1 > W:
++                        x1 = W
++                    row_off = yc * W
++                    for xc in range(x0, x1):
++                        suppressed[row_off + xc] = 1
++        return scores[:j], coords[:j]
++
++    for use_cache in ((True, False) if _NUMBA_CACHE else (False,)):
++        try:
++            _nms_2d_numba_fn = _numba.njit(cache=use_cache, nogil=True)(_impl)
++            return _nms_2d_numba_fn
++        except Exception:
++            continue
++    return None
++
++
++def _get_nms_3d_numba():
++    global _nms_3d_numba_fn
++    if _nms_3d_numba_fn is not None:
++        return _nms_3d_numba_fn
++    if not _HAS_NUMBA:
++        return None
++
++    def _impl(A, I, D, H, W, dzs, dys, dxs):
++        n_cand = I.shape[0]
++        hw = H * W
++        suppressed = np.zeros(D * hw, dtype=np.uint8)
++        scores = np.empty(n_cand, dtype=np.float32)
++        coords = np.empty((n_cand, 3), dtype=np.int32)
++        n_off = dzs.shape[0]
++        j = 0
++        for k in range(n_cand):
++            idx = I[k]
++            if suppressed[idx] != 0:
++                continue
++            zz = idx // hw
++            rem = idx - zz * hw
++            yy = rem // W
++            xx = rem - yy * W
++            scores[j] = A[idx]
++            coords[j, 0] = xx
++            coords[j, 1] = yy
++            coords[j, 2] = zz
++            j += 1
++            for m in range(n_off):
++                zc = zz + dzs[m]
++                if zc < 0 or zc >= D:
++                    continue
++                yc = yy + dys[m]
++                if yc < 0 or yc >= H:
++                    continue
++                xc = xx + dxs[m]
++                if xc < 0 or xc >= W:
++                    continue
++                suppressed[zc * hw + yc * W + xc] = 1
++        return scores[:j], coords[:j]
++
++    for use_cache in ((True, False) if _NUMBA_CACHE else (False,)):
++        try:
++            _nms_3d_numba_fn = _numba.njit(cache=use_cache, nogil=True)(_impl)
++            return _nms_3d_numba_fn
++        except Exception:
++            continue
++    return None
++
++
++def match_coordinates(targets:np.ndarray, preds:np.ndarray, radius:float) -> Tuple[np.ndarray, np.ndarray]:
+     d2 = np.sum((preds[:,np.newaxis] - targets[np.newaxis])**2, 2)
+     cost = d2 - radius*radius
+     cost[cost > 0] = 0
+@@ -22,82 +268,61 @@
+     return assignment, dist
+ 
+ 
+-def non_maximum_suppression(x, r:int, threshold:float=-np.inf) -> Tuple[np.ndarray, np.ndarray]:
+-    ## enumerate coordinate deltas within radius/distance r
+-    width = r
+-    ii,jj = np.meshgrid(np.arange(-width,width+1), np.arange(-width,width+1))
+-    mask = (ii**2 + jj**2) <= r*r
+-    ii = ii[mask]
+-    jj = jj[mask]
+-    major_axis = x.shape[1]
+-    coord_deltas = ii*major_axis + jj
+-
+-    A = x.ravel()
+-    I = np.argsort(A, axis=None)[::-1] # reverse to sort in descending order
+-
+-    S = set()
+-    #S = np.zeros(len(A), dtype=np.int8) # the set of suppressed coordinates
+-    #S = np.zeros(x.shape, dtype=np.int8)
+-
+-    scores = np.zeros(len(A), dtype=np.float32)
+-    coords = np.zeros((len(A),2), dtype=np.int32)
+-
+-    j = 0
+-    for i in I:
+-        if A[i] <= threshold:
+-            break
+-        if i not in S:
+-            ## coordinate i is next center
+-            xx = i % major_axis
+-            yy = i // major_axis
+-            scores[j] = A[i]
+-            coords[j,0] = xx
+-            coords[j,1] = yy
+-            j += 1
+-            ## add coordinates within d of i to the suppressed set
+-            y_coords = np.clip(yy + ii, 0, x.shape[0])
+-            x_coords = np.clip(xx + jj, 0, x.shape[1]) 
+-            for y_coord,x_coord in zip(y_coords, x_coords):
+-                S.add(y_coord*major_axis + x_coord)
+-    
+-    return scores[:j], coords[:j]
+-
+-
+-def non_maximum_suppression_3d(x:np.ndarray, r:int, scale:float=1.0, threshold:float=-np.inf) -> Tuple[np.ndarray, np.ndarray]:
+-    ## enumerate coordinate deltas within (possibly scaled) radius/distance r
+-    r = scale*r
+-    width = int(np.ceil(r))
+-    A = np.arange(-width,width+1)
+-    ii,jj,kk = np.meshgrid(A, A, A)
+-    mask = (ii**2 + jj**2 + kk**2) <= r*r
+-    ii = ii[mask]
+-    jj = jj[mask]
+-    kk = kk[mask]
+-    zstride = x.shape[1]*x.shape[2]
+-    ystride = x.shape[2]
+-    coord_deltas = ii*zstride + jj*ystride + kk
+-    
+-    A = x.ravel()
+-    I = np.argsort(A, axis=None)[::-1] # reverse to sort in descending order
+-    S = set() # the set of suppressed coordinates
+-
+-    scores = np.zeros(len(A), dtype=np.float32)
+-    coords = np.zeros((len(A),3), dtype=np.int32)
+-
+-    j = 0
+-    for i in I:
+-        if A[i] <= threshold:
+-            break
+-        if i not in S:
+-            ## coordinate i is next center
+-            zz,yy,xx = np.unravel_index(i, x.shape)
+-            scores[j] = A[i]
+-            coords[j,0] = xx
+-            coords[j,1] = yy
+-            coords[j,2] = zz
+-            j += 1
+-            ## add coordinates within d of i to the suppressed set
+-            for delta in coord_deltas:
+-                S.add(i + delta)
+-    
+-    return scores[:j], coords[:j]
+\ No newline at end of file
++def non_maximum_suppression(x, r:int, threshold:float=-np.inf, use_numba:bool=True) -> Tuple[np.ndarray, np.ndarray]:
++    """Fast exact 2D non-maximum suppression with A > threshold pre-filtering and
++    flat uint8[H*W] bounds-checked suppression (fixing upstream right-border wrap bug
++    where np.clip(xx + jj, 0, W) mapped x==W to (x=0, y+1))."""
++    H, W = x.shape
++    A = np.ascontiguousarray(x, dtype=np.float32).ravel()
++    cand = np.flatnonzero(A > threshold)
++    if cand.size == 0:
++        return np.zeros(0, dtype=np.float32), np.zeros((0, 2), dtype=np.int32)
++
++    order = np.argsort(A[cand], kind='mergesort')[::-1]
++    I = cand[order].astype(np.int64, copy=False)
++    width, spans = _compute_row_spans_2d(r)
++
++    if use_numba:
++        fn = _get_nms_2d_numba()
++        if fn is not None:
++            try:
++                return fn(A, I, H, W, width, spans)
++            except Exception:
++                pass
++    return _nms_2d_numpy(A, I, H, W, width, spans)
++
++
++def non_maximum_suppression_3d(x:np.ndarray, r:int, scale:float=1.0, threshold:float=-np.inf, use_numba:bool=True) -> Tuple[np.ndarray, np.ndarray]:
++    """Fast exact 3D non-maximum suppression with A > threshold pre-filtering and
++    flat uint8[D*H*W] bounds-checked suppression."""
++    D, H, W = x.shape
++    A = np.ascontiguousarray(x, dtype=np.float32).ravel()
++    cand = np.flatnonzero(A > threshold)
++    if cand.size == 0:
++        return np.zeros(0, dtype=np.float32), np.zeros((0, 3), dtype=np.int32)
++
++    order = np.argsort(A[cand], kind='mergesort')[::-1]
++    I = cand[order].astype(np.int64, copy=False)
++
++    r_eff = float(scale) * float(r)
++    if r_eff < 0:
++        dzs = np.empty(0, dtype=np.int32)
++        dys = np.empty(0, dtype=np.int32)
++        dxs = np.empty(0, dtype=np.int32)
++    else:
++        width = int(math.ceil(r_eff))
++        grid_1d = np.arange(-width, width + 1, dtype=np.int32)
++        zz, yy, xx = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing='ij')
++        mask = (zz.astype(np.float64)**2 + yy.astype(np.float64)**2 + xx.astype(np.float64)**2) <= r_eff * r_eff
++        dzs = np.ascontiguousarray(zz[mask], dtype=np.int32)
++        dys = np.ascontiguousarray(yy[mask], dtype=np.int32)
++        dxs = np.ascontiguousarray(xx[mask], dtype=np.int32)
++
++    if use_numba:
++        fn = _get_nms_3d_numba()
++        if fn is not None:
++            try:
++                return fn(A, I, D, H, W, dzs, dys, dxs)
++            except Exception:
++                pass
++    return _nms_3d_numpy(A, I, D, H, W, dzs, dys, dxs)
+\ No newline at end of file
+--- a/topaz/commands/denoise.py
++++ b/topaz/commands/denoise.py
+@@ -100,11 +100,12 @@
+     else: # load the saved model(s)
+         models = []
+         for arg in args.model:
+-            out_string = '# Warning: no denoising model will be used' if arg == 'none' else '# Loading model:'+str(arg)
+-            print(out_string, file=sys.stderr)
+-            
+-            denoiser = Denoise(args.arch, use_cuda)
+-            models.append(denoiser)    
++            if arg == 'none':
++                print('# Warning: no denoising model will be used', file=sys.stderr)
++                continue
++            print('# Loading model:' + str(arg), file=sys.stderr)
++            denoiser = Denoise(arg, use_cuda)
++            models.append(denoiser)
+ 
+     # always normalize png and jpg format
+     normalize = True if args.format_ in ['png', 'jpg'] else args.normalize
+--- a/topaz/commands/extract.py
++++ b/topaz/commands/extract.py
+@@ -42,6 +42,11 @@
+     parser.add_argument('--targets', help='path to file specifying particle coordinates. used to find extraction radius that maximizes the AUPRC') 
+     parser.add_argument('--only-validate', action='store_true', help='flag indicating to only calculate validation metrics. does not report full prediction list')
+ 
++    # Filament picking (ported from LMB Topaz 0.2.5a, Lovestam & Scheres 2022)
++    parser.add_argument('-f', '--filaments', action='store_true', help='flag for filament start-end picking.')
++    parser.add_argument('-fp', '--filaments_plot', action='store_true', help='flag for filament start-end picking plus plotting of its intermediate stages (useful for tuning parameters).')
++    parser.add_argument('-fl', '--filaments_length', default=-1, type=int, help='minimum length of straight filament segments to be picked (in downscaled pixels) (default: twice --radius)')
++
+     parser.add_argument('-d', '--device', default=0, type=int, help='which device to use, <0 corresponds to CPU')
+ 
+     parser.add_argument('-o', '--output', help='file path to write')
+@@ -61,10 +66,16 @@
+     from topaz.torch import set_num_threads
+     set_num_threads(num_threads)
+ 
++    do_filaments = args.filaments or args.filaments_plot
++    filaments_length = args.filaments_length
++    if filaments_length < 0 and args.radius is not None:
++        filaments_length = 2 * args.radius
++
+     extract_particles(args.paths, args.model, args.device, args.batch_size, args.threshold, args.radius, args.num_workers, 
+                       args.targets, args.min_radius, args.max_radius, args.step_radius, args.assignment_radius, args.patch_size,
+                       args.only_validate, args.output, args.per_micrograph, args.suffix, args.format, args.up_scale, args.down_scale, 
+-                      dims=args.dims, verbose=args.verbose)
++                      dims=args.dims, verbose=args.verbose,
++                      do_filaments=do_filaments, filaments_length=filaments_length, filaments_plot=args.filaments_plot)
+ 
+ 
+ if __name__ == '__main__':
+--- a/topaz/denoising/datasets.py
++++ b/topaz/denoising/datasets.py
+@@ -1,3 +1,5 @@
++from __future__ import annotations
++
+ import glob
+ import os
+ import sys
+@@ -5,7 +7,10 @@
+ from typing import List, Tuple, Union
+ 
+ import numpy as np
+-import h5py
++try:
++    import h5py
++except ImportError:
++    h5py = None
+ import torch
+ from topaz import mrc
+ from topaz.utils.data.loader import load_image
+--- a/topaz/denoising/models.py
++++ b/topaz/denoising/models.py
+@@ -607,7 +607,8 @@
+         model = UDenoiseNet3D(base_width=7)
+     else:
+         # if not set to a pretrained model, try loading path directly
+-        model = torch.load(name, weights_only=False)
++        from topaz.torch import safe_torch_load
++        model = safe_torch_load(name)
+ 
+     # load model parameters/state
+     if pretrained:
+--- a/topaz/extract.py
++++ b/topaz/extract.py
+@@ -20,23 +20,215 @@
+ from topaz.utils.data.loader import load_image
+ from topaz.utils.printing import report
+ from topaz.model.factory import load_model
+-from topaz.model.utils import predict_in_patches, get_patches
++from topaz.model.utils import predict_image, predict_in_patches, get_patches
+ from tqdm import tqdm
+ 
++
++def is_in_between(point, line):
++    dx = line[1][0] - line[0][0]
++    dy = line[1][1] - line[0][1]
++    dotp = (point[0] - line[0][0]) * dx + (point[1] - line[0][1]) * dy
++    return 0 <= dotp and dotp <= dx * dx + dy * dy
++
++
++def distance_point_point(point1, point2):
++    x1 = point1[0]
++    y1 = point1[1]
++    x2 = point2[0]
++    y2 = point2[1]
++    return np.sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2))
++
++
++def distance_point_line(point, line):
++    x1 = line[0][0]
++    x2 = line[1][0]
++    y1 = line[0][1]
++    y2 = line[1][1]
++    x0 = point[0]
++    y0 = point[1]
++    denom = np.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1))
++    if denom == 0.0:
++        return distance_point_point(point, line[0])
++    dd = abs((x2 - x1) * (y1 - y0) - (x1 - x0) * (y2 - y1)) / denom
++    if not is_in_between(point, line):
++        closest = min(distance_point_point(point, line[0]), distance_point_point(point, line[1]))
++        return max(closest, dd)
++    else:
++        return dd
++
++
++def angle_line_line(line1, line2):
++    a1 = np.arctan2(line1[1][1] - line1[0][1], line1[1][0] - line1[0][0])
++    a2 = np.arctan2(line2[1][1] - line2[0][1], line2[1][0] - line2[0][0])
++    return abs(a2 - a1)
++
++
++def prune_lines(inlines, mind, min_ang, max_merge):
++    """Prune and merge overlapping parallel Hough filament segments (Lovestam & Scheres 2022)."""
++    import math
++    if len(inlines) == 0:
++        return np.empty((0, 2, 2), dtype=np.float64)
++    lines = np.asarray(inlines, dtype=np.float64).copy()
++    NN = len(lines)
++    lengths = np.linalg.norm(lines[:, 0, :] - lines[:, 1, :], axis=1)
++    merged = np.ones(NN, dtype=np.int64)
++    sortidx = np.argsort(lengths)
++
++    min_ang_rad = math.radians(min_ang)
++    idx = NN - 1
++    while idx >= 0:
++        i1 = sortidx[idx]
++
++        for i2 in range(NN):
++            if i1 != i2 and lengths[i2] > 0.0 and lengths[i1] > 0.0:
++                d11 = distance_point_line(lines[i1][0], lines[i2])
++                d12 = distance_point_line(lines[i1][1], lines[i2])
++                d21 = distance_point_line(lines[i2][0], lines[i1])
++                d22 = distance_point_line(lines[i2][1], lines[i1])
++                ang = angle_line_line(lines[i1], lines[i2])
++                overlap_cnt = (d11 < mind) + (d12 < mind) + (d21 < mind) + (d22 < mind)
++
++                # Merge lines if they haven't been merged too often, overlap >=2 points, and are parallel
++                if (merged[i1] + merged[i2] < max_merge) and (overlap_cnt >= 2) and (
++                    ang < min_ang_rad or abs(ang - math.pi) < min_ang_rad
++                ):
++                    maxd = 0.0
++                    mymax0 = lines[i1][0].copy()
++                    mymax1 = lines[i1][1].copy()
++                    for i in range(2):
++                        for j in range(2):
++                            d = distance_point_point(lines[i1][i], lines[i2][j])
++                            if d > maxd:
++                                maxd = d
++                                mymax0 = lines[i1][i].copy()
++                                mymax1 = lines[i2][j].copy()
++                    if maxd > lengths[i1]:
++                        lines[i1][0] = mymax0
++                        lines[i1][1] = mymax1
++                        lengths[i1] = np.linalg.norm(lines[i1][0] - lines[i1][1])
++                        merged[i1] = merged[i1] + merged[i2]
++
++                    lines[i2][0][0] = -9999
++                    lines[i2][0][1] = -9999
++                    lines[i2][1][0] = -9999
++                    lines[i2][1][1] = -9999
++                    lengths[i2] = 0.0
++                    merged[i2] = 0
++                    idx = idx + 1
++                    break
++
++                # Remove smaller lines with both points close to longer one
++                elif d21 < mind and d22 < mind:
++                    lines[i2][0][0] = -9999
++                    lines[i2][0][1] = -9999
++                    lines[i2][1][0] = -9999
++                    lines[i2][1][1] = -9999
++                    lengths[i2] = 0.0
++
++        idx = idx - 1
++
++    return lines
++
++
++def pick_filaments(score, radius, threshold, filaments_length=-1, filaments_plot=False):
++    """Filament start-end picking using skeletonization and probabilistic Hough lines
++    (ported from LMB Topaz 0.2.5a, Lovestam & Scheres 2022)."""
++    from skimage.filters import gaussian
++    from skimage.transform import probabilistic_hough_line
++    from skimage.morphology import skeletonize
++
++    if filaments_length < 0:
++        filaments_length = 2 * radius
++
++    thr = round(0.1 * filaments_length)
++    line_length = filaments_length
++    gap = radius
++    mind = radius
++    min_angle = 10
++    max_merge = 5
++
++    bin_score = (gaussian(score, 3) > threshold)
++    edges = skeletonize(bin_score)
++    houghs = probabilistic_hough_line(edges, threshold=thr, line_length=line_length, line_gap=gap)
++    lines = prune_lines(houghs, mind=mind, min_ang=min_angle, max_merge=max_merge)
++
++    if filaments_plot:
++        import matplotlib.pyplot as plt
++        from matplotlib import cm
++        fig, axes = plt.subplots(1, 4, figsize=(15, 5), sharex=True, sharey=True)
++        ax = axes.ravel()
++
++        ax[0].imshow(score, cmap=cm.binary, vmin=-20, vmax=5)
++        ax[0].imshow(bin_score, alpha=0.5, cmap=cm.Reds)
++        ax[0].set_title('FOM [-20,5] thr= ' + str(threshold))
++
++        ax[1].imshow(edges, cmap=cm.gray)
++        ax[1].set_title('Skeletonize')
++
++        ax[2].imshow(edges * 0)
++        for hough in houghs:
++            p0, p1 = hough
++            ax[2].plot((p0[0], p1[0]), (p0[1], p1[1]))
++        ax[2].set_xlim((0, score.shape[1]))
++        ax[2].set_ylim((score.shape[0], 0))
++        ax[2].set_title('Hough transform; len= ' + str(line_length) + ' gap= ' + str(gap))
++
++        ax[3].imshow(edges * 0)
++        for line in lines:
++            p0, p1 = line
++            if p0[0] == -9999 and p0[1] == -9999:
++                continue
++            ax[3].plot((p0[0], p1[0]), (p0[1], p1[1]))
++        ax[3].set_xlim((0, score.shape[1]))
++        ax[3].set_ylim((score.shape[0], 0))
++        ax[3].set_title('Prune: mind= ' + str(mind))
++
++        for a in ax:
++            a.set_axis_off()
++
++        plt.tight_layout()
++        plt.show()
++
++    # Flatten valid start-end pairs into (2*K, 2) array matching Topaz coordinate format
++    NN = len(lines)
++    if NN == 0:
++        return np.zeros(0, dtype=np.float32), np.zeros((0, 2), dtype=np.int32)
++
++    flat = lines.reshape(2 * NN, 2)
++    valid = (flat[:, 0] != -9999) & (flat[:, 1] != -9999)
++    valid_pts = flat[valid]
++    n_pts = len(valid_pts)
++    if n_pts == 0:
++        return np.zeros(0, dtype=np.float32), np.zeros((0, 2), dtype=np.int32)
++
++    scores = np.zeros(n_pts, dtype=np.float32)
++    return scores, valid_pts
++
++
+ class NonMaximumSuppression: 
+-    def __init__(self, radius:int, threshold:float, dims:int=2, patch_size=64, patch_overlap=32, verbose:bool=False):
++    def __init__(self, radius:int, threshold:float, dims:int=2, patch_size=64, patch_overlap=32, verbose:bool=False,
++                 do_filaments:bool=False, filaments_length:int=-1, filaments_plot:bool=False):
+         self.radius = radius
+         self.threshold = threshold
+         self.dims = dims
+         self.patch_size = patch_size
+         self.patch_overlap = patch_overlap
+         self.verbose = verbose
++        self.do_filaments = do_filaments
++        self.filaments_length = filaments_length if filaments_length >= 0 else 2 * radius
++        self.filaments_plot = filaments_plot
+ 
+     def __call__(self, args) -> Tuple[str, np.ndarray, np.ndarray]:
+         nms = non_maximum_suppression if self.dims == 2 else non_maximum_suppression_3d
+         name,score = args
+         if self.verbose:
+             report(f'Scoring {name}')
++        if self.do_filaments:
++            score, coords = pick_filaments(
++                score, self.radius, threshold=self.threshold,
++                filaments_length=self.filaments_length, filaments_plot=self.filaments_plot
++            )
++            return name, score, coords
+         original_shape = score.shape
+         y, x = original_shape[-2:]
+         z = original_shape[-3] if self.dims==3 else None   
+@@ -47,31 +239,28 @@
+             step_size = self.patch_size - self.patch_overlap * 2 # good crop size
+             # process each patch
+             patch_idx = 0
+-            # TODO: this would be a good place for a progress bar
+             for i in range(0, y, step_size):
+                 for j in range(0, x, step_size):
+                     if self.dims==3:
+                         for k in range(0, z, step_size):
+                             patch = patches[patch_idx]
+-                            _, patch_score, patch_coords = nms(patch, r=self.radius, threshold=self.threshold)
++                            patch_score, patch_coords = nms(patch, r=self.radius, threshold=self.threshold)
+                             # find coordinates within patch boundaries, and adjust to full tomogram coordinates
+                             patch_score, patch_coords = crop_translate_coords_scores(patch_score, patch_coords, self.patch_size, 
+                                                                                      self.patch_overlap, j, i, k)
+                             scores_list.append(patch_score)
+                             coords_list.append(patch_coords)
+                             patch_idx += 1
+-                            # print(f'Processed patch {patch_idx} of {len(patches)}', end='\r', flush=True)
+                     else:
+                         patch = patches[patch_idx]
+-                        _, patch_score, patch_coords = nms(patch, r=self.radius, threshold=self.threshold)
++                        patch_score, patch_coords = nms(patch, r=self.radius, threshold=self.threshold)
+                         patch_score, patch_coords = crop_translate_coords_scores(patch_score, patch_coords, self.patch_size, 
+                                                                                  self.patch_overlap, j, i)
+                         scores_list.append(patch_score)
+                         coords_list.append(patch_coords)
+                         patch_idx += 1
+-                        # print(f'Processed patch {patch_idx} of {len(patches)}', end='\r')
+-            score = np.concatenate(scores_list, axis=0) if scores_list else np.array([])
+-            coords = np.concatenate(coords_list, axis=0) if coords_list else np.array([])  
++            score = np.concatenate(scores_list, axis=0) if scores_list else np.zeros(0, dtype=np.float32)
++            coords = np.concatenate(coords_list, axis=0) if coords_list else np.zeros((0, self.dims), dtype=np.int32)
+         else:
+             score,coords = nms(score, self.radius, threshold=self.threshold)
+         return name, score, coords
+@@ -91,9 +280,12 @@
+ 
+ 
+ def nms_iterator(paths_scores:Iterable[np.ndarray], radius:int, threshold:float, pool:multiprocessing.Pool=None, dims:int=2, 
+-                 patch_size:int=0, patch_overlap:int=0, verbose:bool=False) -> Iterator[Tuple[str, np.ndarray, np.ndarray]]:
++                 patch_size:int=0, patch_overlap:int=0, verbose:bool=False,
++                 do_filaments:bool=False, filaments_length:int=-1, filaments_plot:bool=False) -> Iterator[Tuple[str, np.ndarray, np.ndarray]]:
+     # create the process, can be patched or not, 2d or 3d
+-    process = NonMaximumSuppression(radius, threshold, dims=dims, patch_size=patch_size, patch_overlap=patch_overlap, verbose=verbose)
++    process = NonMaximumSuppression(radius, threshold, dims=dims, patch_size=patch_size, patch_overlap=patch_overlap,
++                                    verbose=verbose, do_filaments=do_filaments, filaments_length=filaments_length,
++                                    filaments_plot=filaments_plot)
+     # parallelize on CPU at the image level
+     if pool is not None:
+         for name,score,coords in pool.imap_unordered(process, paths_scores):
+@@ -222,32 +414,32 @@
+     return max(1, int(available_memory / mem_per_slice))
+ 
+ 
+-def score_images(model:Union[torch.nn.Module, str], paths:Union[List[str], Iterable[str]], device:int=-1, patch_size:int=0, batch_size:int=1) -> Iterator[np.ndarray]:
++def score_images(model:Union[torch.nn.Module, str], paths:Union[List[str], Iterable[str]], device:int=-1, patch_size:int=0, batch_size:int=1, ranks_on_gpu:int=1) -> Iterator[np.ndarray]:
+     if model is not None and model != 'none': # score each image with the model
+         ## set the device
+         use_cuda = topaz.cuda.set_device(device)
+-        model = load_model(model)
++        if isinstance(model, str):
++            model = load_model(model)
+         model.eval()
+         model.fill()
+         if use_cuda:
+             model.cuda()
+-        
+-        for path in paths:
+-            image = load_image(path, make_image=False, return_header=False)
+-            original_shape = image.shape
+-            is_3d = len(original_shape) == 3
+-            image = torch.from_numpy(image.copy()).float()
+-            image = image.unsqueeze(0).unsqueeze(0) # add batch and channel dimensions
+-            
+-            if patch_size:
+-                scores = predict_in_patches(model, image, patch_size, is_3d=is_3d, use_cuda=use_cuda)
+-                scores = scores[0,0] # remove added dimensions
+-            else:
+-                if use_cuda:
+-                    image = image.cuda()
+-                scores = model(image).data[0,0].cpu().numpy()
+-            
+-            yield path, scores            
++
++        with torch.inference_mode():
++            for path in paths:
++                image = load_image(path, make_image=False, return_header=False)
++                original_shape = image.shape
++                is_3d = len(original_shape) == 3
++                image = torch.from_numpy(np.array(image, dtype=np.float32, copy=True))
++                image = image.unsqueeze(0).unsqueeze(0) # add batch and channel dimensions
++
++                scores = predict_image(
++                    model, image, patch_size=patch_size or 0, is_3d=is_3d,
++                    use_cuda=use_cuda, batch_size=batch_size, ranks_on_gpu=ranks_on_gpu
++                )
++                scores = scores[0, 0] # remove added dimensions
++
++                yield path, scores
+     else:
+         # if images are already scored (segmented), load score arrays as "images"
+         for path in paths:
+@@ -264,7 +456,8 @@
+ 
+ def extract_particles(paths:List[str], model:Union[torch.nn.Module, str], device:int, batch_size:int, threshold:float, radius:int, num_workers:int, targets:str, 
+                       min_radius:int, max_radius:int, step:int, match_radius:int,patch_size, only_validate:bool, output:str, per_micrograph:bool, suffix:str, 
+-                      out_format:str, up_scale:float, down_scale:float, dims=2, verbose:bool=False):
++                      out_format:str, up_scale:float, down_scale:float, dims=2, verbose:bool=False,
++                      do_filaments:bool=False, filaments_length:int=-1, filaments_plot:bool=False):
+     report('Beginning extraction')
+     # score the images lazily with a generator
+     paths = stream_inputs(sys.stdin) if len(paths) == 0 else paths # no paths, read from stdin
+@@ -307,6 +500,9 @@
+         # must have targets if radius < 0
+         raise Exception('Must specify targets for choosing the extraction radius if extraction radius is not provided')
+ 
++    if filaments_length < 0:
++        filaments_length = 2 * radius
++
+     # extract all particles from scored images
+     if not only_validate:
+         scale = up_scale/down_scale
+@@ -329,34 +525,40 @@
+             output_dir = output
+                   
+         # extract coordinates using radius 
+-        for path,score,coords in nms_iterator(stream, radius, threshold, pool=pool, dims=dims, verbose=verbose):
++        for path,score,coords in nms_iterator(stream, radius, threshold, pool=pool, dims=dims, verbose=verbose,
++                                              do_filaments=do_filaments, filaments_length=filaments_length,
++                                              filaments_plot=filaments_plot):
+             # get the name of the image w/o extension
+             basename = os.path.basename(path)
+             name, ext = os.path.splitext(basename)
+             if verbose:
+                 report(f'Extracted {len(score)} particles from {name}')
+             # scale the coordinates
+-            coords = np.round(coords*scale).astype(int) if scale != 1 else coords
++            if scale != 1 and len(coords) > 0:
++                coords = np.round(coords*scale).astype(int)
+             if per_micrograph:
+                 out_path = os.path.join(output_dir, name + suffix + '.' + out_format)
++                if len(coords) == 0:
++                    coords = np.zeros((0, dims), dtype=np.int32)
+                 if dims == 2:
+                     table = pd.DataFrame({'image_name': name, 'x_coord': coords[:,0], 'y_coord': coords[:,1], 
+                                           'score': score})
+                 else:
+                     table = pd.DataFrame({'image_name': name, 'x_coord': coords[:,0], 'y_coord': coords[:,1], 
+                                           'z_coord': coords[:,2], 'score': score})
+-                with open(out_path, 'w') as f:
+-                    file_utils.write_table(f, table, format=out_format, image_ext=ext)
++                with open(out_path, 'w') as fout:
++                    file_utils.write_table(fout, table, format=out_format, image_ext=ext)
+             else:
+                 for i in range(len(score)):
+                     z_coord = f'\t{coords[i,2]}' if dims == 3 else ''
+                     print(f'{name}\t{coords[i,0]}\t{coords[i,1]}{z_coord}\t{score[i]}', file=f)   
+         
+         # close a file if it was opened
+-        try:
+-            f.close()
+-        except:
+-            pass
++        if not per_micrograph and output is not None:
++            try:
++                f.close()
++            except Exception:
++                pass
+     
+     # Close multiprocessing pool
+     if num_workers > 0:
+--- a/topaz/main.py
++++ b/topaz/main.py
+@@ -1,151 +1,128 @@
+ from __future__ import absolute_import, print_function, division
+ 
+-def generate_description(module_groups, linewidth=78, indent='  ', delim='  '):
++import importlib
++import sys
+ 
+-    """
+-    description = []
+-    for group,module_list in module_groups:
+-        description.append(group + ':')
+-        for module in module_list:
+-            description.append('  ' + module.name + '\t' + module.help)
+-        description.append('')
+-    description = '\n'.join(description)
+-    """
+-
+-    description = []
++_COMMAND_GROUPS = [
++    ('Particle picking', [
++        ('train', 'topaz.commands.train', 'train 2D region classifier from images with labeled coordinates'),
++        ('segment', 'topaz.commands.segment', 'segment images using a trained region classifier'),
++        ('extract', 'topaz.commands.extract', 'extract particles from segmented images or segment and extract in one step with a trained classifier'),
++        ('precision_recall_curve', 'topaz.commands.precision_recall_curve', 'calculate the precision-recall curve for a set of predicted particle coordinates with scores and a set of target coordinates'),
++    ]),
++    ('Image processing', [
++        ('downsample', 'topaz.commands.downsample', 'downsample micrographs with truncated DFT'),
++        ('normalize', 'topaz.commands.normalize', 'normalize a set of images using the 2-component Gaussian mixture model'),
++        ('preprocess', 'topaz.commands.preprocess', 'downsample and normalize images in one step'),
++        ('denoise', 'topaz.commands.denoise', 'denoise micrographs with various denoising algorithms'),
++        ('denoise3d', 'topaz.commands.denoise3d', 'denoise 3D volumes with various denoising algorithms'),
++    ]),
++    ('File utilities', [
++        ('convert', 'topaz.commands.convert', 'convert particle coordinate files between various formats automatically. also allows filtering particles by score threshold and UP- and DOWN-scaling coordinates.'),
++        ('split', 'topaz.commands.split', 'split particle file containing coordinates for multiple micrographs into one file per micrograph'),
++        ('particle_stack', 'topaz.commands.particle_stack', 'extract mrc particle stack given coordinates table'),
++        ('train_test_split', 'topaz.commands.train_test_split', 'split micrographs with labeled particles into train/test sets'),
++    ]),
++    ('GUI', [
++        ('gui', 'topaz.commands.gui', 'opens the topaz GUI in a web browser'),
++    ]),
++    ('[Deprecated]', [
++        ('scale_coordinates', 'topaz.commands.scale_coordinates', 'scale particle coordinates for resized images'),
++        ('boxes_to_coordinates', 'topaz.commands.boxes_to_coordinates', 'convert .box format coordinates to tab delimited coordinates table'),
++        ('star_to_coordinates', 'topaz.commands.star_to_coordinates', 'convert .star file coordinates to tab delimited coordinates table'),
++        ('coordinates_to_star', 'topaz.commands.coordinates_to_star', 'convert coordinates table to .star file format'),
++        ('coordinates_to_boxes', 'topaz.commands.coordinates_to_boxes', 'convert coordinates table to .box format files per image'),
++        ('coordinates_to_eman2_json', 'topaz.commands.coordinates_to_eman2_json', 'convert coordinates table to EMAN2 json format files per image'),
++        ('star_particles_threshold', 'topaz.commands.star_particles_threshold', 'filter the particles in a .star file by score threshold'),
++    ]),
++]
++
++_COMMAND_MAP = {
++    name: mod_path
++    for _, items in _COMMAND_GROUPS
++    for name, mod_path, _ in items
++}
+ 
+-    names = []
+-    for group,module_list in module_groups:
+-        for module in module_list:
+-            names.append(module.name)
+ 
+-    ## name column width
++def generate_description(command_groups, linewidth=78, indent='  ', delim='  '):
++    description = []
++    names = [name for _, items in command_groups for name, _, _ in items]
+     name_width = max(len(name) for name in names)
+     desc_width = linewidth - len(indent) - name_width - len(delim)
+-    
+-    for group,module_list in module_groups:
++
++    for group, items in command_groups:
+         description.append(group + ':')
+-        for module in module_list:
+-            name = module.name
+-            descriptor = module.help
+-            ## first line includes name, pad to name_width
+-            name = name + ' '*(name_width-len(name))
+-            ## take tokens from descriptor up to desc_width to generate lines
++        for name, _, descriptor in items:
++            padded_name = name + ' ' * (name_width - len(name))
+             width = 0
+             line_tokens = []
+             for token in descriptor.split():
+                 if width + len(token) > desc_width:
+-                    if width > 0: # push current tokens to line
+-                        line = indent + name + delim + ' '.join(line_tokens)
++                    if width > 0:
++                        line = indent + padded_name + delim + ' '.join(line_tokens)
+                         description.append(line)
+-                        name = ' '*name_width
++                        padded_name = ' ' * name_width
+                     width = 0
+                     line_tokens = []
+                 line_tokens.append(token)
+                 width += len(token)
+             if width > 0:
+-                line = indent + name + delim + ' '.join(line_tokens)
++                line = indent + padded_name + delim + ' '.join(line_tokens)
+                 description.append(line)
+         description.append('')
+     return '\n'.join(description)
+ 
+ 
+-def main():
+-    import argparse
+-    parser = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter, fromfile_prefix_chars='@')
++def _find_subcommand(argv):
++    for i, tok in enumerate(argv):
++        if tok in ('-h', '--help', '--version'):
++            return None, i
++        if tok.startswith('@') or tok.startswith('-'):
++            continue
++        return tok, i
++    return None, -1
++
+ 
++def main(argv=None):
++    import argparse
+     import topaz
++
++    if argv is None:
++        argv = sys.argv[1:]
++
++    # Fast lazy dispatch: only import the single requested subcommand module
++    cmd_name, cmd_idx = _find_subcommand(argv)
++    if cmd_name in _COMMAND_MAP:
++        module = importlib.import_module(_COMMAND_MAP[cmd_name])
++        sub_parser = argparse.ArgumentParser(
++            prog=f'topaz {cmd_name}',
++            fromfile_prefix_chars='@',
++        )
++        module.add_arguments(sub_parser)
++        args = sub_parser.parse_args(argv[cmd_idx + 1:])
++        return module.main(args)
++
++    parser = argparse.ArgumentParser(
++        formatter_class=argparse.RawDescriptionHelpFormatter,
++        fromfile_prefix_chars='@',
++    )
+     parser.add_argument('--version', action='version', version=topaz.__version__)
+ 
+-    import topaz.commands.train
+-    import topaz.commands.segment
+-    import topaz.commands.extract
+-    import topaz.commands.precision_recall_curve
+-
+-    import topaz.commands.downsample
+-    import topaz.commands.normalize
+-    import topaz.commands.preprocess
+-    import topaz.commands.denoise
+-    import topaz.commands.denoise3d
+-
+-    import topaz.commands.gui
+-
+-    import topaz.commands.convert
+-    import topaz.commands.split
+-    import topaz.commands.particle_stack
+-    import topaz.commands.train_test_split
+-
+-    # deprecated
+-    import topaz.commands.scale_coordinates
+-    import topaz.commands.boxes_to_coordinates 
+-    import topaz.commands.star_to_coordinates 
+-    import topaz.commands.coordinates_to_star
+-    import topaz.commands.coordinates_to_boxes
+-    import topaz.commands.coordinates_to_eman2_json
+-    import topaz.commands.star_particles_threshold
+-
+-    module_groups = [('Particle picking',
+-                      [topaz.commands.train,
+-                       topaz.commands.segment,
+-                       topaz.commands.extract,
+-                       topaz.commands.precision_recall_curve,
+-                      ]
+-                     ),
+-                     ('Image processing',
+-                      [topaz.commands.downsample,
+-                       topaz.commands.normalize,
+-                       topaz.commands.preprocess,
+-                       topaz.commands.denoise,
+-                       topaz.commands.denoise3d,
+-                      ]
+-                     ),
+-                     ('File utilities',
+-                      [
+-                       topaz.commands.convert,
+-                       topaz.commands.split,
+-                       topaz.commands.particle_stack,
+-                       topaz.commands.train_test_split,
+-                      ]
+-                     ),
+-                     ('GUI',
+-                      [
+-                       topaz.commands.gui,
+-                      ]
+-                     ),
+-                     ('[Deprecated]',
+-                      [
+-                       topaz.commands.scale_coordinates,
+-                       topaz.commands.boxes_to_coordinates,
+-                       topaz.commands.star_to_coordinates,
+-                       topaz.commands.coordinates_to_star,
+-                       topaz.commands.coordinates_to_boxes,
+-                       topaz.commands.coordinates_to_eman2_json,
+-                       topaz.commands.star_particles_threshold,
+-                      ]
+-                     ),
+-                    ]
+-
+-    description = generate_description(module_groups)
+-    
+-    subparsers = parser.add_subparsers(title='commands', metavar='<command>'
+-                                      , description=description)
++    description = generate_description(_COMMAND_GROUPS)
++    subparsers = parser.add_subparsers(
++        title='commands',
++        metavar='<command>',
++        description=description,
++    )
+     subparsers.required = 'True'
+     subparsers.dest = 'command'
+-    for group,module_list in module_groups:
+-        for module in module_list:
+-            this_parser = subparsers.add_parser(module.name) #, help=module.help)
+-            module.add_arguments(this_parser)
+-            this_parser.set_defaults(func=module.main)
+-
+-
+-    #subparsers = parser.add_subparsers(title='Conversion utilities', metavar='<command>')
+-    #subparsers.required = 'True'
+-    #subparsers.dest = 'command'
+-
+-
+-    args = parser.parse_args()
+-
+-    args.func(args)
++    for _, items in _COMMAND_GROUPS:
++        for name, _, _ in items:
++            subparsers.add_parser(name)
++
++    args = parser.parse_args(argv)
++    module = importlib.import_module(_COMMAND_MAP[args.command])
++    return module.main(args)
+ 
+ 
+ if __name__ == '__main__':
+--- a/topaz/methods.py
++++ b/topaz/methods.py
+@@ -94,6 +94,18 @@
+         self.header = ['loss', 'ge_penalty', 'precision', 'adjusted_precision', 'tpr', 'fpr']
+         if self.autoencoder > 0:
+             self.header = ['loss', 'ge_penalty', 'recon_error', 'precision', 'adjusted_precision', 'tpr', 'fpr']
++        self._binom_cache = {}
++
++    def _get_binom_tensors(self, N, device):
++        key = (N, device)
++        cached = self._binom_cache.get(key)
++        if cached is None:
++            count_vector = torch.arange(0, N + 1, dtype=torch.float32, device=device)
++            log_binom_np = scipy.stats.binom.logpmf(np.arange(0, N + 1), N, self.pi)
++            log_binom = torch.from_numpy(log_binom_np).float().to(device)
++            cached = (count_vector, log_binom)
++            self._binom_cache[key] = cached
++        return cached
+ 
+     def step(self, X, Y):
+ 
+@@ -113,20 +125,12 @@
+         q_mu = p_hat.sum()
+         q_var = torch.sum(p_hat*(1-p_hat))
+ 
+-        count_vector = torch.arange(0,N+1).float()
+-        count_vector = count_vector.to(q_mu.device)
+-
++        count_vector, log_binom = self._get_binom_tensors(N, q_mu.device)
+ 
+         q_discrete = -0.5*(q_mu-count_vector)**2/(q_var + 1e-10) # add small epsilon to prevent NaN
+         q_discrete = F.softmax(q_discrete, dim=0)
+ 
+         ## KL of w from the binomial distribution with pi
+-        log_binom = scipy.stats.binom.logpmf(np.arange(0,N+1),N,self.pi)
+-        log_binom = torch.from_numpy(log_binom).float()
+-        if q_var.is_cuda:
+-            log_binom = log_binom.cuda()
+-        log_binom = Variable(log_binom)
+-
+         ge_penalty = -torch.sum(log_binom*q_discrete)
+ 
+         if self.entropy_penalty > 0:
+--- a/topaz/model/factory.py
++++ b/topaz/model/factory.py
+@@ -7,6 +7,7 @@
+ from topaz.model.features.resnet import ResNet16, ResNet8, ResNet6
+ from topaz.model.classifier import LinearClassifier
+ from topaz.model.utils import load_state_dict_from_pkg
++from topaz.torch import safe_torch_load
+ 
+ resnet16 = ResNet16
+ resnet8 = ResNet8
+@@ -52,7 +53,8 @@
+ 
+ 
+     else: # load model using torch load
+-        model = torch.load(path, weights_only=False)
++        map_loc = None if torch.cuda.is_available() else 'cpu'
++        model = safe_torch_load(path, map_location=map_loc)
+         return model
+ 
+     # load the pretrained model
+--- a/topaz/model/utils.py
++++ b/topaz/model/utils.py
+@@ -1,11 +1,14 @@
+ from __future__ import division, print_function
+ 
++import math
+ import os
++from collections import OrderedDict
+ from typing import List
+ 
+ import numpy as np
+ import torch
+ from PIL import Image
++from topaz.torch import safe_torch_load
+ from topaz.utils.data.loader import load_image
+ 
+ 
+@@ -25,13 +28,13 @@
+         # Preferred modern API
+         import importlib.resources as ir
+         with ir.files(pkg).joinpath(path).open("rb") as f:
+-            return torch.load(f, map_location=map_location, weights_only=False)
++            return safe_torch_load(f, map_location=map_location)
+     except Exception:
+         # Fallback to legacy pkg_resources
+         try:
+             import pkg_resources
+             with pkg_resources.resource_stream(pkg, path) as f:
+-                return torch.load(f, map_location=map_location, weights_only=False)
++                return safe_torch_load(f, map_location=map_location)
+         except Exception as e:
+             raise RuntimeError(f"Could not load resource {pkg}/{path}") from e
+ 
+@@ -81,17 +84,10 @@
+         is_3d = len(image.shape) == 3
+ 
+         ## process image with the model
+-        with torch.no_grad():
++        with torch.inference_mode():
+             # add batch and channel dimensions
+-            X = torch.from_numpy(image.copy()).unsqueeze(0).unsqueeze(0)
+-            if patch_size is not None:
+-                # patches move on and off GPU as processed, returns numpy array
+-                score = predict_in_patches(model, X, patch_size=patch_size, is_3d=is_3d, use_cuda= use_cuda)
+-            else:
+-                if use_cuda:
+-                    X = X.cuda()
+-                score = model(X) # torch Tensor
+-                score = score.cpu().numpy()
++            X = torch.from_numpy(image.copy()).float().unsqueeze(0).unsqueeze(0)
++            score = predict_image(model, X, patch_size=patch_size or 0, is_3d=is_3d, use_cuda=use_cuda)
+             score = score[0,0] # remove added dimensions
+         
+         path = os.path.join(output_dir, image_name)
+@@ -104,34 +100,159 @@
+             im.save(path+'.tiff', 'tiff')
+ 
+ 
++def _is_cuda_oom(exc: BaseException) -> bool:
++    if hasattr(torch.cuda, 'OutOfMemoryError') and isinstance(exc, torch.cuda.OutOfMemoryError):
++        return True
++    if isinstance(exc, RuntimeError) and 'out of memory' in str(exc).lower():
++        return True
++    return False
++
++
++def _get_model_pad_attr(model):
++    """Locate the outer zero-padding toggle on a Topaz feature extractor (model.features.pad / filled)."""
++    feats = getattr(model, 'features', None)
++    if feats is not None:
++        if hasattr(feats, 'pad'):
++            return feats, 'pad'
++        if hasattr(feats, 'filled'):
++            return feats, 'filled'
++    if hasattr(model, 'pad'):
++        return model, 'pad'
++    return None, None
++
++
++def predict_image(model, X, patch_size=0, is_3d=False, use_cuda=False, batch_size=1, ranks_on_gpu=1):
++    """Run FP32 inference with automatic VRAM-budgeted tiling and OOM auto-halving fallback.
++
++    Returns a float32 numpy array of shape X.shape matching whole-image prediction across
++    the entire image including the outer border.
++    """
++    eff_patch_size = int(patch_size) if (patch_size is not None and patch_size > 0) else 0
++    eff_batch_size = max(1, int(batch_size)) if batch_size is not None else 1
++    spatial = X.shape[-3:] if is_3d else X.shape[-2:]
++    max_side = max(spatial)
++
++    if use_cuda and eff_patch_size <= 0 and torch.cuda.is_available():
++        try:
++            free_bytes, _ = torch.cuda.mem_get_info()
++            ranks = max(1, int(ranks_on_gpu))
++            budget = 0.70 * float(free_bytes) / float(ranks)
++            est_bytes = float(int(np.prod(spatial))) * 1600.0
++            if est_bytes > budget:
++                p = getattr(model, 'width', 71) // 2
++                if is_3d:
++                    side_full = int((max(1.0, budget / 1600.0)) ** (1.0 / 3.0))
++                else:
++                    side_full = int(math.sqrt(max(1.0, budget / 1600.0)))
++                auto_ps = max(64, ((side_full - 2 * p) // 64) * 64)
++                if auto_ps < max_side:
++                    eff_patch_size = auto_ps
++        except Exception:
++            pass
++
++    while True:
++        try:
++            if eff_patch_size > 0:
++                return predict_in_patches(
++                    model, X, eff_patch_size, is_3d=is_3d, use_cuda=use_cuda, batch_size=eff_batch_size
++                )
++            with torch.inference_mode():
++                x_dev = X.cuda(non_blocking=True) if use_cuda else X
++                out = model(x_dev).detach().cpu().numpy().astype(np.float32, copy=False)
++                return out
++        except Exception as exc:
++            if not (use_cuda and _is_cuda_oom(exc)):
++                raise
++            torch.cuda.empty_cache()
++            if eff_patch_size <= 0:
++                # Full-frame OOM: switch to tiled inference
++                eff_patch_size = max(64, min(1024, max(64, (max_side // 2) // 64 * 64)))
++                eff_batch_size = 1
++            elif eff_batch_size > 1:
++                eff_batch_size = max(1, eff_batch_size // 2)
++            elif eff_patch_size > 64:
++                eff_patch_size = max(64, eff_patch_size // 2)
++            else:
++                raise
+ 
+ 
+-def predict_in_patches(model, X, patch_size, is_3d=False, use_cuda=False):
++def predict_in_patches(model, X, patch_size, is_3d=False, use_cuda=False, batch_size=1):
+     ''' Predict on an image in patches and reassemble the image. Assumes batch and channel dimensions are present.
+     patch_size is the region each patch contributes to the output and can be any positive size. Half the model's
+-    receptive field is added to every side of it as padding, then trimmed from the scores, so the result matches
+-    whole-image prediction. Larger patches are faster but use more memory. '''
++    receptive field is added to every side of it as padding, so the result matches whole-image prediction
++    exactly across the entire image including the outer border. Larger patches are faster but use more memory. '''
+     if patch_size < 1:
+         raise ValueError(f'patch size must be positive, got {patch_size}')
+     # use half of receptive field as padding
+-    patch_padding = model.width//2
+-    patch_size = patch_size + 2*patch_padding # full size of each patch given to the model
+-    
+-    # Split image into smaller patches
+-    patches = get_patches(X, patch_size, patch_padding=patch_padding, is_3d=is_3d)
+-    # Predict on the patches
+-    scores = []
+-    for patch in patches:
+-        with torch.no_grad():
+-            patch = patch.cuda() if use_cuda else patch # send only patch to GPU
+-            score = model(patch).data[0,0].cpu().numpy()
+-            score = score[..., patch_padding:-patch_padding, patch_padding:-patch_padding]
+-            if is_3d:
+-                score = score[..., patch_padding:-patch_padding, :, :]
+-        scores.append(score)
++    patch_padding = model.width // 2
++    full_patch_size = patch_size + 2 * patch_padding  # full size of each patch given to the model
++
++    # Split image into smaller patches (X is padded once with patch_padding zeros on all sides)
++    patches = get_patches(X, full_patch_size, patch_padding=patch_padding, is_3d=is_3d)
++    if not patches:
++        return np.zeros(X.shape, dtype=np.float32)
++
++    # Temporarily disable model's internal outer zero-padding when model.features.pad / filled is enabled
++    # and width is odd (2*patch_padding == width - 1): each patch already includes the exact patch_padding
++    # halo from the outer-padded image, avoiding double-padding and wasted border compute.
++    pad_obj, pad_name = _get_model_pad_attr(model)
++    disabled_internal_pad = False
++    orig_pad_val = None
++    if pad_obj is not None and bool(getattr(pad_obj, pad_name)) and (2 * patch_padding == model.width - 1):
++        orig_pad_val = getattr(pad_obj, pad_name)
++        setattr(pad_obj, pad_name, False)
++        disabled_internal_pad = True
++
++    # Group patch indices by exact tensor shape so torch.cat never crashes on edge/corner tiles
++    shape_groups = OrderedDict()
++    for idx, p in enumerate(patches):
++        shape_groups.setdefault(tuple(p.shape), []).append(idx)
++
++    scores = [None] * len(patches)
++    eff_batch = max(1, int(batch_size)) if batch_size is not None else 1
++
++    try:
++        with torch.inference_mode():
++            for shp, indices in shape_groups.items():
++                pos = 0
++                cur_bs = eff_batch
++                while pos < len(indices):
++                    chunk_ids = indices[pos:pos + cur_bs]
++                    try:
++                        if len(chunk_ids) == 1:
++                            batch_t = patches[chunk_ids[0]]
++                        else:
++                            batch_t = torch.cat([patches[i] for i in chunk_ids], dim=0)
++                        if use_cuda:
++                            batch_t = batch_t.cuda(non_blocking=True)
++                        out_t = model(batch_t)
++                        out_np = out_t.detach().cpu().numpy().astype(np.float32, copy=False)
++                        del batch_t, out_t
++                    except Exception as exc:
++                        if use_cuda and _is_cuda_oom(exc) and cur_bs > 1:
++                            torch.cuda.empty_cache()
++                            cur_bs = max(1, cur_bs // 2)
++                            continue
++                        raise
++
++                    # Trim padding ONLY if model still returned unshrunk (padded) spatial shape
++                    in_h, in_w = shp[-2], shp[-1]
++                    out_h, out_w = out_np.shape[-2], out_np.shape[-1]
++                    if patch_padding > 0 and out_h == in_h and out_w == in_w:
++                        if is_3d:
++                            out_np = out_np[..., patch_padding:-patch_padding, patch_padding:-patch_padding, patch_padding:-patch_padding]
++                        else:
++                            out_np = out_np[..., patch_padding:-patch_padding, patch_padding:-patch_padding]
++
++                    for b_i, orig_idx in enumerate(chunk_ids):
++                        scores[orig_idx] = out_np[b_i, 0]
++                    pos += len(chunk_ids)
++    finally:
++        if disabled_internal_pad:
++            setattr(pad_obj, pad_name, orig_pad_val)
+ 
+     # Reassemble the image
+-    score = reconstruct_from_patches(scores, X.shape, patch_size, patch_padding=patch_padding, is_3d=is_3d)
++    score = reconstruct_from_patches(scores, X.shape, full_patch_size, patch_padding=patch_padding, is_3d=is_3d)
+     return score
+ 
+ 
+@@ -146,20 +267,14 @@
+     # take steps the size of the actual crop/patch, not including padding
+     step_size = patch_size - 2*patch_padding
+     patches = []
+-    # for i in range(0, y_pad, step_size):
+     for i in range(0, y, step_size):
+-    # for i in range(0, y_pad, step_size):
+         for j in range(0, x, step_size):
+             # Ensure the patch is within the image boundaries (including padding)
+             i_end = min(i + patch_size, y_pad)
+             j_end = min(j + patch_size, x_pad)
+-            # i_end = min(i + patch_size, y)
+-            # j_end = min(j + patch_size, x)           
+             if is_3d:
+-                # for k in range(0, z_pad, step_size):
+                 for k in range(0, z, step_size):
+                     k_end = min(k + patch_size, z_pad)
+-                    # k_end = min(k + patch_size, z)
+                     patch = X[..., k:k_end, i:i_end, j:j_end]
+                     patches.append(patch)
+             else:
+@@ -168,14 +283,13 @@
+     return patches
+ 
+ 
+-
+ def reconstruct_from_patches(patches, original_shape, patch_size, patch_padding=0, is_3d=False):
+     ''' Reassemble patches into an image. Assumes batch and channel dimensions removed. '''
+     y, x = original_shape[-2:]
+     z = original_shape[-3] if is_3d else None
+ 
+     step_size = patch_size - patch_padding * 2 # good crop size
+-    reassembled = np.zeros(original_shape)
++    reassembled = np.zeros(original_shape, dtype=np.float32)
+     # Reassemble the image
+     patch_idx = 0
+     for i in range(0, y, step_size):
+--- a/topaz/predict.py
++++ b/topaz/predict.py
+@@ -18,7 +18,7 @@
+ 
+ 
+ def score_stream(model:torch.nn.Module, images:Iterable[np.ndarray], use_cuda:bool=False, batch_size:int=1) -> Iterator[np.ndarray]:
+-    with torch.no_grad():
++    with torch.inference_mode():
+         for x in batches(images, batch_size=batch_size):
+             x = x.unsqueeze(1)
+             if use_cuda:
+--- a/topaz/stats.py
++++ b/topaz/stats.py
+@@ -1,6 +1,7 @@
+ from __future__ import absolute_import, division, print_function
+ 
+ import json
++import math
+ import multiprocessing as mp
+ import os
+ import sys
+@@ -87,6 +88,89 @@
+     return x, metadata
+ 
+ 
++def _beta_logpdf_torch(p, alpha, beta):
++    """Pure-PyTorch Beta(alpha, beta) log-PDF avoiding per-iteration GPU->CPU syncs."""
++    log_b = math.lgamma(float(alpha)) + math.lgamma(float(beta)) - math.lgamma(float(alpha) + float(beta))
++    out = torch.full_like(p, -log_b)
++    if alpha != 1:
++        out = out + (float(alpha) - 1.0) * torch.log(p)
++    if beta != 1:
++        out = out + (float(beta) - 1.0) * torch.log1p(-p)
++    return out
++
++
++def _gmm_fit_batched(x_1d, pis_arr, splits_arr, alpha=0.5, beta=0.5, scale=1, tol=1e-3, num_iters=100):
++    """Batched 2-component GMM EM across multiple pi initializations in parallel."""
++    n = x_1d.shape[1]
++    k = len(pis_arr)
++    dtype = x_1d.dtype
++    device = x_1d.device
++
++    mu_global = torch.mean(x_1d)
++    pi = torch.as_tensor(pis_arr, dtype=dtype, device=device).view(k, 1)
++    sp = torch.as_tensor(splits_arr, dtype=dtype, device=device).view(k, 1)
++
++    p0 = (x_1d <= sp).to(dtype)
++    p1 = 1.0 - p0
++
++    s0 = torch.sum(p0, dim=1, keepdim=True)
++    mu0 = torch.where(s0 > 0, torch.sum(x_1d * p0, dim=1, keepdim=True) / torch.clamp(s0, min=1e-12), mu_global)
++    s1 = torch.sum(p1, dim=1, keepdim=True)
++    mu1 = torch.where(s1 > 0, torch.sum(x_1d * p1, dim=1, keepdim=True) / torch.clamp(s1, min=1e-12), mu_global)
++    var = torch.mean(p0 * (x_1d - mu0) ** 2 + p1 * (x_1d - mu1) ** 2, dim=1, keepdim=True)
++
++    log_2pi = math.log(2.0 * math.pi)
++    log_p0 = -(x_1d - mu0) ** 2 / (2.0 * var) - 0.5 * (log_2pi + torch.log(var)) + torch.log1p(-pi)
++    log_p1 = -(x_1d - mu1) ** 2 / (2.0 * var) - 0.5 * (log_2pi + torch.log(var)) + torch.log(pi)
++
++    ma = torch.maximum(log_p0, log_p1)
++    Z = ma + torch.log(torch.exp(log_p0 - ma) + torch.exp(log_p1 - ma))
++    logp = scale * torch.sum(Z, dim=1, keepdim=True) + _beta_logpdf_torch(pi, alpha, beta)
++    logp_cur = logp.clone()
++
++    active = torch.ones((k, 1), dtype=torch.bool, device=device)
++
++    for _ in range(1, num_iters + 1):
++        p0 = torch.exp(log_p0 - Z)
++        p1 = torch.exp(log_p1 - Z)
++
++        s = torch.sum(p1, dim=1, keepdim=True)
++        a = alpha + s
++        b = beta + n - s
++        new_pi = (a - 1.0) / (a + b - 2.0)
++
++        s0 = torch.sum(p0, dim=1, keepdim=True)
++        new_mu0 = torch.where(s0 > 0, torch.sum(x_1d * p0, dim=1, keepdim=True) / torch.clamp(s0, min=1e-12), mu_global)
++        s1 = torch.sum(p1, dim=1, keepdim=True)
++        new_mu1 = torch.where(s1 > 0, torch.sum(x_1d * p1, dim=1, keepdim=True) / torch.clamp(s1, min=1e-12), mu_global)
++        new_var = torch.mean(p0 * (x_1d - new_mu0) ** 2 + p1 * (x_1d - new_mu1) ** 2, dim=1, keepdim=True)
++
++        new_log_p0 = -(x_1d - new_mu0) ** 2 / (2.0 * new_var) - 0.5 * (log_2pi + torch.log(new_var)) + torch.log1p(-new_pi)
++        new_log_p1 = -(x_1d - new_mu1) ** 2 / (2.0 * new_var) - 0.5 * (log_2pi + torch.log(new_var)) + torch.log(new_pi)
++
++        new_ma = torch.maximum(new_log_p0, new_log_p1)
++        new_Z = new_ma + torch.log(torch.exp(new_log_p0 - new_ma) + torch.exp(new_log_p1 - new_ma))
++        new_logp = scale * torch.sum(new_Z, dim=1, keepdim=True) + _beta_logpdf_torch(new_pi, alpha, beta)
++
++        # Update only active chains (exact per-chain early stopping matching scalar gmm_fit)
++        pi = torch.where(active, new_pi, pi)
++        mu0 = torch.where(active, new_mu0, mu0)
++        mu1 = torch.where(active, new_mu1, mu1)
++        var = torch.where(active, new_var, var)
++        logp = torch.where(active, new_logp, logp)
++        log_p0 = torch.where(active, new_log_p0, log_p0)
++        log_p1 = torch.where(active, new_log_p1, log_p1)
++        Z = torch.where(active, new_Z, Z)
++
++        done = (new_logp - logp_cur) <= tol
++        active = active & ~done
++        logp_cur = torch.where(active, new_logp, logp_cur)
++        if not bool(active.any().item()):
++            break
++
++    return logp.squeeze(1), mu1.squeeze(1), var.squeeze(1), pi.squeeze(1)
++
++
+ def norm_fit(x, alpha=900, beta=1, scale=1
+             , num_iters=100, use_cuda=False, verbose=False):
+     
+@@ -98,24 +182,34 @@
+     mus = np.zeros(len(pis))
+     stds = np.zeros(len(pis))
+ 
+-    x = torch.from_numpy(x)
+-    if use_cuda:
+-        x = x.cuda()
+-    
+-    for i in range(len(pis)):
+-        pi = pis[i]
+-        split = splits[i]
+-        if pi == 1: # single component model
+-            mu = x.mean()
+-            var = x.var()
+-            logp = scale*torch.sum(-(x - mu)**2/2/var - 0.5*torch.log(2*np.pi*var)) + scipy.stats.beta.pdf(1, alpha, beta)
+-        else:
+-            logp, mu0, var0, mu, var, pi = gmm_fit(x, pi=pi, split=split, alpha=alpha, beta=beta
+-                                                  , scale=scale, num_iters=num_iters)
+-        pis[i] = pi.item()
+-        logps[i] = logp.item()
+-        mus[i] = mu.item()
+-        stds[i] = np.sqrt(var.item())
++    with torch.no_grad():
++        x_t = torch.from_numpy(x)
++        if use_cuda:
++            x_t = x_t.cuda()
++        x_1d = x_t.reshape(1, -1)
++
++        # Batched GMM over the 11 multi-component initializations (chunked for RAM safety on large micrographs)
++        n_gmm = len(pis) - 1
++        max_chunk = max(1, min(n_gmm, 4000000 // max(1, x_1d.shape[1])))
++        for start in range(0, n_gmm, max_chunk):
++            end = min(n_gmm, start + max_chunk)
++            lp_b, mu_b, var_b, pi_b = _gmm_fit_batched(
++                x_1d, pis[start:end], splits[start:end],
++                alpha=alpha, beta=beta, scale=scale, num_iters=num_iters
++            )
++            pis[start:end] = pi_b.cpu().numpy()
++            logps[start:end] = lp_b.cpu().numpy()
++            mus[start:end] = mu_b.cpu().numpy()
++            stds[start:end] = np.sqrt(var_b.cpu().numpy())
++
++        # Single component model (pi == 1)
++        mu = x_t.mean()
++        var = x_t.var()
++        logp = scale * torch.sum(-(x_t - mu)**2 / 2 / var - 0.5 * torch.log(2 * np.pi * var)) + scipy.stats.beta.pdf(1, alpha, beta)
++        pis[-1] = 1.0
++        logps[-1] = logp.item()
++        mus[-1] = mu.item()
++        stds[-1] = np.sqrt(var.item())
+         
+     # select normalization parameters with maximum logp
+     i = np.argmax(logps)
+@@ -127,58 +221,18 @@
+            , tol=1e-3, num_iters=100, share_var=True, verbose=False): 
+     # fit 2-component GMM
+     # put a beta distribution prior on pi
++    with torch.no_grad():
++        mu = torch.mean(x)
++        pi = torch.as_tensor(pi, dtype=x.dtype, device=x.device)
++        
++        # split into everything > and everything <= pi pixel value
++        # for assigning initial parameters
++        if split is None:
++            split = np.quantile(x.cpu().numpy(), 1-pi.item())
++        mask = x <= split
+ 
+-    mu = torch.mean(x)
+-    pi = torch.as_tensor(pi)
+-    
+-    # split into everything > and everything <= pi pixel value
+-    # for assigning initial parameters
+-    if split is None:
+-        split = np.quantile(x.cpu().numpy(), 1-pi)
+-    mask = x <= split
+-
+-    p0 = mask.float()
+-    p1 = 1 - p0
+-
+-    mu0 = mu
+-    s = torch.sum(p0)
+-    if s > 0:
+-        mu0 = torch.sum(x*p0)/s
+-
+-    mu1 = mu
+-    s = torch.sum(p1)
+-    if s > 0:
+-        mu1 = torch.sum(x*p1)/s
+-
+-    if share_var:
+-        var = torch.mean(p0*(x - mu0)**2 + p1*(x - mu1)**2)
+-        var0 = var
+-        var1 = var
+-    else:
+-        var0 = torch.sum(p0*(x - mu0)**2)/torch.sum(p0)
+-        var1 = torch.sum(p1*(x - mu1)**2)/torch.sum(p1)
+-
+-    # first, calculate p(k | x, mu, var, pi)
+-    log_p0 = -(x - mu0)**2/2/var0 - 0.5*torch.log(2*np.pi*var0) + torch.log1p(-pi)
+-    log_p1 = -(x - mu1)**2/2/var1 - 0.5*torch.log(2*np.pi*var1) + torch.log(pi)
+-    
+-    ma = torch.max(log_p0, log_p1)
+-    Z = ma + torch.log(torch.exp(log_p0 - ma) + torch.exp(log_p1 - ma))
+-    
+-    # the probability of the data is
+-    logp = scale*torch.sum(Z) + scipy.stats.beta.logpdf(pi.cpu().numpy(), alpha, beta)
+-    logp_cur = logp
+-    
+-    for it in range(1, num_iters+1):
+-        # calculate the assignments
+-        p0 = torch.exp(log_p0 - Z)
+-        p1 = torch.exp(log_p1 - Z)
+-        
+-        # now, update distribution parameters
+-        s = torch.sum(p1)
+-        a = alpha + s
+-        b = beta + p1.numel() - s
+-        pi = (a-1)/(a + b - 2) # MAP estimate of pi
++        p0 = mask.to(x.dtype)
++        p1 = 1 - p0
+ 
+         mu0 = mu
+         s = torch.sum(p0)
+@@ -198,24 +252,64 @@
+             var0 = torch.sum(p0*(x - mu0)**2)/torch.sum(p0)
+             var1 = torch.sum(p1*(x - mu1)**2)/torch.sum(p1)
+ 
+-        # recalculate likelihood p(k | x, mu, var, pi)
++        # first, calculate p(k | x, mu, var, pi)
+         log_p0 = -(x - mu0)**2/2/var0 - 0.5*torch.log(2*np.pi*var0) + torch.log1p(-pi)
+         log_p1 = -(x - mu1)**2/2/var1 - 0.5*torch.log(2*np.pi*var1) + torch.log(pi)
+         
+         ma = torch.max(log_p0, log_p1)
+         Z = ma + torch.log(torch.exp(log_p0 - ma) + torch.exp(log_p1 - ma))
+         
+-        logp = scale*torch.sum(Z) + scipy.stats.beta.logpdf(pi.cpu().numpy(), alpha, beta)
+-
+-        if verbose:
+-            print(it, logp)
+-
+-        # check for termination
+-        if logp - logp_cur <= tol:
+-            break # done
++        # the probability of the data is
++        logp = scale*torch.sum(Z) + _beta_logpdf_torch(pi, alpha, beta)
+         logp_cur = logp
+         
+-    return logp, mu0, var0, mu1, var1, pi
++        for it in range(1, num_iters+1):
++            # calculate the assignments
++            p0 = torch.exp(log_p0 - Z)
++            p1 = torch.exp(log_p1 - Z)
++            
++            # now, update distribution parameters
++            s = torch.sum(p1)
++            a = alpha + s
++            b = beta + p1.numel() - s
++            pi = (a-1)/(a + b - 2) # MAP estimate of pi
++
++            mu0 = mu
++            s = torch.sum(p0)
++            if s > 0:
++                mu0 = torch.sum(x*p0)/s
++
++            mu1 = mu
++            s = torch.sum(p1)
++            if s > 0:
++                mu1 = torch.sum(x*p1)/s
++
++            if share_var:
++                var = torch.mean(p0*(x - mu0)**2 + p1*(x - mu1)**2)
++                var0 = var
++                var1 = var
++            else:
++                var0 = torch.sum(p0*(x - mu0)**2)/torch.sum(p0)
++                var1 = torch.sum(p1*(x - mu1)**2)/torch.sum(p1)
++
++            # recalculate likelihood p(k | x, mu, var, pi)
++            log_p0 = -(x - mu0)**2/2/var0 - 0.5*torch.log(2*np.pi*var0) + torch.log1p(-pi)
++            log_p1 = -(x - mu1)**2/2/var1 - 0.5*torch.log(2*np.pi*var1) + torch.log(pi)
++            
++            ma = torch.max(log_p0, log_p1)
++            Z = ma + torch.log(torch.exp(log_p0 - ma) + torch.exp(log_p1 - ma))
++            
++            logp = scale*torch.sum(Z) + _beta_logpdf_torch(pi, alpha, beta)
++
++            if verbose:
++                print(it, logp)
++
++            # check for termination
++            if logp - logp_cur <= tol:
++                break # done
++            logp_cur = logp
++            
++        return logp, mu0, var0, mu1, var1, pi
+ 
+ 
+ def gmm_fit_numpy(x, pi=0.5, alpha=0.5, beta=0.5, tol=1e-3, num_iters=50, verbose=False): 
+@@ -346,10 +440,10 @@
+                         sample, metadata, formats, use_cuda)
+ 
+     if num_workers > 1:
+-        pool = mp.Pool(num_workers)
+-        for name in pool.imap_unordered(process, paths):
+-            if verbose:
+-                print('# processed:', name, file=sys.stderr)
++        with mp.Pool(num_workers) as pool:
++            for name in pool.imap_unordered(process, paths):
++                if verbose:
++                    print('# processed:', name, file=sys.stderr)
+     else:
+         for path in paths:
+             name = process(path)
+--- a/topaz/torch.py
++++ b/topaz/torch.py
+@@ -1,7 +1,22 @@
+ from __future__ import absolute_import, print_function, division
+ 
++import inspect
+ import torch
+ 
++_TORCH_LOAD_SUPPORTS_WEIGHTS_ONLY = 'weights_only' in inspect.signature(torch.load).parameters
++
++
++def safe_torch_load(f, map_location=None, **kwargs):
++    """Load a PyTorch checkpoint across PyTorch 1.x/2.0.1 and 2.6+/2.7+ (weights_only default change)."""
++    if _TORCH_LOAD_SUPPORTS_WEIGHTS_ONLY:
++        kwargs.setdefault('weights_only', False)
++    else:
++        kwargs.pop('weights_only', None)
++    if map_location is not None:
++        kwargs['map_location'] = map_location
++    return torch.load(f, **kwargs)
++
++
+ def set_num_threads(num_threads):
+     if num_threads < 0: # use all cores
+         from multiprocessing import cpu_count
+--- a/topaz/training.py
++++ b/topaz/training.py
+@@ -33,6 +33,7 @@
+ from topaz.utils.data.sampler import (RandomImageTransforms,
+                                       StratifiedCoordinateSampler)
+ from topaz.utils.data.memory_mapped_data import MultipleImageSetDataset
++from topaz.torch import safe_torch_load
+ from topaz.utils.printing import report
+ from topaz.utils.picks import as_mask
+ 
+@@ -280,6 +281,7 @@
+     num_positive_regions = 0
+     total_regions = 0
+     pixels_per_particle = pixels_given_radius(radius, dims)
++    target_counts = targets['image_name'].value_counts().to_dict() if len(targets) > 0 else {}
+     for source, source_paths in enumerate(image_paths):
+         source_positive_regions = 0
+         source_total_regions = 0
+@@ -288,9 +290,7 @@
+             source_total_regions += image_num_pixels(path)
+             # Read image's positives from targets
+             image_name = os.path.splitext(os.path.basename(path))[0]
+-            target = targets[targets['image_name'] == image_name] # name must have no extension
+-            # target = targets[targets['image_name'].str.contains(image_name)]
+-            source_positive_regions += (len(target)*pixels_per_particle) # all pixels, not just center
++            source_positive_regions += (target_counts.get(image_name, 0) * pixels_per_particle) # all pixels, not just center
+         # Calculate positive fraction and report
+         p_observed = source_positive_regions / source_total_regions
+         report(f'{source}\t{mode}\t{p_observed:.5e}\t{source_positive_regions}\t{source_total_regions}')
+@@ -323,7 +323,7 @@
+     '''Load or create 2D models.'''
+     report('Loading model:', args.model)
+     if args.model.endswith('.sav'): # loading pretrained model
+-        model = torch.load(args.model, weights_only=False)
++        model = safe_torch_load(args.model)
+         model.train()
+         return model
+ 
+@@ -529,7 +529,15 @@
+     expanded_train_targets, mask_size = expand_target_points(train_targets, radius, dims)
+     train_dataset = MultipleImageSetDataset(train_image_paths, expanded_train_targets, epoch_size*minibatch_size, crop, positive_balance=balance, split=split, 
+                                             rotate=True, flip=True, mode='training', dims=dims, radius=radius, mask_size=mask_size, preload=preload)
+-    train_dataloader = DataLoader(train_dataset, batch_size=minibatch_size, shuffle=True, num_workers=num_workers, worker_init_fn=worker_init_fn)
++    train_dataloader = DataLoader(
++        train_dataset,
++        batch_size=minibatch_size,
++        shuffle=True,
++        num_workers=num_workers,
++        worker_init_fn=worker_init_fn,
++        pin_memory=bool(use_cuda),
++        persistent_workers=(num_workers > 0),
++    )
+     report(f'Loaded {train_dataset.num_images} training micrographs with ~{int(train_dataset.num_pixels//mask_size)} labeled particles')
+ 
+     if test_targets_path is not None:
+@@ -588,22 +596,28 @@
+ 
+ 
+ def fit_epoch(step_method, data_iterator, est_max_prec=1.0, epoch=1, it=1, use_cuda=False, output=sys.stdout):
++    precision_index = step_method.header.index('precision')
++    log_buf = []
+     for X,Y in data_iterator:
+         Y = Y.view(-1)
+         if use_cuda:
+-            X = X.cuda()
+-            Y = Y.cuda()
++            X = X.cuda(non_blocking=True)
++            Y = Y.cuda(non_blocking=True)
+         metrics = step_method.step(X, Y)
+         metrics = list(metrics)
+-        precision_index = step_method.header.index('precision')  # find the index of precision
+         precision = metrics[precision_index]  # get the precision
+         adjusted_precision = precision / est_max_prec # calculate portion of the ideal precision given pi
+         metrics.insert(precision_index + 1, adjusted_precision)  # insert after precision
+ 
+-        line = f'{epoch}\t{it}\ttrain\t' + '\t'.join([str(metric) for metric in metrics]) + '\t-'
+-        print(line, file=output, flush=True)
+-        #output.flush()
++        log_buf.append(f'{epoch}\t{it}\ttrain\t' + '\t'.join([str(metric) for metric in metrics]) + '\t-\n')
++        if len(log_buf) >= 100:
++            output.write(''.join(log_buf))
++            output.flush()
++            log_buf.clear()
+         it += 1
++    if log_buf:
++        output.write(''.join(log_buf))
++        output.flush()
+     return it
+ 
+ 
+--- a/topaz/utils/data/memory_mapped_data.py
++++ b/topaz/utils/data/memory_mapped_data.py
+@@ -36,13 +36,19 @@
+         # self.array and self.shape must be set by subclass _load() before this runs
+         self.check_particle_image_bounds()
+ 
++        self.positive_tree = None
++        self.positive_mask = None
+         if split == 'pn' and len(targets) > 0:
+             if dims == 3:
+                 self.positive_tree = KDTree(targets[['z_coord', 'y_coord', 'x_coord']].values)
+             else:
+-                self.positive_tree = KDTree(targets[['y_coord', 'x_coord']].values)
+-        else:
+-            self.positive_tree = None
++                # O(1) 2D boolean mask lookup instead of per-sample KDTree query
++                mask = np.zeros(self.shape, dtype=np.bool_)
++                ys = targets['y_coord'].to_numpy(dtype=np.intp, copy=False)
++                xs = targets['x_coord'].to_numpy(dtype=np.intp, copy=False)
++                valid = (ys >= 0) & (ys < self.shape[0]) & (xs >= 0) & (xs < self.shape[1])
++                mask[ys[valid], xs[valid]] = True
++                self.positive_mask = mask
+ 
+     def _load(self, image_path: str):
+         """Load image data and set self.array and self.shape. Must be implemented by subclasses."""
+@@ -66,28 +72,39 @@
+ 
+         if self.dims == 3:
+             crop = self.array[max(0, zmin):zmax, max(0, ymin):ymax, max(0, xmin):xmax]
+-            crop = np.pad(crop, (zpad, ypad, xpad))
++            if zpad[0] or zpad[1] or ypad[0] or ypad[1] or xpad[0] or xpad[1]:
++                crop = np.pad(crop, (zpad, ypad, xpad))
+         else:
+             crop = self.array[max(0, ymin):ymax, max(0, xmin):xmax]
+-            crop = np.pad(crop, (ypad, xpad))
++            if ypad[0] or ypad[1] or xpad[0] or xpad[1]:
++                crop = np.pad(crop, (ypad, xpad))
+ 
+-        crop = torch.from_numpy(np.array(crop, dtype=np.float32)) # ensure crops are float32 (not uint8 or other types)
++        crop = torch.from_numpy(np.array(crop, dtype=np.float32, copy=True)) # ensure crops are float32 (not uint8 or other types)
+         return crop
+ 
+     def get_random_crop_indices(self):
+         """Return indices for any random pixel in image."""
+-        x = self.rng.choice(self.shape[-1])
+-        y = self.rng.choice(self.shape[-2])
+-        z = self.rng.choice(self.shape[-3]) if self.dims == 3 else None
++        x = int(self.rng.integers(0, self.shape[-1]))
++        y = int(self.rng.integers(0, self.shape[-2]))
++        z = int(self.rng.integers(0, self.shape[-3])) if self.dims == 3 else None
+         return z, y, x
+ 
+     def get_random_negative_crop_indices(self):
+         """Sample random indices until we find one that's not in the positive set."""
++        if self.dims == 2 and self.positive_mask is not None:
++            h, w = self.shape[-2], self.shape[-1]
++            mask = self.positive_mask
++            for _ in range(10000):
++                x = int(self.rng.integers(0, w))
++                y = int(self.rng.integers(0, h))
++                if not mask[y, x]:
++                    return None, y, x
++            return None, int(self.rng.integers(0, h)), int(self.rng.integers(0, w))
+         while True:
+-            x = self.rng.choice(self.shape[-1])
+-            y = self.rng.choice(self.shape[-2])
++            x = int(self.rng.integers(0, self.shape[-1]))
++            y = int(self.rng.integers(0, self.shape[-2]))
+             if self.dims == 3:
+-                z = self.rng.choice(self.shape[-3])
++                z = int(self.rng.integers(0, self.shape[-3]))
+                 dist, idx = self.positive_tree.query([[z, y, x]])
+             else:
+                 z = None
+@@ -203,46 +220,69 @@
+         self.mode = mode
+         self.rng = np.random.default_rng()
+         
+-        self.num_pixels = len(targets) # all given pixels, remove any unmatched/out-of-bounds later
++        self.num_pixels = 0
+         self.images = []
+         self.num_images = 0
+         self.name_dict = {}
+-        
+-        unseen_targets = targets.copy()
++        self._all_images = []
++
++        # O(N) grouping by image_name instead of O(N_mics * N_targets) DataFrame filtering
++        grouped_targets = {name: grp for name, grp in targets.groupby('image_name', sort=False)}
++        empty_targets = targets.iloc[0:0]
++        seen_names = set()
++        valid_target_frames = []
++        pos_img_idx_parts = []
++        pos_y_parts = []
++        pos_x_parts = []
++        pos_z_parts = []
++
+         for group in paths:
+             group_list = []
+             for path in group:
+                 # get image name without file extension
+-                img_name = os.path.splitext(path.split('/')[-1])[0]
+-                # create image object with matching targets
+-                image_name_matches = unseen_targets['image_name'] == img_name
+-                img_targets = unseen_targets[image_name_matches]
++                img_name = os.path.splitext(os.path.basename(path))[0]
++                seen_names.add(img_name)
++                img_targets = grouped_targets.get(img_name, empty_targets)
+                 # choose subclass based on preload flag (preload for 2D micrographs or small datasets, memory-map for large 3D tomograms)
+                 # only MRC files can be memory-mapped; other formats are always preloaded
+                 image = PreloadedImage(path, img_targets, crop_size, split, dims=dims, mask_size=mask_size) \
+                     if preload or not path.endswith('.mrc') \
+-                    else MemoryMappedImage(path, img_targets, crop_size, split, dims=dims, mask_size=mask_size) 
+-                # find image's out-of-bounds particles from its targets
++                    else MemoryMappedImage(path, img_targets, crop_size, split, dims=dims, mask_size=mask_size)
+                 valid_img_targets = image.targets
+-                invalid_img_targets = img_targets[~img_targets.index.isin(valid_img_targets.index)]
+-                # remove invalid_img_targets from self.targets
+-                self.targets = self.targets[~self.targets.index.isin(invalid_img_targets.index)]
+-                self.num_pixels -= len(invalid_img_targets)
+-                # store image and map name to image object
++                img_global_idx = len(self._all_images)
++                self._all_images.append(image)
++                if len(valid_img_targets) > 0:
++                    valid_target_frames.append(valid_img_targets)
++                    n_valid = len(valid_img_targets)
++                    pos_img_idx_parts.append(np.full(n_valid, img_global_idx, dtype=np.int32))
++                    pos_y_parts.append(valid_img_targets['y_coord'].to_numpy(dtype=np.int32, copy=True))
++                    pos_x_parts.append(valid_img_targets['x_coord'].to_numpy(dtype=np.int32, copy=True))
++                    if dims == 3:
++                        pos_z_parts.append(valid_img_targets['z_coord'].to_numpy(dtype=np.int32, copy=True))
++                    self.num_pixels += n_valid
+                 self.num_images += 1
+                 self.name_dict[img_name] = image
+                 group_list.append(image)
+-                # remove targets just processed
+-                unseen_targets = unseen_targets[~image_name_matches]
+             self.images.append(group_list)
+-        
+-        # remove any targets that don't match any images
+-        self.num_pixels -= len(unseen_targets)
+-        self.targets = self.targets[~self.targets.index.isin(unseen_targets.index)]
+-        if len(unseen_targets) > 0:
+-            missing = unseen_targets.image_name.unique().tolist()
++
++        missing = [name for name in grouped_targets.keys() if name not in seen_names]
++        if len(missing) > 0:
+             report(f'WARNING: {len(missing)} micrographs listed in the coordinates file are missing from the {mode} images. Image names are listed below.')
+             report(f'WARNING: missing micrographs are: {missing}')
++
++        if valid_target_frames:
++            self.targets = pd.concat(valid_target_frames, ignore_index=True)
++            self._pos_img_idx = np.concatenate(pos_img_idx_parts)
++            self._pos_y = np.concatenate(pos_y_parts)
++            self._pos_x = np.concatenate(pos_x_parts)
++            self._pos_z = np.concatenate(pos_z_parts) if dims == 3 else None
++        else:
++            self.targets = empty_targets.copy()
++            self._pos_img_idx = np.empty(0, dtype=np.int32)
++            self._pos_y = np.empty(0, dtype=np.int32)
++            self._pos_x = np.empty(0, dtype=np.int32)
++            self._pos_z = np.empty(0, dtype=np.int32) if dims == 3 else None
++        self._num_pos = len(self._pos_img_idx)
+      
+     def _set_all_rng_seeds(self, seed):
+         '''First set the seed for the dataset using the given seed.
+@@ -258,21 +298,22 @@
+ 
+     def __getitem__(self, i):
+         # sample an image set
+-        img_set_idx = self.rng.choice(len(self.paths), p=self.image_set_balance)
++        if self.image_set_balance is None:
++            img_set_idx = int(self.rng.integers(0, len(self.paths)))
++        else:
++            img_set_idx = int(self.rng.choice(len(self.paths), p=self.image_set_balance))
+         # sample an image from the set
+-        if self.rng.random() < self.positive_balance:
+-            # sample a positive coordinate
+-            target = self.targets.sample(random_state=self.rng)
+-            name = target['image_name'].item()
+-            # get the image with a matching name
+-            img = self.name_dict[name]
+-            # extract the crop and positive label
+-            y, x = target['y_coord'].item(), target['x_coord'].item()
+-            z = target['z_coord'].item() if self.dims==3 else None
++        if self._num_pos > 0 and self.rng.random() < self.positive_balance:
++            # O(1) NumPy positive coordinate sampling (replaces per-crop pandas.DataFrame.sample)
++            pidx = int(self.rng.integers(0, self._num_pos))
++            img = self._all_images[int(self._pos_img_idx[pidx])]
++            y = int(self._pos_y[pidx])
++            x = int(self._pos_x[pidx])
++            z = int(self._pos_z[pidx]) if self.dims == 3 else None
+             crop, label = img.get_crop((z, y, x)), 1.
+         else:
+             # sample a random image
+-            img_idx = self.rng.choice(len(self.paths[img_set_idx]))
++            img_idx = int(self.rng.integers(0, len(self.paths[img_set_idx])))
+             # sample U/N crop from the image
+             img = self.images[img_set_idx][img_idx]
+             crop,label = img.get_UN_crop(), 0.

@@ -1,0 +1,1955 @@
+# Upstream source: 3dem/relion-blush (@ ab48e63)
+# License: MIT License (Copyright (c) 2023 3dem). See neon_tools/blush/LICENSE for verbatim terms.
+
+diff --git a/relion_blush/command_line.py b/relion_blush/command_line.py
+index aeb3ed4..9766fb1 100644
+--- a/relion_blush/command_line.py
++++ b/relion_blush/command_line.py
+@@ -8,7 +8,6 @@ if sys.version_info < (3, 0):
+ 
+ import os
+ import argparse
+-import sys
+ from loguru import logger
+ 
+ try:
+@@ -30,70 +29,133 @@ from relion_blush.util import *
+ EPS = 1e-6
+ 
+ 
+-def radial_mask_(pixel_size, particle_diameter, size):
++def radial_mask_(pixel_size, particle_diameter, size, device="cpu"):
+     mask_edge_width = 20 * pixel_size
+     radius = particle_diameter * pixel_size + mask_edge_width / 2.
+     radius = min(radius, (size - mask_edge_width) / 2.)
+-    return get_radial_mask(size, radius, edge_width=mask_edge_width)
++    return get_radial_mask(size, radius, edge_width=mask_edge_width, device=device)
+ 
+ 
+-def refine3d(data, model, device, strides, batch_size, debug=False, skip_spectral_trailing=False):
++def _write_result_volume(vol, data, filename):
++    """Write result either to compact /dev/shm raw float32 file (daemon fast path) and/or MRC."""
++    if torch.is_tensor(vol):
++        arr = vol.detach().cpu().numpy().astype(np.float32, copy=False)
++    else:
++        arr = np.asarray(vol, dtype=np.float32)
++
++    shm_out = data.get("shm_out_path")
++    if shm_out is not None:
++        arr_c = np.ascontiguousarray(arr, dtype=np.float32)
++        # Preserve preallocated /dev/shm blocks (avoid fopen("wb") O_TRUNC TOCTOU)
++        if os.path.exists(shm_out) and os.path.getsize(shm_out) == arr_c.nbytes:
++            with open(shm_out, "r+b") as f:
++                f.seek(0)
++                arr_c.tofile(f)
++                f.flush()
++        else:
++            with open(shm_out, "wb") as f:
++                arr_c.tofile(f)
++                f.flush()
++        if data.get("keep_files", False):
++            save_mrc(arr, filename, data["pixel_size"], np.array([0, 0, 0]))
++    else:
++        save_mrc(arr, filename, data["pixel_size"], np.array([0, 0, 0]))
++
++
++@torch.no_grad()
++def refine3d(
++    data,
++    model,
++    device,
++    strides,
++    batch_size,
++    debug=False,
++    skip_spectral_trailing=False,
++    precision="fp32",
++    cwd=None,
++):
++    device = torch.device(device)
++    model_block_size = int(model.block_size)
++    model_voxel_size = float(model.voxel_size)
++
++    # Determine whether regularized reconstruction is actually needed before computing it
++    out_sz_nv, _ = rescaled_boxsize_from_voxelsize(
++        data["original_size"], data["pixel_size"], model_voxel_size
++    )
++    if "fsc_spectra" not in data:
++        raise RuntimeError(
++            f"Blush refine3d mode ({data.get('mode')}) requires non-zero rlnGoldStandardFsc spectra."
++        )
++    max_denoised_index = res_from_fsc(data["fsc_spectra"], res=None, threshold=1. / 7.) - 1
++    need_high_freq_mix = (max_denoised_index > (out_sz_nv // 2 + 1) - 3)
++    need_reg = (data["mode"] == "refine_final") or debug or need_high_freq_mix
++
+     # Load and prepare volumes --------
+     t = time.time()
+-    recons_unfil, recons = get_reconstructions(data)
++    fft_dev = device if (device.type == "cuda" and int(data["original_size"]) <= 512) else torch.device("cpu")
++    recons_unfil, recons = get_reconstructions(
++        data, device=fft_dev, need_unfil=True, need_reg=need_reg, return_torch=True
++    )
+     logger.info(f"Resample time {round(time.time() - t, 2)} s")
+ 
+     # Volume pre-process -----------------------
+     t = time.time()
+-
+-    model_block_size = int(model.block_size)
+-    model_voxel_size = float(model.voxel_size)
+-
+-    recons_df_unfil = fft(recons_unfil)
+-    recons_df_unfil_nv, _ = normalize_voxel_size_fourier(recons_df_unfil, data["pixel_size"], model_voxel_size)
+-    recons_df_unfil_nv *= (recons_df_unfil_nv.shape[0] / recons_df_unfil.shape[0])**3
+-    denoise_input = ifft(recons_df_unfil_nv)
+-
++    recons_df_unfil = fft_torch(recons_unfil)
++    del recons_unfil
++    recons_df_unfil_nv, _ = normalize_voxel_size_fourier_torch(
++        recons_df_unfil, data["pixel_size"], model_voxel_size
++    )
++    recons_df_unfil_nv *= (recons_df_unfil_nv.shape[0] / recons_df_unfil.shape[0]) ** 3
++    del recons_df_unfil
++    denoise_input = ifft_torch(recons_df_unfil_nv)
++    del recons_df_unfil_nv
+     logger.info(f"Volume preprocess rescale time {round(time.time() - t, 2)} s")
+ 
+     # Radial masks -----------------------
+     t = time.time()
+-
+-    radial_mask = radial_mask_(
+-        pixel_size=data["pixel_size"],
+-        particle_diameter=data["particle_diameter"],
+-        size=data['original_size']
+-    ).cpu().numpy()
++    radial_mask = None
++    if debug or need_high_freq_mix:
++        radial_mask = radial_mask_(
++            pixel_size=data["pixel_size"],
++            particle_diameter=data["particle_diameter"],
++            size=data["original_size"],
++            device=fft_dev,
++        )
+ 
+     radial_mask_nv = radial_mask_(
+         pixel_size=model_voxel_size,
+         particle_diameter=data["particle_diameter"],
+-        size=denoise_input.shape[0]
+-    ).to(device)
+-
++        size=denoise_input.shape[0],
++        device=device,
++    )
+     logger.info(f"Radial masks time {round(time.time() - t, 2)} s")
+ 
+     # Run denoiser -----------------------
+     t = time.time()
++    denoise_input_dev = denoise_input.to(device) if denoise_input.device != device else denoise_input
+     denoised_nv, _ = apply_model(
+         model,
+-        torch.from_numpy(denoise_input).to(device),
++        denoise_input_dev,
+         input_mask=radial_mask_nv,
+         device=device,
+         strides=strides,
+         block_size=model_block_size,
+-        batch_size=batch_size
++        batch_size=batch_size,
++        return_mask=False,
++        precision=precision,
+     )
+     logger.info(f"Running model time {round(time.time() - t, 2)} s")
+ 
+     # Volume post-processing -----------------------
+     t = time.time()
+-
+-    denoised_nv = (denoised_nv * radial_mask_nv).cpu().numpy()
+-    denoised_df_nv = fft(denoised_nv)
+-    denoised_df = rescale_fourier(denoised_df_nv, data["original_size"])
+-    denoised_df *= (denoised_df.shape[0] / denoised_df_nv.shape[0])**3
+-
++    denoised_nv = denoised_nv * radial_mask_nv
++    del radial_mask_nv
++    denoised_nv_fft = denoised_nv.to(fft_dev) if denoised_nv.device != fft_dev else denoised_nv
++    denoised_df_nv = fft_torch(denoised_nv_fft)
++    denoised_df_nv_last = denoised_df_nv.shape[-1]
++    denoised_df = rescale_fourier_torch(denoised_df_nv, data["original_size"])
++    denoised_df *= (denoised_df.shape[0] / denoised_df_nv.shape[0]) ** 3
++    del denoised_df_nv
+     logger.info(f"Post-processing rescale time {round(time.time() - t, 2)} s")
+ 
+     # Output debug data ---------------------
+@@ -101,147 +163,252 @@ def refine3d(data, model, device, strides, batch_size, debug=False, skip_spectra
+         save_mrc(
+             denoise_input,
+             data["output_path"][:-4] + "_debug_denoise_input.mrc",
+-            model_voxel_size
++            model_voxel_size,
+         )
+         save_mrc(
+             denoised_nv,
+             data["output_path"][:-4] + "_debug_denoise_output.mrc",
+-            model_voxel_size
++            model_voxel_size,
+         )
+         save_mrc(
+             recons * radial_mask,
+             data["output_path"][:-4] + "_debug_base.mrc",
+-            data["pixel_size"]
++            data["pixel_size"],
+         )
++    del denoise_input, denoised_nv
+ 
+     # Apply mixing ---------------------------------
+-    max_denoised_index = res_from_fsc(data["fsc_spectra"], res=None, threshold=1. / 7.) - 1
+-
+-    if max_denoised_index > denoised_df_nv.shape[-1] - 3:
+-        logger.info(f"Denoiser maximum resolution reached, mixing in data for higher frequencies.")
+-        crossover_grid = get_crossover_grid(denoised_df_nv.shape[-1] - 3, data, filter_edge_width=3)
+-
+-        out_df = (denoised_df * crossover_grid +
+-                  fft(recons * radial_mask) * (1 - crossover_grid))
++    if max_denoised_index > denoised_df_nv_last - 3:
++        logger.info("Denoiser maximum resolution reached, mixing in data for higher frequencies.")
++        crossover_grid = get_crossover_grid_torch(
++            denoised_df_nv_last - 3, data, filter_edge_width=3, device=fft_dev
++        )
++        out_df = (
++            denoised_df * crossover_grid
++            + fft_torch(recons * radial_mask) * (1.0 - crossover_grid)
++        )
++        del crossover_grid
+     else:
+         if skip_spectral_trailing:
+-            logger.info(f"Skipping spectral trailing")
++            logger.info("Skipping spectral trailing")
+             out_df = denoised_df
+         else:
+-            logger.info(f"Applying spectral trailing")
+-            crossover_grid = get_crossover_grid(max_denoised_index, data, filter_edge_width=3)
++            logger.info("Applying spectral trailing")
++            crossover_grid = get_crossover_grid_torch(
++                max_denoised_index, data, filter_edge_width=3, device=fft_dev
++            )
+             out_df = denoised_df * crossover_grid
++            del crossover_grid
+ 
+             logger.info(f"Max denoised spectral index: {max_denoised_index}")
+             max_denoised_res = index_to_res(
+-                max_denoised_index, voxel_size=data['pixel_size'], box_size=data['original_size'])
++                max_denoised_index, voxel_size=data['pixel_size'], box_size=data['original_size']
++            )
+             logger.info(f"Max denoised resolution: {round(max_denoised_res, 2)}")
+ 
+-    out = ifft(out_df)
++    del denoised_df
++    if radial_mask is not None:
++        del radial_mask
++
++    out = ifft_torch(out_df)
++    del out_df
+ 
+-    if os.path.exists("blush_smoothing_mask.mrc"):
+-        logger.info(f'Applying smoothing mask')
+-        mask, _, _ = load_mrc("blush_smoothing_mask.mrc")
++    smooth_mask_path = (
++        os.path.join(cwd, "blush_smoothing_mask.mrc") if cwd is not None else "blush_smoothing_mask.mrc"
++    )
++    if os.path.exists(smooth_mask_path):
++        logger.info("Applying smoothing mask")
++        mask_np, _, _ = load_mrc(smooth_mask_path)
++        mask_t = torch.from_numpy(np.ascontiguousarray(mask_np, dtype=np.float32)).to(out.device)
+         smooth = fast_gaussian_filter(
+-            torch.from_numpy(out)[None, None], kernel_size=int(5./data['pixel_size']))
+-        smooth = smooth[0, 0].numpy()
+-        out = out * mask + smooth * (1 - mask)
++            out[None, None], kernel_size=int(5. / data['pixel_size'])
++        )[0, 0]
++        out = out * mask_t + smooth * (1.0 - mask_t)
++        del mask_t, smooth
+ 
+     # Output results ---------------------
+     output_path = data["output_path"]
+ 
+     if data['mode'] == "refine":
+-        save_mrc(out, output_path, data["pixel_size"], np.array([0, 0, 0]))
++        _write_result_volume(out, data, output_path)
+         logger.info(f'Ouput to file {output_path}')
+ 
+     elif data['mode'] == "refine_final":
+-        save_mrc(recons, output_path, data["pixel_size"], np.array([0, 0, 0]))
++        _write_result_volume(recons, data, output_path)
+         logger.info(f'Final reconstruction output to file {output_path}')
+ 
++        # Always preserve the user-facing *_denoised.mrc output file on disk
+         recons_denoised_path = output_path[:-4] + "_denoised.mrc"
+         save_mrc(out, recons_denoised_path, data["pixel_size"], np.array([0, 0, 0]))
+         logger.info(f'Final reconstruction denoised output to file {recons_denoised_path}')
+ 
+ 
+-def class3d(data, model, device, strides, batch_size, debug=False):
+-    # Load and prepare volumes --------
+-    t = time.time()
+-    recons_unfil, recons = get_reconstructions(data)
+-    del recons_unfil
++@torch.no_grad()
++def class3d(data, model, device, strides, batch_size, debug=False, precision="fp32"):
++    device = torch.device(device)
++    model_block_size = int(model.block_size)
++    model_voxel_size = float(model.voxel_size)
+ 
++    # Load and prepare volumes (skip unused recons_unfil!) --------
++    t = time.time()
++    fft_dev = device if (device.type == "cuda" and int(data["original_size"]) <= 512) else torch.device("cpu")
++    _, recons = get_reconstructions(
++        data, device=fft_dev, need_unfil=False, need_reg=True, return_torch=True
++    )
+     logger.info(f"Resample time {round(time.time() - t, 2)} s")
+ 
+     # Run model -----------------------
+-    model_block_size = int(model.block_size)
+-    model_voxel_size = float(model.voxel_size)
+-
+-    recons_df = fft(recons)
+-    recons_df_nv, _ = normalize_voxel_size_fourier(recons_df, data["pixel_size"], model_voxel_size)
+-    recons_df_nv *= (recons_df_nv.shape[0] / recons_df.shape[0])**3
+-    denoise_input = ifft(recons_df_nv)
++    recons_df = fft_torch(recons)
++    del recons
++    recons_df_nv, _ = normalize_voxel_size_fourier_torch(
++        recons_df, data["pixel_size"], model_voxel_size
++    )
++    recons_df_nv *= (recons_df_nv.shape[0] / recons_df.shape[0]) ** 3
++    denoise_input = ifft_torch(recons_df_nv)
++    del recons_df_nv
+ 
+     t = time.time()
+     mask_edge_width = int(10. / model_voxel_size)
+     radius = data["particle_diameter"] / (2 * model_voxel_size) + mask_edge_width / 2.
+     radius = min(radius, (denoise_input.shape[0] - mask_edge_width) / 2. + 1)
+-    radial_mask = get_radial_mask(denoise_input.shape[0], radius, edge_width=mask_edge_width).to(device)
++    radial_mask = get_radial_mask(denoise_input.shape[0], radius, edge_width=mask_edge_width, device=device)
+ 
++    denoise_input_dev = denoise_input.to(device) if denoise_input.device != device else denoise_input
+     denoised_nv, _ = apply_model(
+         model,
+-        torch.from_numpy(denoise_input).to(device),
++        denoise_input_dev,
+         input_mask=radial_mask,
+         device=device,
+         strides=strides,
+         block_size=model_block_size,
+-        batch_size=batch_size
++        batch_size=batch_size,
++        return_mask=False,
++        precision=precision,
+     )
+     logger.info(f"Running model time {round(time.time() - t, 2)} s")
+ 
+-    denoised_nv = (denoised_nv * radial_mask).cpu().numpy()
++    denoised_nv = denoised_nv * radial_mask
++    del radial_mask
+ 
+     # Apply maximum resolution ---------------------
+-    denoised_df_nv = fft(denoised_nv)
+-    denoised_df = rescale_fourier(denoised_df_nv, data["original_size"])
+-    denoised_df *= (denoised_df.shape[0] / denoised_df_nv.shape[0])**3
+-
+-    crossover_grid = get_crossover_grid(denoised_df_nv.shape[-1] - 2, data, filter_edge_width=3)
++    denoised_nv_fft = denoised_nv.to(fft_dev) if denoised_nv.device != fft_dev else denoised_nv
++    denoised_df_nv = fft_torch(denoised_nv_fft)
++    denoised_df_nv_last = denoised_df_nv.shape[-1]
++    denoised_df = rescale_fourier_torch(denoised_df_nv, data["original_size"])
++    denoised_df *= (denoised_df.shape[0] / denoised_df_nv.shape[0]) ** 3
++    del denoised_df_nv
++
++    crossover_grid = get_crossover_grid_torch(
++        denoised_df_nv_last - 2, data, filter_edge_width=3, device=fft_dev
++    )
+ 
+     # Apply crossover in Fourier space
+-    out_df = denoised_df * crossover_grid + recons_df * (1 - crossover_grid)
+-    out = ifft(out_df)
++    out_df = denoised_df * crossover_grid + recons_df * (1.0 - crossover_grid)
++    del denoised_df, recons_df, crossover_grid
++    out = ifft_torch(out_df)
++    del out_df
+ 
+     if debug:
+         save_mrc(
+             denoise_input,
+             data["output_path"][:-4] + "_debug_denoise_input.mrc",
+-            model_voxel_size
++            model_voxel_size,
+         )
+         save_mrc(
+             denoised_nv,
+             data["output_path"][:-4] + "_debug_denoise_nv.mrc",
+-            model_voxel_size
++            model_voxel_size,
+         )
+ 
+     # Save volume ---------------------
+     output_path = data["output_path"]
+-    save_mrc(out, output_path, data["pixel_size"], np.array([0, 0, 0]))
++    _write_result_volume(out, data, output_path)
+     logger.info(f'Ouput to file {output_path}')
+ 
+ 
+-def main():
+-    # warnings.filterwarnings("error")
++def run_blush_job(
++    data,
++    model,
++    device,
++    strides=20,
++    batch_size=16,
++    debug=False,
++    skip_spectral_trailing=False,
++    precision="fp32",
++    cwd=None,
++):
++    """Unified job runner shared by CLI and persistent daemon."""
++    if data['mode'] == "classification":
++        class3d(
++            data=data,
++            model=model,
++            device=device,
++            strides=strides,
++            batch_size=batch_size,
++            debug=debug,
++            precision=precision,
++        )
++    elif data['mode'] == "refine" or data['mode'] == "refine_final":
++        refine3d(
++            data=data,
++            model=model,
++            device=device,
++            strides=strides,
++            batch_size=batch_size,
++            debug=debug,
++            skip_spectral_trailing=skip_spectral_trailing,
++            precision=precision,
++            cwd=cwd,
++        )
++    else:
++        raise NotImplementedError(f"Mode not supported: {data['mode']}")
+ 
+-    # Arguments -----------------------
+-    parser = argparse.ArgumentParser("Main command line for running Blush in RELION.")
++
++class _NonExitingArgParser(argparse.ArgumentParser):
++    """ArgumentParser variant for daemon workers that raises ValueError instead of calling sys.exit()."""
++
++    def error(self, message):
++        raise ValueError(f"Invalid Blush arguments: {message}")
++
++    def exit(self, status=0, message=None):
++        raise ValueError(message.strip() if message else f"Argument parser exited with status {status}")
++
++
++def build_arg_parser(non_exiting=False):
++    default_bs = int((os.environ.get("RELION_BLUSH_BATCH_SIZE") or "16").strip())
++    default_prec = (os.environ.get("RELION_BLUSH_PRECISION") or "fp32").strip().lower()
++    default_compile = (os.environ.get("RELION_BLUSH_COMPILE") or "0").strip().lower() in ("1", "true", "yes")
++
++    parser_cls = _NonExitingArgParser if non_exiting else argparse.ArgumentParser
++    parser = parser_cls("Main command line for running Blush in RELION.")
+     parser.add_argument('star_file', nargs='?', default=None)
+     parser.add_argument('-m', '--model_name', type=str, default="v1.0", help="Model name to use")
+     parser.add_argument('-s', '--strides', type=int, default=20, help="Strides for running the denoiser")
+-    parser.add_argument('-b', '--batch_size', type=int, default=1, help="Batch size for running denoiser")
+-    parser.add_argument('-g', '--gpu', nargs='?', const='-1', default=None, 
++    parser.add_argument('-b', '--batch_size', type=int, default=default_bs, help="Batch size for running denoiser")
++    parser.add_argument('-g', '--gpu', nargs='?', const='', default=None,
+                         help="GPU id to use. If not specified, all available GPUs will be used.")
+     parser.add_argument('--device_timeout', type=int, default=1200, help="Time to wait for GPUs to free up.")
+     parser.add_argument('--debug', action="store_true", help="Debug mode (slower)")
+     parser.add_argument('--skip-spectral-trailing', action="store_true", help="Use no spectral trailing (unsafe).")
++    parser.add_argument(
++        '--precision',
++        type=str,
++        choices=["fp32", "fp32_strict", "fp16", "bf16"],
++        default=default_prec,
++        help="Denoiser inference precision (default: fp32; fp32_strict disables TF32; fp16/bf16 opt-in AMP).",
++    )
++    parser.add_argument(
++        '--compile',
++        action="store_true",
++        default=default_compile,
++        help="Enable torch.compile on the denoiser model (opt-in).",
++    )
++    return parser
++
++
++def main():
++    # Arguments -----------------------
++    parser = build_arg_parser()
+     args = parser.parse_args()
+ 
+     # Load data -------------------------
+@@ -265,7 +432,7 @@ def main():
+             enqueue=True,
+             rotation="500 MB",
+             diagnose=True,
+-            backtrace=True
++            backtrace=True,
+         )
+ 
+     if do_log:
+@@ -277,7 +444,7 @@ def main():
+     model, model_path = install_and_load_model(
+         name=args.model_name,
+         device="cpu",
+-        verbose=data is None
++        verbose=data is None,
+     )
+ 
+     if do_log:
+@@ -297,20 +464,8 @@ def main():
+             print("No job target was specified for Blush regularization... exiting!")
+         exit(0)
+ 
+-    if data['mode'] == "classification":
+-        time.sleep(data["volume_id"] * 0.2)
+-    elif data['mode'] == "refine" and data['mode'] == "refine_final":
+-        sleep_time = data["volume_id"]
+-        if data["this_half_index"] is not None:
+-            sleep_time += (data["this_half_index"] - 1) * 20
+-        time.sleep(sleep_time * 0.1)
+-
+-    torch.no_grad()
+-
+     # Device assignment --------------
+-        
+-    # If device_str is -1, find all available devices and create a comma-separated string
+-    if args.gpu == "-1" or args.gpu == "":
++    if args.gpu is None or args.gpu == "":
+         device_str = None
+         if torch.cuda.is_available():
+             device_count = torch.cuda.device_count()
+@@ -329,28 +484,28 @@ def main():
+     device = device_lock.get_device()
+     logger.info(f"Selected device: {device}")
+     device = torch.device(device)
+-    model = model.to(device)
++    if device.type == "cuda":
++        torch.cuda.set_device(device)
+ 
+-    if data['mode'] == "classification":
+-        class3d(
+-            data=data,
+-            model=model,
+-            device=device,
+-            strides=args.strides,
+-            batch_size=args.batch_size,
+-            debug=args.debug
+-        )
+-    elif data['mode'] == "refine" or data['mode'] == "refine_final":
+-        refine3d(
++    model = prepare_model_for_inference(
++        model,
++        device=device,
++        precision=args.precision,
++        do_compile=args.compile,
++        logger_fn=logger.warning if do_log else None,
++    )
++
++    with torch.no_grad():
++        run_blush_job(
+             data=data,
+             model=model,
+             device=device,
+             strides=args.strides,
+             batch_size=args.batch_size,
+             debug=args.debug,
+-            skip_spectral_trailing=args.skip_spectral_trailing)
+-    else:
+-        raise NotImplementedError(f"Mode not supported: {data['mode']}")
++            skip_spectral_trailing=args.skip_spectral_trailing,
++            precision=args.precision,
++        )
+ 
+     print("success")
+ 
+diff --git a/relion_blush/util.py b/relion_blush/util.py
+index 3e6224e..e8d73c6 100755
+--- a/relion_blush/util.py
++++ b/relion_blush/util.py
+@@ -6,12 +6,33 @@ import time
+ import types
+ 
+ import torch
++import torch.nn as nn
++import torch.nn.functional as F
+ import numpy as np
+ import mrcfile as mrc
+ from collections import OrderedDict
+ from filelock import Timeout, FileLock
+ 
+ 
++_WEIGHT_BLOCK_CACHE = {}
++
++
++def _parse_torch_version():
++    m = re.match(r"(\d+)\.(\d+)", torch.__version__)
++    if m:
++        return (int(m.group(1)), int(m.group(2)))
++    return (0, 0)
++
++
++_TORCH_VERSION = _parse_torch_version()
++
++
++def _is_oom_error(exc):
++    if hasattr(torch.cuda, "OutOfMemoryError") and isinstance(exc, torch.cuda.OutOfMemoryError):
++        return True
++    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
++
++
+ class ScanningBlockIterator:
+     def __init__(self, shape, block_size, strides):
+         self.z_range = self.get_range(shape[0], block_size, strides)
+@@ -26,7 +47,7 @@ class ScanningBlockIterator:
+     @staticmethod
+     def get_range(span, block_size, strides):
+         r = list(np.arange(0, span - block_size, strides))
+-        if r[-1] < span - block_size:
++        if len(r) == 0 or r[-1] < span - block_size:
+             r += [span - block_size]
+         return r
+ 
+@@ -57,31 +78,49 @@ class ScanningBlockIterator:
+ 
+ def get_fourier_shells(shape):
+     (z, y, x) = shape
+-    Z, Y, X = np.meshgrid(np.linspace(-z // 2, z // 2 - 1, z),
+-                          np.linspace(-y // 2, y // 2 - 1, y),
+-                          np.linspace(0, x - 1, x), indexing="ij")
+-    R = np.sqrt(X ** 2 + Y ** 2 + Z ** 2)
+-    R = np.fft.ifftshift(R, axes=(0, 1))
++    z_ax = np.fft.ifftshift(np.linspace(-z // 2, z // 2 - 1, z))
++    y_ax = np.fft.ifftshift(np.linspace(-y // 2, y // 2 - 1, y))
++    x_ax = np.linspace(0, x - 1, x)
++    R = np.sqrt(
++        (z_ax * z_ax)[:, None, None] +
++        (y_ax * y_ax)[None, :, None] +
++        (x_ax * x_ax)[None, None, :]
++    )
+     return R
+ 
+ 
++def get_fourier_shells_torch(shape, device="cpu", dtype=torch.float32):
++    (z, y, x) = shape
++    z_ax = torch.fft.ifftshift(torch.linspace(-z // 2, z // 2 - 1, z, device=device, dtype=dtype))
++    y_ax = torch.fft.ifftshift(torch.linspace(-y // 2, y // 2 - 1, y, device=device, dtype=dtype))
++    x_ax = torch.linspace(0, x - 1, x, device=device, dtype=dtype)
++    r2 = (
++        z_ax.square()[:, None, None] +
++        y_ax.square()[None, :, None] +
++        x_ax.square()[None, None, :]
++    )
++    return torch.sqrt(r2)
++
++
+ def get_local_std_torch(grid, size):
+-    grid = torch.unsqueeze(grid, 1).clone()
+-    grid2 = torch.square(grid)
++    # Separable 1D Gaussian blur along exact axis order X -> Y -> Z (matches 3x permute(0,1,4,2,3))
++    g = grid.unsqueeze(1)
++    pair = torch.cat([g, g.square()], dim=0)
++
++    ls = torch.linspace(-1.5, 1.5, 2 * size + 1, device=grid.device, dtype=grid.dtype)
++    kernel = torch.exp(-ls.square())
++    kernel = kernel / kernel.sum()
+ 
+-    ls = torch.linspace(-1.5, 1.5, 2 * size + 1)
+-    kernel = torch.exp(-torch.square(ls)).to(grid.device)
+-    kernel /= torch.sum(kernel)
++    pair = F.conv3d(pair, kernel.view(1, 1, 1, 1, -1), padding=(0, 0, size))
++    pair = F.conv3d(pair, kernel.view(1, 1, 1, -1, 1), padding=(0, size, 0))
++    pair = F.conv3d(pair, kernel.view(1, 1, -1, 1, 1), padding=(size, 0, 0))
+ 
+-    kernel = kernel[None, None, :, None, None]
+-    for i in range(3):
+-        grid = grid.permute(0, 1, 4, 2, 3)
+-        grid = torch.nn.functional.conv3d(grid, kernel, padding='same')
+-        grid2 = grid2.permute(0, 1, 4, 2, 3)
+-        grid2 = torch.nn.functional.conv3d(grid2, kernel, padding='same')
+-    std = torch.sqrt(torch.clip(grid2 - grid ** 2, min=0))
++    b = grid.shape[0]
++    mean_g = pair[:b]
++    mean_g2 = pair[b:]
++    std = torch.sqrt(torch.clamp(mean_g2 - mean_g.square(), min=0.0))
+ 
+-    return torch.squeeze(std, 1)
++    return std.squeeze(1)
+ 
+ 
+ def get_std_layer(grid):
+@@ -92,64 +131,184 @@ def get_std_layer(grid):
+ 
+ def make_weight_box(size, margin=3):
+     margin = margin - 1 if margin > 0 else 1
+-    s = size - margin*2
++    s = size - margin * 2
+ 
+-    z, y, x = np.meshgrid(np.linspace(-s // 2, s // 2, s),
+-                          np.linspace(-s // 2, s // 2, s),
+-                          np.linspace(-s // 2, s // 2, s),
+-                          indexing="ij")
+-    r = np.max([np.abs(x), np.abs(y), np.abs(z)], axis=0)
+-    r = np.cos(r/np.max(r) * np.pi/2)
++    ax = np.abs(np.linspace(-s // 2, s // 2, s))
++    r = np.maximum(np.maximum(ax[:, None, None], ax[None, :, None]), ax[None, None, :])
++    r = np.cos(r / np.max(r) * np.pi / 2)
+ 
+-    w = np.zeros((size, size, size))
++    w = np.zeros((size, size, size), dtype=np.float32)
+     m = margin
+-    w[m:size-m, m:size-m, m:size-m] = r
++    w[m:size - m, m:size - m, m:size - m] = r
+ 
+     w = np.clip(w, 1e-6, None)
++    return w
+ 
+-    # import matplotlib.pyplot as plt
+-    # plt.imshow(w[48])
+-    # plt.show()
+ 
+-    return w
++def get_weight_block_torch(size, margin, device):
++    key = (int(size), int(margin), str(device))
++    wb = _WEIGHT_BLOCK_CACHE.get(key)
++    if wb is None:
++        wb = torch.from_numpy(make_weight_box(size, margin)).to(device=device, dtype=torch.float32)
++        _WEIGHT_BLOCK_CACHE[key] = wb
++    return wb
+ 
+ 
+ def get_radial_mask(box_size, radius, edge_width=0, device="cpu"):
+     bz2 = box_size / 2.
+-    ls = torch.linspace(-bz2, bz2, box_size).to(device)
+-    r = torch.stack(torch.meshgrid(ls, ls, ls, indexing="ij"), -1)
+-    r = torch.sqrt(torch.sum(torch.square(r), -1))
++    ls2 = torch.square(torch.linspace(-bz2, bz2, box_size, device=device, dtype=torch.float32))
++    r = torch.sqrt(ls2[:, None, None] + ls2[None, :, None] + ls2[None, None, :])
+     scale = torch.ones_like(r)
+ 
+     if edge_width > 0:
+-        edge_low  = radius - edge_width // 2
++        edge_low = radius - edge_width // 2
+         edge_high = radius + edge_width // 2
+         scale[r > edge_high] = 0
+ 
+-        scale[(r >= edge_low) & (r <= edge_high)] = 0.5 + 0.5 * torch.cos(
+-            np.pi * (r[(r >= edge_low) & (r <= edge_high)] - edge_low) / edge_width)
++        band = (r >= edge_low) & (r <= edge_high)
++        scale[band] = 0.5 + 0.5 * torch.cos(
++            np.pi * (r[band] - edge_low) / edge_width)
+     else:
+         scale[r > radius] = 0
+ 
+     return scale
+ 
+ 
++def configure_torch_precision(precision="fp32"):
++    """Configure TF32 / cuDNN settings without altering default upstream FP32 semantics."""
++    if torch.cuda.is_available():
++        # Match PyTorch 2.0.1 upstream defaults: cudnn TF32 follows precision, matmul TF32 stays False for fp32/fp32_strict
++        allow_cudnn_tf32 = (precision != "fp32_strict")
++        torch.backends.cudnn.allow_tf32 = allow_cudnn_tf32
++        torch.backends.cuda.matmul.allow_tf32 = False
++        torch.backends.cudnn.benchmark = True
++
++
++def prepare_model_for_inference(model, device, precision="fp32", do_compile=False, logger_fn=None):
++    """Move model to device and apply safe precision / compile wrappers for the installed PyTorch/cuDNN."""
++    configure_torch_precision(precision)
++    device = torch.device(device)
++    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
++        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
++    model = model.to(device)
++    model.eval()
++
++    # Only use channels_last_3d on cuDNN >= 9 (cuDNN 8.5 on torch 2.0.1 can fall back to slow paths)
++    if device.type == "cuda":
++        cudnn_ver = torch.backends.cudnn.version()
++        if cudnn_ver is not None and cudnn_ver >= 9000:
++            try:
++                model = model.to(memory_format=torch.channels_last_3d)
++            except Exception:
++                pass
++
++    # On PyTorch < 2.2, nn.Upsample(mode='trilinear') lacks bf16 CUDA kernel; run Upsample in fp32
++    if precision == "bf16" and device.type == "cuda" and _TORCH_VERSION < (2, 2):
++        for mod in model.modules():
++            if isinstance(mod, nn.Upsample) and not getattr(mod, "_blush_bf16_patched", False):
++                orig_forward = mod.forward
++
++                def _fp32_upsample_forward(x, _orig=orig_forward):
++                    if x.dtype == torch.bfloat16:
++                        with torch.cuda.amp.autocast(enabled=False):
++                            return _orig(x.float()).to(torch.bfloat16)
++                    return _orig(x)
++
++                mod.forward = _fp32_upsample_forward
++                mod._blush_bf16_patched = True
++
++    if do_compile and device.type == "cuda" and hasattr(torch, "compile"):
++        try:
++            # Preserve custom attributes attached to model checkpoint and eager fallback handle
++            voxel_size = getattr(model, "voxel_size", None)
++            block_size = getattr(model, "block_size", None)
++            no_mask = getattr(model, "no_mask", None)
++            eager_model = model
++            compiled = torch.compile(model)
++            if voxel_size is not None:
++                compiled.voxel_size = voxel_size
++            if block_size is not None:
++                compiled.block_size = block_size
++            if no_mask is not None:
++                compiled.no_mask = no_mask
++            compiled._blush_eager_model = eager_model
++            compiled._blush_is_compiled = True
++            model = compiled
++        except Exception as e:
++            if logger_fn is not None:
++                logger_fn(f"torch.compile unavailable or failed ({e}); continuing in eager mode.")
++
++    return model
++
++
++def _select_valid_block_coords(input_mask, shape, block_size, strides, threshold=0.3):
++    """Vectorized GPU mask-mean filter via 3D integral volume (1 GPU->CPU sync instead of O(N_blocks))."""
++    it = ScanningBlockIterator(shape, block_size, strides)
++    zr = it.z_range
++    yr = it.y_range
++    xr = it.x_range
++    if len(zr) == 0 or len(yr) == 0 or len(xr) == 0:
++        return []
++
++    device = input_mask.device
++    # 3D prefix sum in float64 -> exact box sum for any (z, y, x) via 8 gathers
++    padded = F.pad(input_mask.to(torch.float64), (1, 0, 1, 0, 1, 0))
++    sat = padded.cumsum(0).cumsum(1).cumsum(2)
++
++    z0 = torch.tensor(zr, dtype=torch.long, device=device)
++    y0 = torch.tensor(yr, dtype=torch.long, device=device)
++    x0 = torch.tensor(xr, dtype=torch.long, device=device)
++    z1 = z0 + block_size
++    y1 = y0 + block_size
++    x1 = x0 + block_size
++
++    gz0, gy0, gx0 = torch.meshgrid(z0, y0, x0, indexing="ij")
++    gz1, gy1, gx1 = torch.meshgrid(z1, y1, x1, indexing="ij")
++
++    sums = (
++        sat[gz1, gy1, gx1]
++        - sat[gz0, gy1, gx1]
++        - sat[gz1, gy0, gx1]
++        - sat[gz1, gy1, gx0]
++        + sat[gz0, gy0, gx1]
++        + sat[gz0, gy1, gx0]
++        + sat[gz1, gy0, gx0]
++        - sat[gz0, gy0, gx0]
++    )
++    means = sums / float(block_size ** 3)
++    keep = (means >= threshold).reshape(-1).cpu().numpy()
++
++    valid_coords = []
++    idx = 0
++    for z in zr:
++        for y in yr:
++            for x in xr:
++                if keep[idx]:
++                    valid_coords.append((int(z), int(y), int(x)))
++                idx += 1
++    return valid_coords
++
++
+ @torch.no_grad()
+-def apply_model(model, volume, device, input_mask=None, strides=48, block_size=128, batch_size=2):
++def apply_model(
++    model,
++    volume,
++    device,
++    input_mask=None,
++    strides=48,
++    block_size=128,
++    batch_size=16,
++    return_mask=False,
++    precision="fp32",
++):
++    device = torch.device(device)
+     B = volume.shape
+-
+     in_channels = 2
+ 
+-    blocks = torch.zeros(
+-        [batch_size, in_channels] + [block_size] * 3,
+-        dtype=torch.float32
+-    ).to(device)
+-    coords = np.zeros((batch_size, 3), dtype=int)
+-
+     original_shape = np.array(B)
+     pad_offset = None
+ 
+-    # Make sure window box fit in volume
++    # Make sure window box fits in volume
+     if np.any(original_shape <= block_size):
+         shape_ = np.clip(original_shape, block_size + strides, None)
+ 
+@@ -162,25 +321,32 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+             so[2] - si[2]
+         ])
+ 
+-        v = torch.zeros(list(shape_)).to(device)
+-        v[pad_offset[0]: so[0] + si[0], pad_offset[1]: so[1] + si[1], pad_offset[2]: so[2] + si[2]] = volume
++        v = torch.zeros(list(shape_), dtype=volume.dtype, device=device)
++        v[
++            pad_offset[0]: pad_offset[0] + original_shape[0],
++            pad_offset[1]: pad_offset[1] + original_shape[1],
++            pad_offset[2]: pad_offset[2] + original_shape[2],
++        ] = volume
+         volume = v
+ 
+         if input_mask is not None:
+-            v = torch.zeros(list(shape_)).to(device)
+-            v[pad_offset[0]: so[0] + si[0], pad_offset[1]: so[1] + si[1], pad_offset[2]: so[2] + si[2]] = input_mask
+-            input_mask = v
++            m = torch.zeros(list(shape_), dtype=input_mask.dtype, device=device)
++            m[
++                pad_offset[0]: pad_offset[0] + original_shape[0],
++                pad_offset[1]: pad_offset[1] + original_shape[1],
++                pad_offset[2]: pad_offset[2] + original_shape[2],
++            ] = input_mask
++            input_mask = m
+ 
+         B = list(shape_)
+ 
+-    weight_block = torch.Tensor(make_weight_box(block_size, 10)).to(device)
+-    infer_grid = torch.zeros_like(volume).to(device)
+-    mask_grid = torch.zeros_like(volume).to(device)
+-
+-    count_grid = torch.zeros(B, dtype=torch.float32).to(device)
++    weight_block = get_weight_block_torch(block_size, 10, device)
++    infer_grid = torch.zeros_like(volume, dtype=torch.float32, device=device)
++    mask_grid = torch.zeros_like(volume, dtype=torch.float32, device=device) if return_mask else None
++    count_grid = torch.zeros(B, dtype=torch.float32, device=device)
+ 
+     if input_mask is None:
+-        input_mask = get_radial_mask(volume.shape[-1], volume.shape[-1] / 2 + 1, volume.device)
++        input_mask = get_radial_mask(volume.shape[-1], volume.shape[-1] / 2 + 1, device=volume.device)
+ 
+     in_std = get_std_layer(volume)
+ 
+@@ -188,66 +354,106 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+     std = torch.std(volume)
+     volume = (volume - mean) / (std + 1e-8)
+ 
+-    volume *= input_mask
+-    in_std *= input_mask
+-
+-    input = torch.cat([volume.unsqueeze(0), in_std.unsqueeze(0)], 0)
+-
+-    bi = 0
+-    for (z, y, x), last_block in ScanningBlockIterator(B, block_size, strides):
+-        mask_ = input_mask[z:z + block_size, y:y + block_size, x:x + block_size]
+-        if torch.mean(mask_) < 0.3:
+-            continue
+-
+-        blocks[bi, ...] = input[:, z:z + block_size, y:y + block_size, x:x + block_size]
+-        coords[bi, ...] = np.array([z, y, x])
+-        bi += 1
+-
+-        if bi == batch_size or last_block:
+-            map, mask = model(blocks[:bi, 0], blocks[:bi, 1])
+-            mask = torch.sigmoid(mask)
+-
+-            for i in range(bi):
+-                infer_grid[
+-                coords[i, 0]:coords[i, 0] + block_size,
+-                coords[i, 1]:coords[i, 1] + block_size,
+-                coords[i, 2]:coords[i, 2] + block_size
+-                ] += map[i] * weight_block
+-                mask_grid[
+-                coords[i, 0]:coords[i, 0] + block_size,
+-                coords[i, 1]:coords[i, 1] + block_size,
+-                coords[i, 2]:coords[i, 2] + block_size
+-                ] += mask[i] * weight_block
+-                count_grid[
+-                    coords[i, 0]:coords[i, 0] + block_size,
+-                    coords[i, 1]:coords[i, 1] + block_size,
+-                    coords[i, 2]:coords[i, 2] + block_size
+-                ] += weight_block
+-            bi = 0
+-
+-    infer_grid[count_grid > 0] /= count_grid[count_grid > 0]
+-    mask_grid[count_grid > 0] /= count_grid[count_grid > 0]
++    volume = volume * input_mask
++    in_std = in_std * input_mask
++
++    model_input = torch.stack([volume, in_std], dim=0)
++
++    # Pre-filter all valid blocks on GPU (1 sync total; also fixes upstream tail-batch drop bug!)
++    valid_coords = _select_valid_block_coords(input_mask, B, block_size, strides, threshold=0.3)
++
++    use_amp = (device.type == "cuda") and (precision in ("fp16", "bf16"))
++    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
++        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
++    amp_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
++
++    cur_batch_size = max(1, min(int(batch_size), max(1, len(valid_coords))))
++    active_model = model
++    blocks = None
++    allocated_bs = 0
++
++    idx = 0
++    n_valid = len(valid_coords)
++    while idx < n_valid:
++        end = min(idx + cur_batch_size, n_valid)
++        bi = end - idx
++        batch_coords = valid_coords[idx:end]
++
++        try:
++            if blocks is None or allocated_bs < cur_batch_size:
++                blocks = torch.empty(
++                    [cur_batch_size, in_channels, block_size, block_size, block_size],
++                    dtype=torch.float32,
++                    device=device,
++                )
++                allocated_bs = cur_batch_size
++
++            for i, (z, y, x) in enumerate(batch_coords):
++                blocks[i] = model_input[:, z:z + block_size, y:y + block_size, x:x + block_size]
++
++            # Under torch.compile, pad tail batch to cur_batch_size so Inductor compiles only 1 static shape
++            # (BlushModel uses InstanceNorm3d, so batch elements are strictly independent)
++            is_compiled = getattr(active_model, "_blush_is_compiled", False)
++            run_bs = cur_batch_size if (is_compiled and bi < cur_batch_size) else bi
++            if run_bs > bi:
++                blocks[bi:run_bs].copy_(blocks[bi - 1:bi].expand(run_bs - bi, -1, -1, -1, -1))
++
++            # Keep input blocks FP32; only wrap model forward in autocast when fp16/bf16 requested
++            if use_amp:
++                with torch.cuda.amp.autocast(enabled=True, dtype=amp_dtype):
++                    out_map, out_mask = active_model(blocks[:run_bs, 0], blocks[:run_bs, 1])
++            else:
++                out_map, out_mask = active_model(blocks[:run_bs, 0], blocks[:run_bs, 1])
++
++            out_map = out_map[:bi].float()
++            if return_mask and out_mask is not None:
++                out_mask = torch.sigmoid(out_mask[:bi].float())
++
++            for i, (z, y, x) in enumerate(batch_coords):
++                infer_grid[z:z + block_size, y:y + block_size, x:x + block_size] += out_map[i] * weight_block
++                if return_mask and out_mask is not None:
++                    mask_grid[z:z + block_size, y:y + block_size, x:x + block_size] += out_mask[i] * weight_block
++                count_grid[z:z + block_size, y:y + block_size, x:x + block_size] += weight_block
++
++            idx = end
++        except Exception as e:
++            if _is_oom_error(e) and cur_batch_size > 1:
++                blocks = None
++                allocated_bs = 0
++                if device.type == "cuda":
++                    with torch.cuda.device(device):
++                        torch.cuda.empty_cache()
++                cur_batch_size = max(1, cur_batch_size // 2)
++                continue
++            if getattr(active_model, "_blush_is_compiled", False) and hasattr(active_model, "_blush_eager_model"):
++                # Lazy torch.compile failed on first forward -> fall back cleanly to eager model
++                active_model = active_model._blush_eager_model
++                continue
++            raise
++
++    pos_mask = count_grid > 0
++    infer_grid[pos_mask] /= count_grid[pos_mask]
+     infer_grid[count_grid < 1e-1] = 0
+-    mask_grid[count_grid < 1e-1] = 0
+-
+     infer_grid *= input_mask
+-    mask_grid *= input_mask
+-
+     infer_grid = infer_grid * (std + 1e-8) + mean
+ 
++    if return_mask:
++        mask_grid[pos_mask] /= count_grid[pos_mask]
++        mask_grid[count_grid < 1e-1] = 0
++        mask_grid *= input_mask
++
+     if pad_offset is not None:
+-        si = original_shape // 2
+-        so = np.array(infer_grid.shape) // 2
+         infer_grid = infer_grid[
+-             pad_offset[0]: so[0] + si[0],
+-             pad_offset[1]: so[1] + si[1],
+-             pad_offset[2]: so[2] + si[2]
+-        ]
+-        mask_grid = mask_grid[
+-             pad_offset[0]: so[0] + si[0],
+-             pad_offset[1]: so[1] + si[1],
+-             pad_offset[2]: so[2] + si[2]
++            pad_offset[0]: pad_offset[0] + original_shape[0],
++            pad_offset[1]: pad_offset[1] + original_shape[1],
++            pad_offset[2]: pad_offset[2] + original_shape[2],
+         ]
++        if return_mask:
++            mask_grid = mask_grid[
++                pad_offset[0]: pad_offset[0] + original_shape[0],
++                pad_offset[1]: pad_offset[1] + original_shape[1],
++                pad_offset[2]: pad_offset[2] + original_shape[2],
++            ]
+ 
+     return infer_grid, mask_grid
+ 
+@@ -274,8 +480,8 @@ def res_from_fsc(fsc, res=None, threshold=0.5):
+     i = np.argmax(fsc < threshold)
+     if i > 0:
+         if res is None:
+-            return i-1
+-        return res[i-1]
++            return i - 1
++        return res[i - 1]
+     else:
+         if res is None:
+             return len(fsc) - 1
+@@ -295,10 +501,10 @@ def spectra_to_grid_torch(spectra, indices):
+ 
+ def grid_spectral_sum_torch(grid, indices):
+     if len(grid.shape) == len(indices.shape) and np.all(grid.shape == indices.shape):  # Has no batch dimension
+-        spectrum = torch.zeros(int(torch.max(indices)) + 1).to(grid.device)
++        spectrum = torch.zeros(int(torch.max(indices)) + 1, device=grid.device, dtype=grid.dtype)
+         spectrum.scatter_add_(0, indices.long().flatten(), grid.flatten())
+     elif len(grid.shape) == len(indices.shape) + 1 and np.all(grid.shape[1:] == indices.shape):  # Has batch dimension
+-        spectrum = torch.zeros([grid.shape[0], int(torch.max(indices)) + 1]).to(grid.device)
++        spectrum = torch.zeros([grid.shape[0], int(torch.max(indices)) + 1], device=grid.device, dtype=grid.dtype)
+         indices = indices.long().unsqueeze(0).expand([grid.shape[0]] + list(indices.shape))
+         spectrum.scatter_add_(1, indices.flatten(1), grid.flatten(1))
+     else:
+@@ -307,10 +513,14 @@ def grid_spectral_sum_torch(grid, indices):
+ 
+ 
+ def grid_spectral_average_torch(grid, indices):
+-    indices = indices.long()
+-    spectrum = grid_spectral_sum_torch(grid, indices)
+-    norm = grid_spectral_sum_torch(torch.ones_like(indices).float(), indices)
+-    return spectrum / norm[None, :]
++    indices_long = indices.long()
++    flat_idx = indices_long.flatten()
++    n_bins = int(torch.max(flat_idx).item()) + 1
++    spectrum = torch.zeros(n_bins, device=grid.device, dtype=torch.float32)
++    norm = torch.zeros(n_bins, device=grid.device, dtype=torch.float32)
++    spectrum.scatter_add_(0, flat_idx, grid.to(torch.float32).flatten())
++    norm.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.float32))
++    return (spectrum / norm)[None, :]
+ 
+ 
+ def rescaled_boxsize_from_voxelsize(box_size, input_voxel_size, target_voxel_size):
+@@ -338,18 +548,31 @@ def normalize_voxel_size_fourier(grid, in_voxel_sz, target_voxel_size=1., smooth
+     return density, out_voxel_sz
+ 
+ 
++def normalize_voxel_size_fourier_torch(grid, in_voxel_sz, target_voxel_size=1., smooth_lowpass_width=0):
++    (iz, iy, ix) = grid.shape
++
++    assert iz % 2 == 0
++    assert (ix - 1) * 2 == iy == iz
++    out_sz, out_voxel_sz = rescaled_boxsize_from_voxelsize(iz, in_voxel_sz, target_voxel_size)
++    density = rescale_fourier_torch(grid, out_sz, smooth_lowpass_width)
++
++    return density, out_voxel_sz
++
++
+ def get_lowpass_filter(
+     size,
+     ires_filter: int = None,
+     bfac: float = 0,
+     filter_edge_width: int = 3,
+     use_cosine_kernel: bool = True,
++    device="cpu",
+ ):
+-    ls = torch.linspace(-(size // 2), size // 2 - 1, size)
+-    lsx = torch.linspace(0, size // 2 + 1, size // 2 + 1)
+-    r = torch.stack(torch.meshgrid(ls, ls, lsx, indexing="ij"), 0)
+-    R = torch.sqrt(torch.sum(torch.square(r), 0))
+-    spectral_radius = torch.fft.ifftshift(R, dim=(0, 1))
++    ls = torch.linspace(-(size // 2), size // 2 - 1, size, device=device, dtype=torch.float32)
++    lsx = torch.linspace(0, size // 2 + 1, size // 2 + 1, device=device, dtype=torch.float32)
++    ls_s = torch.fft.ifftshift(ls)
++    spectral_radius = torch.sqrt(
++        ls_s.square()[:, None, None] + ls_s.square()[None, :, None] + lsx.square()[None, None, :]
++    )
+ 
+     res = spectral_radius / (size / 2. + 1.)
+     scale_spectrum = torch.zeros_like(res)
+@@ -357,16 +580,15 @@ def get_lowpass_filter(
+     if ires_filter is not None:
+         filter_edge_halfwidth = filter_edge_width // 2
+ 
+-        edge_low  = np.clip((ires_filter - filter_edge_halfwidth) / size, 0, size / 2. + 1)
+-        edge_high = np.clip((ires_filter + filter_edge_halfwidth) / size, 0, size / 2. + 1)
++        edge_low = float(np.clip((ires_filter - filter_edge_halfwidth) / size, 0, size / 2. + 1))
++        edge_high = float(np.clip((ires_filter + filter_edge_halfwidth) / size, 0, size / 2. + 1))
+         edge_width = edge_high - edge_low
+         scale_spectrum[res < edge_low] = 1
+ 
+         if use_cosine_kernel and edge_width > 0:
+-            scale_spectrum[(res >= edge_low) & (res <= edge_high)] = 0.5 + 0.5 * torch.cos(
+-                np.pi
+-                * (res[(res >= edge_low) & (res <= edge_high)] - edge_low)
+-                / edge_width
++            band = (res >= edge_low) & (res <= edge_high)
++            scale_spectrum[band] = 0.5 + 0.5 * torch.cos(
++                np.pi * (res[band] - edge_low) / edge_width
+             )
+     else:
+         scale_spectrum += 1.
+@@ -381,21 +603,21 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+     if out_sz % 2 != 0:
+         raise Exception("Bad output size")
+     if box.shape[0] != box.shape[1] or \
+-            box.shape[1] != (box.shape[2]-1)*2:
++            box.shape[1] != (box.shape[2] - 1) * 2:
+         raise Exception("Input must be cubic")
+ 
+     ibox = np.fft.ifftshift(box, axes=(0, 1))
+-    obox = np.zeros((out_sz, out_sz, out_sz//2+1), dtype=box.dtype)
++    obox = np.zeros((out_sz, out_sz, out_sz // 2 + 1), dtype=box.dtype)
+ 
+     si = np.array(ibox.shape) // 2
+     so = np.array(obox.shape) // 2
+ 
+     if so[0] < si[0]:
+         obox = ibox[
+-             si[0] - so[0]: si[0] + so[0],
+-             si[1] - so[1]: si[1] + so[1],
+-             :obox.shape[2]
+-             ]
++            si[0] - so[0]: si[0] + so[0],
++            si[1] - so[1]: si[1] + so[1],
++            :obox.shape[2]
++        ]
+     elif so[0] > si[0]:
+         obox[
+             so[0] - si[0]: so[0] + si[0],
+@@ -410,7 +632,7 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+     if smooth_lowpass_width > 0:
+         filter_grid = get_lowpass_filter(
+             size=obox.shape[0],
+-            ires_filter=obox.shape[-1] - smooth_lowpass_width/2,
++            ires_filter=obox.shape[-1] - smooth_lowpass_width / 2,
+             filter_edge_width=smooth_lowpass_width
+         ).numpy()
+         obox *= filter_grid
+@@ -418,9 +640,46 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+     return obox
+ 
+ 
++def rescale_fourier_torch(box, out_sz, smooth_lowpass_width=0):
++    if out_sz % 2 != 0:
++        raise Exception("Bad output size")
++    if box.shape[0] != box.shape[1] or box.shape[1] != (box.shape[2] - 1) * 2:
++        raise Exception("Input must be cubic")
++
++    ibox = torch.fft.ifftshift(box, dim=(0, 1))
++    si0 = ibox.shape[0] // 2
++    si1 = ibox.shape[1] // 2
++    so0 = out_sz // 2
++    so1 = out_sz // 2
++    out_x = out_sz // 2 + 1
++
++    if so0 < si0:
++        obox = ibox[si0 - so0: si0 + so0, si1 - so1: si1 + so1, :out_x]
++    elif so0 > si0:
++        obox = torch.zeros((out_sz, out_sz, out_x), dtype=box.dtype, device=box.device)
++        obox[so0 - si0: so0 + si0, so1 - si1: so1 + si1, :ibox.shape[2]] = ibox
++    else:
++        obox = ibox
++
++    obox = torch.fft.ifftshift(obox, dim=(0, 1))
++
++    if smooth_lowpass_width > 0:
++        filter_grid = get_lowpass_filter(
++            size=obox.shape[0],
++            ires_filter=obox.shape[-1] - smooth_lowpass_width / 2,
++            filter_edge_width=smooth_lowpass_width,
++            device=box.device,
++        )
++        obox = obox * filter_grid
++
++    return obox
++
++
+ def save_mrc(grid, filename, voxel_size=1, origin=0.):
+     if isinstance(origin, float) or isinstance(origin, int) or origin is None:
+         origin = [origin] * 3
++    if torch.is_tensor(grid):
++        grid = grid.detach().cpu().numpy()
+     (z, y, x) = grid.shape
+     o = mrc.new(filename, overwrite=True)
+     o.header['cella'].x = x * voxel_size
+@@ -429,37 +688,37 @@ def save_mrc(grid, filename, voxel_size=1, origin=0.):
+     o.header['origin'].x = origin[0]
+     o.header['origin'].y = origin[1]
+     o.header['origin'].z = origin[2]
+-    out_box = np.reshape(grid, (z, y, x))
+-    o.set_data(out_box.astype(np.float32))
++    out_box = np.ascontiguousarray(np.reshape(grid, (z, y, x)), dtype=np.float32)
++    o.set_data(out_box)
+     o.update_header_stats()
+     o.flush()
+     o.close()
+ 
+ 
+ def load_mrc(mrc_fn):
+-    mrc_file = mrc.open(mrc_fn, 'r')
+-    c = mrc_file.header['mapc']
+-    r = mrc_file.header['mapr']
+-    s = mrc_file.header['maps']
+-
+-    global_origin = mrc_file.header['origin']
+-    global_origin = np.array([global_origin.x, global_origin.y, global_origin.z])
+-    global_origin[0] += mrc_file.header['nxstart']
+-    global_origin[1] += mrc_file.header['nystart']
+-    global_origin[2] += mrc_file.header['nzstart']
+-
+-    global_origin *= mrc_file.voxel_size.x
+-
+-    if c == 1 and r == 2 and s == 3:
+-        grid = mrc_file.data
+-    elif c == 3 and r == 2 and s == 1:
+-        grid = np.moveaxis(mrc_file.data, [0, 1, 2], [2, 1, 0])
+-    elif c == 2 and r == 1 and s == 3:
+-        grid = np.moveaxis(mrc_file.data, [1, 2, 0], [2, 1, 0])
+-    else:
+-        raise RuntimeError("MRC file axis arrangement not supported!")
++    with mrc.open(mrc_fn, 'r') as mrc_file:
++        c = mrc_file.header['mapc']
++        r = mrc_file.header['mapr']
++        s = mrc_file.header['maps']
++
++        global_origin = mrc_file.header['origin']
++        global_origin = np.array([global_origin.x, global_origin.y, global_origin.z])
++        global_origin[0] += mrc_file.header['nxstart']
++        global_origin[1] += mrc_file.header['nystart']
++        global_origin[2] += mrc_file.header['nzstart']
++
++        global_origin *= mrc_file.voxel_size.x
++
++        if c == 1 and r == 2 and s == 3:
++            grid = np.array(mrc_file.data, copy=True)
++        elif c == 3 and r == 2 and s == 1:
++            grid = np.array(np.moveaxis(mrc_file.data, [0, 1, 2], [2, 1, 0]), copy=True)
++        elif c == 2 and r == 1 and s == 3:
++            grid = np.array(np.moveaxis(mrc_file.data, [1, 2, 0], [2, 1, 0]), copy=True)
++        else:
++            raise RuntimeError("MRC file axis arrangement not supported!")
+ 
+-    return grid, float(mrc_file.voxel_size.x), global_origin
++        return grid, float(mrc_file.voxel_size.x), global_origin
+ 
+ 
+ def load_star(filename):
+@@ -472,56 +731,58 @@ def load_star(filename):
+     DATA = 2  # Parsing data
+     mode = BASE
+ 
+-    for line in open(filename):
+-        line = line.strip()
+-
+-        # remove comments
+-        comment_pos = line.find('#')
+-        if comment_pos > 0:
+-            line = line[:comment_pos]
++    with open(filename) as fh:
++        for line in fh:
++            line = line.strip()
+ 
+-        if line == "":
+-            if mode == DATA:
+-                mode = BASE
+-            continue
++            # remove comments
++            comment_pos = line.find('#')
++            if comment_pos > 0:
++                line = line[:comment_pos]
+ 
+-        if line.startswith("data_"):
+-            mode = BASE
+-            data_name = line[5:]
+-            current_data = OrderedDict()
+-            datasets[data_name] = current_data
++            if line == "":
++                if mode == DATA:
++                    mode = BASE
++                continue
+ 
+-        elif line.startswith("loop_"):
+-            current_colnames = []
+-            mode = COLNAME
+-
+-        elif line.startswith("_"):
+-            if mode == DATA:
++            if line.startswith("data_"):
+                 mode = BASE
+-            token = line[1:].split()
+-            if mode == COLNAME:
+-                current_colnames.append(token[0])
+-                current_data[token[0]] = []
+-            else:
+-                current_data[token[0]] = token[1]
+-
+-        elif mode != BASE:
+-            mode = DATA
+-            token = line.split()
+-            if len(token) != len(current_colnames):
+-                raise RuntimeError(
+-                    f"Error in STAR file {filename}, number of elements in {token} "
+-                    f"does not match number of column names {current_colnames}"
+-                )
+-            for idx, e in enumerate(token):
+-                current_data[current_colnames[idx]].append(e)
++                data_name = line[5:]
++                current_data = OrderedDict()
++                datasets[data_name] = current_data
++
++            elif line.startswith("loop_"):
++                current_colnames = []
++                mode = COLNAME
++
++            elif line.startswith("_"):
++                if mode == DATA:
++                    mode = BASE
++                token = line[1:].split()
++                if mode == COLNAME:
++                    current_colnames.append(token[0])
++                    current_data[token[0]] = []
++                else:
++                    current_data[token[0]] = token[1]
++
++            elif mode != BASE:
++                mode = DATA
++                token = line.split()
++                if len(token) != len(current_colnames):
++                    raise RuntimeError(
++                        f"Error in STAR file {filename}, number of elements in {token} "
++                        f"does not match number of column names {current_colnames}"
++                    )
++                for idx, e in enumerate(token):
++                    current_data[current_colnames[idx]].append(e)
+ 
+     return datasets
+ 
+ 
+ def load_mrc_(path):
+-    with mrc.open(path) as m:
+-        return m.data.astype(np.float32).copy()
++    with mrc.mmap(path, mode='r', permissive=True) as m:
++        arr = np.asarray(m.data, dtype=np.float32)
++        return np.array(arr, dtype=np.float32, copy=True, order='C')
+ 
+ 
+ def load_input_data(star_file_path):
+@@ -537,46 +798,41 @@ def load_input_data(star_file_path):
+         if body_id:
+             d["volume_id"] = max(int(body_id.group(1)), 0)
+ 
+-    d["job_dir"] = os.path.dirname(os.path.realpath(star_file['external_reconstruct_general']['rlnExtReconsResult']))
+-    d["log_path"] = star_file['external_reconstruct_general']['rlnExtReconsResult'][:-4] + ".log"
++    gen = star_file['external_reconstruct_general']
++    d["job_dir"] = os.path.dirname(os.path.realpath(gen['rlnExtReconsResult']))
++    d["log_path"] = gen['rlnExtReconsResult'][:-4] + ".log"
+ 
+-    d["fudge"] = float(star_file['external_reconstruct_general']['rlnTau2FudgeFactor'])
++    d["fudge"] = float(gen['rlnTau2FudgeFactor'])
+ 
+-    d["real"] = load_mrc_(star_file['external_reconstruct_general']['rlnExtReconsDataReal'])
+-    d["imag"] = load_mrc_(star_file['external_reconstruct_general']['rlnExtReconsDataImag'])
+-    d["kernel"] = load_mrc_(star_file['external_reconstruct_general']['rlnExtReconsWeight'])
++    d["real"] = load_mrc_(gen['rlnExtReconsDataReal'])
++    d["imag"] = load_mrc_(gen['rlnExtReconsDataImag'])
++    d["kernel"] = load_mrc_(gen['rlnExtReconsWeight'])
+ 
+     d["shape"] = d["kernel"].shape
+-    d["original_size"] = int(star_file['external_reconstruct_general']['rlnOriginalImageSize'])
+-    d["padding"] = float(star_file['external_reconstruct_general']['rlnPaddingFactor'])
+-    d["current_size"] = int(star_file['external_reconstruct_general']['rlnCurrentImageSize'])
++    d["padded_dim"] = int(d["kernel"].shape[0])
++    d["compact_dim"] = int(d["kernel"].shape[0])
++    d["original_size"] = int(gen['rlnOriginalImageSize'])
++    d["padding"] = float(gen['rlnPaddingFactor'])
++    d["current_size"] = int(gen['rlnCurrentImageSize'])
+     d["max_r"] = d["current_size"] * d["padding"] / 2
+-    d["particle_diameter"] = float(star_file['external_reconstruct_general']['rlnParticleDiameter'])
+-    d["output_path"] = star_file['external_reconstruct_general']['rlnExtReconsResult']
+-    d["pixel_size"] = float(star_file['external_reconstruct_general']['rlnPixelSize'])
++    d["particle_diameter"] = float(gen['rlnParticleDiameter'])
++    d["output_path"] = gen['rlnExtReconsResult']
++    d["pixel_size"] = float(gen['rlnPixelSize'])
+ 
+-    d["spectral1d_index"] = np.array(star_file['external_reconstruct_tau2']['rlnSpectralIndex'], dtype=float)
+-    d["spectral3d_index"] = get_fourier_shells(d["kernel"].shape)
+-    d["spectral3d_mask"] = d["spectral3d_index"] < d["max_r"]
++    tau_tbl = star_file['external_reconstruct_tau2']
++    d["spectral1d_index"] = np.array(tau_tbl['rlnSpectralIndex'], dtype=np.float64)
+ 
+-    tau2_spectra = np.array(star_file['external_reconstruct_tau2']['rlnReferenceTau2'], dtype=float)
++    tau2_spectra = np.array(tau_tbl['rlnReferenceTau2'], dtype=np.float64)
+     if np.any(tau2_spectra != 0):
+         d["tau2_spectra"] = tau2_spectra
+-        idx = d["spectral1d_index"] * d["padding"]
+-        oversampling_correction = d["padding"] ** 3
+-        val = 1. / (d["tau2_spectra"] * d["fudge"] * oversampling_correction + 1e-20)
+-        d["reg_grid"] = np.interp(d["spectral3d_index"], idx, val)
+     else:
+-        d["reg_grid"] = None
++        d["tau2_spectra"] = None
++    # reg_grid and spectral3d_index are computed lazily in get_reconstructions (on GPU when available)
++    d["reg_grid"] = None
+ 
+-    fsc_spectra = np.array(star_file['external_reconstruct_tau2']['rlnGoldStandardFsc'], dtype=float)
++    fsc_spectra = np.array(tau_tbl['rlnGoldStandardFsc'], dtype=np.float64)
+     if np.any(fsc_spectra != 0):
+         d["fsc_spectra"] = fsc_spectra
+-        idx = d["spectral1d_index"] * d["padding"]
+-        val = np.clip(d["fsc_spectra"] * d["fudge"], 0, 1)
+-        d["fsc_grid"] = np.interp(d["spectral3d_index"], idx, val)
+-    else:
+-        d["fsc_grid"] = None
+ 
+     if "half1" in star_file_path:
+         d["doing_half_maps"] = True
+@@ -601,22 +857,85 @@ def load_input_data(star_file_path):
+     return d
+ 
+ 
++def load_shm_input_data(shm_meta):
++    """Load compact float32 Fourier arrays written by RELION directly in /dev/shm."""
++    compact_dim = int(shm_meta["compact_dim"])
++    padded_dim = int(shm_meta["padded_dim"])
++    shape = (compact_dim, compact_dim, compact_dim // 2 + 1)
++
++    d = {}
++    d["volume_id"] = int(shm_meta.get("volume_id", 1))
++    d["job_dir"] = os.path.dirname(os.path.realpath(shm_meta["output_path"]))
++    d["log_path"] = shm_meta["log_path"]
++    d["fudge"] = float(shm_meta["fudge"])
++
++    d["real"] = np.fromfile(shm_meta["real_path"], dtype=np.float32).reshape(shape)
++    d["imag"] = np.fromfile(shm_meta["imag_path"], dtype=np.float32).reshape(shape)
++    d["kernel"] = np.fromfile(shm_meta["weight_path"], dtype=np.float32).reshape(shape)
++    if shm_meta.get("unlink_inputs", False):
++        for _p in (shm_meta["real_path"], shm_meta["imag_path"], shm_meta["weight_path"]):
++            try:
++                os.unlink(_p)
++            except OSError:
++                pass
++
++    d["shape"] = shape
++    d["compact_dim"] = compact_dim
++    d["padded_dim"] = padded_dim
++    d["original_size"] = int(shm_meta["original_size"])
++    d["padding"] = float(shm_meta["padding"])
++    d["current_size"] = int(shm_meta["current_size"])
++    d["max_r"] = d["current_size"] * d["padding"] / 2
++    d["particle_diameter"] = float(shm_meta["particle_diameter"])
++    d["output_path"] = shm_meta["output_path"]
++    d["shm_out_path"] = shm_meta.get("out_path")
++    d["keep_files"] = bool(shm_meta.get("keep_files", False))
++    d["pixel_size"] = float(shm_meta["pixel_size"])
++
++    tau2_spectra = np.array(shm_meta["tau2_spectra"], dtype=np.float64)
++    d["spectral1d_index"] = np.arange(len(tau2_spectra), dtype=np.float64)
++    d["tau2_spectra"] = tau2_spectra if np.any(tau2_spectra != 0) else None
++    d["reg_grid"] = None
++
++    fsc_spectra = np.array(shm_meta["fsc_spectra"], dtype=np.float64)
++    if np.any(fsc_spectra != 0):
++        d["fsc_spectra"] = fsc_spectra
++
++    d["doing_half_maps"] = bool(shm_meta.get("doing_half_maps", False))
++    d["this_half_index"] = shm_meta.get("this_half_index")
++    d["other_half_index"] = shm_meta.get("other_half_index")
++    d["mode"] = shm_meta["mode"]
++    return d
++
++
+ def gridding_correct(grid, padding, original_size=None, trilinear_interpolation=True):
+     size = grid.shape[-1]
+     if original_size is None:
+         original_size = size
+ 
+-    ls = torch.linspace(-(size // 2), size // 2 - 1, size)
+-    c = torch.stack(torch.meshgrid(ls, ls, ls, indexing="ij"), 0)
+-    r = torch.sqrt(torch.sum(torch.square(c), 0)) / (original_size * padding)
+-    correction = torch.sinc(r)
++    if torch.is_tensor(grid):
++        return gridding_correct_torch(grid, padding, original_size, trilinear_interpolation)
+ 
++    ls = np.linspace(-(size // 2), size // 2 - 1, size, dtype=np.float32)
++    ls2 = ls * ls
++    r = np.sqrt(ls2[:, None, None] + ls2[None, :, None] + ls2[None, None, :]) / (original_size * padding)
++    correction = np.sinc(r)
+     if trilinear_interpolation:
+-        correction = torch.square(correction)
++        correction = correction * correction
++    return grid / correction
+ 
+-    if not torch.is_tensor(grid):
+-        correction = correction.detach().numpy()
+ 
++def gridding_correct_torch(grid, padding, original_size=None, trilinear_interpolation=True):
++    size = grid.shape[-1]
++    if original_size is None:
++        original_size = size
++
++    ls = torch.linspace(-(size // 2), size // 2 - 1, size, device=grid.device, dtype=torch.float32)
++    ls2 = ls.square()
++    r = torch.sqrt(ls2[:, None, None] + ls2[None, :, None] + ls2[None, None, :]) / float(original_size * padding)
++    correction = torch.sinc(r)
++    if trilinear_interpolation:
++        correction = correction.square()
+     return grid / correction
+ 
+ 
+@@ -628,6 +947,14 @@ def fft(grid):
+     return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
+ 
+ 
++def ifft_torch(grid_ft):
++    return torch.fft.ifftshift(torch.fft.irfftn(grid_ft)).to(torch.float32)
++
++
++def fft_torch(grid):
++    return torch.fft.rfftn(torch.fft.fftshift(grid)).to(torch.complex64)
++
++
+ def pad_ifft(grid_ft, data=None):
+     grid = ifft(grid_ft)
+ 
+@@ -646,33 +973,164 @@ def pad_ifft(grid_ft, data=None):
+     return grid
+ 
+ 
+-def get_reconstructions(data):
+-    kernel_ft_torch = torch.from_numpy(data['kernel'])
+-    spectral3d_index_torch = torch.from_numpy(data['spectral3d_index'])
+-    spectral_avg_torch = grid_spectral_average_torch(kernel_ft_torch, spectral3d_index_torch)
+-    weight_margin_spectra = spectral_avg_torch * 0.001
+-    weight_margin = spectra_to_grid_torch(weight_margin_spectra, spectral3d_index_torch).numpy()[0]
++def pad_ifft_torch(grid_ft, data=None):
++    grid = ifft_torch(grid_ft)
++
++    if data is not None and data['padding'] > 1:
++        in_sz = grid.shape[0]
++        out_sz = round(in_sz / data['padding'])
++        out_sz += out_sz % 2
+ 
+-    scale = (data["kernel"].shape[0] / data['padding']) ** 2
++        f = in_sz // 2 - out_sz // 2
++        t = in_sz // 2 + out_sz // 2
++        grid = grid[f:t, f:t, f:t]
+ 
+-    mask = data["spectral3d_mask"].astype(float)
++    if data is not None:
++        grid = gridding_correct_torch(grid, data['padding'], original_size=data['original_size'])
+ 
+-    recons_unweight = (data["real"] + 1j * data["imag"]) * mask * scale
+-    recons_df_unfil = recons_unweight / (data['kernel'] + weight_margin + 1e-30)
+-    recons_df = recons_unweight / (data['kernel'] + data["reg_grid"] + 1e-30)
++    return grid
+ 
+-    # Free memory
+-    del data["real"]
+-    del data["imag"]
+-    del data["kernel"]
+-    del data["reg_grid"]
+ 
+-    recons_unfil = pad_ifft(recons_df_unfil.astype(np.complex64), data).astype(float)
+-    recons = pad_ifft(recons_df.astype(np.complex64), data).astype(float)
++def _zero_pad_compact_fourier_torch(grid_ft, padded_dim):
++    """Zero-pad an even compact FFTW half-grid (C, C, C//2+1) into (P, P, P//2+1).
++    Compact grids satisfy C = min(2*(ROUND(padding*r_max)+1), P), so when C < P
++    all frequencies on the Nyquist plane (idx == C//2) are strictly zero.
++    """
++    c = grid_ft.shape[0]
++    if c == padded_dim:
++        return grid_ft
++    ch = c // 2
++    full = torch.zeros((padded_dim, padded_dim, padded_dim // 2 + 1), dtype=grid_ft.dtype, device=grid_ft.device)
++    full[:ch, :ch, :ch] = grid_ft[:ch, :ch, :ch]
++    if ch > 1:
++        neg = ch - 1
++        full[:ch, -neg:, :ch] = grid_ft[:ch, ch + 1:, :ch]
++        full[-neg:, :ch, :ch] = grid_ft[ch + 1:, :ch, :ch]
++        full[-neg:, -neg:, :ch] = grid_ft[ch + 1:, ch + 1:, :ch]
++    return full
++
++
++def _interp_1d_torch(R, idx_np, val_np):
++    """Exact linear 1D interpolation matching np.interp(R, idx_np, val_np) on any torch device."""
++    device = R.device
++    val_t = torch.from_numpy(np.asarray(val_np, dtype=np.float32)).to(device)
++    n = val_t.shape[0]
++    if n == 1:
++        return torch.full_like(R, val_t[0].item())
++
++    diffs = np.diff(idx_np)
++    if len(diffs) > 0 and np.allclose(diffs, diffs[0], rtol=1e-5, atol=1e-7) and diffs[0] > 0:
++        pos = torch.clamp((R - float(idx_np[0])) / float(diffs[0]), 0.0, float(n - 1))
++        i0 = pos.long()
++        i1 = torch.clamp(i0 + 1, max=n - 1)
++        frac = pos - i0.to(pos.dtype)
++        return val_t[i0] + frac * (val_t[i1] - val_t[i0])
++
++    idx_t = torch.from_numpy(np.asarray(idx_np, dtype=np.float32)).to(device)
++    flat_r = R.reshape(-1)
++    i1 = torch.clamp(torch.searchsorted(idx_t, flat_r), 1, n - 1)
++    i0 = i1 - 1
++    x0 = idx_t[i0]
++    x1 = idx_t[i1]
++    frac = torch.clamp((flat_r - x0) / torch.clamp(x1 - x0, min=1e-12), 0.0, 1.0)
++    out = val_t[i0] + frac * (val_t[i1] - val_t[i0])
++    return out.view(R.shape)
++
++
++def _get_reconstructions_torch(data, device, need_unfil=True, need_reg=True):
++    real_t = torch.from_numpy(np.ascontiguousarray(data["real"], dtype=np.float32)).to(device)
++    imag_t = torch.from_numpy(np.ascontiguousarray(data["imag"], dtype=np.float32)).to(device)
++    kernel_t = torch.from_numpy(np.ascontiguousarray(data["kernel"], dtype=np.float32)).to(device)
++
++    padded_dim = int(data.get("padded_dim", data["kernel"].shape[0]))
++    scale = float((padded_dim / data["padding"]) ** 2)
++
++    spectral3d_index = get_fourier_shells_torch(kernel_t.shape, device=device, dtype=torch.float32)
++    mask = (spectral3d_index < float(data["max_r"])).to(torch.float32)
++
++    recons_unweight = torch.complex(real_t, imag_t) * (mask * scale)
++    del real_t, imag_t, mask
++
++    recons_unfil = None
++    recons = None
++
++    if need_unfil:
++        spectral_avg = grid_spectral_average_torch(kernel_t, spectral3d_index)
++        weight_margin_spectra = spectral_avg * 0.001
++        weight_margin = spectra_to_grid_torch(weight_margin_spectra, spectral3d_index)[0]
++        recons_df_unfil = recons_unweight / (kernel_t + weight_margin + 1e-30)
++        del weight_margin, spectral_avg, weight_margin_spectra
++        recons_df_unfil = _zero_pad_compact_fourier_torch(recons_df_unfil, padded_dim)
++        recons_unfil = pad_ifft_torch(recons_df_unfil, data)
++        del recons_df_unfil
++
++    if need_reg:
++        tau2_spectra = data.get("tau2_spectra")
++        if tau2_spectra is not None:
++            idx = data["spectral1d_index"] * data["padding"]
++            oversampling_correction = data["padding"] ** 3
++            val = 1.0 / (tau2_spectra * data["fudge"] * oversampling_correction + 1e-20)
++            reg_grid = _interp_1d_torch(spectral3d_index, idx, val)
++            recons_df = recons_unweight / (kernel_t + reg_grid + 1e-30)
++            del reg_grid
++        else:
++            recons_df = recons_unweight / (kernel_t + 1e-30)
++        recons_df = _zero_pad_compact_fourier_torch(recons_df, padded_dim)
++        recons = pad_ifft_torch(recons_df, data)
++        del recons_df
+ 
++    del recons_unweight, kernel_t, spectral3d_index
+     return recons_unfil, recons
+ 
+ 
++def get_reconstructions(data, device=None, need_unfil=True, need_reg=True, return_torch=False):
++    use_gpu = (
++        device is not None
++        and torch.device(device).type == "cuda"
++        and int(data.get("original_size", 0)) <= 512
++    )
++    if use_gpu:
++        try:
++            recons_unfil, recons = _get_reconstructions_torch(
++                data, torch.device(device), need_unfil=need_unfil, need_reg=need_reg
++            )
++            data.pop("real", None)
++            data.pop("imag", None)
++            data.pop("kernel", None)
++            data.pop("reg_grid", None)
++            if return_torch:
++                return recons_unfil, recons
++            return (
++                recons_unfil.cpu().numpy() if recons_unfil is not None else None,
++                recons.cpu().numpy() if recons is not None else None,
++            )
++        except Exception as e:
++            if _is_oom_error(e):
++                with torch.cuda.device(torch.device(device)):
++                    torch.cuda.empty_cache()
++            else:
++                raise
++
++    # CPU fallback (large boxes > 512 or GPU OOM or CPU execution)
++    recons_unfil, recons = _get_reconstructions_torch(
++        data, torch.device("cpu"), need_unfil=need_unfil, need_reg=need_reg
++    )
++    data.pop("real", None)
++    data.pop("imag", None)
++    data.pop("kernel", None)
++    data.pop("reg_grid", None)
++    if return_torch:
++        dev = torch.device(device) if device is not None else torch.device("cpu")
++        return (
++            recons_unfil.to(dev) if recons_unfil is not None else None,
++            recons.to(dev) if recons is not None else None,
++        )
++    return (
++        recons_unfil.numpy() if recons_unfil is not None else None,
++        recons.numpy() if recons is not None else None,
++    )
++
++
+ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
+     size = data["original_size"]
+ 
+@@ -681,16 +1139,34 @@ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
+ 
+     filter_edge_halfwidth = filter_edge_width // 2
+ 
+-    edge_low  = np.clip((crossover_index - filter_edge_halfwidth), 0, size / 2. + 1)
++    edge_low = np.clip((crossover_index - filter_edge_halfwidth), 0, size / 2. + 1)
+     edge_high = np.clip((crossover_index + filter_edge_halfwidth), 0, size / 2. + 1)
+     edge_width = edge_high - edge_low
+     scale_spectrum[r < edge_low] = 1
+ 
+     if edge_width > 0:
+-        scale_spectrum[(r >= edge_low) & (r <= edge_high)] = 0.5 + 0.5 * np.cos(
+-            np.pi
+-            * (r[(r >= edge_low) & (r <= edge_high)] - edge_low)
+-            / edge_width
++        band = (r >= edge_low) & (r <= edge_high)
++        scale_spectrum[band] = 0.5 + 0.5 * np.cos(
++            np.pi * (r[band] - edge_low) / edge_width
++        )
++    return scale_spectrum
++
++
++def get_crossover_grid_torch(crossover_index, data, filter_edge_width=3, device="cpu"):
++    size = data["original_size"]
++    r = get_fourier_shells_torch((size, size, size // 2 + 1), device=device, dtype=torch.float32)
++    scale_spectrum = torch.zeros_like(r)
++
++    filter_edge_halfwidth = filter_edge_width // 2
++    edge_low = float(np.clip((crossover_index - filter_edge_halfwidth), 0, size / 2. + 1))
++    edge_high = float(np.clip((crossover_index + filter_edge_halfwidth), 0, size / 2. + 1))
++    edge_width = edge_high - edge_low
++    scale_spectrum[r < edge_low] = 1.0
++
++    if edge_width > 0:
++        band = (r >= edge_low) & (r <= edge_high)
++        scale_spectrum[band] = 0.5 + 0.5 * torch.cos(
++            np.pi * (r[band] - edge_low) / edge_width
+         )
+     return scale_spectrum
+ 
+@@ -700,7 +1176,7 @@ def make_gaussian_kernel(sigma):
+     if ks % 2 == 0:
+         ks += 1
+     ts = torch.linspace(-ks // 2, ks // 2 + 1, ks)
+-    gauss = torch.exp((-(ts / sigma)**2 / 2))
++    gauss = torch.exp((-(ts / sigma) ** 2 / 2))
+     kernel = gauss / gauss.sum()
+ 
+     return kernel
+@@ -713,9 +1189,10 @@ def fast_gaussian_filter(grid, kernel_size=None, kernel=None):
+         k = make_gaussian_kernel(kernel_size).to(grid.device)
+     else:
+         raise RuntimeError("Either provide sigma or kernel.")
+-    grid = torch.nn.functional.conv3d(grid, k[None, None, :, None, None], padding='same')
+-    grid = torch.nn.functional.conv3d(grid, k[None, None, None, :, None], padding='same')
+-    grid = torch.nn.functional.conv3d(grid, k[None, None, None, None, :], padding='same')
++    pad = k.shape[0] // 2
++    grid = F.conv3d(grid, k[None, None, :, None, None], padding=(pad, 0, 0))
++    grid = F.conv3d(grid, k[None, None, None, :, None], padding=(0, pad, 0))
++    grid = F.conv3d(grid, k[None, None, None, None, :], padding=(0, 0, pad))
+ 
+     return grid
+ 
+@@ -738,25 +1215,28 @@ def local_correlation(grid1, grid2, kernel_size):
+ 
+ def get_device_assignment(job_dir, device_id_list=None, max_retry=300):
+     if torch.cuda.is_available():
+-        timeout = 0
++        timeout = 0.0
+ 
+         if device_id_list is None or len(device_id_list) == 0:
+             device_id_list = np.arange(torch.cuda.device_count()).tolist()
+         else:
+-            device_id_list = list(set(device_id_list))  # Get unique values
++            device_id_list = list(dict.fromkeys(device_id_list))  # Unique values preserving order
+ 
+-        for retry in range(max_retry):
+-            for id in device_id_list:
+-                if id < 0:
++        deadline = time.monotonic() + float(max_retry)
++        while True:
++            for dev_id in device_id_list:
++                if dev_id < 0:
+                     return "cpu", None
+-                device_lock_file_path = os.path.join(job_dir, f"device_lock_id{id}")
++                device_lock_file_path = os.path.join(job_dir, f"device_lock_id{dev_id}")
+                 device_lock_file = FileLock(device_lock_file_path)
+                 try:
+                     device_lock_file.acquire(timeout=timeout)
+-                    return f"cuda:{id}", device_lock_file
+-                except TimeoutError:
++                    return f"cuda:{dev_id}", device_lock_file
++                except (Timeout, TimeoutError):
+                     pass
+-            timeout = 1
++            if time.monotonic() >= deadline:
++                break
++            timeout = 0.02
+ 
+     return "cpu", None
+ 
+@@ -766,7 +1246,7 @@ class DeviceLock:
+         devices = None
+         if device_str is not None:
+             device_count = torch.cuda.device_count()
+-            numbers = re.findall(r"[0-9\-]+", device_str)
++            numbers = re.findall(r"-?\d+", device_str)
+             devices = []
+             for n in numbers:
+                 n = int(n)
+@@ -796,7 +1276,7 @@ def install_and_load_model(
+         "v1.0": [
+             "https://zenodo.org/records/10072731/files/blush_v1.0.ckpt.gz",
+             "6e42a7d80231418bb77170619eeedf67b59be84078972a25a39fc3b82cd9c34e"
+-        ], 
++        ],
+         "amy-v1.0": [
+             "https://zenodo.org/records/17938327/files/blush_amy-v1.0.ckpt.gz",
+             "bcae2807f1f3dd778c64bcb88ca9efa49eb72f024488e505e36edadc76791cb5"
+@@ -812,12 +1292,12 @@ def install_and_load_model(
+         model_path = os.path.join(dest_dir, f"{name}.ckpt")
+         model_path_gz = model_path + ".gz"
+         completed_check_path = os.path.join(dest_dir, f"{name}_installed.txt")
+-        
++
+         # Download file and install it if not already done
+         if not os.path.isfile(completed_check_path):
+             if verbose:
+                 print(f"Installing Blush model ({name})...")
+-                os.makedirs(dest_dir, exist_ok=True)
++            os.makedirs(dest_dir, exist_ok=True)
+ 
+             source_url = model_list[name][0]
+ 
+@@ -839,7 +1319,7 @@ def install_and_load_model(
+ 
+     else:
+         model_path = name
+-        
++
+     # Load checkpoint file
+     checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+ 
