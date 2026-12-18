@@ -19,14 +19,88 @@
  ***************************************************************************/
 
 #include "motion_refiner_mpi.h"
+#include <algorithm>
+#include <utility>
+#include <vector>
+
+namespace
+{
+// Deterministic Longest-Processing-Time-first (LPT) partitioning by particle count.
+// All ranks compute the exact same assignment; each rank's output indices are sorted ascending.
+std::vector<long> buildLptIndices(
+	const std::vector<MetaDataTable>& mdts,
+	long range_start,
+	long range_end,
+	int n_ranks,
+	int my_rank)
+{
+	std::vector<long> my_indices;
+	if (range_end < range_start || n_ranks <= 0 || my_rank < 0 || my_rank >= n_ranks)
+		return my_indices;
+
+	const long n_items = range_end - range_start + 1;
+	std::vector<std::pair<long, long>> items; // (particle_count, index)
+	items.reserve(static_cast<size_t>(n_items));
+	for (long g = range_start; g <= range_end; g++)
+	{
+		items.emplace_back(static_cast<long>(mdts[g].numberOfObjects()), g);
+	}
+
+	std::sort(items.begin(), items.end(),
+		[](const std::pair<long, long>& a, const std::pair<long, long>& b) {
+			if (a.first != b.first) return a.first > b.first;
+			return a.second < b.second;
+		});
+
+	std::vector<long long> rank_loads(static_cast<size_t>(n_ranks), 0LL);
+	for (const auto& item : items)
+	{
+		int best_r = 0;
+		long long best_load = rank_loads[0];
+		for (int r = 1; r < n_ranks; r++)
+		{
+			if (rank_loads[r] < best_load)
+			{
+				best_load = rank_loads[r];
+				best_r = r;
+			}
+		}
+		rank_loads[best_r] += static_cast<long long>(std::max<long>(1L, item.first));
+		if (best_r == my_rank)
+		{
+			my_indices.push_back(item.second);
+		}
+	}
+
+	std::sort(my_indices.begin(), my_indices.end());
+	return my_indices;
+}
+} // anonymous namespace
 
 void MotionRefinerMpi::read(int argc, char **argv)
 {
 	// Define a new MpiNode
 	node = new MpiNode(argc, argv);
+	mpi_rank = node->rank;
+	mpi_size = node->size;
 	
 	// First read in non-parallelisation-dependent variables
 	MotionRefiner::read(argc, argv);
+
+	// CPU polishing engine: ranks sharing this node (worker count and
+	// socket placement of the concurrent micrograph workers)
+	{
+		MPI_Comm shm_comm = MPI_COMM_NULL;
+		int local_ranks = 1, local_rank = 0;
+		if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shm_comm) == MPI_SUCCESS
+			&& shm_comm != MPI_COMM_NULL)
+		{
+			MPI_Comm_size(shm_comm, &local_ranks);
+			MPI_Comm_rank(shm_comm, &local_rank);
+			MPI_Comm_free(&shm_comm);
+		}
+		motionEstimator.setLocalMpiRanks(local_ranks, local_rank);
+	}
 	
 	// Don't put any output to screen for mpi followers!
 	verb = (node->isLeader()) ? verb : 0;
@@ -49,6 +123,8 @@ void MotionRefinerMpi::read(int argc, char **argv)
 
 void MotionRefinerMpi::runWithFccUpdate()
 {
+	if (nothingToDo) return;
+
 	if (estimateParams)
 	{
 		REPORT_ERROR("Parameter estimation is not supported in MPI mode.");
@@ -68,23 +144,20 @@ void MotionRefinerMpi::runWithFccUpdate()
 	
 	if (estimateMotion)
 	{
-		// Each node does part of the work
-		long int my_first_motion_micrograph_FCC, my_last_motion_micrograph_FCC;
-		
-		divide_equally(
-			lastMotionMgForFCC+1, node->size, node->rank,
-			my_first_motion_micrograph_FCC, my_last_motion_micrograph_FCC);
+		std::vector<long> my_motion_fcc = buildLptIndices(
+			motionMdts, 0, lastMotionMgForFCC, node->size, node->rank);
 
-		if (debug)
+		if (debug && !my_motion_fcc.empty())
 		{
 			std::vector<int> motion2total = getBackwardIndices(motionUnfinished);
 
 			std::cout << "Node " << node->rank << ": "
-					  << "motion: " << my_first_motion_micrograph_FCC << '(' << motion2total[my_first_motion_micrograph_FCC] << ')' <<
-						 " ... " << my_last_motion_micrograph_FCC << '(' << motion2total[my_last_motion_micrograph_FCC] << ')' << "\n";
+					  << "motion (LPT, " << my_motion_fcc.size() << " mgs): "
+					  << my_motion_fcc.front() << '(' << motion2total[my_motion_fcc.front()] << ')'
+					  << " ... " << my_motion_fcc.back() << '(' << motion2total[my_motion_fcc.back()] << ')' << "\n";
 		}
 		
-		motionEstimator.process(motionMdts, my_first_motion_micrograph_FCC, my_last_motion_micrograph_FCC, true);
+		motionEstimator.processList(motionMdts, my_motion_fcc, true);
 	}
 
 	if (debug)
@@ -96,6 +169,8 @@ void MotionRefinerMpi::runWithFccUpdate()
 
 void MotionRefinerMpi::runWithRecombination()
 {
+	if (nothingToDo) return;
+
 	double k_out_A = reference.pixToAng(reference.k_out);
 
 	const int total_nr_micrographs = chosenMdts.size();
@@ -120,119 +195,125 @@ void MotionRefinerMpi::runWithRecombination()
 		std::vector<int> total2motion = getForwardIndices(motionUnfinished);
 		std::vector<int> total2recomb = getForwardIndices(recombUnfinished);
 
+		const bool hasAlternating = (firstTotalMgWithoutFCC < total_nr_micrographs);
 
-		long int my_first_recomb_micrograph_FCC, my_last_recomb_micrograph_FCC;
+		// ONLY tear down Pass 1 GPU context & host 3D projectors before Pass 2 when NOT in alternating mode!
+		if (!hasAlternating)
+		{
+			motionEstimator.releaseGpu();
+			reference.projectors[0].data.clear();
+			reference.projectors[1].data.clear();
+			reference.projectorsLoaded = false;
+		}
 
-		divide_equally(
-			lastRecombMgForFCC+1, node->size, node->rank,
-			my_first_recomb_micrograph_FCC, my_last_recomb_micrograph_FCC);
-
-
-		long int my_first_total_micrograph_no_FCC, my_last_total_micrograph_no_FCC;
-
-		divide_equally(
-			total_nr_micrographs - firstTotalMgWithoutFCC, node->size, node->rank,
-			my_first_total_micrograph_no_FCC, my_last_total_micrograph_no_FCC);
-
-		my_first_total_micrograph_no_FCC += firstTotalMgWithoutFCC;
-		my_last_total_micrograph_no_FCC += firstTotalMgWithoutFCC;
-
-
-		// Recombine movies that have already been aligned:
-
+		// In-RAM FCC MPI_Reduce -> rank 0 B/k fit & single write -> MPI_Bcast to all ranks
+		frameRecombiner.setConcurrency(motionEstimator.getMgWorkersOption(), motionEstimator.getMgBindOption(),
+		                               motionEstimator.getLocalMpiRanks(), motionEstimator.getLocalMpiRank());
 		frameRecombiner.init(
 			allMdts, 
 			verb, reference.s, fc, k_out_A, reference.angpix,
 			nr_omp_threads, outPath, debug,
-			&reference, &obsModel, &micrographHandler);
+			&reference, &obsModel, &micrographHandler,
+			node->rank, node->size, &motionEstimator);
 
-		if (debug)
+		// Recombine movies that have already been aligned (deterministic LPT partitioning):
+		std::vector<long> my_recomb_fcc = buildLptIndices(
+			recombMdts, 0, lastRecombMgForFCC, node->size, node->rank);
+
+		if (debug && !my_recomb_fcc.empty())
 		{
 			std::vector<int> recomb2total = getBackwardIndices(recombUnfinished);
 
 			std::cout << "Node " << node->rank << ": "
-					  << "motion: " << my_first_recomb_micrograph_FCC << '(' << recomb2total[my_first_recomb_micrograph_FCC] << ')' <<
-						 " ... " << my_last_recomb_micrograph_FCC << '(' << recomb2total[my_last_recomb_micrograph_FCC] << ')' << "\n";
+					  << "recomb (LPT, " << my_recomb_fcc.size() << " mgs): "
+					  << my_recomb_fcc.front() << '(' << recomb2total[my_recomb_fcc.front()] << ')'
+					  << " ... " << my_recomb_fcc.back() << '(' << recomb2total[my_recomb_fcc.back()] << ')' << "\n";
 		}
 		
-		frameRecombiner.process(recombMdts, my_first_recomb_micrograph_FCC, my_last_recomb_micrograph_FCC);
-		
+		frameRecombiner.processList(recombMdts, my_recomb_fcc);
 
 		// Then, align and recombine in an alternating pattern to minimize disk I/O:
-
-		motionEstimator.setVerbosity(0);
-		frameRecombiner.setVerbosity(0);
-
-		const int left = my_last_total_micrograph_no_FCC - my_first_total_micrograph_no_FCC + 1;
-		const int barstep = XMIPP_MAX(1, left / 60);
-
-		if (verb > 0)
+		if (hasAlternating)
 		{
-			std::cout << " + Aligning and combining frames for micrographs ... " << std::endl;
-			init_progress_bar(left);
-		}
+			std::vector<long> my_alt_mgs = buildLptIndices(
+				chosenMdts, firstTotalMgWithoutFCC, total_nr_micrographs - 1, node->size, node->rank);
 
-		for (int m = my_first_total_micrograph_no_FCC; m <= my_last_total_micrograph_no_FCC; m++)
-		{
-			if (estimateMotion && motionUnfinished[m])
+			motionEstimator.setVerbosity(0);
+			frameRecombiner.setVerbosity(0);
+			motionEstimator.setCacheLastMovieForRecomb(true);
+
+			const int left = static_cast<int>(my_alt_mgs.size());
+			const int barstep = XMIPP_MAX(1, left / 60);
+
+			if (verb > 0)
 			{
-				if (debug)
+				std::cout << " + Aligning and combining frames for micrographs ... " << std::endl;
+				init_progress_bar(left);
+			}
+
+			for (int idx = 0; idx < left; idx++)
+			{
+				const int m = static_cast<int>(my_alt_mgs[idx]);
+
+				if (estimateMotion && motionUnfinished[m])
 				{
-					std::cout << "Node " << node->rank << ": "
-							  << "motion: " << total2motion[m] << '(' << m << ')' << "\n";
+					if (debug)
+					{
+						std::cout << "Node " << node->rank << ": "
+								  << "motion: " << total2motion[m] << '(' << m << ')' << "\n";
+					}
+
+					motionEstimator.process(motionMdts, total2motion[m], total2motion[m], false);
 				}
 
-				motionEstimator.process(motionMdts, total2motion[m], total2motion[m], false);
-			}
-
-			if (recombUnfinished[m])
-			{
-				if (debug)
+				if (recombUnfinished[m])
 				{
-					std::cout << "Node " << node->rank << ": "
-							  << "recomb: " << total2recomb[m] << '(' << m << ')' << "\n";
+					if (debug)
+					{
+						std::cout << "Node " << node->rank << ": "
+								  << "recomb: " << total2recomb[m] << '(' << m << ')' << "\n";
+					}
+
+					frameRecombiner.process(recombMdts, total2recomb[m], total2recomb[m]);
 				}
 
-				frameRecombiner.process(recombMdts, total2recomb[m], total2recomb[m]);
+				micrographHandler.clearMovieCache();
+
+				if (verb > 0 && idx % barstep == 0)
+				{
+					progress_bar(idx);
+				}
 			}
 
-			const int nr_done = m - firstTotalMgWithoutFCC;
+			motionEstimator.setCacheLastMovieForRecomb(false);
 
-			if (verb > 0 && nr_done % barstep == 0)
+			if (verb > 0)
 			{
-				progress_bar(nr_done);
+				progress_bar(left);
 			}
 		}
 
-		if (verb > 0)
-		{
-			progress_bar(left);
-		}
+		motionEstimator.releaseGpu();
+		frameRecombiner.releaseGpu();
 	}
 	else
 	{
-		long int my_first_motion_micrograph_no_FCC, my_last_motion_micrograph_no_FCC;
+		// no recombination: just align the remaining movies (deterministic LPT partitioning)
+		std::vector<long> my_motion_rem = buildLptIndices(
+			motionMdts, firstMotionMgWithoutFCC, motion_nr_micrographs - 1, node->size, node->rank);
 
-		divide_equally(
-			motion_nr_micrographs - firstMotionMgWithoutFCC, node->size, node->rank,
-			my_first_motion_micrograph_no_FCC, my_last_motion_micrograph_no_FCC);
-
-		my_first_motion_micrograph_no_FCC += firstMotionMgWithoutFCC;
-		my_last_motion_micrograph_no_FCC += firstMotionMgWithoutFCC;
-
-		// no recombination: just align the remaining movies
-
-		if (debug)
+		if (debug && !my_motion_rem.empty())
 		{
 			std::vector<int> motion2total = getBackwardIndices(motionUnfinished);
 
 			std::cout << "Node " << node->rank << ": "
-					  << "motion: " << my_first_motion_micrograph_no_FCC << '(' << motion2total[my_first_motion_micrograph_no_FCC] << ')' <<
-						 " ... " << my_last_motion_micrograph_no_FCC << '(' << motion2total[my_last_motion_micrograph_no_FCC] << ')' << "\n";
+					  << "motion (LPT, " << my_motion_rem.size() << " mgs): "
+					  << my_motion_rem.front() << '(' << motion2total[my_motion_rem.front()] << ')'
+					  << " ... " << my_motion_rem.back() << '(' << motion2total[my_motion_rem.back()] << ')' << "\n";
 		}
 
-		motionEstimator.process(
-				motionMdts, my_first_motion_micrograph_no_FCC, my_last_motion_micrograph_no_FCC, false);
+		motionEstimator.processList(motionMdts, my_motion_rem, false);
+		motionEstimator.releaseGpu();
 	}
 
 	if (debug)

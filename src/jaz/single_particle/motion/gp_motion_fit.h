@@ -24,9 +24,11 @@
 #include <src/image.h>
 #include <src/jaz/optimization/optimization.h>
 #include <src/jaz/gravis/t2Vector.h>
+#include <src/jaz/math/Gaussian_process.h>
+#include <src/Eigen/Dense>
 #include <vector>
 
-class GpMotionFit : public DifferentiableOptimization
+class GpMotionFit : public FastDifferentiableOptimization
 {
     public:
 
@@ -37,7 +39,20 @@ class GpMotionFit : public DifferentiableOptimization
                 int maxDims,
                 const std::vector<gravis::d2Vector>& positions,
                 const std::vector<gravis::d2Vector>& perFrameOffsets,
-                int threads, bool expKer);
+                int threads, bool expKer,
+                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL);
+
+        GpMotionFit(
+                const std::vector<std::vector<Image<float>>>& correlationFloat,
+                double cc_pad,
+				double sig_vel_px, double sig_div_px, double sig_acc_px,
+                int maxDims,
+                const std::vector<gravis::d2Vector>& positions,
+                const std::vector<gravis::d2Vector>& perFrameOffsets,
+                int threads, bool expKer,
+                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL);
+
+        double gradAndValue(const std::vector<double>& x, std::vector<double>& gradDest) const;
 
         double f(const std::vector<double>& x) const;
         double f(const std::vector<double>& x, void* tempStorage) const;
@@ -57,26 +72,31 @@ class GpMotionFit : public DifferentiableOptimization
         class TempStorage
         {
             public:
-
                 int pad;
-
-                std::vector<std::vector<gravis::d2Vector>> pos, ccg_pf;
-                std::vector<std::vector<double>> gradDestT;
-                std::vector<double> e_t;
         };
 
     private:
+
+        void initBasisAndScratch(int maxDims, const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp);
 
         bool expKer;
         int pc, fc, dc, threads;
         double cc_pad, sig_vel_px, sig_div_px, sig_acc_px;
 
-        Matrix2D<RFLOAT> basis;
+        Eigen::MatrixXd B_eig; // pc x dc
         std::vector<double> eigenVals;
 
-        const std::vector<std::vector<Image<double>>>& correlation;
+        const std::vector<std::vector<Image<double>>>* correlationD;
+        const std::vector<std::vector<Image<float>>>* correlationF;
         const std::vector<gravis::d2Vector>& positions;
         const std::vector<gravis::d2Vector>& perFrameOffsets;
+
+        // Preallocated scratch buffers (zero heap allocations inside L-BFGS evals)
+        mutable Eigen::MatrixXd cx_mat, cy_mat; // dc x max(1, fc-1)
+        mutable Eigen::MatrixXd vx_mat, vy_mat; // pc x max(1, fc-1)
+        mutable Eigen::MatrixXd sx_mat, sy_mat; // pc x max(1, fc-1)
+        mutable Eigen::MatrixXd gx_mat, gy_mat; // dc x max(1, fc-1)
+        mutable std::vector<double> e_part;     // pc
 };
 
 #endif

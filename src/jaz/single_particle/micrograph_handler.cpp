@@ -19,9 +19,15 @@
  ***************************************************************************/
 
 #include "micrograph_handler.h"
+#include <map>
+#include <mutex>
+#include <atomic>
 #include <src/jaz/single_particle/stack_helper.h>
 #include <src/jaz/single_particle/movie_loader.h>
 #include <src/jaz/single_particle/spa_extraction.h>
+#include <algorithm>
+#include <fstream>
+#include <limits>
 
 
 using namespace gravis;
@@ -36,6 +42,18 @@ MicrographHandler::MicrographHandler()
 	  ready(false),
 	  last_gainFn(""),
 	  last_movieFn(""),
+	  last_defect_movieFn(""),
+	  last_defect_gainFn(""),
+	  last_defect_fn(""),
+	  last_defect_isEER(false),
+	  base_defect_gainFn(""),
+	  base_defect_fn(""),
+	  base_defect_w(0),
+	  base_defect_h(0),
+	  base_defect_isEER(false),
+	  base_defect_valid(false),
+	  last_metaFn(""),
+	  last_micrograph_valid(false),
 	  corrMicFn(""),
 	  eer_upsampling(-1),
 	  eer_grouping(-1)
@@ -88,6 +106,74 @@ void MicrographHandler::init(
 	ready = true;
 }
 
+void MicrographHandler::scanMicrographsFast(
+		const std::vector<MetaDataTable>& mdts,
+		std::vector<int>& frame_counts,
+		std::vector<std::string>& movie_fns,
+		int nr_threads) const
+{
+	if (!ready)
+	{
+		REPORT_ERROR("ERROR: MicrographHandler::scanMicrographsFast - MicrographHandler not initialized.");
+	}
+
+	const int mc = static_cast<int>(mdts.size());
+	frame_counts.assign(mc, -1);
+	movie_fns.assign(mc, std::string());
+
+	const int nt = std::min(4, std::max(1, nr_threads));
+
+	#pragma omp parallel for schedule(dynamic, 16) num_threads(nt) if(nt > 1 && mc >= 8)
+	for (int m = 0; m < mc; m++)
+	{
+		std::string metaFn = getMicrographMetadataFilename(mdts[m], false);
+		if (metaFn.empty() || !exists(metaFn))
+		{
+			frame_counts[m] = -1;
+			continue;
+		}
+
+		std::ifstream in(metaFn.c_str(), std::ios_base::in);
+		if (in.fail())
+		{
+			frame_counts[m] = -1;
+			continue;
+		}
+
+		MetaDataTable MDglobal;
+		try
+		{
+			MDglobal.readStar(in, "general");
+		}
+		catch (...)
+		{
+			frame_counts[m] = -2;
+			continue;
+		}
+
+		int width = 0, height = 0, n_frames = -1;
+		FileName fnMovie;
+		if (!MDglobal.getValue(EMDL_IMAGE_SIZE_X, width) ||
+		    !MDglobal.getValue(EMDL_IMAGE_SIZE_Y, height) ||
+		    !MDglobal.getValue(EMDL_IMAGE_SIZE_Z, n_frames) ||
+		    !MDglobal.getValue(EMDL_MICROGRAPH_MOVIE_NAME, fnMovie))
+		{
+			frame_counts[m] = -2;
+			continue;
+		}
+
+		movie_fns[m] = fnMovie;
+		if (!exists(fnMovie))
+		{
+			frame_counts[m] = -1;
+		}
+		else
+		{
+			frame_counts[m] = n_frames;
+		}
+	}
+}
+
 std::vector<MetaDataTable> MicrographHandler::cullMissingMovies(
 		const std::vector<MetaDataTable> &mdts, int verb)
 {
@@ -96,14 +182,24 @@ std::vector<MetaDataTable> MicrographHandler::cullMissingMovies(
 		REPORT_ERROR("ERROR: MicrographHandler::cullMissingMovies - MicrographHandler not initialized.");
 	}
 
+	std::vector<int> frame_counts;
+	std::vector<std::string> movie_fns;
+	scanMicrographsFast(mdts, frame_counts, movie_fns, nr_omp_threads);
+
 	std::vector<MetaDataTable> good(0);
 	std::vector<std::string> bad(0);
 
 	const int mc = mdts.size();
+	good.reserve(mc);
 
 	for (int m = 0; m < mc; m++)
 	{
-		if (isMoviePresent(mdts[m], false))
+		if (frame_counts[m] == -2)
+		{
+			std::string metaFn = getMicrographMetadataFilename(mdts[m], false);
+			REPORT_ERROR("MicrographModel::read: insufficient general information in " + metaFn);
+		}
+		if (frame_counts[m] >= 0)
 		{
 			good.push_back(mdts[m]);
 		}
@@ -143,12 +239,21 @@ void MicrographHandler::findLowestFrameCount(
 		REPORT_ERROR("ERROR: MicrographHandler::findLowestFrameCount - MicrographHandler not initialized.");
 	}
 
+	std::vector<int> frame_counts;
+	std::vector<std::string> movie_fns;
+	scanMicrographsFast(mdts, frame_counts, movie_fns, nr_omp_threads);
+
 	int fcmin = std::numeric_limits<int>::max();
 	const int mc = mdts.size();
 
 	for (int m = 0; m < mc; m++)
 	{
-		int fcm = determineFrameCount(mdts[m]);
+		if (frame_counts[m] == -2)
+		{
+			std::string metaFn = getMicrographMetadataFilename(mdts[m], true);
+			REPORT_ERROR("MicrographModel::read: insufficient general information in " + metaFn);
+		}
+		int fcm = frame_counts[m];
 
 		if (fcm < fcmin)
 		{
@@ -181,18 +286,28 @@ std::vector<MetaDataTable> MicrographHandler::findLongEnoughMovies(
 		REPORT_ERROR("ERROR: MicrographHandler::findLongEnoughMovies - MicrographHandler not initialized.");
 	}
 
+	std::vector<int> frame_counts;
+	std::vector<std::string> movie_fns;
+	scanMicrographsFast(mdts, frame_counts, movie_fns, nr_omp_threads);
+
 	std::vector<MetaDataTable> good(0);
 	std::vector<std::string> bad(0);
 
 	const int mc = mdts.size();
+	good.reserve(mc);
 
 	for (int m = 0; m < mc; m++)
 	{
-		int fcm = determineFrameCount(mdts[m]);
+		if (frame_counts[m] == -2)
+		{
+			std::string metaFn = getMicrographMetadataFilename(mdts[m], true);
+			REPORT_ERROR("MicrographModel::read: insufficient general information in " + metaFn);
+		}
+		int fcm = frame_counts[m];
 
 		if (fcm < fc)
 		{
-			bad.push_back(getMovieFilename(mdts[m]));
+			bad.push_back(movie_fns[m].empty() ? getMovieFilename(mdts[m]) : movie_fns[m]);
 		}
 		else
 		{
@@ -351,45 +466,105 @@ void MicrographHandler::validatePixelSize(RFLOAT angpix) const
 	}
 }
 
-std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
-		const MetaDataTable &mdt, int s,
-		double angpix, std::vector<ParFourierTransformer>& fts,
-		const std::vector<std::vector<gravis::d2Vector>>* offsets_in,
-		std::vector<std::vector<gravis::d2Vector>>* offsets_out,
-		double data_angpix,
-		int single_frame_relative_index)
+bool MicrographHandler::buildPrefetchRequest(
+		const MetaDataTable& mdt,
+		int frame0,
+		int fc,
+		MovieLoader::AsyncMoviePrefetcher::Request& req) const
+{
+	if (!ready || saveMem || fc <= 0) return false;
+
+	std::string metaFn = getMicrographMetadataFilename(mdt, false);
+	if (metaFn.empty() || !exists(metaFn)) return false;
+
+	std::ifstream in(metaFn.c_str(), std::ios_base::in);
+	if (in.fail()) return false;
+
+	MetaDataTable MDglobal;
+	try
+	{
+		MDglobal.readStar(in, "general");
+	}
+	catch (...)
+	{
+		return false;
+	}
+
+	FileName fnMovie;
+	if (!MDglobal.getValue(EMDL_MICROGRAPH_MOVIE_NAME, fnMovie) || fnMovie.empty())
+		return false;
+
+	req.movieFn = fnMovie;
+	req.isEER = EERRenderer::isEER(fnMovie);
+	req.frame0 = frame0;
+	req.fc = fc;
+	req.eer_upsampling = eer_upsampling;
+	req.eer_grouping = eer_grouping;
+
+	if (req.isEER)
+	{
+		int up = -1, grp = -1;
+		if (req.eer_upsampling < 0 && MDglobal.getValue(EMDL_MICROGRAPH_EER_UPSAMPLING, up))
+			req.eer_upsampling = up;
+		if (req.eer_grouping < 0 && MDglobal.getValue(EMDL_MICROGRAPH_EER_GROUPING, grp))
+			req.eer_grouping = grp;
+	}
+
+	return true;
+}
+
+void MicrographHandler::cacheMovieFromSession(const MovieLoader::MovieStreamSession& session)
+{
+	if (saveMem)
+	{
+		cached_payload_.clear();
+		return;
+	}
+	if (!session.exportReusablePayload(cached_payload_))
+	{
+		cached_payload_.clear();
+	}
+}
+
+void MicrographHandler::clearMovieCache()
+{
+	cached_payload_.clear();
+}
+
+void MicrographHandler::openMovieStream(
+		const MetaDataTable& mdt,
+		int frame0,
+		int fc,
+		MovieLoader::MovieStreamSession& session,
+		int num_threads,
+		Micrograph* out_micrograph,
+		bool allow_cache_reuse,
+		MovieLoader::AsyncMoviePrefetcher* prefetcher)
 {
 	if (!ready)
 	{
-		REPORT_ERROR("ERROR: MicrographHandler::loadMovie - MicrographHandler not initialized.");
+		REPORT_ERROR("ERROR: MicrographHandler::openMovieStream - MicrographHandler not initialized.");
 	}
-	
-
-	const int nr_omp_threads = fts.size();
 
 	std::string metaFn = getMicrographMetadataFilename(mdt, true);
-	Micrograph micrograph = Micrograph(metaFn);
+	if (!last_micrograph_valid || metaFn != last_metaFn)
+	{
+		lastMicrograph = Micrograph(metaFn);
+		last_metaFn = metaFn;
+		last_micrograph_valid = true;
+	}
+	Micrograph& micrograph = lastMicrograph;
+	if (out_micrograph != NULL)
+	{
+		*out_micrograph = micrograph;
+	}
 
 	FileName movieFn = micrograph.getMovieFilename();
 	std::string gainFn = micrograph.getGainFilename();
-	MultidimArray<bool> defectMask;
 
 	const bool mgHasGain = (gainFn != "");
-	const bool hasDefect = (mgHasGain || micrograph.fnDefect != "" || micrograph.hotpixelX.size() != 0);
-	
-	if (hasDefect)
-	{
-		if (movieFn == last_movieFn)
-		{
-			defectMask = lastDefectMask;
-		}
-		else
-		{
-			micrograph.fillDefectAndHotpixels(defectMask);
-			lastDefectMask = defectMask;
-		}
-	}
-	last_movieFn = movieFn;
+	const bool hasDefect = (mgHasGain || micrograph.fnDefect != "" || !micrograph.hotpixelX.empty());
+	const bool isEER = EERRenderer::isEER(movieFn);
 
 	if (debug)
 	{
@@ -402,101 +577,250 @@ std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
 		std::cout << "-> hasdefect: " << (hasDefect ? 1 : 0) << std::endl;
 	}
 
-	const bool isEER = EERRenderer::isEER(movieFn);
-
-	if (mgHasGain)
+	if (isEER)
 	{
-		if (gainFn != last_gainFn)
+		if (eer_upsampling < 0)
 		{
-			last_gainFn = gainFn;
-			
-			if (isEER) // TODO: Takanori: Remove this once we updated RelionCor
+			eer_upsampling = micrograph.getEERUpsampling();
+		}
+		if (eer_grouping < 0)
+		{
+			eer_grouping = micrograph.getEERGrouping();
+		}
+	}
+
+	// Select reusable payload (alternating --B_parts > 0 cache or 1-movie-ahead async prefetch)
+	MovieLoader::ReusableMoviePayload prefetched_payload;
+	MovieLoader::ReusableMoviePayload* reusable_ptr = NULL;
+	if (!saveMem)
+	{
+		if (allow_cache_reuse && !cached_payload_.movieFn.empty() && cached_payload_.movieFn == movieFn)
+		{
+			reusable_ptr = &cached_payload_;
+		}
+		else if (prefetcher != NULL && prefetcher->take(movieFn, prefetched_payload))
+		{
+			reusable_ptr = &prefetched_payload;
+		}
+	}
+
+	// Open movie ONCE before loading gain so EER can reuse the same EERRenderer for loadEERGain()!
+	session.openHeader(
+		movieFn, frame0, fc,
+		isEER, eer_upsampling, eer_grouping,
+		saveMem, num_threads, reusable_ptr);
+
+	if (mgHasGain && (gainFn != last_gainFn || (!isEER && !streamGain) || (isEER && streamGain)))
+	{
+		if (isEER && session.getEerRenderer() != NULL)
+		{
+			streamGain.reset();
+			session.getEerRenderer()->loadEERGain(gainFn, lastGainRef());
+		}
+		else if (isEER)
+		{
+			streamGain.reset();
+			lastGainRef.read(gainFn);
+		}
+		else
+		{
+			streamGain = sharedGain(gainFn);
+		}
+		last_gainFn = gainFn;
+		base_defect_valid = false;
+	}
+
+	const Image<RFLOAT>& activeGainImg = (!isEER && streamGain) ? streamGain->img : lastGainRef;
+
+	// Build / reuse defect mask + compact DefectPlan (skipping redundant 40 MiB scans!)
+	const MultidimArray<bool>* activeDefectMask = NULL;
+	const MovieLoader::DefectPlan* activeDefectPlan = NULL;
+
+	if (hasDefect)
+	{
+		if (movieFn == last_defect_movieFn &&
+		    gainFn == last_defect_gainFn &&
+		    micrograph.fnDefect == last_defect_fn &&
+		    isEER == last_defect_isEER &&
+		    NZYXSIZE(lastDefectMask) > 0)
+		{
+			activeDefectMask = &lastDefectMask;
+			activeDefectPlan = &lastDefectPlan;
+		}
+		else
+		{
+			const int mw = micrograph.getWidth();
+			const int mh = micrograph.getHeight();
+			const bool baseMatches = (base_defect_valid &&
+				gainFn == base_defect_gainFn &&
+				micrograph.fnDefect == base_defect_fn &&
+				mw == base_defect_w &&
+				mh == base_defect_h &&
+				isEER == base_defect_isEER);
+
+			if (!baseMatches)
 			{
-				if (eer_upsampling < 0)
-					eer_upsampling = micrograph.getEERUpsampling();
-				EERRenderer renderer;
-				renderer.read(movieFn, eer_upsampling);
-				renderer.loadEERGain(gainFn, lastGainRef());
+				// Temporarily swap out per-micrograph hotpixels to build the shared base defect mask
+				std::vector<int> savedX, savedY;
+				savedX.swap(micrograph.hotpixelX);
+				savedY.swap(micrograph.hotpixelY);
+				micrograph.fillDefectAndHotpixels(baseDefectMask);
+				savedX.swap(micrograph.hotpixelX);
+				savedY.swap(micrograph.hotpixelY);
+
+				if (mgHasGain && NZYXSIZE(activeGainImg()) == NZYXSIZE(baseDefectMask))
+				{
+					if (!isEER && streamGain)
+					{
+						const long nMask = NZYXSIZE(baseDefectMask);
+						for (long n : streamGain->zeros)
+						{
+							if (n >= nMask) break;
+							DIRECT_MULTIDIM_ELEM(baseDefectMask, n) = true;
+						}
+					}
+					else
+					{
+						FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseDefectMask)
+							if (DIRECT_MULTIDIM_ELEM(activeGainImg(), n) == 0)
+								DIRECT_MULTIDIM_ELEM(baseDefectMask, n) = true;
+					}
+				}
+
+				RawImage<bool> baseRaw(baseDefectMask);
+				baseDefectPlan = MovieLoader::buildDefectPlan(&baseRaw, isEER);
+				base_defect_gainFn = gainFn;
+				base_defect_fn = micrograph.fnDefect;
+				base_defect_w = mw;
+				base_defect_h = mh;
+				base_defect_isEER = isEER;
+				base_defect_valid = true;
+			}
+
+			if (micrograph.hotpixelX.empty())
+			{
+				activeDefectMask = &baseDefectMask;
+				activeDefectPlan = &baseDefectPlan;
 			}
 			else
 			{
-				lastGainRef.read(gainFn);
+				lastDefectMask = baseDefectMask;
+				const size_t nhot = std::min(micrograph.hotpixelX.size(), micrograph.hotpixelY.size());
+				for (size_t i = 0; i < nhot; i++)
+				{
+					const int hx = micrograph.hotpixelX[i];
+					const int hy = micrograph.hotpixelY[i];
+					if (hx >= 0 && hx < mw && hy >= 0 && hy < mh)
+					{
+						DIRECT_A2D_ELEM(lastDefectMask, hy, hx) = true;
+					}
+				}
+				RawImage<bool> dmRaw(lastDefectMask);
+				lastDefectPlan = MovieLoader::buildDefectPlan(&dmRaw, isEER);
+				last_defect_movieFn = movieFn;
+				last_defect_gainFn = gainFn;
+				last_defect_fn = micrograph.fnDefect;
+				last_defect_isEER = isEER;
+				activeDefectMask = &lastDefectMask;
+				activeDefectPlan = &lastDefectPlan;
 			}
 		}
-
-		// Mask pixels with zero gain
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(defectMask)
-			if (DIRECT_MULTIDIM_ELEM(lastGainRef(), n) == 0)
-				DIRECT_MULTIDIM_ELEM(defectMask, n) = true;
 	}
-	
-	BufferedImage<float> muGraph;
-	
-	RawImage<RFLOAT> gainRef_new(lastGainRef);
-	RawImage<bool> defectMask_new(defectMask);
-	
-	RawImage<RFLOAT>* gainRefToUse = mgHasGain? &gainRef_new : 0;
-	RawImage<bool>* defectMaskToUse = hasDefect? &defectMask_new : 0;
-	
+	last_movieFn = movieFn;
+
+	RawImage<RFLOAT> gainRef_new(const_cast<Image<RFLOAT>&>(activeGainImg));
+	RawImage<bool> defectMask_new;
+	if (activeDefectMask != NULL)
+	{
+		defectMask_new = RawImage<bool>(const_cast<MultidimArray<bool>&>(*activeDefectMask));
+	}
+
+	RawImage<RFLOAT>* gainRefToUse = mgHasGain ? &gainRef_new : NULL;
+	RawImage<bool>* defectMaskToUse = (activeDefectMask != NULL) ? &defectMask_new : NULL;
+	const float* gainF32ToUse = (mgHasGain && !isEER && streamGain && !(hotCutoff > 0.0))
+		? streamGain->floatCopy(num_threads)
+		: NULL;
+
+	session.attachCorrections(gainRefToUse, defectMaskToUse, activeDefectPlan, hotCutoff, true, gainF32ToUse);
+}
+
+std::vector<std::vector<Image<Complex>>> MicrographHandler::loadMovie(
+		const MetaDataTable &mdt, int s,
+		double angpix, std::vector<ParFourierTransformer>& fts,
+		const std::vector<std::vector<gravis::d2Vector>>* offsets_in,
+		std::vector<std::vector<gravis::d2Vector>>* offsets_out,
+		double data_angpix,
+		int single_frame_relative_index,
+		MovieLoader::AsyncMoviePrefetcher* prefetcher,
+		bool cache_for_recomb)
+{
+	if (!ready)
+	{
+		REPORT_ERROR("ERROR: MicrographHandler::loadMovie - MicrographHandler not initialized.");
+	}
+
+	const int nthreads = std::max(1, static_cast<int>(fts.size()));
 	const bool returnSingleFrame = single_frame_relative_index >= 0;
-	
+
 	if (returnSingleFrame && offsets_in != 0 && (*offsets_in)[0].size() != 1)
 	{
 		REPORT_ERROR_STR("MicrographHandler::loadMovie: attempting to read one single frame "
 						 << "while the initial trajectories contain more than one position");
 	}
 
-	const int frame0 = returnSingleFrame? single_frame_relative_index : firstFrame;
-	const int fc = returnSingleFrame? 1 : lastFrame - firstFrame + 1;
-				
-	if (isEER)			
-	{
-		if (eer_upsampling < 0)
-		{
-			eer_upsampling = micrograph.getEERUpsampling();
-		}
-		
-		if (eer_grouping < 0)
-		{
-			eer_grouping = micrograph.getEERGrouping();
-		}
+	// Fix --first_frame > 1 bug for single-frame requests
+	const int frame0 = returnSingleFrame ? (firstFrame + single_frame_relative_index) : firstFrame;
+	const int fc = returnSingleFrame ? 1 : (lastFrame - firstFrame + 1);
 
-		muGraph = MovieLoader::readEER<float>(
-			movieFn, gainRefToUse, defectMaskToUse,
-			frame0, fc,
-			eer_upsampling, eer_grouping,
-			nr_omp_threads);
-	}
-	else
+	MovieLoader::MovieStreamSession session;
+	openMovieStream(mdt, frame0, fc, session, nthreads, NULL, true, prefetcher);
+
+	const int pc = static_cast<int>(mdt.numberOfObjects());
+	std::vector<std::vector<Image<Complex>>> movie(pc);
+	for (int p = 0; p < pc; p++)
 	{
-		muGraph = MovieLoader::readDense<float>(
-			movieFn, gainRefToUse, defectMaskToUse,
-			frame0, fc,
-			hotCutoff,
-			nr_omp_threads);
+		movie[p].resize(fc);
 	}
-	
-	std::vector<std::vector<Image<Complex>>> movie = SpaExtraction::extractMovieStackFS(
-			mdt, muGraph, s,
-			angpix, coords_angpix, movie_angpix, data_angpix,
-			offsets_in, offsets_out, 
-			nr_omp_threads);
-	
-	const int pc = movie.size();
+
+	if (pc > 0 && fc > 0)
+	{
+		SpaExtraction::ParticleCoordCache coords;
+		coords.init(mdt, s, angpix, coords_angpix, movie_angpix, data_angpix);
+
+		const int batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+		std::vector<std::vector<float>> batch_frames;
+
+		for (int f0 = 0; f0 < fc; f0 += batch_sz)
+		{
+			const int cnt = std::min(batch_sz, fc - f0);
+			session.readBatch(f0, cnt, batch_frames);
+			SpaExtraction::extractBatchToMovieFS(
+				coords, batch_frames,
+				static_cast<int>(session.getWidth()), static_cast<int>(session.getHeight()),
+				f0, cnt, s,
+				offsets_in, offsets_out,
+				movie, nthreads);
+		}
+	}
+
+	if (cache_for_recomb)
+	{
+		cacheMovieFromSession(session);
+	}
 
 	if (!returnSingleFrame)
 	{
-		#pragma omp parallel for num_threads(nr_omp_threads)
+		#pragma omp parallel for num_threads(nthreads) if(nthreads > 1 && pc > 1)
 		for (int p = 0; p < pc; p++)
 		{
 			RFLOAT scale2 = StackHelper::computePower(movie[p], false);
-			
+
 			for (int f = 0; f < fc; f++)
 			{
 				// NOTE: sqrt(fc) is a legacy scaling factor.
 				// It probably shouldn't be there.
 				//                   --JZ
-				RawImage<Complex>(movie[p][f]) /= s * sqrt(scale2 / fc); 
+				RawImage<Complex>(movie[p][f]) /= s * sqrt(scale2 / fc);
 			}
 		}
 	}
@@ -511,7 +835,14 @@ void MicrographHandler::loadInitialTracks(
 		bool unregGlob, 
 		std::vector<d2Vector>& globalComponent_out)
 {	
-	Micrograph micrograph = loadMicrographMetadata(mdt, true);
+	std::string metaFn = getMicrographMetadataFilename(mdt, true);
+	if (!last_micrograph_valid || metaFn != last_metaFn)
+	{
+		lastMicrograph = Micrograph(metaFn);
+		last_metaFn = metaFn;
+		last_micrograph_valid = true;
+	}
+	const Micrograph& micrograph = lastMicrograph;
 	
 	const int fc0 = micrograph.getNframes();
 	int fc;
@@ -565,9 +896,9 @@ void MicrographHandler::loadInitialTracks(
 	}
 }
 
-std::string MicrographHandler::getMetaName(std::string micName, bool die_on_error)
+std::string MicrographHandler::getMetaName(std::string micName, bool die_on_error) const
 {
-	std::map<std::string, std::string>::iterator it = mic2meta.find(micName);
+	std::map<std::string, std::string>::const_iterator it = mic2meta.find(micName);
 
 	if (it == mic2meta.end())
 	{
@@ -589,7 +920,7 @@ std::string MicrographHandler::getMetaName(std::string micName, bool die_on_erro
 
 std::string MicrographHandler::getMicrographMetadataFilename(
 		const MetaDataTable &mdt, 
-		bool die_on_error)
+		bool die_on_error) const
 {
 	std::string mgFn;
 	// all entries in the MetaDataTable mdt (particles) have the same micrograph name
@@ -654,4 +985,163 @@ std::string MicrographHandler::getMovieFilename(const MetaDataTable& mdt, bool d
 		// Does this make sense!?
 		return metaFn;
 	}
+}
+
+
+// ---------------------------------------------------------------------------
+// CPU polishing engine (relion-opt POL-M10/M11): movie source preparation
+// ---------------------------------------------------------------------------
+
+long MicrographHandler::nextDefectMaskGeneration()
+{
+	static std::atomic<long> gen(0);
+	return ++gen;
+}
+
+void MicrographHandler::findZeroGain(MovieGain& g)
+{
+	g.zeros.clear();
+	const long n = NZYXSIZE(g.img());
+	const RFLOAT* d = MULTIDIM_ARRAY(g.img());
+	for (long i = 0; i < n; i++)
+	{
+		if (d[i] == 0) g.zeros.push_back(i);
+	}
+}
+
+std::shared_ptr<MovieGain> MicrographHandler::sharedGain(const std::string& fn)
+{
+	static std::mutex m;
+	static std::map<std::string, std::weak_ptr<MovieGain>> cache;
+
+	std::lock_guard<std::mutex> lock(m);
+	std::shared_ptr<MovieGain> g = cache[fn].lock();
+	if (!g)
+	{
+		// read into a fresh entry; publish it only after a successful read
+		std::shared_ptr<MovieGain> fresh = std::make_shared<MovieGain>();
+		fresh->img.read(fn);
+		findZeroGain(*fresh);
+		cache[fn] = fresh;
+		g = fresh;
+	}
+	return g;
+}
+
+const float* MovieGain::floatCopy(int threads)
+{
+	std::lock_guard<std::mutex> lock(fMutex);
+	if (!fReady)
+	{
+		const long n = NZYXSIZE(img());
+		const RFLOAT* d = MULTIDIM_ARRAY(img());
+		f.resize(n);
+		int bad = 0;
+		#pragma omp parallel for num_threads(std::max(1, threads)) reduction(|:bad) schedule(static)
+		for (long i = 0; i < n; i++)
+		{
+			const float v = (float) d[i];
+			f[i] = v;
+			if ((RFLOAT) v != d[i]) bad = 1;
+		}
+		fExact = !bad;
+		if (!fExact) std::vector<float>().swap(f);
+		fReady = true;
+	}
+	return fExact ? f.data() : NULL;
+}
+
+bool MicrographHandler::prepareMovieSource(
+		const MetaDataTable &mdt, FileName& readFnOut,
+		bool& hasGainOut, bool& hasDefectOut, bool& isEEROut)
+{
+	if (!ready)
+	{
+		REPORT_ERROR("ERROR: MicrographHandler::prepareMovieSource - MicrographHandler not initialized.");
+	}
+
+	const std::string metaFn = getMicrographMetadataFilename(mdt, true);
+
+	// Parse the movie STAR and build the defect mask once per movie.
+	if (metaFn != cpu_metaFn)
+	{
+		// invalidate first: a throw below leaves this movie un-cached
+		cpu_metaFn.clear();
+		Micrograph micrograph = Micrograph(metaFn);
+		cpu_movieFn = micrograph.getMovieFilename();
+		cpu_gainFn = micrograph.getGainFilename();
+		cpu_hasDefect = cpu_gainFn != "" || micrograph.fnDefect != "" ||
+		                micrograph.hotpixelX.size() != 0;
+		cpu_isEER = EERRenderer::isEER(cpu_movieFn);
+		if (cpu_isEER)
+		{
+			cpu_eerUpsampling = micrograph.getEERUpsampling();
+			cpu_eerGrouping = micrograph.getEERGrouping();
+		}
+		cpuMaskGen = nextDefectMaskGeneration();
+		cpuMask.clear();
+		if (cpu_hasDefect)
+		{
+			micrograph.fillDefectAndHotpixels(cpuMask);
+		}
+		cpu_maskNeedsGain = cpu_gainFn != "";
+		cpu_metaFn = metaFn;
+	}
+
+	const bool mgHasGain = (cpu_gainFn != "");
+
+	if (debug)
+	{
+		std::cout << "loading: " << "\n";
+		std::cout << "-> meta: " << metaFn << "\n";
+		std::cout << "-> data: " << cpu_movieFn << "\n";
+		std::cout << "-> gain: " << cpu_gainFn << "\n";
+		std::cout << "-> hasdefect: " << (cpu_hasDefect ? 1 : 0) << std::endl;
+	}
+
+	if (mgHasGain)
+	{
+		if (cpu_gainFn != cpu_loadedGainFn || !cpuGain)
+		{
+			// load into a temporary; commit gain and key together only on success
+			std::shared_ptr<MovieGain> fresh;
+
+			if (cpu_isEER)
+			{
+				int up = eer_upsampling;
+				if (up < 0) up = cpu_eerUpsampling;
+				EERRenderer renderer;
+				renderer.read(cpu_movieFn, up);
+				fresh = std::make_shared<MovieGain>();
+				renderer.loadEERGain(cpu_gainFn, fresh->img());
+				findZeroGain(*fresh);
+			}
+			else
+			{
+				fresh = sharedGain(cpu_gainFn);
+			}
+
+			cpuGain = fresh;
+			cpu_loadedGainFn = cpu_gainFn;
+		}
+
+		// mask pixels with zero gain (once per movie; the gain is fixed per movie)
+		if (cpu_maskNeedsGain)
+		{
+			const long nMask = NZYXSIZE(cpuMask);
+			for (long n : cpuGain->zeros)
+			{
+				if (n >= nMask) break;
+				DIRECT_MULTIDIM_ELEM(cpuMask, n) = true;
+			}
+			cpu_maskNeedsGain = false;
+			cpuMaskGen = nextDefectMaskGeneration();
+		}
+	}
+
+	readFnOut = cpu_movieFn;
+	hasGainOut = mgHasGain;
+	hasDefectOut = cpu_hasDefect;
+	isEEROut = cpu_isEER;
+	return true;
 }

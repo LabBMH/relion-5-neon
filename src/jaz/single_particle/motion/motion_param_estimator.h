@@ -25,8 +25,11 @@
 
 #include <src/image.h>
 #include <src/time.h>
+#include <src/jaz/math/Gaussian_process.h>
 
 #include <src/jaz/gravis/t4Vector.h>
+#include <utility>
+#include <vector>
 
 
 //#define TIMING 1
@@ -97,6 +100,9 @@ class MotionParamEstimator
 			
             bool debug;
 			std::string outPath;
+
+            // Per-micrograph cache of unit-sig_vel eigendecompositions keyed by sig_div_px
+            std::vector<std::vector<std::pair<double, GaussianProcess::UnitEigenDecomp>>> unitDecompCache;
 
             #ifdef TIMING
                 Timer paramTimer;

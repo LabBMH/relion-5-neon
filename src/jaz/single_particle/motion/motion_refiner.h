@@ -82,9 +82,18 @@ class MotionRefiner
 			bool debug, findShortestMovie;
 			
 			int nr_omp_threads;
+			int mpi_rank, mpi_size;
 			std::string outPath;
 			
 			std::string starFn, movie_toReplace, movie_replaceBy;
+
+			// Opt-in GPU options (ZERO CUDA calls unless --gpu explicitly passed)
+			bool do_gpu;
+			std::string gpu_ids;
+			int gpu_dev_id;
+			size_t min_free_gpu_bytes;
+
+			bool nothingToDo;
 			
 			// Allow continuation of crashed jobs
 			bool only_do_unfinished;

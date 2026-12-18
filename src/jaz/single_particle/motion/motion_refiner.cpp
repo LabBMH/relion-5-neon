@@ -20,6 +20,7 @@
 
 #include "motion_refiner.h"
 
+#include <src/mpi.h>
 #include <src/jaz/optimization/lbfgs.h>
 #include <src/jaz/single_particle/image_log.h>
 #include <src/jaz/single_particle/slice_helper.h>
@@ -33,17 +34,52 @@
 #include <src/jaz/single_particle/fsc_helper.h>
 #include <src/jaz/single_particle/img_proc/image_op.h>
 #include <src/jaz/single_particle/parallel_ft.h>
-#include <src/renderEER.h>
+
+#ifdef _CUDA_ENABLED
+#include <src/acc/cuda/cuda_reconstruct.h>
+#endif
 
 #include "gp_motion_fit.h"
 #include "motion_helper.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+
 using namespace gravis;
+
+namespace
+{
+inline bool isMotionRefinerMpiActive()
+{
+	int inited = 0, finalized = 0;
+	MPI_Initialized(&inited);
+	if (inited) MPI_Finalized(&finalized);
+	return (inited && !finalized);
+}
+
+inline bool isNoGpuMotionEnvSet()
+{
+	const char *env = std::getenv("RELION_NO_GPU_MOTION");
+	if (env == NULL || env[0] == '\0')
+		return false;
+	return !(env[0] == '0' && env[1] == '\0');
+}
+} // anonymous namespace
 
 MotionRefiner::MotionRefiner()
 :	motionParamEstimator(),
 	motionEstimator(),
-	frameRecombiner()
+	frameRecombiner(),
+	mpi_rank(0),
+	mpi_size(1),
+	do_gpu(false),
+	gpu_ids("default"),
+	gpu_dev_id(-1),
+	min_free_gpu_bytes(0),
+	nothingToDo(false)
 {
 }
 
@@ -72,11 +108,24 @@ void MotionRefiner::read(int argc, char **argv)
 	parser.addSection("Computational options");
 	
 	nr_omp_threads = textToInteger(parser.getOption("--j", "Number of (OMP) threads", "1"));
+	if (nr_omp_threads < 1) nr_omp_threads = 1;
 	particlesForFcc = textToInteger(parser.getOption("--B_parts", "Number of particles used for B-factor estimation (negative means all)", "-1"));
 	minMG = textToInteger(parser.getOption("--min_MG", "First micrograph index", "0"));
 	maxMG = textToInteger(parser.getOption("--max_MG", "Last micrograph index (default is to process all)", "-1"));
 	
 	micrographHandler.saveMem = parser.checkOption("--sbs", "Load movies slice-by-slice to save memory (slower)");
+
+	do_gpu = parser.checkOption("--gpu",
+		"Use available GPU resources for exact-FP64 Bayesian polishing (optional device ids: \"\", \"0\", \"0:1\")");
+	gpu_ids = parser.getOption("--gpu",
+		"Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+	double raw_free_gpu_mb = textToDouble(parser.getOption("--free_gpu_memory",
+		"GPU device memory (in Mb) to leave free after allocation.", "0"));
+	if (!std::isfinite(raw_free_gpu_mb) || raw_free_gpu_mb < 0.0 || raw_free_gpu_mb > 1e12)
+	{
+		REPORT_ERROR("Invalid --free_gpu_memory value.");
+	}
+	min_free_gpu_bytes = static_cast<size_t>(raw_free_gpu_mb * 1024.0 * 1024.0);
 	
 	parser.addSection("Expert options");
 	
@@ -115,6 +164,50 @@ void MotionRefiner::read(int argc, char **argv)
 
 void MotionRefiner::init()
 {
+	relionInitCpuThreading(nr_omp_threads);
+	EERRenderer::silenceTIFFWarnings();
+	nothingToDo = false;
+
+	// Strictly opt-in --gpu resolution: check RELION_NO_GPU_MOTION BEFORE any CUDA call!
+	gpu_dev_id = -1;
+	if (do_gpu && isNoGpuMotionEnvSet())
+	{
+		if (verb > 0)
+			std::cout << " + RELION_NO_GPU_MOTION is set - running on CPU." << std::endl;
+		do_gpu = false;
+	}
+#ifdef _CUDA_ENABLED
+	if (do_gpu)
+	{
+		std::vector<int> resolved_devs;
+		if (cudaResolveGpuDevices(gpu_ids, resolved_devs) && !resolved_devs.empty())
+		{
+			gpu_dev_id = resolved_devs[static_cast<size_t>(mpi_rank) % resolved_devs.size()];
+			if (verb > 0)
+			{
+				std::cout << " + Using opt-in GPU acceleration (--gpu " << gpu_ids
+				          << "), rank " << mpi_rank << " assigned CUDA device " << gpu_dev_id << std::endl;
+			}
+		}
+		else
+		{
+			if (verb > 0)
+				std::cerr << "+ WARNING: Could not resolve CUDA GPU device(s) for --gpu '" << gpu_ids
+				          << "' - falling back to CPU." << std::endl;
+			do_gpu = false;
+			gpu_dev_id = -1;
+		}
+	}
+#else
+	if (do_gpu)
+	{
+		if (verb > 0)
+			std::cerr << "+ WARNING: --gpu requested, but RELION was compiled without CUDA - running on CPU." << std::endl;
+		do_gpu = false;
+		gpu_dev_id = -1;
+	}
+#endif
+
 	if (outPath[outPath.length()-1] != '/')
 	{
 		outPath += "/";
@@ -141,7 +234,7 @@ void MotionRefiner::init()
 	{
 		std::stringstream sts0, sts1;
 		sts0 << minMG;
-		sts0 << allMdts.size();
+		sts1 << allMdts.size();
 		
 		REPORT_ERROR("ERROR: Cannot start with micrograph "+sts0.str()
 					 +" (--min_MG); only "+sts1.str()+" micrographs defined in "+starFn+".");
@@ -178,33 +271,73 @@ void MotionRefiner::init()
 		chosenMdts = allMdts;
 	}
 	
-	/* There are two options on how to handle movies of varying length:
-	  
-	   1)  Find the lowest frame-count in the selected dataset,
-		   and only extract that number of frames from all movies.
-		   (findShortestMovie == true)
-		   
-	   2)  Remove all movies of insufficient size from the dataset.
-		   If no --last_frame value is supplied, the length of the first
-		   movie is used as the reference length
-		   (findShortestMovie == false)
-	*/
-	
-	{
-		std::string metaFn = ""; // the first meta-star filename
-		double fractDose = 0.0; // the dose in the first meta-star (@TODO: support variable dose)
-		// => we don't need variable dose support as long as different motioncorr jobs are processed separately
-		int fc0; // the frame count in the first movie
-		
-		// initialise corrected/uncorrected micrograph dictionary, then load the header
-		// of the first movie (or read corrected_micrographs.star) to obtain:
-		// frame count, micrograph size and the fractional dose
-		micrographHandler.init(
-			chosenMdts, verb, nr_omp_threads, // in
-			fc0, fractDose, metaFn); // out
+	const bool use_mpi = (mpi_size > 1 && isMotionRefinerMpiActive());
 
-		chosenMdts = micrographHandler.cullMissingMovies(chosenMdts, verb);
-		
+	// Single-pass "general"-block scan on rank 0 + MPI_Bcast (eliminates N_ranks x 2 x N_mg STAR storm)
+	std::vector<int> kept_frame_counts;
+	std::vector<std::string> kept_movie_fns;
+	{
+		std::string metaFn = "";
+		double fractDose = 0.0;
+		int fc0 = 0;
+
+		micrographHandler.init(
+			chosenMdts, verb, nr_omp_threads,
+			fc0, fractDose, metaFn);
+
+		const int mc_init = static_cast<int>(chosenMdts.size());
+		std::vector<int> raw_frame_counts(mc_init, -1);
+		std::vector<std::string> raw_movie_fns;
+
+		if (mpi_rank == 0)
+		{
+			micrographHandler.scanMicrographsFast(chosenMdts, raw_frame_counts, raw_movie_fns, nr_omp_threads);
+		}
+		if (use_mpi && mc_init > 0)
+		{
+			MPI_Bcast(raw_frame_counts.data(), mc_init, MPI_INT, 0, MPI_COMM_WORLD);
+		}
+
+		std::vector<MetaDataTable> good_mdts;
+		std::vector<std::string> missing_names;
+		good_mdts.reserve(mc_init);
+		kept_frame_counts.reserve(mc_init);
+		if (mpi_rank == 0) kept_movie_fns.reserve(mc_init);
+
+		for (int m = 0; m < mc_init; m++)
+		{
+			if (raw_frame_counts[m] == -2)
+			{
+				std::string badMeta = micrographHandler.getMicrographMetadataFilename(chosenMdts[m], false);
+				REPORT_ERROR("MicrographModel::read: insufficient general information in " + badMeta);
+			}
+			if (raw_frame_counts[m] >= 0)
+			{
+				good_mdts.push_back(std::move(chosenMdts[m]));
+				kept_frame_counts.push_back(raw_frame_counts[m]);
+				if (mpi_rank == 0)
+					kept_movie_fns.push_back(raw_movie_fns[m]);
+			}
+			else if (verb > 0)
+			{
+				FileName fn_movie;
+				chosenMdts[m].getValueToString(EMDL_MICROGRAPH_NAME, fn_movie, 0);
+				missing_names.push_back(fn_movie);
+			}
+		}
+
+		if (verb > 0 && !missing_names.empty())
+		{
+			if (missing_names.size() == 1)
+				std::cerr << " - The movie for the following micrograph is missing:\n";
+			else
+				std::cerr << " - Movies for the following micrographs are missing:\n";
+			for (size_t i = 0; i < missing_names.size(); i++)
+				std::cerr << "       " << missing_names[i] << "\n";
+		}
+
+		chosenMdts = std::move(good_mdts);
+
 		if (!findShortestMovie)
 		{
 			if (micrographHandler.lastFrame < 0)
@@ -217,29 +350,134 @@ void MotionRefiner::init()
 				fc = micrographHandler.lastFrame - micrographHandler.firstFrame + 1;
 			}
 		}
-		
-		// metaFn is only needed for console output
-		// verb is needed since motionEstimator has not been initialised yet
+
 		motionEstimator.proposeDosePerFrame(fractDose, metaFn, verb);
 	}
-	
+
 	if (findShortestMovie)
 	{
-		// make sure we don't try to load too many frames
-		micrographHandler.findLowestFrameCount(chosenMdts, verb);
+		int fcmin = std::numeric_limits<int>::max();
+		for (size_t m = 0; m < kept_frame_counts.size(); m++)
+		{
+			if (kept_frame_counts[m] < fcmin) fcmin = kept_frame_counts[m];
+		}
+
+		if (micrographHandler.lastFrame >= fcmin)
+		{
+			if (verb > 0)
+			{
+				std::cout << " - Warning: some movies contain only " << fcmin
+				          << " frames. Unable to load frames " << (fcmin+1)
+				          << ".." << (micrographHandler.lastFrame+1) << " ( = --last_frame).\n";
+			}
+		}
+		else if (verb > 0)
+		{
+			std::cout << " + Max. frame number available in all movies: " << fcmin << "\n";
+		}
+
+		if (micrographHandler.lastFrame < 0 || micrographHandler.lastFrame > fcmin - 1)
+		{
+			micrographHandler.lastFrame = fcmin - 1;
+		}
 		fc = micrographHandler.lastFrame - micrographHandler.firstFrame + 1;
 	}
 	else
 	{
-		// remove movies of insufficient size
-		chosenMdts = micrographHandler.findLongEnoughMovies(
-					chosenMdts, micrographHandler.lastFrame+1, verb);
+		const int req_fc = micrographHandler.lastFrame + 1;
+		std::vector<MetaDataTable> long_mdts;
+		std::vector<std::string> short_names;
+		long_mdts.reserve(chosenMdts.size());
+
+		for (size_t m = 0; m < chosenMdts.size(); m++)
+		{
+			if (kept_frame_counts[m] < req_fc)
+			{
+				if (verb > 0)
+				{
+					short_names.push_back((mpi_rank == 0 && m < kept_movie_fns.size() && !kept_movie_fns[m].empty())
+						? kept_movie_fns[m] : micrographHandler.getMovieFilename(chosenMdts[m]));
+				}
+			}
+			else
+			{
+				long_mdts.push_back(std::move(chosenMdts[m]));
+			}
+		}
+
+		if (long_mdts.empty())
+		{
+			REPORT_ERROR_STR("ERROR: Not a single movie contains the requested number of frames ("
+			                 << req_fc << ")");
+		}
+
+		if (verb > 0 && !short_names.empty())
+		{
+			if (short_names.size() == 1)
+			{
+				std::cerr << " - The following micrograph does not contain "
+				          << req_fc << " frames. Particles in it will be ignored:\n";
+			}
+			else
+			{
+				std::cerr << " - The following micrographs do not contain "
+				          << req_fc << " frames. Particles in them will be ignored:\n";
+			}
+			for (size_t i = 0; i < short_names.size(); i++)
+			{
+				std::cerr << "       " << short_names[i] << "\n";
+			}
+		}
+
+		chosenMdts = std::move(long_mdts);
 	}
-	
+
+	// Single rank-0 --only_do_unfinished + shiny.star stat scan -> MPI_Bcast (zero race, zero N_ranks stat storm!)
+	const int mc_chosen = static_cast<int>(chosenMdts.size());
+	unsigned char shiny_star_exists = 0;
 	if (only_do_unfinished)
 	{
-		motionUnfinished = MotionEstimator::findUnfinishedJobs(chosenMdts, outPath);
-		recombUnfinished = frameRecombiner.findUnfinishedJobs(chosenMdts, outPath);
+		std::vector<unsigned char> m_unf(mc_chosen, 1);
+		std::vector<unsigned char> r_unf(mc_chosen, 1);
+
+		if (mpi_rank == 0)
+		{
+			const std::string suf = frameRecombiner.getOutputSuffix();
+			const int nt_stat = std::min(4, std::max(1, nr_omp_threads));
+
+			#pragma omp parallel for schedule(dynamic, 32) num_threads(nt_stat) if(nt_stat > 1 && mc_chosen >= 32)
+			for (int g = 0; g < mc_chosen; g++)
+			{
+				const std::string fn_root = getOutputFileNameRoot(outPath, chosenMdts[g]);
+				const bool mot_done = exists(fn_root + "_tracks.star")
+				                   && exists(fn_root + "_FCC_cc.mrc")
+				                   && exists(fn_root + "_FCC_w0.mrc")
+				                   && exists(fn_root + "_FCC_w1.mrc");
+				const bool rec_done = exists(fn_root + "_shiny" + suf + ".mrcs")
+				                   && exists(fn_root + "_shiny" + suf + ".star");
+				m_unf[g] = mot_done ? 0 : 1;
+				r_unf[g] = rec_done ? 0 : 1;
+			}
+			shiny_star_exists = exists(outPath + "shiny" + suf + ".star") ? 1 : 0;
+		}
+
+		if (use_mpi)
+		{
+			if (mc_chosen > 0)
+			{
+				MPI_Bcast(m_unf.data(), mc_chosen, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+				MPI_Bcast(r_unf.data(), mc_chosen, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+			}
+			MPI_Bcast(&shiny_star_exists, 1, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+		}
+
+		motionUnfinished.resize(mc_chosen);
+		recombUnfinished.resize(mc_chosen);
+		for (int g = 0; g < mc_chosen; g++)
+		{
+			motionUnfinished[g] = (m_unf[g] != 0);
+			recombUnfinished[g] = (r_unf[g] != 0);
+		}
 
 		motionMdts = selectMicrographs(chosenMdts, motionUnfinished);
 		recombMdts = selectMicrographs(chosenMdts, recombUnfinished);
@@ -306,25 +544,47 @@ void MotionRefiner::init()
 
 		motionUnfinished = std::vector<bool>(chosenMdts.size(), true);
 		recombUnfinished = std::vector<bool>(recombMdts.size(), true);
+
+		if (mpi_rank == 0)
+		{
+			shiny_star_exists = exists(outPath + "shiny" + frameRecombiner.getOutputSuffix() + ".star") ? 1 : 0;
+		}
+		if (use_mpi)
+		{
+			MPI_Bcast(&shiny_star_exists, 1, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+		}
 	}
 	
 	estimateParams = motionParamEstimator.anythingToDo();
 	estimateMotion = motionMdts.size() > 0;
 	recombineFrames = frameRecombiner.doingRecombination() && 
-	                  (recombMdts.size() > 0 || !exists(outPath + "shiny" + frameRecombiner.getOutputSuffix() + ".star"));
+	                  (recombMdts.size() > 0 || !shiny_star_exists);
 	generateStar = frameRecombiner.doingRecombination();
 	
 	bool doAnything = estimateParams || estimateMotion || recombineFrames;
 	bool needsReference = doAnything;
 
-	if (!doAnything) 
-		exit(0); //TODO: To be replaced with RELION_EXIT_SUCCESS	
+	if (!doAnything)
+	{
+		// Clean return so MPI_Finalize executes cleanly (instead of exit(0))
+		nothingToDo = true;
+		return;
+	}
 	
 	if (needsReference)
 	{
 		if (verb > 0) std::cout << " + Reading references ..." << std::endl;
 		
-		reference.load(verb, debug);
+		reference.loadMetadataAndFsc(verb, debug);
+		// Skip 3D half-map FFT/projector construction when only recombining already-aligned frames!
+		if (estimateMotion || estimateParams)
+		{
+			reference.loadProjectors(verb, debug, nr_omp_threads, do_gpu, gpu_dev_id, min_free_gpu_bytes);
+			if (use_mpi)
+			{
+				MPI_Barrier(MPI_COMM_WORLD);
+			}
+		}
 	}
 
 	micrographHandler.validatePixelSize(reference.angpix);
@@ -336,12 +596,13 @@ void MotionRefiner::init()
 		motionEstimator.init(
 			verb, fc, nr_omp_threads, debug, outPath,
 			&reference, &obsModel, &micrographHandler);
+		motionEstimator.configureGpu(do_gpu, gpu_dev_id, min_free_gpu_bytes);
 	}
+
+	frameRecombiner.configureGpu(do_gpu, gpu_dev_id, min_free_gpu_bytes);
 	
 	if (estimateParams)
 	{
-		//REPORT_ERROR("Parameter estimation currently not supported");
-		
 		if (verb > 0) std::cout << " + Initializing motion parameter estimator ..." << std::endl;
 		
 		motionParamEstimator.init(
@@ -352,12 +613,13 @@ void MotionRefiner::init()
 
 void MotionRefiner::run()
 {
+	if (nothingToDo) return;
+
 	if (estimateParams)
 	{
 		motionParamEstimator.run();
-		
+		motionEstimator.releaseGpu();
 		return;
-		// @TODO: apply the optimized parameters, then continue with motion estimation
 	}
 
 	const int mgc = chosenMdts.size();
@@ -381,63 +643,81 @@ void MotionRefiner::run()
 	if (recombineFrames)
 	{
 		double k_out_A = reference.pixToAng(reference.k_out);
+		const bool hasAlternating = (firstTotalMgWithoutFCC < mgc);
 
+		// ONLY tear down Pass 1 GPU context & host 3D projectors before Pass 2 when NOT in alternating mode!
+		if (!hasAlternating)
+		{
+			motionEstimator.releaseGpu();
+			reference.projectors[0].data.clear();
+			reference.projectors[1].data.clear();
+			reference.projectorsLoaded = false;
+		}
 
 		// Recombine movies that have already been aligned:
-		
+		frameRecombiner.setConcurrency(motionEstimator.getMgWorkersOption(), motionEstimator.getMgBindOption(),
+		                               motionEstimator.getLocalMpiRanks(), motionEstimator.getLocalMpiRank());
 		frameRecombiner.init(
 			allMdts, verb, reference.s, fc, k_out_A, reference.angpix,
 			nr_omp_threads, outPath, debug,
-			&reference, &obsModel, &micrographHandler);
+			&reference, &obsModel, &micrographHandler,
+			mpi_rank, mpi_size, &motionEstimator);
 		
 		frameRecombiner.process(recombMdts, 0, lastRecombMgForFCC);
 
-
 		// Then, align and recombine in an alternating pattern to minimize disk I/O:
-
-		motionEstimator.setVerbosity(0);
-		frameRecombiner.setVerbosity(0);
-
-		const int left = chosenMdts.size() - firstTotalMgWithoutFCC;
-		const int barstep = XMIPP_MAX(1, left/ 60);
-
-		if (verb > 0)
+		if (hasAlternating)
 		{
-			std::cout << " + Aligning and combining frames for micrographs ... " << std::endl;
-			init_progress_bar(mgc - firstTotalMgWithoutFCC);
-		}
+			motionEstimator.setVerbosity(0);
+			frameRecombiner.setVerbosity(0);
+			motionEstimator.setCacheLastMovieForRecomb(true);
 
-		for (int m = firstTotalMgWithoutFCC; m < mgc; m++)
-		{
-			// TODO: TAKANORI: micrograph handler can cache movie frames to avoid reading movies twice.
-			//                 (if --sbs, don't cache to save memory)
+			const int left = chosenMdts.size() - firstTotalMgWithoutFCC;
+			const int barstep = XMIPP_MAX(1, left / 60);
 
-			if (estimateMotion && motionUnfinished[m])
+			if (verb > 0)
 			{
-				motionEstimator.process(motionMdts, total2motion[m], total2motion[m], false);
+				std::cout << " + Aligning and combining frames for micrographs ... " << std::endl;
+				init_progress_bar(mgc - firstTotalMgWithoutFCC);
 			}
 
-			if (recombUnfinished[m])
+			for (int m = firstTotalMgWithoutFCC; m < mgc; m++)
 			{
-				frameRecombiner.process(recombMdts, total2recomb[m], total2recomb[m]);
+				if (estimateMotion && motionUnfinished[m])
+				{
+					motionEstimator.process(motionMdts, total2motion[m], total2motion[m], false);
+				}
+
+				if (recombUnfinished[m])
+				{
+					frameRecombiner.process(recombMdts, total2recomb[m], total2recomb[m]);
+				}
+
+				micrographHandler.clearMovieCache();
+
+				const int nr_done = m - firstTotalMgWithoutFCC;
+
+				if (verb > 0 && nr_done % barstep == 0)
+				{
+					progress_bar(nr_done);
+				}
 			}
 
-			const int nr_done = m - firstTotalMgWithoutFCC;
+			motionEstimator.setCacheLastMovieForRecomb(false);
 
-			if (verb > 0 && nr_done % barstep == 0)
+			if (verb > 0)
 			{
-				progress_bar(nr_done);
+				progress_bar(left);
 			}
 		}
 
-		if (verb > 0)
-		{
-			progress_bar(left);
-		}
+		motionEstimator.releaseGpu();
+		frameRecombiner.releaseGpu();
 	}
 	else
 	{
 		motionEstimator.process(motionMdts, firstMotionMgWithoutFCC, motionMdts.size()-1, true);
+		motionEstimator.releaseGpu();
 	}
 	
 	if (generateStar)
@@ -478,31 +758,65 @@ void MotionRefiner::combineEPSAndSTARfiles()
 
 	std::vector<int> n_OgPresent(obsModel.numberOfOpticsGroups(), 0);
 	std::vector<int> n_OgAbsent(obsModel.numberOfOpticsGroups(), 0);
-	for (long g = 0; g < allMdts.size(); g++)
+
+	const long n_all = static_cast<long>(allMdts.size());
+	const bool do_recomb = frameRecombiner.doingRecombination();
+	const std::string shiny_suffix = do_recomb ? ("_shiny" + frameRecombiner.getOutputSuffix() + ".star") : "";
+
+	std::vector<FileName> fn_roots(n_all);
+	std::vector<unsigned char> has_eps(n_all, 0);
+	std::vector<unsigned char> has_star(n_all, 0);
+	std::vector<MetaDataTable> per_mg_mdts(do_recomb ? n_all : 0);
+
+	const int nt_read = std::min(4, std::max(1, nr_omp_threads));
+	#pragma omp parallel for schedule(dynamic, 16) num_threads(nt_read) if(nt_read > 1 && n_all >= 16)
+	for (long g = 0; g < n_all; g++)
 	{
-		FileName fn_root = getOutputFileNameRoot(outPath, allMdts[g]);
-		
-		if (exists(fn_root+"_tracks.eps"))
+		fn_roots[g] = getOutputFileNameRoot(outPath, allMdts[g]);
+		if (exists(fn_roots[g] + "_tracks.eps"))
 		{
-			fn_eps.push_back(fn_root+"_tracks.eps");
+			has_eps[g] = 1;
 		}
-		
-		if (frameRecombiner.doingRecombination() && exists(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star"))
+		if (do_recomb && exists(fn_roots[g] + shiny_suffix))
 		{
-			MetaDataTable mdt;
-			mdt.read(fn_root+"_shiny" + frameRecombiner.getOutputSuffix() + ".star");
+			per_mg_mdts[g].read(fn_roots[g] + shiny_suffix);
+			has_star[g] = 1;
+		}
+	}
+
+	if (do_recomb)
+	{
+		size_t total_particles = 0;
+		for (long g = 0; g < n_all; g++)
+		{
+			if (has_star[g]) total_particles += static_cast<size_t>(per_mg_mdts[g].numberOfObjects());
+		}
+		if (total_particles > 0)
+		{
+			mdtAll.reserve(total_particles);
+		}
+	}
+
+	// Deterministic sequential merge in exact g = 0..allMdts.size()-1 order
+	for (long g = 0; g < n_all; g++)
+	{
+		if (has_eps[g])
+		{
+			fn_eps.push_back(fn_roots[g] + "_tracks.eps");
+		}
+		if (do_recomb && has_star[g])
+		{
+			MetaDataTable& mdt = per_mg_mdts[g];
 			mdtAll.append(mdt);
 
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(mdt)
 			{
 				n_OgPresent[obsModel.getOpticsGroup(mdt)]++;
 			}
+			mdt.clear();
 		}
 		else
 		{
-			// Non-processed particles belonging to micrographs not present in the MotionCorr STAR file
-			// Remove them from the output
-
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(allMdts[g])
 			{
 				n_OgAbsent[obsModel.getOpticsGroup(allMdts[g])]++;

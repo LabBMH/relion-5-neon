@@ -20,9 +20,17 @@
 
 #include "frame_recombiner.h"
 #include "motion_refiner.h"
+#include "motion_estimator.h"
 #include "motion_helper.h"
 
+#include <src/mpi.h>
+#include <src/ctf.h>
+#include <src/float16.h>
+#include <src/fftw_plan_cache.h>
+#include <src/mrcs_writer.h>
 #include <src/jaz/single_particle/micrograph_handler.h>
+#include <src/jaz/single_particle/movie_loader.h>
+#include <src/jaz/single_particle/spa_extraction.h>
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/single_particle/stack_helper.h>
 #include <src/jaz/single_particle/vtk_helper.h>
@@ -35,10 +43,90 @@
 #include <src/jaz/util/zio.h>
 #include <src/filename.h>
 
+#ifdef _CUDA_ENABLED
+#include <src/acc/cuda/cuda_motion_refine.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <sstream>
+
 using namespace gravis;
 
+namespace
+{
+inline bool isRecombMpiActive()
+{
+	int inited = 0, finalized = 0;
+	MPI_Initialized(&inited);
+	if (inited) MPI_Finalized(&finalized);
+	return (inited && !finalized);
+}
+
+inline void abortRecombJobCleanly()
+{
+	if (isRecombMpiActive())
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
+	else
+		exit(RELION_EXIT_ABORTED);
+}
+} // anonymous namespace
+
 FrameRecombiner::FrameRecombiner()
+	: mpi_rank(0),
+	  mpi_size(1),
+	  do_gpu(false),
+	  gpu_dev_id(-1),
+	  min_free_gpu_bytes(0),
+	  gpu_disabled_after_fail(false),
+	  gpu_ctx_sqMg(0),
+	  gpu_ctx_s_out(0),
+	  gpu_ctx_out_size(0),
+	  gpu_ctx_fc(0),
+	  gpu_batch_p(0),
+	  gpu_max_pc(0)
+#ifdef _CUDA_ENABLED
+	  , gpu_ctx(NULL)
+#endif
 {}
+
+FrameRecombiner::~FrameRecombiner()
+{
+	releaseGpu();
+}
+
+void FrameRecombiner::configureGpu(bool do_gpu_in, int gpu_dev_id_in, size_t min_free_gpu_bytes_in)
+{
+	if (do_gpu != do_gpu_in || gpu_dev_id != gpu_dev_id_in)
+	{
+		releaseGpu();
+	}
+	do_gpu = do_gpu_in;
+	gpu_dev_id = gpu_dev_id_in;
+	min_free_gpu_bytes = min_free_gpu_bytes_in;
+	gpu_disabled_after_fail = false;
+}
+
+void FrameRecombiner::releaseGpu()
+{
+#ifdef _CUDA_ENABLED
+	if (gpu_ctx != NULL)
+	{
+		cudaMotionPass2Destroy(gpu_ctx);
+		gpu_ctx = NULL;
+	}
+#endif
+	gpu_ctx_sqMg = 0;
+	gpu_ctx_s_out = 0;
+	gpu_ctx_out_size = 0;
+	gpu_ctx_fc = 0;
+	gpu_batch_p = 0;
+	gpu_max_pc = 0;
+}
 
 void FrameRecombiner::read(IOParser& parser, int argc, char* argv[])
 {
@@ -55,6 +143,7 @@ void FrameRecombiner::read(IOParser& parser, int argc, char* argv[])
 	bfacFn = parser.getOption("--bfactors", "A .star file with external B/k-factors", "");
 	bfac_diag = parser.checkOption("--diag_bfactor", "Write out B/k-factor diagnostic data");
 	suffix = parser.getOption("--suffix", "Add this suffix to shiny MRCS and STAR files", "");
+	recomb_workers = textToInteger(parser.getOption("--recomb_workers", "CPU engine: concurrent movies per rank in frame recombination (-1 = same as --mg_workers, 0 = auto, 1 = off)", "-1"));
 
 	do_recenter = parser.checkOption("--recenter", "Re-center particle according to rlnOriginX/Y in --reextract_data_star STAR file");
 	recenter_x = textToFloat(parser.getOption("--recenter_x", "X-coordinate (in pixel inside the reference) to recenter re-extracted data on", "0."));
@@ -105,7 +194,10 @@ void FrameRecombiner::init(
 	int nr_omp_threads, std::string outPath, bool debug,
 	ReferenceMap* reference,
 	ObservationModel* obsModel,
-	MicrographHandler* micrographHandler)
+	MicrographHandler* micrographHandler,
+	int mpi_rank_in,
+	int mpi_size_in,
+	const MotionEstimator* motionEst)
 {
 	this->verb = verb;
 	this->s_ref = s_ref;
@@ -119,54 +211,8 @@ void FrameRecombiner::init(
 	this->micrographHandler = micrographHandler;
 	this->angpix_ref = angpix_ref;
 	this->maxFreq = maxFreq;
-
-	/*
-	  OLD:
-
-		neither window nor scale provided:
-
-			angpix_out = angpix_ref
-			s_out = s_ref
-
-		only window provided:
-
-			angpix_out = angpix_ref
-			s_out = window * angpix_mov / angpix_ref
-
-		only scale provided:
-
-			window = s_ref * angpix_mov / angpix_ref
-			angpix_out = angpix_mov * window / scale
-			s_out = scale
-
-		both provided:
-
-			angpix_out = angpix_mov * window / scale
-			s_out = scale
-
-	  NEW:
-
-		neither window nor scale provided:
-
-			angpix_out = angpix(particle)
-			s_out = box_size(particle)
-
-		only window provided:
-
-			angpix_out = angpix(particle)
-			s_out = window * angpix_mov / angpix(particle)
-
-		only scale provided:
-
-			window_mov = box_size(particle) * angpix(particle) / angpix_mov
-			angpix_out = angpix_mov * window_mov / scale
-			s_out = scale
-
-		both provided:
-
-			angpix_out = angpix_mov * window / scale
-			s_out = scale
-	*/
+	this->mpi_rank = mpi_rank_in;
+	this->mpi_size = std::max(1, mpi_size_in);
 
 	const int nog = obsModel->numberOfOpticsGroups();
 
@@ -177,10 +223,8 @@ void FrameRecombiner::init(
 	data_angpix.resize(nog);
 	freqWeights.resize(nog);
 
-	const double angpix_mov = micrographHandler->movie_angpix; // TODO: TAKANORI: make sure the movie_angpix is the same for all micrographs
+	const double angpix_mov = micrographHandler->movie_angpix;
 
-	// The optics group is used only to account for different pixel sizes.
-	// Dose weighting uses information from all optics groups.
 	for (int og = 0; og < nog; og++)
 	{
 		if (box_arg > 0) s_mov[og] = box_arg;
@@ -215,27 +259,452 @@ void FrameRecombiner::init(
 			                 << "You are trying to extract squares of size " << s_mov[og] << " px from the movies and "
 			                 << "scale them up to " << s_out[og] << " px\n");
 		}
+	}
 
-		// Either calculate weights from FCC or from user-provided B-factors
-		const bool hasBfacs = bfacFn != "";
-		std::stringstream sts;
-		sts << "optics-group-" << (og + 1);
+	// Either calculate weights from FCC (in-RAM MPI_Reduce + rank-0-only disk fallback & write + MPI_Bcast)
+	// or from user-provided B-factors
+	const bool hasBfacs = (bfacFn != "");
 
-		if (!hasBfacs)
+	if (!hasBfacs)
+	{
+		const size_t n_mgs = allMdts.size();
+		const size_t n_fcc = static_cast<size_t>(std::max(0, this->fc)) * static_cast<size_t>(std::max(0, this->sh_ref));
+		const bool use_mpi = (mpi_size > 1 && isRecombMpiActive());
+
+		std::vector<double> local_data(n_fcc, 0.0), local_wgh0(n_fcc, 0.0), local_wgh1(n_fcc, 0.0);
+		std::vector<unsigned char> local_inc(n_mgs, 0);
+
+		if (motionEst != NULL && motionEst->hasRamFcc() &&
+		    motionEst->getRamFccShRef() == this->sh_ref &&
+		    motionEst->getRamFccFc() == this->fc)
 		{
-			freqWeights[og] = weightsFromFCC(allMdts, s_out[og], angpix_out[og], sts.str());
+			local_data = motionEst->getRamFccData();
+			local_wgh0 = motionEst->getRamFccWgh0();
+			local_wgh1 = motionEst->getRamFccWgh1();
+			const std::set<std::string>& roots = motionEst->getRamFccRoots();
+			for (size_t g = 0; g < n_mgs; g++)
+			{
+				FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, allMdts[g]);
+				if (roots.count(fn_root) > 0)
+					local_inc[g] = 1;
+			}
+		}
+
+		std::vector<double> global_data, global_wgh0, global_wgh1;
+		std::vector<unsigned char> global_inc;
+
+		if (use_mpi)
+		{
+			if (mpi_rank == 0)
+			{
+				global_data.assign(n_fcc, 0.0);
+				global_wgh0.assign(n_fcc, 0.0);
+				global_wgh1.assign(n_fcc, 0.0);
+				global_inc.assign(n_mgs, 0);
+			}
+			if (n_fcc > 0)
+			{
+				MPI_Reduce(local_data.data(), mpi_rank == 0 ? global_data.data() : NULL,
+				           static_cast<int>(n_fcc), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+				MPI_Reduce(local_wgh0.data(), mpi_rank == 0 ? global_wgh0.data() : NULL,
+				           static_cast<int>(n_fcc), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+				MPI_Reduce(local_wgh1.data(), mpi_rank == 0 ? global_wgh1.data() : NULL,
+				           static_cast<int>(n_fcc), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+			}
+			if (n_mgs > 0)
+			{
+				MPI_Reduce(local_inc.data(), mpi_rank == 0 ? global_inc.data() : NULL,
+				           static_cast<int>(n_mgs), MPI_UNSIGNED_CHAR, MPI_MAX, 0, MPI_COMM_WORLD);
+			}
 		}
 		else
+		{
+			global_data = std::move(local_data);
+			global_wgh0 = std::move(local_wgh0);
+			global_wgh1 = std::move(local_wgh1);
+			global_inc  = std::move(local_inc);
+		}
+
+		int hdr_bcast[3] = { this->sh_ref, this->s_ref, this->fc };
+		std::vector<double> bk_flat;
+
+		// Rank 0 ONLY reads any missing disk FCCs (e.g. from --only_do_unfinished), fits B/k, and writes outputs!
+		if (mpi_rank == 0)
+		{
+			if (debug && verb > 0)
+			{
+				std::cout << " + Summing up FCCs..." << std::endl;
+			}
+
+			bool has_ram_any = false;
+			for (size_t g = 0; g < n_mgs; g++)
+			{
+				if (global_inc[g]) { has_ram_any = true; break; }
+			}
+
+			Image<RFLOAT> fccData(this->sh_ref, this->fc);
+			Image<RFLOAT> fccWgh0(this->sh_ref, this->fc);
+			Image<RFLOAT> fccWgh1(this->sh_ref, this->fc);
+			fccData.data.initZeros();
+			fccWgh0.data.initZeros();
+			fccWgh1.data.initZeros();
+
+			bool first_dim = !has_ram_any;
+			if (has_ram_any)
+			{
+				for (int y = 0; y < this->fc; y++)
+				for (int x = 0; x < this->sh_ref; x++)
+				{
+					const size_t k = static_cast<size_t>(y) * static_cast<size_t>(this->sh_ref) + static_cast<size_t>(x);
+					fccData(y, x) = global_data[k];
+					fccWgh0(y, x) = global_wgh0[k];
+					fccWgh1(y, x) = global_wgh1[k];
+				}
+			}
+
+			Image<RFLOAT> fccDataMg, fccWgh0Mg, fccWgh1Mg;
+			for (size_t g = 0; g < n_mgs; g++)
+			{
+				if (global_inc[g]) continue;
+
+				FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, allMdts[g]);
+				if (!( exists(fn_root + "_FCC_cc.mrc")
+					&& exists(fn_root + "_FCC_w0.mrc")
+					&& exists(fn_root + "_FCC_w1.mrc")))
+				{
+					continue;
+				}
+
+				fccDataMg.read(fn_root + "_FCC_cc.mrc");
+				fccWgh0Mg.read(fn_root + "_FCC_w0.mrc");
+				fccWgh1Mg.read(fn_root + "_FCC_w1.mrc");
+
+				if (first_dim)
+				{
+					this->sh_ref = fccDataMg.data.xdim;
+					this->s_ref  = 2 * (this->sh_ref - 1);
+					this->fc     = fccDataMg.data.ydim;
+
+					fccData = Image<RFLOAT>(this->sh_ref, this->fc);
+					fccWgh0 = Image<RFLOAT>(this->sh_ref, this->fc);
+					fccWgh1 = Image<RFLOAT>(this->sh_ref, this->fc);
+					fccData.data.initZeros();
+					fccWgh0.data.initZeros();
+					fccWgh1.data.initZeros();
+					first_dim = false;
+				}
+
+				const int y_lim = std::min<int>(this->fc, fccDataMg.data.ydim);
+				const int x_lim = std::min<int>(this->sh_ref, fccDataMg.data.xdim);
+				for (int y = 0; y < y_lim; y++)
+				for (int x = 0; x < x_lim; x++)
+				{
+					if (fccDataMg(y, x) == fccDataMg(y, x)) fccData(y, x) += fccDataMg(y, x);
+					if (fccWgh0Mg(y, x) == fccWgh0Mg(y, x)) fccWgh0(y, x) += fccWgh0Mg(y, x);
+					if (fccWgh1Mg(y, x) == fccWgh1Mg(y, x)) fccWgh1(y, x) += fccWgh1Mg(y, x);
+				}
+			}
+
+			Image<RFLOAT> fcc(this->sh_ref, this->fc);
+			for (int y = 0; y < this->fc; y++)
+			for (int x = 0; x < this->sh_ref; x++)
+			{
+				const double wgh = sqrt(fccWgh0(y, x) * fccWgh1(y, x));
+				fcc(y, x) = (wgh > 0.0) ? (fccData(y, x) / wgh) : 0.0;
+			}
+
+			if (debug) std::cout << "done\n";
+
+			k0 = (int) reference->angToPix(k0a);
+			if (!outerFreqKnown())
+			{
+				k1a = maxFreq;
+			}
+			k1 = (int) reference->angToPix(k1a);
+
+			if (verb > 0)
+			{
+				std::cout << " + Fitting B/k-factors using FCCs from all particles between " << k0 << " and " << k1 << " pixels, or "
+				          << k0a << " and " << k1a << " Angstrom ..." << std::endl;
+			}
+
+			std::pair<std::vector<d2Vector>, std::vector<double>> bkFacs = DamageHelper::fitBkFactors(fcc, k0, k1);
+
+			const double cf = 8.0 * angpix_ref * angpix_ref * this->sh_ref * this->sh_ref;
+
+			if (bfac_diag)
+			{
+				mktree(outPath + "/bfacs");
+
+				Image<RFLOAT> bfacFit = DamageHelper::renderBkFit(bkFacs, this->sh_ref, this->fc);
+				Image<RFLOAT> bfacFitNoScale = DamageHelper::renderBkFit(bkFacs, this->sh_ref, this->fc, true);
+
+				ImageLog::write(bfacFit, outPath + "/bfacs/glob_Bk-fit");
+				ImageLog::write(bfacFitNoScale, outPath + "/bfacs/glob_Bk-fit_noScale");
+				ImageLog::write(fcc, outPath + "/bfacs/glob_Bk-data");
+
+				std::ofstream bfacsDat(outPath + "/bfacs/Bfac.dat");
+				std::ofstream kfacsDat(outPath + "/bfacs/kfac.dat");
+
+				for (int i = 0; i < this->fc; i++)
+				{
+					double sig = bkFacs.first[i].x;
+					double b = -cf / (sig * sig);
+
+					bfacsDat << i << " " << b << std::endl;
+					kfacsDat << i << " " << log(bkFacs.first[i].y) << std::endl;
+				}
+				bfacsDat.close();
+				kfacsDat.close();
+			}
+
+			MetaDataTable mdt;
+			mdt.setName("perframe_bfactors");
+			for (int f = 0; f < this->fc; f++)
+			{
+				double sig = bkFacs.first[f].x;
+				double b = -cf / (sig * sig);
+				double k = log(bkFacs.first[f].y);
+
+				mdt.addObject();
+				mdt.setValue(EMDL_IMAGE_FRAME_NR, f);
+				mdt.setValue(EMDL_POSTPROCESS_BFACTOR, b);
+				mdt.setValue(EMDL_POSTPROCESS_GUINIER_FIT_INTERCEPT, k);
+			}
+			mdt.write(outPath + "/bfactors.star");
+
+			CPlot2D plot2D("Polishing B-factors");
+			plot2D.SetXAxisSize(600);
+			plot2D.SetYAxisSize(400);
+			plot2D.SetDrawLegend(false);
+			plot2D.SetXAxisTitle("movie frame");
+			plot2D.SetYAxisTitle("B-factor");
+			mdt.addToCPlot2D(&plot2D, EMDL_IMAGE_FRAME_NR, EMDL_POSTPROCESS_BFACTOR);
+			plot2D.OutputPostScriptPlot(outPath + "bfactors.eps");
+
+			CPlot2D plot2Db("Polishing scale-factors");
+			plot2Db.SetXAxisSize(600);
+			plot2Db.SetYAxisSize(400);
+			plot2Db.SetDrawLegend(false);
+			plot2Db.SetXAxisTitle("movie frame");
+			plot2Db.SetYAxisTitle("Scale-factor");
+			mdt.addToCPlot2D(&plot2Db, EMDL_IMAGE_FRAME_NR, EMDL_POSTPROCESS_GUINIER_FIT_INTERCEPT);
+			plot2Db.OutputPostScriptPlot(outPath + "scalefactors.eps");
+
+			hdr_bcast[0] = this->sh_ref;
+			hdr_bcast[1] = this->s_ref;
+			hdr_bcast[2] = this->fc;
+			bk_flat.resize(static_cast<size_t>(this->fc) * 2);
+			for (int f = 0; f < this->fc; f++)
+			{
+				bk_flat[f * 2 + 0] = bkFacs.first[f].x;
+				bk_flat[f * 2 + 1] = bkFacs.first[f].y;
+			}
+		}
+
+		if (use_mpi)
+		{
+			MPI_Bcast(hdr_bcast, 3, MPI_INT, 0, MPI_COMM_WORLD);
+			this->sh_ref = hdr_bcast[0];
+			this->s_ref  = hdr_bcast[1];
+			this->fc     = hdr_bcast[2];
+			if (mpi_rank != 0)
+			{
+				bk_flat.resize(static_cast<size_t>(this->fc) * 2);
+			}
+			if (this->fc > 0)
+			{
+				MPI_Bcast(bk_flat.data(), this->fc * 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+			}
+		}
+
+		std::vector<d2Vector> bkFacsFirst(this->fc);
+		for (int f = 0; f < this->fc; f++)
+		{
+			bkFacsFirst[f] = d2Vector(bk_flat[f * 2 + 0], bk_flat[f * 2 + 1]);
+		}
+
+		// Every rank computes freqWeights[og] locally preserving the EXACT stock if (s == s_ref) branch!
+		for (int og = 0; og < nog; og++)
+		{
+			std::vector<d2Vector> bkFacsRescaled(this->fc);
+			if (s_out[og] == this->s_ref)
+			{
+				bkFacsRescaled = bkFacsFirst;
+			}
+			else
+			{
+				for (int f = 0; f < this->fc; f++)
+				{
+					bkFacsRescaled[f].x = (s_out[og] * angpix_out[og]) * bkFacsFirst[f].x / (double)(this->s_ref * angpix_ref);
+					bkFacsRescaled[f].y = bkFacsFirst[f].y;
+				}
+			}
+
+			freqWeights[og] = DamageHelper::computeWeights(bkFacsRescaled, sh_out[og]);
+		}
+
+		if (bfac_diag && mpi_rank == 0 && nog > 0)
+		{
+			ImageLog::write(freqWeights[nog - 1], outPath + "/bfacs/freqWeights");
+		}
+	}
+	else
+	{
+		for (int og = 0; og < nog; og++)
 		{
 			freqWeights[og] = weightsFromBfacs(allMdts, s_out[og], angpix_out[og]);
 		}
 	}
 }
 
+#ifdef _CUDA_ENABLED
+bool FrameRecombiner::ensureGpuPass2Context(int sqMg, int s_out_mg, int out_size)
+{
+	if (!do_gpu || gpu_dev_id < 0 || gpu_disabled_after_fail)
+		return false;
+	if (sqMg <= 0 || s_out_mg <= 0 || (s_out_mg % 2) != 0 || out_size <= 0 || out_size > s_out_mg || fc <= 0)
+		return false;
+
+	if (gpu_ctx != NULL &&
+	    gpu_ctx_sqMg == sqMg &&
+	    gpu_ctx_s_out == s_out_mg &&
+	    gpu_ctx_out_size == out_size &&
+	    gpu_ctx_fc == fc)
+	{
+		return true;
+	}
+
+	releaseGpu();
+
+	const int ogc = obsModel->numberOfOpticsGroups();
+	std::vector<CudaMotionOpticsHost> opticsHost(ogc);
+	for (int og = 0; og < ogc; og++)
+	{
+		CudaMotionOpticsHost& oh = opticsHost[og];
+		oh.gamma_offset = (do_ctf_multiply && obsModel->hasEvenZernike)
+			? obsModel->getGammaOffset(og, s_out_mg).getData() : NULL;
+		oh.phase_corr = NULL;
+		oh.mtf_img = NULL;
+		oh.has_mag = obsModel->hasMagMatrices ? 1 : 0;
+		if (oh.has_mag)
+		{
+			const Matrix2D<RFLOAT>& M = obsModel->getMagMatrix(og);
+			oh.m00 = M(0, 0); oh.m01 = M(0, 1);
+			oh.m10 = M(1, 0); oh.m11 = M(1, 1);
+		}
+		else
+		{
+			oh.m00 = 1.0; oh.m01 = 0.0;
+			oh.m10 = 0.0; oh.m11 = 1.0;
+		}
+	}
+
+	CudaMotionPass2Config cfg;
+	cfg.gpu_dev_id     = gpu_dev_id;
+	cfg.min_free_bytes = min_free_gpu_bytes;
+	cfg.sqMg           = sqMg;
+	cfg.s_out          = s_out_mg;
+	cfg.out_size       = out_size;
+	cfg.fc             = fc;
+
+	std::string fail_reason;
+	gpu_ctx = cudaMotionPass2Create(
+		cfg, opticsHost.data(), ogc,
+		gpu_batch_p, gpu_max_pc, fail_reason);
+
+	if (gpu_ctx == NULL)
+	{
+		if (verb > 0)
+		{
+			std::cout << " + GPU Pass 2 unavailable (" << fail_reason
+			          << "); falling back to multi-threaded CPU." << std::endl;
+		}
+		gpu_disabled_after_fail = true;
+		return false;
+	}
+
+	gpu_ctx_sqMg = sqMg;
+	gpu_ctx_s_out = s_out_mg;
+	gpu_ctx_out_size = out_size;
+	gpu_ctx_fc = fc;
+	if (verb > 0)
+	{
+		std::cout << " + GPU Pass 2 (exact FP64) initialized on device " << gpu_dev_id
+		          << " (batch_p=" << gpu_batch_p << ", max_pc=" << gpu_max_pc
+		          << ", sqMg=" << sqMg << ", s_out=" << s_out_mg << ")." << std::endl;
+	}
+	return true;
+}
+#endif
+
 void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_start, long g_end)
 {
-	int barstep;
-	int my_nr_micrographs = g_end - g_start + 1;
+	std::vector<long> mg_indices;
+	if (g_end >= g_start)
+	{
+		mg_indices.reserve(static_cast<size_t>(g_end - g_start + 1));
+		for (long g = g_start; g <= g_end; g++)
+		{
+			mg_indices.push_back(g);
+		}
+	}
+	processList(mdts, mg_indices);
+}
+
+void FrameRecombiner::validateTracks(
+		const std::vector<std::vector<d2Vector>>& priorShift,
+		int pc, int fc, const std::string& fn_root)
+{
+	std::string bad;
+	if (static_cast<int>(priorShift.size()) != pc)
+	{
+		bad = std::to_string(priorShift.size()) + " tracks for " + std::to_string(pc) + " particles";
+	}
+	for (int p = 0; bad.empty() && p < pc; p++)
+	{
+		if (static_cast<int>(priorShift[p].size()) < fc)
+		{
+			bad = "particle " + std::to_string(p + 1) + " has " + std::to_string(priorShift[p].size())
+			    + " of " + std::to_string(fc) + " frames";
+		}
+		for (int f = 0; bad.empty() && f < fc; f++)
+		{
+			const d2Vector v = priorShift[p][f];
+			if (!std::isfinite(v.x) || !std::isfinite(v.y) || std::abs(v.x) > 1e6 || std::abs(v.y) > 1e6)
+			{
+				bad = "particle " + std::to_string(p + 1) + ", frame " + std::to_string(f + 1)
+				    + " has an invalid shift";
+			}
+		}
+	}
+	if (!bad.empty())
+	{
+		REPORT_ERROR("FrameRecombiner: invalid motion tracks in " + fn_root + "_tracks.star: " + bad
+		             + ". Delete it (and the FCC files) and re-run the motion fit for this micrograph.");
+	}
+}
+
+void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const std::vector<long>& mg_indices)
+{
+	const long my_nr_micrographs = static_cast<long>(mg_indices.size());
+	if (my_nr_micrographs <= 0) return;
+
+	// CPU polishing engine: the default CPU path. It also takes over when
+	// the opt-in GPU path is unavailable or fails (see below).
+	bool cpuEngine = MotionEstimator::cpuEngineEnabled();
+	bool gpuWanted = false;
+#ifdef _CUDA_ENABLED
+	gpuWanted = do_gpu && gpu_dev_id >= 0 && !gpu_disabled_after_fail;
+#endif
+	if (!gpuWanted && cpuEngine)
+	{
+		if (processListCpu(mdts, mg_indices))
+			return;
+		cpuEngine = false;
+	}
+
+	int barstep = 1;
 	const RFLOAT ref_angpix = reference->angpix;
 	const RFLOAT coords_angpix = micrographHandler->coords_angpix;
 
@@ -243,20 +712,39 @@ void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_sta
 	{
 		std::cout << " + Combining frames for micrographs ... " << std::endl;
 		init_progress_bar(my_nr_micrographs);
-		barstep = XMIPP_MAX(1, my_nr_micrographs/ 60);
+		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
 
-	std::vector<ParFourierTransformer> fts(nr_omp_threads);
+	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1);
+	MovieLoader::AsyncMoviePrefetcher prefetcher;
 
 	int pctot = 0;
 	long nr_done = 0;
+	FileName prevdir = "";
 
-	for (long g = g_start; g <= g_end; g++)
+	for (long idx = 0; idx < my_nr_micrographs; idx++)
 	{
-		// Abort through the pipeline_control system, TODO: check how this goes with MPI....
+		const long g = mg_indices[idx];
+
 		if (pipeline_control_check_abort_job())
 		{
-			exit(RELION_EXIT_ABORTED);
+			prefetcher.stop();
+			abortRecombJobCleanly();
+		}
+
+		// Enqueue 1-movie-ahead async prefetch for the next micrograph
+		if (use_prefetch && idx + 1 < my_nr_micrographs)
+		{
+			const long g_next = mg_indices[idx + 1];
+			if (mdts[g_next].numberOfObjects() > 0)
+			{
+				MovieLoader::AsyncMoviePrefetcher::Request req;
+				if (micrographHandler->buildPrefetchRequest(
+						mdts[g_next], micrographHandler->firstFrame, fc, req))
+				{
+					prefetcher.enqueue(req);
+				}
+			}
 		}
 
 		const int pc = mdts[g].numberOfObjects();
@@ -268,166 +756,548 @@ void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_sta
 
 		// optics group representative of this micrograph
 		// (only the pixel and box sizes have to be identical)
-		int ogmg = obsModel->getOpticsGroup(mdtOut, 0);
+		const int ogmg = obsModel->getOpticsGroup(mdtOut, 0);
 
 		if (!obsModel->allPixelAndBoxSizesIdentical(mdtOut))
 		{
 			std::cerr << "WARNING: varying pixel or box sizes detected in "
 			          << MotionRefiner::getOutputFileNameRoot(outPath, mdtOut)
 			          << " - skipping micrograph." << std::endl;
-
 			continue;
 		}
 
-
 		FileName fn_root = MotionRefiner::getOutputFileNameRoot(outPath, mdtOut);
-		std::vector<std::vector<d2Vector>> priorShift;
-		priorShift = MotionHelper::readTracksInPix(fn_root + "_tracks.star", angpix_out[ogmg]);
+		FileName newdir = fn_root.beforeLastOf("/");
+		if (newdir != prevdir)
+		{
+			ZIO::makeDir(newdir);
+			prevdir = newdir;
+		}
 
-		const std::string movieFn = micrographHandler->getMovieFilename(mdtOut);
-		const bool isCompressedMRC = CompressedMRCReader::isCompressedMRC(movieFn);
-		const bool readAtOnce = isCompressedMRC;
+		std::vector<std::vector<d2Vector>> priorShift =
+			MotionHelper::readTracksInPix(fn_root + "_tracks.star", angpix_out[ogmg]);
 
-		std::vector<std::vector<d2Vector>> shift(pc);
-			
+		validateTracks(priorShift, pc, fc, fn_root);
+
 		for (int p = 0; p < pc; p++)
 		{
-			int og = obsModel->getOpticsGroup(mdtOut, p);
-			
+			const int og = obsModel->getOpticsGroup(mdtOut, p);
+
 			if (obsModel->getBoxSize(og) != s_out[og])
 			{
 				obsModel->setBoxSize(og, s_out[og]);
 			}
-			
 			if (obsModel->getPixelSize(og) != angpix_out[og])
 			{
 				obsModel->setPixelSize(og, angpix_out[og]);
 			}
-			
-			shift[p].resize(readAtOnce ? fc : 1, d2Vector(0));
 		}
-		
+
 		if (do_recenter)
 		{
 			recenterParticles(mdtOut, ref_angpix, coords_angpix);
 		}
-		
-		const int out_size = crop_arg > 0 ? crop_arg : s_out[ogmg];
-		
-		
-		BufferedImage<Complex> sumStack(sh_out[ogmg], s_out[ogmg], pc);
-		sumStack.fill(Complex(0,0));
 
-		// This is an ugly code duplication.
-		// Frame-by-frame reading (the normal route) is more memory efficient but
-		// calling loadMovie every frame is prohibitively slow for compressed MRC.
-		// Ideally, loadMovie should be refactored to take an existing
-		// CompressedMRCReader (and probably EERRenderer).
-		if (readAtOnce)
+		const int s_out_mg  = s_out[ogmg];
+		const int sh_out_mg = sh_out[ogmg];
+		const int out_size  = (crop_arg > 0) ? crop_arg : s_out_mg;
+		if (out_size > s_out_mg)
 		{
-			std::vector<std::vector<Image<Complex>>> fullFrame = micrographHandler->loadMovie(
-						mdtOut, s_out[ogmg], angpix_out[ogmg], fts,
-						&priorShift, &shift, data_angpix[ogmg]);
-
-			for (int f = 0; f < fc; f++)
-			{
-				#pragma omp parallel for num_threads(nr_omp_threads)
-				for (int p = 0; p < pc; p++)
-				{
-					RawImage<Complex> obs(fullFrame[p][f]);
-
-					Translation::shiftInFourierSpace2D(obs, -shift[p][f].x, -shift[p][f].y);
-
-					for (int y = 0; y < s_out[ogmg]; y++)
-					for (int x = 0; x < sh_out[ogmg]; x++)
-					{
-						sumStack(x,y,p) += freqWeights[ogmg][f](y,x) * obs(x,y);
-					}
-				}
-			}
-		}
-		else
-		{
-			for (int f = 0; f < fc; f++)
-			{
-				std::vector<std::vector<gravis::d2Vector>> priorShift_f(pc);
-				
-				for (int p = 0; p < pc; p++)
-				{
-					priorShift_f[p] = {priorShift[p][f]};
-				}
-
-				std::vector<std::vector<Image<Complex>>> fullFrame = micrographHandler->loadMovie(
-							mdtOut, s_out[ogmg], angpix_out[ogmg], fts,
-							&priorShift_f, &shift, data_angpix[ogmg], f);
-
-				#pragma omp parallel for num_threads(nr_omp_threads)
-				for (int p = 0; p < pc; p++)
-				{
-					RawImage<Complex> obs(fullFrame[p][0]);
-
-					Translation::shiftInFourierSpace2D(obs, -shift[p][0].x, -shift[p][0].y);
-
-					for (int y = 0; y < s_out[ogmg]; y++)
-					for (int x = 0; x < sh_out[ogmg]; x++)
-					{
-						sumStack(x,y,p) += freqWeights[ogmg][f](y,x) * obs(x,y);
-					}
-				}
-			}
+			REPORT_ERROR_STR("FrameRecombiner::process: --crop (" << out_size
+			                 << ") cannot exceed output box size (" << s_out_mg << ").");
 		}
 
-		Image<RFLOAT> outStack_xmipp(out_size, out_size, 1, pc);
-		RawImage<RFLOAT> outStack(outStack_xmipp);
+		const size_t n2d = static_cast<size_t>(s_out_mg) * static_cast<size_t>(sh_out_mg);
 
-		#pragma omp parallel for num_threads(nr_omp_threads)
-		for (int p = 0; p < pc; p++)
-		{
-			BufferedImage<Complex> sumCopy = sumStack.getSliceRef(p);
-			
-			if (do_ctf_multiply)
-			{
-				CTF ctf;
-				ctf.readByGroup(mdtOut, obsModel, p);
-				int og = obsModel->getOpticsGroup(mdtOut, p);
-				
-				MultidimArray<RFLOAT> ctfImg_xmipp;
-				ctfImg_xmipp.resize(s_out[og], sh_out[og]);
-				
-				ctf.getFftwImage(
-						ctfImg_xmipp, s_out[og], s_out[og], angpix_out[og], 
-						false,  // do_abs
-						false,  // do_only_flip_phases
-						false,  // do_intact_until_first_peak
-						true,   // do_damping
-						false );// do_ctf_padding
-				
-				RawImage<RFLOAT> ctfImg(ctfImg_xmipp);
-				
-				sumCopy *= ctfImg;
-			}
-			
-			RFLOAT scale2 = StackHelper::computePower(sumCopy, false);
-			sumCopy /= out_size * sqrt(scale2);
-			
-			BufferedImage<RFLOAT> real(s_out[ogmg], s_out[ogmg]);
-			FFT::inverseFourierTransform(sumCopy, real);
-			
-			RawImage<RFLOAT> outSlice = outStack.getSliceRef(p);
-			Padding::copyUnpaddedCenter2D_full(real, outSlice);
-		}
-		
-		std::string stackFn = fn_root + "_shiny" + suffix + ".mrcs";
-		
-		outStack_xmipp.setSamplingRateInHeader(angpix_out[ogmg]);
-		outStack_xmipp.write(stackFn, -1, true, WRITE_OVERWRITE, write_float16 ? Float16: Float);
+		SpaExtraction::ParticleCoordCache coords;
+		coords.init(mdtOut, s_out_mg, angpix_out[ogmg],
+		            coords_angpix, micrographHandler->movie_angpix, data_angpix[ogmg]);
+		const int sqMg = coords.sqMg;
+
+		// Precompute exact integer extraction offsets & residual Fourier shifts for all (p, f)
+		const double out_over_mov = angpix_out[ogmg] / micrographHandler->movie_angpix;
+		const double mov_over_out = micrographHandler->movie_angpix / angpix_out[ogmg];
+		const size_t pf_total = static_cast<size_t>(pc) * static_cast<size_t>(fc);
+		std::vector<int> x0_pf(pf_total), y0_pf(pf_total);
+		std::vector<double> dxR_pf(pf_total), dyR_pf(pf_total);
 
 		for (int p = 0; p < pc; p++)
 		{
-			mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p+1) + "@" + stackFn, p);
+			for (int f = 0; f < fc; f++)
+			{
+				const size_t k = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
+				const double dxM = priorShift[p][f].x * out_over_mov;
+				const double dyM = priorShift[p][f].y * out_over_mov;
+				const int dxI = static_cast<int>(std::round(dxM));
+				const int dyI = static_cast<int>(std::round(dyM));
+				x0_pf[k]  = coords.x0_base[p] + dxI;
+				y0_pf[k]  = coords.y0_base[p] + dyI;
+				dxR_pf[k] = (dxM - dxI) * mov_over_out;
+				dyR_pf[k] = (dyM - dyI) * mov_over_out;
+			}
 		}
 
-		mdtOut.write(fn_root + "_shiny" + suffix + ".star");
+		// Open movie ONCE (honoring firstFrame + fc, reusing alternating cache or prefetch!)
+		MovieLoader::MovieStreamSession session;
+		micrographHandler->openMovieStream(
+			mdtOut, micrographHandler->firstFrame, fc,
+			session, nr_omp_threads, NULL, true,
+			use_prefetch ? &prefetcher : NULL);
+
+		const std::string stackFn = fn_root + "_shiny" + suffix + ".mrcs";
+		const size_t slice_bytes = static_cast<size_t>(out_size) * static_cast<size_t>(out_size)
+		                         * (write_float16 ? 2ULL : 4ULL);
+
+		resetCtfScaleForPremultiply(mdtOut, pc);
+
+		bool handled_on_gpu = false;
+		bool gpuCtxOk = false;
+#ifdef _CUDA_ENABLED
+		gpuCtxOk = ensureGpuPass2Context(sqMg, s_out_mg, out_size);
+		if (gpuCtxOk && pc <= gpu_max_pc)
+		{
+			bool gpu_ok = true;
+
+			// Upload/cache freqWeights[ogmg]
+			std::vector<double> h_fw_flat(static_cast<size_t>(fc) * n2d);
+			for (int f = 0; f < fc; f++)
+			{
+				const RFLOAT* src = MULTIDIM_ARRAY(freqWeights[ogmg][f].data);
+				double* dst = h_fw_flat.data() + static_cast<size_t>(f) * n2d;
+				for (size_t k = 0; k < n2d; k++) dst[k] = static_cast<double>(src[k]);
+			}
+			gpu_ok = cudaMotionPass2SetFreqWeights(gpu_ctx, ogmg, h_fw_flat.data(), fc);
+
+			if (gpu_ok)
+				gpu_ok = cudaMotionPass2BeginMicrograph(gpu_ctx, pc);
+
+			if (gpu_ok)
+			{
+				const int w0 = static_cast<int>(session.getWidth());
+				const int h0 = static_cast<int>(session.getHeight());
+				const int batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+				const size_t sq_pix = static_cast<size_t>(sqMg) * static_cast<size_t>(sqMg);
+				std::vector<std::vector<float>> batch_frames;
+				std::vector<double> h_shifts(static_cast<size_t>(gpu_batch_p) * 2);
+
+				for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+				{
+					const int cnt = std::min(batch_sz, fc - f0);
+					session.readBatch(f0, cnt, batch_frames);
+
+					for (int bf = 0; bf < cnt && gpu_ok; bf++)
+					{
+						const int f = f0 + bf;
+						const float* frame_ptr = batch_frames[bf].data();
+
+						for (int p0 = 0; p0 < pc && gpu_ok; p0 += gpu_batch_p)
+						{
+							const int n_p = std::min(gpu_batch_p, pc - p0);
+							float* h_pin = cudaMotionPass2AcquirePatchBuf(gpu_ctx);
+
+							#pragma omp parallel for schedule(static) num_threads(nr_omp_threads) if(nr_omp_threads > 1 && n_p > 1)
+							for (int bi = 0; bi < n_p; bi++)
+							{
+								const int p = p0 + bi;
+								const size_t pf = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
+								SpaExtraction::extractPatchF32(
+									frame_ptr, w0, h0,
+									x0_pf[pf], y0_pf[pf], sqMg,
+									h_pin + static_cast<size_t>(bi) * sq_pix);
+								h_shifts[bi * 2 + 0] = dxR_pf[pf];
+								h_shifts[bi * 2 + 1] = dyR_pf[pf];
+							}
+
+							if (!cudaMotionPass2AccumFrameBatch(gpu_ctx, f, p0, n_p, h_shifts.data()))
+								gpu_ok = false;
+						}
+					}
+				}
+			}
+
+			if (gpu_ok)
+			{
+				session.close();
+
+				relion_io::MrcsBufferedStackWriter writer;
+				writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
+				            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+
+				std::vector<unsigned char> batch_bytes(static_cast<size_t>(gpu_batch_p) * slice_bytes);
+				std::vector<CudaMotionSliceStats> batch_stats(gpu_batch_p);
+				std::vector<CudaMotionPass2CtfParams> ctf_params(do_ctf_multiply ? gpu_batch_p : 0);
+
+				for (int p0 = 0; p0 < pc && gpu_ok; p0 += gpu_batch_p)
+				{
+					const int n_p = std::min(gpu_batch_p, pc - p0);
+
+					if (do_ctf_multiply)
+					{
+						for (int bi = 0; bi < n_p; bi++)
+						{
+							const int p = p0 + bi;
+							const int og = obsModel->getOpticsGroup(mdtOut, p);
+							CTF ctf;
+							ctf.readByGroup(mdtOut, obsModel, p);
+							const double K1 = ctf.getK1();
+							CudaMotionPass2CtfParams& cp = ctf_params[bi];
+							cp.og_idx = og;
+							cp._pad0 = 0;
+							cp.K1_Axx = K1 * ctf.getAxx();
+							cp.K1_2Axy = 2.0 * K1 * ctf.getAxy();
+							cp.K1_Ayy = K1 * ctf.getAyy();
+							cp.K2 = ctf.getK2();
+							cp.gamma_const = -ctf.getK5() - ctf.getK3();
+							cp.K4 = ctf.getK4();
+							cp.scale = 1.0;
+							cp.dose = ctf.dose;
+							cp.inv_s_angpix = 1.0 / (static_cast<double>(s_out[og]) * angpix_out[og]);
+						}
+					}
+
+					if (!cudaMotionPass2FinalizeBatch(
+							gpu_ctx, p0, n_p,
+							do_ctf_multiply,
+							do_ctf_multiply ? ctf_params.data() : NULL,
+							write_float16,
+							batch_bytes.data(),
+							batch_stats.data()))
+					{
+						gpu_ok = false;
+						break;
+					}
+
+					for (int bi = 0; bi < n_p; bi++)
+					{
+						relion_io::MrcsBufferedStackWriter::SliceStats st;
+						st.min_val = batch_stats[bi].min_val;
+						st.max_val = batch_stats[bi].max_val;
+						st.sum_val = batch_stats[bi].sum_val;
+						st.sum2_val = batch_stats[bi].sum2_val;
+						st.slice_std = 0.0;
+						writer.appendPreconvertedSlice(batch_bytes.data() + static_cast<size_t>(bi) * slice_bytes, st);
+					}
+				}
+
+				if (gpu_ok)
+				{
+					writer.finalize();
+					handled_on_gpu = true;
+				}
+			}
+
+			if (!handled_on_gpu)
+			{
+				if (verb > 0)
+				{
+					std::cout << " + GPU Pass 2 runtime error; falling back to multi-threaded CPU." << std::endl;
+				}
+				releaseGpu();
+				gpu_disabled_after_fail = true;
+				session.close();
+				// Reopen cleanly for CPU fallback
+				micrographHandler->openMovieStream(
+					mdtOut, micrographHandler->firstFrame, fc,
+					session, nr_omp_threads, NULL, true, NULL);
+			}
+		}
+#endif
+
+		if (!handled_on_gpu && cpuEngine)
+		{
+			session.close();
+			if (!gpuCtxOk || gpu_disabled_after_fail)
+			{
+				// no usable GPU context: the CPU engine takes all remaining movies
+				prefetcher.stop();
+				if (verb > 0)
+				{
+					progress_bar(my_nr_micrographs);
+					std::cout << " + GPU Pass 2 unavailable; the CPU engine processes the remaining "
+					          << (my_nr_micrographs - idx) << " micrograph(s)." << std::endl;
+				}
+				releaseGpu();
+				gpu_disabled_after_fail = true;
+				const std::vector<long> rest(mg_indices.begin() + idx, mg_indices.end());
+				if (processListCpu(mdts, rest))
+					return;
+				cpuEngine = false;
+				// If fast TIFF CPU engine declined (e.g. EER/MRC), continue on Neon sequential CPU path below
+				micrographHandler->openMovieStream(
+					mdtOut, micrographHandler->firstFrame, fc,
+					session, nr_omp_threads, NULL, true, NULL);
+			}
+			else
+			{
+				// this movie only (e.g. more particles than one GPU batch holds)
+				const int savedVerb = verb;
+				verb = 0;
+				const bool didFast = processListCpu(mdts, std::vector<long>(1, g));
+				verb = savedVerb;
+
+				if (didFast)
+				{
+					nr_done++;
+					if (verb > 0 && nr_done % barstep == 0)
+					{
+						progress_bar(nr_done);
+					}
+					continue;
+				}
+				micrographHandler->openMovieStream(
+					mdtOut, micrographHandler->firstFrame, fc,
+					session, nr_omp_threads, NULL, true, NULL);
+			}
+		}
+
+		if (!handled_on_gpu)
+		{
+			const int sh_sq = sqMg / 2 + 1;
+			const int w0 = static_cast<int>(session.getWidth());
+			const int h0 = static_cast<int>(session.getHeight());
+			const int batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+			const int half_out = s_out_mg / 2;
+			const double twopi_over_s = (2.0 * PI) / static_cast<double>(s_out_mg);
+
+			std::vector<Complex> sumStack(static_cast<size_t>(pc) * n2d, Complex(0.0, 0.0));
+			fftw_plan plan_r2c = relion_fftw::AlignedPlanCache2D::getR2C(sqMg, sqMg);
+
+			std::vector<std::vector<float>> batch_frames;
+
+			for (int f0 = 0; f0 < fc; f0 += batch_sz)
+			{
+				const int cnt = std::min(batch_sz, fc - f0);
+				session.readBatch(f0, cnt, batch_frames);
+
+				// Parallelize across particles p = 0..pc-1 (full --j scaling, exclusive sumStack[p] ownership!)
+				#pragma omp parallel num_threads(nr_omp_threads) if(nr_omp_threads > 1 && pc > 1)
+				{
+					relion_fftw::AlignedBuffer<double> real_buf(static_cast<size_t>(sqMg) * static_cast<size_t>(sqMg));
+					relion_fftw::AlignedBuffer<fftw_complex> fft_buf(static_cast<size_t>(sqMg) * static_cast<size_t>(sh_sq));
+					std::vector<Complex> crop_buf(n2d);
+					std::vector<double> cx(sh_out_mg), sx(sh_out_mg);
+
+					double* r_ptr = real_buf.data();
+					fftw_complex* c_ptr = fft_buf.data();
+
+					#pragma omp for schedule(static)
+					for (int p = 0; p < pc; p++)
+					{
+						Complex* sum_p = sumStack.data() + static_cast<size_t>(p) * n2d;
+
+						for (int bf = 0; bf < cnt; bf++)
+						{
+							const int f = f0 + bf;
+							const size_t pf = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
+
+							SpaExtraction::extractPatchF64(
+								batch_frames[bf].data(), w0, h0,
+								x0_pf[pf], y0_pf[pf], sqMg, r_ptr);
+							fftw_execute_dft_r2c(plan_r2c, r_ptr, c_ptr);
+							SpaExtraction::cropAndNormalizeR2C(c_ptr, sqMg, s_out_mg, crop_buf.data());
+
+							// Fused separable 1D SINCOS shift (NEGATIVE Nyquist -s_out/2, matching translation.h:33)
+							// + freqWeights[ogmg][f] accumulation directly into sumStack[p]
+							const double twopi_x = twopi_over_s * dxR_pf[pf];
+							const double twopi_y = twopi_over_s * dyR_pf[pf];
+							for (int x = 0; x < sh_out_mg; x++)
+							{
+								SINCOS(twopi_x * static_cast<double>(x), &sx[x], &cx[x]);
+							}
+
+							const RFLOAT* fw_ptr = MULTIDIM_ARRAY(freqWeights[ogmg][f].data);
+							for (int y = 0; y < s_out_mg; y++)
+							{
+								const int yy = (y < half_out) ? y : (y - s_out_mg);
+								double sy, cy;
+								SINCOS(twopi_y * static_cast<double>(yy), &sy, &cy);
+
+								const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(sh_out_mg);
+								const Complex* src_row = crop_buf.data() + row_off;
+								const RFLOAT* fw_row   = fw_ptr + row_off;
+								Complex* dst_row       = sum_p + row_off;
+
+								for (int x = 0; x < sh_out_mg; x++)
+								{
+									const double ca = cx[x] * cy - sx[x] * sy;
+									const double sb = sx[x] * cy + cx[x] * sy;
+									const double vr = static_cast<double>(src_row[x].real);
+									const double vi = static_cast<double>(src_row[x].imag);
+									const double sr = ca * vr - sb * vi;
+									const double si = ca * vi + sb * vr;
+									const double fw = static_cast<double>(fw_row[x]);
+									dst_row[x].real += static_cast<RFLOAT>(fw * sr);
+									dst_row[x].imag += static_cast<RFLOAT>(fw * si);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			session.close();
+
+			// Parallel finalize (optional single Fctf + exact out_size*sqrt(scale2) + aligned C2R + center crop)
+			// streamed into contiguous buffered MrcsBufferedStackWriter(StatsMode::GLOBAL_STDDEV)
+			fftw_plan plan_c2r = relion_fftw::AlignedPlanCache2D::getC2R(s_out_mg, s_out_mg);
+
+			relion_io::MrcsBufferedStackWriter writer;
+			writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
+			            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+
+			const int chunk_p = std::min(pc, 64);
+			std::vector<unsigned char> chunk_bytes(static_cast<size_t>(chunk_p) * slice_bytes);
+			std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> chunk_stats(chunk_p);
+			const double power_cnt = static_cast<double>(s_out_mg) * static_cast<double>(2 * sh_out_mg - 1) - 1.0;
+			const int bx = (s_out_mg - out_size) / 2;
+			const int by = (s_out_mg - out_size) / 2;
+			const size_t out_npix = static_cast<size_t>(out_size) * static_cast<size_t>(out_size);
+
+			for (int p0 = 0; p0 < pc; p0 += chunk_p)
+			{
+				const int n_p = std::min(chunk_p, pc - p0);
+
+				#pragma omp parallel num_threads(nr_omp_threads) if(nr_omp_threads > 1 && n_p > 1)
+				{
+					relion_fftw::AlignedBuffer<fftw_complex> c_in(n2d);
+					relion_fftw::AlignedBuffer<double> r_out(static_cast<size_t>(s_out_mg) * static_cast<size_t>(s_out_mg));
+					MultidimArray<RFLOAT> ctfImg_xmipp;
+
+					#pragma omp for schedule(static)
+					for (int bi = 0; bi < n_p; bi++)
+					{
+						const int p = p0 + bi;
+						const Complex* src_p = sumStack.data() + static_cast<size_t>(p) * n2d;
+						fftw_complex* c_ptr = c_in.data();
+
+						if (do_ctf_multiply)
+						{
+							CTF ctf;
+							ctf.readByGroup(mdtOut, obsModel, p);
+							ctf.scale = 1.0;
+							const int og = obsModel->getOpticsGroup(mdtOut, p);
+							ctfImg_xmipp.resizeNoCp(1, 1, s_out[og], sh_out[og]);
+							ctf.getFftwImage(
+								ctfImg_xmipp, s_out[og], s_out[og], angpix_out[og],
+								false, false, false, true, false);
+							const RFLOAT* ctf_ptr = MULTIDIM_ARRAY(ctfImg_xmipp);
+							for (size_t k = 0; k < n2d; k++)
+							{
+								const double cv = static_cast<double>(ctf_ptr[k]);
+								c_ptr[k][0] = static_cast<double>(src_p[k].real) * cv;
+								c_ptr[k][1] = static_cast<double>(src_p[k].imag) * cv;
+							}
+						}
+						else
+						{
+							for (size_t k = 0; k < n2d; k++)
+							{
+								c_ptr[k][0] = static_cast<double>(src_p[k].real);
+								c_ptr[k][1] = static_cast<double>(src_p[k].imag);
+							}
+						}
+
+						// Exact match to StackHelper::computePower(sumCopy, false):
+						// weight ALL x > 0 (including Nyquist x == sh_out - 1) by 2.0, exclude DC
+						double sum_pow = 0.0;
+						for (int y = 0; y < s_out_mg; y++)
+						{
+							const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(sh_out_mg);
+							for (int x = 0; x < sh_out_mg; x++)
+							{
+								if (y == 0 && x == 0) continue;
+								const double vr = c_ptr[row_off + x][0];
+								const double vi = c_ptr[row_off + x][1];
+								sum_pow += ((x > 0) ? 2.0 : 1.0) * (vr * vr + vi * vi);
+							}
+						}
+						const double scale2 = (power_cnt > 0.0) ? (sum_pow / power_cnt) : 0.0;
+						const double denom = static_cast<double>(out_size) * std::sqrt(scale2);
+						const double inv_norm = (denom > 0.0) ? (1.0 / denom) : 0.0;
+						for (size_t k = 0; k < n2d; k++)
+						{
+							c_ptr[k][0] *= inv_norm;
+							c_ptr[k][1] *= inv_norm;
+						}
+
+						fftw_execute_dft_c2r(plan_c2r, c_ptr, r_out.data());
+
+						const double* r_ptr = r_out.data();
+						double mn = std::numeric_limits<double>::max();
+						double mx = -std::numeric_limits<double>::max();
+						double s1 = 0.0, s2 = 0.0;
+
+						unsigned char* dst_raw = chunk_bytes.data() + static_cast<size_t>(bi) * slice_bytes;
+						if (write_float16)
+						{
+							uint16_t* dst16 = reinterpret_cast<uint16_t*>(dst_raw);
+							for (int y = 0; y < out_size; y++)
+							{
+								const double* srow = r_ptr + static_cast<size_t>(y + by) * static_cast<size_t>(s_out_mg) + static_cast<size_t>(bx);
+								uint16_t* drow = dst16 + static_cast<size_t>(y) * static_cast<size_t>(out_size);
+								for (int x = 0; x < out_size; x++)
+								{
+									const double v = srow[x];
+									if (v < mn) mn = v;
+									if (v > mx) mx = v;
+									s1 += v;
+									s2 += v * v;
+									drow[x] = float2half(static_cast<float>(v));
+								}
+							}
+						}
+						else
+						{
+							float* dst32 = reinterpret_cast<float*>(dst_raw);
+							for (int y = 0; y < out_size; y++)
+							{
+								const double* srow = r_ptr + static_cast<size_t>(y + by) * static_cast<size_t>(s_out_mg) + static_cast<size_t>(bx);
+								float* drow = dst32 + static_cast<size_t>(y) * static_cast<size_t>(out_size);
+								for (int x = 0; x < out_size; x++)
+								{
+									const double v = srow[x];
+									if (v < mn) mn = v;
+									if (v > mx) mx = v;
+									s1 += v;
+									s2 += v * v;
+									drow[x] = static_cast<float>(v);
+								}
+							}
+						}
+
+						relion_io::MrcsBufferedStackWriter::SliceStats& st = chunk_stats[bi];
+						st.min_val = (out_npix > 0) ? mn : 0.0;
+						st.max_val = (out_npix > 0) ? mx : 0.0;
+						st.sum_val = s1;
+						st.sum2_val = s2;
+						st.slice_std = 0.0;
+					}
+				}
+
+				for (int bi = 0; bi < n_p; bi++)
+				{
+					writer.appendPreconvertedSlice(
+						chunk_bytes.data() + static_cast<size_t>(bi) * slice_bytes,
+						chunk_stats[bi]);
+				}
+			}
+
+			writer.finalize();
+		}
+
+		// Write _shiny.star atomically strictly AFTER .mrcs finalize/close succeeds!
+		for (int p = 0; p < pc; p++)
+		{
+			mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p + 1) + "@" + stackFn, p);
+		}
+		{
+			std::ostringstream oss;
+			mdtOut.write(oss);
+			const std::string star_str = oss.str();
+			relion_io::writeBytesAtomically(
+				fn_root + "_shiny" + suffix + ".star",
+				star_str.data(), star_str.size());
+		}
 
 		nr_done++;
 
@@ -436,6 +1306,8 @@ void FrameRecombiner::process(const std::vector<MetaDataTable>& mdts, long g_sta
 			progress_bar(nr_done);
 		}
 	}
+
+	prefetcher.stop();
 
 	if (verb > 0)
 	{
@@ -726,7 +1598,7 @@ std::vector<Image<RFLOAT>> FrameRecombiner::weightsFromBfacs(
 
 	freqWeights = DamageHelper::computeWeights(bkFacs, sh);
 
-	if (bfac_diag)
+	if (bfac_diag && mpi_rank == 0)
 	{
 		mktree(outPath + "bfacs");
 
@@ -816,6 +1688,91 @@ void FrameRecombiner::setVerbosity(int v)
 std::string FrameRecombiner::getOutputSuffix()
 {
 	return suffix;
+}
+
+// --ctf_multiply: _rlnCtfScalefactor is cancelled by the noise-RMS normalisation
+// of the premultiplied particles; reset it to 1 in the shiny STAR file (shared
+// by the GPU, sequential CPU and CPU-engine recombination paths).
+void FrameRecombiner::resetCtfScaleForPremultiply(MetaDataTable& mdtOut, int pc) const
+{
+	if (do_ctf_multiply)
+	{
+		const bool mdt_has_scale = mdtOut.containsLabel(EMDL_CTF_SCALEFACTOR);
+		const bool opt_has_scale = (obsModel != NULL && obsModel->opticsMdt.containsLabel(EMDL_CTF_SCALEFACTOR));
+		bool opt_any_non_unit = false;
+		if (opt_has_scale)
+		{
+			const int nog_check = obsModel->opticsMdt.numberOfObjects();
+			for (int og = 0; og < nog_check; og++)
+			{
+				RFLOAT og_sc = 1.0;
+				if (obsModel->opticsMdt.getValue(EMDL_CTF_SCALEFACTOR, og_sc, og) && og_sc != 1.0)
+				{
+					opt_any_non_unit = true;
+					break;
+				}
+			}
+		}
+
+		bool any_non_unit_scale = false;
+		if (mdt_has_scale || opt_has_scale)
+		{
+			for (int p = 0; p < pc; p++)
+			{
+				RFLOAT sc = 1.0;
+				if (!mdt_has_scale || !mdtOut.getValue(EMDL_CTF_SCALEFACTOR, sc, p))
+				{
+					if (opt_has_scale)
+					{
+						const int og = obsModel->getOpticsGroup(mdtOut, p);
+						if (!obsModel->opticsMdt.getValue(EMDL_CTF_SCALEFACTOR, sc, og))
+							sc = 1.0;
+					}
+					else
+						sc = 1.0;
+				}
+				if (std::fabs(static_cast<double>(sc) - 1.0) > 1e-4)
+				{
+					any_non_unit_scale = true;
+					break;
+				}
+			}
+		}
+
+		if (any_non_unit_scale && verb > 0)
+		{
+			static std::atomic<bool> warned_ctf_mult_scale(false);
+			if (!warned_ctf_mult_scale.exchange(true))
+			{
+				std::cerr << "WARNING: --ctf_multiply detected non-unit _rlnCtfScalefactor values in input particles.\n"
+				          << "         Because --ctf_multiply with noise-RMS normalisation cancels scalar _rlnCtfScalefactor\n"
+				          << "         in shiny.mrcs while setting rlnCtfDataAreCtfPremultiplied = 1, _rlnCtfScalefactor is\n"
+				          << "         reset to 1.0 in shiny.star (and forced to 1.0 during CTF premultiplication) to prevent\n"
+				          << "         downstream alpha vs alpha^2 corruption. Re-estimate per-particle scales after polishing if desired."
+				          << std::endl;
+			}
+		}
+
+		if (mdt_has_scale)
+		{
+			for (int p = 0; p < pc; p++)
+			{
+				RFLOAT sc = 1.0;
+				if (mdtOut.getValue(EMDL_CTF_SCALEFACTOR, sc, p) && sc != 1.0)
+				{
+					mdtOut.setValue(EMDL_CTF_SCALEFACTOR, static_cast<RFLOAT>(1.0), p);
+				}
+			}
+		}
+		else if (opt_any_non_unit)
+		{
+			// Optics-group table carried a non-unit fallback scale; override uniformly per particle in _shiny.star.
+			for (int p = 0; p < pc; p++)
+			{
+				mdtOut.setValue(EMDL_CTF_SCALEFACTOR, static_cast<RFLOAT>(1.0), p);
+			}
+		}
+	}
 }
 
 bool FrameRecombiner::isJobFinished(std::string filenameRoot)

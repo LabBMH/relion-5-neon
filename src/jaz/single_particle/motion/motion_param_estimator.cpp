@@ -386,7 +386,7 @@ void MotionParamEstimator::evaluateParams(
     std::vector<double>& TSCs)
 {
     const int paramCount = sig_vals.size();
-    TSCs.resize(paramCount);
+    TSCs.assign(paramCount, 0.0);
 
     std::vector<double> sig_v_vals_px(paramCount);
     std::vector<double> sig_d_vals_px(paramCount);
@@ -399,71 +399,162 @@ void MotionParamEstimator::evaluateParams(
         sig_a_vals_px[i] = motionEstimator->normalizeSigAcc(sig_vals[i][2], reference->angpix);
     }
 
-    int pctot = 0;
+    const int gc = static_cast<int>(mdts.size());
+    if (static_cast<int>(unitDecompCache.size()) != gc)
+    {
+        unitDecompCache.assign(gc, {});
+    }
+
+    const bool useExp = motionEstimator->usesExpKernel();
+    const double eps_sig = 1e-20;
+
+    auto getOrComputeUnitDecomp = [&](int g, double sig_div_px) -> const GaussianProcess::UnitEigenDecomp&
+    {
+        const double sd = (sig_div_px < eps_sig) ? eps_sig : sig_div_px;
+        auto& cache = unitDecompCache[g];
+        for (size_t k = 0; k < cache.size(); k++)
+        {
+            if (cache[k].first == sd)
+            {
+                return cache[k].second;
+            }
+        }
+        if (cache.size() >= 8)
+        {
+            cache.erase(cache.begin());
+        }
+        std::vector<d3Vector> pos3(alignmentSet.positions[g].size());
+        for (size_t p = 0; p < pos3.size(); p++)
+        {
+            pos3[p] = d3Vector(alignmentSet.positions[g][p].x, alignmentSet.positions[g][p].y, 0.0);
+        }
+        Matrix2D<double> K_unit;
+        if (useExp)
+        {
+            ExponentialKernel ker(1.0, sd);
+            K_unit = GaussianProcess::computeCovariance(pos3, &ker);
+        }
+        else
+        {
+            SquareExponentialKernel ker(1.0, sd);
+            K_unit = GaussianProcess::computeCovariance(pos3, &ker);
+        }
+        cache.emplace_back(sd, GaussianProcess::computeUnitEigenDecomp(K_unit));
+        return cache.back().second;
+    };
+
     std::vector<d3Vector> tscsAs(paramCount, d3Vector(0.0, 0.0, 0.0));
 
-    const int gc = mdts.size();
-
-    for (long g = 0; g < gc; g++)
+    // Parallelize across micrographs when gc >= 4 && !debug (inner threads = 1, deterministic reduction)
+    if (gc >= 4 && !debug && nr_omp_threads > 1)
     {
-        const int pc = mdts[g].numberOfObjects();
+        std::vector<std::vector<d3Vector>> per_mg_tsc(
+            gc, std::vector<d3Vector>(paramCount, d3Vector(0.0, 0.0, 0.0)));
 
-        if (pc < 2) continue; // not really needed, mdts are pre-screened
+        RCTIC(paramTimer, timeOpt);
 
-        pctot += pc;
-
-        if (debug)
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nr_omp_threads)
+        for (int g = 0; g < gc; g++)
         {
-            std::cout << "    micrograph " << (g+1) << " / " << mdts.size() << ": "
-                << pc << " particles [" << pctot << " total]" << std::endl;
+            const int pc = mdts[g].numberOfObjects();
+            if (pc < 2 || !alignmentSet.mgFinalized[g]) continue;
+
+            for (int i = 0; i < paramCount; i++)
+            {
+                const GaussianProcess::UnitEigenDecomp& unitDecomp =
+                    getOrComputeUnitDecomp(g, sig_d_vals_px[i]);
+
+                std::vector<std::vector<gravis::d2Vector>> tracks =
+                    motionEstimator->optimize(
+                        alignmentSet.CCs[g],
+                        alignmentSet.initialTracks[g],
+                        sig_v_vals_px[i], sig_a_vals_px[i], sig_d_vals_px[i],
+                        alignmentSet.positions[g], alignmentSet.globComp[g],
+                        1, &unitDecomp);
+
+                per_mg_tsc[g][i] = alignmentSet.updateTsc(tracks, g, 1);
+            }
         }
 
-        for (int i = 0; i < paramCount; i++)
+        RCTOC(paramTimer, timeOpt);
+
+        // Deterministic sequential reduction in exact micrograph index order 0..gc-1
+        for (int g = 0; g < gc; g++)
         {
+            for (int i = 0; i < paramCount; i++)
+            {
+                tscsAs[i] += per_mg_tsc[g][i];
+            }
+        }
+    }
+    else
+    {
+        int pctot = 0;
+
+        for (long g = 0; g < gc; g++)
+        {
+            const int pc = mdts[g].numberOfObjects();
+
+            if (pc < 2 || !alignmentSet.mgFinalized[g]) continue;
+
+            pctot += pc;
+
             if (debug)
             {
-                std::cout << "        evaluating: " << sig_vals[i] << std::endl;
+                std::cout << "    micrograph " << (g+1) << " / " << mdts.size() << ": "
+                    << pc << " particles [" << pctot << " total]" << std::endl;
             }
 
-            RCTIC(paramTimer,timeOpt);
-
-            std::vector<std::vector<gravis::d2Vector>> tracks =
-                motionEstimator->optimize(
-                    alignmentSet.CCs[g],
-                    alignmentSet.initialTracks[g],
-                    sig_v_vals_px[i], sig_a_vals_px[i], sig_d_vals_px[i],
-                    alignmentSet.positions[g], alignmentSet.globComp[g]);
-
-			if (debug)
+            for (int i = 0; i < paramCount; i++)
             {
-				std::stringstream sts;
-				sts << "debug-track_" << sig_vals[i][0] << "_" << sig_vals[i][1] << "_" << sig_vals[i][2] << ".dat";
+                if (debug)
+                {
+                    std::cout << "        evaluating: " << sig_vals[i] << std::endl;
+                }
 
-				std::ofstream debugStr(sts.str());
+                RCTIC(paramTimer,timeOpt);
 
-				for (int p = 0; p < pc; p++)
-				{
-					for (int f = 0; f < fc; f++)
-					{
-						debugStr << tracks[p][f] << std::endl;
-					}
+                const GaussianProcess::UnitEigenDecomp& unitDecomp =
+                    getOrComputeUnitDecomp(static_cast<int>(g), sig_d_vals_px[i]);
 
-					debugStr << std::endl;
-				}
+                std::vector<std::vector<gravis::d2Vector>> tracks =
+                    motionEstimator->optimize(
+                        alignmentSet.CCs[g],
+                        alignmentSet.initialTracks[g],
+                        sig_v_vals_px[i], sig_a_vals_px[i], sig_d_vals_px[i],
+                        alignmentSet.positions[g], alignmentSet.globComp[g],
+                        nr_omp_threads, &unitDecomp);
 
-				debugStr.close();
-			}
+                if (debug)
+                {
+                    std::stringstream sts;
+                    sts << "debug-track_" << sig_vals[i][0] << "_" << sig_vals[i][1] << "_" << sig_vals[i][2] << ".dat";
 
-            RCTOC(paramTimer,timeOpt);
+                    std::ofstream debugStr(sts.str());
 
-            RCTIC(paramTimer,timeEval);
+                    for (int p = 0; p < pc; p++)
+                    {
+                        for (int f = 0; f < fc; f++)
+                        {
+                            debugStr << tracks[p][f] << std::endl;
+                        }
 
-            tscsAs[i] += alignmentSet.updateTsc(tracks, g, nr_omp_threads);
+                        debugStr << std::endl;
+                    }
 
-            RCTOC(paramTimer,timeEval);
+                    debugStr.close();
+                }
+
+                RCTOC(paramTimer,timeOpt);
+
+                RCTIC(paramTimer,timeEval);
+
+                tscsAs[i] += alignmentSet.updateTsc(tracks, g, nr_omp_threads);
+
+                RCTOC(paramTimer,timeEval);
+            }
         }
-
-    } // micrographs
+    }
 
     if (debug)
     {
@@ -499,6 +590,7 @@ void MotionParamEstimator::prepAlignment()
     }
 
     alignmentSet = AlignmentSet<float>(mdts, fc, s, k_eval+2, k_out);
+    unitDecompCache.assign(mdts.size(), {});
 
     for (int f = 0; f < fc; f++)
     {
@@ -529,7 +621,7 @@ void MotionParamEstimator::prepAlignment()
         {
             motionEstimator->prepMicrograph(
                 mdts[g], fts, alignDmgWgh,
-				0,
+				group,
                 movie, movieCC,
                 alignmentSet.positions[g],
                 alignmentSet.initialTracks[g],
@@ -546,6 +638,11 @@ void MotionParamEstimator::prepAlignment()
         #pragma omp parallel for num_threads(nr_omp_threads)
         for (int p = 0; p < pc; p++)
         {
+            // Hoisted OUT of frame loop (fixes 40-60x redundant 3D slicing bug!)
+            Image<Complex> pred = reference->predict(
+                mdts[g], p, *obsModel, ReferenceMap::Opposite);
+            alignmentSet.accelerate(pred, alignmentSet.pred[g][p]);
+
 			for (int f = 0; f < fc; f++)
             {
 				if (maxRange > 0)
@@ -554,14 +651,12 @@ void MotionParamEstimator::prepAlignment()
                 }
 
                 alignmentSet.copyCC(g, p, f, movieCC[p][f]);
-
-                Image<Complex> pred = reference->predict(
-                    mdts[g], p, *obsModel, ReferenceMap::Opposite);
-
                 alignmentSet.accelerate(movie[p][f], alignmentSet.obs[g][p][f]);
-                alignmentSet.accelerate(pred, alignmentSet.pred[g][p]);
             }
         }
+
+        // Precompute track-invariant norms & (U, V) and free obs[g]/pred[g] immediately
+        alignmentSet.finalizeMicrograph(static_cast<int>(g));
     }
 
     // release all unneeded heap space back to the OS

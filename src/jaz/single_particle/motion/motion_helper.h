@@ -70,9 +70,24 @@ class MotionHelper
                 const std::vector<std::vector<gravis::d2Vector>>& initialTracks, 
 				double cc_pad, double sigma, int wMax, int hMax, int threads);
 
+        struct NoiseNormLut
+        {
+            int h = 0;
+            int wf = 0;
+            std::vector<int> r_lut;       // [h * wf], -1 if r >= wf
+            std::vector<double> inv_norm; // [wf], 0.0 if sigma2[r] == 0 else 1/sqrt(sigma2[r]*area)
+
+            void build(int h_in, int wf_in, const std::vector<double>& sigma2);
+        };
+
         static void noiseNormalize(
                 const Image<Complex>& img,
                 const std::vector<double> &sigma2,
+                Image<Complex>& dest);
+
+        static void noiseNormalize(
+                const Image<Complex>& img,
+                const NoiseNormLut& lut,
                 Image<Complex>& dest);
 
         static void writeTracks(

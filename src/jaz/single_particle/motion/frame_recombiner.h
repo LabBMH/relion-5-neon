@@ -22,6 +22,8 @@
 #define FRAME_RECOMBINER_H
 
 #include <src/image.h>
+#include <src/jaz/gravis/t2Vector.h>
+#include <cstddef>
 #include <vector>
 #include <string>
 
@@ -29,12 +31,18 @@ class IOParser;
 class ObservationModel;
 class MicrographHandler;
 class ReferenceMap;
+class MotionEstimator;
+
+#ifdef _CUDA_ENABLED
+struct CudaMotionPass2Context;
+#endif
 
 class FrameRecombiner
 {
 	public:
 
 		FrameRecombiner();
+		~FrameRecombiner();
 
 		
 		void read(IOParser& parser, int argc, char *argv[]);
@@ -46,10 +54,22 @@ class FrameRecombiner
 		          std::string outPath, bool debug,
 		          ReferenceMap* reference,
 		          ObservationModel* obsModel,
-		          MicrographHandler* micrographHandler);
+		          MicrographHandler* micrographHandler,
+		          int mpi_rank = 0,
+		          int mpi_size = 1,
+		          const MotionEstimator* motionEst = NULL);
+
+		void configureGpu(bool do_gpu, int gpu_dev_id, size_t min_free_gpu_bytes);
+		void releaseGpu();
 		
 		void process_old(const std::vector<MetaDataTable>& mdts, long g_start, long g_end);
 		void process(const std::vector<MetaDataTable>& mdts, long g_start, long g_end);
+		void processList(const std::vector<MetaDataTable>& mdts, const std::vector<long>& mg_indices);
+
+		// CPU polishing engine (cpu_polish_recombine.cpp): concurrent movie
+		// workers inside the rank, following the fitting workers (--mg_workers,
+		// --mg_bind and the node's local MPI ranks) unless --recomb_workers is set.
+		void setConcurrency(int mgWorkers, const std::string& mgBind, int localRanks, int localRank);
 		void process_new(const std::vector<MetaDataTable>& mdts, long g_start, long g_end);
 
 		bool doingRecombination();
@@ -81,6 +101,7 @@ class FrameRecombiner
 		std::vector<int> s_mov, s_out, sh_out;
 		std::vector<RFLOAT> data_angpix;
 		int verb, nr_omp_threads;
+		int mpi_rank, mpi_size;
 		std::string outPath;
 		bool debug;
 		double angpix_ref, maxFreq;
@@ -89,6 +110,18 @@ class FrameRecombiner
 		ReferenceMap* reference;
 		ObservationModel* obsModel;
 		MicrographHandler* micrographHandler;
+
+		// Opt-in GPU state (keyed by sqMg, s_out, out_size, fc)
+		bool do_gpu;
+		int gpu_dev_id;
+		size_t min_free_gpu_bytes;
+		bool gpu_disabled_after_fail;
+		int gpu_ctx_sqMg, gpu_ctx_s_out, gpu_ctx_out_size, gpu_ctx_fc;
+		int gpu_batch_p, gpu_max_pc;
+#ifdef _CUDA_ENABLED
+		CudaMotionPass2Context* gpu_ctx;
+		bool ensureGpuPass2Context(int sqMg, int s_out_mg, int out_size);
+#endif
 
 		// computed by weightsFromFCC or weightsFromBfacs:
 		std::vector<std::vector<Image<RFLOAT>>> freqWeights;
@@ -100,6 +133,17 @@ class FrameRecombiner
 		                                            int s, double angpix);
 
 		bool isJobFinished(std::string filenameRoot);
+
+		// Validate tracks before recombination (shared across GPU, sequential CPU, and CPU engine paths)
+		static void validateTracks(
+			const std::vector<std::vector<gravis::d2Vector>>& priorShift,
+			int pc, int fc, const std::string& fn_root);
+
+		// CPU polishing engine
+		int recomb_workers = -1, mg_workers_fit = 0, local_ranks = 1, local_rank = 0;
+		std::string mg_bind = "auto";
+		bool processListCpu(const std::vector<MetaDataTable>& mdts, const std::vector<long>& mg_indices);
+		void resetCtfScaleForPremultiply(MetaDataTable& mdtOut, int pc) const;
 		
 		void recenterParticles(
 				MetaDataTable& mdtOut,

@@ -29,6 +29,8 @@
 #include <src/jaz/optimization/gradient_descent.h>
 #include <src/jaz/single_particle/t_complex.h>
 #include <src/jaz/single_particle/new_ft.h>
+#include <src/fftw_plan_cache.h>
+#include <cstring>
 #include <omp.h>
 
 using namespace gravis;
@@ -39,59 +41,86 @@ std::vector<std::vector<Image<RFLOAT>>> MotionHelper::movieCC(
 		const std::vector<Image<RFLOAT> > &damageWeights,
 		double pad, int threads)
 {
-	const int pc = movie.size();
-	const int fc = movie[0].size();
-
-	const int s = movie[0][0]().ydim;
-	const int sh = s/2 + 1;
-
+	const int pc = static_cast<int>(movie.size());
 	std::vector<std::vector<Image<RFLOAT>>> out(pc);
+	if (pc == 0 || movie[0].empty())
+		return out;
 
-	std::vector<Image<dComplex>> ccsFs(threads);
-	std::vector<Image<double>> ccsRs(threads);
-	
-	const int s2 = (int)(pad * s);
-	const int sh2 = s2/2 + 1;
+	const int fc = static_cast<int>(movie[0].size());
+	const int s  = static_cast<int>(movie[0][0]().ydim);
+	const int sh = s / 2 + 1;
 
-	for (int t = 0; t < threads; t++)
-	{
-		ccsFs[t] = Image<dComplex>(sh2,s2);
-		ccsFs[t].data.xinit = 0;
-		ccsFs[t].data.yinit = 0;
-
-		ccsRs[t] = Image<double>(s2,s2);
-		ccsRs[t].data.xinit = 0;
-		ccsRs[t].data.yinit = 0;
-	}
-
-	NewFFT::DoublePlan plan(s2,s2,1);
+	const int s2  = static_cast<int>(pad * s);
+	const int sh2 = s2 / 2 + 1;
+	const bool is_padded = (s2 != s);
+	const size_t n_c2 = static_cast<size_t>(s2) * static_cast<size_t>(sh2);
+	const size_t n_r2 = static_cast<size_t>(s2) * static_cast<size_t>(s2);
+	const double s_sq = static_cast<double>(s) * static_cast<double>(s);
 
 	for (int p = 0; p < pc; p++)
 	{
-		out[p] = std::vector<Image<RFLOAT>>(fc, Image<RFLOAT>(s2,s2));
+		out[p].resize(fc);
+	}
 
-#pragma omp parallel for num_threads(threads)
-		for (int f = 0; f < fc; f++)
+	if (threads < 1) threads = 1;
+	fftw_plan plan = relion_fftw::AlignedPlanCache2D::getC2R(s2, s2);
+
+	const long long total_pf = static_cast<long long>(pc) * static_cast<long long>(fc);
+
+	#pragma omp parallel num_threads(threads)
+	{
+		relion_fftw::AlignedBuffer<fftw_complex> ccsF(n_c2);
+		relion_fftw::AlignedBuffer<double> ccsR(n_r2);
+		fftw_complex *f_ptr = ccsF.data();
+		double *r_ptr = ccsR.data();
+
+		#pragma omp for schedule(static)
+		for (long long idx = 0; idx < total_pf; idx++)
 		{
-			int t = omp_get_thread_num();
+			const int p = static_cast<int>(idx / fc);
+			const int f = static_cast<int>(idx - static_cast<long long>(p) * fc);
+
+			// Aligned C2R plan does not preserve input; zero padded (sh2, s2) outside (sh, s) before every Z2D!
+			if (is_padded)
+			{
+				std::memset(f_ptr, 0, n_c2 * sizeof(fftw_complex));
+			}
+
+			const Complex *mov_ptr  = MULTIDIM_ARRAY(movie[p][f].data);
+			const RFLOAT  *dmg_ptr  = MULTIDIM_ARRAY(damageWeights[f].data);
+			const Complex *pred_ptr = MULTIDIM_ARRAY(preds[p].data);
 
 			for (int y = 0; y < s; y++)
+			{
+				const int yy = (y < sh) ? y : (s2 - (s - y));
+				const Complex *m_row = mov_ptr + static_cast<size_t>(y) * static_cast<size_t>(sh);
+				const RFLOAT  *d_row = dmg_ptr + static_cast<size_t>(y) * static_cast<size_t>(sh);
+				const Complex *p_row = pred_ptr + static_cast<size_t>(y) * static_cast<size_t>(sh);
+				fftw_complex  *o_row = f_ptr + static_cast<size_t>(yy) * static_cast<size_t>(sh2);
+
 				for (int x = 0; x < sh; x++)
 				{
-					Complex z = movie[p][f](y,x) * damageWeights[f](y,x) * preds[p](y,x).conj();
-
-					const int yy = y < sh? y : s2 - (s - y);
-
-					ccsFs[t](yy,x) = dComplex(z.real, z.imag);
+					const double w  = static_cast<double>(d_row[x]);
+					const double mr = static_cast<double>(m_row[x].real) * w;
+					const double mi = static_cast<double>(m_row[x].imag) * w;
+					const double pr = static_cast<double>(p_row[x].real);
+					const double pi = static_cast<double>(p_row[x].imag);
+					// (mr + i*mi) * (pr - i*pi)
+					o_row[x][0] = mr * pr + mi * pi;
+					o_row[x][1] = mi * pr - mr * pi;
 				}
+			}
 
-			NewFFT::inverseFourierTransform(ccsFs[t](), ccsRs[t](), plan);
+			fftw_execute_dft_c2r(plan, f_ptr, r_ptr);
 
-			for (int y = 0; y < s2; y++)
-				for (int x = 0; x < s2; x++)
-				{
-					out[p][f](y,x) = s * s * ccsRs[t](y,x);
-				}
+			out[p][f].data.resizeNoCp(1, 1, s2, s2);
+			out[p][f].data.xinit = 0;
+			out[p][f].data.yinit = 0;
+			RFLOAT *dst = MULTIDIM_ARRAY(out[p][f].data);
+			for (size_t k = 0; k < n_r2; k++)
+			{
+				dst[k] = static_cast<RFLOAT>(s_sq * r_ptr[k]);
+			}
 		}
 	}
 
@@ -328,14 +357,46 @@ std::vector<d2Vector> MotionHelper::getGlobalOffsets(
 	return out;
 }
 
-void MotionHelper::noiseNormalize(
-		const Image<Complex> &img, const std::vector<double> &sigma2, Image<Complex>& dest)
+void MotionHelper::NoiseNormLut::build(int h_in, int wf_in, const std::vector<double>& sigma2)
 {
-	int wf = img().xdim;
-	int w = 2*wf - 1;
-	int h = img().ydim;
+	h = h_in;
+	wf = wf_in;
+	const int w = 2 * wf - 1;
+	const double area = 0.25 * PI * static_cast<double>(w) * static_cast<double>(h);
 
-	const double area = 0.25*PI*w*h;
+	inv_norm.assign(wf, 0.0);
+	const int nsig = static_cast<int>(sigma2.size());
+	for (int r = 0; r < wf; r++)
+	{
+		if (r < nsig && sigma2[r] != 0.0)
+		{
+			inv_norm[r] = 1.0 / std::sqrt(sigma2[r] * area);
+		}
+	}
+
+	r_lut.assign(static_cast<size_t>(h) * static_cast<size_t>(wf), -1);
+	for (int y = 0; y < h; y++)
+	{
+		const double yy = (y < wf) ? static_cast<double>(y) : static_cast<double>(y - h);
+		const double yy2 = yy * yy;
+		int *lut_row = r_lut.data() + static_cast<size_t>(y) * static_cast<size_t>(wf);
+		for (int x = 0; x < wf; x++)
+		{
+			const double xx = static_cast<double>(x);
+			const int r = static_cast<int>(std::sqrt(xx * xx + yy2));
+			if (r < wf)
+				lut_row[x] = r;
+		}
+	}
+	if (!r_lut.empty())
+		r_lut[0] = -1; // DC (x == 0, y == 0) is always zeroed
+}
+
+void MotionHelper::noiseNormalize(
+		const Image<Complex> &img, const NoiseNormLut& lut, Image<Complex>& dest)
+{
+	const int wf = static_cast<int>(img().xdim);
+	const int h  = static_cast<int>(img().ydim);
 
 	if (dest.data.xdim != img.data.xdim || dest.data.ydim != img.data.ydim)
 	{
@@ -345,29 +406,82 @@ void MotionHelper::noiseNormalize(
 	dest.data.xinit = 0;
 	dest.data.yinit = 0;
 
+	const Complex *src_ptr = MULTIDIM_ARRAY(img.data);
+	Complex *dst_ptr = MULTIDIM_ARRAY(dest.data);
+	const int *rlut = lut.r_lut.data();
+	const double *inorm = lut.inv_norm.data();
+	const size_t n2d = static_cast<size_t>(h) * static_cast<size_t>(wf);
+
+	for (size_t k = 0; k < n2d; k++)
+	{
+		const int r = rlut[k];
+		if (r < 0)
+		{
+			dst_ptr[k] = Complex(0.0, 0.0);
+		}
+		else
+		{
+			const double sc = inorm[r];
+			dst_ptr[k].real = static_cast<RFLOAT>(static_cast<double>(src_ptr[k].real) * sc);
+			dst_ptr[k].imag = static_cast<RFLOAT>(static_cast<double>(src_ptr[k].imag) * sc);
+		}
+	}
+}
+
+void MotionHelper::noiseNormalize(
+		const Image<Complex> &img, const std::vector<double> &sigma2, Image<Complex>& dest)
+{
+	const int wf = static_cast<int>(img().xdim);
+	const int w  = 2 * wf - 1;
+	const int h  = static_cast<int>(img().ydim);
+
+	const double area = 0.25 * PI * static_cast<double>(w) * static_cast<double>(h);
+	std::vector<double> inv_norm(wf, 0.0);
+	const int nsig = static_cast<int>(sigma2.size());
+	for (int r = 0; r < wf; r++)
+	{
+		if (r < nsig && sigma2[r] != 0.0)
+			inv_norm[r] = 1.0 / std::sqrt(sigma2[r] * area);
+	}
+
+	if (dest.data.xdim != img.data.xdim || dest.data.ydim != img.data.ydim)
+	{
+		dest.data.reshape(img.data);
+	}
+
+	dest.data.xinit = 0;
+	dest.data.yinit = 0;
+
+	const Complex *src_ptr = MULTIDIM_ARRAY(img.data);
+	Complex *dst_ptr = MULTIDIM_ARRAY(dest.data);
+
 	for (int y = 0; y < h; y++)
+	{
+		const double yy = (y < wf) ? static_cast<double>(y) : static_cast<double>(y - h);
+		const double yy2 = yy * yy;
+		const Complex *srow = src_ptr + static_cast<size_t>(y) * static_cast<size_t>(wf);
+		Complex *drow = dst_ptr + static_cast<size_t>(y) * static_cast<size_t>(wf);
 		for (int x = 0; x < wf; x++)
 		{
 			if (x == 0 && y == 0)
 			{
-				dest(y,x) = Complex(0.0);
+				drow[0] = Complex(0.0, 0.0);
 				continue;
 			}
-
-			const double yy = y < wf? y : y - h;
-			const double xx = x;
-
-			const int r = (int) sqrt(xx*xx + yy*yy);
-
-			if (r >= wf || sigma2[r] == 0.0)
+			const double xx = static_cast<double>(x);
+			const int r = static_cast<int>(std::sqrt(xx * xx + yy2));
+			if (r >= wf || inv_norm[r] == 0.0)
 			{
-				dest(y,x) = Complex(0.0);
+				drow[x] = Complex(0.0, 0.0);
 			}
 			else
 			{
-				dest(y,x) = DIRECT_A2D_ELEM(img.data, y, x) / sqrt(sigma2[r]*area);
+				const double sc = inv_norm[r];
+				drow[x].real = static_cast<RFLOAT>(static_cast<double>(srow[x].real) * sc);
+				drow[x].imag = static_cast<RFLOAT>(static_cast<double>(srow[x].imag) * sc);
 			}
 		}
+	}
 }
 
 void MotionHelper::writeTracks(

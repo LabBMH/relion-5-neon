@@ -2,6 +2,8 @@ add_executable(tests
 		tests.cpp
 	)
 
+target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
+
 add_dependencies(tests relion_lib)
 target_link_libraries(tests relion_lib)
 target_link_libraries(tests ${FFTW_LIBRARIES})

@@ -23,6 +23,10 @@
 
 #include <src/image.h>
 #include <src/jaz/gravis/t2Vector.h>
+#include <src/jaz/math/Gaussian_process.h>
+#include <cstddef>
+#include <set>
+#include <string>
 #include <vector>
 
 class IOParser;
@@ -31,11 +35,19 @@ class ReferenceMap;
 class ObservationModel;
 class MicrographHandler;
 
+class M11FitLoader;
+struct M11FastObs;
+
+#ifdef _CUDA_ENABLED
+struct CudaMotionPass1Context;
+#endif
+
 class MotionEstimator
 {
     public:
 
         MotionEstimator();
+        ~MotionEstimator();
 
 
         void read(IOParser& parser, int argc, char *argv[]);
@@ -46,7 +58,12 @@ class MotionEstimator
                   ObservationModel* obsModel,
                   MicrographHandler* micrographHandler);
 
+        void configureGpu(bool do_gpu, int gpu_dev_id, size_t min_free_gpu_bytes);
+        void releaseGpu();
+        void setCacheLastMovieForRecomb(bool enable);
+
         void process(const std::vector<MetaDataTable> &mdts, long g_start, long g_end, bool do_update_FCC);
+        void processList(const std::vector<MetaDataTable> &mdts, const std::vector<long>& mg_indices, bool do_update_FCC);
 
 
         // load micrograph from mdt and compute all data required for the optimization;
@@ -70,15 +87,22 @@ class MotionEstimator
             const std::vector<std::vector<gravis::d2Vector>>& inTracks,
             double sig_vel_px, double sig_acc_px, double sig_div_px,
             const std::vector<gravis::d2Vector>& positions,
-            const std::vector<gravis::d2Vector>& globComp) const;
+            const std::vector<gravis::d2Vector>& globComp,
+            int threads_override = -1,
+            const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL) const;
 
-        // syntactic sugar for float-valued CCs
+        // direct float-valued CC optimization (zero float->double CC copy!)
         std::vector<std::vector<gravis::d2Vector>> optimize(
             const std::vector<std::vector<Image<float>>>& movieCC,
             const std::vector<std::vector<gravis::d2Vector>>& inTracks,
             double sig_vel_px, double sig_acc_px, double sig_div_px,
             const std::vector<gravis::d2Vector>& positions,
-            const std::vector<gravis::d2Vector>& globComp) const;
+            const std::vector<gravis::d2Vector>& globComp,
+            int threads_override = -1,
+            const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL) const;
+
+        bool usesExpKernel() const { return expKer; }
+        int getMaxEDs() const { return maxEDs; }
 
 	std::vector<Image<RFLOAT>> computeDamageWeights(int opticsGroup);
 		
@@ -101,6 +125,49 @@ class MotionEstimator
 		int getVerbosity();
 		void setVerbosity(int v);
 
+        // In-RAM Pass 1 FCC accumulators (for zero-disk MPI_Reduce into FrameRecombiner)
+        void resetRamFcc();
+        bool hasRamFcc() const { return !ramFccRoots.empty(); }
+        int getRamFccShRef() const { return sh_ref; }
+        int getRamFccFc() const { return fc; }
+        const std::vector<double>& getRamFccData() const { return ramFccData; }
+        const std::vector<double>& getRamFccWgh0() const { return ramFccWgh0; }
+        const std::vector<double>& getRamFccWgh1() const { return ramFccWgh1; }
+        const std::set<std::string>& getRamFccRoots() const { return ramFccRoots; }
+
+        // CPU polishing engine (cpu_polish_fit.cpp): concurrent micrograph
+        // workers inside one rank; FrameRecombiner follows the same options.
+        static int cpuEngineMode(); // 0=neon, 1=hardened PR#2 (default), 2=live self-check
+        static bool cpuEngineEnabled();
+        static int resolveWorkerCount(int option, int nthreads, int localRanks, long items);
+
+        struct CpuPolishRamParams
+        {
+            long max_pc = 0;
+            int fc = 0;
+            int box_s = 0;        // s (Pass 1) or s_out (Pass 2)
+            int sqMg = 0;         // movie extraction window size
+            long frame_w = 0;
+            long frame_h = 0;
+            int crop_radius = 64; // Pass 1 only (0 = full box_s)
+            int threads_total = 1;
+            bool is_recombine = false;
+        };
+        static uint64_t estimatePerWorkerPeakRamBytes(const CpuPolishRamParams& p, int K);
+        static int capWorkersByRamBudget(
+            int requestedK, const CpuPolishRamParams& p,
+            uint64_t availPerRankBytes, bool saveMem = false);
+
+        int getMgWorkersOption() const { return mg_workers; }
+        const std::string& getMgBindOption() const { return mg_bind; }
+        int getLocalMpiRanks() const { return local_mpi_ranks; }
+        int getLocalMpiRank() const { return local_mpi_rank; }
+        void setLocalMpiRanks(int n, int rank = 0)
+        {
+            local_mpi_ranks = (n > 0) ? n : 1;
+            local_mpi_rank = (rank >= 0 && rank < local_mpi_ranks) ? rank : 0;
+        }
+
 
     protected:
 
@@ -108,6 +175,10 @@ class MotionEstimator
 
             // read from cmd line
             int maxEDs, maxIters, globOffMax, group;
+
+            // CPU polishing engine options
+            int mg_workers, cc_crop_radius, local_mpi_ranks, local_mpi_rank;
+            std::string mg_bind;
 
             bool unregGlob, globOff, cutoffOut,
                 diag, expKer, global_init, debugOpt,
@@ -136,6 +207,24 @@ class MotionEstimator
             ObservationModel* obsModel;
             MicrographHandler* micrographHandler;
 
+            // Alternating --B_parts > 0 mode handle cache toggle
+            bool cache_last_movie_for_recomb;
+
+            // In-RAM FCC accumulators (row-major [f * sh_ref + x], float-quantized per-mg)
+            std::vector<double> ramFccData, ramFccWgh0, ramFccWgh1;
+            std::set<std::string> ramFccRoots;
+
+            // Opt-in GPU state (ZERO CUDA calls unless do_gpu == true)
+            bool do_gpu;
+            int gpu_dev_id;
+            size_t min_free_gpu_bytes;
+            bool gpu_disabled_after_fail;
+            int gpu_ctx_sqMg, gpu_ctx_s, gpu_ctx_s2, gpu_ctx_fc;
+            int gpu_batch_p;
+#ifdef _CUDA_ENABLED
+            CudaMotionPass1Context* gpu_ctx;
+#endif
+
 
         void updateFCC(
             const std::vector<std::vector<Image<Complex>>>& movie,
@@ -151,12 +240,104 @@ class MotionEstimator
 			const std::vector<Image<RFLOAT>>& fccWeight1,
 			std::string fn_root);
 
+        void writeFCCFromFlat(
+            const std::vector<double>& fccDataFlat,
+            const std::vector<double>& fccWgh0Flat,
+            const std::vector<double>& fccWgh1Flat,
+            std::string fn_root);
+
+        // the two halves of writeFCCFromFlat: write the three FCC files /
+        // add the float-quantised sums to the in-RAM accumulators
+        void writeFCCFiles(
+            const std::vector<double>& fccDataFlat,
+            const std::vector<double>& fccWgh0Flat,
+            const std::vector<double>& fccWgh1Flat,
+            const std::string& fn_root) const;
+        void accumulateRamFcc(
+            const std::vector<double>& fccDataFlat,
+            const std::vector<double>& fccWgh0Flat,
+            const std::vector<double>& fccWgh1Flat,
+            const std::string& fn_root);
+
+        // ---- CPU polishing engine (cpu_polish_fit.cpp, m11_fast_fit.cpp) ----
+        // Returns true if processed, false to delegate to Neon's sequential streaming path.
+        bool processListCpu(
+            const std::vector<MetaDataTable>& mdts, const std::vector<long>& mg_indices, bool do_update_FCC);
+
+        void splitFccFlat(
+            const std::vector<Image<RFLOAT>>& tables,
+            const std::vector<Image<RFLOAT>>& weights0,
+            const std::vector<Image<RFLOAT>>& weights1,
+            std::vector<double>& d, std::vector<double>& w0, std::vector<double>& w1) const;
+
+        void prepMicrographInternal(
+            const MetaDataTable& mdt, std::vector<ParFourierTransformer>& fts,
+            const std::vector<Image<RFLOAT>>& dmgWeight,
+            int ogmg,
+            MicrographHandler& mh,
+            M11FitLoader* m11Loader,
+            int nthreads,
+            int cropRadius,
+            std::vector<std::vector<Image<Complex>>>& movie,
+            std::vector<std::vector<Image<RFLOAT>>>& movieCC,
+            std::vector<gravis::d2Vector>& positions,
+            std::vector<std::vector<gravis::d2Vector>>& initialTracks,
+            std::vector<gravis::d2Vector>& globComp,
+            std::vector<std::vector<gravis::t2Vector<int>>>& cropOrigins,
+            bool& usedCrop,
+            std::vector<double>& sigma2Out);
+
+        bool m11FastSupported() const;
+
+        // Done: tracks/FCC computed; Unsupported: input not handled by the
+        // fast loader (exact loader or stock reader next); LoadFailed: reading
+        // failed (stock reader next, which reports/skips as stock does)
+        enum class M11FastResult { Done, Unsupported, LoadFailed };
+
+        M11FastResult m11FastFit(
+            const MetaDataTable& mdt, int ogmg,
+            MicrographHandler& mh, M11FitLoader& loader, M11FastObs& obs,
+            int nthreads, int cropRadius, bool do_update_FCC,
+            std::vector<gravis::d2Vector>& positions,
+            std::vector<std::vector<gravis::d2Vector>>& tracksOut, bool& hasNaNs,
+            Image<RFLOAT>& table, Image<RFLOAT>& weight0, Image<RFLOAT>& weight1);
+
+        std::vector<std::vector<gravis::d2Vector>> optimizeInternal(
+            const std::vector<std::vector<Image<double>>>& movieCC,
+            const std::vector<std::vector<gravis::d2Vector>>& inTracks,
+            double sig_vel_px, double sig_acc_px, double sig_div_px,
+            const std::vector<gravis::d2Vector>& positions,
+            const std::vector<gravis::d2Vector>& globComp,
+            int nthreads,
+            const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins,
+            bool* outOfBounds) const;
+
+        std::vector<std::vector<gravis::d2Vector>> optimizeInternal(
+            const std::vector<std::vector<Image<float>>>& movieCC,
+            const std::vector<std::vector<gravis::d2Vector>>& inTracks,
+            double sig_vel_px, double sig_acc_px, double sig_div_px,
+            const std::vector<gravis::d2Vector>& positions,
+            const std::vector<gravis::d2Vector>& globComp,
+            int nthreads,
+            const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins,
+            bool* outOfBounds) const;
+
 		void writeTracks(
             const std::vector<std::vector<gravis::d2Vector>>& tracks,
 			double angpix_mg,
             const std::vector<gravis::d2Vector>& positions,
             std::string fn_root, double visScale);
 
+        void finalizeInitialTracksFromCC(
+            const MetaDataTable& mdt,
+            int ogmg,
+            const std::vector<std::vector<Image<RFLOAT>>>& movieCC,
+            std::vector<std::vector<gravis::d2Vector>>& myInitialTracks,
+            std::vector<gravis::d2Vector>& myGlobComp);
+
+#ifdef _CUDA_ENABLED
+        bool ensureGpuPass1Context(int ogmg);
+#endif
 
         static bool isJobFinished(std::string filenameRoot);
 
