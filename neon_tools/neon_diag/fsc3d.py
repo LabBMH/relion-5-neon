@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """Slice-streamed GPU/CPU 3DFSC, global FSC, cFAR, tFAR & Wadell Sphericity.
 
-100% clean-room GPL-2.0 implementation derived strictly from published formulas:
-- Conical 3DFSC & Wadell Sphericity (Tan et al., Nature Methods 2017)
+100% clean-room GPL-2.0 implementation derived from published formulas and
+community diagnostic conventions:
+- Conical 3DFSC & Wadell Sphericity (Tan et al., Nature Methods 2017;
+  Wadell, J. Geol. 1935)
 - Conical FSC Area Ratio (cFAR) & Toroidal FSC Area Ratio / Relative Signal
-  (tFAR, toroidal / volume-weighted directional FSC area ratio)
+  (tFAR), conceptually inspired by CryoSPARC Orientation Diagnostics
+  (Structura Biotechnology Inc.)
 
 Memory & performance invariants:
 - Sequential ``rfftn``: copies read-only ``mrcfile`` mmap to writable FP32,

@@ -56,7 +56,7 @@ Performs a single fast pass against the initial consensus 3D reference before It
 | `--per_particle_scale_prior <float>` | `4.0` | Gaussian prior precision $\tau_{\text{prior}}$ (`0` = pure ML). |
 | `--per_particle_scale_start_iter <int>` | `2` | First iteration to update per-particle scales. |
 | `--per_particle_scale_freeze_after_iter <int>` | `-1` | Freeze scales after iteration $N$ (`-1` = never; `0` = immediately). |
-| `--per_particle_scale_min` / `_max` | `0.2` / `5.0` | Lower and upper scale clamps. |
+| `--per_particle_scale_min` / `_max` | `0.1` / `4.0` | Lower and upper scale clamps. |
 | `--per_particle_scale_consensus_init` | `off` | Class3D mode: estimate once on consensus reference, then freeze. |
 | `--reset_per_particle_scale` / `--no_per_particle_scale` | `off` | Reset scales to `1.0` or disable on `--continue`. |
 
@@ -83,7 +83,7 @@ For each micrograph $m$ with $N_m \ge N_{\min}$ particles, independent ML estima
 
 ## 3. Conservative Dynamic Auto-Masking (`--dynamic_automask`)
 
-Once 3D auto-refine passes `--dynamic_automask_min_res` (default `12.0 A`) and `--dynamic_automask_min_iter` (default `2`), Neon forms the symmetric half-map average, low-pass filters it (`--dynamic_automask_lowpass`, default `12.0 A`), thresholds positive density, dilates by `--dynamic_automask_extend` (`6.0 A`), and applies a raised-cosine soft edge (`--dynamic_automask_edge`, `12.0 A`) in physical Angstroms.
+Once 3D auto-refine passes `--dynamic_automask_min_res` (default `12.0 A`) and `--dynamic_automask_min_iter` (default `3`), Neon forms the symmetric half-map average, low-pass filters it (`--dynamic_automask_lowpass`, default `15.0 A`), thresholds positive density, dilates by `--dynamic_automask_extend` (`6.0 A`), and applies a raised-cosine soft edge (`--dynamic_automask_edge`, `12.0 A`) in physical Angstroms.
 
 - **Optional Outer Envelope (`--dynamic_automask_envelope <mask.mrc>`)**: Element-wise product with a loose outer mask prevents mask expansion into micelles, nanodiscs, or neighboring particles.
 - **Unbiased FSC**: Automatically enables phase-randomized solvent-corrected FSC (`--solvent_correct_fsc`) and writes `run_itNNN_dynamic_mask.mrc` for inspection.
@@ -108,7 +108,7 @@ Performs focused refinement and classification **natively in RAM with 0 GB of su
 
 ## 5. Class3D Early-Stopping (`--class3d_early_stop_*`)
 
-Tracks `current_changes_optimal_classes` each iteration and cleanly triggers convergence when fewer than `--class3d_early_stop_pct` (recommended `2.0%`) of particles switch classes for `--class3d_early_stop_patience` (default `3`) consecutive iterations past `--class3d_early_stop_min_iter` (default `10`).
+Tracks `current_changes_optimal_classes` each iteration and cleanly triggers convergence when fewer than `--class3d_early_stop_pct` (recommended `2.0%`) of particles switch classes for `--class3d_early_stop_patience` (default `2`) consecutive iterations past `--class3d_early_stop_min_iter` (default `10`).
 
 ---
 
@@ -160,3 +160,18 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 | Global Stock (`--skip_align`) | 22.1 min | 75.1% / 14.4% / 5.2% / 5.2% | 0.600 | 0.3144 (baseline) |
 | Global + Frozen Consensus Scale | 17.0 min | 77.6% / 11.2% / 6.3% / 5.0% | 0.622 | 0.2080 (-34%) |
 | Focused Subtract + Frozen Consensus Scale + Early-Stop (`2%`) | **54.9 min** (iter 24/25) | **42.6% / 28.6% / 15.3% / 13.5%** | **0.704** | **0.0661 (4.75x cleaner)** |
+
+---
+
+## 8. Methodological Attribution & Prior Art
+
+All native extensions (`--per_particle_scale`, `--reg_defocus_sigma`/`--reg_defocus_plane`, `--dynamic_automask`, `--focused_mask`, `--class3d_early_stop_*`) and `relion_neon_diag` modules are independent, clean-room GPL-2.0-or-later implementations written specifically for RELION's Bayesian architecture. We gratefully acknowledge the published methods and software workflows that inspired them (full bibliographic details and DOIs are in [`ATTRIBUTION.md`](../ATTRIBUTION.md)):
+
+- **Per-particle intensity scaling (`--per_particle_scale`)**: Built on RELION's Bayesian model and native `_rlnCtfScalefactor` (Scheres, 2012), conceptually inspired by per-particle scale optimization in **CryoSPARC** (Punjani et al., 2017, https://doi.org/10.1038/nmeth.4169; Punjani, Zhang & Fleet, 2020, https://doi.org/10.1038/s41592-020-00990-8).
+- **Spatially regularized per-particle defocus (`--reg_defocus_*`)**: Extends RELION CtfRefine (Zivanov et al., 2018, 2020) via robust Huber-IRLS 2D tilt-plane fitting (Huber, 1964) and optional CTFFIND5 tilt/thickness priors (Elferich et al., 2024), conceptually related to spatially smooth micrograph defocus modeling (e.g., Tegunov & Cramer, 2019, https://doi.org/10.1038/s41592-019-0580-y).
+- **Dynamic auto-masking (`--dynamic_automask`)**: Conceptually inspired by dynamic masking in CryoSPARC refinement (Punjani, Zhang & Fleet, 2020), paired with phase-randomized solvent-corrected FSC (Chen et al., 2013, https://doi.org/10.1016/j.ultramic.2013.06.004).
+- **True focused local refinement & classification (`--focused_mask`)**: Builds on RELION signal subtraction (Bai et al., 2015, https://doi.org/10.7554/eLife.11182), localized reconstruction (Ilca et al., 2015, https://doi.org/10.1038/ncomms9843), and Multi-Body refinement (Nakane et al., 2018), alongside workflow inspiration from CryoSPARC Local Refinement's mask-centered fulcrum pivoting and on-the-fly subtraction.
+- **`relion_neon_diag` diagnostics**: Clean-room implementations of 3DFSC and Wadell sphericity (Tan et al., 2017; Wadell, 1935), SCF / SCF\* (Baldwin & Lyumkis, 2020, 2021), and classical statistical metrics (Huber, 1964; Kish, 1965; Schwarz, 1978; Ashman, Bird & Zepf, 1994), together with clean-room `cFAR`, toroidal-FSC `Relative Signal` (`tFAR`), and angular rebalancing (`orient --rebalance`) conceptually inspired by CryoSPARC Orientation Diagnostics and Rebalance Orientations.
+- **External NU-Refine reference** (Table 7A): Refers to CryoSPARC Non-Uniform Refinement (Punjani, Zhang & Fleet, 2020, https://doi.org/10.1038/s41592-020-00990-8).
+
+*CryoSPARC* is a trademark of Structura Biotechnology Inc. RELION-5 Neon is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Structura Biotechnology Inc.

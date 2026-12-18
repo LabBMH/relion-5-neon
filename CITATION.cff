@@ -70,3 +70,177 @@ references:
     end: 17
     year: 2019
     doi: "10.1107/S205225251801463X"
+  - type: article
+    title: "CTFFIND5 provides improved insight into quality, tilt, and thickness of TEM samples"
+    authors:
+      - family-names: "Elferich"
+        given-names: "Johannes"
+      - family-names: "Kong"
+        given-names: "Linghan"
+      - family-names: "Zottig"
+        given-names: "Ximena"
+      - family-names: "Grigorieff"
+        given-names: "Nikolaus"
+    journal: "eLife"
+    volume: 13
+    year: 2024
+    doi: "10.7554/eLife.97227"
+  - type: article
+    title: "Positive-unlabeled convolutional neural networks for particle picking in cryo-electron micrographs"
+    authors:
+      - family-names: "Bepler"
+        given-names: "Tristan"
+      - family-names: "Morin"
+        given-names: "Andrew"
+      - family-names: "Rapp"
+        given-names: "Micah"
+      - family-names: "Brasch"
+        given-names: "Julia"
+      - family-names: "Shapiro"
+        given-names: "Lawrence"
+      - family-names: "Noble"
+        given-names: "Alex J."
+      - family-names: "Berger"
+        given-names: "Bonnie"
+    journal: "Nature Methods"
+    volume: 16
+    start: 1153
+    end: 1160
+    year: 2019
+    doi: "10.1038/s41592-019-0575-8"
+  - type: software
+    title: "UCSF pyem v0.5"
+    authors:
+      - family-names: "Asarnow"
+        given-names: "Daniel"
+      - family-names: "Palovcak"
+        given-names: "Eugene"
+      - family-names: "Cheng"
+        given-names: "Yifan"
+    year: 2019
+    doi: "10.5281/zenodo.3576630"
+  - type: article
+    title: "Mitigating local over-fitting during single particle reconstruction with SIDESPLITTER"
+    authors:
+      - family-names: "Ramlaul"
+        given-names: "Kailash"
+      - family-names: "Palmer"
+        given-names: "Colin M."
+      - family-names: "Nakane"
+        given-names: "Takanori"
+      - family-names: "Aylett"
+        given-names: "Christopher H. S."
+    journal: "Journal of Structural Biology"
+    volume: 211
+    issue: 2
+    year: 2020
+    doi: "10.1016/j.jsb.2020.107545"
+  - type: article
+    title: "Overcoming the preferred-orientation problem in cryo-EM with self-supervised deep learning"
+    authors:
+      - family-names: "Liu"
+        given-names: "Yun-Tao"
+      - family-names: "Fan"
+        given-names: "Hongcheng"
+      - family-names: "Hu"
+        given-names: "Jason J."
+      - family-names: "Zhou"
+        given-names: "Z. Hong"
+    journal: "Nature Methods"
+    volume: 22
+    start: 113
+    end: 123
+    year: 2025
+    doi: "10.1038/s41592-024-02505-1"
+  - type: article
+    title: "Cryo-EM heterogeneity analysis using regularized covariance estimation and kernel regression (RECOVAR)"
+    authors:
+      - family-names: "Gilles"
+        given-names: "Marc Aurele"
+      - family-names: "Singer"
+        given-names: "Amit"
+    journal: "Proceedings of the National Academy of Sciences"
+    volume: 122
+    year: 2025
+    doi: "10.1073/pnas.2419140122"
+  - type: article
+    title: "Addressing preferred specimen orientation in single-particle cryo-EM through tilting"
+    authors:
+      - family-names: "Tan"
+        given-names: "Yong Zi"
+      - family-names: "Baldwin"
+        given-names: "Philip R."
+      - family-names: "Davis"
+        given-names: "Joseph H."
+      - family-names: "Williamson"
+        given-names: "James R."
+      - family-names: "Potter"
+        given-names: "Clinton S."
+      - family-names: "Carragher"
+        given-names: "Bridget"
+      - family-names: "Lyumkis"
+        given-names: "Dmitry"
+    journal: "Nature Methods"
+    volume: 14
+    start: 793
+    end: 796
+    year: 2017
+    doi: "10.1038/nmeth.4347"
+  - type: article
+    title: "Non-uniformity of projection distributions attenuates resolution in Cryo-EM"
+    authors:
+      - family-names: "Baldwin"
+        given-names: "Philip R."
+      - family-names: "Lyumkis"
+        given-names: "Dmitry"
+    journal: "Progress in Biophysics and Molecular Biology"
+    volume: 150
+    start: 160
+    end: 183
+    year: 2020
+    doi: "10.1016/j.pbiomolbio.2019.09.002"
+  - type: article
+    title: "Tools for visualizing and analyzing Fourier space sampling in Cryo-EM"
+    authors:
+      - family-names: "Baldwin"
+        given-names: "Philip R."
+      - family-names: "Lyumkis"
+        given-names: "Dmitry"
+    journal: "Progress in Biophysics and Molecular Biology"
+    volume: 160
+    start: 53
+    end: 65
+    year: 2021
+    doi: "10.1016/j.pbiomolbio.2020.06.003"
+  - type: article
+    title: "cryoSPARC: algorithms for rapid unsupervised cryo-EM structure determination"
+    authors:
+      - family-names: "Punjani"
+        given-names: "Ali"
+      - family-names: "Rubinstein"
+        given-names: "John L."
+      - family-names: "Fleet"
+        given-names: "David J."
+      - family-names: "Brubaker"
+        given-names: "Marcus A."
+    journal: "Nature Methods"
+    volume: 14
+    start: 290
+    end: 296
+    year: 2017
+    doi: "10.1038/nmeth.4169"
+  - type: article
+    title: "Non-uniform refinement: adaptive regularization improves single-particle cryo-EM reconstruction"
+    authors:
+      - family-names: "Punjani"
+        given-names: "Ali"
+      - family-names: "Zhang"
+        given-names: "Haowei"
+      - family-names: "Fleet"
+        given-names: "David J."
+    journal: "Nature Methods"
+    volume: 17
+    start: 1214
+    end: 1221
+    year: 2020
+    doi: "10.1038/s41592-020-00990-8"

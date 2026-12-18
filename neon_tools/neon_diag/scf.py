@@ -2,8 +2,7 @@
 """Clean-room GPU/CPU vectorized Baldwin & Lyumkis (2020/2021) SCF / SCF*.
 
 Derived strictly from the published Fourier central-slice sampling formulas
-(Baldwin & Lyumkis, Prog. Biophys. Mol. Biol. 2020; IUCrJ 2021 orientation
-Orientation Diagnostics):
+(Baldwin & Lyumkis, Prog. Biophys. Mol. Biol. 2020, 2021):
 
     S_j = sum_{i=1}^{N_eff} 1( |k_j . v_i| <= 1 / (2 R) )
 

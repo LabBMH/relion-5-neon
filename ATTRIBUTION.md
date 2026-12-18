@@ -28,7 +28,7 @@ All upstream copyright notices, original author headers, and licenses are preser
 | **SIDESPLITTER** *(out-of-process recipe)* | Kailash Ramlaul, Colin M. Palmer, Takanori Nakane, Christopher H.S. Aylett (Imperial College London) | `https://github.com/StructuralBiology-ICLMedicine/SideSplitter` | `v1.2` @ `4978ea3` | GPL-3.0 | Audited patch & build recipe (`neon_tools/sidesplitter/`): native OpenMP + opt-in CUDA cuFFT GPU local-SNR engine (`--gpu`) and `/dev/shm` IPC. |
 | **spIsoNet** *(out-of-process recipe)* | Yun-Tao Liu, Hongcheng Fan, Jason J. Hu, Z. Hong Zhou (UCLA) | `https://github.com/IsoNet-cryoET/spIsoNet` | `v1.0` @ `fc01e76` | MIT | Audited patch & persistent `/dev/shm` daemon (`neon_tools/spisonet/`): fixed AMP mixed-precision training, stdlib `argparse` CLI, GPU 3DFSC hook via `neon_diag`, and focused COM-pivot frame-contract guard. |
 | **RECOVAR** *(out-of-process recipe)* | Marc Aurele Gilles, Amit Singer (Princeton University) | `https://github.com/ma-gilles/recovar` | `v1.0.0b1` @ `fd4fe5f` | MIT | Isolated Python 3.11 / JAX CUDA 12 installer & VRAM-safe launcher (`neon_tools/recovar/`) with `zdim >= 4` and `--mask from_halfmaps` guardrails. |
-| **Neon Diagnostics (`relion_neon_diag`)** | Ole Unseld (LabBMH) + Google Antigravity (`agy`) / Gemini Neon | Original clean-room module (`neon_tools/neon_diag/`) | `v5.0.0` | GPL-2.0-or-later | Clean-room GPL-2.0-or-later implementation derived strictly from the published mathematical formulations of 3DFSC (Tan et al., *Nat. Methods* 2017) and $SCF^*$ (Baldwin & Lyumkis, *Prog. Biophys. Mol. Biol.* 2020; *IUCrJ* 2021), plus orientation rebalancing, Class3D convergence audit, and per-particle scale EM-GMM audit. |
+| **Neon Diagnostics (`relion_neon_diag`)** | Ole Unseld (LabBMH) + Google Antigravity (`agy`) / Gemini Neon | Original clean-room module (`neon_tools/neon_diag/`) | `v5.0.0` | GPL-2.0-or-later | Clean-room GPL-2.0-or-later implementation derived from the published mathematical formulations of 3DFSC & Wadell Sphericity (Tan et al., *Nat. Methods* 2017; Wadell, *J. Geol.* 1935) and $SCF^*$ (Baldwin & Lyumkis, *Prog. Biophys. Mol. Biol.* 2020, 2021), plus clean-room `cFAR`, toroidal-FSC `Relative Signal` (`tFAR`), and Friedel-ASU orientation rebalancing conceptually inspired by CryoSPARC Orientation Diagnostics and Rebalance Orientations, as well as Class3D convergence/ESS, Huber-IRLS CTF plane, and per-particle scale EM-GMM audits. |
 
 ---
 
@@ -44,6 +44,8 @@ If you use **RELION-5 Neon** in a publication, please cite the original authors 
 
 ### Core RELION & Methods
 - Scheres, S. H. W. (2012). RELION: Implementation of a Bayesian approach to cryo-EM structure determination. *J. Struct. Biol.* 180(3), 519-530. https://doi.org/10.1016/j.jsb.2012.09.006
+- Chen, S., McMullan, G., Faruqi, A. R., Murshudov, G. N., Short, J. M., Scheres, S. H. W., & Henderson, R. (2013). High-resolution noise substitution to measure overfitting and validate resolution in 3D structure determination by single particle electron cryomicroscopy. *Ultramicroscopy* 135, 24-35. https://doi.org/10.1016/j.ultramic.2013.06.004
+- Bai, X. C., Rajendra, E., Yang, G., Shi, Y., & Scheres, S. H. W. (2015). Sampling the conformational space of the catalytic subunit of human gamma-secretase. *eLife* 4, e11182. https://doi.org/10.7554/eLife.11182
 - Kimanius, D., Forsberg, B. O., Scheres, S. H. W., & Lindahl, E. (2016). Accelerated cryo-EM structure determination with parallelisation using GPUs in RELION-2. *eLife* 5, e18722. https://doi.org/10.7554/eLife.18722
 - Zivanov, J. et al. (2018). New tools for automated high-resolution cryo-EM structure determination in RELION-3. *eLife* 7, e42166. https://doi.org/10.7554/eLife.42166
 - Nakane, T. et al. (2018). Characterisation of molecular motions in cryo-EM single-particle data by multi-body refinement in RELION. *eLife* 7, e36861. https://doi.org/10.7554/eLife.36861
@@ -54,15 +56,37 @@ If you use **RELION-5 Neon** in a publication, please cite the original authors 
 
 ### Companion & Regularization Tools
 - **Blush Regularisation** (`3dem/relion-blush`, MIT): Kimanius, D., Jamali, K., Wilkinson, M. E., Lovestam, S., Velazhahan, V., Nakane, T., & Scheres, S. H. W. (2024). Data-driven regularization lowers the size barrier of cryo-EM structure determination. *Nature Methods* 21, 1216-1221. https://doi.org/10.1038/s41592-024-02304-8
-- **CTFFIND 5.0.2** (`timothygrant80/cisTEM`): Elferich, J., Kong, L., Zottig, X., & Grigorieff, N. (2024). CTFFIND5 provides improved insight into quality, tilt, and thickness of TEM samples. *eLife* 13, RP97227. https://doi.org/10.7554/eLife.97227
-- **Topaz v0.3.21** (`tbepler/topaz`, GPL-3.0): Bepler, T., Morin, A., Rapp, M., Brasch, J., Shapiro, L., Noble, A. J., & Berger, B. (2019). Positive-unlabeled convolutional neural networks for particle picking in cryo-electron micrographs. *Nature Methods* 16, 1153-1160. https://doi.org/10.1038/s41592-019-0575-8
+- **CTFFIND 5.0.2 & CTFFIND4** (`timothygrant80/cisTEM`):
+  - Elferich, J., Kong, L., Zottig, X., & Grigorieff, N. (2024). CTFFIND5 provides improved insight into quality, tilt, and thickness of TEM samples. *eLife* 13, RP97227. https://doi.org/10.7554/eLife.97227
+  - Rohou, A., & Grigorieff, N. (2015). CTFFIND4: Fast and accurate defocus estimation from electron micrographs. *J. Struct. Biol.* 192(2), 216-221. https://doi.org/10.1016/j.jsb.2015.08.008
+- **Topaz v0.3.21** (`tbepler/topaz`, GPL-3.0):
+  - Bepler, T., Morin, A., Rapp, M., Brasch, J., Shapiro, L., Noble, A. J., & Berger, B. (2019). Positive-unlabeled convolutional neural networks for particle picking in cryo-electron micrographs. *Nature Methods* 16, 1153-1160. https://doi.org/10.1038/s41592-019-0575-8
+  - Helical `--filaments` extension: Lovestam, S., & Scheres, S. H. W. (2022). High-throughput cryo-EM structure determination of amyloids. *Faraday Discuss.* 240, 243-260. https://doi.org/10.1039/d2fd00034b
 - **pyem v0.69** (`asarnow/pyem`, GPL-3.0): Asarnow, D., Palovcak, E., & Cheng, Y. (2019). UCSF pyem v0.5. *Zenodo*. https://doi.org/10.5281/zenodo.3576630
 - **SIDESPLITTER v1.2** (`StructuralBiology-ICLMedicine/SideSplitter`, GPL-3.0): Ramlaul, K., Palmer, C. M., Nakane, T., & Aylett, C. H. S. (2020). Mitigating local over-fitting during single particle reconstruction with SIDESPLITTER. *J. Struct. Biol.* 211(2), 107545. https://doi.org/10.1016/j.jsb.2020.107545
 - **spIsoNet v1.0** (`IsoNet-cryoET/spIsoNet`, MIT): Liu, Y.-T., Fan, H., Hu, J. J., & Zhou, Z. H. (2025). Overcoming the preferred-orientation problem in cryo-EM with self-supervised deep learning. *Nature Methods* 22, 113-123. https://doi.org/10.1038/s41592-024-02505-1
 - **RECOVAR v1.0.0b1** (`ma-gilles/recovar`, MIT): Gilles, M. A., & Singer, A. (2025). Cryo-EM heterogeneity analysis using regularized covariance estimation and kernel regression (RECOVAR). *Proc. Natl. Acad. Sci. U.S.A.* 122, e2419140122. https://doi.org/10.1073/pnas.2419140122
-- **3DFSC & Sampling Compensation Factor ($SCF^*$)**:
+- **3DFSC, Wadell Sphericity & Sampling Compensation Factor ($SCF^*$)**:
+  - Wadell, H. (1935). Volume, shape, and roundness of quartz particles. *J. Geol.* 43(3), 250-280. https://doi.org/10.1086/624298
   - Tan, Y. Z., Baldwin, P. R., Davis, J. H., Williamson, J. R., Potter, C. S., Carragher, B., & Lyumkis, D. (2017). Addressing preferred specimen orientation in single-particle cryo-EM through tilting. *Nature Methods* 14, 793-796. https://doi.org/10.1038/nmeth.4347
   - Baldwin, P. R., & Lyumkis, D. (2020). Non-uniformity of projection distributions attenuates resolution in Cryo-EM. *Prog. Biophys. Mol. Biol.* 150, 160-183. https://doi.org/10.1016/j.pbiomolbio.2019.09.002
+  - Baldwin, P. R., & Lyumkis, D. (2021). Tools for visualizing and analyzing Fourier space sampling in Cryo-EM. *Prog. Biophys. Mol. Biol.* 160, 53-65. https://doi.org/10.1016/j.pbiomolbio.2020.06.003
+
+### Methodological Inspiration & Related Cryo-EM Prior Art
+
+Several opt-in algorithmic extensions (`--per_particle_scale`, `--dynamic_automask`, `--focused_mask`, `--reg_defocus_sigma`/`--reg_defocus_plane`) and clean-room `relion_neon_diag` diagnostics (`cFAR`, toroidal-FSC `Relative Signal` / `tFAR`, `orient --rebalance`, EM-GMM bimodality, Huber-IRLS planes, and ESS convergence tracking) are independent clean-room GPL-2.0-or-later implementations inspired by published cryo-EM and statistical literature as well as workflows popularized in external software such as **CryoSPARC** (Structura Biotechnology Inc.). No proprietary source code is copied or derived.
+
+- **CryoSPARC & Non-Uniform Refinement** (conceptual inspiration for per-particle scale optimization, dynamic solvent masking, mask-centered fulcrum pivoting / on-the-fly local subtraction workflows, and Orientation Diagnostics `cFAR` / toroidal-FSC `Relative Signal` / `Rebalance Orientations`):
+  - Punjani, A., Rubinstein, J. L., Fleet, D. J., & Brubaker, M. A. (2017). cryoSPARC: algorithms for rapid unsupervised cryo-EM structure determination. *Nature Methods* 14, 290-296. https://doi.org/10.1038/nmeth.4169
+  - Punjani, A., Zhang, H., & Fleet, D. J. (2020). Non-uniform refinement: adaptive regularization improves single-particle cryo-EM reconstruction. *Nature Methods* 17, 1214-1221. https://doi.org/10.1038/s41592-020-00990-8
+- **Localized Reconstruction & Spatially Smooth Defocus Modeling**:
+  - Ilca, S. L., Kotecha, A., Sun, X., Poranen, M. M., Stuart, D. I., & Huiskonen, J. T. (2015). Localized reconstruction of subunits from electron cryomicroscopy images of macromolecular complexes. *Nature Communications* 6, 8843. https://doi.org/10.1038/ncomms9843
+  - Tegunov, D., & Cramer, P. (2019). Real-time cryo-electron microscopy data preprocessing with Warp. *Nature Methods* 16, 1146-1152. https://doi.org/10.1038/s41592-019-0580-y
+- **Classical Statistical Formulations Used in `relion_ctf_refine` and `relion_neon_diag`**:
+  - Huber, P. J. (1964). Robust estimation of a location parameter. *Ann. Math. Stat.* 35(1), 73-101. https://doi.org/10.1214/aoms/1177703732
+  - Kish, L. (1965). *Survey Sampling*. John Wiley & Sons, New York.
+  - Schwarz, G. (1978). Estimating the dimension of a model. *Ann. Stat.* 6(2), 461-464. https://doi.org/10.1214/aos/1176344136
+  - Ashman, K. M., Bird, C. M., & Zepf, S. E. (1994). Detecting bimodality in astronomical datasets. *Astron. J.* 108, 2348-2361. https://doi.org/10.1086/117248
 
 ### Public Benchmark Datasets
 - **EMPIAR-10028** (*Plasmodium falciparum* 80S Ribosome, `360px`, 105,247 particles): Wong, W., Bai, X. C., Brown, A., Fernandez, I. S., Hanssen, E., Condron, M., Tan, Y. H., Baum, J., & Scheres, S. H. W. (2014). Cryo-EM structure of the *Plasmodium falciparum* 80S ribosome bound to the anti-protozoan drug emetine. *eLife* 3, e03080. https://doi.org/10.7554/eLife.03080 (EMPIAR accession `10028`).
@@ -71,6 +95,7 @@ If you use **RELION-5 Neon** in a publication, please cite the original authors 
 ### Open-Source Optimization & AI Development Credits
 - **`genisvalentin/relion`** (GPL-2.0): Genis Valentin & contributors (`relion-opt-v16` @ `8f018c20` and `feature/cpu-polishing` PR #2). https://github.com/genisvalentin/relion
 - **`moritztng/tt-cryo`** (GPL-2.0): Moritz Tang & contributors. https://github.com/moritztng/tt-cryo
+
 ### Development & AI Attribution
 - **Maintainer & AI-Assisted Engineering**: Maintained by **Ole Unseld** (`ole.unseld@ki.se`, LabBMH); implemented, optimized, audited, and verified with **Google Antigravity (`agy`) / Gemini Neon**.
 
