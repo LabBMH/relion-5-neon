@@ -29,33 +29,35 @@ RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with f
 
 ## Benchmarks & Validation vs Stock RELION 5.1.1 (All Major SPA Jobs)
 
-> **Transparency, Scope & Open Data Note:** These benchmarks cover a **limited set of datasets and a limited number of `-np`, `--j`, and `--pool` configurations** on our test workstations. Real-world speedups and optimal thread/MPI settings will vary with dataset size, box size, symmetry, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). Additional 100% public-dataset benchmarks (expanding GPU/CPU workstation coverage, large-box `448^3`/`512^3` scaling, Multi-Body, preprocessing/utilities, opt-in extensions, and controlled NVMe vs NFS runs) are actively being added, and the complete set of final output maps, 2D class averages, STAR files, and verification summaries will be uploaded publicly to **Zenodo** for independent inspection. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for exact CLI flags, full-run vs fixed-iteration scope, iso-I/O vs streaming decompositions, CPU-only vs `--gpu` splits, and local NVMe vs NFS comparisons.
+> **Transparency, Scope & Open Data Note:** All benchmarks below use **100% public EMPIAR datasets** (**EMPIAR-10028** 80S Ribosome `360^3`/`448^3`/`512^3`, **EMPIAR-10204** Beta-Galactosidase, and **EMPIAR-10180** Spliceosome) validated across **5 workstations, 10 GPUs, 6 GPU tiers, and all 4 NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada, `sm_120` Blackwell)** (`1,259 / 1,267` public runs, `70 / 70` edge cases, `0` Neon GPU OOMs, Blush at stock-identical `FP32`). Real-world speedups vary with dataset size, box size, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). All final output maps, 2D class averages, contact sheets, and verification summaries will be published openly on **Zenodo**. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 8 unified benchmark figures and full 6-GPU tables, and [`docs/ISSUES_AND_BOTTLENECKS.md`](docs/ISSUES_AND_BOTTLENECKS.md) for bugs caught & fixed plus measured `v5.1+` bottlenecks.
 
-| Pipeline Stage | Scope | Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
+| Pipeline Stage | Scope | Public Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
 |---|---|---|---|---:|---:|---:|---|
-| **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10204 Beta-Gal | RTX 4090 / 3080 Ti (`--gpu`) | `117.2` / `279.3 s` | **`15.1` / `25.2 s`** | **`7.79x` / `11.07x`** | `2.6 GiB`; `7.61x` on K3 `bin=1` |
-| **`CTFFIND 5.0.2` (batch)** | Full (24 mics) | EMPIAR-10204 Beta-Gal | 24C / 14C CPU | `3.53` / `4.84 s` | **`0.62` / `1.19 s`** | **`5.69x` / `4.07x`** | `7.7x-17.3x` on K3 PS/tilt+thickness |
-| **`AutoPick` (LoG / Template)** | Full (12 K3 mics) | K3 micrographs | 24C CPU / RTX 4090 | baseline | - | **`3.53x` / `1.50x`** | `100.000%` bit-exact (`0.0000 px`) |
-| **`AutoPick` Topaz daemon** | Full (12 K3 mics) | K3 micrographs | RTX 4090 | `35.0 s` | **`4.5 s`** | **`7.73x`** (`7.87x` NFS) | `75,031/75,031` bit-exact; `5-8x` less VRAM |
-| **`Extract` (`preprocess`)** | Full (128 K3 mics) | 4,282 K3 particles | 24C CPU / RTX 4090 (`--gpu`) | baseline | - | **`5.00x`** CPU / **`8.42x`** GPU | `5.26x` CPU on NFS; bit-exact dust removal |
-| **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `23.3 -> 3.9 GiB`; `8.75x`/`8.27x` on 12G/11G |
-| **`Class2D EM` (`K=50` / `100`)** | `25` it (10k) / `3` it (105k) | EMPIAR-10028 80S | 2x RTX 4090 | `8.2` / `27.6 min` | **`1.4` / `7.5 min`** | **`5.95x` / `3.66x`** | `23.3 -> 2.7-3.0 GiB`; Stack CC `0.999999` |
-| **`InitialModel K=3`** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `79.2 min` | **`7.7 min`** | **`10.22x`** | `23.3 -> 8.0 GiB`; `9.31x`/`7.44x` on 12G/11G |
-| **`Refine3D` Std (`--preread`)** | Full (`29` vs `31` it, `3.26 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (iso-I/O) | `134.5 min` | **`16.5 min`** | **`8.17x`** | `23.3 -> 9.5 GiB`, exact Stock PostProcess |
-| **`Refine3D` Std (stream)** | Full (`31` vs `31` it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `23.3 -> 9.5 GiB`, `79 GiB` Host RAM |
-| **`Refine3D` + Blush (stream)** | Full (`35` vs `36` it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
-| **`Class3D` Align (Std / Blush)** | Fixed (`5` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (stream) | `447` / `654 s` | **`92` / `121 s`** | **`4.85x` / `5.41x`** | `2.1` / `5.8 GiB` (`3.17x`/`3.74x` preread) |
-| **`Class3D --skip_align`** | Fixed (`5` iters) | 80S (105k) / Beta-Gal | 2x 4090 / 1x 3080 Ti | `424` / `576 s` (+Blush) | **`111` / `53 s`** | **`3.83x` / `10.80x`** | `2.87x` / `7.28x` without Blush |
-| **`CtfRefine`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `939.7 s` | **`311.0`** / **`163.9 s`** | **`3.02x`** CPU / **`5.73x`** GPU | `6.9 GiB` VRAM; `4.97x-5.14x` on Beta-Gal |
-| **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10204 Beta-Gal | 24C/48T CPU | `979.1 s` | **`134.8 s`** | **`7.26x`** | Exact `0.45 1290 2.655` |
-| **`Polish Apply`** | Full (24 movies, 4,760 pts) | EMPIAR-10204 Beta-Gal | 24C CPU / 2x 4090 MPI | `229.9 s` | **`15.3`** / **`19.0 s`** | **`15.00x`** CPU / **`12.11x`** GPU | `10.2 GiB` RSS, CC `0.999994` (`0.0` diff) |
-| **`Particle Subtract`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `449.0 s` | **`102.8`** / **`13.0 s`** | **`4.37x`** CPU / **`34.54x`** GPU | `3.9 GiB` VRAM |
-| **`Reconstruct 3D`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `744.7 s` | **`202.2`** / **`22.3 s`** | **`3.68x`** CPU / **`33.38x`** GPU | Exact FP64 GPU M-step (`5.3 GiB`) |
-| **`MaskCreate`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 6T CPU / RTX 4090 (`--gpu`) | `32.5` / `18.4 s` | **`0.47 s`** GPU / **`0.44 s`** CPU | **`69.04x`** GPU / **`41.77x`** CPU | `1.5 GiB` VRAM on `360^3` |
-| **`PostProcess`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 6T CPU / RTX 4090 (`--gpu`) | `9.72` / `6.08 s` | **`2.10`** / **`0.96 s`** | **`4.63x`** / **`6.33x`** GPU | `3.86x` CPU on Beta-Gal |
-| **`LocalRes`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 8T CPU / RTX 4090 (`--gpu`) | `54.0 m` / `594 s` | **`2.4 m`** CPU / **`50 s`** GPU | **`22.64x`** CPU / **`65.40x`** GPU | `84.05x` GPU on Beta-Gal (`7.1 s`) |
+| **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10204 Beta-Gal | RTX 4090 (`--gpu`) | `93.9 s` | **`14.3 s`** | **`6.55x`** | `5.89x` Blackwell, `8.20x` 3080 Ti |
+| **`CTFFIND 5.0.2` (batch)** | Full (24 mics, PS) | EMPIAR-10204 Beta-Gal | 24C CPU | `7.70 s` | **`0.59 s`** | **`13.05x`** | `11.88x` 12C Zen 4, `9.16x` 14C Skylake-X |
+| **`AutoPick` Topaz daemon** | Full (24 mics) | EMPIAR-10204 Beta-Gal | RTX 4090 | `73.4 s` | **`6.61 s`** | **`11.11x`** | `8.51x` Blackwell, `9.32x` 3080 Ti; bit-exact |
+| **`AutoPick` LoG (`--j`)** | Full (24 mics) | EMPIAR-10204 Beta-Gal | 24C CPU | `17.0 s` | **`4.44 s`** | **`3.83x`** | `4.37x` 12C Zen 4, `5.55x` 14C Skylake-X |
+| **`Extract --gpu`** | Full (4,760 pts) | EMPIAR-10204 Beta-Gal | RTX 4090 | `9.33 s` | **`2.24 s`** | **`4.17x`** | `4.39x` Blackwell, `4.79x` 3080 Ti |
+| **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.6 -> 3.9 GiB`; `3.75x-8.62x` across 6 GPUs |
+| **`Class2D EM` (`K=50`)** | `25` it (10k) | EMPIAR-10028 80S | 2x RTX 4090 | `359.1 s` | **`61.7 s`** | **`5.82x`** | `22.6 -> 1.6 GiB`; Stack CC `0.999999` |
+| **`InitialModel K=3`** | Full (`200` it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`** | `9.93x` Blackwell, `8.25x` Ada, `6.02x` 3080 Ti |
+| **`Refine3D` Std (stream)** | Full (`31` it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `22.0 -> 8.0 GiB`; `8.17x` iso-I/O preread |
+| **`Refine3D` + Blush (FP32)** | Full (`35` it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
+| **`Refine3D` `512^3` + Blush** | Fixed (`3` it, 30k) | EMPIAR-10028 80S (`512^3`) | 2x 4090 / BlkW / Ada | `17.8` / `17.1` / `20.5 m` | **`2.1`** / **`2.8`** / **`4.6 m`** | **`8.66x`** / **`6.11x`** / **`4.49x`** | Fits `20-24 GiB`, `0` OOMs, `-64%` Host RAM |
+| **`Class3D` Align + Blush** | Fixed (`5` it, 20k) | EMPIAR-10028 80S | 2x RTX 4090 | `560.1 s` | **`67.6 s`** | **`8.28x`** | `9.81x` at `K=8`; `4.45x-11.11x` across 6 GPUs |
+| **`Class3D --skip_align` + Blush** | Fixed (`5` it, `K=8`) | EMPIAR-10028 80S | 2x RTX 4090 | `34.0 min` | **`2.9 min`** | **`11.80x`** | `13.27x` 3080 Ti, `7.16x` Blackwell, `5.17x` Ada |
+| **`Multi-Body` / `flex_analyse`** | `5` it (2-body) / 4-body | 80S / EMPIAR-10180 | 2x 4090 / 24C CPU | `28.3 m` / `140.6 s` | **`6.6 m`** / **`63.2 s`** | **`4.29x`** / **`2.23x`** | `22.6 -> 2.3 GiB` VRAM |
+| **`CtfRefine` Full Aberr** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `312.6 s` | **`49.7 s`** | **`6.29x`** | `5.19x-7.04x` across all 6 GPU tiers |
+| **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10204 Beta-Gal | 24C CPU | `15.3 min` | **`2.3 min`** | **`6.74x`** | `6.78x` 12C Zen 4; exact `0.45 1290 2.655` |
+| **`Polish Apply` (CPU `-j 24`)** | Full (24 mov, 4,760 pts) | EMPIAR-10204 Beta-Gal | 24C CPU | `225.6 s` | **`15.4 s`** | **`14.61x`** | Mean CC `0.999994` across all 24 `.mrcs` |
+| **`Particle Subtract --gpu`** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `7.5 min` | **`13.0 s`** | **`34.54x`** | `3.9 GiB` VRAM |
+| **`Reconstruct 3D --gpu`** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `12.4 min` | **`22.3 s`** | **`33.38x`** | Exact FP64 GPU M-step (`5.3 GiB`) |
+| **`SIDESPLITTER --gpu`** | `360^3` / `256^3` pairs | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `233.0` / `136.5 s` | **`6.05`** / **`2.23 s`** | **`38.52x`** / **`61.19x`** | Export `SIDESPLITTER_GPU=0:1` for pure CLI |
+| **`MaskCreate --gpu`** | Full (`360^3`) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `32.5 s` | **`0.47 s`** | **`69.04x`** | `1.5 GiB` VRAM |
+| **`PostProcess --gpu`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `9.72` / `6.08 s` | **`2.10`** / **`0.96 s`** | **`4.63x`** / **`6.33x`** | Exact Stock FSC parity |
+| **`LocalRes --gpu`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `54.0 m` / `594 s` | **`49.6`** / **`7.1 s`** | **`65.40x`** / **`84.05x`** | `0` OOMs across all 6 GPUs |
 
-See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 6 unified benchmark figures, full 15-stage pipeline speedups, cross-architecture tables, parameter sweeps, Gold-Standard verification, and side-by-side 2D class contact sheets.
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 8 unified public benchmark figures, 6-GPU / 4-generation scaling tables, cold-cache NVMe vs NFS measurements, parameter sweeps, Gold-Standard verification, and side-by-side 2D class contact sheets.
 
 ---
 
@@ -127,7 +129,8 @@ See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for full dependency
 - [**Build & Installation Guide**](docs/BUILD_AND_INSTALL.md): Dependencies, multi-arch CUDA compilation, `neon_tools/` companion build recipes, and smoke tests.
 - [**Technical Overview**](docs/TECHNICAL_OVERVIEW.md): Complete subsystem-by-subsystem breakdown of every optimization over Stock RELION 5.1.1, plus the `RELION_*=0|1|2` runtime toggle and self-check reference.
 - [**Opt-In Algorithmic Extensions**](docs/OPT_IN_ALGORITHMS.md): Mathematical formulation, CLI flags, GUI controls, and empirical validation for per-particle intensity scaling, spatially regularized defocus, dynamic auto-masking, focused RAM-subtracted refinement, Class3D early stopping, and ecosystem companion tools.
-- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Full single-GPU, multi-GPU, cross-architecture, large-box, full-pipeline, parameter-sweep, and visual 2D class cross-validation results.
+- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Full 5-workstation / 6-GPU / 4-generation public benchmark suite (`8` unified figures), large-box `448^3`/`512^3` scaling, cold-cache NVMe vs NFS, parameter sweeps, Gold-Standard verification, and visual 2D class cross-validation.
+- [**Real-World Issues, Fixes & Future Bottlenecks**](docs/ISSUES_AND_BOTTLENECKS.md): Production bugs caught and fixed across 5 workstations, CLI/environment traps, and empirically measured bottlenecks targeted for `v5.1+`.
 - [**Performance Tuning & HPC Guide**](docs/PERFORMANCE_TUNING.md): Recommended `--j`, `--pool`, `--scratch_dir`, multi-GPU MPI vs single-process VDAM threading, and SLURM cgroup/affinity best practices.
 - [**Attribution, Provenance & Licensing**](ATTRIBUTION.md): Full upstream provenance, GPL-2.0 license isolation, third-party tool licenses, and verified scientific citations.
 - [**Changelog**](CHANGELOG.md) & [**Contributing**](CONTRIBUTING.md).
@@ -150,7 +153,7 @@ Without the foundational work of the upstream **RELION** developers, companion-t
 - **RECOVAR** (`ma-gilles/recovar`): [Gilles & Singer (2025, *PNAS*)](https://doi.org/10.1073/pnas.2419140122).
 - **3DFSC, Sphericity, SCF\* & Orientation Diagnostics** (metrics implemented in `relion_neon_diag`): [Wadell (1935, *J. Geol.*)](https://doi.org/10.1086/624298); [Tan et al. (2017, *Nature Methods*)](https://doi.org/10.1038/nmeth.4347); [Baldwin & Lyumkis (2020, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2019.09.002); [Baldwin & Lyumkis (2021, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2020.06.003); [Peretroukhin, McLean & Punjani (2026, *bioRxiv*)](https://doi.org/10.64898/2026.08.11.744264).
 - **Upstream Open-Source Optimization Projects**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16` & `feature/cpu-polishing`); Moritz Thüning & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
-- **Public Benchmark Datasets**: **EMPIAR-10028** 80S Ribosome ([Wong et al., 2014, *eLife*](https://doi.org/10.7554/eLife.03080)) and **EMPIAR-10204** Beta-Galactosidase / RELION 5.0 Tutorial ([Kato, Terahara & Namba, EMD-6840](https://doi.org/10.6019/EMPIAR-10204)).
+- **Public Benchmark Datasets**: **EMPIAR-10028** 80S Ribosome ([Wong et al., 2014, *eLife*](https://doi.org/10.7554/eLife.03080)), **EMPIAR-10204** Beta-Galactosidase / RELION 5.0 Tutorial ([Kato, Terahara & Namba, EMD-6840](https://doi.org/10.6019/EMPIAR-10204)), and **EMPIAR-10180** Pre-Catalytic Spliceosome ([Plaschka, Lin & Nagai, 2017, *Nature*](https://doi.org/10.1038/nature22799)).
 
 ### Methodological Inspiration & Prior Art
 

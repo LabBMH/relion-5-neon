@@ -2,166 +2,949 @@
   "metadata": {
     "version": "v5.0.0",
     "baseline": "Stock RELION 5.1.1 (3dem/relion ver5.1 @ e7823d26)",
-    "workstation_a": "2x RTX 4090 (24 GiB, sm_89) + Threadripper PRO 7965WX (24C/48T)",
-    "workstation_b_3080": "1x RTX 3080 Ti (12 GiB, sm_86) + Intel Core i9-9940X (14C/28T)",
-    "workstation_b_2080": "1x RTX 2080 Ti (11 GiB, sm_75) + Intel Core i9-9940X (14C/28T)"
+    "datasets": [
+      "EMPIAR-10028 (P. falciparum 80S Ribosome, 360^3, 1.34 A/px, 105,247 pts + 448^3/512^3 upsampled + 2-body Multi-Body)",
+      "EMPIAR-10204 (RELION 5.0 Beta-Galactosidase Tutorial, 24 K2 movies, 4,760 pts, 256^3)",
+      "EMPIAR-10180 (Pre-catalytic Spliceosome 4-body flex_analyse, 327,490 pts)"
+    ],
+    "workstations": {
+      "workstation_a": "2x RTX 4090 (24 GiB, sm_89) + Threadripper PRO 7965WX (24C/48T), 503 GiB RAM",
+      "workstation_e": "2x RTX PRO 4000 Blackwell (24 GiB, sm_120) + Threadripper PRO 7945WX (12C/24T), 250 GiB RAM",
+      "workstation_b": "2x RTX 4000 Ada (20 GiB, sm_89) + Threadripper PRO 7945WX (12C/24T), 250 GiB RAM",
+      "workstation_c": "1x RTX 3080 Ti (12 GiB, sm_86) + 1x RTX 2080 Ti (11 GiB, sm_75) + Core i9-9940X (14C/28T), 125 GiB RAM",
+      "workstation_d": "1x Quadro RTX 5000 (16 GiB, sm_75) + 1x RTX 2080 Ti (11 GiB, sm_75) + Core i7-7700K (4C/8T), 62 GiB RAM"
+    },
+    "public_runs_total": 1267,
+    "public_runs_pass": 1259,
+    "edge_cases_pass": "70/70"
   },
   "fig1_headline": {
     "workloads": [
-      {"label": "MotionCorr --gpu (Beta-Gal 24 mov)", "stock_s": 117.17, "neon_s": 15.05, "time_txt": "117s -> 15.1s"},
-      {"label": "CTFFIND 5.0.2 batch (Beta-Gal 24)", "stock_s": 3.53, "neon_s": 0.62, "time_txt": "3.5s -> 0.6s"},
-      {"label": "AutoPick Topaz daemon (12 K3 mics)", "stock_s": 34.96, "neon_s": 4.52, "time_txt": "35.0s -> 4.5s"},
-      {"label": "AutoPick LoG --j (12 K3 mics)", "stock_s": 3.53, "neon_s": 1.00, "time_txt": "bit-exact, 0.00 px"},
-      {"label": "Extract --gpu (128 K3 mics, CTF)", "stock_s": 8.42, "neon_s": 1.00, "time_txt": "GPU; 5.0x CPU"},
-      {"label": "Class2D VDAM (80S K=100, 200 it)", "stock_s": 1497.55, "neon_s": 164.20, "time_txt": "25.0m -> 2.7m"},
-      {"label": "Class2D EM 25it (80S K=50, 10k)", "stock_s": 491.65, "neon_s": 82.68, "time_txt": "8.2m -> 1.4m"},
-      {"label": "Class2D EM 3it (80S K=100, 105k)", "stock_s": 1654.41, "neon_s": 451.48, "time_txt": "27.6m -> 7.5m"},
-      {"label": "InitialModel K=3 (80S 200 it, 105k)", "stock_s": 4750.55, "neon_s": 464.69, "time_txt": "79.2m -> 7.7m"},
-      {"label": "Refine3D Std (80S 360^3, 31 it)", "stock_s": 8070.1, "neon_s": 834.1, "time_txt": "135m -> 13.9m"},
-      {"label": "Refine3D + Blush (80S 360^3, 35 it)", "stock_s": 19759.7, "neon_s": 1349.5, "time_txt": "329m -> 22.5m"},
-      {"label": "Class3D Align + Blush (80S 5 it)", "stock_s": 654.0, "neon_s": 120.9, "time_txt": "10.9m -> 2.0m"},
-      {"label": "CtfRefine --gpu (80S 105k)", "stock_s": 939.69, "neon_s": 163.88, "time_txt": "15.7m -> 2.7m"},
-      {"label": "Polish Training --params3 (24 mov)", "stock_s": 979.05, "neon_s": 134.77, "time_txt": "16.3m -> 2.2m"},
-      {"label": "Polish Apply CPU --j 24 (24 mov)", "stock_s": 229.94, "neon_s": 15.33, "time_txt": "230s -> 15.3s"},
-      {"label": "PostProcess --gpu (80S 360^3)", "stock_s": 9.72, "neon_s": 2.10, "time_txt": "9.7s -> 2.1s"}
+      {
+        "label": "MotionCorr --gpu (Beta-Gal 24 mov)",
+        "stock_s": 93.91,
+        "neon_s": 14.33,
+        "time_txt": "94s -> 14.3s"
+      },
+      {
+        "label": "CTFFIND 5.0.2 PS (Beta-Gal 24)",
+        "stock_s": 7.7,
+        "neon_s": 0.59,
+        "time_txt": "7.7s -> 0.59s"
+      },
+      {
+        "label": "AutoPick Topaz daemon (Beta-Gal 24)",
+        "stock_s": 73.42,
+        "neon_s": 6.61,
+        "time_txt": "73.4s -> 6.6s"
+      },
+      {
+        "label": "AutoPick LoG --j (Beta-Gal 24)",
+        "stock_s": 16.99,
+        "neon_s": 4.44,
+        "time_txt": "17.0s -> 4.4s"
+      },
+      {
+        "label": "Extract --gpu (Beta-Gal 4.8k pts)",
+        "stock_s": 9.33,
+        "neon_s": 2.24,
+        "time_txt": "9.3s -> 2.2s"
+      },
+      {
+        "label": "Class2D VDAM (80S K=100, 200 it)",
+        "stock_s": 1497.55,
+        "neon_s": 164.2,
+        "time_txt": "25.0m -> 2.7m"
+      },
+      {
+        "label": "Class2D EM 25it (80S K=50, 10k)",
+        "stock_s": 359.1,
+        "neon_s": 61.66,
+        "time_txt": "359s -> 62s"
+      },
+      {
+        "label": "InitialModel K=3 (80S 1-GPU 200 it)",
+        "stock_s": 3560.84,
+        "neon_s": 368.9,
+        "time_txt": "59.3m -> 6.1m"
+      },
+      {
+        "label": "Refine3D Std (80S 360^3, 105k full)",
+        "stock_s": 8070.1,
+        "neon_s": 834.1,
+        "time_txt": "135m -> 13.9m"
+      },
+      {
+        "label": "Refine3D + Blush (80S 360^3, 105k)",
+        "stock_s": 19759.7,
+        "neon_s": 1349.5,
+        "time_txt": "329m -> 22.5m"
+      },
+      {
+        "label": "Class3D Align + Blush (80S 20k 5it)",
+        "stock_s": 560.08,
+        "neon_s": 67.62,
+        "time_txt": "560s -> 68s"
+      },
+      {
+        "label": "Class3D Skip + Blush (80S K=8 360^3)",
+        "stock_s": 2040.07,
+        "neon_s": 172.89,
+        "time_txt": "34.0m -> 2.9m"
+      },
+      {
+        "label": "Multi-Body 2-Body (80S 360^3, 5 it)",
+        "stock_s": 1698.98,
+        "neon_s": 396.08,
+        "time_txt": "28.3m -> 6.6m"
+      },
+      {
+        "label": "CtfRefine Full Aberr (80S 360^3)",
+        "stock_s": 312.64,
+        "neon_s": 49.7,
+        "time_txt": "313s -> 50s"
+      },
+      {
+        "label": "Polish Training (Beta-Gal 24 mov)",
+        "stock_s": 915.28,
+        "neon_s": 135.79,
+        "time_txt": "15.3m -> 2.3m"
+      },
+      {
+        "label": "Polish Apply CPU -j 24 (Beta-Gal)",
+        "stock_s": 225.59,
+        "neon_s": 15.44,
+        "time_txt": "226s -> 15.4s"
+      }
     ],
     "gpu_utilities": [
-      {"label": "MaskCreate --gpu (80S 360^3)", "stock_s": 32.45, "neon_s": 0.47, "time_txt": "32.5s -> 0.47s"},
-      {"label": "LocalRes --gpu (80S 360^3)", "stock_s": 3242.97, "neon_s": 49.59, "time_txt": "54.0m -> 50s"},
-      {"label": "Particle Subtract --gpu (80S 105k)", "stock_s": 449.0, "neon_s": 13.0, "time_txt": "7.5m -> 13.0s"},
-      {"label": "Reconstruct 3D --gpu (80S 105k)", "stock_s": 744.66, "neon_s": 22.31, "time_txt": "12.4m -> 22.3s"}
+      {
+        "label": "MaskCreate --gpu (80S 360^3)",
+        "stock_s": 32.45,
+        "neon_s": 0.47,
+        "time_txt": "32.5s -> 0.47s"
+      },
+      {
+        "label": "LocalRes --gpu (80S 360^3)",
+        "stock_s": 3242.97,
+        "neon_s": 49.59,
+        "time_txt": "54.0m -> 50s"
+      },
+      {
+        "label": "SIDESPLITTER --gpu (80S 360^3)",
+        "stock_s": 233.02,
+        "neon_s": 6.05,
+        "time_txt": "233s -> 6.0s"
+      },
+      {
+        "label": "Subtract --gpu (80S 105k, 8T CPU)",
+        "stock_s": 449.0,
+        "neon_s": 13.0,
+        "time_txt": "7.5m -> 13.0s"
+      },
+      {
+        "label": "Reconstruct 3D --gpu (80S 105k)",
+        "stock_s": 744.66,
+        "neon_s": 22.31,
+        "time_txt": "12.4m -> 22.3s"
+      }
     ],
     "vram": [
-      {"label": "80S Ref3D\n4090 24G", "stock_gib": 23.33, "neon_gib": 9.50, "cap_gib": 24.0, "arch": "sm_89"},
-      {"label": "80S InitK3\n4090 24G", "stock_gib": 23.33, "neon_gib": 7.99, "cap_gib": 24.0, "arch": "sm_89"},
-      {"label": "80S VDAM\n4090 24G", "stock_gib": 23.33, "neon_gib": 3.91, "cap_gib": 24.0, "arch": "sm_89"},
-      {"label": "80S EM\n4090 24G", "stock_gib": 23.33, "neon_gib": 2.98, "cap_gib": 24.0, "arch": "sm_89"},
-      {"label": "BG VDAM\n3080Ti 12G", "stock_gib": 10.77, "neon_gib": 2.43, "cap_gib": 12.0, "arch": "sm_86"},
-      {"label": "BG InitK3\n3080Ti 12G", "stock_gib": 10.77, "neon_gib": 6.42, "cap_gib": 12.0, "arch": "sm_86"},
-      {"label": "BG VDAM\n2080Ti 11G", "stock_gib": 9.69, "neon_gib": 2.43, "cap_gib": 11.0, "arch": "sm_75"},
-      {"label": "BG InitK3\n2080Ti 11G", "stock_gib": 9.68, "neon_gib": 6.05, "cap_gib": 11.0, "arch": "sm_75"}
+      {
+        "label": "80S Ref3D\n4090 24G",
+        "stock_gib": 22.04,
+        "neon_gib": 8.01,
+        "cap_gib": 24.0,
+        "tier": "4090"
+      },
+      {
+        "label": "80S Ref3D\nBlkW 24G",
+        "stock_gib": 21.98,
+        "neon_gib": 9.86,
+        "cap_gib": 24.0,
+        "tier": "blackwell"
+      },
+      {
+        "label": "80S Ref3D\nAda4K 20G",
+        "stock_gib": 18.08,
+        "neon_gib": 8.95,
+        "cap_gib": 20.0,
+        "tier": "ada4k"
+      },
+      {
+        "label": "80S C3D\nQ5000 16G",
+        "stock_gib": 14.22,
+        "neon_gib": 6.58,
+        "cap_gib": 16.0,
+        "tier": "q5000"
+      },
+      {
+        "label": "80S it021\n3080Ti 12G",
+        "stock_gib": 9.43,
+        "neon_gib": 6.62,
+        "cap_gib": 12.0,
+        "tier": "3080ti"
+      },
+      {
+        "label": "80S it021\n2080Ti 11G",
+        "stock_gib": 8.37,
+        "neon_gib": 8.39,
+        "cap_gib": 11.0,
+        "tier": "2080ti"
+      }
     ]
   },
-  "fig2_cross_arch": {
-    "per_job": [
-      {"label": "Beta-Gal InitialModel K=3", "sp_3080": 9.31, "sp_2080": 7.44},
-      {"label": "Beta-Gal Class2D VDAM", "sp_3080": 8.75, "sp_2080": 8.27},
-      {"label": "Beta-Gal Polish GPU (--gpu)", "sp_3080": 8.53, "sp_2080": 8.19},
-      {"label": "Beta-Gal Refine3D + Blush", "sp_3080": 6.99, "sp_2080": 4.32},
-      {"label": "80S Refine3D (20k, 360^3)", "sp_3080": 6.29, "sp_2080": 4.41},
-      {"label": "Beta-Gal Class2D EM", "sp_3080": 6.21, "sp_2080": 5.61},
-      {"label": "448^3 VRAM Probe", "sp_3080": 5.03, "sp_2080": 4.60},
-      {"label": "Beta-Gal Refine3D Std", "sp_3080": 4.48, "sp_2080": 3.43},
-      {"label": "Beta-Gal Class3D Align", "sp_3080": 2.47, "sp_2080": 2.27}
+  "fig2_six_gpu_ladder": {
+    "gpus": [
+      {
+        "id": "4090",
+        "label": "RTX 4090\n(24G, sm_89)",
+        "gen": "Ada"
+      },
+      {
+        "id": "blackwell",
+        "label": "RTX PRO 4000\n(24G, sm_120)",
+        "gen": "Blackwell"
+      },
+      {
+        "id": "ada4k",
+        "label": "RTX 4000 Ada\n(20G, sm_89)",
+        "gen": "Ada"
+      },
+      {
+        "id": "3080ti",
+        "label": "RTX 3080 Ti\n(12G, sm_86)",
+        "gen": "Ampere"
+      },
+      {
+        "id": "2080ti",
+        "label": "RTX 2080 Ti\n(11G, sm_75)",
+        "gen": "Turing"
+      },
+      {
+        "id": "q5000",
+        "label": "Quadro RTX 5000\n(16G, sm_75)",
+        "gen": "Turing"
+      }
     ],
-    "suite_totals_min": {
-      "labels": ["RTX 3080 Ti\n(12 GiB, sm_86)", "RTX 2080 Ti\n(11 GiB, sm_75)"],
-      "stock_min": [221.66, 250.45],
-      "neon_min": [56.67, 100.37],
-      "speedup": [3.91, 2.50]
-    }
+    "one_gpu_80s": {
+      "it021_neon_s": [
+        55.02,
+        73.4,
+        90.99,
+        113.44,
+        192.71,
+        266.77
+      ],
+      "vdam_neon_s": [
+        197.42,
+        204.6,
+        206.25,
+        365.63,
+        369.3,
+        614.8
+      ],
+      "vdam_stock_s": [
+        1702.55,
+        1685.15,
+        1361.76,
+        2185.47,
+        2175.9,
+        2306.78
+      ],
+      "init3d_neon_s": [
+        368.9,
+        381.5,
+        444.6,
+        884.6,
+        1000.88,
+        1161.67
+      ],
+      "init3d_stock_s": [
+        3560.84,
+        3790.15,
+        3668.53,
+        5327.92,
+        5400.07,
+        3913.45
+      ]
+    },
+    "c3d_360_speedups": [
+      {
+        "label": "Class3D 360^3 Skip K=8 Blush",
+        "vals": [
+          11.8,
+          7.16,
+          5.17,
+          13.27,
+          7.63,
+          5.33
+        ]
+      },
+      {
+        "label": "Class3D 360^3 Align K=8 Blush",
+        "vals": [
+          9.81,
+          6.34,
+          4.76,
+          11.11,
+          10.12,
+          4.45
+        ]
+      },
+      {
+        "label": "80S InitialModel K=3 (1-GPU)",
+        "vals": [
+          9.65,
+          9.93,
+          8.25,
+          6.02,
+          5.4,
+          3.37
+        ]
+      },
+      {
+        "label": "80S Class2D VDAM (1-GPU)",
+        "vals": [
+          8.62,
+          8.24,
+          6.6,
+          5.98,
+          5.89,
+          3.75
+        ]
+      },
+      {
+        "label": "CtfRefine 360^3 Full Aberr GPU",
+        "vals": [
+          6.29,
+          6.34,
+          5.96,
+          6.72,
+          7.04,
+          5.19
+        ]
+      },
+      {
+        "label": "Subtract 360^3 GPU (20k, all-core CPU)",
+        "vals": [
+          4.91,
+          5.08,
+          5.93,
+          11.43,
+          8.87,
+          4.11
+        ]
+      }
+    ]
   },
   "fig3_deep_dive": {
     "polishing_modes": [
-      {"label": "24C CPU\n--j 24", "stock_s": 229.94, "neon_cpu_s": 15.33, "neon_gpu_s": 0.0},
-      {"label": "24C CPU\n--j 8", "stock_s": 254.44, "neon_cpu_s": 32.56, "neon_gpu_s": 27.42},
-      {"label": "24C Low-RAM\n--sbs --j 24", "stock_s": 229.94, "neon_cpu_s": 20.93, "neon_gpu_s": 0.0},
-      {"label": "2-GPU MPI\n-np 2 --j 8", "stock_s": 136.84, "neon_cpu_s": 21.78, "neon_gpu_s": 18.99},
-      {"label": "14C CPU\n--j 24", "stock_s": 430.27, "neon_cpu_s": 28.70, "neon_gpu_s": 0.0},
-      {"label": "14C + 1-GPU\n3080 Ti -j 8", "stock_s": 436.72, "neon_cpu_s": 0.0, "neon_gpu_s": 51.18}
+      {
+        "label": "24C Zen 4\n(--j 24)",
+        "stock_s": 225.59,
+        "neon_cpu_s": 15.44,
+        "neon_gpu_s": 19.19
+      },
+      {
+        "label": "12C Zen 4\n(Blackwell)",
+        "stock_s": 233.57,
+        "neon_cpu_s": 18.65,
+        "neon_gpu_s": 22.41
+      },
+      {
+        "label": "12C Zen 4\n(4000 Ada)",
+        "stock_s": 238.16,
+        "neon_cpu_s": 18.42,
+        "neon_gpu_s": 26.88
+      },
+      {
+        "label": "14C Skylake-X\n(3080Ti)",
+        "stock_s": 420.66,
+        "neon_cpu_s": 28.75,
+        "neon_gpu_s": 50.78
+      },
+      {
+        "label": "4C Kaby Lake\n(Q5000+2080Ti)",
+        "stock_s": 536.41,
+        "neon_cpu_s": 74.46,
+        "neon_gpu_s": 69.31
+      }
     ],
     "class2d_sweeps": [
-      {"label": "tau=1", "stock_s": 341.86, "neon_s": 47.47},
-      {"label": "tau=2", "stock_s": 359.55, "neon_s": 49.60},
-      {"label": "tau=4", "stock_s": 371.70, "neon_s": 52.77},
-      {"label": "maxRes\n12 A", "stock_s": 357.61, "neon_s": 48.19},
-      {"label": "maxRes\n8 A", "stock_s": 354.59, "neon_s": 48.67},
-      {"label": "K=50", "stock_s": 275.85, "neon_s": 35.81},
-      {"label": "K=200", "stock_s": 469.43, "neon_s": 75.07}
+      {
+        "label": "tau=1",
+        "stock_s": 341.86,
+        "neon_s": 47.47
+      },
+      {
+        "label": "tau=2",
+        "stock_s": 359.55,
+        "neon_s": 49.6
+      },
+      {
+        "label": "tau=4",
+        "stock_s": 371.7,
+        "neon_s": 52.77
+      },
+      {
+        "label": "maxRes\n12 A",
+        "stock_s": 357.61,
+        "neon_s": 48.19
+      },
+      {
+        "label": "maxRes\n8 A",
+        "stock_s": 354.59,
+        "neon_s": 48.67
+      },
+      {
+        "label": "K=50",
+        "stock_s": 275.85,
+        "neon_s": 35.81
+      },
+      {
+        "label": "K=200",
+        "stock_s": 469.43,
+        "neon_s": 75.07
+      }
     ],
     "polish_sweeps": [
-      {"label": "Default", "stock_s": 229.94, "neon_gpu_s": 27.42, "neon_cpu_s": 15.33},
-      {"label": "Alt motion\n0.8/2k/4", "stock_s": 229.14, "neon_gpu_s": 38.70, "neon_cpu_s": 16.82},
-      {"label": "B-factor\n15-4 A", "stock_s": 225.55, "neon_gpu_s": 27.24, "neon_cpu_s": 15.03},
-      {"label": "Box 256\nscale 128", "stock_s": 167.32, "neon_gpu_s": 23.67, "neon_cpu_s": 13.07},
-      {"label": "Float32\noutput", "stock_s": 226.17, "neon_gpu_s": 27.58, "neon_cpu_s": 15.20},
-      {"label": "Frames\n2 to 20", "stock_s": 177.39, "neon_gpu_s": 25.04, "neon_cpu_s": 28.52}
+      {
+        "label": "Default",
+        "stock_s": 229.94,
+        "neon_gpu_s": 27.42,
+        "neon_cpu_s": 15.33
+      },
+      {
+        "label": "Alt motion\n0.8/2k/4",
+        "stock_s": 229.14,
+        "neon_gpu_s": 38.7,
+        "neon_cpu_s": 16.82
+      },
+      {
+        "label": "B-factor\n15-4 A",
+        "stock_s": 225.55,
+        "neon_gpu_s": 27.24,
+        "neon_cpu_s": 15.03
+      },
+      {
+        "label": "Box 256\nscale 128",
+        "stock_s": 167.32,
+        "neon_gpu_s": 23.67,
+        "neon_cpu_s": 13.07
+      },
+      {
+        "label": "Float32\noutput",
+        "stock_s": 226.17,
+        "neon_gpu_s": 27.58,
+        "neon_cpu_s": 15.2
+      },
+      {
+        "label": "Frames\n2 to 20",
+        "stock_s": 177.39,
+        "neon_gpu_s": 25.04,
+        "neon_cpu_s": 28.52
+      }
     ]
   },
   "fig4_large_box": {
-    "vs_stock_tight_vram": [
-      {"label": "448^3 VRAM Probe", "sp_3080": 5.03, "sp_2080": 4.60},
-      {"label": "352^3 Local Refine3D + Blush", "sp_3080": 2.83, "sp_2080": 1.73},
-      {"label": "352^3 Class3D + Blush", "sp_3080": 2.63, "sp_2080": 1.74},
-      {"label": "352^3 Local Refine3D Std", "sp_3080": 2.06, "sp_2080": 1.46}
+    "public_80s_30k": [
+      {
+        "label": "360^3\nRef3D Std",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 172.72,
+        "neon_s": 43.37,
+        "vram_gib": 7.27,
+        "tier": "4090"
+      },
+      {
+        "label": "360^3\nRef3D Blush",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 401.67,
+        "neon_s": 84.94,
+        "vram_gib": 9.37,
+        "tier": "4090"
+      },
+      {
+        "label": "448^3\nRef3D Std",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 324.72,
+        "neon_s": 60.62,
+        "vram_gib": 12.75,
+        "tier": "4090"
+      },
+      {
+        "label": "448^3\nRef3D Blush",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 834.8,
+        "neon_s": 101.48,
+        "vram_gib": 15.83,
+        "tier": "4090"
+      },
+      {
+        "label": "512^3\nRef3D Std",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 567.15,
+        "neon_s": 81.22,
+        "vram_gib": 18.37,
+        "tier": "4090"
+      },
+      {
+        "label": "512^3\nRef3D Blush",
+        "ws": "2x 4090 (24G)",
+        "stock_s": 1068.33,
+        "neon_s": 123.37,
+        "vram_gib": 22.43,
+        "tier": "4090"
+      },
+      {
+        "label": "448^3\nBlkW Blush",
+        "ws": "2x PRO 4000 BlkW (24G)",
+        "stock_s": 678.57,
+        "neon_s": 146.71,
+        "vram_gib": 15.67,
+        "tier": "blackwell"
+      },
+      {
+        "label": "512^3\nBlkW Std",
+        "ws": "2x PRO 4000 BlkW (24G)",
+        "stock_s": 554.11,
+        "neon_s": 110.57,
+        "vram_gib": 10.34,
+        "tier": "blackwell"
+      },
+      {
+        "label": "512^3\nBlkW Blush",
+        "ws": "2x PRO 4000 BlkW (24G)",
+        "stock_s": 1027.42,
+        "neon_s": 168.04,
+        "vram_gib": 22.27,
+        "tier": "blackwell"
+      },
+      {
+        "label": "512^3\nAda4K Std",
+        "ws": "2x 4000 Ada (20G)",
+        "stock_s": 656.21,
+        "neon_s": 106.09,
+        "vram_gib": 17.94,
+        "tier": "ada4k"
+      },
+      {
+        "label": "512^3\nAda4K Blush",
+        "ws": "2x 4000 Ada (20G)",
+        "stock_s": 1230.98,
+        "neon_s": 274.02,
+        "vram_gib": 18.2,
+        "tier": "ada4k"
+      }
     ],
-    "jobs": [
-      {"label": "352^3\nC3D Std", "v5_s": 474.3, "vram_gib": 6.2},
-      {"label": "352^3\nC3D Blush", "v5_s": 599.2, "vram_gib": 9.4},
-      {"label": "352^3\nRef3D Std", "v5_s": 689.6, "vram_gib": 3.9},
-      {"label": "352^3\nRef3D Blush", "v5_s": 494.5, "vram_gib": 8.7},
-      {"label": "352^3\nMultiBody", "v5_s": 88.7, "vram_gib": 8.9},
-      {"label": "448^3\nRef3D Std", "v5_s": 1019.9, "vram_gib": 17.4},
-      {"label": "448^3\nRef3D Blush", "v5_s": 758.0, "vram_gib": 18.0},
-      {"label": "448^3\nMultiBody", "v5_s": 159.5, "vram_gib": 17.4},
-      {"label": "512^3\nRef3D Std", "v5_s": 1004.1, "vram_gib": 17.3},
-      {"label": "512^3\nRef3D Blush", "v5_s": 723.2, "vram_gib": 22.5},
-      {"label": "512^3\nMultiBody", "v5_s": 203.4, "vram_gib": 17.3}
-    ]
+    "ram_512_blush_gib": {
+      "stock": 152.6,
+      "neon": 54.4
+    }
   },
   "fig5_pipeline": {
     "betagal": [
-      {"stage": "LocalRes (--gpu)", "sp_4090": 84.05, "sp_3080": 46.42},
-      {"stage": "MaskCreate (--gpu)", "sp_4090": 27.70, "sp_3080": 25.53},
-      {"stage": "Polish Apply CPU (--j 24)", "sp_4090": 15.00, "sp_3080": 14.99},
-      {"stage": "Particle Subtract (--gpu)", "sp_4090": 11.81, "sp_3080": 10.36},
-      {"stage": "MotionCorr --use_own (--gpu)", "sp_4090": 7.79, "sp_3080": 11.07},
-      {"stage": "Reconstruct 3D (--gpu)", "sp_4090": 7.38, "sp_3080": 8.86},
-      {"stage": "Class3D --skip_align + Blush", "sp_4090": 6.92, "sp_3080": 10.80},
-      {"stage": "Class2D VDAM", "sp_4090": 6.86, "sp_3080": 8.75},
-      {"stage": "PostProcess (--gpu)", "sp_4090": 6.33, "sp_3080": 3.77},
-      {"stage": "Refine3D + Blush", "sp_4090": 5.83, "sp_3080": 6.99},
-      {"stage": "CTFFIND 5.0.2 (CPU)", "sp_4090": 5.69, "sp_3080": 4.07},
-      {"stage": "CtfRefine (--gpu)", "sp_4090": 4.97, "sp_3080": 5.14},
-      {"stage": "Refine3D Std", "sp_4090": 4.77, "sp_3080": 4.48},
-      {"stage": "Class2D EM", "sp_4090": 4.62, "sp_3080": 6.21},
-      {"stage": "Class3D Align + Blush", "sp_4090": 2.96, "sp_3080": 3.01}
+      {
+        "stage": "Polish Apply CPU (max cores)",
+        "sp_4090": 14.61,
+        "sp_blkw": 12.52,
+        "sp_3080": 14.63
+      },
+      {
+        "stage": "Class3D Skip K=8 + Blush",
+        "sp_4090": 14.27,
+        "sp_blkw": 10.05,
+        "sp_3080": 16.14
+      },
+      {
+        "stage": "CTFFIND 5.0.2 PS (1T -> batch)",
+        "sp_4090": 13.05,
+        "sp_blkw": 11.88,
+        "sp_3080": 9.16
+      },
+      {
+        "stage": "AutoPick Topaz (warm daemon)",
+        "sp_4090": 11.11,
+        "sp_blkw": 8.51,
+        "sp_3080": 9.32
+      },
+      {
+        "stage": "Class3D Align K=8 + Blush",
+        "sp_4090": 10.49,
+        "sp_blkw": 7.79,
+        "sp_3080": 11.71
+      },
+      {
+        "stage": "Polish Training (--params3)",
+        "sp_4090": 6.74,
+        "sp_blkw": 6.78,
+        "sp_3080": 3.17
+      },
+      {
+        "stage": "MotionCorr --use_own (--gpu)",
+        "sp_4090": 6.55,
+        "sp_blkw": 5.89,
+        "sp_3080": 8.2
+      },
+      {
+        "stage": "CtfRefine (--gpu)",
+        "sp_4090": 6.25,
+        "sp_blkw": 6.31,
+        "sp_3080": 6.42
+      },
+      {
+        "stage": "Extract (--gpu / --j)",
+        "sp_4090": 4.17,
+        "sp_blkw": 4.39,
+        "sp_3080": 4.79
+      },
+      {
+        "stage": "AutoPick LoG (--j)",
+        "sp_4090": 3.83,
+        "sp_blkw": 4.37,
+        "sp_3080": 5.55
+      }
     ],
     "ribosome_80s": [
-      {"stage": "MaskCreate (--gpu)", "sp": 69.04, "time_txt": "32s -> 0.5s"},
-      {"stage": "LocalRes (--gpu)", "sp": 65.40, "time_txt": "54m -> 50s"},
-      {"stage": "Particle Subtract (--gpu)", "sp": 34.54, "time_txt": "7.5m -> 13s"},
-      {"stage": "Reconstruct 3D (--gpu)", "sp": 33.38, "time_txt": "12.4m -> 22s"},
-      {"stage": "Refine3D + Blush (stream)", "sp": 14.64, "time_txt": "5h29m -> 22.5m"},
-      {"stage": "InitialModel K=3 (2-GPU)", "sp": 10.22, "time_txt": "79.2m -> 7.7m"},
-      {"stage": "Refine3D Std (stream)", "sp": 9.68, "time_txt": "2h15m -> 13.9m"},
-      {"stage": "Class2D VDAM (2-GPU)", "sp": 9.12, "time_txt": "25.0m -> 2.7m"},
-      {"stage": "Class2D EM 25it (10k)", "sp": 5.95, "time_txt": "8.2m -> 1.4m"},
-      {"stage": "CtfRefine (--gpu)", "sp": 5.73, "time_txt": "15.7m -> 2.7m"},
-      {"stage": "Class3D Align + Blush", "sp": 5.41, "time_txt": "10.9m -> 2.0m"},
-      {"stage": "Class3D Align Std", "sp": 4.85, "time_txt": "7.5m -> 1.5m"},
-      {"stage": "PostProcess (--gpu)", "sp": 4.63, "time_txt": "9.7s -> 2.1s"},
-      {"stage": "Class3D --skip_align + Blush", "sp": 3.83, "time_txt": "7.1m -> 1.8m"},
-      {"stage": "Class2D EM 3it (105k)", "sp": 3.66, "time_txt": "27.6m -> 7.5m"}
+      {
+        "stage": "MaskCreate (--gpu)",
+        "sp": 69.04,
+        "time_txt": "32.5s -> 0.47s"
+      },
+      {
+        "stage": "LocalRes (--gpu)",
+        "sp": 65.4,
+        "time_txt": "54.0m -> 50s"
+      },
+      {
+        "stage": "SIDESPLITTER (--gpu 360^3)",
+        "sp": 38.52,
+        "time_txt": "233s -> 6.0s"
+      },
+      {
+        "stage": "Subtract --gpu (105k, 8T CPU)",
+        "sp": 34.54,
+        "time_txt": "7.5m -> 13s"
+      },
+      {
+        "stage": "Reconstruct 3D (--gpu 105k)",
+        "sp": 33.38,
+        "time_txt": "12.4m -> 22s"
+      },
+      {
+        "stage": "Refine3D + Blush (105k full)",
+        "sp": 14.64,
+        "time_txt": "5h29m -> 22.5m"
+      },
+      {
+        "stage": "Class3D Skip + Blush (448^3)",
+        "sp": 13.54,
+        "time_txt": "19.9m -> 88s"
+      },
+      {
+        "stage": "Class3D Skip + Blush (360^3 K=8)",
+        "sp": 11.8,
+        "time_txt": "34.0m -> 2.9m"
+      },
+      {
+        "stage": "Refine3D Std (105k full)",
+        "sp": 9.68,
+        "time_txt": "2h15m -> 13.9m"
+      },
+      {
+        "stage": "InitialModel K=3 (1-GPU 200 it)",
+        "sp": 9.65,
+        "time_txt": "59.3m -> 6.1m"
+      },
+      {
+        "stage": "Class2D VDAM (2-GPU 200 it)",
+        "sp": 9.12,
+        "time_txt": "25.0m -> 2.7m"
+      },
+      {
+        "stage": "Refine3D + Blush (512^3 30k)",
+        "sp": 8.66,
+        "time_txt": "17.8m -> 2.1m"
+      },
+      {
+        "stage": "CtfRefine Full Aberr (--gpu)",
+        "sp": 6.29,
+        "time_txt": "313s -> 50s"
+      },
+      {
+        "stage": "PostProcess (--gpu)",
+        "sp": 4.63,
+        "time_txt": "9.7s -> 2.1s"
+      },
+      {
+        "stage": "Multi-Body 2-Body (5 it)",
+        "sp": 4.29,
+        "time_txt": "28.3m -> 6.6m"
+      },
+      {
+        "stage": "flex_analyse 4-Body (EMPIAR-10180)",
+        "sp": 2.23,
+        "time_txt": "141s -> 63s"
+      }
     ]
   },
   "fig6_tuning_gold": {
-    "sweep": {
-      "labels": ["--j 4\np128", "--j 6\np128", "--j 8\np30", "--j 8\np64*", "--j 8\np128*", "--j 8\np256", "--j 12\np128", "--j 16\np128", "--j 8 p128\npreread"],
-      "global3_s": [86.52, 79.81, 79.26, 77.73, 77.18, 98.20, 103.55, 100.99, 111.51],
-      "local22_s": [40.47, 35.82, 33.73, 33.88, 34.24, 42.49, 41.32, 40.79, 0.0],
-      "tier": ["normal", "normal", "normal", "optimal", "optimal", "subopt", "warn", "warn", "stock"]
+    "sweep_3host_it021": {
+      "labels": [
+        "np3 -j4\np128",
+        "np3 -j6\np128",
+        "np3 -j8\np30",
+        "np3 -j8\np64*",
+        "np3 -j8\np128*",
+        "np3 -j12\np128",
+        "np5 -j4\n2/GPU",
+        "1-GPU\n-j8 p128"
+      ],
+      "ws_a_4090_s": [
+        40.66,
+        35.83,
+        33.62,
+        33.68,
+        34.18,
+        41.29,
+        47.41,
+        55.02
+      ],
+      "ws_e_blkw_s": [
+        48.25,
+        43.24,
+        42.8,
+        42.28,
+        42.3,
+        50.91,
+        55.43,
+        73.4
+      ],
+      "ws_b_ada_s": [
+        56.71,
+        52.98,
+        51.84,
+        51.86,
+        51.85,
+        54.28,
+        65.54,
+        90.99
+      ]
     },
     "gold_standard": [
-      {"metric": "Beta-Gal vs Stock CC\n(D2, 256^3)", "val": 0.999998, "role": "pass"},
-      {"metric": "80S Class2D EM Stack CC\n(K=100, 105k)", "val": 0.999999, "role": "pass"},
-      {"metric": "Polish Apply Mean CC\n(24 .mrcs vs Stock)", "val": 0.999994, "role": "pass"},
-      {"metric": "80S Refine3D Masked CC\n(C1, 360^3 vs Stock)", "val": 0.997469, "role": "pass"},
-      {"metric": "80S Same-Half Cross-FSC\n(H1-H1 / H2-H2 @ 3.5 A)", "val": 0.9580, "role": "info"},
-      {"metric": "80S Opp-Half Cross-FSC\n(H1-H2 / H2-H1 @ 3.5 A)", "val": 0.2714, "role": "alt"},
-      {"metric": "80S Flipped-Hand CC\n(Z-flip negative control)", "val": 0.2494, "role": "alt"},
-      {"metric": "Phase-Rand Masked FSC\n(shells 140-178 mean)", "val": 0.0007, "role": "pass"},
-      {"metric": "Unmasked Noise FSC\n(shells 160-178 mean)", "val": 0.0026, "role": "pass"}
+      {
+        "metric": "Beta-Gal vs Stock CC\n(D2, 256^3)",
+        "val": 0.999998,
+        "role": "pass"
+      },
+      {
+        "metric": "80S Class2D EM Stack CC\n(K=100, 105k)",
+        "val": 0.999999,
+        "role": "pass"
+      },
+      {
+        "metric": "Polish Apply Mean CC\n(24 .mrcs vs Stock)",
+        "val": 0.999994,
+        "role": "pass"
+      },
+      {
+        "metric": "80S Refine3D Masked CC\n(C1, 360^3 vs Stock)",
+        "val": 0.997469,
+        "role": "pass"
+      },
+      {
+        "metric": "80S Same-Half Cross-FSC\n(H1-H1 / H2-H2 @ 3.5 A)",
+        "val": 0.958,
+        "role": "info"
+      },
+      {
+        "metric": "80S Opp-Half Cross-FSC\n(H1-H2 / H2-H1 @ 3.5 A)",
+        "val": 0.2714,
+        "role": "alt"
+      },
+      {
+        "metric": "80S Flipped-Hand CC\n(Z-flip negative control)",
+        "val": 0.2494,
+        "role": "alt"
+      },
+      {
+        "metric": "Phase-Rand Masked FSC\n(shells 140-178 mean)",
+        "val": 0.0007,
+        "role": "pass"
+      },
+      {
+        "metric": "Unmasked Noise FSC\n(shells 160-178 mean)",
+        "val": 0.0026,
+        "role": "pass"
+      }
+    ],
+    "null_6A_controls": {
+      "stock_res_A": 6.03,
+      "stock_s": 1672.82,
+      "pps_res_A": 6.03,
+      "pps_s": 323.05,
+      "dynmask_res_A": 6.03,
+      "dynmask_s": 307.35
+    }
+  },
+  "fig7_c3d_and_features": {
+    "c3d_k_sweep_360_blush": {
+      "ks": [
+        "K=2\nAlign",
+        "K=4\nAlign",
+        "K=6\nAlign",
+        "K=8\nAlign",
+        "K=4\nSkip",
+        "K=8\nSkip"
+      ],
+      "4090_x2": [
+        7.3,
+        8.45,
+        9.34,
+        9.81,
+        10.25,
+        11.8
+      ],
+      "blkw_x2": [
+        5.07,
+        5.78,
+        6.01,
+        6.34,
+        6.59,
+        7.16
+      ],
+      "ada4k_x2": [
+        4.02,
+        4.43,
+        4.66,
+        4.76,
+        4.82,
+        5.17
+      ],
+      "3080ti": [
+        9.89,
+        11.51,
+        10.55,
+        11.11,
+        12.65,
+        13.27
+      ],
+      "2080ti": [
+        6.71,
+        6.38,
+        6.56,
+        10.12,
+        7.29,
+        7.63
+      ],
+      "q5000": [
+        4.54,
+        4.38,
+        4.46,
+        4.45,
+        5.08,
+        5.33
+      ]
+    },
+    "sidesplitter_modes_ws_a": [
+      {
+        "label": "256^3 Default",
+        "stock_cpu_s": 136.45,
+        "neon_cpu_s": 59.87,
+        "neon_gpu_s": 2.23
+      },
+      {
+        "label": "256^3 --rotfl",
+        "stock_cpu_s": 116.51,
+        "neon_cpu_s": 58.36,
+        "neon_gpu_s": 2.23
+      },
+      {
+        "label": "360^3 Default",
+        "stock_cpu_s": 232.84,
+        "neon_cpu_s": 82.19,
+        "neon_gpu_s": 6.08
+      },
+      {
+        "label": "360^3 --rotfl",
+        "stock_cpu_s": 195.39,
+        "neon_cpu_s": 76.58,
+        "neon_gpu_s": 5.51
+      }
+    ]
+  },
+  "fig8_hardware_and_io": {
+    "silicon_unlock_vs_ada": [
+      {
+        "label": "80S it021\n(105k, 1 it)",
+        "stock_blkw_vs_ada": 0.98,
+        "neon_blkw_vs_ada": 1.22,
+        "stock_4090_vs_ada": 0.93,
+        "neon_4090_vs_ada": 1.51
+      },
+      {
+        "label": "Refine3D Std\n(20k, 360^3)",
+        "stock_blkw_vs_ada": 0.98,
+        "neon_blkw_vs_ada": 1.15,
+        "stock_4090_vs_ada": 1.19,
+        "neon_4090_vs_ada": 1.21
+      },
+      {
+        "label": "Refine3D+Blush\n(20k, 360^3)",
+        "stock_blkw_vs_ada": 1.04,
+        "neon_blkw_vs_ada": 1.38,
+        "stock_4090_vs_ada": 1.03,
+        "neon_4090_vs_ada": 1.79
+      },
+      {
+        "label": "Class3D+Blush\n(20k, 360^3)",
+        "stock_blkw_vs_ada": 1.23,
+        "neon_blkw_vs_ada": 1.58,
+        "stock_4090_vs_ada": 1.17,
+        "neon_4090_vs_ada": 2.08
+      },
+      {
+        "label": "512^3+Blush\n(30k, 3 it)",
+        "stock_blkw_vs_ada": 1.2,
+        "neon_blkw_vs_ada": 1.63,
+        "stock_4090_vs_ada": 1.15,
+        "neon_4090_vs_ada": 2.22
+      },
+      {
+        "label": "360^3 Skip K=8\n+ Blush",
+        "stock_blkw_vs_ada": 1.27,
+        "neon_blkw_vs_ada": 1.76,
+        "stock_4090_vs_ada": 1.08,
+        "neon_4090_vs_ada": 2.46
+      }
+    ],
+    "cold_cache_nvme_vs_nfs": [
+      {
+        "label": "Stock Stream\n(p30 j4)",
+        "nvme_s": 162.92,
+        "nfs_s": 595.72
+      },
+      {
+        "label": "Stock Preread\n(p30 j4)",
+        "nvme_s": 147.35,
+        "nfs_s": 290.58
+      },
+      {
+        "label": "Stock Stream\n(p128 j8)",
+        "nvme_s": 162.22,
+        "nfs_s": 557.43
+      },
+      {
+        "label": "Neon Stream\n(p128 j8)",
+        "nvme_s": 37.06,
+        "nfs_s": 423.02
+      },
+      {
+        "label": "Neon Preread\n(p128 j8)",
+        "nvme_s": 35.29,
+        "nfs_s": 144.72
+      }
     ]
   }
 }
