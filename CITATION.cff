@@ -14,7 +14,8 @@ authors:
   - family-names: "Unseld"
     given-names: "Ole"
     email: "ole.unseld@ki.se"
-    affiliation: "LabBMH"
+    affiliation: "LabBMH, Karolinska Institutet"
+    orcid: "https://orcid.org/0009-0007-5462-0984"
 keywords:
   - cryo-EM
   - single-particle analysis
