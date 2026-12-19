@@ -34,28 +34,28 @@ RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with f
 | Pipeline Stage | Scope | Public Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
 |---|---|---|---|---:|---:|---:|---|
 | **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10204 Beta-Gal | RTX 4090 (`--gpu`) | `93.9 s` | **`14.3 s`** | **`6.55x`** | `5.89x` Blackwell, `8.20x` 3080 Ti |
-| **`CTFFIND 5.0.2` (batch)** | Full (24 mics, PS) | EMPIAR-10204 Beta-Gal | 24C CPU | `7.70 s` | **`0.59 s`** | **`13.05x`** | `11.88x` 12C Zen 4, `9.16x` 14C Skylake-X |
+| **`CTFFIND 5.0.2` (batch)** | Full (24 mics, `1T -> 12T`) | EMPIAR-10204 Beta-Gal | 24C CPU | `7.70 s` | **`0.59 s`** | **`13.05x`** | `11.88x` 12C Zen 4, `9.16x` 14C Skylake-X |
 | **`AutoPick` Topaz daemon** | Full (24 mics) | EMPIAR-10204 Beta-Gal | RTX 4090 | `73.4 s` | **`6.61 s`** | **`11.11x`** | `8.51x` Blackwell, `9.32x` 3080 Ti; bit-exact |
-| **`AutoPick` LoG (`--j`)** | Full (24 mics) | EMPIAR-10204 Beta-Gal | 24C CPU | `17.0 s` | **`4.44 s`** | **`3.83x`** | `4.37x` 12C Zen 4, `5.55x` 14C Skylake-X |
+| **`AutoPick` LoG (`--j`)** | Full (24 mics, `1T -> 12T`) | EMPIAR-10204 Beta-Gal | 24C CPU | `17.0 s` | **`4.44 s`** | **`3.83x`** | `4.37x` 12C Zen 4, `5.55x` 14C Skylake-X |
 | **`Extract --gpu`** | Full (4,760 pts) | EMPIAR-10204 Beta-Gal | RTX 4090 | `9.33 s` | **`2.24 s`** | **`4.17x`** | `4.39x` Blackwell, `4.79x` 3080 Ti |
-| **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.6 -> 3.9 GiB`; `3.75x-8.62x` across 6 GPUs |
-| **`Class2D EM` (`K=50`)** | `25` it (10k) | EMPIAR-10028 80S | 2x RTX 4090 | `359.1 s` | **`61.7 s`** | **`5.82x`** | `22.6 -> 1.6 GiB`; Stack CC `0.999999` |
+| **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.8 -> 3.8 GiB`; `3.75x-8.62x` across 6 GPUs |
+| **`Class2D EM` (`K=50`)** | `25` it (10k) | EMPIAR-10028 80S | 2x RTX 4090 | `359.1 s` | **`61.7 s`** | **`5.82x`** | `22.0 -> 1.6 GiB`; Stack CC `0.999999` |
 | **`InitialModel K=3`** | Full (`200` it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`** | `9.93x` Blackwell, `8.25x` Ada, `6.02x` 3080 Ti |
 | **`Refine3D` Std (stream)** | Full (`31` it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `22.0 -> 8.0 GiB`; `8.17x` iso-I/O preread |
 | **`Refine3D` + Blush (FP32)** | Full (`35` it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
 | **`Refine3D` `512^3` + Blush** | Fixed (`3` it, 30k) | EMPIAR-10028 80S (`512^3`) | 2x 4090 / BlkW / Ada | `17.8` / `17.1` / `20.5 m` | **`2.1`** / **`2.8`** / **`4.6 m`** | **`8.66x`** / **`6.11x`** / **`4.49x`** | Fits `20-24 GiB`, `0` OOMs, `-64%` Host RAM |
-| **`Class3D` Align + Blush** | Fixed (`5` it, 20k) | EMPIAR-10028 80S | 2x RTX 4090 | `560.1 s` | **`67.6 s`** | **`8.28x`** | `9.81x` at `K=8`; `4.45x-11.11x` across 6 GPUs |
-| **`Class3D --skip_align` + Blush** | Fixed (`5` it, `K=8`) | EMPIAR-10028 80S | 2x RTX 4090 | `34.0 min` | **`2.9 min`** | **`11.80x`** | `13.27x` 3080 Ti, `7.16x` Blackwell, `5.17x` Ada |
-| **`Multi-Body` / `flex_analyse`** | `5` it (2-body) / 4-body | 80S / EMPIAR-10180 | 2x 4090 / 24C CPU | `28.3 m` / `140.6 s` | **`6.6 m`** / **`63.2 s`** | **`4.29x`** / **`2.23x`** | `22.6 -> 2.3 GiB` VRAM |
-| **`CtfRefine` Full Aberr** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `312.6 s` | **`49.7 s`** | **`6.29x`** | `5.19x-7.04x` across all 6 GPU tiers |
+| **`Class3D` Align + Blush** | Fixed (`5` it, 20k) | EMPIAR-10028 80S | 2x RTX 4090 | `560.1 s` | **`67.6 s`** | **`8.28x`** | `22.0 -> 8.5 GiB`; `9.81x` at `K=8` |
+| **`Class3D --skip_align` + Blush** | Fixed (`10` it, `K=8`, `10k`) | EMPIAR-10028 80S | 2x RTX 4090 | `34.0 min` | **`2.9 min`** | **`11.80x`** | `13.27x` 3080 Ti, `7.16x` Blackwell, `5.17x` Ada |
+| **`Multi-Body` / `flex_analyse`** | `5` it (2-body) / 4-body | 80S / EMPIAR-10180 | 2x 4090 / 24C CPU | `28.3 m` / `140.6 s` | **`6.6 m`** / **`63.2 s`** | **`4.29x`** / **`2.23x`** | `22.0 -> 2.3 GiB` VRAM |
+| **`CtfRefine` Full Aberr** | Full (`10k` pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `312.6 s` | **`49.7 s`** | **`6.29x`** | `5.19x-7.04x` across all 6 GPU tiers |
 | **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10204 Beta-Gal | 24C CPU | `15.3 min` | **`2.3 min`** | **`6.74x`** | `6.78x` 12C Zen 4; exact `0.45 1290 2.655` |
-| **`Polish Apply` (CPU `-j 24`)** | Full (24 mov, 4,760 pts) | EMPIAR-10204 Beta-Gal | 24C CPU | `225.6 s` | **`15.4 s`** | **`14.61x`** | Mean CC `0.999994` across all 24 `.mrcs` |
-| **`Particle Subtract --gpu`** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `7.5 min` | **`13.0 s`** | **`34.54x`** | `3.9 GiB` VRAM |
-| **`Reconstruct 3D --gpu`** | Full (105,247 pts) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `12.4 min` | **`22.3 s`** | **`33.38x`** | Exact FP64 GPU M-step (`5.3 GiB`) |
-| **`SIDESPLITTER --gpu`** | `360^3` / `256^3` pairs | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `233.0` / `136.5 s` | **`6.05`** / **`2.23 s`** | **`38.52x`** / **`61.19x`** | Export `SIDESPLITTER_GPU=0:1` for pure CLI |
+| **`Polish Apply` (CPU `-j 24`)** | Full (24 mov, 4,760 pts, matched `-j`) | EMPIAR-10204 Beta-Gal | 24C CPU | `225.6 s` | **`15.4 s`** | **`14.61x`** | Mean CC `0.999994` across all 24 `.mrcs` |
+| **`Particle Subtract --gpu`** | Full (105,247 pts, 8T CPU base) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `7.5 min` | **`13.0 s`** | **`34.54x`** | `3.9 GiB` VRAM |
+| **`Reconstruct 3D --gpu`** | Full (105,247 pts, 1T CPU base) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `12.4 min` | **`22.3 s`** | **`33.38x`** | Exact FP64 GPU M-step (`5.3 GiB`) |
+| **`SIDESPLITTER --gpu`** | `360^3` / `256^3` default pairs | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `232.8` / `136.5 s` | **`6.08`** / **`2.23 s`** | **`38.30x`** / **`61.19x`** | Export `SIDESPLITTER_GPU=0:1` for pure CLI |
 | **`MaskCreate --gpu`** | Full (`360^3`) | EMPIAR-10028 80S | RTX 4090 (`--gpu`) | `32.5 s` | **`0.47 s`** | **`69.04x`** | `1.5 GiB` VRAM |
 | **`PostProcess --gpu`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `9.72` / `6.08 s` | **`2.10`** / **`0.96 s`** | **`4.63x`** / **`6.33x`** | Exact Stock FSC parity |
-| **`LocalRes --gpu`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `54.0 m` / `594 s` | **`49.6`** / **`7.1 s`** | **`65.40x`** / **`84.05x`** | `0` OOMs across all 6 GPUs |
+| **`LocalRes --gpu`** | Full (`360^3` / `256^3`, 4-rank MPI base) | 80S / Beta-Gal | RTX 4090 (`--gpu`) | `54.0 m` / `594 s` | **`49.6`** / **`7.1 s`** | **`65.40x`** / **`84.05x`** | `0` OOMs across all 6 GPUs |
 
 See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 8 unified public benchmark figures, 6-GPU / 4-generation scaling tables, cold-cache NVMe vs NFS measurements, parameter sweeps, Gold-Standard verification, and side-by-side 2D class contact sheets.
 
@@ -118,7 +118,7 @@ See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for full dependency
 
 | Branch | Purpose |
 |---|---|
-| **`main`** | Default branch: latest fully validated runnable codebase (`v5.0.0`), documentation, and benchmark suite. |
+| **`main`** | Default branch: latest fully validated runnable codebase (`v5.0.1`), documentation, and benchmark suite. |
 | **`dev`** | Active development integration branch for new features and pull requests. |
 | **`upstream-ver5.1`** | Untouched upstream `3dem/relion` `ver5.1` (`e7823d26`) reference baseline (`git diff upstream-ver5.1..main -- src/`). |
 

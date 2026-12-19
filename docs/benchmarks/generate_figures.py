@@ -238,7 +238,7 @@ def make_fig2(data):
     y = np.arange(len(rows))
     h = 0.13
     offsets = np.linspace(-2.5 * h, 2.5 * h, 6)
-    short_names = ["RTX 4090 (24G)", "PRO 4000 BlkW (24G)", "RTX 4000 Ada (20G)", "RTX 3080 Ti (12G)", "RTX 2080 Ti (11G)", "Quadro RTX 5000 (16G)"]
+    short_names = ["RTX 4090 (24G, 2x/1x)", "PRO 4000 BlkW (24G, 2x/1x)", "RTX 4000 Ada (20G, 2x/1x)", "RTX 3080 Ti (12G, 1x)", "RTX 2080 Ti (11G, 1x)", "Quadro RTX 5000 (16G, 1x)"]
 
     for gi in range(6):
         vals = [r["vals"][gi] for r in rows]
@@ -279,8 +279,8 @@ def make_fig3(data):
     x1 = np.arange(len(plabs))
     w1 = 0.27
 
-    b_st = ax1.bar(x1 - w1, pst, w1, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Stock 5.1.1 CPU")
-    b_cp = ax1.bar(x1, pcpu, w1, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon CPU (max threads)")
+    b_st = ax1.bar(x1 - w1, pst, w1, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Stock 5.1.1 CPU (matched --j)")
+    b_cp = ax1.bar(x1, pcpu, w1, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon CPU (matched --j)")
     b_gp = ax1.bar(x1 + w1, pgpu, w1, color=C_ALT, edgecolor=C_ALT_D, linewidth=0.8, label="Neon GPU (--gpu / 2-GPU MPI)")
 
     annotate_vbars(ax1, b_st, "{:.0f}s", fontsize=7.0, color=C_MUTED)
@@ -528,7 +528,7 @@ def make_fig6(data):
     ax1.legend(loc="upper left", fontsize=8.0)
     ax1.text(0.98, 0.96,
              "* Optimal across all 3 hosts: -np 3 -j 6..8 --pool 64..128\n"
-             "-j 12 slows 5-21%; -np 5 slows 26-39%; 1->2 GPU: 1.59-1.76x",
+             "-j 12 slows 5-21%; -np 5 slows 26-39%; 1->2 GPU: 1.61-1.75x",
              transform=ax1.transAxes, ha="right", va="top", fontsize=7.8,
              bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF8E6", edgecolor=C_ALT))
 
@@ -652,13 +652,20 @@ def make_fig8(data):
 
     b1 = ax1.bar(x - 1.5*w, [r["stock_blkw_vs_ada"] for r in su], w, color="#A0AAB4", edgecolor="#424A53", linewidth=0.7, label="Stock 5.1.1: Blackwell / Ada (same 12C CPU)")
     b2 = ax1.bar(x - 0.5*w, [r["neon_blkw_vs_ada"]  for r in su], w, color=C_BLKW, edgecolor=C_BLKW_D, linewidth=0.8, label="Neon v5.0.0: Blackwell / Ada (same 12C CPU)")
-    b3 = ax1.bar(x + 0.5*w, [r["stock_4090_vs_ada"] for r in su], w, color=C_STOCK, edgecolor="#24292F", linewidth=0.7, label="Stock 5.1.1: 2x 4090 / Ada")
-    b4 = ax1.bar(x + 1.5*w, [r["neon_4090_vs_ada"]  for r in su], w, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon v5.0.0: 2x 4090 / Ada")
+    b3 = ax1.bar(x + 0.5*w, [r["stock_4090_vs_ada"] for r in su], w, color=C_STOCK, edgecolor="#24292F", linewidth=0.7, label="Stock 5.1.1: 2x 4090 (24C) / Ada (12C)")
+    b4 = ax1.bar(x + 1.5*w, [r["neon_4090_vs_ada"]  for r in su], w, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon v5.0.0: 2x 4090 (24C) / Ada (12C)")
 
-    annotate_vbars(ax1, b1, "{:.2f}x", fontsize=6.0, color=C_MUTED, dx=-3, dy=2)
-    annotate_vbars(ax1, b2, "{:.2f}x", fontsize=6.3, color=C_BLKW_D, dx=-1, dy=2)
-    annotate_vbars(ax1, b3, "{:.2f}x", fontsize=6.0, color="#24292F", dx=1, dy=3)
-    annotate_vbars(ax1, b4, "{:.2f}x", fontsize=6.3, color=C_NEON_D, dx=3, dy=2)
+    for bars, col, dx in [(b1, C_MUTED, -2), (b2, C_BLKW_D, -1), (b3, "#24292F", 1), (b4, C_NEON_D, 2)]:
+        for b in bars:
+            h = b.get_height()
+            if h < 1.06:
+                ax1.annotate(f"{h:.2f}x", xy=(b.get_x() + b.get_width()/2.0, h - 0.05),
+                             xytext=(0, 0), textcoords="offset points",
+                             ha="center", va="top", fontsize=5.8, color="#FFFFFF", fontweight="bold")
+            else:
+                ax1.annotate(f"{h:.2f}x", xy=(b.get_x() + b.get_width()/2.0, h),
+                             xytext=(dx, 2), textcoords="offset points",
+                             ha="center", va="bottom", fontsize=6.2, color=col, fontweight="bold")
 
     ax1.axhline(1.0, color=C_WARN, linestyle="--", linewidth=1.2, label="1.00x (2x RTX 4000 Ada baseline)")
     ax1.set_ylim(0, 2.95)

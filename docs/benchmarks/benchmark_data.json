@@ -27,7 +27,7 @@
         "time_txt": "94s -> 14.3s"
       },
       {
-        "label": "CTFFIND 5.0.2 PS (Beta-Gal 24)",
+        "label": "CTFFIND 5.0.2 PS (Beta-Gal, 1T->12T)",
         "stock_s": 7.7,
         "neon_s": 0.59,
         "time_txt": "7.7s -> 0.59s"
@@ -39,7 +39,7 @@
         "time_txt": "73.4s -> 6.6s"
       },
       {
-        "label": "AutoPick LoG --j (Beta-Gal 24)",
+        "label": "AutoPick LoG (Beta-Gal, 1T->12T)",
         "stock_s": 16.99,
         "neon_s": 4.44,
         "time_txt": "17.0s -> 4.4s"
@@ -87,7 +87,7 @@
         "time_txt": "560s -> 68s"
       },
       {
-        "label": "Class3D Skip + Blush (80S K=8 360^3)",
+        "label": "Class3D Skip+Blush (K=8, 10it 10k)",
         "stock_s": 2040.07,
         "neon_s": 172.89,
         "time_txt": "34.0m -> 2.9m"
@@ -99,7 +99,7 @@
         "time_txt": "28.3m -> 6.6m"
       },
       {
-        "label": "CtfRefine Full Aberr (80S 360^3)",
+        "label": "CtfRefine Full Aberr (80S 360^3, 10k)",
         "stock_s": 312.64,
         "neon_s": 49.7,
         "time_txt": "313s -> 50s"
@@ -125,16 +125,16 @@
         "time_txt": "32.5s -> 0.47s"
       },
       {
-        "label": "LocalRes --gpu (80S 360^3)",
+        "label": "LocalRes --gpu (80S 360^3, 4-rank)",
         "stock_s": 3242.97,
         "neon_s": 49.59,
         "time_txt": "54.0m -> 50s"
       },
       {
         "label": "SIDESPLITTER --gpu (80S 360^3)",
-        "stock_s": 233.02,
-        "neon_s": 6.05,
-        "time_txt": "233s -> 6.0s"
+        "stock_s": 232.84,
+        "neon_s": 6.08,
+        "time_txt": "233s -> 6.1s"
       },
       {
         "label": "Subtract --gpu (80S 105k, 8T CPU)",
@@ -143,7 +143,7 @@
         "time_txt": "7.5m -> 13.0s"
       },
       {
-        "label": "Reconstruct 3D --gpu (80S 105k)",
+        "label": "Reconstruct 3D --gpu (80S 105k, 1T)",
         "stock_s": 744.66,
         "neon_s": 22.31,
         "time_txt": "12.4m -> 22.3s"
@@ -271,7 +271,7 @@
     },
     "c3d_360_speedups": [
       {
-        "label": "Class3D 360^3 Skip K=8 Blush",
+        "label": "Class3D 360^3 Skip K=8 Blush (2x/1x)",
         "vals": [
           11.8,
           7.16,
@@ -282,7 +282,7 @@
         ]
       },
       {
-        "label": "Class3D 360^3 Align K=8 Blush",
+        "label": "Class3D 360^3 Align K=8 Blush (2x/1x)",
         "vals": [
           9.81,
           6.34,
@@ -315,7 +315,7 @@
         ]
       },
       {
-        "label": "CtfRefine 360^3 Full Aberr GPU",
+        "label": "CtfRefine 360^3 Full Aberr GPU (10k)",
         "vals": [
           6.29,
           6.34,
@@ -326,7 +326,7 @@
         ]
       },
       {
-        "label": "Subtract 360^3 GPU (20k, all-core CPU)",
+        "label": "Subtract 360^3 GPU (10k, 2-rank CPU)",
         "vals": [
           4.91,
           5.08,
@@ -347,25 +347,25 @@
         "neon_gpu_s": 19.19
       },
       {
-        "label": "12C Zen 4\n(Blackwell)",
+        "label": "12C Zen 4 BlkW\n(--j 12)",
         "stock_s": 233.57,
-        "neon_cpu_s": 18.65,
+        "neon_cpu_s": 23.84,
         "neon_gpu_s": 22.41
       },
       {
-        "label": "12C Zen 4\n(4000 Ada)",
+        "label": "12C Zen 4 Ada\n(--j 12)",
         "stock_s": 238.16,
-        "neon_cpu_s": 18.42,
+        "neon_cpu_s": 24.71,
         "neon_gpu_s": 26.88
       },
       {
-        "label": "14C Skylake-X\n(3080Ti)",
+        "label": "14C Skylake-X\n(--j 14)",
         "stock_s": 420.66,
-        "neon_cpu_s": 28.75,
+        "neon_cpu_s": 34.34,
         "neon_gpu_s": 50.78
       },
       {
-        "label": "4C Kaby Lake\n(Q5000+2080Ti)",
+        "label": "4C Kaby Lake\n(--j 8)",
         "stock_s": 536.41,
         "neon_cpu_s": 74.46,
         "neon_gpu_s": 69.31
@@ -546,10 +546,10 @@
   "fig5_pipeline": {
     "betagal": [
       {
-        "stage": "Polish Apply CPU (max cores)",
+        "stage": "Polish Apply CPU (matched --j)",
         "sp_4090": 14.61,
-        "sp_blkw": 12.52,
-        "sp_3080": 14.63
+        "sp_blkw": 9.8,
+        "sp_3080": 12.25
       },
       {
         "stage": "Class3D Skip K=8 + Blush",
@@ -600,7 +600,7 @@
         "sp_3080": 4.79
       },
       {
-        "stage": "AutoPick LoG (--j)",
+        "stage": "AutoPick LoG (1T -> 12T)",
         "sp_4090": 3.83,
         "sp_blkw": 4.37,
         "sp_3080": 5.55
@@ -613,14 +613,14 @@
         "time_txt": "32.5s -> 0.47s"
       },
       {
-        "stage": "LocalRes (--gpu)",
+        "stage": "LocalRes (--gpu, 4-rank MPI)",
         "sp": 65.4,
         "time_txt": "54.0m -> 50s"
       },
       {
         "stage": "SIDESPLITTER (--gpu 360^3)",
-        "sp": 38.52,
-        "time_txt": "233s -> 6.0s"
+        "sp": 38.3,
+        "time_txt": "233s -> 6.1s"
       },
       {
         "stage": "Subtract --gpu (105k, 8T CPU)",
@@ -628,7 +628,7 @@
         "time_txt": "7.5m -> 13s"
       },
       {
-        "stage": "Reconstruct 3D (--gpu 105k)",
+        "stage": "Reconstruct 3D (--gpu 105k, 1T)",
         "sp": 33.38,
         "time_txt": "12.4m -> 22s"
       },
@@ -643,7 +643,7 @@
         "time_txt": "19.9m -> 88s"
       },
       {
-        "stage": "Class3D Skip + Blush (360^3 K=8)",
+        "stage": "Class3D Skip + Blush (K=8 10it 10k)",
         "sp": 11.8,
         "time_txt": "34.0m -> 2.9m"
       },
@@ -668,7 +668,7 @@
         "time_txt": "17.8m -> 2.1m"
       },
       {
-        "stage": "CtfRefine Full Aberr (--gpu)",
+        "stage": "CtfRefine Full Aberr (--gpu 10k)",
         "sp": 6.29,
         "time_txt": "313s -> 50s"
       },

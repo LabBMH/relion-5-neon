@@ -20,7 +20,7 @@ RELION-5 Neon automatically adapts to GPU architecture, L2 cache size, free VRAM
 - Empirical 88-case sweep results on EMPIAR-10028 (`360^3`, 105k particles, 2x RTX 4090):
   - **Streaming (`--j 8 --pool 64..128`)**: `77.2 s` per 3 global iterations, `59 GiB` host RAM, `98-99%` p95 GPU utilization.
   - **`--preread_images`**: `111.5 s` (`44%` slower) and `150 GiB` host RAM (`2.6x` more RAM).
-- **Avoid thread oversubscription**: Setting `--j 12` or `--j 16` per MPI follower on `360^3` slows iterations by `21-34%` due to OpenMP/CUDA stream contention. Stick to `--j 6` to `--j 8` per GPU follower.
+- **Avoid thread oversubscription**: Setting `--j 12` per MPI follower on `360^3` slows iterations by `5-21%` across 2-GPU workstations (`+4.7%` on 4000 Ada, `+20.4%` on Blackwell, `+20.8%` on 4090) due to OpenMP/CUDA stream contention, and running 2 MPI ranks per GPU (`-np 5 -j 4`) slows runs by `26-39%`. Stick to `--j 6` to `--j 8` per GPU follower.
 
 ---
 
@@ -33,7 +33,7 @@ RELION-5 Neon automatically adapts to GPU architecture, L2 cache size, free VRAM
 
 ## 4. Bayesian Polishing: CPU vs `--gpu` Guidance
 
-- **Default CPU engine (`RELION_POLISH_CPU_ENGINE=1`)** is fastest on modern many-core CPUs (24C/48T or 14C/28T): `15.3 s` (`15.0x` vs Stock) on 24 threads for 24 native `uint16` DEFLATE movies, with bit-exact deterministic output (`0.0` diff), and even on a 4C/8T CPU (`74.5 s` at `--j 8`, `7.0x-7.2x` vs Stock) it beats 1-GPU polishing (`107-112 s` at `--j 4`) because compressed TIFF movie decoding remains CPU-bound.
+- **Default CPU engine (`RELION_POLISH_CPU_ENGINE=1`)** is fastest on modern many-core CPUs (24C/48T or 14C/28T): `15.4 s` (`14.61x` vs Stock at matched `--j 24`) on 24C Zen 4 and `28.8 s` (`14.63x` at `--j 24` HT / `34.3 s`, `12.25x` at matched `--j 14`) on 14C Skylake-X for 24 native `uint16` DEFLATE movies, with near-bit-exact parity (`0.999994` mean CC). Even on a 4C/8T CPU (`74.5 s` at `--j 8`, `7.20x` vs Stock), it beats 1-GPU polishing because compressed TIFF movie decoding remains CPU-bound.
 - **Use `--sbs`** on 64 GiB RAM hosts to cap host RSS to `~4.6 GiB` while retaining strong speedups (`6.2x-11x`).
 - **Opt-in `--gpu` polishing** is primarily useful for **multi-GPU MPI** on low-core hosts (`-np 2 --gpu 0:1 --j 4` reached `69.3 s` on a 4C host, edging out 4C CPU) or when offloading CPU compute on shared/throttled workstations (e.g. `--j 8` limited sessions or narrow frame ranges).
 

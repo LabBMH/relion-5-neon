@@ -2,6 +2,19 @@
 
 All notable changes in **RELION-5 Neon** relative to upstream **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) are documented here.
 
+## [v5.0.1] - 2026-12-19
+
+Bug-fix and public-validation release following a 5-workstation, 10-GPU, 6-GPU-tier, 4-NVIDIA-architecture (`sm_75`/`86`/`89`/`120`) public benchmark and edge-case stress campaign (`1,259 / 1,267` runs, `70 / 70` edge cases, `0` Neon GPU OOMs).
+
+### Fixed
+- **Silent CUDA P2P DMA write drops on PCIe ACS / IOMMU multi-GPU hosts (`src/acc/cuda/vdam_gpu_mstep.cu`)**: Added a thread-safe, mutex-guarded one-time 256-byte live CUDA P2P loopback integrity probe in `tryEnablePeerAccess()` with explicit device synchronization after H2D initialization. Automatically disables broken peer access with a clear diagnostic warning and falls back to verified pinned-host staging; exposes `RELION_CUDA_P2P=0` runtime override; gates both `copyLinearPeer()` and `broadcast3DTextureArray()` on verified P2P.
+- **Topaz `0.2.x` `.sav` checkpoint compatibility (`neon_tools/topaz/`)**: Restored backward-compatible unpickling defaults (`BasicConv2d`, `dims = 2`) for legacy Topaz `0.2.x` pretrained models under Topaz `v0.3.21` (`max_abs_diff = 0.0`).
+
+### Documentation & Public Benchmarks
+- Replaced all remaining anonymized validation tables with 100% public **EMPIAR-10028**, **EMPIAR-10204**, and **EMPIAR-10180** measurements across all 6 GPU tiers (`RTX 4090`, `RTX PRO 4000 Blackwell`, `RTX 4000 Ada`, `RTX 3080 Ti`, `RTX 2080 Ti`, `Quadro RTX 5000`), adding Figures 7 & 8 (`Class3D` parameter sweep + `SIDESPLITTER` GPU; silicon scaling unlock + cold-cache NVMe vs NFS) and a side-by-side Stock vs Neon `Class2D VDAM` contact sheet.
+- Added [`docs/ISSUES_AND_BOTTLENECKS.md`](docs/ISSUES_AND_BOTTLENECKS.md) documenting real-world bugs caught/fixed, CLI/environment traps, and empirically measured performance bottlenecks prioritized for `v5.1+`.
+- Added **EMPIAR-10180** citation ([Plaschka et al., 2017](https://doi.org/10.1038/nature22799)) and updated `docs/TECHNICAL_OVERVIEW.md` with `RELION_CUDA_P2P`.
+
 ## [v5.0.0] - 2026-12-18
 
 Initial clean repository release consolidating all strictly math-preserving SPA GPU/CPU performance engines, cross-architecture auto-dispatch, opt-in algorithmic extensions, and companion tool recipes on top of RELION 5.1.1.

@@ -158,8 +158,8 @@ To verify that opt-in extensions do not hallucinate high-frequency resolution be
 | Extension / Tool | Public Benchmark Scope | Baseline | Neon Opt-In | Overhead / Speedup |
 |---|---|---|---|---|
 | **`--per_particle_scale`** (`prior = 4 / 1 / 0`) | `360^3` 3-iter Refine3D (`256^3` in parens) | `24.4 s` (`11.8 s`) | `24.3-24.9 s` (`11.6-11.7 s`) | **`~0%` runtime overhead** |
-| **`--dynamic_automask`** (default / tight / envelope) | `360^3` 4-iter Refine3D (`256^3` in parens) | `15.5 s` (`8.4 s`) | `15.5-17.2 s` (`8.3-8.4 s`) | **Minimal (`0-11%`)** |
-| **`CtfRefine` Reg. Defocus** (`sigma 300/150`, `plane`) | `360^3` 105k (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
+| **`--dynamic_automask`** (`tight` / `envelope` vs `default`) | `360^3` 4-iter Refine3D (`256^3` in parens) | `15.5 s` (`8.4 s`) default DynMask | `15.5 s` tight / `17.2 s` env (`8.3-8.4 s`) | **`+0-11%`** for envelope vs default |
+| **`CtfRefine` Reg. Defocus** (`sigma 300/150`, `plane`) | `360^3` `10k` pts (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
 | **`SIDESPLITTER v1.2` GPU** (`default` / `--rotfl`) | `360^3` (`256^3` in parens) half-map pair | `232.8 s` (`136.5 s`) Stock CPU | **`6.08 s`** (`2.23 s`) GPU | **`38.3x` (`61.2x`) faster** |
 | **`relion_neon_diag`** (`orient`, `scale`, `ctf`, `class3d`) | `360^3` (`256^3` in parens) | - | `1.1-3.9 s` (`1.1-3.3 s`) | **Seconds per job** |
 

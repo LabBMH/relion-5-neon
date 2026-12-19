@@ -1,6 +1,6 @@
 # Technical Overview: Differences from Stock RELION 5.1.1
 
-This document describes all strictly math-preserving architectural and performance optimizations in **RELION-5 Neon `v5.0.0`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), organized by cryo-EM subsystem. For strictly opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md).
+This document describes all strictly math-preserving architectural and performance optimizations in **RELION-5 Neon `v5.0.1`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), organized by cryo-EM subsystem. For strictly opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md).
 
 ---
 
@@ -14,7 +14,7 @@ RELION-5 Neon replaces static pre-allocation with a **0-byte startup, 3-tier dyn
 - **Tier 2 (Dynamic slab pool)**: Grows on demand in right-sized slabs and trims idle slabs (`trimIdleSlabs()`) under pressure.
 - **Tier 3 (Cross-process PCI-bus `GpuPressureShm`)**: Lightweight SysV shared memory keyed by GPU PCI bus ID lets concurrent RELION processes (or MPI ranks sharing a GPU) coordinate live VRAM budgets without crashing each other.
 
-**Result**: Peak VRAM drops from `23.3 GiB` to `2.4-9.5 GiB` on `360^3` jobs, `512^3 + Blush` runs at `22.5 GiB` with 0 OOMs, and 11-12 GiB GPUs run full 2D/3D/InitialModel suites with **zero `--free_gpu_memory` flags**.
+**Result**: Peak VRAM drops from `22-23 GiB` to `1.6-9.9 GiB` on `360^3` jobs, `512^3 + Blush` runs at `18.2-22.4 GiB` with 0 OOMs across `20-24 GiB` cards, and 11-12 GiB GPUs run full 2D/3D/InitialModel suites with **zero `--free_gpu_memory` flags**.
 
 ### Single-Binary Runtime Cross-Architecture Policy (`src/acc/cuda/architecture_policy.h`)
 Different NVIDIA architectures have dramatically different L2 cache sizes (`72 MiB` on RTX 4090 `sm_89` vs `6 MiB` on RTX 3080 Ti `sm_86` and `5.5 MiB` on RTX 2080 Ti `sm_75`) and Tensor Core capabilities (no TF32 on `sm_75`). At runtime, RELION-5 Neon inspects each active GPU's compute capability, L2 cache size, and live free VRAM to automatically select:
@@ -71,19 +71,18 @@ Adapted from `genisvalentin/relion` (`feature/cpu-polishing`, PR #2) and hardene
 - **Universal Native Movie Format Support**: Handles native `uint16` and `uint8` TIFF movies with `ADOBE_DEFLATE`, `DEFLATE`, `LZW`, or `NONE` compression, including `rowsPerStrip = 1` strips, with **zero offline movie conversion required**.
 - **Unbinned & Arbitrary Scaling Parity**: Supports unbinned `outPs == moviePs` (e.g. `360/360`) as well as arbitrary `--window`/`--scale` cropping and `--first_frame`/`--last_frame` ranges (also fixing an upstream Pass-2 `firstFrame` bug).
 - **Memory & Multi-Tenant Safety**: Dynamically caps concurrent micrograph workers using live `/proc/meminfo` `MemAvailable` (`capWorkersByRamBudget`), honors SLURM/cgroup CPU affinity (`sched_getaffinity`), supports low-RAM `--sbs` mode (`4.7 GiB` peak RSS), uses `AlignedPlanCache2D::getC2R` and `MrcsBufferedStackWriter`, and falls back cleanly on unsupported edge cases via pre-probing.
-- **Verified Determinism**: Delivers up to **15.0x** CPU speedup with bit-exact `0.0` deterministic diff and mean particle CC `0.999994` vs Stock RELION 5.1.1, backed by `109` Catch2 unit assertions (`6` test cases) in `tests/cpu_polish_engine.cpp`.
-
-### Upgraded Opt-In `--gpu` Polishing (`src/acc/cuda/cuda_motion_refine.{h,cu}`, `src/jaz/single_particle/motion/motion_estimator.cpp`)
+- **Verified Determinism**: Delivers **`14.61x`** CPU speedup (`225.6 s -> 15.4 s` at matched `--j 24`) with bit-exact `0.0` deterministic diff and mean particle CC `0.999994` vs Stock RELION 5.1.1, backed by `109` Catch2 unit assertions (`6` test cases) in `tests/cpu_polish_engine.cpp`.
+- **Upgraded Opt-In `--gpu` Polishing (`src/acc/cuda/cuda_motion_refine.{h,cu}`, `src/jaz/single_particle/motion/motion_estimator.cpp`)**
 - **Fused FP64 Cropped Cross-Correlation (`RELION_POLISH_GPU_CROP_CC`)**: Computes cropped FP64 cross-correlation maps directly on GPU with automatic out-of-bounds full-frame fallback.
-- **Dual-Slot VRAM-Resident Ping-Pong Pipeline (`RELION_POLISH_GPU_PIPE`)**: Overlaps strip-parallel multi-handle CPU TIFF decode with GPU FFT/CC compute and uses a dynamic up-to-8 GiB VRAM movie cache + in-order FCC reorder buffer, achieving **12.1x** speedup on 2-GPU MPI (`18.99 s` vs `229.94 s` Stock).
+- **Dual-Slot VRAM-Resident Ping-Pong Pipeline (`RELION_POLISH_GPU_PIPE`)**: Overlaps strip-parallel multi-handle CPU TIFF decode with GPU FFT/CC compute and uses a dynamic up-to-8 GiB VRAM movie cache + in-order FCC reorder buffer, achieving **`11.76x`** speedup on 2-GPU MPI (`19.2 s` vs `225.6 s` Stock) and beating 4C CPU on legacy low-core hosts (`69.3 s` vs `74.5 s`).
 
 ---
 
 ## 5. Preprocessing, Picking, Multi-Body, Utilities & Streaming I/O
 
-- **Fast Streaming I/O (`src/mrcs_reader.h`, `src/mrcs_writer.h`, `src/pool_prefetch.h`, `src/fftw_plan_cache.h`)**: Parallel `--scratch_dir` staging, asynchronous `--pool` prefetching with `MrcsFastReader`, atomic `MrcsBufferedStackWriter`, aligned FFTW plan caching, and multi-core strip-parallel TIFF/EER/MRC decoding. Streaming from local NVMe outperforms `--preread_images` by **44%** while cutting host RAM by **2.6x-3.1x**.
+- **Fast Streaming I/O (`src/mrcs_reader.h`, `src/mrcs_writer.h`, `src/pool_prefetch.h`, `src/fftw_plan_cache.h`)**: Parallel `--scratch_dir` staging, asynchronous `--pool` prefetching with `MrcsFastReader`, atomic `MrcsBufferedStackWriter`, aligned FFTW plan caching, and multi-core strip-parallel TIFF/EER/MRC decoding. On large stacks (`105k`, `~55 GiB`), streaming from local NVMe outperforms `--preread_images` by **44%** while cutting host RAM by **2.6x-3.1x** (on smaller `30k` stacks, local NVMe streaming and preread are near parity, `37.1 s` vs `35.3 s`).
 - **Persistent Daemons (`src/blush_daemon.{h,cpp}`, `src/topaz_daemon.{h,cpp}`)**: Eliminates repeated Python/PyTorch cold-start overhead and network-storage temp-file storms via `/dev/shm` IPC (`Blush` FP32 default) and `AF_UNIX` sockets (`Topaz`).
-- **Opt-In GPU SPA Utilities**: Exact GPU acceleration for `MotionCorr` (`--use_own --gpu`, fused real-space interpolation fixing upstream `--no_early_binning --save_noDW` bug), `Extract` (`relion_preprocess`), `Particle Subtract` (**34.5x**), `Reconstruct` (**33.4x**), `CtfRefine` (**5.7x**), `PostProcess` (**4.6x-6.3x**), `LocalRes` (**65.4x**), `MaskCreate` (**69.0x**), and `AlignSymmetry`.
+- **Opt-In GPU SPA Utilities**: Exact GPU acceleration for `MotionCorr` (`--use_own --gpu`, fused real-space interpolation fixing upstream `--no_early_binning --save_noDW` bug), `Extract` (`relion_preprocess`), `Particle Subtract` (**34.5x**, 8T CPU base), `Reconstruct` (**33.4x**, 1T CPU base), `CtfRefine` (**6.29x**, `5.19x-7.04x` across 6 GPUs), `PostProcess` (**4.6x-6.3x**), `LocalRes` (**65.4x**, 4-rank MPI base), `MaskCreate` (**69.0x**), and `AlignSymmetry`.
 - **CTFFIND 5.0.2 Native Integration**: Automatic version probing (full 4.1.x compatibility), parsing of tilt angle/axis and ice thickness metadata, `posix_spawnp` + persistent `--batch-stdin` worker pool, `/dev/shm` staging, and dynamic MPI work-stealing.
 - **Multi-Body Refinement (`I72-G1`, `src/acc/cuda/i72_obody.cuh`)**: Offloads other-body projection summation to GPU via zero-VRAM complex point evaluation and fixes upstream Multi-Body VRAM/RAM leaks.
 - **Core `MetaDataTable` & GUI**: $O(N)$ `compareMetaDataTable` / `removeDuplicatedParticles`, fast `readStarLoop`, and an integrated dark/HiDPI-scalable FLTK GUI exposing all Neon GPU and opt-in algorithmic controls.
