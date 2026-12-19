@@ -160,8 +160,8 @@ Two system-level findings stand out across our controlled workstation comparison
 | **Flipped-Hand Negative Control** | EMPIAR-10028 80S | Z-flip CC = `0.2494` vs unflipped **`0.9975`** | Preserved exact handedness |
 | **High-Res Phase-Randomized Masked FSC** | EMPIAR-10028 80S (`shells 140-178`) | Mean = **`0.0007`** (unmasked noise `0.0026`) | Zero high-frequency overfitting |
 | **`> 6.0 A` Phase-Randomized Null Controls** | EMPIAR-10028 80S (`30k`) | Stock **`6.03 A`**, `--per_particle_scale` **`6.03 A`** (`5.18x`), `--dynamic_automask` **`6.03 A`** (`5.44x`) | Indicates no overfitting in this test (`delta = 0.00 A`) |
-| **Beta-Galactosidase D2 Map CC** | EMPIAR-10204 (`256^3`) | Masked CC = **`0.999998`** vs Stock | Close numerical parity |
-| **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Close visual and numerical agreement |
+| **Beta-Galactosidase D2 Map CC** | EMPIAR-10204 (`256^3`) | Masked CC = **`0.999998`** vs Stock | Nearly identical in this tested case |
+| **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Visually and numerically nearly identical in this tested case |
 | **Polishing Apply Mean Stack CC** | EMPIAR-10204 (`24` `.mrcs`) | Mean CC = **`0.999994`** vs Stock | Exact frame-trajectory parity |
 | **Cross-Workstation Edge-Case Matrix** | EMPIAR-10028 + EMPIAR-10204 | **`70 / 70` PASS** (`14 / 14` on all 5 workstations) | `0` OOMs, `0` locale/self-check failures |
 
