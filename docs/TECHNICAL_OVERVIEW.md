@@ -112,8 +112,9 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_E2_GRAD_RESILIENT` | `1` | InitialModel | Resilient 3D VDAM global/prior batching (`0`/`1`/`2`). |
 | `RELION_E2_GRAD_BUCKET` | `1` | InitialModel | Prior-bucketed VDAM particle ordering (`0`/`1`/`2`). |
 | `RELION_BP8_GRAD` | `1` | InitialModel | Gradient-enabled `BP8<DO_GRAD>` + `E3` backprojection (`0`/`1`/`2`). |
-| `RELION_VDAM_GPU_MSTEP` | `1` | VDAM M-Step | Persistent GPU-resident FP64 VDAM M-step (`0`/`1`). |
-| `RELION_DIRECT_PPREF_MGPU` | `1` | VDAM M-Step | Multi-GPU peer-to-peer direct projector updates (`0`/`1`). |
+| `RELION_VDAM_GPU_MSTEP` | `1` | VDAM M-Step | Persistent GPU-resident FP64 VDAM M-step (`0`/`1`/`2`). |
+| `RELION_DIRECT_PPREF_MGPU` | `1` | VDAM M-Step | Multi-GPU peer-to-peer direct projector updates (`0`/`1`/`2`). |
+| `RELION_CUDA_P2P` | `1` (auto-probed) | Multi-GPU | Live-verified CUDA P2P transfer enable; set `0` to force pinned-host staging. |
 | `RELION_VDAM_PREFETCH` | `1` | VDAM I/O | Deterministic cross-iteration VDAM look-ahead prefetch (`0`/`1`/`2`). |
 | `RELION_POLISH_CPU_ENGINE` | `1` | Polishing | Hardened CPU Bayesian Polishing fast-fit & fast-recombine (`0`/`1`/`2`). |
 | `RELION_POLISH_GPU_CROP_CC` | `1` | Polishing | Fused FP64 GPU cropped cross-correlation (`0`/`1`/`2`). |

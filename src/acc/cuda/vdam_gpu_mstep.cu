@@ -64,6 +64,12 @@ int gpuPartPrep2dMode()
     return v;
 }
 
+static int cudaP2pMode()
+{
+    static const int v = parseEnvToggle("RELION_CUDA_P2P", 1, 1);
+    return v;
+}
+
 namespace {
 
 struct ScopedDevice {
@@ -95,24 +101,29 @@ struct ScopedDevice {
     }
 };
 
-// Peer access cache (thread-safe, lazily enables peer access if supported).
+// Peer access cache (thread-safe, lazily enables and live-verifies peer access).
+// On some PCIe workstations (e.g., AMD Threadripper/EPYC with IOMMU / PCIe ACS enabled),
+// cudaDeviceCanAccessPeer() and cudaMemcpyPeerAsync() can report cudaSuccess while silently
+// dropping peer DMA writes. A one-time 256-byte loopback integrity probe catches broken P2P
+// deterministically and falls back to verified pinned-host staging.
 static bool tryEnablePeerAccess(int dev_a, int dev_b)
 {
     if (dev_a == dev_b || dev_a < 0 || dev_b < 0)
         return false;
+    if (cudaP2pMode() == 0)
+        return false;
     static std::mutex mu;
-    static std::unordered_map<uint64_t, int> state; // 1 = enabled, 0 = unavailable
+    static std::unordered_map<uint64_t, int> state; // 1 = verified enabled, 0 = unavailable/broken
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev_a)) << 32) |
                          static_cast<uint32_t>(dev_b);
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        auto it = state.find(key);
-        if (it != state.end())
-            return it->second == 1;
-    }
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = state.find(key);
+    if (it != state.end())
+        return it->second == 1;
 
     int can = 0;
     bool enabled = false;
+    bool peer_was_enabled = false;
     if (cudaDeviceCanAccessPeer(&can, dev_a, dev_b) == cudaSuccess && can != 0)
     {
         ScopedDevice g(dev_a);
@@ -123,7 +134,7 @@ static bool tryEnablePeerAccess(int dev_a, int dev_b)
             {
                 if (err == cudaErrorPeerAccessAlreadyEnabled)
                     cudaGetLastError();
-                enabled = true;
+                peer_was_enabled = true;
             }
             else
             {
@@ -136,10 +147,79 @@ static bool tryEnablePeerAccess(int dev_a, int dev_b)
         cudaGetLastError();
     }
 
+    if (peer_was_enabled)
     {
-        std::lock_guard<std::mutex> lk(mu);
-        state[key] = enabled ? 1 : 0;
+        constexpr size_t kProbeWords = 64;
+        constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
+        uint32_t h_src[kProbeWords];
+        uint32_t h_init[kProbeWords];
+        uint32_t h_out[kProbeWords];
+        for (size_t i = 0; i < kProbeWords; i++)
+        {
+            h_src[i]  = 0xA55A1234u ^ (static_cast<uint32_t>(i) * 0x9E3779B9u);
+            h_init[i] = ~h_src[i];
+            h_out[i]  = 0u;
+        }
+        uint32_t *d_dst = nullptr;
+        uint32_t *d_src = nullptr;
+        bool alloc_ok = false;
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok && cudaMalloc(&d_dst, kProbeBytes) == cudaSuccess &&
+                cudaMemcpy(d_dst, h_init, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess)
+            {
+                ScopedDevice gb(dev_b);
+                if (gb.ok && cudaMalloc(&d_src, kProbeBytes) == cudaSuccess &&
+                    cudaMemcpy(d_src, h_src, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaDeviceSynchronize() == cudaSuccess)
+                {
+                    alloc_ok = true;
+                }
+            }
+            if (!alloc_ok)
+                cudaGetLastError();
+        }
+        if (alloc_ok)
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok &&
+                cudaMemcpyPeer(d_dst, dev_a, d_src, dev_b, kProbeBytes) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(h_out, d_dst, kProbeBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
+            {
+                if (std::memcmp(h_out, h_src, kProbeBytes) == 0)
+                {
+                    enabled = true;
+                }
+                else
+                {
+                    std::fprintf(stderr,
+                        "[RELION-Neon] WARNING: CUDA P2P (%d <- %d) reported supported by driver "
+                        "but failed 256-byte integrity probe (likely PCIe ACS / IOMMU); "
+                        "disabling P2P and falling back to verified pinned-host staging.\n",
+                        dev_a, dev_b);
+                }
+            }
+            else
+            {
+                cudaGetLastError();
+            }
+        }
+        if (d_dst != nullptr) { ScopedDevice ga(dev_a); cudaFree(d_dst); cudaGetLastError(); }
+        if (d_src != nullptr) { ScopedDevice gb(dev_b); cudaFree(d_src); cudaGetLastError(); }
+        if (!enabled)
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok)
+            {
+                cudaDeviceDisablePeerAccess(dev_b);
+                cudaGetLastError();
+            }
+        }
     }
+
+    state[key] = enabled ? 1 : 0;
     return enabled;
 }
 
@@ -222,9 +302,7 @@ static bool copyLinearPeer(
         return true;
     }
 
-    tryEnablePeerAccess(dst_dev, src_dev);
-    tryEnablePeerAccess(src_dev, dst_dev);
-
+    if (tryEnablePeerAccess(dst_dev, src_dev) && tryEnablePeerAccess(src_dev, dst_dev))
     {
         ScopedDevice g(dst_dev);
         if (g.ok)
@@ -2031,8 +2109,11 @@ bool broadcast3DTextureArray(
         if (ddev == src_dev && darr == src_cuda_array)
             continue;
 
-        tryEnablePeerAccess(src_dev, ddev);
-        tryEnablePeerAccess(ddev, src_dev);
+        if (!tryEnablePeerAccess(src_dev, ddev) || !tryEnablePeerAccess(ddev, src_dev))
+        {
+            all_peer_ok = false;
+            break;
+        }
 
         ScopedDevice g(ddev);
         if (!g.ok) { all_peer_ok = false; break; }
