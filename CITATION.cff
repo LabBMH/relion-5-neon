@@ -6,6 +6,10 @@ version: "5.0.1"
 date-released: "2026-12-19"
 license: GPL-2.0-or-later
 repository-code: "https://github.com/LabBMH/relion-5-neon"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25421025"
+    description: "Open public benchmark & Gold-Standard validation archive (EMPIAR-10028, EMPIAR-10204, EMPIAR-10180)"
 authors:
   - family-names: "Unseld"
     given-names: "Ole"

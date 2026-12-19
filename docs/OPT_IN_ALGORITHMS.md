@@ -124,7 +124,7 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 
 ## 7. 100% Public Empirical Validation Summary (`EMPIAR-10028` 80S Ribosome)
 
-> *Note: All validation metrics below come from 100% public **EMPIAR-10028** (`360^3`, `1.34 A/px`) and **EMPIAR-10204** (`256^3`, `0.885 A/px`) runs evaluated with standardized `relion_postprocess` and `relion_neon_diag`. Final maps and evaluation tables will be published openly on Zenodo.*
+> *Note: All validation metrics below come from 100% public **EMPIAR-10028** (`360^3`, `1.34 A/px`) and **EMPIAR-10204** (`256^3`, `0.885 A/px`) runs evaluated with standardized `relion_postprocess` and `relion_neon_diag`. Final maps and evaluation tables are archived openly on Zenodo ([`10.5281/zenodo.25421025`](https://doi.org/10.5281/zenodo.25421025)).*
 
 ### A. Phase-Randomized `> 6.0 A` Null Controls (`EMPIAR-10028`, `30,000` Particles, `360^3`)
 
