@@ -76,7 +76,7 @@ Validated on **EMPIAR-10028** (`80S` `360^3`/`448^3`/`512^3`), **EMPIAR-10204** 
 All algorithmic extensions are **strictly opt-in (OFF by default)** so omitting them runs Stock RELION 5.1.1 algorithms identically. See [`docs/OPT_IN_ALGORITHMS.md`](docs/OPT_IN_ALGORITHMS.md) for mathematical details and public EMPIAR-10028 validation.
 
 <details>
-<summary><b>Click to expand: Native Opt-In Algorithmic Extensions (`relion_refine`, `relion_ctf_refine`)</b></summary>
+<summary><b>Click to expand: Native Opt-In Algorithmic Extensions (<code>relion_refine</code>, <code>relion_ctf_refine</code>)</b></summary>
 
 - **Per-Particle Intensity Scaling (`--per_particle_scale`)**: Gold-Standard-pure Empirical-Bayes MAP per-particle contrast scaling stored in `_rlnCtfScalefactor`, with Lagged-EM (default), experimental Deep Joint profiled E-step (`relion_refine_pps_exp`), and Class3D Frozen Consensus Scale (`--per_particle_scale_consensus_init`) modes.
 - **Spatially Regularized Per-Particle Defocus (`--reg_defocus_sigma` / `--reg_defocus_plane`)**: Robust Huber-IRLS 2D tilted ice-plane fitting per micrograph in `relion_ctf_refine`, with optional CTFFIND-5 sample tilt and ice-thickness priors (`--reg_defocus_use_tilt_prior`).
@@ -88,7 +88,7 @@ All algorithmic extensions are **strictly opt-in (OFF by default)** so omitting 
 </details>
 
 <details>
-<summary><b>Click to expand: Out-of-Process Companion Integrations (`neon_tools/`)</b></summary>
+<summary><b>Click to expand: Out-of-Process Companion Integrations (<code>neon_tools/</code>)</b></summary>
 
 - **Persistent `/dev/shm` Blush Daemon (`neon_tools/blush/`)**: Eliminates per-iteration Python/PyTorch cold starts and network-storage temp half-map writes (FP32 default, MIT).
 - **Native CTFFIND 5.0.2 Integration (`neon_tools/ctffind5/`)**: Headless static-wxBase + FFTW3F build with persistent `--batch-stdin` worker pool, tilt/thickness metadata parsing, and full CTFFIND 4.1 compatibility (Janelia 1.2 / GPL-2.0-or-later).
