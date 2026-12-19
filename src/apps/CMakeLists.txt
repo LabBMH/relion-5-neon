@@ -601,6 +601,22 @@ if(BUILD_PPS_EXP AND NOT HIP AND NOT SYCL AND NOT ALTCPU)
 	endif()
 endif()
 
+# Every target that compiles RELION sources includes fftw.h, so with an own-built FFTW it must wait for
+# own_fftw_lib/own_fftwf_lib (which install fftw3.h). relion_base_objs/relion_lib are handled above; without
+# this, parallel builds of the GPU/GUI targets can start first and fail with "fftw3.h: No such file".
+if(NOT MKLFFT AND (BUILD_OWN_FFTW OR BUILD_OWN_FFTWF))
+	foreach(_relion_t relion_gpu_base_objs relion_gpu_util relion_jaz_gpu_util relion_gui_lib relion_sycl_util)
+		if(TARGET ${_relion_t})
+			if(BUILD_OWN_FFTW)
+				add_dependencies(${_relion_t} own_fftw_lib)
+			endif()
+			if(BUILD_OWN_FFTWF)
+				add_dependencies(${_relion_t} own_fftwf_lib)
+			endif()
+		endif()
+	endforeach()
+endif()
+
 # Set this flag to activate bounds checking in stl-vectors (incl. strings)
 # It is useful to do this periodically, as it catches
 # difficult-to-see and rare-to-manifest bugs

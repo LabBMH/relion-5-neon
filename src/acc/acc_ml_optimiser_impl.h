@@ -5410,6 +5410,9 @@ inline void finalizeStoreWeightedSumsBatch(
 		s.p_thr_wsum_prior_offsetxyz_class.freeIfSet();
 		s.h14res.freeIfSet();
 	}
+	// CUDA <= 11.x cudafe++ emits the range-for's closing scope after a directly following #pragma,
+	// attaching the pragma to '}' (host compile error). An empty statement keeps them apart.
+	(void)0;
 
 	// Single global critical section for the entire batch of B particles!
 	#pragma omp critical(AccMLO_global)
