@@ -130,11 +130,13 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 
 To verify that opt-in extensions do not hallucinate high-frequency resolution beyond the true signal limit, particles were phase-randomized beyond `6.0 A` and refined from scratch with Stock RELION 5.1.1 vs Neon opt-in extensions (`2x RTX 4090`):
 
-| Method (`> 6.0 A` Phase-Randomized Null Input) | Wall Time | Speedup | Peak VRAM | PostProcess Res (A) | Overfitting (A) | Sphericity | cFAR | tFAR |
+| Method (`> 6.0 A` Phase-Randomized Null Input) | Wall Time | Speedup | Peak VRAM | PostProcess Res (A) | Delta vs Stock (A) | Sphericity | cFAR | tFAR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Stock RELION 5.1.1 baseline | `1,672.8 s` | `1.00x` | `22.0 GiB` | **`6.03 A`** | `0.00 A` | `0.9359` | `0.6205` | `0.7595` |
 | Neon `--per_particle_scale` (Lagged-EM, prior `4.0`) | **`323.1 s`** | **`5.18x`** | **`9.7 GiB`** | **`6.03 A`** | **`0.00 A`** | `0.9370` | `0.6661` | `0.7815` |
 | Neon `--dynamic_automask` | **`307.3 s`** | **`5.44x`** | **`7.8 GiB`** | **`6.03 A`** | **`0.00 A`** | `0.9502` | `0.6265` | `0.7716` |
+
+*All three runs converged to `6.03 A` (`delta = 0.00 A` vs Stock), indicating no overfitting in this null-control test.*
 
 ### B. Focused Local Refinement of the 40S Small Subunit (`EMPIAR-10028`, `105,247` Particles, `360^3`)
 

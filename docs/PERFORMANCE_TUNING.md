@@ -33,7 +33,7 @@ RELION-5 Neon automatically adapts to GPU architecture, L2 cache size, free VRAM
 
 ## 4. Bayesian Polishing: CPU vs `--gpu` Guidance
 
-- **Default CPU engine (`RELION_POLISH_CPU_ENGINE=1`)** is fastest on modern many-core CPUs (24C/48T or 14C/28T): `15.4 s` (`14.61x` vs Stock at matched `--j 24`) on 24C Zen 4 and `28.8 s` (`14.63x` at `--j 24` HT / `34.3 s`, `12.25x` at matched `--j 14`) on 14C Skylake-X for 24 native `uint16` DEFLATE movies, with near-bit-exact parity (`0.999994` mean CC). Even on a 4C/8T CPU (`74.5 s` at `--j 8`, `7.20x` vs Stock), it beats 1-GPU polishing because compressed TIFF movie decoding remains CPU-bound.
+- **Default CPU engine (`RELION_POLISH_CPU_ENGINE=1`)** is fastest on modern many-core CPUs (24C/48T or 14C/28T): `15.4 s` (`14.61x` vs Stock at matched `--j 24`) on 24C Zen 4 and `28.8 s` (`14.63x` at `--j 24` HT / `34.3 s`, `12.25x` at matched `--j 14`) on 14C Skylake-X for 24 native `uint16` DEFLATE movies, with close numerical agreement (`0.999994` mean CC vs Stock). Even on a 4C/8T CPU (`74.5 s` at `--j 8`, `7.20x` vs Stock), it beats 1-GPU polishing because compressed TIFF movie decoding remains CPU-bound.
 - **Use `--sbs`** on 64 GiB RAM hosts to cap host RSS to `~4.6 GiB` while retaining strong speedups (`6.2x-11x`).
 - **Opt-in `--gpu` polishing** is primarily useful for **multi-GPU MPI** on low-core hosts (`-np 2 --gpu 0:1 --j 4` reached `69.3 s` on a 4C host, edging out 4C CPU) or when offloading CPU compute on shared/throttled workstations (e.g. `--j 8` limited sessions or narrow frame ranges).
 

@@ -555,7 +555,7 @@ def make_fig6(data):
     ax2.text(0.98, 0.03,
              f"_rlnRandomSubset mismatches: 0 / 105,247\n"
              f">6 A Phase-Rand Null: Stock {nc['stock_res_A']:.2f} A |\n"
-             f"  PPS {nc['pps_res_A']:.2f} A | DynMask {nc['dynmask_res_A']:.2f} A (0.00 A overfit)\n"
+             f"  PPS {nc['pps_res_A']:.2f} A | DynMask {nc['dynmask_res_A']:.2f} A (no overfit in test)\n"
              f"Half-2 Corruption Canary: 0.0000 | Edge Cases: 70/70",
              transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.6,
              bbox=dict(boxstyle="round,pad=0.32", facecolor="#E6F7F2", edgecolor=C_NEON))

@@ -147,7 +147,7 @@ Two system-level findings stand out across our controlled workstation comparison
 
 ![Thread Tuning and Gold-Standard Verification](benchmarks/fig6_tuning_and_gold_standard.png)
 
-*Figure 6: `-np / --j / --pool` scaling sweep across all three 2-GPU workstations (`4090`, `Blackwell`, `4000 Ada`) identifying `-np 3 --j 8 --pool 64..128` as the universal sweet spot (Panel A), and Gold-Standard integrity & parity verification including `0.00 A` overfitting on `> 6.0 A` phase-randomized null controls (Panel B).*
+*Figure 6: `-np / --j / --pool` scaling sweep across all three 2-GPU workstations (`4090`, `Blackwell`, `4000 Ada`) identifying `-np 3 --j 8 --pool 64..128` as the universal sweet spot (Panel A), and Gold-Standard integrity & parity verification including `> 6.0 A` phase-randomized null controls indicating no overfitting in this test (Panel B).*
 
 ### Gold-Standard Isolation & Parity Checklist
 
@@ -159,9 +159,9 @@ Two system-level findings stand out across our controlled workstation comparison
 | **Same-Half vs Opposite-Half Cross-FSC (`3.5 A`)** | EMPIAR-10028 80S | Same-half `0.9580` vs Opposite-half `0.2714` | Preserved independent half-sets |
 | **Flipped-Hand Negative Control** | EMPIAR-10028 80S | Z-flip CC = `0.2494` vs unflipped **`0.9975`** | Preserved exact handedness |
 | **High-Res Phase-Randomized Masked FSC** | EMPIAR-10028 80S (`shells 140-178`) | Mean = **`0.0007`** (unmasked noise `0.0026`) | Zero high-frequency overfitting |
-| **`> 6.0 A` Phase-Randomized Null Controls** | EMPIAR-10028 80S (`30k`) | Stock **`6.03 A`**, `--per_particle_scale` **`6.03 A`** (`5.18x`), `--dynamic_automask` **`6.03 A`** (`5.44x`) | **`0.00 A`** overfitting on opt-in extensions |
-| **Beta-Galactosidase D2 Map CC** | EMPIAR-10204 (`256^3`) | Masked CC = **`0.999998`** vs Stock | Near-bit-exact parity |
-| **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Visually & numerically identical |
+| **`> 6.0 A` Phase-Randomized Null Controls** | EMPIAR-10028 80S (`30k`) | Stock **`6.03 A`**, `--per_particle_scale` **`6.03 A`** (`5.18x`), `--dynamic_automask` **`6.03 A`** (`5.44x`) | Indicates no overfitting in this test (`delta = 0.00 A`) |
+| **Beta-Galactosidase D2 Map CC** | EMPIAR-10204 (`256^3`) | Masked CC = **`0.999998`** vs Stock | Close numerical parity |
+| **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Close visual and numerical agreement |
 | **Polishing Apply Mean Stack CC** | EMPIAR-10204 (`24` `.mrcs`) | Mean CC = **`0.999994`** vs Stock | Exact frame-trajectory parity |
 | **Cross-Workstation Edge-Case Matrix** | EMPIAR-10028 + EMPIAR-10204 | **`70 / 70` PASS** (`14 / 14` on all 5 workstations) | `0` OOMs, `0` locale/self-check failures |
 
