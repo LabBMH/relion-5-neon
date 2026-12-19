@@ -8,8 +8,8 @@ license: GPL-2.0-or-later
 repository-code: "https://github.com/LabBMH/relion-5-neon"
 identifiers:
   - type: doi
-    value: "10.5281/zenodo.25421025"
-    description: "Open public benchmark & Gold-Standard validation archive (EMPIAR-10028, EMPIAR-10204, EMPIAR-10180)"
+    value: "10.5281/zenodo.25421024"
+    description: "Open public benchmark & Gold-Standard validation archive (Concept DOI; always resolves to the latest version)"
 authors:
   - family-names: "Unseld"
     given-names: "Ole"

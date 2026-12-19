@@ -3,7 +3,7 @@
 All benchmarks in this document compare **RELION-5 Neon `v5.0.0`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, and all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell)**.
 
 - **Blush precision note**: Every Blush benchmark below runs at **stock-identical `FP32` precision** (`RELION_BLUSH_PRECISION` unset -> `precision="fp32"`, `use_amp=False`). Reduced precision (`bf16`/`fp16`) is strictly opt-in and OFF by default.
-- **Open validation archive**: All final output maps (`half1`/`half2`, `InitialModel K=3`, Multi-Body, Focused 40S, and `> 6.0 A` null controls), 2D class stacks, contact sheets, and raw sanitized CSV/JSON summaries are archived openly on **Zenodo**: [https://doi.org/10.5281/zenodo.25421025](https://doi.org/10.5281/zenodo.25421025).
+- **Open validation archive**: All final output maps (`half1`/`half2`, masks, `Class3D`, `InitialModel K=3`, Multi-Body, Focused 40S, and `> 6.0 A` null controls), 2D class stacks, contact sheets, and raw sanitized CSV/JSON summaries are archived openly on **Zenodo**: [https://doi.org/10.5281/zenodo.25421024](https://doi.org/10.5281/zenodo.25421024) *(Concept DOI; always resolves to the latest version)*.
 - **Bugs found & future bottlenecks**: See [`docs/ISSUES_AND_BOTTLENECKS.md`](ISSUES_AND_BOTTLENECKS.md) for every real bug caught and fixed during this campaign plus empirically measured bottlenecks targeted for `v5.1+`.
 - **Provenance & reproducibility**: All 8 figures below are generated deterministically from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py). Cross-architecture, Class3D/opt-in, large-box, Multi-Body, Beta-Gal, cold-cache I/O, and edge-case tables come from our 5-workstation validation campaign (`1,259 / 1,267` runs in `all_public_runs_sanitized.csv` on Zenodo); full-convergence 105k 80S `Refine3D` Std/Blush, 105k `Subtract`/`Reconstruct`, Beta-Gal `PostProcess`/`LocalRes`, and `Class2D`/`Polish` parameter sweeps come from the canonical `v5.0.0` Workstation A validation archive. All VRAM values are standardized to binary `GiB` (`MiB / 1024`).
 
@@ -48,7 +48,7 @@ Across all 5 workstations, **`1,259 / 1,267`** public benchmark jobs passed (`99
 | **`Extract --gpu`** | Full (4,760 pts) | EMPIAR-10204 | RTX 4090 | `9.33 s` | **`2.24 s`** | **`4.17x`** | `4.39x` Blackwell, `4.79x` 3080 Ti |
 | **`Class2D VDAM` (`K=100`)** | Full (200 it) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.8 -> 3.8 GiB`; `8.62x` 1-GPU |
 | **`Class2D EM` (`K=50`)** | 25 it (10k) | EMPIAR-10028 80S | 2x RTX 4090 | `359.1 s` | **`61.7 s`** | **`5.82x`** | `22.0 -> 1.6 GiB`; Stack CC `0.999999` |
-| **`InitialModel K=3`** | Full (200 it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`** | `9.93x` Blackwell, `8.25x` 4000 Ada |
+| **`InitialModel K=3`** | Full (200 it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`**\* | Branch-matched: `8.25x` Ada, `6.02x` 3080 Ti; Beta-Gal `16.3x` |
 | **`Refine3D` Std (stream)** | Full (31 it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `134.5 min` | **`13.9 min`** | **`9.68x`** | `22.0 -> 8.0 GiB`; `8.17x` iso-I/O preread |
 | **`Refine3D` + Blush (FP32)** | Full (35 it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
 | **`Class3D` Align + Blush** | Fixed (5 it, 20k) | EMPIAR-10028 80S | 2x RTX 4090 | `560.1 s` | **`67.6 s`** | **`8.28x`** | `22.0 -> 8.5 GiB`; `9.81x` at `K=8` |
@@ -77,12 +77,14 @@ Across all 5 workstations, **`1,259 / 1,267`** public benchmark jobs passed (`99
 
 | GPU Tier (Arch, VRAM, L2) | `80S it021` 1-GPU Neon (s) | `Class2D VDAM` 1-GPU Stock -> Neon | `InitialModel K=3` 1-GPU Stock -> Neon | `Class3D 360^3 Skip K=8 Blush` Speedup | `CtfRefine Full Aberr` GPU Speedup |
 |---|---:|---:|---:|---:|---:|
-| **RTX 4090** (`sm_89`, `24G`, `72M` L2) | **`55.0 s`** | `1,703 -> 197 s` (**`8.62x`**) | `3,561 -> 369 s` (**`9.65x`**) | **`11.80x`** | **`6.29x`** |
-| **RTX PRO 4000 Blackwell** (`sm_120`, `24G`, `48M` L2) | **`73.4 s`** | `1,685 -> 205 s` (**`8.24x`**) | `3,790 -> 382 s` (**`9.93x`**) | **`7.16x`** | **`6.34x`** |
+| **RTX 4090** (`sm_89`, `24G`, `72M` L2) | **`55.0 s`** | `1,703 -> 197 s` (**`8.62x`**) | `3,561 -> 369 s` (**`9.65x`**\*) | **`11.80x`** | **`6.29x`** |
+| **RTX PRO 4000 Blackwell** (`sm_120`, `24G`, `48M` L2) | **`73.4 s`** | `1,685 -> 205 s` (**`8.24x`**) | `3,790 -> 382 s` (**`9.93x`**\*) | **`7.16x`** | **`6.34x`** |
 | **RTX 4000 Ada** (`sm_89`, `20G`, `48M` L2) | **`91.0 s`** | `1,362 -> 206 s` (**`6.60x`**) | `3,669 -> 445 s` (**`8.25x`**) | **`5.17x`** | **`5.96x`** |
 | **RTX 3080 Ti** (`sm_86`, `12G`, `6M` L2) | **`113.4 s`** | `2,185 -> 366 s` (**`5.98x`**) | `5,328 -> 885 s` (**`6.02x`**) | **`13.27x`** | **`6.72x`** |
 | **RTX 2080 Ti** (`sm_75`, `11G`, `5.5M` L2) | **`192.7 s`** | `2,176 -> 369 s` (**`5.89x`**) | `5,400 -> 1,001 s` (**`5.40x`**) | **`7.63x`** | **`7.04x`** |
-| **Quadro RTX 5000** (`sm_75`, `16G`, `4M` L2, 4C/62G) | **`266.8 s`** | `2,307 -> 615 s` (**`3.75x`**) | `3,913 -> 1,162 s` (**`3.37x`**) | **`5.33x`** | **`5.19x`** |
+| **Quadro RTX 5000** (`sm_75`, `16G`, `4M` L2, 4C/62G) | **`266.8 s`** | `2,307 -> 615 s` (**`3.75x`**) | `3,913 -> 1,162 s` (**`3.37x`**\*) | **`5.33x`** | **`5.19x`** |
+
+> **\*Note on `80S InitialModel K=3` VDAM stochastic bifurcation**: Under identical CLI parameters (`--denovo_3dref --grad --K 3 --healpix_order 1 --random_seed 1`), 3D VDAM on this homogeneous 80S stack exhibits an inherent bimodal bifurcation after iteration ~85 in **both** Stock 5.1.1 and Neon: either all 3 classes stay cleanly low-pass filtered around `~17.9 A`, or a low-occupancy class triggers `updateCurrentResolution()` runaway to `~4.2 A` (filling `class002`/`class003` with high-frequency noise while `class001` retains the 80S structure; Stock vs Neon `class001` raw CC = `0.9691`, 20 A low-pass CC = `0.9850`). On 1-GPU RTX 4090 and Blackwell, Stock took the heavier `4.23 A` branch while Neon stayed on `17.87 A` (inflating raw wall-time ratio); on Quadro RTX 5000 the exact opposite occurred (Stock `17.87 A` vs Neon `4.39 A`, still `3.37x` faster). On strictly branch-matched 80S runs (`4.2-4.6 A` for both), Neon achieved **`8.25x`** (4000 Ada 1-GPU), **`7.58x`** (2x Ada), **`6.02x`** (3080 Ti), and **`5.40x`** (2080 Ti). On Beta-Gal `InitialModel K=3` (where both Stock and Neon converged cleanly to `18.74 A` on every workstation), Neon achieved **`16.3x`** (Blackwell), **`13.8x`** (4000 Ada), and **`9.1x`** (Quadro RTX 5000).
 
 ---
 

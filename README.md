@@ -23,18 +23,20 @@
 
 Validated on **EMPIAR-10028** (`80S` `360^3`/`448^3`/`512^3`), **EMPIAR-10204** (`Beta-Gal`), and **EMPIAR-10180** (`Spliceosome`) across **5 workstations, 10 GPUs, 6 GPU tiers, and 4 NVIDIA generations** (`1,259 / 1,267` runs PASS, `70 / 70` edge cases PASS, `0` Neon GPU OOMs, Blush at stock-identical `FP32`).
 
-- **Open Validation Archive (Zenodo)**: Final public maps, half-maps, 2D class stacks, contact sheets, all 8 figures, and sanitized CSV/JSON tables -> **[`10.5281/zenodo.25421025`](https://doi.org/10.5281/zenodo.25421025)**
+- **Open Validation Archive (Zenodo)**: Final public maps, half-maps, masks, 2D class stacks, contact sheets, all 8 figures, and sanitized CSV/JSON tables -> **[`10.5281/zenodo.25421024`](https://doi.org/10.5281/zenodo.25421024)** *(Concept DOI; always resolves to the latest version)*
 - **Full Report & 8 Unified Figures**: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 - **Real-World Bugs Fixed & Measured `v5.1+` Bottlenecks**: [`docs/ISSUES_AND_BOTTLENECKS.md`](docs/ISSUES_AND_BOTTLENECKS.md)
 
 | Core SPA Job (`2x RTX 4090 + 24C CPU`) | Public Dataset | Stock 5.1.1 | Neon | Speedup | Key Parity / Memory Note |
 |---|---|---:|---:|---:|---|
 | **`Class2D VDAM` (`K=100`, 200 it)** | EMPIAR-10028 80S (105k) | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.8 -> 3.8 GiB` VRAM |
-| **`InitialModel K=3` (1-GPU, 200 it)** | EMPIAR-10028 80S (105k) | `59.3 min` | **`6.1 min`** | **`9.65x`** | `9.93x` Blackwell, `8.25x` Ada |
+| **`InitialModel K=3` (1-GPU, 200 it)** | EMPIAR-10028 80S (105k) | `59.3 min` | **`6.1 min`** | **`9.65x`**\* | Branch-matched: `8.25x` Ada, `6.02x` 3080 Ti; Beta-Gal `16.3x` |
 | **`Refine3D` Std (full 31 it, `3.24 A`)** | EMPIAR-10028 80S (105k) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `22.0 -> 8.0 GiB`; `8.17x` iso-I/O |
 | **`Refine3D` + Blush (FP32, full 35 it)** | EMPIAR-10028 80S (105k) | `329.3 min` | **`22.5 min`** | **`14.64x`** | Host RAM `256 -> 84 GiB` (`3.1x` less) |
 | **`Refine3D` `512^3` + Blush (3 it, 30k)** | EMPIAR-10028 80S (`512^3`) | `17.8 min` | **`2.1 min`** | **`8.66x`** | Fits `20-24 GiB` (`0` OOMs), `-64%` RAM |
 | **`Polish Apply` CPU (matched `-j 24`)** | EMPIAR-10204 Beta-Gal | `225.6 s` | **`15.4 s`** | **`14.61x`** | Mean CC `0.999994` across 24 `.mrcs` |
+
+*\*Note on `80S InitialModel K=3`: Stochastic 3D VDAM (`--K 3 --healpix_order 1`) exhibits an inherent bimodal bifurcation after iteration ~85 in both Stock and Neon (`~17.9 A` clean 3-class branch vs `~4.2 A` high-frequency runaway in a low-occupancy class). On 1-GPU RTX 4090 and Blackwell, Stock took the heavier `4.23 A` branch while Neon stayed on the clean `17.87 A` branch (while on Quadro RTX 5000 the exact opposite occurred: Stock `17.87 A` vs Neon `4.39 A`, still `3.37x` faster). On strictly branch-matched 80S runs where both reached `4.2-4.6 A`, Neon achieved **`8.25x`** (4000 Ada 1-GPU), **`7.58x`** (2x Ada), **`6.02x`** (3080 Ti), and **`5.40x`** (2080 Ti); on Beta-Gal (both cleanly `18.74 A`), Neon achieved **`16.3x`** (Blackwell), **`13.8x`** (Ada), and **`9.1x`** (Quadro RTX 5000). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).*
 
 <details>
 <summary><b>Click to expand: Full 23-Stage Public SPA Benchmark Table (Preprocessing, 2D/3D, Polishing & GPU Utilities)</b></summary>
@@ -50,7 +52,7 @@ Validated on **EMPIAR-10028** (`80S` `360^3`/`448^3`/`512^3`), **EMPIAR-10204** 
 | **`Extract --gpu`** | Full (4,760 pts) | EMPIAR-10204 Beta-Gal | RTX 4090 | `9.33 s` | **`2.24 s`** | **`4.17x`** | `4.39x` Blackwell, `4.79x` 3080 Ti |
 | **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `22.8 -> 3.8 GiB`; `3.75x-8.62x` across 6 GPUs |
 | **`Class2D EM` (`K=50`)** | `25` it (10k) | EMPIAR-10028 80S | 2x RTX 4090 | `359.1 s` | **`61.7 s`** | **`5.82x`** | `22.0 -> 1.6 GiB`; Stack CC `0.999999` |
-| **`InitialModel K=3`** | Full (`200` it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`** | `9.93x` Blackwell, `8.25x` Ada, `6.02x` 3080 Ti |
+| **`InitialModel K=3`** | Full (`200` it, 1-GPU) | EMPIAR-10028 80S (105k) | RTX 4090 | `59.3 min` | **`6.1 min`** | **`9.65x`**\* | Branch-matched: `8.25x` Ada, `6.02x` 3080 Ti, `5.40x` 2080 Ti |
 | **`Refine3D` Std (stream)** | Full (`31` it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `22.0 -> 8.0 GiB`; `8.17x` iso-I/O preread |
 | **`Refine3D` + Blush (FP32)** | Full (`35` it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
 | **`Refine3D` `512^3` + Blush** | Fixed (`3` it, 30k) | EMPIAR-10028 80S (`512^3`) | 2x 4090 / BlkW / Ada | `17.8` / `17.1` / `20.5 m` | **`2.1`** / **`2.8`** / **`4.6 m`** | **`8.66x`** / **`6.11x`** / **`4.49x`** | Fits `20-24 GiB`, `0` OOMs, `-64%` Host RAM |
