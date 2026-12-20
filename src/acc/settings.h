@@ -4,6 +4,7 @@
 #include "src/macros.h"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>
@@ -65,35 +66,50 @@ inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 	if (dev_id >= 0)
 	{
 		static std::atomic<int> cached_base[64];
-		int cb = (dev_id < 64) ? cached_base[dev_id].load(std::memory_order_relaxed) : 0;
+		static std::atomic<int> cached_mem_mib[64];
+		int cb = (dev_id < 64) ? cached_base[dev_id].load(std::memory_order_acquire) : 0;
+		int mem_mib = (cb > 0 && dev_id < 64) ? cached_mem_mib[dev_id].load(std::memory_order_relaxed) : 0;
 		if (cb <= 0)
 		{
 			cudaDeviceProp prop;
 			if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess)
 			{
-				// Hardware-adaptive scorer cap across GPU tiers (e.g. 24-SM 8 GB RTX 4060 -> 4;
-				// 48-80 SM 12-20 GB -> 6-8; 108-170 SM 24-192 GB H100/4090/5090/B200 -> 8-12).
-				cb = std::max(4, std::min(12, prop.multiProcessorCount / 14));
-				if (prop.totalGlobalMem <= (10ULL << 30))
-					cb = std::min(cb, 4);
-				else if (prop.totalGlobalMem <= (14ULL << 30))
-					cb = std::min(cb, 6);
+				const size_t mib = prop.totalGlobalMem >> 20;
+				mem_mib = (mib > (size_t)INT_MAX) ? INT_MAX : (int)mib;
+				// Empirically validated across Turing, Ampere, Ada, and Blackwell:
+				// keeping 8 concurrent scorer threads/rank prevents GPU pipeline starvation
+				// across mid-tier and shared 11-24 GB cards; flagship >= 108 SM, >= 22 GiB
+				// GPUs (e.g. RTX 4090/5090, A100/H100/B200) scale up to 9-10; only small
+				// <= 9 GiB GPUs (e.g. 8 GB consumer cards) reduce to 6 (4 when shared).
+				if (mem_mib <= 9216)
+					cb = 6;
+				else if (prop.multiProcessorCount >= 108 && mem_mib >= 22528)
+					cb = std::max(8, std::min(10, prop.multiProcessorCount / 14));
+				else
+					cb = 8;
 				if (dev_id < 64)
-					cached_base[dev_id].store(cb, std::memory_order_relaxed);
+				{
+					cached_mem_mib[dev_id].store(mem_mib, std::memory_order_relaxed);
+					cached_base[dev_id].store(cb, std::memory_order_release);
+				}
 			}
 			else
 			{
 				cudaGetLastError();
 				cb = 8;
+				mem_mib = 16384;
 			}
 		}
 		base = cb;
+		if (ranks_on_gpu > 1 && mem_mib > 0 && mem_mib <= 9216)
+			base = 4;
+		else if (ranks_on_gpu >= 4 && mem_mib > 0 && mem_mib <= 16384)
+			base = std::min(base, 6);
 	}
 #else
 	(void)dev_id;
+	(void)ranks_on_gpu;
 #endif
-	if (ranks_on_gpu > 1)
-		base = std::max(2, base / ranks_on_gpu);
 	return base;
 }
 

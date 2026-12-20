@@ -1134,12 +1134,6 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 		{
 			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
 		}
-		else
-		{
-			const relion_cuda::DeviceProfile &dp = relion_cuda::getDeviceProfile(dev);
-			if (dp.major == 7 && dp.minor == 5)
-				cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
 		if (dev < 64) bps_cache[dev].store(bps, std::memory_order_relaxed);
@@ -1318,12 +1312,6 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 		if (env_carve >= 0)
 		{
 			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
-		}
-		else
-		{
-			const relion_cuda::DeviceProfile &dp = relion_cuda::getDeviceProfile(dev);
-			if (dp.major == 7 && dp.minor == 5)
-				cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
