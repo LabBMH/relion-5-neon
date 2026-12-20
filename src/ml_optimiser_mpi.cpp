@@ -1134,6 +1134,147 @@ void MlOptimiserMpi::initialiseWorkLoad()
 		}
 	}
 
+	// Opt-in --auto_scratch: collectively validate local scratch root & free space on every participating rank
+	if (do_auto_scratch && fn_scratch == "" && !do_preread_images)
+	{
+		if (do_reuse_scratch)
+		{
+			if (node->isLeader())
+				std::cout << " WARNING: --auto_scratch cannot be combined with --reuse_scratch; streaming directly." << std::endl;
+		}
+		else if (mydata.is_3D || mydata.is_tomo || mymodel.data_dim != 2)
+		{
+			if (node->isLeader())
+				std::cout << " WARNING: --auto_scratch is only supported for 2D single-particle stacks; streaming directly." << std::endl;
+		}
+		else
+		{
+			const uint64_t est_bytes = mydata.estimateScratchBytes();
+			const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
+			const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
+
+			std::vector<std::string> candidates;
+			if (node->isLeader())
+			{
+				if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
+					if (e[0] != '\0') candidates.emplace_back(e);
+				if (const char *e = std::getenv("TMPDIR"))
+					if (e[0] != '\0') candidates.emplace_back(e);
+				candidates.emplace_back("/tmp");
+			}
+			int n_cand = (int)candidates.size();
+			node->relion_MPI_Bcast(&n_cand, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+			std::string chosen_dir;
+			for (int c = 0; c < n_cand && est_bytes > 0; c++)
+			{
+				std::string root = node->isLeader() ? candidates[c] : std::string();
+				int rlen = (int)root.size();
+				node->relion_MPI_Bcast(&rlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				if (!node->isLeader())
+					root.resize((size_t)rlen);
+				if (rlen > 0)
+					node->relion_MPI_Bcast(&root[0], rlen, MPI_CHAR, 0, MPI_COMM_WORLD);
+				while (root.size() > 1 && root.back() == '/')
+					root.pop_back();
+
+				// Check path safety, write access, and >= need_bytes on every rank that will stage files
+				const bool rank_stages = do_parallel_disc_io ? !node->isLeader() : node->isLeader();
+				int local_ok = 1;
+				if (rank_stages)
+				{
+					local_ok = 0;
+					bool safe = !root.empty();
+					for (size_t i = 0; safe && i < root.size(); i++)
+					{
+						const unsigned char ch = static_cast<unsigned char>(root[i]);
+						if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+						      (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
+							safe = false;
+					}
+					if (safe && ::access(root.c_str(), W_OK | X_OK) == 0)
+					{
+						struct statvfs vfs;
+						if (::statvfs(root.c_str(), &vfs) == 0)
+						{
+							const uint64_t blk_sz = (vfs.f_frsize > 0) ? static_cast<uint64_t>(vfs.f_frsize) : static_cast<uint64_t>(vfs.f_bsize);
+							const uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * blk_sz;
+							if (free_bytes >= need_bytes)
+								local_ok = 1;
+						}
+					}
+				}
+				int all_ok = 0;
+				MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+				if (!all_ok)
+					continue;
+
+				std::string cand_dir;
+				if (node->isLeader())
+				{
+					cand_dir = root + "/relion_auto_" + std::to_string(static_cast<long long>(::getpid()))
+					         + "_" + std::to_string(static_cast<long long>(::getuid()));
+				}
+				int dlen = (int)cand_dir.size();
+				node->relion_MPI_Bcast(&dlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				if (!node->isLeader())
+					cand_dir.resize((size_t)dlen);
+				if (dlen > 0)
+					node->relion_MPI_Bcast(&cand_dir[0], dlen, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+				int mk_ok = 1;
+				bool created_here = false;
+				if (rank_stages)
+				{
+					if (::mkdir(cand_dir.c_str(), 0700) == 0)
+					{
+						created_here = true;
+					}
+					else if (errno == EEXIST)
+					{
+						struct stat st;
+						if (::lstat(cand_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid())
+							mk_ok = 0;
+					}
+					else
+					{
+						mk_ok = 0;
+					}
+				}
+				int all_mk_ok = 0;
+				MPI_Allreduce(&mk_ok, &all_mk_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+				if (!all_mk_ok)
+				{
+					if (created_here)
+						(void)::rmdir(cand_dir.c_str());
+					continue;
+				}
+				chosen_dir = cand_dir;
+				break;
+			}
+
+			if (!chosen_dir.empty())
+			{
+				fn_scratch = chosen_dir;
+				auto_scratch_parent_dir = chosen_dir;
+				// In !do_parallel_disc_io mode only leader stages & cleans up (prevents concurrent rm -rf race)
+				keep_scratch = (!do_parallel_disc_io && !node->isLeader());
+				if (node->isLeader())
+				{
+					std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"
+					          << (static_cast<double>(est_bytes) / (1024.0 * 1024.0 * 1024.0))
+					          << " GiB to " << chosen_dir << " (verified across all staging ranks)." << std::endl;
+				}
+			}
+			else if (node->isLeader() && est_bytes > 0)
+			{
+				std::cout << " WARNING: --auto_scratch found no writable local scratch root with >= "
+				          << (static_cast<double>(need_bytes) / (1024.0 * 1024.0 * 1024.0))
+				          << " GiB free across all staging ranks; streaming particles directly." << std::endl;
+			}
+		}
+	}
+
 	// Now copy particle stacks to scratch if needed
 	if (fn_scratch != "" && !do_preread_images)
 	{
@@ -1843,11 +1984,12 @@ void MlOptimiserMpi::expectation()
 	{
 		const long int nr_followers = node->size - 1;
 		const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
+		const long int depth2_factor = (MrcsFastReader::getIoNfsOptMode() > 0) ? 2L : 4L;
 		use_depth2_pipeline = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !mydata.is_tomo
 			&& halt_all_followers_except_this <= 0
 			&& std::getenv("RELION_NO_POOL_PREFETCH") == NULL
 			&& nr_followers > 0
-			&& my_nr_particles > 4L * (long int)nr_pool * nr_followers
+			&& my_nr_particles > depth2_factor * (long int)nr_pool * nr_followers
 			&& est_pool_bytes <= (1ULL << 30)) ? 1 : 0;
 	}
 	node->relion_MPI_Bcast(&use_depth2_pipeline, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -3746,7 +3888,8 @@ void MlOptimiserMpi::maximization()
 									do_blush,
 									blush_args,
 									mymodel.tau2_fudge_factor,
-									node->rank==1); // only first followers is verbose
+									node->rank==1,
+									do_blush ? std::string("") : formatExternalGpuSpec()); // only first followers is verbose
 						}
 						else
 						{
@@ -3902,7 +4045,9 @@ void MlOptimiserMpi::maximization()
 										(do_join_random_halves || do_always_join_random_halves),
 										do_blush,
 										blush_args,
-										mymodel.tau2_fudge_factor);
+										mymodel.tau2_fudge_factor,
+										0,
+										do_blush ? std::string("") : formatExternalGpuSpec());
 							}
 							else
 							{

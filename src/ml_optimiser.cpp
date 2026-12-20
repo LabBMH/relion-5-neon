@@ -32,6 +32,7 @@
 #endif
 
 #include <sys/time.h>
+#include <sys/statvfs.h>
 #include <stdio.h>
 #include "src/pool_prefetch.h"
 #include <time.h>
@@ -1047,6 +1048,7 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     do_shifts_onthefly = parser.checkOption("--onthefly_shifts", "Calculate shifted images on-the-fly, do not store precalculated ones in memory");
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
+    do_auto_scratch = parser.checkOption("--auto_scratch", "Opt-in: automatically stage particle stacks to local NVMe scratch ($RELION_AUTO_SCRATCH_ROOT / $TMPDIR / /tmp) when free space exceeds 2x stack size.");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
     do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data. This works only when ALL particles have already been cached.");
     keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
@@ -1632,6 +1634,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     do_parallel_disc_io = !parser.checkOption("--no_parallel_disc_io", "Do NOT let parallel (MPI) processes access the disc simultaneously (use this option with NFS)");
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
+    do_auto_scratch = parser.checkOption("--auto_scratch", "Opt-in: automatically stage particle stacks to local NVMe scratch ($RELION_AUTO_SCRATCH_ROOT / $TMPDIR / /tmp) when free space exceeds 2x stack size.");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
     do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data.");
     keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
@@ -2151,7 +2154,12 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
     bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
     if (do_prevent_preread) do_preread = false;
     bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
-    int preread_threads = is_mpi_run ? 1 : 4;
+    int preread_threads = is_mpi_run ? ((MrcsFastReader::getIoNfsOptMode() > 0) ? 2 : 1) : 4;
+    if (const char *pe = std::getenv("RELION_PREREAD_THREADS"))
+    {
+        int v = std::atoi(pe);
+        if (v >= 1 && v <= 16) preread_threads = v;
+    }
 
     remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, false, false,
                 do_preread, is_helical_segment, offset_range_x > 0., 0, preread_threads);
@@ -3021,7 +3029,12 @@ void MlOptimiser::initialiseGeneral(int rank)
         bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
         bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
         int myverb = (rank==0) ? 1 : 0;
-        int preread_threads = is_mpi_run ? 1 : 4;
+        int preread_threads = is_mpi_run ? ((MrcsFastReader::getIoNfsOptMode() > 0) ? 2 : 1) : 4;
+        if (const char *pe = std::getenv("RELION_PREREAD_THREADS"))
+        {
+            int v = std::atoi(pe);
+            if (v >= 1 && v <= 16) preread_threads = v;
+        }
         remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, true, false,
                     do_preread, is_helical_segment, offset_range_x > 0., myverb, preread_threads); // true means ignore original particle name
 
@@ -3798,6 +3811,8 @@ void MlOptimiser::initialiseWorkLoad()
 
     divide_equally(mydata.numberOfParticles(), 1, 0, my_first_particle_id, my_last_particle_id);
 
+    resolveAutoScratchDirectory(1);
+
     // Now copy particle stacks to scratch if needed
     if (fn_scratch != "" && !do_preread_images)
     {
@@ -3815,6 +3830,112 @@ void MlOptimiser::initialiseWorkLoad()
         }
     }
 
+}
+
+std::string MlOptimiser::formatExternalGpuSpec() const
+{
+    if (!do_gpu || gpuDevices.empty())
+        return "";
+    std::string spec;
+    for (size_t i = 0; i < gpuDevices.size(); i++)
+    {
+        if (gpuDevices[i] < 0)
+            continue;
+        if (!spec.empty())
+            spec += ":";
+        spec += std::to_string(gpuDevices[i]);
+    }
+    return spec;
+}
+
+static bool isSafeScratchPath(const std::string &p)
+{
+    if (p.empty())
+        return false;
+    for (size_t i = 0; i < p.size(); i++)
+    {
+        const unsigned char ch = static_cast<unsigned char>(p[i]);
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
+            return false;
+    }
+    return true;
+}
+
+void MlOptimiser::resolveAutoScratchDirectory(int verb)
+{
+    if (!do_auto_scratch || fn_scratch != "" || do_preread_images)
+        return;
+    if (do_reuse_scratch)
+    {
+        if (verb > 0)
+            std::cout << " WARNING: --auto_scratch cannot be combined with --reuse_scratch; streaming directly." << std::endl;
+        return;
+    }
+    if (mydata.is_3D || mydata.is_tomo || mymodel.data_dim != 2)
+    {
+        if (verb > 0)
+            std::cout << " WARNING: --auto_scratch is only supported for 2D single-particle stacks; streaming directly." << std::endl;
+        return;
+    }
+
+    const uint64_t est_bytes = mydata.estimateScratchBytes();
+    if (est_bytes == 0)
+        return;
+
+    const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
+    const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
+
+    std::vector<std::string> candidates;
+    if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
+        if (e[0] != '\0') candidates.emplace_back(e);
+    if (const char *e = std::getenv("TMPDIR"))
+        if (e[0] != '\0') candidates.emplace_back(e);
+    candidates.emplace_back("/tmp");
+
+    for (size_t c = 0; c < candidates.size(); c++)
+    {
+        std::string root = candidates[c];
+        while (root.size() > 1 && root.back() == '/')
+            root.pop_back();
+        if (!isSafeScratchPath(root))
+            continue;
+        if (::access(root.c_str(), W_OK | X_OK) != 0)
+            continue;
+        struct statvfs vfs;
+        if (::statvfs(root.c_str(), &vfs) != 0)
+            continue;
+        const uint64_t blk_sz = (vfs.f_frsize > 0) ? static_cast<uint64_t>(vfs.f_frsize) : static_cast<uint64_t>(vfs.f_bsize);
+        const uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * blk_sz;
+        if (free_bytes < need_bytes)
+            continue;
+        std::string tmpl = root + "/relion_auto_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char *created = ::mkdtemp(buf.data());
+        if (created == nullptr)
+            continue;
+        std::string dir(created);
+        fn_scratch = dir;
+        auto_scratch_parent_dir = dir;
+        keep_scratch = false;
+        if (verb > 0)
+        {
+            std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"
+                      << (static_cast<double>(est_bytes) / (1024.0 * 1024.0 * 1024.0))
+                      << " GiB to " << dir << " ("
+                      << (static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0))
+                      << " GiB free)." << std::endl;
+        }
+        return;
+    }
+
+    if (verb > 0)
+    {
+        std::cout << " WARNING: --auto_scratch found no writable local scratch root with >= "
+                  << (static_cast<double>(need_bytes) / (1024.0 * 1024.0 * 1024.0))
+                  << " GiB free; streaming particles directly." << std::endl;
+    }
 }
 
 void MlOptimiser::initialiseSigma2Noise()
@@ -4872,7 +4993,16 @@ void MlOptimiser::iterateWrapUp()
 
     // Delete volatile space on scratch
     if (!keep_scratch)
+    {
         mydata.deleteDataOnScratch();
+        if (!auto_scratch_parent_dir.empty())
+            (void)::rmdir(auto_scratch_parent_dir.c_str());
+    }
+    else if (!auto_scratch_parent_dir.empty())
+    {
+        // Safe best-effort cleanup for multi-node leader whose parent dir remained empty
+        (void)::rmdir(auto_scratch_parent_dir.c_str());
+    }
 
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 #ifdef RELION_SINGLE_PRECISION
@@ -5630,9 +5760,20 @@ void MlOptimiser::expectation()
 
     auto resolvePoolFnsFromIdx = [&](const std::vector<long int> &idx_vec, long int first_p, long int last_p) -> std::vector<FileName>
     {
-        std::vector<FileName> fns;
-        fns.reserve((size_t)(last_p - first_p + 1));
+        const size_t cnt = (size_t)(last_p - first_p + 1);
         const bool lazy = mydata.isLazyScratchEnabled();
+        if (lazy && MrcsFastReader::getIoNfsOptMode() > 0)
+        {
+            std::vector<long int> pids;
+            pids.reserve(cnt);
+            for (long int ps = first_p; ps <= last_p; ps++)
+                pids.push_back(idx_vec[ps]);
+            std::vector<FileName> fns;
+            mydata.ensureParticlesCachedOnScratchBatch(pids, fns);
+            return fns;
+        }
+        std::vector<FileName> fns;
+        fns.reserve(cnt);
         for (long int ps = first_p; ps <= last_p; ps++)
         {
             const long int pid = idx_vec[ps];
@@ -8376,7 +8517,8 @@ void MlOptimiser::maximization()
                             do_blush,
                             blush_args,
                             mymodel.tau2_fudge_factor,
-                            1
+                            1,
+                            do_blush ? std::string("") : formatExternalGpuSpec()
                             ); // verbose
                 }
                 else
