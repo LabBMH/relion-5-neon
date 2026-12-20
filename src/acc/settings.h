@@ -131,6 +131,25 @@ inline int getReconSlabGpuMode()
 	return mode;
 }
 
+// Runtime toggle for v5.1 double-buffered 2-stream Z-pencil + pinned host-staged slab overlap
+// (RELION_RECON_SLAB_2STREAM):
+//   0 = legacy single-stream unpinned slab path (v5.0.3 behavior)
+//   1 = double-buffered 2-stream Z-pencil, coalesced tiled Z-transpose, pinned double-buffered host staging & fused update/prepare [default]
+//   2 = live self-check comparing 2-stream slab output against legacy 1-stream slab path on real runs
+inline int getReconSlab2StreamMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_RECON_SLAB_2STREAM");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
 // Runtime toggle for Wave 4A CtfRefine regularization & GPU L-BFGS acceleration
 // (RELION_CTF_REG_FAST):
 //   0 = off (legacy CPU diagnostics/basin-escape and fp64_ratio <= 4 GPU L-BFGS gate)

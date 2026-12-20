@@ -725,6 +725,7 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 						"RELION_BLUSH_NO_DAEMON",
 						"RELION_BLUSH_KEEP_FILES",
 						"RELION_BLUSH_PRECISION",
+						"RELION_BLUSH_AUTO_BENCH",
 						"RELION_BLUSH_BATCH_SIZE",
 						"RELION_BLUSH_COMPILE",
 						"RELION_BLUSH_MPI_PARALLEL",

@@ -76,7 +76,8 @@ class _ModelCache:
         self._dev_models = {}
 
     def get_model(self, model_name, device_str, precision, do_compile, log_warn=None, precision_lock=None):
-        dev_key = (model_name, device_str, precision, bool(do_compile))
+        req_prec = (precision or "fp32").strip().lower()
+        dev_key = (model_name, device_str, req_prec, bool(do_compile))
         with self._lock:
             m = self._dev_models.get(dev_key)
             if m is not None:
@@ -107,20 +108,25 @@ class _ModelCache:
                 prepared = prepare_model_for_inference(
                     cloned,
                     device=torch.device(device_str),
-                    precision=precision,
+                    precision=req_prec,
                     do_compile=do_compile,
                     logger_fn=log_warn,
+                    model_name=model_name,
                 )
         else:
             prepared = prepare_model_for_inference(
                 cloned,
                 device=torch.device(device_str),
-                precision=precision,
+                precision=req_prec,
                 do_compile=do_compile,
                 logger_fn=log_warn,
+                model_name=model_name,
             )
+        eff_prec = getattr(prepared, "_blush_eff_precision", req_prec)
+        eff_key = (model_name, device_str, eff_prec, bool(do_compile))
         with self._lock:
             self._dev_models[dev_key] = prepared
+            self._dev_models[eff_key] = prepared
         return prepared
 
 
@@ -182,53 +188,35 @@ class BlushDaemonServer:
         self._precision_lock = threading.Lock()
         self._active_cudnn_mode = None
 
-    @staticmethod
-    def _resolve_precision(precision, device_str):
-        p = (precision or "fp32").strip().lower()
-        if p == "auto":
-            if device_str.startswith("cuda") and torch.cuda.is_available():
-                try:
-                    dev = torch.device(device_str)
-                    major, _ = torch.cuda.get_device_capability(dev)
-                    if major >= 8:
-                        with torch.cuda.device(dev):
-                            try:
-                                supported = torch.cuda.is_bf16_supported(including_emulation=False)
-                            except TypeError:
-                                supported = torch.cuda.is_bf16_supported()
-                            if supported:
-                                return "bf16"
-                except Exception:
-                    return "fp32"
-            return "fp32"
-        return p
-
-    def _ensure_torch_precision(self, eff_precision):
+    def _ensure_torch_precision(self, req_precision):
         # Global cuDNN state in configure_torch_precision() only differs for fp32_strict vs default
-        cudnn_mode = "fp32_strict" if eff_precision == "fp32_strict" else "default"
-        if self._active_cudnn_mode == cudnn_mode:
-            return
+        p = (req_precision or "fp32").strip().lower()
+        cudnn_mode = "fp32_strict" if p == "fp32_strict" else "default"
         with self._precision_lock:
             if self._active_cudnn_mode != cudnn_mode:
-                configure_torch_precision(eff_precision)
+                configure_torch_precision(p)
                 self._active_cudnn_mode = cudnn_mode
 
+    def _sync_cudnn_mode_after_prepare(self, eff_precision):
+        p = (eff_precision or "fp32").strip().lower()
+        cudnn_mode = "fp32_strict" if p == "fp32_strict" else "default"
+        with self._precision_lock:
+            self._active_cudnn_mode = cudnn_mode
+
     def _preload_default_models(self):
-        """Warm-load the default model on all assigned devices so first iteration has zero load latency."""
+        """Warm-load and auto-microbenchmark the default model on all assigned devices so iteration 1 has zero latency."""
         if self.devices:
-            init_prec = self._resolve_precision(self.default_args.precision, self.devices[0])
-            self._ensure_torch_precision(init_prec)
+            self._ensure_torch_precision(self.default_args.precision)
         for dev_str in self.devices:
             if self.stop_event.is_set():
                 return
             try:
-                eff_prec = self._resolve_precision(self.default_args.precision, dev_str)
                 if dev_str.startswith("cuda"):
                     with torch.cuda.device(torch.device(dev_str)):
                         self.model_cache.get_model(
                             model_name=self.default_args.model_name,
                             device_str=dev_str,
-                            precision=eff_prec,
+                            precision=self.default_args.precision,
                             do_compile=self.default_args.compile,
                             precision_lock=self._precision_lock,
                         )
@@ -237,7 +225,7 @@ class BlushDaemonServer:
                     self.model_cache.get_model(
                         model_name=self.default_args.model_name,
                         device_str=dev_str,
-                        precision=eff_prec,
+                        precision=self.default_args.precision,
                         do_compile=self.default_args.compile,
                         precision_lock=self._precision_lock,
                     )
@@ -288,18 +276,20 @@ class BlushDaemonServer:
             backtrace=True,
         )
         try:
-            eff_precision = self._resolve_precision(req_args.precision, device_str)
-            logger.info(f"ARGUMENTS (daemon on {device_str}, eff_precision={eff_precision}): {req_args}")
             t0 = time.time()
-            self._ensure_torch_precision(eff_precision)
+            self._ensure_torch_precision(req_args.precision)
             model = self.model_cache.get_model(
                 model_name=req_args.model_name,
                 device_str=device_str,
-                precision=eff_precision,
+                precision=req_args.precision,
                 do_compile=req_args.compile,
-                log_warn=logger.warning,
+                log_warn=logger.info,
                 precision_lock=self._precision_lock,
             )
+            eff_precision = getattr(model, "_blush_eff_precision", (req_args.precision or "fp32").strip().lower())
+            self._sync_cudnn_mode_after_prepare(eff_precision)
+            self._ensure_torch_precision(eff_precision)
+            logger.info(f"ARGUMENTS (daemon on {device_str}, eff_precision={eff_precision}): {req_args}")
             logger.info(f"Loading model time {round(time.time() - t0, 2)} s")
             logger.info(f"Selected device: {device_str}")
 
