@@ -73,6 +73,63 @@ inline int getReconSlabGpuMode()
 	return mode;
 }
 
+// Runtime toggle for Wave 4A CtfRefine regularization & GPU L-BFGS acceleration
+// (RELION_CTF_REG_FAST):
+//   0 = off (legacy CPU diagnostics/basin-escape and fp64_ratio <= 4 GPU L-BFGS gate)
+//   1 = on  (default: zero-redundancy Stage 3A, fused GPU diagnostics/1D-cost & L-BFGS)
+//   2 = live self-check against stock CPU path (aborts on mismatch)
+inline int getCtfRegFastMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_CTF_REG_FAST");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+// Runtime toggle for Wave 4B Bayesian Polishing GPU async TIFF/ring H2D pipeline
+// (RELION_POLISH_GPU_ASYNC):
+//   0 = off (legacy synchronous patch upload/sync per batch)
+//   1 = on  (default: hoisted buffers, persistent strip-parallel TIFF, 2-slot pinned ring + events)
+//   2 = live self-check against synchronous FP64 path
+inline int getPolishGpuAsyncMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_POLISH_GPU_ASYNC");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+// Strictly opt-in FP32 precision mode for Bayesian Polishing GPU FFT/correlation
+// (RELION_POLISH_GPU_FP32):
+//   0 = off (default: exact IEEE-754 FP64 math matching Stock RELION 5.1.1)
+//   1 = on  (opt-in FP32 cuFFT/correlation acceleration on consumer GPUs)
+//   2 = live self-check comparing FP32 vs exact FP64 per micrograph
+inline int getPolishGpuFp32Mode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_POLISH_GPU_FP32");
+		if (env == nullptr || env[0] == '\0')
+			return 0;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
 #ifdef ACC_DOUBLE_PRECISION
 	#define XFLOAT double
 	#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED)

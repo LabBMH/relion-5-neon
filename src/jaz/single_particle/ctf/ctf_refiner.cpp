@@ -580,6 +580,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = act.two_xuyu.empty() ? nullptr : act.two_xuyu.data();
 						oh.active_u4 = act.u4.empty() ? nullptr : act.u4.data();
 						oh.active_gamma_off = (act.has_even_zernike && !act.gamma_off.empty()) ? act.gamma_off.data() : nullptr;
+						oh.active_f_freq = act.f_freq.empty() ? nullptr : act.f_freq.data();
 					}
 					else
 					{
@@ -591,6 +592,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = nullptr;
 						oh.active_u4 = nullptr;
 						oh.active_gamma_off = nullptr;
+						oh.active_f_freq = nullptr;
 					}
 				}
 
