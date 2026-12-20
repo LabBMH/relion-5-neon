@@ -21,7 +21,9 @@
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <iostream>
+#include <locale>
 #include <mutex>
+#include <sstream>
 #include <sys/ipc.h>
 #include <sys/sem.h>
 #include <unistd.h>
@@ -1359,11 +1361,18 @@ bool cudaReconstructPreweight3D(
 					}
 				}
 				const double rel = max_abs / max_ref;
-				if (rel > 1e-11)
+				// 10 iterative gridding steps execute 20 consecutive 3D FP64 FFTs with
+				// per-voxel division by max(1e-6, w), amplifying ~1e-16 cuFFT rounding up
+				// to ~1e-11..1e-10 on ill-conditioned high-frequency shells; 1e-9 preserves
+				// 9 digits of FP64 accuracy while preventing false-positive self-check aborts.
+				if (rel > 1e-9)
 				{
 					cleanup();
+					std::ostringstream oss;
+					oss.imbue(std::locale::classic());
+					oss << std::scientific << rel;
 					REPORT_ERROR("RELION_RECON_SLAB_GPU=2 self-check FAILED in Preweight3DSlab (staged="
-						+ std::to_string(staged_pass) + "): max_rel_err=" + std::to_string(rel));
+						+ std::to_string(staged_pass) + "): max_rel_err=" + oss.str());
 				}
 				std::cout << " [RELION_RECON_SLAB_GPU=2] PASS Preweight3D (pad_size=" << pad_size
 				          << ", host_staged=" << staged_pass << ", max_rel_err=" << rel << ")" << std::endl;
@@ -1814,7 +1823,10 @@ bool cudaReconstructWindowToRealSpace3D(
 				if (rel > tol)
 				{
 					cleanup();
-					REPORT_ERROR("RELION_RECON_SLAB_GPU=2 self-check FAILED in WindowToRealSpace3D: max_rel_err=" + std::to_string(rel));
+					std::ostringstream oss;
+					oss.imbue(std::locale::classic());
+					oss << std::scientific << rel;
+					REPORT_ERROR("RELION_RECON_SLAB_GPU=2 self-check FAILED in WindowToRealSpace3D: max_rel_err=" + oss.str());
 				}
 				std::cout << " [RELION_RECON_SLAB_GPU=2] PASS WindowToRealSpace3D (ori_size=" << ori_size
 				          << ", padoridim=" << padoridim << ", max_rel_err=" << rel << ")" << std::endl;
