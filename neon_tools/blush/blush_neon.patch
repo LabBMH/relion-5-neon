@@ -467,9 +467,9 @@ index aeb3ed4..9766fb1 100644
 +    parser.add_argument(
 +        '--precision',
 +        type=str,
-+        choices=["fp32", "fp32_strict", "fp16", "bf16"],
++        choices=["fp32", "fp32_strict", "fp16", "bf16", "auto"],
 +        default=default_prec,
-+        help="Denoiser inference precision (default: fp32; fp32_strict disables TF32; fp16/bf16 opt-in AMP).",
++        help="Denoiser inference precision (default: fp32; fp32_strict disables TF32; fp16/bf16/auto opt-in AMP).",
 +    )
 +    parser.add_argument(
 +        '--compile',
@@ -526,7 +526,7 @@ index aeb3ed4..9766fb1 100644
          device_str = None
          if torch.cuda.is_available():
              device_count = torch.cuda.device_count()
-@@ -329,28 +484,28 @@ def main():
+@@ -329,28 +484,29 @@ def main():
      device = device_lock.get_device()
      logger.info(f"Selected device: {device}")
      device = torch.device(device)
@@ -545,10 +545,11 @@ index aeb3ed4..9766fb1 100644
 -        )
 -    elif data['mode'] == "refine" or data['mode'] == "refine_final":
 -        refine3d(
++    eff_precision = resolve_blush_precision(args.precision, device)
 +    model = prepare_model_for_inference(
 +        model,
 +        device=device,
-+        precision=args.precision,
++        precision=eff_precision,
 +        do_compile=args.compile,
 +        logger_fn=logger.warning if do_log else None,
 +    )
@@ -565,7 +566,7 @@ index aeb3ed4..9766fb1 100644
 -    else:
 -        raise NotImplementedError(f"Mode not supported: {data['mode']}")
 +            skip_spectral_trailing=args.skip_spectral_trailing,
-+            precision=args.precision,
++            precision=eff_precision,
 +        )
  
      print("success")
@@ -685,7 +686,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def get_std_layer(grid):
-@@ -92,64 +131,184 @@ def get_std_layer(grid):
+@@ -92,64 +131,203 @@ def get_std_layer(grid):
  
  def make_weight_box(size, margin=3):
      margin = margin - 1 if margin > 0 else 1
@@ -751,6 +752,24 @@ index 3e6224e..e8d73c6 100755
      return scale
  
  
++def resolve_blush_precision(precision, device):
++    """Resolve opt-in 'auto' precision per device (BF16 on SM80+ when supported, else FP32)."""
++    p = (precision or "fp32").strip().lower()
++    if p == "auto":
++        dev = torch.device(device)
++        if dev.type == "cuda" and torch.cuda.is_available():
++            try:
++                major, _ = torch.cuda.get_device_capability(dev)
++                if major >= 8:
++                    with torch.cuda.device(dev):
++                        if torch.cuda.is_bf16_supported():
++                            return "bf16"
++            except Exception:
++                return "fp32"
++        return "fp32"
++    return p
++
++
 +def configure_torch_precision(precision="fp32"):
 +    """Configure TF32 / cuDNN settings without altering default upstream FP32 semantics."""
 +    if torch.cuda.is_available():
@@ -763,8 +782,9 @@ index 3e6224e..e8d73c6 100755
 +
 +def prepare_model_for_inference(model, device, precision="fp32", do_compile=False, logger_fn=None):
 +    """Move model to device and apply safe precision / compile wrappers for the installed PyTorch/cuDNN."""
-+    configure_torch_precision(precision)
 +    device = torch.device(device)
++    precision = resolve_blush_precision(precision, device)
++    configure_torch_precision(precision)
 +    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
 +        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
 +    model = model.to(device)
@@ -898,7 +918,7 @@ index 3e6224e..e8d73c6 100755
      if np.any(original_shape <= block_size):
          shape_ = np.clip(original_shape, block_size + strides, None)
  
-@@ -162,25 +321,32 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+@@ -162,25 +340,32 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
              so[2] - si[2]
          ])
  
@@ -942,7 +962,7 @@ index 3e6224e..e8d73c6 100755
  
      in_std = get_std_layer(volume)
  
-@@ -188,66 +354,106 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+@@ -188,66 +373,107 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
      std = torch.std(volume)
      volume = (volume - mean) / (std + 1e-8)
  
@@ -993,6 +1013,7 @@ index 3e6224e..e8d73c6 100755
 +    # Pre-filter all valid blocks on GPU (1 sync total; also fixes upstream tail-batch drop bug!)
 +    valid_coords = _select_valid_block_coords(input_mask, B, block_size, strides, threshold=0.3)
 +
++    precision = resolve_blush_precision(precision, device)
 +    use_amp = (device.type == "cuda") and (precision in ("fp16", "bf16"))
 +    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
 +        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
@@ -1102,7 +1123,7 @@ index 3e6224e..e8d73c6 100755
  
      return infer_grid, mask_grid
  
-@@ -274,8 +480,8 @@ def res_from_fsc(fsc, res=None, threshold=0.5):
+@@ -274,8 +500,8 @@ def res_from_fsc(fsc, res=None, threshold=0.5):
      i = np.argmax(fsc < threshold)
      if i > 0:
          if res is None:
@@ -1113,7 +1134,7 @@ index 3e6224e..e8d73c6 100755
      else:
          if res is None:
              return len(fsc) - 1
-@@ -295,10 +501,10 @@ def spectra_to_grid_torch(spectra, indices):
+@@ -295,10 +521,10 @@ def spectra_to_grid_torch(spectra, indices):
  
  def grid_spectral_sum_torch(grid, indices):
      if len(grid.shape) == len(indices.shape) and np.all(grid.shape == indices.shape):  # Has no batch dimension
@@ -1126,7 +1147,7 @@ index 3e6224e..e8d73c6 100755
          indices = indices.long().unsqueeze(0).expand([grid.shape[0]] + list(indices.shape))
          spectrum.scatter_add_(1, indices.flatten(1), grid.flatten(1))
      else:
-@@ -307,10 +513,14 @@ def grid_spectral_sum_torch(grid, indices):
+@@ -307,10 +533,14 @@ def grid_spectral_sum_torch(grid, indices):
  
  
  def grid_spectral_average_torch(grid, indices):
@@ -1145,7 +1166,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def rescaled_boxsize_from_voxelsize(box_size, input_voxel_size, target_voxel_size):
-@@ -338,18 +548,31 @@ def normalize_voxel_size_fourier(grid, in_voxel_sz, target_voxel_size=1., smooth
+@@ -338,18 +568,31 @@ def normalize_voxel_size_fourier(grid, in_voxel_sz, target_voxel_size=1., smooth
      return density, out_voxel_sz
  
  
@@ -1182,7 +1203,7 @@ index 3e6224e..e8d73c6 100755
  
      res = spectral_radius / (size / 2. + 1.)
      scale_spectrum = torch.zeros_like(res)
-@@ -357,16 +580,15 @@ def get_lowpass_filter(
+@@ -357,16 +600,15 @@ def get_lowpass_filter(
      if ires_filter is not None:
          filter_edge_halfwidth = filter_edge_width // 2
  
@@ -1204,7 +1225,7 @@ index 3e6224e..e8d73c6 100755
              )
      else:
          scale_spectrum += 1.
-@@ -381,21 +603,21 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -381,21 +623,21 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      if out_sz % 2 != 0:
          raise Exception("Bad output size")
      if box.shape[0] != box.shape[1] or \
@@ -1232,7 +1253,7 @@ index 3e6224e..e8d73c6 100755
      elif so[0] > si[0]:
          obox[
              so[0] - si[0]: so[0] + si[0],
-@@ -410,7 +632,7 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -410,7 +652,7 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      if smooth_lowpass_width > 0:
          filter_grid = get_lowpass_filter(
              size=obox.shape[0],
@@ -1241,7 +1262,7 @@ index 3e6224e..e8d73c6 100755
              filter_edge_width=smooth_lowpass_width
          ).numpy()
          obox *= filter_grid
-@@ -418,9 +640,46 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -418,9 +660,46 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      return obox
  
  
@@ -1288,7 +1309,7 @@ index 3e6224e..e8d73c6 100755
      (z, y, x) = grid.shape
      o = mrc.new(filename, overwrite=True)
      o.header['cella'].x = x * voxel_size
-@@ -429,37 +688,37 @@ def save_mrc(grid, filename, voxel_size=1, origin=0.):
+@@ -429,37 +708,37 @@ def save_mrc(grid, filename, voxel_size=1, origin=0.):
      o.header['origin'].x = origin[0]
      o.header['origin'].y = origin[1]
      o.header['origin'].z = origin[2]
@@ -1350,7 +1371,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def load_star(filename):
-@@ -472,56 +731,58 @@ def load_star(filename):
+@@ -472,56 +751,58 @@ def load_star(filename):
      DATA = 2  # Parsing data
      mode = BASE
  
@@ -1450,7 +1471,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def load_input_data(star_file_path):
-@@ -537,46 +798,41 @@ def load_input_data(star_file_path):
+@@ -537,46 +818,41 @@ def load_input_data(star_file_path):
          if body_id:
              d["volume_id"] = max(int(body_id.group(1)), 0)
  
@@ -1519,7 +1540,7 @@ index 3e6224e..e8d73c6 100755
  
      if "half1" in star_file_path:
          d["doing_half_maps"] = True
-@@ -601,22 +857,85 @@ def load_input_data(star_file_path):
+@@ -601,22 +877,85 @@ def load_input_data(star_file_path):
      return d
  
  
@@ -1612,7 +1633,7 @@ index 3e6224e..e8d73c6 100755
      return grid / correction
  
  
-@@ -628,6 +947,14 @@ def fft(grid):
+@@ -628,6 +967,14 @@ def fft(grid):
      return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
  
  
@@ -1627,7 +1648,7 @@ index 3e6224e..e8d73c6 100755
  def pad_ifft(grid_ft, data=None):
      grid = ifft(grid_ft)
  
-@@ -646,33 +973,164 @@ def pad_ifft(grid_ft, data=None):
+@@ -646,33 +993,164 @@ def pad_ifft(grid_ft, data=None):
      return grid
  
  
@@ -1810,7 +1831,7 @@ index 3e6224e..e8d73c6 100755
  def get_crossover_grid(crossover_index, data, filter_edge_width=3):
      size = data["original_size"]
  
-@@ -681,16 +1139,34 @@ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
+@@ -681,16 +1159,34 @@ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
  
      filter_edge_halfwidth = filter_edge_width // 2
  
@@ -1850,7 +1871,7 @@ index 3e6224e..e8d73c6 100755
          )
      return scale_spectrum
  
-@@ -700,7 +1176,7 @@ def make_gaussian_kernel(sigma):
+@@ -700,7 +1196,7 @@ def make_gaussian_kernel(sigma):
      if ks % 2 == 0:
          ks += 1
      ts = torch.linspace(-ks // 2, ks // 2 + 1, ks)
@@ -1859,7 +1880,7 @@ index 3e6224e..e8d73c6 100755
      kernel = gauss / gauss.sum()
  
      return kernel
-@@ -713,9 +1189,10 @@ def fast_gaussian_filter(grid, kernel_size=None, kernel=None):
+@@ -713,9 +1209,10 @@ def fast_gaussian_filter(grid, kernel_size=None, kernel=None):
          k = make_gaussian_kernel(kernel_size).to(grid.device)
      else:
          raise RuntimeError("Either provide sigma or kernel.")
@@ -1873,7 +1894,7 @@ index 3e6224e..e8d73c6 100755
  
      return grid
  
-@@ -738,25 +1215,28 @@ def local_correlation(grid1, grid2, kernel_size):
+@@ -738,25 +1235,28 @@ def local_correlation(grid1, grid2, kernel_size):
  
  def get_device_assignment(job_dir, device_id_list=None, max_retry=300):
      if torch.cuda.is_available():
@@ -1911,7 +1932,7 @@ index 3e6224e..e8d73c6 100755
  
      return "cpu", None
  
-@@ -766,7 +1246,7 @@ class DeviceLock:
+@@ -766,7 +1266,7 @@ class DeviceLock:
          devices = None
          if device_str is not None:
              device_count = torch.cuda.device_count()
@@ -1920,7 +1941,7 @@ index 3e6224e..e8d73c6 100755
              devices = []
              for n in numbers:
                  n = int(n)
-@@ -796,7 +1276,7 @@ def install_and_load_model(
+@@ -796,7 +1296,7 @@ def install_and_load_model(
          "v1.0": [
              "https://zenodo.org/records/10072731/files/blush_v1.0.ckpt.gz",
              "6e42a7d80231418bb77170619eeedf67b59be84078972a25a39fc3b82cd9c34e"
@@ -1929,7 +1950,7 @@ index 3e6224e..e8d73c6 100755
          "amy-v1.0": [
              "https://zenodo.org/records/17938327/files/blush_amy-v1.0.ckpt.gz",
              "bcae2807f1f3dd778c64bcb88ca9efa49eb72f024488e505e36edadc76791cb5"
-@@ -812,12 +1292,12 @@ def install_and_load_model(
+@@ -812,12 +1312,12 @@ def install_and_load_model(
          model_path = os.path.join(dest_dir, f"{name}.ckpt")
          model_path_gz = model_path + ".gz"
          completed_check_path = os.path.join(dest_dir, f"{name}_installed.txt")
@@ -1944,7 +1965,7 @@ index 3e6224e..e8d73c6 100755
  
              source_url = model_list[name][0]
  
-@@ -839,7 +1319,7 @@ def install_and_load_model(
+@@ -839,7 +1339,7 @@ def install_and_load_model(
  
      else:
          model_path = name

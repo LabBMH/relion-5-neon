@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -292,6 +293,10 @@ inline void prependExecutableDirToPath(const char *argv0)
 // Display-free theme setup: safe to call before X11 display connection!
 inline void applyRelionNeonTheme()
 {
+	// Enforce POSIX decimal-point formatting ('.') regardless of host desktop locale
+	// (e.g. sv_SE / de_DE where ',' breaks sscanf/floatToString/STAR parsing).
+	std::setlocale(LC_NUMERIC, "C");
+
 	// "none" ("base") avoids plastic's XTranslateCoordinates sync round-trips and
 	// gtk+/gleam's light-bevel washout on dark themes.
 	Fl::scheme("none");
@@ -336,6 +341,7 @@ inline void applyRelionNeonTheme()
 inline void applyRelionNeonDisplayInit(const char *argv0 = NULL)
 {
 	static bool initialized = false;
+	std::setlocale(LC_NUMERIC, "C");
 	applyRelionNeonTheme();
 	if (initialized)
 		return;

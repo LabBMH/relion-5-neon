@@ -383,6 +383,7 @@ private:
     static void cb_neon_preset_diag_orient(Fl_Widget*, void*);
     static void cb_neon_preset_diag_class3d(Fl_Widget*, void*);
     static void cb_neon_preset_diag_scale(Fl_Widget*, void*);
+    static void cb_neon_preset_diag_ctf(Fl_Widget*, void*);
     static void cb_neon_preset_posthoc_spisonet(Fl_Widget*, void*);
     static void cb_neon_preset_csparc2star(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_daemon(Fl_Widget*, void*);
