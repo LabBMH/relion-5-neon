@@ -38,6 +38,7 @@
 #endif
 #include <stdio.h>
 #include "src/pool_prefetch.h"
+#include "src/local_cache.h"
 #include <time.h>
 #include <math.h>
 #include <cmath>
@@ -2164,6 +2165,11 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
         if (v >= 1 && v <= 16) preread_threads = v;
     }
 
+    // Activate legacy scratch guard BEFORE mydata.read() so --preread_images / --scratch_dir
+    // never double-copy remote stacks into RELION_LOCAL_CACHE_DIR during readStar().
+    if (fn_scratch != "" || do_preread_images)
+        relion_cache::setLegacyScratchActive(true);
+
     remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, false, false,
                 do_preread, is_helical_segment, offset_range_x > 0., 0, preread_threads);
 
@@ -2680,24 +2686,7 @@ void MlOptimiser::initialise()
     grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
 
     nr_threads = std::max(1, nr_threads);
-#ifdef _OPENMP
-    omp_set_num_threads(nr_threads);
-#endif
-
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-    // Enable multi-threaded FFTW
-#ifdef RELION_SINGLE_PRECISION
-    int success = fftwf_init_threads();
-#else
-    int success = fftw_init_threads();
-#endif
-    if (0 == success)
-        REPORT_ERROR("Multithreaded FFTW failed to initialize");
-
-    // And allow plans before expectation to run using allowed
-    // number of threads
-    FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+    relionInitCpuThreading(nr_threads);
 
     initialiseGeneral();
 
@@ -3041,6 +3030,11 @@ void MlOptimiser::initialiseGeneral(int rank)
             int v = std::atoi(pe);
             if (v >= 1 && v <= 16) preread_threads = v;
         }
+        // Activate legacy scratch guard BEFORE mydata.read() / initialiseFromImages() so --preread_images /
+        // --scratch_dir never double-copy remote stacks into RELION_LOCAL_CACHE_DIR.
+        if (fn_scratch != "" || do_preread_images)
+            relion_cache::setLegacyScratchActive(true);
+
         remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, true, false,
                     do_preread, is_helical_segment, offset_range_x > 0., myverb, preread_threads); // true means ignore original particle name
 
@@ -3818,6 +3812,20 @@ void MlOptimiser::initialiseWorkLoad()
     divide_equally(mydata.numberOfParticles(), 1, 0, my_first_particle_id, my_last_particle_id);
 
     resolveAutoScratchDirectory(1);
+
+    // Preserve legacy scratch / preread workflows unchanged; only use persistent
+    // source-mirrored local NVMe cache when no legacy scratch/preread flag is active.
+    if (fn_scratch != "" || do_preread_images)
+    {
+        relion_cache::setLegacyScratchActive(true);
+    }
+    else if (relion_cache::isEnabled())
+    {
+        std::cout << " Local NVMe cache active (RELION_LOCAL_CACHE=" << relion_cache::getMode()
+                  << "): dir=" << relion_cache::getCacheDir()
+                  << " budget=" << relion_cache::getCacheBudgetGb()
+                  << " GiB (lazy copy-on-first-pass for remote mounts)." << std::endl;
+    }
 
     // Now copy particle stacks to scratch if needed
     if (fn_scratch != "" && !do_preread_images)
@@ -5032,6 +5040,8 @@ void MlOptimiser::iterateWrapUp()
         // Safe best-effort cleanup for multi-node leader whose parent dir remained empty
         (void)::rmdir(auto_scratch_parent_dir.c_str());
     }
+
+    relion_cache::printStatsSummary();
 
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 #ifdef RELION_SINGLE_PRECISION

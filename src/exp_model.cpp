@@ -32,6 +32,7 @@
 #include <thread>
 #include <unordered_map>
 #include "src/exp_model.h"
+#include "src/local_cache.h"
 #include "src/mrcs_reader.h"
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -727,6 +728,8 @@ void Experiment::deleteDataOnScratch()
 
 void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf_image, RFLOAT keep_free_scratch_Gb)
 {
+	// Legacy --scratch_dir / --auto_scratch staging must never double-copy into RELION_LOCAL_CACHE_DIR
+	relion_cache::ScopedDisable disable_local_cache;
 	// This function relies on prepareScratchDirectory() being called before!
 	const long int nr_part = (long int)particles.size();
 	const int nr_og = numberOfOpticsGroups();
@@ -948,6 +951,7 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 
 		auto worker_fn = [&]()
 		{
+			relion_cache::ScopedDisable worker_disable_local_cache;
 			try
 			{
 			std::vector<uint8_t> raw_buf;
@@ -1934,6 +1938,8 @@ uint64_t Experiment::estimateScratchBytes() const
 
 void Experiment::prereadImages(int verb, int nr_reader_threads)
 {
+	// Legacy --preread_images loads all particles into RAM once; skip NVMe cache double-copy
+	relion_cache::ScopedDisable disable_local_cache;
 	const long int nr_part = (long int)particles.size();
 	if (nr_part <= 0)
 		return;
@@ -2013,6 +2019,7 @@ void Experiment::prereadImages(int verb, int nr_reader_threads)
 
 	auto worker_fn = [&]()
 	{
+		relion_cache::ScopedDisable worker_disable_local_cache;
 		try
 		{
 		std::vector<uint8_t> raw_buf;

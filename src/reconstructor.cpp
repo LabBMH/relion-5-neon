@@ -171,24 +171,7 @@ void Reconstructor::usage()
 void Reconstructor::initThreading()
 {
 	nr_threads = std::max(1, nr_threads);
-#ifdef _OPENMP
-	omp_set_num_threads(nr_threads);
-#endif
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-	static bool fftw_threads_inited = false;
-	if (!fftw_threads_inited)
-	{
-#ifdef RELION_SINGLE_PRECISION
-		int ok = fftwf_init_threads();
-#else
-		int ok = fftw_init_threads();
-#endif
-		if (ok == 0)
-			REPORT_ERROR("Multithreaded FFTW failed to initialize");
-		fftw_threads_inited = true;
-	}
-	FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+	relionInitCpuThreading(nr_threads);
 }
 
 void Reconstructor::resolveGpuDevice(int rank)

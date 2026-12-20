@@ -20,6 +20,7 @@
 
 #include "ctf_refiner.h"
 #include "tilt_helper.h"
+#include "src/local_cache.h"
 
 #include <src/jaz/single_particle/image_log.h>
 #include <src/jaz/single_particle/img_proc/filter_helper.h>
@@ -260,8 +261,10 @@ void CtfRefiner::read(int argc, char **argv)
 
 void CtfRefiner::init()
 {
-	// Configure OpenMP & multi-threaded FFTW once for this process
+	// Configure OpenMP, multi-threaded FFTW & soft RLIMIT_NOFILE once for this process
 	relionInitCpuThreading(nr_omp_threads);
+	if (!fn_scratch.empty())
+		relion_cache::setLegacyScratchActive(true);
 
 	// Resolve target CUDA device ONLY when --gpu is explicitly passed (ZERO CUDA calls otherwise!)
 	gpu_dev_id = -1;

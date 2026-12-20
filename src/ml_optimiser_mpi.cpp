@@ -22,6 +22,7 @@
 #include "src/ml_optimiser.h"
 #include "src/blush_daemon.h"
 #include "src/pool_prefetch.h"
+#include "src/local_cache.h"
 #include "src/acc/acc_ctf_cache_job.h"
 #include "src/i49_writer.h"
 #include <sys/statvfs.h>
@@ -887,24 +888,7 @@ will still yield good performance and possibly a more stable execution. \n" << s
 	}
 
 	nr_threads = std::max(1, nr_threads);
-#ifdef _OPENMP
-	omp_set_num_threads(nr_threads);
-#endif
-
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-	// Enable multi-threaded FFTW
-#ifdef RELION_SINGLE_PRECISION
-	int success = fftwf_init_threads();
-#else
-	int success = fftw_init_threads();
-#endif
-	if (0 == success)
-		REPORT_ERROR("Multithreaded FFTW failed to initialize");
-
-	// And allow plans before expectation to run using allowed
-	// number of threads
-	FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+	relionInitCpuThreading(nr_threads);
 
 	MlOptimiser::initialiseGeneral(node->rank);
 
@@ -1290,6 +1274,20 @@ void MlOptimiserMpi::initialiseWorkLoad()
 				          << " GiB free across all staging ranks; streaming particles directly." << std::endl;
 			}
 		}
+	}
+
+	// Preserve legacy scratch / preread workflows unchanged; only use persistent
+	// source-mirrored local NVMe cache when no legacy scratch/preread flag is active.
+	if (fn_scratch != "" || do_preread_images)
+	{
+		relion_cache::setLegacyScratchActive(true);
+	}
+	else if (relion_cache::isEnabled() && node->isLeader())
+	{
+		std::cout << " Local NVMe cache active (RELION_LOCAL_CACHE=" << relion_cache::getMode()
+		          << "): dir=" << relion_cache::getCacheDir()
+		          << " budget=" << relion_cache::getCacheBudgetGb()
+		          << " GiB (MPI lazy copy-on-first-pass for remote mounts)." << std::endl;
 	}
 
 	// Now copy particle stacks to scratch if needed

@@ -31,6 +31,7 @@
 #include "src/filename.h"
 #include "src/float16.h"
 #include "src/image.h"
+#include "src/local_cache.h"
 
 namespace MrcsFastReader
 {
@@ -352,8 +353,11 @@ public:
 	{
 		int fd = -1;
 		MrcsStackMeta meta;
+		bool from_local_cache = false;
+		std::string source_path;
 		Entry() = default;
-		Entry(int f, const MrcsStackMeta &m) : fd(f), meta(m) {}
+		Entry(int f, const MrcsStackMeta &m, bool cached = false, std::string src = "")
+			: fd(f), meta(m), from_local_cache(cached), source_path(std::move(src)) {}
 		~Entry()
 		{
 			if (fd >= 0)
@@ -438,17 +442,49 @@ public:
 			}
 		}
 
-		// Open & parse header outside mutex so concurrent NFS opens overlap!
-		int fd = ::open(clean_path.c_str(), O_RDONLY);
-		if (fd < 0)
-			return nullptr;
+		// Open & parse header outside mutex so concurrent NFS opens/copies overlap!
+		int fd = -1;
+		bool from_cache = false;
+		std::string source_path;
 		MrcsStackMeta meta;
-		if (!parseMrcHeader(fd, meta))
+		if (relion_cache::isEnabled())
 		{
-			::close(fd);
-			return nullptr;
+			relion_cache::OpenResult cres = relion_cache::openForRead(clean_path);
+			if (cres.fd >= 0)
+			{
+				if (parseMrcHeader(cres.fd, meta))
+				{
+					if (cres.from_cache && relion_cache::getMode() == 2 && !cres.source_path.empty())
+					{
+						std::string hdr_err;
+						if (!relion_cache::verifyFdAgainstSource(cres.fd, cres.source_path, static_cast<size_t>(meta.data_offset), hdr_err))
+						{
+							::close(cres.fd);
+							REPORT_ERROR("RELION_LOCAL_CACHE=2 header self-check FAILED: " + hdr_err);
+						}
+					}
+					fd = cres.fd;
+					from_cache = cres.from_cache;
+					source_path = std::move(cres.source_path);
+				}
+				else
+				{
+					::close(cres.fd);
+				}
+			}
 		}
-		auto entry = std::make_shared<Entry>(fd, meta);
+		if (fd < 0)
+		{
+			fd = ::open(clean_path.c_str(), O_RDONLY);
+			if (fd < 0)
+				return nullptr;
+			if (!parseMrcHeader(fd, meta))
+			{
+				::close(fd);
+				return nullptr;
+			}
+		}
+		auto entry = std::make_shared<Entry>(fd, meta, from_cache, std::move(source_path));
 
 		if (max_entries_ == 0)
 			return entry;
@@ -524,6 +560,8 @@ inline bool readSortedStackRaw(
 		}
 	} owned_guard;
 
+	bool from_local_cache = false;
+	std::string cache_source_path;
 	if (fd_cache != nullptr)
 	{
 		cached_entry = fd_cache->acquire(clean_path);
@@ -531,16 +569,49 @@ inline bool readSortedStackRaw(
 			return false;
 		fd = cached_entry->fd;
 		meta = cached_entry->meta;
+		from_local_cache = cached_entry->from_local_cache;
+		cache_source_path = cached_entry->source_path;
 	}
 	else
 	{
-		fd = ::open(clean_path.c_str(), O_RDONLY);
+		if (relion_cache::isEnabled())
+		{
+			relion_cache::OpenResult cres = relion_cache::openForRead(clean_path);
+			if (cres.fd >= 0)
+			{
+				if (parseMrcHeader(cres.fd, meta))
+				{
+					if (cres.from_cache && relion_cache::getMode() == 2 && !cres.source_path.empty())
+					{
+						std::string hdr_err;
+						if (!relion_cache::verifyFdAgainstSource(cres.fd, cres.source_path, static_cast<size_t>(meta.data_offset), hdr_err))
+						{
+							::close(cres.fd);
+							REPORT_ERROR("RELION_LOCAL_CACHE=2 header self-check FAILED: " + hdr_err);
+						}
+					}
+					fd = cres.fd;
+					owned_guard.fd = fd;
+					owned_guard.dontneed = advise_dontneed;
+					from_local_cache = cres.from_cache;
+					cache_source_path = std::move(cres.source_path);
+				}
+				else
+				{
+					::close(cres.fd);
+				}
+			}
+		}
 		if (fd < 0)
-			return false;
-		owned_guard.fd = fd;
-		owned_guard.dontneed = advise_dontneed;
-		if (!parseMrcHeader(fd, meta))
-			return false;
+		{
+			fd = ::open(clean_path.c_str(), O_RDONLY);
+			if (fd < 0)
+				return false;
+			owned_guard.fd = fd;
+			owned_guard.dontneed = advise_dontneed;
+			if (!parseMrcHeader(fd, meta))
+				return false;
+		}
 	}
 
 	// Bounds check all slice indices and byte extents upfront (fail fast on truncated stacks!)
@@ -611,6 +682,15 @@ inline bool readSortedStackRaw(
 			REPORT_ERROR("MrcsFastReader: unexpected EOF or I/O error reading '" + std::string(clean_path)
 				+ "' at offset " + std::to_string(static_cast<long long>(file_off))
 				+ " (" + std::to_string(span_bytes) + " bytes, file_size=" + std::to_string(meta.file_size) + " bytes).");
+		}
+
+		if (from_local_cache && relion_cache::getMode() == 2 && !cache_source_path.empty())
+		{
+			std::string verify_err;
+			if (!relion_cache::verifyReadAgainstSource(cache_source_path, file_off, scratch_buf.data(), span_bytes, verify_err))
+			{
+				REPORT_ERROR("RELION_LOCAL_CACHE=2 live self-check FAILED: " + verify_err);
+			}
 		}
 
 #ifdef POSIX_FADV_DONTNEED
