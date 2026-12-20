@@ -130,6 +130,44 @@ inline int getPolishGpuFp32Mode()
 	return mode;
 }
 
+// Runtime toggle for Wave 5A small-L2 (4-6 MB L2) 3D E-step texture locality
+// (RELION_SMALL_L2_OPT):
+//   0 = off (legacy CTA grid order and ksplit cap)
+//   1 = on  (default: L2-aware shell-outer CTA swizzling & shell cap when l2Bytes < 32 MiB)
+//   2 = live self-check comparing swizzled vs unswizzled diff2 output
+inline int getSmallL2OptMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_SMALL_L2_OPT");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+// Runtime toggle for Wave 5B MPI Class3D Blush multi-GPU work-stealing
+// (RELION_BLUSH_MPI_PARALLEL):
+//   0 = off (legacy serial per-follower class loop)
+//   1 = on  (default: OpenMP parallel per-follower class submission to shared multi-GPU Blush daemon)
+//   2 = live self-check verifying parallel vs serial Blush output parity on first owned class
+inline int getBlushMpiParallelMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_BLUSH_MPI_PARALLEL");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
 #ifdef ACC_DOUBLE_PRECISION
 	#define XFLOAT double
 	#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED)

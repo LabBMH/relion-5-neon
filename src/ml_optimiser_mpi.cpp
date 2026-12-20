@@ -3883,6 +3883,189 @@ void MlOptimiserMpi::maximization()
 		}
 		RCTOC(timer, RCT_1);
 	}
+	else if (getBlushMpiParallelMode() >= 1 &&
+	         !do_split_random_halves &&
+	         !do_sequential_halves_recons &&
+	         !do_grad && do_blush && !do_external_reconstruct &&
+	         BlushDaemonClient::instance().isActive() &&
+	         mymodel.nr_bodies == 1 && mymodel.nr_classes > 1 &&
+	         !do_helical_refine && fn_local_symmetry_masks.empty() &&
+	         node->size > 1)
+	{
+		// Wave 5B: Parallelize each follower's owned Class3D Blush classes via OpenMP so the
+		// shared multi-GPU Blush daemon stays saturated even under uneven class work or -np 2.
+		// Preserves exact iclass % (node->size - 1) + 1 ownership and MPI broadcast order.
+		RCTIC(timer, RCT_1);
+		std::vector<int> owned_classes;
+		owned_classes.reserve(mymodel.nr_classes);
+		for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+		{
+			if (wsum_model.pdf_class[iclass] > 0.)
+			{
+				const int reconstruct_rank1 = iclass % (node->size - 1) + 1;
+				if (node->rank == reconstruct_rank1 &&
+				    (wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+				{
+					owned_classes.push_back(iclass);
+				}
+			}
+			else
+			{
+				mymodel.Iref[iclass].initZeros();
+			}
+		}
+
+		if (!node->isLeader() && !owned_classes.empty())
+		{
+			const int blush_mode = getBlushMpiParallelMode();
+			const int n_blush_thr = std::min<int>(
+					(int)owned_classes.size(),
+					std::max<int>(2, std::min<int>(nr_threads, 4)));
+			std::atomic<bool> has_err(false);
+			std::exception_ptr eptr = nullptr;
+			#pragma omp parallel for schedule(dynamic, 1) num_threads(n_blush_thr) if(n_blush_thr > 1)
+			for (size_t ci = 0; ci < owned_classes.size(); ci++)
+			{
+				if (has_err.load(std::memory_order_acquire))
+					continue;
+				const int iclass = owned_classes[ci];
+				try
+				{
+					(wsum_model.BPref[iclass]).updateSSNRarrays(
+							mymodel.tau2_fudge_factor,
+							mymodel.tau2_class[iclass],
+							mymodel.sigma2_class[iclass],
+							mymodel.data_vs_prior_class[iclass],
+							mymodel.fourier_coverage_class[iclass],
+							mymodel.fsc_halves_class[0],
+							avgctf2,
+							false,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_correct_tau2_by_avgctf2);
+
+					FileName fn_ext_root;
+					if (iter > -1) fn_ext_root.compose(fn_out+"_it", iter, "", 3);
+					else fn_ext_root = fn_out;
+					fn_ext_root.compose(fn_ext_root+"_class", iclass+1, "", 3);
+					(wsum_model.BPref[iclass]).externalReconstruct(
+							mymodel.Iref[iclass],
+							fn_ext_root,
+							mymodel.fsc_halves_class[iclass],
+							mymodel.tau2_class[iclass],
+							mymodel.sigma2_class[iclass],
+							mymodel.data_vs_prior_class[iclass],
+							mymodel.pixel_size,
+							particle_diameter,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_blush,
+							blush_args,
+							mymodel.tau2_fudge_factor,
+							(node->rank == 1 && ci == 0) ? 1 : 0,
+							std::string(""));
+
+					if (do_focused_center_pivot && focusedComIsNonZero())
+					{
+						mymodel.Iref[iclass].setXmippOrigin();
+						selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+					}
+				}
+				catch (...)
+				{
+					#pragma omp critical(MlOptMpi_blush_exc)
+					{
+						if (!eptr)
+							eptr = std::current_exception();
+						has_err.store(true, std::memory_order_release);
+					}
+				}
+			}
+			if (eptr)
+				std::rethrow_exception(eptr);
+
+			if (blush_mode == 2 && node->rank == 1)
+			{
+				static bool blush_mpi_checked = false;
+				if (!blush_mpi_checked)
+				{
+					blush_mpi_checked = true;
+					const int iclass = owned_classes[0];
+					MultidimArray<RFLOAT> ref_vol;
+					MultidimArray<RFLOAT> ref_fsc = mymodel.fsc_halves_class[iclass];
+					MultidimArray<RFLOAT> ref_tau2 = mymodel.tau2_class[iclass];
+					MultidimArray<RFLOAT> ref_sig2 = mymodel.sigma2_class[iclass];
+					MultidimArray<RFLOAT> ref_dvp = mymodel.data_vs_prior_class[iclass];
+					FileName fn_chk_root;
+					if (iter > -1) fn_chk_root.compose(fn_out+"_it", iter, "", 3);
+					else fn_chk_root = fn_out;
+					fn_chk_root.compose(fn_chk_root+"_class", iclass+1, "", 3);
+					fn_chk_root += "_chk";
+					(wsum_model.BPref[iclass]).externalReconstruct(
+							ref_vol,
+							fn_chk_root,
+							ref_fsc,
+							ref_tau2,
+							ref_sig2,
+							ref_dvp,
+							mymodel.pixel_size,
+							particle_diameter,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_blush,
+							blush_args,
+							mymodel.tau2_fudge_factor,
+							0,
+							std::string(""));
+					if (do_focused_center_pivot && focusedComIsNonZero())
+					{
+						ref_vol.setXmippOrigin();
+						selfTranslate(ref_vol, focused_com, DONT_WRAP);
+					}
+					// Clean up temporary self-check files
+					const std::string chk_pfx = std::string(fn_chk_root) + "_external_reconstruct";
+					std::remove((chk_pfx + ".log").c_str());
+					std::remove((chk_pfx + ".star").c_str());
+					std::remove((chk_pfx + "_out.star").c_str());
+					std::remove((chk_pfx + ".mrc").c_str());
+					std::remove((chk_pfx + "_data_real.mrc").c_str());
+					std::remove((chk_pfx + "_data_imag.mrc").c_str());
+					std::remove((chk_pfx + "_weight.mrc").c_str());
+					const size_t nv = (size_t)MULTIDIM_SIZE(mymodel.Iref[iclass]);
+					if ((size_t)MULTIDIM_SIZE(ref_vol) != nv || nv == 0)
+						REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: output volume size mismatch");
+					const RFLOAT *p_par = MULTIDIM_ARRAY(mymodel.Iref[iclass]);
+					const RFLOAT *p_ref = MULTIDIM_ARRAY(ref_vol);
+					double sum_p = 0.0, sum_r = 0.0;
+					for (size_t i = 0; i < nv; i++)
+					{
+						if (!std::isfinite(p_par[i]) || !std::isfinite(p_ref[i]))
+							REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: non-finite voxel");
+						sum_p += p_par[i];
+						sum_r += p_ref[i];
+					}
+					const double mp = sum_p / (double)nv, mr = sum_r / (double)nv;
+					double num = 0.0, dp2 = 0.0, dr2 = 0.0, diff2 = 0.0, ref2 = 0.0;
+					for (size_t i = 0; i < nv; i++)
+					{
+						const double vp = p_par[i], vr = p_ref[i];
+						const double cp = vp - mp, cr = vr - mr;
+						num += cp * cr; dp2 += cp * cp; dr2 += cr * cr;
+						const double d = vp - vr;
+						diff2 += d * d; ref2 += vr * vr;
+					}
+					const double pearson = (dp2 > 0.0 && dr2 > 0.0) ? (num / std::sqrt(dp2 * dr2)) : ((diff2 == 0.0) ? 1.0 : 0.0);
+					const double rms_rel = std::sqrt(diff2 / std::max(1e-30, ref2));
+					if (!std::isfinite(pearson) || pearson < 0.99999 || rms_rel > 1e-4)
+					{
+						REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: pearson_r="
+								+ std::to_string(pearson) + " rms_rel=" + std::to_string(rms_rel));
+					}
+					std::cout << " [RELION_BLUSH_MPI_PARALLEL=2] PASS (rank=1, class=" << (iclass + 1)
+					          << ", owned=" << owned_classes.size() << ", thr=" << n_blush_thr
+					          << ", pearson_r=" << pearson << ", rms_rel=" << rms_rel << ")" << std::endl;
+				}
+			}
+		}
+		RCTOC(timer, RCT_1);
+	}
 	else
 	for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
 	{
