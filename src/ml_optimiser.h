@@ -524,6 +524,9 @@ public:
 	// Resolve opt-in --auto_scratch directory when local free space > 2x stack size
 	void resolveAutoScratchDirectory(int verb);
 
+	// Whether per-GPU concurrent 3D E-step worker cap (RELION_REFINE_THR_OPT) applies
+	bool shouldCapGpuScorerThreads() const;
+
 	// Amount of scratch space to be left free (in Gb)
 	RFLOAT keep_free_scratch_Gb;
 

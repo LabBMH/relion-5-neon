@@ -1795,15 +1795,31 @@ void MlOptimiserMpi::expectation()
 		}
 
 		threadcountOnDevice.assign(accDataBundles.size(), 0);
+		const bool cap_gpu_thr = shouldCapGpuScorerThreads();
+		const unsigned max_sc = (unsigned)getMaxGpuScorers();
 
 		for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
 		{
+			const int bidx = gpuOptimiserDeviceMap[i];
+			if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
+				continue;
 			std::stringstream didSs;
-			didSs << "RRr" << node->rank << "t" << i;
-			MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]],didSs.str().c_str());
+			didSs << "RRr" << node->rank << "t" << gpuOptimisers.size();
+			MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[bidx], didSs.str().c_str());
 			b->resetData();
 			gpuOptimisers.push_back((void*)b);
-			threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
+			threadcountOnDevice[bidx] ++;
+		}
+		if (cap_gpu_thr && gpuOptimisers.size() < gpuOptimiserDeviceMap.size() && node->rank == 1)
+		{
+			static std::atomic<bool> logged_mpi_cap(false);
+			if (!logged_mpi_cap.exchange(true, std::memory_order_acq_rel))
+			{
+				std::cout << " Note: capping concurrent GPU 3D E-step workers per rank to " << gpuOptimisers.size()
+				          << " (" << max_sc << "/GPU; full --j " << nr_threads
+				          << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
+				          << std::endl;
+			}
 		}
 
 		int devCount;
@@ -2070,7 +2086,15 @@ void MlOptimiserMpi::expectation()
 			auto d1GuidedChunk = [&](long int remaining, long int half_followers) -> long int {
 				if (!d1_pool_even || half_followers <= 1 || remaining <= 0)
 					return nr_pool;
-				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, (long int)nr_threads));
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+				const bool leader_cap = do_gpu && (getRefineThrOptMode() > 0) && (mymodel.ref_dim == 3) && !do_skip_align;
+#else
+				const bool leader_cap = false;
+#endif
+				const long int eff_floor_thr = leader_cap
+					? std::min<long int>((long int)nr_threads, (long int)getMaxGpuScorers())
+					: (long int)nr_threads;
+				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, eff_floor_thr));
 				const long int denom = d1_pool_div * half_followers;
 				const long int guided = (remaining + denom - 1) / denom;
 				return XMIPP_MAX(min_floor, XMIPP_MIN((long int)nr_pool, guided));
@@ -2562,7 +2586,7 @@ void MlOptimiserMpi::expectation()
 					for (int j = 0; j < b->projectors.size(); j++)
 						b->projectors[j].clear();
 
-					struct PinnedStageGuard
+					struct PersistentBPrefStage
 					{
 						XFLOAT *reals = NULL, *imags = NULL, *weights = NULL;
 						unsigned long cap = 0;
@@ -2592,9 +2616,9 @@ void MlOptimiserMpi::expectation()
 							if (s <= cap) return;
 							release();
 #ifdef _CUDA_ENABLED
-							if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
-								cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
-								cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess)
+							if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+								cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+								cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess)
 							{
 								pinned = true;
 							}
@@ -2614,13 +2638,42 @@ void MlOptimiserMpi::expectation()
 							}
 							cap = s;
 						}
-						~PinnedStageGuard() { release(); }
-					} stage;
+						~PersistentBPrefStage() { release(); }
+					};
+					// Immortal persistent pinned staging buffer when RELION_REFINE_THR_OPT > 0
+					// (avoids re-pinning/unpinning hundreds of MB of host RAM every MPI iteration)
+					static PersistentBPrefStage *g_persist_stage = new PersistentBPrefStage();
+					PersistentBPrefStage local_stage;
+					const int refine_thr_opt = getRefineThrOptMode();
+					PersistentBPrefStage &stage = (refine_thr_opt > 0) ? *g_persist_stage : local_stage;
 
 					const bool overwrite_bpref = (i == 0 && bpref_needs_overwrite);
 					for (int j = 0; j < b->backprojectors.size(); j++)
 					{
 						unsigned long s = wsum_model.BPref[j].data.nzyxdim;
+						if (refine_thr_opt == 2 && j == 0 && i == 0 && s > 0)
+						{
+							static std::atomic<bool> checked_bpref(false);
+							if (!checked_bpref.exchange(true, std::memory_order_acq_rel))
+							{
+								stage.ensure(s);
+								b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
+								std::vector<XFLOAT> ref_r(s), ref_i(s), ref_w(s);
+								b->backprojectors[j].getMdlData(ref_r.data(), ref_i.data(), ref_w.data());
+								double max_d = 0.0;
+								for (unsigned long k = 0; k < s; k++)
+								{
+									max_d = std::max(max_d, std::fabs((double)stage.reals[k] - (double)ref_r[k]));
+									max_d = std::max(max_d, std::fabs((double)stage.imags[k] - (double)ref_i[k]));
+									max_d = std::max(max_d, std::fabs((double)stage.weights[k] - (double)ref_w[k]));
+								}
+								if (max_d > 0.0 || !std::isfinite(max_d))
+									REPORT_ERROR("RELION_REFINE_THR_OPT=2 self-check FAILED in persistent BPref D2H: max_diff=" + std::to_string(max_d));
+								if (node->rank == 1)
+									std::cout << " [RELION_REFINE_THR_OPT=2] PASS: verified persistent pinned BPref D2H (" << s
+									          << " voxels, max_diff=0, eff_gpu_thr=" << gpuOptimisers.size() << "/" << nr_threads << ")" << std::endl;
+							}
+						}
 						stage.ensure(s);
 
 						b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
@@ -2653,7 +2706,10 @@ void MlOptimiserMpi::expectation()
 					}
 					if (overwrite_bpref)
 						bpref_needs_overwrite = false;
-					stage.release();
+					// Keep persistent pinned staging cached up to 2 GiB/rank across iterations;
+					// release oversized (>= 2 GiB, e.g. 512^3) buffers before M-step host RAM pressure.
+					if (refine_thr_opt == 0 || (size_t)stage.cap * 3ULL * sizeof(XFLOAT) > (2ULL << 30))
+						stage.release();
 
 					for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
 						b->coarseProjectionPlans[j].clear();

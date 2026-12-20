@@ -3851,6 +3851,15 @@ std::string MlOptimiser::formatExternalGpuSpec() const
     return spec;
 }
 
+bool MlOptimiser::shouldCapGpuScorerThreads() const
+{
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+    return do_gpu && (getRefineThrOptMode() > 0) && (mymodel.ref_dim == 3) && !do_skip_align && !gpuDevices.empty();
+#else
+    return false;
+#endif
+}
+
 static bool isSafeScratchPath(const std::string &p)
 {
     if (p.empty())
@@ -5511,8 +5520,24 @@ void MlOptimiser::expectation()
             vdam_part_prep_logged = true;
             std::cout << "[GPU_PART_PREP_2D=2] GPU E-step already executes 2D particle FFT/norm/mask on GPU via acc_ml_optimiser_impl.h (CudaFFT transformer1); host MlOptimiser::getFourierTransformsAndCtfs is 0.0% of GPU VDAM runtime. PASS" << std::endl;
         }
+        size_t expected_gpu_opts = gpuOptimiserDeviceMap.size();
+        if (shouldCapGpuScorerThreads())
+        {
+            std::vector<unsigned> cnt(gpuDevices.size(), 0);
+            const unsigned max_sc = (unsigned)getMaxGpuScorers();
+            expected_gpu_opts = 0;
+            for (size_t i = 0; i < gpuOptimiserDeviceMap.size(); i++)
+            {
+                const int bidx = gpuOptimiserDeviceMap[i];
+                if (bidx >= 0 && (size_t)bidx < cnt.size() && cnt[bidx] < max_sc)
+                {
+                    cnt[bidx]++;
+                    expected_gpu_opts++;
+                }
+            }
+        }
         if (!accDataBundles.empty() && accDataBundles.size() == gpuDevices.size() &&
-            gpuOptimisers.size() == gpuOptimiserDeviceMap.size())
+            gpuOptimisers.size() == expected_gpu_opts)
         {
             const auto vdam_t_gp0 = std::chrono::steady_clock::now();
             if (accDataBundles.size() > 1 && getVdamPipeOptMode() > 0)
@@ -5573,15 +5598,31 @@ void MlOptimiser::expectation()
             }
 
             std::vector<unsigned> threadcountOnDevice(accDataBundles.size(),0);
+            const bool cap_gpu_thr = shouldCapGpuScorerThreads();
+            const unsigned max_sc = (unsigned)getMaxGpuScorers();
 
             for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
             {
+                const int bidx = gpuOptimiserDeviceMap[i];
+                if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
+                    continue;
                 std::stringstream didSs;
-                didSs << "RRt" << i;
-                MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]], didSs.str().c_str());
+                didSs << "RRt" << gpuOptimisers.size();
+                MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[bidx], didSs.str().c_str());
                 b->resetData();
                 gpuOptimisers.push_back((void*)b);
-                threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
+                threadcountOnDevice[bidx] ++;
+            }
+            if (cap_gpu_thr && gpuOptimisers.size() < gpuOptimiserDeviceMap.size())
+            {
+                static std::atomic<bool> logged_cap(false);
+                if (!logged_cap.exchange(true, std::memory_order_acq_rel))
+                {
+                    std::cout << " Note: capping concurrent GPU 3D E-step workers to " << gpuOptimisers.size()
+                              << " (" << max_sc << "/GPU; full --j " << nr_threads
+                              << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
+                              << std::endl;
+                }
             }
 
             int devCount;
@@ -7319,13 +7360,16 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 #endif
     if (!do_cpu)
     {
+        const int exp_omp_thr = (do_gpu && !gpuOptimisers.empty())
+            ? std::min<int>(nr_threads, (int)gpuOptimisers.size())
+            : nr_threads;
         // GPU and traditional CPU case - use RELION's built-in task manager to
         // process multiple particles at once
         const size_t n_tasks = (size_t)(my_last_part_id - my_first_part_id + 1);
         size_t chunk_sz = 1;
-        if (do_skip_align && (!do_gpu || do_gpu_skip_align) && nr_threads > 0)
+        if (do_skip_align && (!do_gpu || do_gpu_skip_align) && exp_omp_thr > 0)
         {
-            chunk_sz = std::min<size_t>(8, std::max<size_t>(1, n_tasks / (size_t)(nr_threads * 4)));
+            chunk_sz = std::min<size_t>(8, std::max<size_t>(1, n_tasks / (size_t)(exp_omp_thr * 4)));
         }
 #if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
         else if (do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
@@ -7334,7 +7378,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 #ifdef RELION_PPS_EXP
                  !shouldUseDeepJointPPS() &&
 #endif
-                 nr_threads > 0)
+                 exp_omp_thr > 0)
         {
             const long coarse_pixels_min = getCoarsePixelsMin();
             int target_batch = 1;
@@ -7402,13 +7446,13 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             }
             if (target_batch > 1)
             {
-                size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
+                size_t per_thr = (n_tasks + (size_t)exp_omp_thr - 1) / (size_t)exp_omp_thr;
                 chunk_sz = std::min<size_t>((size_t)target_batch, std::max<size_t>(1, per_thr));
             }
         }
         else if (getVdamPipeOptMode() > 0 && do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
                  mymodel.ref_dim == 2 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
-                 !mydata.is_tomo && !do_helical_refine && nr_threads > 0)
+                 !mydata.is_tomo && !do_helical_refine && exp_omp_thr > 0)
         {
             static const int a2_2d_mode_env = [] {
                 const char *e = std::getenv("RELION_A2_2D");
@@ -7439,15 +7483,15 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             }
             if (target_2d > 1)
             {
-                size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
+                size_t per_thr = (n_tasks + (size_t)exp_omp_thr - 1) / (size_t)exp_omp_thr;
                 chunk_sz = std::min<size_t>((size_t)target_2d, std::max<size_t>(1, per_thr));
             }
         }
 #endif
         exp_ipart_ThreadTaskDistributor->resize(n_tasks, chunk_sz);
         exp_ipart_ThreadTaskDistributor->reset();
-        #pragma omp parallel for num_threads(nr_threads)
-        for (int thread_id = 0; thread_id < nr_threads; thread_id++)
+        #pragma omp parallel for num_threads(exp_omp_thr)
+        for (int thread_id = 0; thread_id < exp_omp_thr; thread_id++)
             globalThreadExpectationSomeParticles(this, thread_id);
     }
 #ifdef ALTCPU
