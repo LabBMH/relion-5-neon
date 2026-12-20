@@ -713,6 +713,15 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 				{
 					emitted_neon_env = true;
 					static const char *neon_env_vars[] = {
+						"RELION_LOCAL_CACHE",
+						"RELION_LOCAL_CACHE_DIR",
+						"RELION_LOCAL_CACHE_GB",
+						"RELION_LOCAL_CACHE_MIN_FREE_GB",
+						"RELION_LOCAL_CACHE_MAX_FILE_GB",
+						"RELION_ASYNC_3D_WRITE",
+						"RELION_MOVIE_PREFETCH",
+						"RELION_MOVIE_PREFETCH_MAX_MB",
+						"RELION_LOCAL_STAGE_OUT",
 						"RELION_BLUSH_NO_DAEMON",
 						"RELION_BLUSH_KEEP_FILES",
 						"RELION_BLUSH_PRECISION",
@@ -724,9 +733,12 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 						"RELION_SIDESPLITTER_AUTO_GPU",
 						"SIDESPLITTER_GPU",
 						"RELION_VDAM_PIPE_OPT",
+						"RELION_VDAM_MGPU_OPT",
 						"RELION_REFINE_THR_OPT",
 						"RELION_MAX_GPU_SCORERS",
 						"RELION_RECON_SLAB_GPU",
+						"RELION_RECON_SLAB_2STREAM",
+						"RELION_MULTIBODY_GPU_OPT",
 						"RELION_CTF_REG_FAST",
 						"RELION_POLISH_GPU_ASYNC",
 						"RELION_POLISH_GPU_FP32",

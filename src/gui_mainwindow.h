@@ -401,6 +401,13 @@ private:
     static void cb_neon_set_refresh_2(Fl_Widget*, void*);
     static void cb_neon_set_refresh_5(Fl_Widget*, void*);
     static void cb_neon_set_refresh_pause(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_dir(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_gb(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_mode(Fl_Widget*, void*);
+    static void cb_neon_toggle_async_3d_write(Fl_Widget*, void*);
+    static void cb_neon_toggle_movie_prefetch(Fl_Widget*, void*);
+    static void cb_neon_toggle_local_stage_out(Fl_Widget*, void*);
+    static void cb_neon_show_storage_status(Fl_Widget*, void*);
     static void cb_neon_show_settings(Fl_Widget*, void*);
 
 public:

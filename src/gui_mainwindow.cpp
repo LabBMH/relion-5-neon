@@ -20,6 +20,7 @@
 
 
 #include "src/gui_mainwindow.h"
+#include "src/local_cache.h"
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
@@ -443,12 +444,42 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 		menubar->add("Jobs/Harshly clean all jobs",  FL_ALT+'h', cb_harshly_clean_all_jobs, this);
 	}
 
+	// Load persisted workstation local NVMe cache path if unset in environment
+	relion_neon::loadPersistedLocalCacheSettings();
+	relion_cache::reloadConfig();
+
+	// Non-intrusive NFS/SMB slow-storage advisor (stdout info only, never blocks X11/automation)
+	if (relion_cache::isRemotePath(".", /*ignore_force=*/true))
+	{
+		const bool cache_ready = !relion_cache::getCacheDir().empty();
+		const char *sdir = getenv("RELION_SCRATCH_DIR");
+		if (!cache_ready && (sdir == NULL || sdir[0] == '\0'))
+		{
+			std::cout << " [RELION-5 Neon Storage Advisor] Project directory resides on remote storage ("
+			          << relion_cache::describePathFilesystem(".")
+			          << ") with no active local NVMe cache configured.\n"
+			          << "   Tip: Open Neon -> Storage and Cache -> Set Local NVMe Cache Directory "
+			          << "(or export RELION_LOCAL_CACHE_DIR) for automatic lazy NVMe caching across all jobs,\n"
+			          << "   or configure Compute -> Copy particles to scratch directory for legacy scratch." << std::endl;
+		}
+	}
+
 	// RELION-5 Neon ergonomic controls (env vars + standard other_args flags + UI scale)
+	menubar->add("Neon/Storage and Cache/Set Local NVMe Cache Directory...", 0, cb_neon_set_local_cache_dir, this);
+	menubar->add("Neon/Storage and Cache/Set Local Cache Limit (GiB)...", 0, cb_neon_set_local_cache_gb, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Auto on NFS (Default)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Off (Legacy Scratch Only)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Live Self-Check (=2)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", 0, cb_neon_toggle_async_3d_write, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", 0, cb_neon_toggle_movie_prefetch, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", 0, cb_neon_toggle_local_stage_out, this, FL_MENU_TOGGLE | FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Show Storage and Cache Status...", 0, cb_neon_show_storage_status, this);
+
 	menubar->add("Neon/Blush/Persistent GPU Daemon (Default: On)", 0, cb_neon_toggle_blush_daemon, this, FL_MENU_TOGGLE);
 	menubar->add("Neon/Blush/Keep Blush Temp Files (Debug)", 0, cb_neon_toggle_blush_keep_files, this, FL_MENU_TOGGLE);
 	menubar->add("Neon/Blush/torch.compile (Experimental)", 0, cb_neon_toggle_blush_compile, this, FL_MENU_TOGGLE | FL_MENU_DIVIDER);
 	menubar->add("Neon/Blush/Precision: FP32 Lossless (Default)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
-	menubar->add("Neon/Blush/Precision: Auto (BF16 on SM80+, FP32 else)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
+	menubar->add("Neon/Blush/Precision: Auto (Microbenchmarked)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
 	menubar->add("Neon/Blush/Precision: BF16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
 	menubar->add("Neon/Blush/Precision: FP16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
 	menubar->add("Neon/Blush/Set Batch Size...", 0, cb_neon_set_blush_batch, this);
@@ -1218,6 +1249,20 @@ void GuiMainWindow::syncNeonMenuState()
 		}
 	};
 
+	const char *cache_mode_env = getenv("RELION_LOCAL_CACHE");
+	int cache_mode = (cache_mode_env != NULL && cache_mode_env[0] != '\0') ? std::atoi(cache_mode_env) : 1;
+	setToggle("Neon/Storage and Cache/Cache Mode: Auto on NFS (Default)", cache_mode == 1);
+	setToggle("Neon/Storage and Cache/Cache Mode: Off (Legacy Scratch Only)", cache_mode <= 0);
+	setToggle("Neon/Storage and Cache/Cache Mode: Live Self-Check (=2)", cache_mode >= 2);
+
+	auto envDefaultOn = [](const char *name) -> bool {
+		const char *v = getenv(name);
+		return (v == NULL || v[0] == '\0') ? true : (std::atoi(v) > 0);
+	};
+	setToggle("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", envDefaultOn("RELION_ASYNC_3D_WRITE"));
+	setToggle("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", envDefaultOn("RELION_MOVIE_PREFETCH"));
+	setToggle("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", envDefaultOn("RELION_LOCAL_STAGE_OUT"));
+
 	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"));
 	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"));
 	setToggle("Neon/Blush/torch.compile (Experimental)", relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"));
@@ -1226,7 +1271,7 @@ void GuiMainWindow::syncNeonMenuState()
 	std::string prec = (prec_env != NULL) ? std::string(prec_env) : "";
 	std::transform(prec.begin(), prec.end(), prec.begin(), [](unsigned char c){ return (char)std::tolower(c); });
 	setToggle("Neon/Blush/Precision: FP32 Lossless (Default)", (prec.empty() || prec == "fp32" || prec == "float32"));
-	setToggle("Neon/Blush/Precision: Auto (BF16 on SM80+, FP32 else)", (prec == "auto"));
+	setToggle("Neon/Blush/Precision: Auto (Microbenchmarked)", (prec == "auto"));
 	setToggle("Neon/Blush/Precision: BF16 (Experimental)", (prec == "bf16" || prec == "bfloat16"));
 	setToggle("Neon/Blush/Precision: FP16 (Experimental)", (prec == "fp16" || prec == "float16"));
 
@@ -3360,6 +3405,210 @@ void GuiMainWindow::cb_neon_set_refresh_pause(Fl_Widget*, void* v)
 	T->syncNeonMenuState();
 }
 
+void GuiMainWindow::cb_neon_set_local_cache_dir(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL)
+		return;
+	const char *cur = getenv("RELION_LOCAL_CACHE_DIR");
+	const bool had_prev = (cur != NULL);
+	const std::string prev_val = had_prev ? std::string(cur) : std::string("");
+	const char *res = fl_input(
+		"Local NVMe cache directory (RELION_LOCAL_CACHE_DIR).\n"
+		"Auto-activates ONLY for remote NFS/SMB particle stacks (zero overhead on local NVMe).\n"
+		"Legacy --scratch_dir / --keep_scratch / --reuse_scratch / --preread_images remain unaffected.\n"
+		"Leave empty to clear:",
+		(cur != NULL) ? cur : "");
+	if (res == NULL)
+		return;
+	std::string s(res);
+	while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+	while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+	while (s.size() > 1 && s.back() == '/') s.pop_back();
+	if (s.empty())
+	{
+		unsetenv("RELION_LOCAL_CACHE_DIR");
+		relion_neon::savePersistedLocalCacheDir("");
+		relion_cache::reloadConfig();
+		T->syncNeonMenuState();
+		return;
+	}
+	if (!relion_neon::isSafeRcPath(s))
+	{
+		fl_message("Please enter a valid absolute local directory path (no '..', '.', or spaces).");
+		return;
+	}
+
+	// Walk up to nearest existing ancestor to reject remote NFS/SMB mounts BEFORE creating dirs!
+	struct stat st_target;
+	if (::stat(s.c_str(), &st_target) == 0 && !S_ISDIR(st_target.st_mode))
+	{
+		fl_message("'%s' exists and is not a directory.", s.c_str());
+		return;
+	}
+	std::string probe = s;
+	struct stat st_probe;
+	while (::stat(probe.c_str(), &st_probe) != 0)
+	{
+		size_t slash = probe.find_last_of('/');
+		if (slash == std::string::npos || slash == 0)
+		{
+			probe = "/";
+			break;
+		}
+		probe = probe.substr(0, slash);
+	}
+	if (relion_cache::isRemotePath(probe, /*ignore_force=*/true))
+	{
+		fl_message("'%s' resides on a remote filesystem (%s).\nPlease choose a local NVMe/SSD path instead.",
+		           s.c_str(), relion_cache::describePathFilesystem(probe).c_str());
+		return;
+	}
+
+	setenv("RELION_LOCAL_CACHE_DIR", s.c_str(), 1);
+	relion_cache::reloadConfig();
+	if (relion_cache::getMode() > 0 && relion_cache::getCacheDir().empty())
+	{
+		// Roll back unwritable/rejected path cleanly and inform the user
+		if (had_prev)
+			setenv("RELION_LOCAL_CACHE_DIR", prev_val.c_str(), 1);
+		else
+			unsetenv("RELION_LOCAL_CACHE_DIR");
+		relion_cache::reloadConfig();
+		fl_message("Could not create or write to local cache directory '%s'.\nCheck permissions and ensure it is on a local filesystem.", s.c_str());
+		return;
+	}
+	relion_neon::savePersistedLocalCacheDir(s);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_local_cache_gb(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL)
+		return;
+	const char *cur = getenv("RELION_LOCAL_CACHE_GB");
+	const char *res = fl_input(
+		"Maximum local NVMe cache size in GiB (RELION_LOCAL_CACHE_GB, automatic LRU eviction).\n"
+		"Leave empty to use default (50%% of local drive up to 500 GiB):",
+		(cur != NULL) ? cur : "");
+	if (res == NULL)
+		return;
+	std::string s(res);
+	while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+	while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+	if (s.empty())
+	{
+		unsetenv("RELION_LOCAL_CACHE_GB");
+		relion_neon::savePersistedLocalCacheGb("");
+	}
+	else
+	{
+		char *endp = NULL;
+		double val = std::strtod(s.c_str(), &endp);
+		if (endp == s.c_str() || *endp != '\0' || !std::isfinite(val) || val < 1.0 || val > 100000.0)
+		{
+			fl_message("Please enter a valid cache size in GiB between 1 and 100000, or leave empty for default.");
+			return;
+		}
+		std::ostringstream oss;
+		oss << (long long)std::llround(val);
+		s = oss.str();
+		setenv("RELION_LOCAL_CACHE_GB", s.c_str(), 1);
+		relion_neon::savePersistedLocalCacheGb(s);
+	}
+	relion_cache::reloadConfig();
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_local_cache_mode(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL || T->menubar->mvalue()->label() == NULL)
+		return;
+	const char *lbl = T->menubar->mvalue()->label();
+	if (std::strstr(lbl, "Off") != NULL)
+		setenv("RELION_LOCAL_CACHE", "0", 1);
+	else if (std::strstr(lbl, "=2") != NULL)
+		setenv("RELION_LOCAL_CACHE", "2", 1);
+	else
+		unsetenv("RELION_LOCAL_CACHE");
+	relion_cache::reloadConfig();
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_async_3d_write(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_ASYNC_3D_WRITE");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_ASYNC_3D_WRITE");
+	else
+		setenv("RELION_ASYNC_3D_WRITE", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_movie_prefetch(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_MOVIE_PREFETCH");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_MOVIE_PREFETCH");
+	else
+		setenv("RELION_MOVIE_PREFETCH", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_local_stage_out(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_LOCAL_STAGE_OUT");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_LOCAL_STAGE_OUT");
+	else
+		setenv("RELION_LOCAL_STAGE_OUT", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_show_storage_status(Fl_Widget*, void* v)
+{
+	(void)v;
+	relion_cache::reloadConfig();
+	const bool is_remote = relion_cache::isRemotePath(".", /*ignore_force=*/true);
+	const std::string proj_fs = relion_cache::describePathFilesystem(".");
+	const std::string cdir = relion_cache::getCacheDir();
+	const char *raw_cdir = getenv("RELION_LOCAL_CACHE_DIR");
+	const int cmode = relion_cache::getMode();
+	const char *legacy_sdir = getenv("RELION_SCRATCH_DIR");
+
+	std::ostringstream oss;
+	oss << "RELION-5 Neon v5.1 - Storage and Local NVMe Cache Status\n";
+	oss << "========================================================\n\n";
+	oss << "Project Directory Filesystem:  " << proj_fs << (is_remote ? " (Remote / Slow Storage Detected)" : " (Local Storage)") << "\n\n";
+	oss << "Persistent Source-Mirrored Local NVMe Cache:\n";
+	oss << "  Mode (RELION_LOCAL_CACHE):          "
+	    << (cmode == 0 ? "0 (OFF / Legacy only)" : (cmode == 2 ? "2 (ON + Live Bitwise Self-Check)" : "1 (ON, auto on remote mounts)")) << "\n";
+	oss << "  Cache Dir (RELION_LOCAL_CACHE_DIR): ";
+	if (!cdir.empty())
+		oss << cdir << " (active)\n";
+	else if (raw_cdir != NULL && raw_cdir[0] != '\0')
+		oss << raw_cdir << (cmode == 0 ? " (disabled by mode=0)\n" : " (unusable / not writable or remote)\n");
+	else
+		oss << "(not configured)\n";
+	if (!cdir.empty())
+		oss << "  Budget (RELION_LOCAL_CACHE_GB):     " << relion_cache::getCacheBudgetGb() << " GiB (automatic LRU eviction)\n";
+	oss << "\nLegacy RELION Scratch Compatibility (100% Preserved):\n";
+	oss << "  Default RELION_SCRATCH_DIR:      " << ((legacy_sdir && legacy_sdir[0]) ? legacy_sdir : "(unset)") << "\n";
+	oss << "  Precedence: --preread_images, --scratch_dir (--keep_scratch/--reuse_scratch),\n";
+	oss << "              and --auto_scratch ALWAYS take precedence over RELION_LOCAL_CACHE_DIR.\n";
+	oss << "  Default job.star compatibility:  100% Stock RELION 5.1.1 zero-warning clean.\n";
+
+	ShowHelpText info(oss.str().c_str());
+}
+
 void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
@@ -3379,18 +3628,27 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	const char *blush_mpi = getenv("RELION_BLUSH_MPI_PARALLEL");
 	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n\n";
 
-	oss << "Neon v5.0.3 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
+	oss << "Neon v5.1 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
 	auto showOpt = [&](const char *name, const char *def_label) {
 		const char *val = getenv(name);
 		oss << "  " << name << ": " << ((val && val[0]) ? val : def_label) << "\n";
 	};
+	showOpt("RELION_LOCAL_CACHE", "1 (default ON for remote mounts)");
+	showOpt("RELION_LOCAL_CACHE_DIR", "(not set)");
+	showOpt("RELION_LOCAL_CACHE_GB", "(auto 50% up to 500 GiB)");
+	showOpt("RELION_ASYNC_3D_WRITE", "1 (default ON)");
+	showOpt("RELION_MOVIE_PREFETCH", "1 (default ON)");
+	showOpt("RELION_LOCAL_STAGE_OUT", "1 (default ON)");
 	showOpt("RELION_IO_NFS_OPT", "1 (default ON)");
 	showOpt("RELION_AUTO_SCRATCH_ROOT", "(auto /tmp or $TMPDIR)");
 	showOpt("RELION_SIDESPLITTER_AUTO_GPU", "1 (default ON)");
 	showOpt("RELION_VDAM_PIPE_OPT", "1 (default ON)");
+	showOpt("RELION_VDAM_MGPU_OPT", "1 (default ON)");
 	showOpt("RELION_REFINE_THR_OPT", "1 (default ON)");
 	showOpt("RELION_MAX_GPU_SCORERS", "8 (default)");
 	showOpt("RELION_RECON_SLAB_GPU", "1 (default ON)");
+	showOpt("RELION_RECON_SLAB_2STREAM", "1 (default ON)");
+	showOpt("RELION_MULTIBODY_GPU_OPT", "1 (default ON)");
 	showOpt("RELION_CTF_REG_FAST", "1 (default ON)");
 	showOpt("RELION_POLISH_GPU_ASYNC", "1 (default ON)");
 	showOpt("RELION_POLISH_GPU_FP32", "0 (default OFF, exact FP64)");
