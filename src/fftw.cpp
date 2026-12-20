@@ -724,12 +724,12 @@ void randomizePhasesBeyondFourier(MultidimArray<Complex> &FT, int index, RandomS
 			}
 		}
 
-		const bool use_omp = ((k_end - k0) > 1)
+		const bool use_omp_chunk = ((k_end - k0) > 1)
 #ifdef _OPENMP
 			&& !omp_in_parallel()
 #endif
 			;
-		#pragma omp parallel for schedule(static) if(use_omp)
+		#pragma omp parallel for schedule(static) if(use_omp_chunk)
 		for (long int k = k0; k < k_end; k++)
 		{
 			const long int kp = (k < xdim) ? k : k - zdim;
