@@ -2,6 +2,19 @@
 
 All notable changes in **RELION-5 Neon** relative to upstream **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) are documented here.
 
+## [v5.0.2] - 2026-12-20
+
+Bug-fix and build-portability release integrating community PR #1 (`@genisvalentin`) and fixing a critical OpenMP / `libfftw3_omp` threading livelock on non-smooth prime-factor 3D boxes.
+
+### Fixed
+- **OpenMP / `libfftw3_omp` spin-barrier livelock on non-smooth prime-factor 3D boxes (`src/ml_optimiser.cpp`, `src/ml_optimiser_mpi.cpp`, `src/fftw.cpp`)**: `relion_refine` and `relion_refine_mpi` previously set `FourierTransformer::setFftwPlanThreads(nr_threads)` without calling `omp_set_num_threads(nr_threads)`, causing unbounded `#pragma omp parallel` loops to spawn full-host `libgomp` spin-pools per MPI rank and livelock `libfftw3_omp` inside `initialLowPassFilterReferences()` and solvent-corrected gold-standard FSC on composite prime-factor boxes (e.g. `418^3 = 2 * 11 * 19`). Now clamps and applies `omp_set_num_threads(nr_threads)` from `--j` at the start of `MlOptimiser::read()` (before `--continue` MRC I/O), after CLI parsing, and defensively in `MlOptimiser::initialise()` / `MlOptimiserMpi::initialise()`, and guards `randomizePhasesBeyondFourier()` with `!omp_in_parallel()`. Strictly math-preserving.
+- **CUDA 11.x `nvcc` build compatibility (PR #1, `@genisvalentin`) (`src/acc/acc_ml_optimiser_impl.h`)**: Added an empty statement `(void)0;` between a range-based `for` loop and `#pragma omp critical(AccMLO_global)` in `finalizeStoreWeightedSumsBatch()` so CUDA 11.x `cudafe++` does not attach the pragma to `}` (e.g. Pascal `sm_60` builds with CUDA 11.1 + GCC 8.5).
+- **Parallel build race with own-built FFTW (PR #1, `@genisvalentin` + follow-up) (`src/apps/CMakeLists.txt`)**: Added explicit `own_fftw_lib` / `own_fftwf_lib` dependencies for `relion_gpu_base_objs`, `relion_gpu_util`, `relion_jaz_gpu_util`, `relion_gui_lib`, `relion_sycl_util`, `refine_pps_exp`, and `refine_pps_exp_mpi` so parallel builds with `FORCE_OWN_FFTW=ON` / `AMDFFTW` wait for `fftw3.h` installation.
+
+### Documentation
+- Documented `GCC >= 8` (`<charconv>`) requirement and `OMPI_CXX` / `OMPI_CC` cluster guidance in `docs/BUILD_AND_INSTALL.md`.
+- Added `OMP_WAIT_POLICY=PASSIVE` guidance for high-core-count multi-rank MPI hosts in `docs/PERFORMANCE_TUNING.md` and recorded the OpenMP / `libfftw3_omp` livelock root cause and fix in `docs/ISSUES_AND_BOTTLENECKS.md`.
+
 ## [v5.0.1] - 2026-12-19
 
 Bug-fix and public-validation release following a 5-workstation, 10-GPU, 6-GPU-tier, 4-NVIDIA-architecture (`sm_75`/`86`/`89`/`120`) public benchmark and edge-case stress campaign (`1,259 / 1,267` runs, `70 / 70` edge cases, `0` Neon GPU OOMs).
