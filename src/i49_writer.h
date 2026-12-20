@@ -102,7 +102,12 @@ struct Writer {
 				std::lock_guard<std::mutex> g(mu);
 				if (cur_err && !err) err = cur_err;
 				busy--;
-				if (!cur_err && poolOn() && pool.size() < 2) { pool.push_back(job.first); job.first = NULL; }
+				const size_t img_bytes = (job.first != NULL) ? (static_cast<size_t>(NZYXSIZE((*job.first)())) * sizeof(RFLOAT)) : 0;
+				if (!cur_err && poolOn() && pool.size() < 2 && img_bytes <= (128ULL << 20))
+				{
+					pool.push_back(job.first);
+					job.first = NULL;
+				}
 			}
 			delete job.first;
 			cv_done.notify_all();

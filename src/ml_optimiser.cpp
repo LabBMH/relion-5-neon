@@ -2417,7 +2417,10 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
             mymodel.write(fn_root2 + "_half" + integerToString(random_subset), sampling, do_write_bild);
         }
         else
+        {
+            i49w::AsyncScopeGuard i49_guard(iter > 0 && iter < nr_iter && do_grad && getVdamPipeOptMode() > 0);
             mymodel.write(fn_root2, sampling, do_write_bild, false);
+        }
     }
 
     // And write the mydata to file
@@ -5512,12 +5515,40 @@ void MlOptimiser::expectation()
             gpuOptimisers.size() == gpuOptimiserDeviceMap.size())
         {
             const auto vdam_t_gp0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < accDataBundles.size(); i++)
+            if (accDataBundles.size() > 1 && getVdamPipeOptMode() > 0)
             {
-                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
-                const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
-                                                    ? &gpu_direct_ppref_uploaded : NULL;
-                bundle->prepareForNextIteration(direct_vec);
+                std::exception_ptr prep_exc = nullptr;
+                #pragma omp parallel for schedule(static, 1) num_threads((int)accDataBundles.size())
+                for (int i = 0; i < (int)accDataBundles.size(); i++)
+                {
+                    try
+                    {
+                        MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                        const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
+                                                            ? &gpu_direct_ppref_uploaded : NULL;
+                        bundle->prepareForNextIteration(direct_vec);
+                    }
+                    catch (...)
+                    {
+                        #pragma omp critical(prep_next_iter_exc)
+                        {
+                            if (!prep_exc)
+                                prep_exc = std::current_exception();
+                        }
+                    }
+                }
+                if (prep_exc)
+                    std::rethrow_exception(prep_exc);
+            }
+            else
+            {
+                for (size_t i = 0; i < accDataBundles.size(); i++)
+                {
+                    MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                    const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
+                                                        ? &gpu_direct_ppref_uploaded : NULL;
+                    bundle->prepareForNextIteration(direct_vec);
+                }
             }
             for (size_t i = 0; i < gpuOptimisers.size(); i++)
             {
@@ -7373,6 +7404,43 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             {
                 size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
                 chunk_sz = std::min<size_t>((size_t)target_batch, std::max<size_t>(1, per_thr));
+            }
+        }
+        else if (getVdamPipeOptMode() > 0 && do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
+                 mymodel.ref_dim == 2 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
+                 !mydata.is_tomo && !do_helical_refine && nr_threads > 0)
+        {
+            static const int a2_2d_mode_env = [] {
+                const char *e = std::getenv("RELION_A2_2D");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            static const int a2_2d_batch_env = [] {
+                const char *e = std::getenv("RELION_A2_2D_BATCH");
+                int v = (e && *e) ? std::atoi(e) : 16;
+                return (v < 2) ? 2 : ((v > 32) ? 32 : v);
+            }();
+            int target_2d = (a2_2d_mode_env > 0) ? a2_2d_batch_env : 1;
+            if (target_2d > 1 && !accDataBundles.empty())
+            {
+                int max_tier = 0;
+                for (size_t bi = 0; bi < accDataBundles.size(); bi++)
+                {
+                    MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[bi];
+                    if (b != NULL && b->allocator != NULL)
+                    {
+                        const int t = b->allocator->getVramAdmissionTier();
+                        if (t > max_tier) max_tier = t;
+                    }
+                }
+                if (max_tier >= 2)
+                    target_2d = 1;
+                else if (max_tier == 1)
+                    target_2d = std::min(target_2d, 8);
+            }
+            if (target_2d > 1)
+            {
+                size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
+                chunk_sz = std::min<size_t>((size_t)target_2d, std::max<size_t>(1, per_thr));
             }
         }
 #endif

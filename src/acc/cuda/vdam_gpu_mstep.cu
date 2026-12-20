@@ -4,6 +4,8 @@
  * Wave F-C: GPU-Resident Multi-GPU VDAM M-Step, Multi-GPU Direct-PPref P2P
  * Broadcast, Persistent cuFFT/Scratch Caches, and VDAM Trim Gating.
  ***************************************************************************/
+#include <unordered_map>
+#include "src/acc/settings.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
 
 #ifdef _CUDA_ENABLED
@@ -2783,6 +2785,22 @@ struct VdamGpuState::Impl {
     float2 *d2_proj_f2 = nullptr;               size_t cap2_proj_f2 = 0;
     double *d2_trans_tmp = nullptr;             size_t cap2_trans_tmp = 0;
     double *d2_misc = nullptr;                  size_t cap2_misc = 0;
+    std::unordered_map<int, cudaStream_t> peer_streams2d;
+
+    cudaStream_t getPeerStream2D(int dev_id) {
+        auto it = peer_streams2d.find(dev_id);
+        if (it != peer_streams2d.end())
+            return it->second;
+        ScopedDevice g(dev_id);
+        if (!g.ok) return nullptr;
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        peer_streams2d[dev_id] = s;
+        return s;
+    }
 
     // ---- 3D GPU-resident storage (class c owned by owner = c % N on gpu_devices[owner]) ----
     struct Class3DRes {
@@ -2998,6 +3016,17 @@ struct VdamGpuState::Impl {
                 if (st2d)         { cudaStreamDestroy(st2d); st2d = nullptr; }
                 cudaGetLastError();
             }
+            for (auto &kv : peer_streams2d) {
+                if (kv.second) {
+                    ScopedDevice gp(kv.first);
+                    if (gp.ok) {
+                        cudaStreamSynchronize(kv.second);
+                        cudaStreamDestroy(kv.second);
+                        cudaGetLastError();
+                    }
+                }
+            }
+            peer_streams2d.clear();
         }
         else if (ref_dim == 3)
         {
@@ -3365,18 +3394,19 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             {
                 ScopedDevice gs(bv.device_id);
                 if (!gs.ok) return false;
+                cudaStream_t pst = (getVdamPipeOptMode() > 0) ? impl_->getPeerStream2D(bv.device_id) : nullptr;
                 for (int j = 0; j < n_bproj; j++)
                 {
                     float *dst_h = h_pack + static_cast<size_t>(j) * 3ULL * bp_elems;
-                    if (cudaMemcpyAsync(dst_h,                 bv.d_real[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess ||
-                        cudaMemcpyAsync(dst_h + bp_elems,      bv.d_imag[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess ||
-                        cudaMemcpyAsync(dst_h + 2 * bp_elems,  bv.d_weight[j], bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess)
+                    if (cudaMemcpyAsync(dst_h,                 bv.d_real[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess ||
+                        cudaMemcpyAsync(dst_h + bp_elems,      bv.d_imag[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess ||
+                        cudaMemcpyAsync(dst_h + 2 * bp_elems,  bv.d_weight[j], bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess)
                     {
                         cudaGetLastError();
                         return false;
                     }
                 }
-                if (cudaStreamSynchronize(0) != cudaSuccess)
+                if (cudaStreamSynchronize(pst) != cudaSuccess)
                 {
                     cudaGetLastError();
                     return false;
@@ -4621,8 +4651,25 @@ bool VdamGpuState::computeAndUploadProjectors2D(
 
     struct TransientScratchGuard {
         VdamGpuState::Impl *im;
-        ~TransientScratchGuard() { im->releaseTransientScratch(/*release_bp=*/true); }
-    } scratch_guard{impl_};
+        int dev0_id;
+        size_t reserve_b;
+        bool succeeded = false;
+        ~TransientScratchGuard() {
+            // Keep 2D transient scratch alive across VDAM iterations only when VRAM headroom is ample
+            // (>30% free AND > reserve + 512 MiB so tight-VRAM GPUs never get throttled in E-step).
+            bool keep_scratch_vram = false;
+            if (succeeded && (getVdamPipeOptMode() > 0) && !shouldTrimSlabsForVdam(dev0_id, false))
+            {
+                ScopedDevice g(dev0_id);
+                size_t mfree = 0, mtot = 0;
+                if (g.ok && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess)
+                    keep_scratch_vram = (mfree > reserve_b + (512ULL << 20));
+                cudaGetLastError();
+            }
+            if (!keep_scratch_vram)
+                im->releaseTransientScratch(/*release_bp=*/true);
+        }
+    } scratch_guard{impl_, dev0, reserve, false};
 
     const size_t fft_img_bytes = static_cast<size_t>(padoridim) * out_x * sizeof(cufftDoubleComplex);
     const int max_B = std::max(1, std::min(32, static_cast<int>((160ULL << 20) / std::max<size_t>(1, fft_img_bytes))));
@@ -4692,18 +4739,18 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                                       static_cast<size_t>(in_x) * sizeof(float2), pad_size,
                                       cudaMemcpyDeviceToDevice, st) != cudaSuccess)
                     return false;
-                if (db.layered_array != nullptr)
-                {
-                    cudaMemcpy3DParms cp = {0};
-                    cp.srcPtr = make_cudaPitchedPtr(const_cast<float2*>(src_f2), static_cast<size_t>(in_x) * sizeof(float2),
-                                                    static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
-                    cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
-                    cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(c));
-                    cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), 1);
-                    cp.kind = cudaMemcpyDeviceToDevice;
-                    if (cudaMemcpy3DAsync(&cp, st) != cudaSuccess)
-                        return false;
-                }
+            }
+            if (db.layered_array != nullptr)
+            {
+                cudaMemcpy3DParms cp = {0};
+                cp.srcPtr = make_cudaPitchedPtr(const_cast<float2*>(impl_->d2_proj_f2), static_cast<size_t>(in_x) * sizeof(float2),
+                                                static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
+                cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
+                cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
+                cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
+                cp.kind = cudaMemcpyDeviceToDevice;
+                if (cudaMemcpy3DAsync(&cp, st) != cudaSuccess)
+                    return false;
             }
         }
 
@@ -4744,7 +4791,16 @@ bool VdamGpuState::computeAndUploadProjectors2D(
             std::lock_guard<std::mutex> slk(stage.mu);
             float2 *h_f2 = static_cast<float2*>(stage.ensure(batch_bytes));
             if (!h_f2) return false;
-            if (cudaMemcpy(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+            if (getVdamPipeOptMode() > 0)
+            {
+                if (cudaMemcpyAsync(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess)
+                {
+                    cudaGetLastError();
+                    return false;
+                }
+            }
+            else if (cudaMemcpy(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
             {
                 cudaGetLastError();
                 return false;
@@ -4754,6 +4810,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                 if (db.device_id == dev0) continue;
                 ScopedDevice gd(db.device_id);
                 if (!gd.ok) return false;
+                cudaStream_t pst = (getVdamPipeOptMode() > 0) ? impl_->getPeerStream2D(db.device_id) : nullptr;
                 for (int b = 0; b < B; b++)
                 {
                     const int c = off + b;
@@ -4761,7 +4818,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                     if (cudaMemcpy2DAsync(db.tex2d_ptrs[c], db.tex2d_pitches[c],
                                           src_h, static_cast<size_t>(in_x) * sizeof(float2),
                                           static_cast<size_t>(in_x) * sizeof(float2), pad_size,
-                                          cudaMemcpyHostToDevice, 0) != cudaSuccess)
+                                          cudaMemcpyHostToDevice, pst) != cudaSuccess)
                     {
                         cudaGetLastError();
                         return false;
@@ -4777,13 +4834,13 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                     cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
                     cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
                     cp.kind = cudaMemcpyHostToDevice;
-                    if (cudaMemcpy3DAsync(&cp, 0) != cudaSuccess)
+                    if (cudaMemcpy3DAsync(&cp, pst) != cudaSuccess)
                     {
                         cudaGetLastError();
                         return false;
                     }
                 }
-                if (cudaStreamSynchronize(0) != cudaSuccess)
+                if (cudaStreamSynchronize(pst) != cudaSuccess)
                 {
                     cudaGetLastError();
                     return false;
@@ -4792,6 +4849,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
         }
     }
 
+    scratch_guard.succeeded = true;
     return true;
 }
 

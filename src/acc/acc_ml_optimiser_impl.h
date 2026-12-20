@@ -268,6 +268,8 @@ static inline void h7s10EnsureHost(OptimisationParamters &op)
 	MultidimArray<Complex > *dst[2] = { &op.Fimg.at(0), &op.Fimg_nomask.at(0) };
 	for (int k = 0; k < 2; k++)
 	{
+		if (src[k]->getHostPtr() == NULL)
+			src[k]->hostAlloc();
 		src[k]->cpToHost();
 		src[k]->streamSync();
 		MultidimArray<Complex > &o = *dst[k];
@@ -1161,6 +1163,103 @@ void getFourierTransformsAndCtfs(long int part_id,
 #endif
 #endif
 
+#ifdef _CUDA_ENABLED
+                const int pipe_opt_mode = getVdamPipeOptMode();
+                if (pipe_opt_mode > 0)
+                {
+                    if (pipe_opt_mode == 2)
+                    {
+                        static std::atomic<int> bg_checked(0);
+                        const int cidx = bg_checked.fetch_add(1, std::memory_order_relaxed);
+                        if (cidx < 8)
+                        {
+                            // End-to-end live self-check: compare actual masked d_img output of
+                            // cuda_kernel_cosineFilterFromSums against reference cosineFilter(bg_ref)
+                            const XFLOAT s_ref  = AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum);
+                            const XFLOAT sb_ref = AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum_bg);
+                            const RFLOAT bg_ref = (s_ref > (XFLOAT)0.0) ? ((RFLOAT)sb_ref / (RFLOAT)s_ref) : (RFLOAT)0.0;
+
+                            AccDataTypes::Image<XFLOAT> ref_img(d_img.getx(), d_img.gety(), d_img.getz(), ptrFactory);
+                            ref_img.setStream(d_img.getStream());
+                            ref_img.allAlloc();
+                            HANDLE_ERROR(cudaMemcpyAsync(~ref_img, ~d_img, d_img.getxyz() * sizeof(XFLOAT),
+                                                         cudaMemcpyDeviceToDevice, d_img.getStream()));
+
+                            if (baseMLO->do_zero_mask)
+                                RandomImage.setAccPtr(d_img);
+                            AccUtilities::cosineFilter(
+                                ref_img,
+                                baseMLO->do_zero_mask,
+                                RandomImage,
+                                radius,
+                                radius_p,
+                                cosine_width,
+                                bg_ref);
+
+                            AccUtilities::cosineFilterFromSums(
+                                d_img,
+                                baseMLO->do_zero_mask,
+                                RandomImage,
+                                radius,
+                                radius_p,
+                                cosine_width,
+                                softMaskSum,
+                                softMaskSum_bg);
+
+                            LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+                            if (d_img.getHostPtr() == NULL)
+                                d_img.hostAlloc();
+                            d_img.cpToHost();
+                            ref_img.cpToHost();
+                            d_img.streamSync();
+
+                            double max_abs = 0.0, max_ref = 1.0;
+                            const size_t nvox = d_img.getxyz();
+                            for (size_t vi = 0; vi < nvox; vi++)
+                            {
+                                const double gv = (double)d_img[vi];
+                                const double rv = (double)ref_img[vi];
+                                const double ad = std::fabs(gv - rv);
+                                if (std::fabs(rv) > max_ref) max_ref = std::fabs(rv);
+                                if (ad > max_abs) max_abs = ad;
+                                if (!std::isfinite(ad))
+                                {
+                                    REPORT_ERROR("RELION_VDAM_PIPE_OPT=2 self-check FAILED: non-finite diff in cosineFilterFromSums");
+                                }
+                            }
+                            if (max_abs > 1e-4 * max_ref)
+                            {
+                                REPORT_ERROR("RELION_VDAM_PIPE_OPT=2 self-check FAILED in cosineFilterFromSums: max_abs="
+                                    + std::to_string(max_abs) + " max_ref=" + std::to_string(max_ref));
+                            }
+                            if (cidx == 7)
+                                std::cout << " [RELION_VDAM_PIPE_OPT=2] PASS: verified 8 end-to-end cosineFilterFromSums images (max_rel_err="
+                                          << (max_abs / max_ref) << ")" << std::endl;
+
+                            CTOC(accMLO->timer,"applyMask");
+                            goto after_apply_mask;
+                        }
+                    }
+
+                    //avoid kernel-calls warning about null-pointer for RandomImage
+                    if (baseMLO->do_zero_mask)
+                        RandomImage.setAccPtr(d_img);
+
+                    AccUtilities::cosineFilterFromSums(
+                        d_img,
+                        baseMLO->do_zero_mask,
+                        RandomImage,
+                        radius,
+                        radius_p,
+                        cosine_width,
+                        softMaskSum,
+                        softMaskSum_bg);
+
+                    LAUNCH_PRIVATE_ERROR(cudaGetLastError(),accMLO->errorStatus);
+                    CTOC(accMLO->timer,"applyMask");
+                    goto after_apply_mask;
+                }
+#endif
                 // Finalize the background value
                 bg_val = (RFLOAT) AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum_bg) /
                     (RFLOAT) AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum);
@@ -1194,6 +1293,9 @@ void getFourierTransformsAndCtfs(long int part_id,
 #endif
 
             CTOC(accMLO->timer,"applyMask");
+#ifdef _CUDA_ENABLED
+            after_apply_mask:;
+#endif
         }
 
         // ------------------------------------------------------------------------------------------

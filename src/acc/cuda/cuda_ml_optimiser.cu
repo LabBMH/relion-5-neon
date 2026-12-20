@@ -853,7 +853,7 @@ void MlOptimiserCuda::refreshForNextIteration()
 	{
 		resetData();
 	}
-	else
+	else if (getVdamPipeOptMode() == 0 || !baseMLO->persist_gpu_bundles)
 	{
 		transformer1.clear();
 		transformer2.clear();

@@ -2,6 +2,25 @@
 #define ACC_SETTINGS_H_
 
 #include "src/macros.h"
+#include <cstdlib>
+
+// Runtime toggle for VDAM / E-step host-pipeline optimizations:
+//   0 = legacy behavior (per-particle syncs, per-iter cuFFT clear, single-shard CTF cache, per-iter scratch free)
+//   1 = optimized (GPU-fused softmask bg, sync-free h7s10 FFT, pinned H2D ring, sharded/auto-bypass CTF cache, persistent cuFFT & VDAM scratch) [default]
+//   2 = optimized + live end-to-end numerical self-check against reference host/CUB path
+inline int getVdamPipeOptMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_VDAM_PIPE_OPT");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
 
 #ifdef ACC_DOUBLE_PRECISION
 	#define XFLOAT double
