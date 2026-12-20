@@ -447,6 +447,10 @@ static void TranslateAndNormCorrect(MultidimArray<RFLOAT > &img_in,
 
 			XFLOAT *acquire(int cur_dev, size_t n, int &slot_out)
 			{
+				// Cap per-thread pinned ring to <= 16 MiB/slot (covers all 2D boxes and small 3D
+				// boxes up to 160^3; large 3D subtomograms fall back to pageable allocation).
+				if (n * sizeof(XFLOAT) > (16ULL << 20))
+					return nullptr;
 				if (!resetEventsForDevice(cur_dev))
 					return nullptr;
 				const int s = next_slot;

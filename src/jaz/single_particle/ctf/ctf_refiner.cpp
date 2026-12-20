@@ -613,6 +613,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 				cfg.do_aberr = do_aberr_fit ? 1 : 0;
 				cfg.do_mag = do_mag_fit ? 1 : 0;
 				cfg.keep_accum_in_vram = write_temp_files ? 0 : 1;
+				cfg.nr_omp_threads = std::max(1, nr_omp_threads);
 
 				std::string fail_reason;
 				CudaCtfRefineContext* raw_ctx = cudaCtfRefineCreate(

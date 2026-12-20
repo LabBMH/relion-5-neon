@@ -368,13 +368,35 @@ public:
 
 	explicit MrcsFdCache(size_t max_entries = 0)
 	{
+		const bool nfs_opt = (getIoNfsOptMode() > 0);
+		struct rlimit rl;
+		bool have_rl = (::getrlimit(RLIMIT_NOFILE, &rl) == 0);
+		// On standard Linux desktops/servers, soft RLIMIT_NOFILE defaults to 1024 while
+		// hard limit is 1048576. Raising soft limit (unprivileged, up to 16384) prevents
+		// 0%-hit-rate LRU thrashing on multi-thousand-micrograph NFS datasets while
+		// staying strictly bounded inside locked containers (where rlim_max == 1024).
+		if (nfs_opt && max_entries == 0 && have_rl)
+		{
+			const rlim_t target = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 16384)
+			                      ? static_cast<rlim_t>(16384) : rl.rlim_max;
+			if (rl.rlim_cur < target)
+			{
+				struct rlimit next_rl = rl;
+				next_rl.rlim_cur = target;
+				if (::setrlimit(RLIMIT_NOFILE, &next_rl) == 0)
+					rl.rlim_cur = target;
+			}
+		}
+
 		size_t cap = max_entries;
+		bool explicit_env = false;
 		if (cap == 0)
 		{
-			cap = (getIoNfsOptMode() > 0) ? 512 : 96;
+			cap = nfs_opt ? 4096 : 96;
 			const char *env = std::getenv("RELION_MRCS_FD_CACHE");
 			if (env != NULL && env[0] != '\0')
 			{
+				explicit_env = true;
 				long v = std::strtol(env, NULL, 10);
 				if (v <= 0)
 					cap = 0;
@@ -382,15 +404,11 @@ public:
 					cap = static_cast<size_t>(v);
 			}
 		}
-		if (cap > 0)
+		if (cap > 0 && have_rl && rl.rlim_cur > 64)
 		{
-			struct rlimit rl;
-			if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 64)
-			{
-				const size_t safe_cap = static_cast<size_t>(rl.rlim_cur / 4);
-				if (cap > safe_cap)
-					cap = safe_cap;
-			}
+			const size_t safe_cap = static_cast<size_t>(explicit_env ? (rl.rlim_cur / 2) : (rl.rlim_cur / 4));
+			if (cap > safe_cap)
+				cap = safe_cap;
 		}
 		max_entries_ = cap;
 	}

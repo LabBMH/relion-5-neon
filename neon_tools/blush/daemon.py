@@ -192,7 +192,11 @@ class BlushDaemonServer:
                     major, _ = torch.cuda.get_device_capability(dev)
                     if major >= 8:
                         with torch.cuda.device(dev):
-                            if torch.cuda.is_bf16_supported():
+                            try:
+                                supported = torch.cuda.is_bf16_supported(including_emulation=False)
+                            except TypeError:
+                                supported = torch.cuda.is_bf16_supported()
+                            if supported:
                                 return "bf16"
                 except Exception:
                     return "fp32"
@@ -445,7 +449,8 @@ class BlushDaemonServer:
                     req = json.loads(line)
                     cmd = req.get("cmd", "run")
                     if cmd == "ping":
-                        conn.sendall(b'{"status":"ok"}\n')
+                        pong = json.dumps({"status": "ok", "num_workers": max(1, len(self.devices))}) + "\n"
+                        conn.sendall(pong.encode("utf-8"))
                         conn.close()
                     elif cmd == "shutdown":
                         conn.sendall(b'{"status":"ok"}\n')

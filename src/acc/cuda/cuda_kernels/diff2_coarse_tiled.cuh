@@ -1129,8 +1129,17 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	if (bps <= 0)
 	{
 		auto kfn = KSel<PIPE, RO, RT, TO, TT, PC, G, EXPANDED>::fn;
-		if (envInt("RELION_D2C_CARVEOUT", -1) >= 0)
-			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, envInt("RELION_D2C_CARVEOUT", -1));
+		const int env_carve = envInt("RELION_D2C_CARVEOUT", -1);
+		if (env_carve >= 0)
+		{
+			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
+		}
+		else
+		{
+			const relion_cuda::DeviceProfile &dp = relion_cuda::getDeviceProfile(dev);
+			if (dp.major == 7 && dp.minor == 5)
+				cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
 		if (dev < 64) bps_cache[dev].store(bps, std::memory_order_relaxed);
@@ -1141,12 +1150,14 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	int base = gx * gz;
 	int target = 2 * numSMs() * bps;             // aim for ~2 full waves
 	int ksplit = forcedKsplit() > 0 ? forcedKsplit() : (target + base - 1) / base;
-	// H13: at most 16 pixel splits. Worker threads launch concurrently, so the two-wave target per launch over-splits
-	// small local searches (more partial-sum atomics, no gain in fill); forced 8 or 16 both beat the uncapped value on
-	// FIX-BG-L3 (local it11-20 -0.4 s). RELION_H13_KSPLIT_CAP=<n> (0 = uncapped).
-	static const int ksplit_cap = envInt("RELION_H13_KSPLIT_CAP", 16);
+	// H13: scale pixel-split cap with SM count (16 on <=64 SM GPUs, up to 42 on 170-SM GPUs)
+	// so high-SM GPUs (L40S/H100/RTX 5090/B200) saturate on small local searches while avoiding
+	// excess partial-sum atomics on mid/low SM cards. RELION_H13_KSPLIT_CAP=<n> (0 = uncapped).
+	static const int env_ksplit_cap = envInt("RELION_H13_KSPLIT_CAP", -1);
+	const int ksplit_cap = (env_ksplit_cap >= 0) ? env_ksplit_cap : std::max(16, numSMs() / 4);
 	const int l2_opt = getSmallL2OptMode();
-	const bool small_l2 = !relion_cuda::isLargeL2(relion_cuda::getDeviceProfile(dev));
+	const relion_cuda::DeviceProfile &dev_prof = relion_cuda::getDeviceProfile(dev);
+	const bool sub_tex_l2 = (dev_prof.l2Bytes > 0 && dev_prof.l2Bytes < (64 << 20));
 	if (forcedKsplit() <= 0 && ksplit_cap > 0 && ksplit > ksplit_cap) ksplit = ksplit_cap;
 	int maxsplit = (chunks + 1) / 2;              // keep >= 2 super-chunks per split
 	if (ksplit > maxsplit) ksplit = maxsplit;
@@ -1154,8 +1165,10 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	int cps = (chunks + ksplit - 1) / ksplit;
 	ksplit = (chunks + cps - 1) / cps;
 
-	const bool do_swizzle = (l2_opt >= 1) && (small_l2 || l2_opt == 2)
-	                     && (gz > 1 || ksplit > 1)
+	// Swizzling dim3(gz, gx, ksplit) only changes CTA launch order when gz > 1 (when gz == 1,
+	// dim3(1, gx, ksplit) and dim3(gx, ksplit, 1) have identical linear CTA order).
+	const bool do_swizzle = (l2_opt >= 1) && (sub_tex_l2 || l2_opt == 2)
+	                     && (gz > 1)
 	                     && (gx <= 65535) && (ksplit <= 65535);
 	const int kdbg = (dbgMode() & ~4) | (do_swizzle ? 4 : 0);
 	dim3 grid = do_swizzle ? dim3(gz, gx, ksplit) : dim3(gx, ksplit, gz);
@@ -1301,8 +1314,17 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 	int bps = (dev < 64) ? bps_cache[dev].load(std::memory_order_relaxed) : 0;
 	if (bps <= 0)
 	{
-		if (envInt("RELION_D2C_CARVEOUT", -1) >= 0)
-			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, envInt("RELION_D2C_CARVEOUT", -1));
+		const int env_carve = envInt("RELION_D2C_CARVEOUT", -1);
+		if (env_carve >= 0)
+		{
+			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
+		}
+		else
+		{
+			const relion_cuda::DeviceProfile &dp = relion_cuda::getDeviceProfile(dev);
+			if (dp.major == 7 && dp.minor == 5)
+				cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
 		if (dev < 64) bps_cache[dev].store(bps, std::memory_order_relaxed);
@@ -1312,15 +1334,16 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 	int base = gx;                                // gz = 1: all T <= 64 handled in one CTA!
 	int target = 2 * numSMs() * bps;              // aim for ~2 full waves across all SMs
 	int ksplit = forcedKsplit() > 0 ? forcedKsplit() : (target + base - 1) / base;
-	// With gz=1 (2x-3x fewer z-blocks than cfg=50), allow up to 32 pixel splits by default so small O=150..500
-	// still fills all 128 SMs cleanly on RTX 4090; explicit RELION_D2C_WIDET_KSPLIT_CAP or RELION_H13_KSPLIT_CAP overrides.
-	static const int widet_ksplit_cap = []() {
+	// With gz=1, scale pixel-split cap with SM count (>=32, up to 42+ on 170-SM GPUs);
+	// explicit RELION_D2C_WIDET_KSPLIT_CAP or RELION_H13_KSPLIT_CAP overrides.
+	static const int env_widet_ksplit_cap = []() {
 		if (const char *s = getenv("RELION_D2C_WIDET_KSPLIT_CAP"))
 			if (*s) return atoi(s);
 		if (const char *s = getenv("RELION_H13_KSPLIT_CAP"))
 			if (*s) return atoi(s);
-		return 32;
+		return -1;
 	}();
+	const int widet_ksplit_cap = (env_widet_ksplit_cap >= 0) ? env_widet_ksplit_cap : std::max(32, numSMs() / 4);
 	if (forcedKsplit() <= 0 && widet_ksplit_cap > 0 && ksplit > widet_ksplit_cap)
 		ksplit = widet_ksplit_cap;
 	int maxsplit = (chunks + 1) / 2;              // keep >= 2 super-chunks per split

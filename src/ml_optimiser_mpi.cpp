@@ -25,6 +25,9 @@
 #include "src/acc/acc_ctf_cache_job.h"
 #include "src/i49_writer.h"
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h>
@@ -1153,14 +1156,14 @@ void MlOptimiserMpi::initialiseWorkLoad()
 			const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
 			const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
 
-			std::vector<std::string> candidates;
+			std::vector<std::pair<std::string, int> > candidates;
 			if (node->isLeader())
 			{
 				if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
-					if (e[0] != '\0') candidates.emplace_back(e);
+					if (e[0] != '\0') candidates.emplace_back(e, 1);
 				if (const char *e = std::getenv("TMPDIR"))
-					if (e[0] != '\0') candidates.emplace_back(e);
-				candidates.emplace_back("/tmp");
+					if (e[0] != '\0') candidates.emplace_back(e, 0);
+				candidates.emplace_back("/tmp", 0);
 			}
 			int n_cand = (int)candidates.size();
 			node->relion_MPI_Bcast(&n_cand, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -1168,9 +1171,11 @@ void MlOptimiserMpi::initialiseWorkLoad()
 			std::string chosen_dir;
 			for (int c = 0; c < n_cand && est_bytes > 0; c++)
 			{
-				std::string root = node->isLeader() ? candidates[c] : std::string();
+				std::string root = node->isLeader() ? candidates[c].first : std::string();
+				int is_explicit_root = node->isLeader() ? candidates[c].second : 0;
 				int rlen = (int)root.size();
 				node->relion_MPI_Bcast(&rlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				node->relion_MPI_Bcast(&is_explicit_root, 1, MPI_INT, 0, MPI_COMM_WORLD);
 				if (!node->isLeader())
 					root.resize((size_t)rlen);
 				if (rlen > 0)
@@ -1178,7 +1183,7 @@ void MlOptimiserMpi::initialiseWorkLoad()
 				while (root.size() > 1 && root.back() == '/')
 					root.pop_back();
 
-				// Check path safety, write access, and >= need_bytes on every rank that will stage files
+				// Check path safety, non-tmpfs (unless explicit root), write access, and >= need_bytes
 				const bool rank_stages = do_parallel_disc_io ? !node->isLeader() : node->isLeader();
 				int local_ok = 1;
 				if (rank_stages)
@@ -1192,6 +1197,18 @@ void MlOptimiserMpi::initialiseWorkLoad()
 						      (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
 							safe = false;
 					}
+#ifdef __linux__
+					if (safe && !is_explicit_root)
+					{
+						struct statfs sfs;
+						if (::statfs(root.c_str(), &sfs) == 0)
+						{
+							const unsigned long ft = static_cast<unsigned long>(sfs.f_type);
+							if (ft == 0x01021994UL /* TMPFS_MAGIC */ || ft == 0x858458f6UL /* RAMFS_MAGIC */)
+								safe = false;
+						}
+					}
+#endif
 					if (safe && ::access(root.c_str(), W_OK | X_OK) == 0)
 					{
 						struct statvfs vfs;
@@ -1778,6 +1795,21 @@ void MlOptimiserMpi::expectation()
 	std::vector<unsigned> threadcountOnDevice;
 	MPI_Barrier(MPI_COMM_WORLD);
 
+	// Query co-located rank count once on this node for hardware-adaptive pinned RAM caps
+	if (mpi_local_node_ranks <= 0)
+	{
+		mpi_local_node_ranks = 1;
+		MPI_Comm shm_comm = MPI_COMM_NULL;
+		if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, node->rank, MPI_INFO_NULL, &shm_comm) == MPI_SUCCESS &&
+		    shm_comm != MPI_COMM_NULL)
+		{
+			int lsize = 1;
+			MPI_Comm_size(shm_comm, &lsize);
+			mpi_local_node_ranks = std::max(1, lsize);
+			MPI_Comm_free(&shm_comm);
+		}
+	}
+
 	if (do_gpu && ! node->isLeader())
 	{
 		for (int i = 0; i < gpuDevices.size(); i ++)
@@ -1796,11 +1828,13 @@ void MlOptimiserMpi::expectation()
 
 		threadcountOnDevice.assign(accDataBundles.size(), 0);
 		const bool cap_gpu_thr = shouldCapGpuScorerThreads();
-		const unsigned max_sc = (unsigned)getMaxGpuScorers();
 
 		for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
 		{
 			const int bidx = gpuOptimiserDeviceMap[i];
+			const int dev_id = gpuDevices[bidx];
+			const int sharing = (bidx >= 0 && bidx < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[bidx]) : 1;
+			const unsigned max_sc = (unsigned)getMaxGpuScorers(dev_id, sharing);
 			if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
 				continue;
 			std::stringstream didSs;
@@ -1816,7 +1850,7 @@ void MlOptimiserMpi::expectation()
 			if (!logged_mpi_cap.exchange(true, std::memory_order_acq_rel))
 			{
 				std::cout << " Note: capping concurrent GPU 3D E-step workers per rank to " << gpuOptimisers.size()
-				          << " (" << max_sc << "/GPU; full --j " << nr_threads
+				          << " (hardware-adaptive per GPU; full --j " << nr_threads
 				          << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
 				          << std::endl;
 			}
@@ -1832,6 +1866,14 @@ void MlOptimiserMpi::expectation()
 			HANDLE_ERROR(accGPUSetDevice(did));
 			HANDLE_ERROR(accGPUDeviceSynchronize());
 		}
+	}
+
+	// Broadcast actual max follower GPU worker count to leader for accurate guided tail chunking
+	{
+		int local_gpu_thr = (do_gpu && !node->isLeader()) ? (int)gpuOptimisers.size() : 0;
+		int global_max_gpu_thr = 0;
+		MPI_Allreduce(&local_gpu_thr, &global_max_gpu_thr, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+		mpi_max_follower_gpu_thr = global_max_gpu_thr;
 	}
 
 	// Ensure all follower ranks have finished fixed-size projector/backprojector allocation
@@ -2091,9 +2133,10 @@ void MlOptimiserMpi::expectation()
 #else
 				const bool leader_cap = false;
 #endif
-				const long int eff_floor_thr = leader_cap
-					? std::min<long int>((long int)nr_threads, (long int)getMaxGpuScorers())
-					: (long int)nr_threads;
+				const long int eff_floor_thr = (leader_cap && mpi_max_follower_gpu_thr > 0)
+					? (long int)mpi_max_follower_gpu_thr
+					: (leader_cap ? std::min<long int>((long int)nr_threads, (long int)getMaxGpuScorers())
+					              : (long int)nr_threads);
 				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, eff_floor_thr));
 				const long int denom = d1_pool_div * half_followers;
 				const long int guided = (remaining + denom - 1) / denom;
@@ -2706,9 +2749,31 @@ void MlOptimiserMpi::expectation()
 					}
 					if (overwrite_bpref)
 						bpref_needs_overwrite = false;
-					// Keep persistent pinned staging cached up to 2 GiB/rank across iterations;
-					// release oversized (>= 2 GiB, e.g. 512^3) buffers before M-step host RAM pressure.
-					if (refine_thr_opt == 0 || (size_t)stage.cap * 3ULL * sizeof(XFLOAT) > (2ULL << 30))
+					// Dynamically bound persistent pinned staging to available host RAM / co-located ranks
+					// (64 MiB..1 GiB/rank) so 8-GPU nodes & 16-32 GiB desktops never lock excessive RAM through M-step.
+					size_t persist_cap = (512ULL << 20);
+					{
+						size_t avail_ram = 0;
+						std::ifstream mi("/proc/meminfo");
+						std::string mline;
+						while (std::getline(mi, mline))
+						{
+							if (mline.compare(0, 13, "MemAvailable:") == 0)
+							{
+								std::istringstream iss(mline.substr(13));
+								size_t mkb = 0;
+								if (iss >> mkb)
+									avail_ram = mkb * 1024ULL;
+								break;
+							}
+						}
+						if (avail_ram > 0)
+						{
+							const size_t per_rank_share = avail_ram / (static_cast<size_t>(std::max(1, mpi_local_node_ranks)) * 16ULL);
+							persist_cap = std::max<size_t>(64ULL << 20, std::min<size_t>(1ULL << 30, per_rank_share));
+						}
+					}
+					if (refine_thr_opt == 0 || (size_t)stage.cap * 3ULL * sizeof(XFLOAT) > persist_cap)
 						stage.release();
 
 					for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
@@ -3918,9 +3983,14 @@ void MlOptimiserMpi::maximization()
 		if (!node->isLeader() && !owned_classes.empty())
 		{
 			const int blush_mode = getBlushMpiParallelMode();
+			const int daemon_workers = BlushDaemonClient::instance().isActive()
+					? std::max(1, BlushDaemonClient::instance().numWorkers())
+					: 1;
+			// Scale concurrent Blush submissions to actual daemon GPU workers (honoring --j 1
+			// and scaling up to 8+ GPUs on multi-GPU nodes without oversubscribing 1-GPU hosts).
 			const int n_blush_thr = std::min<int>(
 					(int)owned_classes.size(),
-					std::max<int>(2, std::min<int>(nr_threads, 4)));
+					std::max<int>(1, std::min<int>(nr_threads, daemon_workers)));
 			std::atomic<bool> has_err(false);
 			std::exception_ptr eptr = nullptr;
 			#pragma omp parallel for schedule(dynamic, 1) num_threads(n_blush_thr) if(n_blush_thr > 1)
@@ -3999,6 +4069,18 @@ void MlOptimiserMpi::maximization()
 					else fn_chk_root = fn_out;
 					fn_chk_root.compose(fn_chk_root+"_class", iclass+1, "", 3);
 					fn_chk_root += "_chk";
+					struct BlushChkCleanupGuard {
+						std::string pfx;
+						~BlushChkCleanupGuard() {
+							std::remove((pfx + ".log").c_str());
+							std::remove((pfx + ".star").c_str());
+							std::remove((pfx + "_out.star").c_str());
+							std::remove((pfx + ".mrc").c_str());
+							std::remove((pfx + "_data_real.mrc").c_str());
+							std::remove((pfx + "_data_imag.mrc").c_str());
+							std::remove((pfx + "_weight.mrc").c_str());
+						}
+					} chk_cleanup{std::string(fn_chk_root) + "_external_reconstruct"};
 					(wsum_model.BPref[iclass]).externalReconstruct(
 							ref_vol,
 							fn_chk_root,
@@ -4019,15 +4101,6 @@ void MlOptimiserMpi::maximization()
 						ref_vol.setXmippOrigin();
 						selfTranslate(ref_vol, focused_com, DONT_WRAP);
 					}
-					// Clean up temporary self-check files
-					const std::string chk_pfx = std::string(fn_chk_root) + "_external_reconstruct";
-					std::remove((chk_pfx + ".log").c_str());
-					std::remove((chk_pfx + ".star").c_str());
-					std::remove((chk_pfx + "_out.star").c_str());
-					std::remove((chk_pfx + ".mrc").c_str());
-					std::remove((chk_pfx + "_data_real.mrc").c_str());
-					std::remove((chk_pfx + "_data_imag.mrc").c_str());
-					std::remove((chk_pfx + "_weight.mrc").c_str());
 					const size_t nv = (size_t)MULTIDIM_SIZE(mymodel.Iref[iclass]);
 					if ((size_t)MULTIDIM_SIZE(ref_vol) != nv || nv == 0)
 						REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: output volume size mismatch");

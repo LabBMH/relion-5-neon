@@ -238,7 +238,7 @@ struct PinnedHostStage {
         releaseUnlocked();
         if (bytes == 0)
             return nullptr;
-        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) == cudaSuccess && ptr != nullptr)
+        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) == cudaSuccess && ptr != nullptr)
         {
             pinned = true;
             cap = bytes;
@@ -2078,8 +2078,10 @@ bool shouldTrimSlabsForVdam(int device_id, bool dim_changed)
         cudaGetLastError();
         return true;
     }
-    // Trim only when free VRAM drops to <= 30% of total VRAM
-    return (free_b * 100ULL) <= (tot_b * 30ULL);
+    // Trim only when free VRAM drops to <= min(30% of total VRAM, 4 GiB)
+    // (avoids wasting 24-58 GiB threshold headroom on 80-192 GB A100/H100/B200 GPUs).
+    const size_t trim_thresh = std::min<size_t>((tot_b * 30ULL) / 100ULL, 4ULL << 30);
+    return free_b <= trim_thresh;
 }
 
 // ---------------------- Public API: Multi-GPU Direct-PPref Broadcast ----------------------
@@ -4805,12 +4807,37 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                 cudaGetLastError();
                 return false;
             }
+            // Pass 1: issue all async H2D copies across peer GPUs without stalling between devices.
+            // RAII sync guard ensures in-flight DMA from h_f2 is ALWAYS synchronized before slk unlocks stage.mu!
+            struct PeerSyncGuard {
+                std::vector<std::pair<int, cudaStream_t> > peers;
+                bool synced = false;
+                bool syncAll() {
+                    if (synced) return true;
+                    synced = true;
+                    bool all_ok = true;
+                    for (const auto &sp : peers)
+                    {
+                        ScopedDevice gd(sp.first);
+                        if (!gd.ok || cudaStreamSynchronize(sp.second) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            all_ok = false;
+                        }
+                    }
+                    return all_ok;
+                }
+                ~PeerSyncGuard() { syncAll(); }
+            } peer_guard;
+            peer_guard.peers.reserve(dst_bundles.size());
+
             for (const auto &db : dst_bundles)
             {
                 if (db.device_id == dev0) continue;
                 ScopedDevice gd(db.device_id);
                 if (!gd.ok) return false;
                 cudaStream_t pst = (getVdamPipeOptMode() > 0) ? impl_->getPeerStream2D(db.device_id) : nullptr;
+                peer_guard.peers.emplace_back(db.device_id, pst);
                 for (int b = 0; b < B; b++)
                 {
                     const int c = off + b;
@@ -4840,12 +4867,10 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                         return false;
                     }
                 }
-                if (cudaStreamSynchronize(pst) != cudaSuccess)
-                {
-                    cudaGetLastError();
-                    return false;
-                }
             }
+            // Pass 2: synchronize all peer streams after overlapping all PCIe links
+            if (!peer_guard.syncAll())
+                return false;
         }
     }
 

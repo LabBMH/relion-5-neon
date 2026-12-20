@@ -884,11 +884,12 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 				const bool async_polish = (getPolishGpuAsyncMode() >= 1);
 				const bool overlap_decode = async_polish && !micrographHandler->saveMem
 				                         && fc > 1 && nr_omp_threads >= 2;
+				const int max_ring_batch = std::max(1, raw_batch_sz / 2);
 				const int batch_sz = overlap_decode
-					? std::max(1, std::min(raw_batch_sz, 4))
+					? std::max(1, std::min(std::min(raw_batch_sz, 4), max_ring_batch))
 					: raw_batch_sz;
 				const int nt_extract = overlap_decode
-					? std::max(1, std::min(2, nr_omp_threads / 3))
+					? std::max(1, std::min(8, nr_omp_threads / 4))
 					: nr_omp_threads;
 				const int nt_decode = overlap_decode
 					? std::max(1, nr_omp_threads - nt_extract)

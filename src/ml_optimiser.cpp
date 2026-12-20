@@ -33,6 +33,9 @@
 
 #include <sys/time.h>
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #include <stdio.h>
 #include "src/pool_prefetch.h"
 #include <time.h>
@@ -3898,22 +3901,36 @@ void MlOptimiser::resolveAutoScratchDirectory(int verb)
     const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
     const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
 
-    std::vector<std::string> candidates;
+    std::vector<std::pair<std::string, bool> > candidates;
     if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
-        if (e[0] != '\0') candidates.emplace_back(e);
+        if (e[0] != '\0') candidates.emplace_back(e, true);
     if (const char *e = std::getenv("TMPDIR"))
-        if (e[0] != '\0') candidates.emplace_back(e);
-    candidates.emplace_back("/tmp");
+        if (e[0] != '\0') candidates.emplace_back(e, false);
+    candidates.emplace_back("/tmp", false);
 
     for (size_t c = 0; c < candidates.size(); c++)
     {
-        std::string root = candidates[c];
+        std::string root = candidates[c].first;
+        const bool is_explicit_root = candidates[c].second;
         while (root.size() > 1 && root.back() == '/')
             root.pop_back();
         if (!isSafeScratchPath(root))
             continue;
         if (::access(root.c_str(), W_OK | X_OK) != 0)
             continue;
+#ifdef __linux__
+        if (!is_explicit_root)
+        {
+            // Never silently stage tens of GiB into RAM-backed tmpfs/ramfs /tmp!
+            struct statfs sfs;
+            if (::statfs(root.c_str(), &sfs) == 0)
+            {
+                const unsigned long ft = static_cast<unsigned long>(sfs.f_type);
+                if (ft == 0x01021994UL /* TMPFS_MAGIC */ || ft == 0x858458f6UL /* RAMFS_MAGIC */)
+                    continue;
+            }
+        }
+#endif
         struct statvfs vfs;
         if (::statvfs(root.c_str(), &vfs) != 0)
             continue;
@@ -5524,15 +5541,18 @@ void MlOptimiser::expectation()
         if (shouldCapGpuScorerThreads())
         {
             std::vector<unsigned> cnt(gpuDevices.size(), 0);
-            const unsigned max_sc = (unsigned)getMaxGpuScorers();
             expected_gpu_opts = 0;
             for (size_t i = 0; i < gpuOptimiserDeviceMap.size(); i++)
             {
                 const int bidx = gpuOptimiserDeviceMap[i];
-                if (bidx >= 0 && (size_t)bidx < cnt.size() && cnt[bidx] < max_sc)
+                if (bidx >= 0 && (size_t)bidx < cnt.size())
                 {
-                    cnt[bidx]++;
-                    expected_gpu_opts++;
+                    const unsigned max_sc = (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
+                    if (cnt[bidx] < max_sc)
+                    {
+                        cnt[bidx]++;
+                        expected_gpu_opts++;
+                    }
                 }
             }
         }
@@ -5599,11 +5619,11 @@ void MlOptimiser::expectation()
 
             std::vector<unsigned> threadcountOnDevice(accDataBundles.size(),0);
             const bool cap_gpu_thr = shouldCapGpuScorerThreads();
-            const unsigned max_sc = (unsigned)getMaxGpuScorers();
 
             for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
             {
                 const int bidx = gpuOptimiserDeviceMap[i];
+                const unsigned max_sc = (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
                 if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
                     continue;
                 std::stringstream didSs;
@@ -5619,7 +5639,7 @@ void MlOptimiser::expectation()
                 if (!logged_cap.exchange(true, std::memory_order_acq_rel))
                 {
                     std::cout << " Note: capping concurrent GPU 3D E-step workers to " << gpuOptimisers.size()
-                              << " (" << max_sc << "/GPU; full --j " << nr_threads
+                              << " (hardware-adaptive per GPU; full --j " << nr_threads
                               << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
                               << std::endl;
                 }

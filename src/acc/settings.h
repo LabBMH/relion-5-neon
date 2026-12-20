@@ -2,7 +2,12 @@
 #define ACC_SETTINGS_H_
 
 #include "src/macros.h"
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#ifdef _CUDA_ENABLED
+#include <cuda_runtime.h>
+#endif
 
 // Runtime toggle for VDAM / E-step host-pipeline optimizations:
 //   0 = legacy behavior (per-particle syncs, per-iter cuFFT clear, single-shard CTF cache, per-iter scratch free)
@@ -41,18 +46,55 @@ inline int getRefineThrOptMode()
 	return mode;
 }
 
-inline int getMaxGpuScorers()
+inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 {
-	static const int cap = []() -> int {
+	static const int env_cap = []() -> int {
 		const char *env = std::getenv("RELION_MAX_GPU_SCORERS");
 		if (env == NULL || env[0] == '\0')
-			return 8;
+			return 0;
 		int v = std::atoi(env);
 		if (v < 1) return 1;
 		if (v > 32) return 32;
 		return v;
 	}();
-	return cap;
+	if (env_cap > 0)
+		return env_cap;
+
+	int base = 8;
+#ifdef _CUDA_ENABLED
+	if (dev_id >= 0)
+	{
+		static std::atomic<int> cached_base[64];
+		int cb = (dev_id < 64) ? cached_base[dev_id].load(std::memory_order_relaxed) : 0;
+		if (cb <= 0)
+		{
+			cudaDeviceProp prop;
+			if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess)
+			{
+				// Hardware-adaptive scorer cap across GPU tiers (e.g. 24-SM 8 GB RTX 4060 -> 4;
+				// 48-80 SM 12-20 GB -> 6-8; 108-170 SM 24-192 GB H100/4090/5090/B200 -> 8-12).
+				cb = std::max(4, std::min(12, prop.multiProcessorCount / 14));
+				if (prop.totalGlobalMem <= (10ULL << 30))
+					cb = std::min(cb, 4);
+				else if (prop.totalGlobalMem <= (14ULL << 30))
+					cb = std::min(cb, 6);
+				if (dev_id < 64)
+					cached_base[dev_id].store(cb, std::memory_order_relaxed);
+			}
+			else
+			{
+				cudaGetLastError();
+				cb = 8;
+			}
+		}
+		base = cb;
+	}
+#else
+	(void)dev_id;
+#endif
+	if (ranks_on_gpu > 1)
+		base = std::max(2, base / ranks_on_gpu);
+	return base;
 }
 
 // Runtime toggle for large-box FP64 2D-XY + 1D-Z slab/pencil GPU M-step reconstruction:

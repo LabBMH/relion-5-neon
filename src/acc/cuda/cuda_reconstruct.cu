@@ -688,10 +688,6 @@ static bool cudaReconstructPreweight3DSlabImpl(
 	const size_t lut_bytes = blob_lut_size * sizeof(double);
 	const size_t base_margin = 512ULL << 20;
 
-	SlabFft3DExecutor fft;
-	if (!fft.createPlans(pad_size, /*with_d2z=*/true, /*slab_z=*/16, /*pencil_batch=*/2048))
-		return false;
-
 	size_t mem_free = 0, mem_tot = 0;
 	if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess || mem_free <= base_margin || (mem_free - base_margin) <= min_free_bytes)
 	{
@@ -700,15 +696,60 @@ static bool cudaReconstructPreweight3DSlabImpl(
 	}
 	const size_t avail = mem_free - base_margin - min_free_bytes;
 
-	const int io_slab_z = std::min(32, pad_size);
-	const size_t io_slab_bytes = static_cast<size_t>(io_slab_z) * xy_elems * sizeof(double);
-	const size_t req_dev_res = buf_bytes + lut_bytes + fft.auxBytes() + fw_bytes + fnw_bytes;
-	const size_t req_host_st = buf_bytes + lut_bytes + fft.auxBytes() + 2ULL * io_slab_bytes;
+	// Hardware-adaptive slab & pencil sizing across 8 GB..192 GB / 24..170 SM GPUs:
+	// start generously on high-SM / high-VRAM GPUs, and step down automatically on tight 8 GB VRAM.
+	int cur_dev = 0;
+	int sm_count = 32;
+	if (cudaGetDevice(&cur_dev) == cudaSuccess)
+	{
+		int v = 0;
+		if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, cur_dev) == cudaSuccess && v > 0)
+			sm_count = v;
+	}
+	cudaGetLastError();
 
+	int slab_z = std::max(16, std::min(64, std::min(pad_size, sm_count / 2)));
+	int io_slab_z = std::min(pad_size, std::max(16, slab_z));
+	const size_t pencil_bytes_target = std::max<size_t>(32ULL << 20, std::min<size_t>(256ULL << 20, avail / 16ULL));
+	const size_t one_pencil_bytes = std::max<size_t>(1, static_cast<size_t>(pad_size) * sizeof(cufftDoubleComplex));
+	int pencil_batch = static_cast<int>(std::max<size_t>(2048ULL, std::min<size_t>(32768ULL, pencil_bytes_target / one_pencil_bytes)));
+
+	SlabFft3DExecutor fft;
 	bool host_staged = force_host_staged;
-	if (!host_staged && avail <= req_dev_res)
-		host_staged = true;
-	if (host_staged && avail <= req_host_st)
+	size_t io_slab_bytes = 0;
+	bool plan_fits = false;
+	for (int attempt = 0; attempt < 7; attempt++)
+	{
+		if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch))
+		{
+			slab_z = std::max(4, slab_z / 2);
+			pencil_batch = std::max(512, pencil_batch / 2);
+			io_slab_z = std::max(8, io_slab_z / 2);
+			continue;
+		}
+		io_slab_bytes = static_cast<size_t>(std::min(io_slab_z, pad_size)) * xy_elems * sizeof(double);
+		const size_t req_dev_res = buf_bytes + lut_bytes + fft.auxBytes() + fw_bytes + fnw_bytes;
+		const size_t req_host_st = buf_bytes + lut_bytes + fft.auxBytes() + 2ULL * io_slab_bytes;
+		if (!force_host_staged && avail > req_dev_res)
+		{
+			host_staged = false;
+			plan_fits = true;
+			break;
+		}
+		if (avail > req_host_st)
+		{
+			host_staged = true;
+			plan_fits = true;
+			break;
+		}
+		fft.destroy();
+		if (slab_z <= 4 && pencil_batch <= 512 && io_slab_z <= 8)
+			break;
+		slab_z = std::max(4, slab_z / 2);
+		pencil_batch = std::max(512, pencil_batch / 2);
+		io_slab_z = std::max(8, io_slab_z / 2);
+	}
+	if (!plan_fits)
 		return false;
 
 	cufftDoubleComplex *d_buf = NULL;
@@ -1608,20 +1649,43 @@ bool cudaReconstructWindowToRealSpace3D(
 		if (!ran_3d_z2d)
 		{
 			if (has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
-			if (!l_slab_fft.createPlans(padoridim, /*with_d2z=*/false, /*slab_z=*/16, /*pencil_batch=*/2048))
-			{
-				l_clean();
-				return false;
-			}
 			size_t mf2 = 0, mt2 = 0;
 			if (cudaMemGetInfo(&mf2, &mt2) != cudaSuccess ||
-				mf2 <= base_margin || (mf2 - base_margin) <= min_free_bytes ||
-				(mf2 - base_margin - min_free_bytes) <= l_slab_fft.auxBytes())
+				mf2 <= base_margin || (mf2 - base_margin) <= min_free_bytes)
 			{
 				l_clean();
 				return false;
 			}
-			if (!l_slab_fft.allocAux() || !l_slab_fft.execZ2D(l_buf) || cudaDeviceSynchronize() != cudaSuccess)
+			const size_t avail2 = mf2 - base_margin - min_free_bytes;
+			int cur_dev = 0, sm_count = 32;
+			if (cudaGetDevice(&cur_dev) == cudaSuccess)
+			{
+				int v = 0;
+				if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, cur_dev) == cudaSuccess && v > 0)
+					sm_count = v;
+			}
+			cudaGetLastError();
+			int sz2 = std::max(16, std::min(64, std::min(padoridim, sm_count / 2)));
+			const size_t pb_target = std::max<size_t>(32ULL << 20, std::min<size_t>(256ULL << 20, avail2 / 16ULL));
+			const size_t one_p = std::max<size_t>(1, static_cast<size_t>(padoridim) * sizeof(cufftDoubleComplex));
+			int pb2 = static_cast<int>(std::max<size_t>(2048ULL, std::min<size_t>(32768ULL, pb_target / one_p)));
+
+			bool z2d_plan_ok = false;
+			for (int attempt = 0; attempt < 7; attempt++)
+			{
+				if (l_slab_fft.createPlans(padoridim, /*with_d2z=*/false, sz2, pb2) &&
+					avail2 > l_slab_fft.auxBytes())
+				{
+					z2d_plan_ok = true;
+					break;
+				}
+				l_slab_fft.destroy();
+				if (sz2 <= 4 && pb2 <= 512)
+					break;
+				sz2 = std::max(4, sz2 / 2);
+				pb2 = std::max(512, pb2 / 2);
+			}
+			if (!z2d_plan_ok || !l_slab_fft.allocAux() || !l_slab_fft.execZ2D(l_buf) || cudaDeviceSynchronize() != cudaSuccess)
 			{
 				l_clean();
 				return false;
@@ -1639,7 +1703,16 @@ bool cudaReconstructWindowToRealSpace3D(
 		}
 		const double inv_normfft = 1.0 / normfft;
 		const double inv_norm_grid = 1.0 / (static_cast<double>(ori_size) * padding_factor);
-		const int blocks_reduce = static_cast<int>(std::min<size_t>((vol_elems + threads - 1) / threads, 512ULL));
+		int sm_red = 64;
+		{
+			int cd = 0, v = 0;
+			if (cudaGetDevice(&cd) == cudaSuccess &&
+				cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, cd) == cudaSuccess && v > 0)
+				sm_red = v;
+			cudaGetLastError();
+		}
+		const size_t red_cap = std::max<size_t>(256ULL, 4ULL * static_cast<size_t>(sm_red));
+		const int blocks_reduce = static_cast<int>(std::min<size_t>((vol_elems + threads - 1) / threads, red_cap));
 		const int blocks_vol = static_cast<int>(std::min<size_t>((vol_elems + threads - 1) / threads, 65535ULL));
 
 		k_softMaskBgReduce3D<<<blocks_reduce, threads>>>(

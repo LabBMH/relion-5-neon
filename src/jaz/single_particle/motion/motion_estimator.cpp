@@ -1059,11 +1059,15 @@ void MotionEstimator::processList(
 					const bool async_polish = (getPolishGpuAsyncMode() >= 1);
 					const bool overlap_decode = async_polish && !micrographHandler->saveMem
 					                         && fc > 1 && stage1aThreads >= 2;
+					// Account for the 2-slot double-buffered frame ring (gpu_batch_frames[2]):
+					// on 11K super-res movies (~380 MiB/frame), halve raw_batch_sz so 2 rings fit
+					// comfortably within MovieLoader's per-rank RAM budget.
+					const int max_ring_batch = std::max(1, raw_batch_sz / 2);
 					const int batch_sz = overlap_decode
-						? std::max(1, std::min(raw_batch_sz, 4))
+						? std::max(1, std::min(std::min(raw_batch_sz, 4), max_ring_batch))
 						: raw_batch_sz;
 					const int nt_extract = overlap_decode
-						? std::max(1, std::min(2, stage1aThreads / 3))
+						? std::max(1, std::min(8, stage1aThreads / 4))
 						: stage1aThreads;
 					const int nt_decode = overlap_decode
 						? std::max(1, stage1aThreads - nt_extract)

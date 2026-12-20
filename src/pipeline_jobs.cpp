@@ -519,6 +519,29 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 	}
 }
 
+static bool isNeonOnlyJobOption(int job_type, const std::string &key)
+{
+	if (key == "do_auto_scratch")
+		return true;
+	if (key.find("neon_") != std::string::npos)
+		return true;
+	if (job_type == PROC_MOTIONCORR &&
+	    (key == "do_own_motioncor_gpu" || key == "own_motioncor_gpu_ids"))
+		return true;
+	if (job_type == PROC_CTFFIND &&
+	    (key == "nr_threads" || key == "do_tilt_search" || key == "do_thickness" ||
+	     key.compare(0, 10, "thickness_") == 0))
+		return true;
+	if ((job_type == PROC_EXTRACT || job_type == PROC_SUBTRACT ||
+	     job_type == PROC_POST || job_type == PROC_RESMAP) &&
+	    (key == "nr_threads" || key == "use_gpu" || key == "gpu_ids"))
+		return true;
+	if ((job_type == PROC_MOTIONREFINE || job_type == PROC_CTFREFINE) &&
+	    (key == "use_gpu" || key == "gpu_ids"))
+		return true;
+	return false;
+}
+
 void RelionJob::write(std::string fn)
 {
 	// If fn is empty, use the hidden name
@@ -550,9 +573,13 @@ void RelionJob::write(std::string fn)
 	MDhead.setName("job");
 	MDhead.write(fh);
 
-	// Now make a table with all the values
+	// Now make a table with all the values.
+	// Omit Neon-only options when they are at their Stock-equivalent default value so
+	// default Neon job.star / .gui_*job.star files open in Stock RELION 5.1.1 with zero warnings.
 	for (std::map<std::string,JobOption>::iterator it=joboptions.begin(); it!=joboptions.end(); ++it)
 	{
+		if (isNeonOnlyJobOption(type, it->first) && (it->second).value == (it->second).default_value)
+			continue;
 		(it->second).writeToMetaDataTable(MDvals);
 	}
 	MDvals.setName("joboptions_values");

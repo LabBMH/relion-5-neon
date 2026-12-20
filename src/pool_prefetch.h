@@ -41,7 +41,14 @@ namespace PoolPrefetch
 inline size_t getPoolReaderThreads()
 {
 	static const size_t cached = []() -> size_t {
-		size_t n = 4; // matches parallel NFS (nconnect=4)
+		const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+		// Scale reader concurrency with host cores (avoids 4-core oversubscription while
+		// overlapping warm/cold NFS open+read RPCs across 4-8 threads on multi-core hosts).
+		size_t n = (MrcsFastReader::getIoNfsOptMode() > 0)
+		           ? std::max<size_t>(2, std::min<size_t>(8, hw / 2))
+		           : 4;
+		if (hw <= 4)
+			n = std::min<size_t>(n, std::max<size_t>(1, hw / 2));
 		const char *env = std::getenv("RELION_POOL_READER_THREADS");
 		if (env != NULL && env[0] != '\0')
 		{

@@ -48,6 +48,7 @@ struct CudaCtfRefineConfig
 	int do_aberr;
 	int do_mag;
 	int keep_accum_in_vram; // 1 = RAM mode (accumulate across micrographs), 0 = Disk mode (per-micrograph)
+	int nr_omp_threads;     // host CPU OpenMP threads (for hardware-adaptive GPU vs CPU FP64 L-BFGS dispatch)
 };
 
 struct CudaCtfOpticsHost

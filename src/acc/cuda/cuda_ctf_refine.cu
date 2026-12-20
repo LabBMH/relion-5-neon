@@ -1425,8 +1425,23 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 	}
 
 	// Optional GPU L-BFGS + diagnostics/1D-cost buffer budget.
-	// Enabled on native FP64 GPUs (ratio <= 4) always, and on all GPUs when RELION_CTF_REG_FAST >= 1.
-	const bool allow_gpu_lbfgs = (fp64_ratio <= 4) || (getCtfRegFastMode() >= 1);
+	// Enabled on native FP64 GPUs (ratio <= 4) always; on 1:32/1:64 consumer GPUs when
+	// RELION_CTF_REG_FAST >= 1 AND GPU SM count can beat host CPU FP64 throughput
+	// (avoids regressing 24-SM 1:64 GPUs vs 32-128 core CPUs; override via RELION_CTF_GPU_LBFGS=0|1).
+	int sm_count = 32;
+	if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, cfg.gpu_dev_id) != cudaSuccess || sm_count <= 0)
+	{
+		cudaGetLastError();
+		sm_count = 32;
+	}
+	const int host_thr = std::max(1, cfg.nr_omp_threads);
+	bool allow_gpu_lbfgs = (fp64_ratio <= 4) ||
+	                       (getCtfRegFastMode() >= 1 && sm_count >= 40 && sm_count >= host_thr * 2);
+	if (const char *env_lbfgs = std::getenv("RELION_CTF_GPU_LBFGS"))
+	{
+		if (env_lbfgs[0] != '\0')
+			allow_gpu_lbfgs = (std::atoi(env_lbfgs) != 0);
+	}
 	if (cfg.do_defocus && max_n_active > 0 && allow_gpu_lbfgs)
 	{
 		const size_t headroom = mem_free - base_required - safety_margin;

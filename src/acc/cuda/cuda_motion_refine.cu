@@ -960,6 +960,7 @@ struct SubBatchedCufftPlan
 	cufftHandle plan_full = 0; bool has_full = false; int batch_full = 0;
 	cufftHandle plan_half = 0; bool has_half = false; int batch_half = 0;
 	cufftHandle plan_8 = 0;    bool has_8 = false;
+	cufftHandle plan_4 = 0;    bool has_4 = false;
 	cufftHandle plan_1 = 0;    bool has_1 = false;
 
 	void destroy()
@@ -967,6 +968,7 @@ struct SubBatchedCufftPlan
 		if (has_full) { cufftDestroy(plan_full); has_full = false; }
 		if (has_half) { cufftDestroy(plan_half); has_half = false; }
 		if (has_8)    { cufftDestroy(plan_8);    has_8 = false; }
+		if (has_4)    { cufftDestroy(plan_4);    has_4 = false; }
 		if (has_1)    { cufftDestroy(plan_1);    has_1 = false; }
 	}
 
@@ -981,7 +983,7 @@ struct SubBatchedCufftPlan
 		if (ws > ws_max_io) ws_max_io = ws;
 		if (!create_subs) return true;
 
-		if (bp >= 4 && (bp / 2) != 8 && (bp / 2) != 1)
+		if (bp >= 4 && (bp / 2) != 8 && (bp / 2) != 4 && (bp / 2) != 1)
 		{
 			if (!makeBatchedPlan2D(plan_half, dim_y, dim_x, in_x, out_x, type, bp / 2, ws))
 				return false;
@@ -994,6 +996,13 @@ struct SubBatchedCufftPlan
 			if (!makeBatchedPlan2D(plan_8, dim_y, dim_x, in_x, out_x, type, 8, ws))
 				return false;
 			has_8 = true;
+			if (ws > ws_max_io) ws_max_io = ws;
+		}
+		if (bp > 4)
+		{
+			if (!makeBatchedPlan2D(plan_4, dim_y, dim_x, in_x, out_x, type, 4, ws))
+				return false;
+			has_4 = true;
 			if (ws > ws_max_io) ws_max_io = ws;
 		}
 		if (bp > 1)
@@ -1016,6 +1025,7 @@ struct SubBatchedCufftPlan
 		return bindOne(plan_full, has_full) &&
 		       bindOne(plan_half, has_half) &&
 		       bindOne(plan_8, has_8) &&
+		       bindOne(plan_4, has_4) &&
 		       bindOne(plan_1, has_1);
 	}
 
@@ -1038,6 +1048,12 @@ struct SubBatchedCufftPlan
 				if (cufftExecD2Z(plan_8, d_in + static_cast<size_t>(off) * in_stride,
 				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
 				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecD2Z(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
 			}
 			else if (has_1)
 			{
@@ -1073,6 +1089,12 @@ struct SubBatchedCufftPlan
 				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
 				off += 8;
 			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecZ2D(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
 			else if (has_1)
 			{
 				if (cufftExecZ2D(plan_1, d_in + static_cast<size_t>(off) * in_stride,
@@ -1107,6 +1129,12 @@ struct SubBatchedCufftPlan
 				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
 				off += 8;
 			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecR2C(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
 			else if (has_1)
 			{
 				if (cufftExecR2C(plan_1, d_in + static_cast<size_t>(off) * in_stride,
@@ -1140,6 +1168,12 @@ struct SubBatchedCufftPlan
 				if (cufftExecC2R(plan_8, d_in + static_cast<size_t>(off) * in_stride,
 				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
 				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecC2R(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
 			}
 			else if (has_1)
 			{
@@ -1493,22 +1527,41 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 	ctx->fp32_mode = getPolishGpuFp32Mode();
 	const bool create_subs = (ctx->async_mode >= 1);
 
-	// Create cuFFT plans with AutoAllocation(0) & query exact max workspace across all plans
+	// Create cuFFT plans with AutoAllocation(0) & step chosen_bp down if actual Bluestein ws_max
+	// + batch scratch exceeds available VRAM (prevents unnecessary CPU fallback on 8 GB GPUs).
 	size_t ws_max = 4096ULL;
-	if (!ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, chosen_bp, create_subs, ws_max))
-		return failClean("cufftMakePlanMany64(D2Z) failed");
-	if (!ctx->plan_z2d.create(s2, s2, sh2, s2, CUFFT_Z2D, chosen_bp, create_subs, ws_max))
-		return failClean("cufftMakePlanMany64(Z2D) failed");
-	if (ctx->fp32_mode >= 1)
+	bool plans_fit = false;
+	for (int bp_try = chosen_bp; bp_try >= 1; bp_try = (bp_try > 1) ? (bp_try / 2) : 0)
 	{
-		if (!ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, chosen_bp, create_subs, ws_max))
-			return failClean("cufftMakePlanMany64(R2C) failed");
-		if (!ctx->plan_c2r.create(s2, s2, sh2, s2, CUFFT_C2R, chosen_bp, create_subs, ws_max))
-			return failClean("cufftMakePlanMany64(C2R) failed");
+		ws_max = 4096ULL;
+		ctx->plan_d2z.destroy();
+		ctx->plan_z2d.destroy();
+		ctx->plan_r2c.destroy();
+		ctx->plan_c2r.destroy();
+		bool ok_p = ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, bp_try, create_subs, ws_max) &&
+		            ctx->plan_z2d.create(s2, s2, sh2, s2, CUFFT_Z2D, bp_try, create_subs, ws_max);
+		if (ok_p && ctx->fp32_mode >= 1)
+		{
+			ok_p = ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, bp_try, create_subs, ws_max) &&
+			       ctx->plan_c2r.create(s2, s2, sh2, s2, CUFFT_C2R, bp_try, create_subs, ws_max);
+		}
+		if (!ok_p)
+			continue;
+		const size_t total_batch_need = static_cast<size_t>(bp_try) * per_p_scratch + ws_max;
+		if (total_batch_need <= avail_for_scratch || bp_try == 1)
+		{
+			if (cudaMalloc(&ctx->d_work, ws_max) == cudaSuccess)
+			{
+				chosen_bp = bp_try;
+				ctx->batch_p = chosen_bp;
+				plans_fit = true;
+				break;
+			}
+			cudaGetLastError();
+		}
 	}
-
-	if (cudaMalloc(&ctx->d_work, ws_max) != cudaSuccess)
-		return failClean("cudaMalloc(d_work) failed");
+	if (!plans_fit)
+		return failClean("cufftMakePlanMany64/cudaMalloc(d_work) failed after batch step-down");
 	if (!ctx->plan_d2z.bind(ctx->d_work, ctx->stream) ||
 	    !ctx->plan_z2d.bind(ctx->d_work, ctx->stream) ||
 	    (ctx->fp32_mode >= 1 && (!ctx->plan_r2c.bind(ctx->d_work, ctx->stream) ||
@@ -1663,7 +1716,9 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 		const size_t reserve = cfg.min_free_bytes + (1024ULL << 20);
 		if (free_after > reserve + (512ULL << 20))
 		{
-			const size_t cache_bytes = std::min<size_t>(free_after - reserve, 8ULL << 30);
+			// Scale resident movie cache cap to total GPU VRAM (up to 64 GiB on 80-192 GB HBM GPUs)
+			const size_t vram_cap = std::max<size_t>(8ULL << 30, std::min<size_t>(64ULL << 30, total_b / 2ULL));
+			const size_t cache_bytes = std::min<size_t>(free_after - reserve, vram_cap);
 			if (cudaMalloc(&ctx->d_movie_cache, cache_bytes) == cudaSuccess)
 			{
 				ctx->d_movie_cache_bytes = cache_bytes;
@@ -2701,18 +2756,36 @@ CudaMotionPass2Context *cudaMotionPass2Create(
 	const bool create_subs = (ctx->async_mode >= 1);
 
 	size_t ws_max = 4096ULL;
-	if (!ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, chosen_bp, create_subs, ws_max))
-		return failClean("cufftMakePlanMany64(Pass2 D2Z) failed");
-	if (!ctx->plan_z2d.create(s_out, s_out, sh_out, s_out, CUFFT_Z2D, chosen_bp, create_subs, ws_max))
-		return failClean("cufftMakePlanMany64(Pass2 Z2D) failed");
-	if (ctx->fp32_mode >= 1)
+	bool plans_fit = false;
+	for (int bp_try = chosen_bp; bp_try >= 1; bp_try = (bp_try > 1) ? (bp_try / 2) : 0)
 	{
-		if (!ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, chosen_bp, create_subs, ws_max))
-			return failClean("cufftMakePlanMany64(Pass2 R2C) failed");
+		ws_max = 4096ULL;
+		ctx->plan_d2z.destroy();
+		ctx->plan_z2d.destroy();
+		ctx->plan_r2c.destroy();
+		bool ok_p = ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, bp_try, create_subs, ws_max) &&
+		            ctx->plan_z2d.create(s_out, s_out, sh_out, s_out, CUFFT_Z2D, bp_try, create_subs, ws_max);
+		if (ok_p && ctx->fp32_mode >= 1)
+		{
+			ok_p = ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, bp_try, create_subs, ws_max);
+		}
+		if (!ok_p)
+			continue;
+		const size_t total_batch_need = static_cast<size_t>(bp_try) * per_p_scratch + ws_max;
+		if (total_batch_need <= scratch_cap || bp_try == 1)
+		{
+			if (cudaMalloc(&ctx->d_work, ws_max) == cudaSuccess)
+			{
+				chosen_bp = bp_try;
+				ctx->batch_p = chosen_bp;
+				plans_fit = true;
+				break;
+			}
+			cudaGetLastError();
+		}
 	}
-
-	if (cudaMalloc(&ctx->d_work, ws_max) != cudaSuccess)
-		return failClean("cudaMalloc(Pass2 d_work) failed");
+	if (!plans_fit)
+		return failClean("cufftMakePlanMany64/cudaMalloc(Pass2 d_work) failed after batch step-down");
 	if (!ctx->plan_d2z.bind(ctx->d_work, ctx->stream) ||
 	    !ctx->plan_z2d.bind(ctx->d_work, ctx->stream) ||
 	    (ctx->fp32_mode >= 1 && !ctx->plan_r2c.bind(ctx->d_work, ctx->stream)))
