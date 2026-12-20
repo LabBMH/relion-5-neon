@@ -1,6 +1,6 @@
 # Technical Overview: Differences from Stock RELION 5.1.1
 
-This document describes all strictly math-preserving architectural and performance optimizations in **RELION-5 Neon `v5.0.1`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), organized by cryo-EM subsystem. For strictly opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md).
+This document describes all math-preserving architectural and performance optimizations in **RELION-5 Neon `v5.0.1`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), organized by cryo-EM subsystem. For strictly opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md).
 
 ---
 

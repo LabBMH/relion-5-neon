@@ -1,6 +1,6 @@
 # Opt-In Algorithmic Extensions & Ecosystem Tools
 
-In addition to the default, strictly math-preserving performance engine, **RELION-5 Neon** includes an **opt-in** suite of modern single-particle cryo-EM algorithmic extensions, anisotropy restoration tools, diagnostics, and FLTK GUI integrations.
+In addition to the default, math-preserving performance engine, **RELION-5 Neon** includes an **opt-in** suite of modern single-particle cryo-EM algorithmic extensions, anisotropy restoration tools, diagnostics, and FLTK GUI integrations.
 
 > **Strict Opt-In & Compatibility Guarantee**
 > - **100% Opt-In**: When none of the flags or GUI controls below are enabled, RELION-5 Neon executes stock RELION 5.1.1 algorithms identically.

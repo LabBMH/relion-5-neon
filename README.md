@@ -1,6 +1,6 @@
 # RELION-5 Neon
 
-**RELION-5 Neon** is a strictly math-preserving, Gold-Standard-compliant, performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) engineered for **single-particle analysis (SPA)** on modern and legacy NVIDIA cryo-EM workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell).
+**RELION-5 Neon** is a math-preserving, Gold-Standard-compliant, performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) engineered for **single-particle analysis (SPA)** on modern and legacy NVIDIA cryo-EM workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell).
 
 > **Scope & Caveats:** All optimizations, benchmarks, and verification gates target **single-particle analysis (SPA)** only; **cryo-electron tomography (STA/tomo)** and **helical reconstruction** have **not** been tested or benchmarked. The FLTK **GUI** was partially reworked (adding `Neon` tabs and tools) but has **not** yet been extensively tested; validation was performed primarily via **CLI**, and full GUI testing is on the to-do list.
 
