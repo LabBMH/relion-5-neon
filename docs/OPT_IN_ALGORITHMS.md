@@ -114,7 +114,7 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 
 ## 6. Out-of-Process Ecosystem Tools (`neon_tools/`)
 
-- **SideSplitter v1.2 GPU (`relion_sidesplitter_neon`)**: Native OpenMP + CUDA cuFFT local-SNR half-map regularization (zero neural network weights, `35.5x-61.2x` faster than Stock CPU SideSplitter, `/dev/shm` IPC). When invoking `relion_refine --external_reconstruct` directly from the CLI without a `job.star`, export `SIDESPLITTER_GPU=0:1` (or `SIDESPLITTER_GPU=0` for 1-GPU) to activate GPU acceleration; without it, CLI runs fall back to CPU OpenMP.
+- **SideSplitter v1.2 GPU (`relion_sidesplitter_neon`)**: Native OpenMP + CUDA cuFFT local-SNR half-map regularization (zero neural network weights, `35.5x-61.2x` faster than Stock CPU SideSplitter, `/dev/shm` IPC). Starting in `v5.0.3`, `relion_refine` / `relion_refine_mpi` automatically forward each rank's assigned `--gpu` device ID into `SIDESPLITTER_GPU` when unset (`RELION_SIDESPLITTER_AUTO_GPU=1` default); manually exporting `SIDESPLITTER_GPU=0:1` (or `0`) is only needed to override or for standalone CLI runs.
 - **spIsoNet Fixed-AMP (`relion_spisonet_neon`)**: Self-supervised 3D CNN anisotropy restoration with persistent `/dev/shm` daemon and GPU 3DFSC hook. **Always prefer Post-Hoc over In-Loop**: post-hoc runs in 3-13 min (30-100x faster than in-loop) and produces sharper, more isotropic maps.
 - **Diagnostics & Curation CLI (`relion_neon_diag`)**: Vectorized GPU/OpenMP 3DFSC, Sphericity, cFAR, tFAR, exact $SCF^*$, quality-aware angular rebalancing (`orient --rebalance`), Class3D convergence audit (`class3d`), and per-particle scale EM-GMM audit (`scale`).
 - **RECOVAR (`relion_recovar`)**: Continuous conformational heterogeneity in an isolated Python 3.11 / JAX CUDA 12 conda environment (`recovar-neon`) with automatic `--zdim >= 4` and `--mask from_halfmaps` guardrails.
@@ -161,8 +161,12 @@ To verify that opt-in extensions do not hallucinate high-frequency resolution be
 |---|---|---|---|---|
 | **`--per_particle_scale`** (`prior = 4 / 1 / 0`) | `360^3` 3-iter Refine3D (`256^3` in parens) | `24.4 s` (`11.8 s`) | `24.3-24.9 s` (`11.6-11.7 s`) | **`~0%` runtime overhead** |
 | **`--dynamic_automask`** (`tight` / `envelope` vs `default`) | `360^3` 4-iter Refine3D (`256^3` in parens) | `15.5 s` (`8.4 s`) default DynMask | `15.5 s` tight / `17.2 s` env (`8.3-8.4 s`) | **`+0-11%`** for envelope vs default |
-| **`CtfRefine` Reg. Defocus** (`sigma 300/150`, `plane`) | `360^3` `10k` pts (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
-| **`SIDESPLITTER v1.2` GPU** (`default` / `--rotfl`) | `360^3` (`256^3` in parens) half-map pair | `232.8 s` (`136.5 s`) Stock CPU | **`6.08 s`** (`2.23 s`) GPU | **`38.3x` (`61.2x`) faster** |
+| **`CtfRefine` Reg. Defocus** (`--reg_defocus_sigma 300`, `v5.0.3` GPU) | `256^3` `4.8k` Beta-Gal (`--gpu`) | `18.9-52.3 s` (`v5.0.2`) | **`3.27-7.82 s`** (`v5.0.3` GPU L-BFGS) | **`3.80x-6.68x` faster** across all 5 hosts (`max_rel <= 2.15e-13`) |
+| **`CtfRefine` Reg. Defocus** (`plane` / `sigma 300`) | `360^3` `10k` 80S (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`v5.0.0` `sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
+| **`SIDESPLITTER v1.2` GPU** (`default` / `--rotfl`) | `360^3` (`256^3` in parens) half-map pair | `232.8 s` (`136.5 s`) Stock CPU | **`6.08 s`** (`2.23 s`) GPU | **`38.3x` (`61.2x`) faster** (auto-inherits `--gpu` in `v5.0.3`) |
+| **`--auto_scratch`** (opt-in NVMe auto-staging) | `360^3` `20k` NFS 3-iter Refine3D | `91.5 s` NFS stream (`54.4 s` preread) | **`55.2 s`** (`-42%` RAM vs preread) | **`1.66x` faster** than NFS stream, auto-cleanup |
+| **`RELION_POLISH_GPU_FP32=1`** (opt-in GPU Polish) | `256^3` `4.8k` Beta-Gal (`2-GPU MPI`) | `15.47 s` (`v5.0.3` FP64 2-GPU) | **`14.65 s`** (`pearson_r = 1.0`) | **`1.06x`** over FP64 (`1.17x` on 4000 Ada `20.8 -> 17.9 s`) |
+| **`RELION_BLUSH_PRECISION=auto`** (opt-in BF16) | `360^3` `Class3D Skip K=8 + Blush` | `231.7 s` Blackwell FP32 | **`176.3 s`** Blackwell BF16 | **`1.31x` faster** on Blackwell (keep default FP32 on Ada) |
 | **`relion_neon_diag`** (`orient`, `scale`, `ctf`, `class3d`) | `360^3` (`256^3` in parens) | - | `1.1-3.9 s` (`1.1-3.3 s`) | **Seconds per job** |
 
 ---

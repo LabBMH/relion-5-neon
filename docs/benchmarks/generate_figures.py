@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate all 8 unified, publication-grade benchmark figures for RELION-5 Neon v5.0.0.
+Generate all 9 unified, publication-grade benchmark figures for RELION-5 Neon.
 Reads canonical 100% public measurements from benchmark_data.json in the same directory.
 
 Design rules:
@@ -115,7 +115,8 @@ def make_fig1(data):
     times = [w["time_txt"] for w in wls]
     y = np.arange(len(labels))
 
-    ax1.barh(y, speedups, 0.66, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label="RELION-5 Neon v5.0.0")
+    ver = data["metadata"].get("version", "v5.0.3")
+    ax1.barh(y, speedups, 0.66, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label=f"RELION-5 Neon {ver}")
     ax1.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2, label="Stock RELION 5.1.1 (1.0x)")
 
     for yi, (sp, tstr) in enumerate(zip(speedups, times)):
@@ -188,7 +189,7 @@ def make_fig1(data):
     ]
     ax2.legend(handles=vram_handles, loc="upper right", fontsize=7.6)
 
-    fig.suptitle("RELION-5 Neon v5.0.0 vs Stock RELION 5.1.1: 100% Public Benchmarks Across All Major SPA Jobs",
+    fig.suptitle(f"RELION-5 Neon {ver} vs Stock RELION 5.1.1: 100% Public Benchmarks Across All Major SPA Jobs",
                  fontsize=13.4, fontweight="bold", y=0.975)
     fig.subplots_adjust(left=0.17, right=0.985, top=0.90, bottom=0.09)
     out = HERE / "fig1_headline_speedups.png"
@@ -250,11 +251,11 @@ def make_fig2(data):
     ax2.set_yticks(y)
     ax2.set_yticklabels(ylabs, fontsize=8.4)
     ax2.invert_yaxis()
-    ax2.set_xlim(0, 16.6)
+    ax2.set_xlim(0, 18.2)
     ax2.set_xlabel("Speedup vs Stock RELION 5.1.1 on Same Workstation (linear scale)")
     ax2.set_title("B. Speedup vs Stock 5.1.1 Across All 6 GPU Tiers (0 OOMs)")
     ax2.grid(axis="x", alpha=0.7)
-    ax2.legend(loc="center right", bbox_to_anchor=(0.99, 0.52), ncol=1, fontsize=7.6)
+    ax2.legend(loc="lower right", bbox_to_anchor=(0.99, 0.02), ncol=1, fontsize=7.6)
 
     fig.suptitle("Cross-Architecture Validation: 6 GPU Tiers Across Turing (sm_75), Ampere (sm_86), Ada (sm_89), and Blackwell (sm_120)",
                  fontsize=12.8, fontweight="bold", y=0.98)
@@ -304,8 +305,9 @@ def make_fig3(data):
     x2 = np.arange(len(clabs))
     w2 = 0.36
 
+    ver = data["metadata"].get("version", "v5.0.3")
     c1 = ax2.bar(x2 - w2/2, cst, w2, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Stock 5.1.1")
-    c2 = ax2.bar(x2 + w2/2, cne, w2, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon v5.0.0")
+    c2 = ax2.bar(x2 + w2/2, cne, w2, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label=f"Neon {ver}")
     annotate_vbars(ax2, c1, "{:.0f}s", fontsize=7.2, color=C_MUTED)
     annotate_vbars(ax2, c2, "{:.0f}s", fontsize=7.4, color=C_NEON_D,
                    extra=[f"{s/n:.1f}x" for s, n in zip(cst, cne)])
@@ -341,7 +343,7 @@ def make_fig3(data):
     ax3.grid(axis="y", alpha=0.7)
     ax3.legend(loc="upper right", fontsize=7.9)
 
-    fig.suptitle("RELION-5 Neon v5.0.0 Deep Dive: Bayesian Polishing CPU/GPU Crossover & Parameter Sensitivity",
+    fig.suptitle(f"RELION-5 Neon {ver} Deep Dive: Bayesian Polishing CPU/GPU Crossover & Parameter Sensitivity",
                  fontsize=13.2, fontweight="bold", y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.93])
     out = HERE / "fig3_class2d_initmodel_polishing.png"
@@ -491,7 +493,8 @@ def make_fig5(data):
     ax2.grid(axis="x", which="both", alpha=0.6)
     ax2.legend(loc="lower right", fontsize=8.2)
 
-    fig.suptitle("End-to-End Single-Particle Pipeline Speedups: RELION-5 Neon v5.0.0 vs Stock RELION 5.1.1 [Log10 Scale]",
+    ver = data["metadata"].get("version", "v5.0.3")
+    fig.suptitle(f"End-to-End Single-Particle Pipeline Speedups: RELION-5 Neon {ver} vs Stock RELION 5.1.1 [Log10 Scale]",
                  fontsize=13.0, fontweight="bold", y=0.985)
     fig.tight_layout(rect=[0, 0, 1, 0.955])
     out = HERE / "fig5_full_spa_pipeline.png"
@@ -526,11 +529,13 @@ def make_fig6(data):
     ax1.set_xticklabels(labels, fontsize=8.0)
     ax1.grid(axis="y", alpha=0.7)
     ax1.legend(loc="upper left", fontsize=8.0)
+    ver = data["metadata"].get("version", "v5.0.3")
     ax1.text(0.98, 0.96,
-             "* Optimal across all 3 hosts: -np 3 -j 6..8 --pool 64..128\n"
-             "-j 12 slows 5-21%; -np 5 slows 26-39%; 1->2 GPU: 1.61-1.75x",
-             transform=ax1.transAxes, ha="right", va="top", fontsize=7.8,
-             bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF8E6", edgecolor=C_ALT))
+             f"* {ver} adaptive GPU scorer cap eliminates -j 12..24 slowdown:\n"
+             "  4090: 32.3s (-j 8) vs 33.6s (-j 12) vs 33.7s (-j 24)\n"
+             "  1->2 GPU: 1.60-1.79x | -np 3 -j 8 --pool 64..128 optimal",
+             transform=ax1.transAxes, ha="right", va="top", fontsize=7.6,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#E6F7F2", edgecolor=C_NEON))
 
     gs = data["fig6_tuning_gold"]["gold_standard"]
     mlabs = [g["metric"] for g in gs]
@@ -552,15 +557,16 @@ def make_fig6(data):
     ax2.set_title("B. Gold-Standard Cryo-EM Compliance Audit (100% PASS)")
     ax2.grid(axis="x", alpha=0.7)
     nc = data["fig6_tuning_gold"]["null_6A_controls"]
+    ec_str = data["metadata"].get("edge_cases_pass", "100/100")
     ax2.text(0.98, 0.03,
              f"_rlnRandomSubset mismatches: 0 / 105,247\n"
              f">6 A Phase-Rand Null: Stock {nc['stock_res_A']:.2f} A |\n"
              f"  PPS {nc['pps_res_A']:.2f} A | DynMask {nc['dynmask_res_A']:.2f} A (no overfit in test)\n"
-             f"Half-2 Corruption Canary: 0.0000 | Edge Cases: 70/70",
-             transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.6,
+             f"Half-2 Canary: 0.0000 | Edge Cases: {ec_str} | Stock 5.1.1 job.star: 13/13",
+             transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.4,
              bbox=dict(boxstyle="round,pad=0.32", facecolor="#E6F7F2", edgecolor=C_NEON))
 
-    fig.suptitle("RELION-5 Neon v5.0.0: Multi-Workstation Saturation Tuning & Gold-Standard Verification",
+    fig.suptitle(f"RELION-5 Neon {ver}: Multi-Workstation Saturation Tuning & Gold-Standard Verification",
                  fontsize=13.0, fontweight="bold", y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = HERE / "fig6_tuning_and_gold_standard.png"
@@ -650,10 +656,11 @@ def make_fig8(data):
     x = np.arange(len(slabs))
     w = 0.20
 
+    ver = data["metadata"].get("version", "v5.0.3")
     b1 = ax1.bar(x - 1.5*w, [r["stock_blkw_vs_ada"] for r in su], w, color="#A0AAB4", edgecolor="#424A53", linewidth=0.7, label="Stock 5.1.1: Blackwell / Ada (same 12C CPU)")
-    b2 = ax1.bar(x - 0.5*w, [r["neon_blkw_vs_ada"]  for r in su], w, color=C_BLKW, edgecolor=C_BLKW_D, linewidth=0.8, label="Neon v5.0.0: Blackwell / Ada (same 12C CPU)")
+    b2 = ax1.bar(x - 0.5*w, [r["neon_blkw_vs_ada"]  for r in su], w, color=C_BLKW, edgecolor=C_BLKW_D, linewidth=0.8, label=f"Neon {ver}: Blackwell / Ada (same 12C CPU)")
     b3 = ax1.bar(x + 0.5*w, [r["stock_4090_vs_ada"] for r in su], w, color=C_STOCK, edgecolor="#24292F", linewidth=0.7, label="Stock 5.1.1: 2x 4090 (24C) / Ada (12C)")
-    b4 = ax1.bar(x + 1.5*w, [r["neon_4090_vs_ada"]  for r in su], w, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label="Neon v5.0.0: 2x 4090 (24C) / Ada (12C)")
+    b4 = ax1.bar(x + 1.5*w, [r["neon_4090_vs_ada"]  for r in su], w, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.8, label=f"Neon {ver}: 2x 4090 (24C) / Ada (12C)")
 
     for bars, col, dx in [(b1, C_MUTED, -2), (b2, C_BLKW_D, -1), (b3, "#24292F", 1), (b4, C_NEON_D, 2)]:
         for b in bars:
@@ -691,7 +698,7 @@ def make_fig8(data):
                    extra=[f"{f/n:.1f}x slow" for n, f in zip(nvme, nfs)])
 
     ax2.set_ylim(0, 710)
-    ax2.set_ylabel("Wall Time (seconds, 30k 360^3 3-iter Refine3D)")
+    ax2.set_ylabel("Wall Time (seconds, 20k 360^3 3-iter Refine3D)")
     ax2.set_title("B. Cold-Cache NVMe vs Shared NFS (Page Cache Evicted)")
     ax2.set_xticks(xi)
     ax2.set_xticklabels(ilabs, fontsize=8.2)
@@ -702,6 +709,123 @@ def make_fig8(data):
                  fontsize=12.8, fontweight="bold", y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = HERE / "fig8_hardware_scaling_and_io.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
+# ==============================================================================
+# FIGURE 9 (NEW): RELION-5 Neon v5.0.3 Release Gains vs v5.0.0 / v5.0.2
+# ==============================================================================
+def make_fig9(data):
+    d9 = data["fig9_v503_gains"]
+    fig, axes = plt.subplots(2, 2, figsize=(17.2, 10.6))
+    ax1, ax2, ax3, ax4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+
+    # Panel A: 1083^3 (360^3 --pad 3, >30 GiB) Exact FP64 Slab/Pencil GPU M-step
+    sl = d9["slab1083_pad3"]
+    sl_labs = [s["label"] for s in sl]
+    sl_cpu = [s["cpu_s"] for s in sl]
+    sl_gpu = [s["gpu_s"] for s in sl]
+    sl_cols = [TIER_COL[s["tier"]][0] for s in sl]
+    sl_edgs = [TIER_COL[s["tier"]][1] for s in sl]
+    xa = np.arange(len(sl_labs))
+    wa = 0.36
+
+    b_c = ax1.bar(xa - wa/2, sl_cpu, wa, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="v5.0.2 CPU FFTW Fallback (RELION_RECON_SLAB_GPU=0)")
+    b_g = ax1.bar(xa + wa/2, sl_gpu, wa, color=sl_cols, edgecolor=sl_edgs, linewidth=0.85, label="v5.0.3 Exact FP64 GPU Slab/Pencil (0 OOMs)")
+    annotate_vbars(ax1, b_c, "{:.0f}s", fontsize=7.3, color=C_MUTED, dy=2)
+    for b, cpu_s, gpu_s, ec in zip(b_g, sl_cpu, sl_gpu, sl_edgs):
+        ax1.annotate(f"{gpu_s:.0f}s\n{cpu_s/gpu_s:.1f}x", xy=(b.get_x() + b.get_width()/2.0, gpu_s),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.3, color=ec, fontweight="bold")
+    ax1.set_ylim(0, 1180)
+    ax1.set_ylabel("Wall Time (seconds, lower is faster)")
+    ax1.set_title("A. Large-Box 1083^3 (--pad 3, >30 GiB) Exact FP64 GPU M-Step")
+    ax1.set_xticks(xa)
+    ax1.set_xticklabels(sl_labs, fontsize=8.0)
+    ax1.grid(axis="y", alpha=0.7)
+    ax1.legend(loc="upper left", fontsize=7.8)
+    sp = d9["slab1083_parity"]
+    ax1.text(0.98, 0.96, f"FP64 Parity (4090): r = {sp['pearson_r']:.12f}\nrms_rel = {sp['rms_rel']:.2e} | 0 OOMs down to 11 GiB",
+             transform=ax1.transAxes, ha="right", va="top", fontsize=7.6,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#E6F7F2", edgecolor=C_NEON))
+
+    # Panel B: Refine3D High---j Scaling Fix (v5.0.0 vs v5.0.3)
+    ts = d9["thread_scaling_fix"]
+    xb = np.arange(len(ts["labels"]))
+    wb = 0.36
+    b0 = ax2.bar(xb - wb/2, ts["v500_s"], wb, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Neon v5.0.0 / v5.0.2 (uncapped GPU scorers)")
+    b3 = ax2.bar(xb + wb/2, ts["v503_s"], wb, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label="Neon v5.0.3 (adaptive GPU scorer cap)")
+    annotate_vbars(ax2, b0, "{:.1f}s", fontsize=7.4, color=C_MUTED, dy=2)
+    annotate_vbars(ax2, b3, "{:.1f}s", fontsize=7.4, color=C_NEON_D, dy=2,
+                   extra=[f"{o/n:.2f}x" if o/n >= 1.04 else "" for o, n in zip(ts["v500_s"], ts["v503_s"])])
+    ax2.set_ylim(0, 66)
+    ax2.set_ylabel("80S it021 Iteration Wall Time (seconds)")
+    ax2.set_title("B. Refine3D High --j Thread-Scaling Fix (105k 360^3)")
+    ax2.set_xticks(xb)
+    ax2.set_xticklabels(ts["labels"], fontsize=8.0)
+    ax2.grid(axis="y", alpha=0.7)
+    ax2.legend(loc="upper left", fontsize=8.0)
+
+    # Panel C: CtfRefine --reg_defocus_sigma 300 (v5.0.2 vs v5.0.3 across all 5 workstations)
+    cf = d9["ctf_reg_sig300"]
+    xc = np.arange(len(cf))
+    wc = 0.36
+    c_old = [r["v502_s"] for r in cf]
+    c_new = [r["v503_s"] for r in cf]
+    c_cols = [TIER_COL[r["tier"]][0] for r in cf]
+    c_edgs = [TIER_COL[r["tier"]][1] for r in cf]
+    bc0 = ax3.bar(xc - wc/2, c_old, wc, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Neon v5.0.2")
+    bc1 = ax3.bar(xc + wc/2, c_new, wc, color=c_cols, edgecolor=c_edgs, linewidth=0.85, label="Neon v5.0.3 (GPU FP64 L-BFGS)")
+    annotate_vbars(ax3, bc0, "{:.1f}s", fontsize=7.4, color=C_MUTED, dy=2)
+    for b, o, n, ec in zip(bc1, c_old, c_new, c_edgs):
+        ax3.annotate(f"{n:.1f}s\n{o/n:.1f}x", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.4, color=ec, fontweight="bold")
+    ax3.set_ylim(0, 64)
+    ax3.set_ylabel("Wall Time (seconds, Beta-Gal --reg_defocus_sigma 300)")
+    ax3.set_title("C. Regularized CtfRefine GPU Acceleration (3.8x-6.7x Faster)")
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in cf], fontsize=8.2)
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper left", fontsize=8.0)
+
+    # Panel D: 1-GPU Class2D VDAM (v5.0.0 vs v5.0.3 across all 6 GPU tiers) + NFS note
+    vd = d9["vdam_1gpu_and_polish"]["vdam_1gpu"]
+    xd = np.arange(len(vd))
+    wd = 0.36
+    v_old = [r["v500_s"] for r in vd]
+    v_new = [r["v503_s"] for r in vd]
+    v_cols = [TIER_COL[r["tier"]][0] for r in vd]
+    v_edgs = [TIER_COL[r["tier"]][1] for r in vd]
+    bd0 = ax4.bar(xd - wd/2, v_old, wd, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="Neon v5.0.0")
+    bd1 = ax4.bar(xd + wd/2, v_new, wd, color=v_cols, edgecolor=v_edgs, linewidth=0.85, label="Neon v5.0.3 (VDAM Host-Pipeline Opt)")
+    annotate_vbars(ax4, bd0, "{:.0f}s", fontsize=7.2, color=C_MUTED, dy=2)
+    for b, o, n, ec in zip(bd1, v_old, v_new, v_edgs):
+        ax4.annotate(f"{n:.0f}s\n{o/n:.2f}x", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.2, color=ec, fontweight="bold")
+    ax4.set_ylim(0, 720)
+    ax4.set_ylabel("Wall Time (seconds, 80S 105k K=100 200it 1-GPU)")
+    ax4.set_title("D. 1-GPU Class2D VDAM Speedup Across All 6 GPU Tiers")
+    ax4.set_xticks(xd)
+    ax4.set_xticklabels([r["label"] for r in vd], fontsize=8.0)
+    ax4.grid(axis="y", alpha=0.7)
+    ax4.legend(loc="upper left", fontsize=8.0)
+    nf = d9["vdam_1gpu_and_polish"]["nfs_warm_1082_ms"]
+    ax4.text(0.02, 0.72,
+             f"Also in v5.0.3 (1,082 NFS .mrcs stacks):\n"
+             f"  Warm-cache NFS: {nf['opt0_iter0']:.0f} -> {nf['opt1_iter0']:.0f} ms ({nf['opt0_iter0']/nf['opt1_iter0']:.2f}x)\n"
+             f"  Steady-state: {nf['opt0_steady']:.1f} -> {nf['opt1_steady']:.1f} ms/it ({nf['opt0_steady']/nf['opt1_steady']:.2f}x)\n"
+             f"  GPU Polish 2-GPU MPI: 1.24x-1.87x faster (exact FP64)",
+             transform=ax4.transAxes, ha="left", va="top", fontsize=7.4,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF8E6", edgecolor=C_ALT))
+
+    fig.suptitle("RELION-5 Neon v5.0.3 Release Gains Over v5.0.0 / v5.0.2 (All Default-ON, Math-Preserving)",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig9_v503_release_gains.png"
     fig.savefig(out, dpi=300)
     plt.close(fig)
     return out
@@ -719,6 +843,8 @@ def main():
         make_fig7(data),
         make_fig8(data),
     ]
+    if "fig9_v503_gains" in data:
+        outs.append(make_fig9(data))
     for p in outs:
         print(f"Generated {p.name} ({p.stat().st_size:,} B)")
 
