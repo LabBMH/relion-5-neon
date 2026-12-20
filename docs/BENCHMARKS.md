@@ -74,7 +74,7 @@ Across all 5 workstations, **`1,498 / 1,506`** public benchmark jobs passed (`99
 
 ![v5.0.3 Release Gains Over v5.0.0 and v5.0.2](benchmarks/fig9_v503_release_gains.png)
 
-*Figure 9: Default-ON, strictly math-preserving `v5.0.3` speedups over `v5.0.0`/`v5.0.2` across all 5 workstations and 4 NVIDIA generations: exact FP64 `1083^3` (`360^3 --pad 3`) slab/pencil GPU M-step (Panel A), `Refine3D` high-`--j` thread-scaling fix (Panel B), GPU-accelerated regularized `CtfRefine --reg_defocus_sigma 300` (Panel C), and 1-GPU `Class2D VDAM` host-pipeline speedup plus warm-cache NFS & GPU Polishing highlights (Panel D).*
+*Figure 9: Default-ON, math-preserving `v5.0.3` speedups over `v5.0.0`/`v5.0.2` across all 5 workstations and 4 NVIDIA generations: exact FP64 `1083^3` (`360^3 --pad 3`) slab/pencil GPU M-step (Panel A), `Refine3D` high-`--j` thread-scaling fix (Panel B), GPU-accelerated regularized `CtfRefine --reg_defocus_sigma 300` (Panel C), and 1-GPU `Class2D VDAM` host-pipeline speedup plus warm-cache NFS & GPU Polishing highlights (Panel D).*
 
 ---
 
