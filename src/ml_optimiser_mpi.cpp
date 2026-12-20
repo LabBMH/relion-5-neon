@@ -53,6 +53,9 @@
 #include <algorithm>
 #include <limits>
 #include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 //#define PRINT_GPU_MEM_INFO
 //#define DEBUG
@@ -879,6 +882,11 @@ will still yield good performance and possibly a more stable execution. \n" << s
 		// If a halfmap file is passed we read the proper halfset number
 		fn_ref.getHalf(fn_ref, my_halfset);
 	}
+
+	nr_threads = std::max(1, nr_threads);
+#ifdef _OPENMP
+	omp_set_num_threads(nr_threads);
+#endif
 
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 	// Enable multi-threaded FFTW

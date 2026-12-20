@@ -612,6 +612,25 @@ void MlOptimiser::read(int argc, char **argv, int rank)
 
     parser.setCommandLine(argc, argv);
 
+#ifdef _OPENMP
+    // Cap OpenMP thread pool to --j BEFORE any file I/O (e.g., --continue reading MRC
+    // reference volumes) can enter an unbounded #pragma omp parallel region and spawn
+    // a full-host libgomp spin-pool that livelocks libfftw3_omp on prime-factor 3D boxes.
+    {
+        int early_threads = 1;
+        for (int i = 1; i + 1 < argc; i++)
+        {
+            if (strcmp(argv[i], "--j") == 0)
+            {
+                int val = std::atoi(argv[i + 1]);
+                if (val > 0)
+                    early_threads = val;
+            }
+        }
+        omp_set_num_threads(early_threads);
+    }
+#endif
+
     if (checkParameter(argc, argv, "--continue"))
     {
         // Do this before reading in the data.star file below!
@@ -632,6 +651,11 @@ void MlOptimiser::read(int argc, char **argv, int rank)
         // Start a new run from scratch
         parseInitial(argc, argv);
     }
+
+    nr_threads = std::max(1, nr_threads);
+#ifdef _OPENMP
+    omp_set_num_threads(nr_threads);
+#endif
 }
 
 void MlOptimiser::parseContinue(int argc, char **argv)
@@ -2640,6 +2664,11 @@ void MlOptimiser::initialise()
 	}
 
     grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
+
+    nr_threads = std::max(1, nr_threads);
+#ifdef _OPENMP
+    omp_set_num_threads(nr_threads);
+#endif
 
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
     // Enable multi-threaded FFTW
