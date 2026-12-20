@@ -850,6 +850,30 @@ void maybeEvictLru(const Config &cfg, uint64_t incoming_bytes, bool force_scan =
 	}
 	::closedir(d0);
 
+	// Sweep orphaned dead-PID temp files in <cache_dir>/.stage_out/ (from aborted Subtract/Extract/Polish)
+	const std::string stage_dir = cfg.cache_dir + "/.stage_out";
+	if (DIR *ds = ::opendir(stage_dir.c_str()))
+	{
+		struct dirent *es = nullptr;
+		while ((es = ::readdir(ds)) != nullptr)
+		{
+			const std::string name(es->d_name);
+			if (name.size() > 5 && name.compare(0, 5, "mrcs_") == 0)
+			{
+				const std::string full = stage_dir + "/" + name;
+				struct stat tst;
+				if (::lstat(full.c_str(), &tst) == 0 && S_ISREG(tst.st_mode))
+				{
+					const time_t age = now - tst.st_mtim.tv_sec;
+					pid_t owner_pid = static_cast<pid_t>(std::strtol(name.c_str() + 5, nullptr, 10));
+					if (age >= 5 && isPidDead(owner_pid))
+						(void)::unlink(full.c_str());
+				}
+			}
+		}
+		::closedir(ds);
+	}
+
 	uint64_t fs_total = 0, fs_avail = 0;
 	const bool have_fs = queryFsSpace(cfg.cache_dir, fs_total, fs_avail);
 	const uint64_t need_free = cfg.min_free_bytes + incoming_bytes;

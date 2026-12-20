@@ -5173,28 +5173,92 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			Iunreg().setXmippOrigin();
 			Iunreg.setStatisticsInHeader();
 			Iunreg.setSamplingRateInHeader(mymodel.pixel_size);
-			// And write the resulting model to disc
-			Iunreg.write(fn_root+"_unfil.mrc");
+
+			// Wave 2 (Item 3): On intermediate iterations without external reconstruct/Blush,
+			// offload _unfil.mrc write to background i49w thread AND transfer exact float32-quantized
+			// half-map directly to rank 0 via MPI (eliminating both NFS write & NFS read-back stalls!).
+			const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
+			                                 (iter > -1) && !has_converged && do_split_random_halves &&
+			                                 !do_external_reconstruct && !do_blush;
+			if (use_async_unfil_mpi)
+			{
+				Image<RFLOAT> *pimg = i49w::writer().acquire();
+				(*pimg)() = Iunreg();
+				pimg->setSamplingRateInHeader(mymodel.pixel_size);
+				i49w::writer().push(pimg, fn_root + "_unfil.mrc");
+
+				const int dims[4] = {
+					mymodel.current_size,
+					static_cast<int>(ZSIZE(Iunreg())),
+					static_cast<int>(YSIZE(Iunreg())),
+					static_cast<int>(XSIZE(Iunreg()))
+				};
+				const size_t nvox = static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]) * static_cast<size_t>(dims[3]);
+				std::vector<float> fbuf(nvox);
+				const RFLOAT *src_p = MULTIDIM_ARRAY(Iunreg());
+				for (size_t idx = 0; idx < nvox; idx++)
+					fbuf[idx] = static_cast<float>(src_p[idx]);
+				const int dim_tag = (node->rank == reconstruct_rank1) ? MPITAG_INT : MPITAG_WAIT;
+				const int buf_tag = (node->rank == reconstruct_rank1) ? (MPITAG_INT + 71) : (MPITAG_WAIT + 72);
+				node->relion_MPI_Send((void*)dims, 4, MPI_INT, 0, dim_tag, MPI_COMM_WORLD);
+				node->relion_MPI_Send(fbuf.data(), static_cast<std::ptrdiff_t>(nvox), MPI_FLOAT, 0, buf_tag, MPI_COMM_WORLD);
+			}
+			else
+			{
+				// Synchronous write (final iteration, external reconstruct, Blush, or RELION_ASYNC_3D_WRITE=0)
+				Iunreg.write(fn_root+"_unfil.mrc");
+			}
 		}
 
-		// Point-to-point ready notifications after _unfil.mrc files are closed on disc,
-		// so followers can proceed directly to ibody + 1 while leader computes FSC for ibody.
+		const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
+		                                 (iter > -1) && !has_converged && do_split_random_halves &&
+		                                 !do_external_reconstruct && !do_blush && (mymodel.ref_dim == 3);
+
+		// Point-to-point ready notifications (or direct float32 MPI half-map receive on rank 0)
 		MPI_Status status;
-		if (node->rank == reconstruct_rank1)
-			node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
-		if (do_split_random_halves && node->rank == reconstruct_rank2)
+		Image<RFLOAT> Iunreg1_mpi, Iunreg2_mpi;
+		if (!use_async_unfil_mpi)
 		{
-			int ready = 1;
-			node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
-		}
-		if (node->rank == 0)
-		{
-			node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
-			if (do_split_random_halves)
+			if (node->rank == reconstruct_rank1)
+				node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
+			if (do_split_random_halves && node->rank == reconstruct_rank2)
 			{
-				int ready = 0;
-				node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+				int ready = 1;
+				node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
 			}
+			if (node->rank == 0)
+			{
+				node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+				if (do_split_random_halves)
+				{
+					int ready = 0;
+					node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+				}
+			}
+		}
+		else if (node->rank == 0)
+		{
+			int dims1[4] = {0, 0, 0, 0}, dims2[4] = {0, 0, 0, 0};
+			node->relion_MPI_Recv(dims1, 4, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+			mymodel.current_size = dims1[0];
+			const size_t nvox1 = static_cast<size_t>(dims1[1]) * static_cast<size_t>(dims1[2]) * static_cast<size_t>(dims1[3]);
+			std::vector<float> fbuf1(nvox1);
+			node->relion_MPI_Recv(fbuf1.data(), static_cast<std::ptrdiff_t>(nvox1), MPI_FLOAT, reconstruct_rank1, MPITAG_INT + 71, MPI_COMM_WORLD, status);
+			Iunreg1_mpi().resize(dims1[1], dims1[2], dims1[3]);
+			RFLOAT *dst1 = MULTIDIM_ARRAY(Iunreg1_mpi());
+			for (size_t idx = 0; idx < nvox1; idx++)
+				dst1[idx] = static_cast<RFLOAT>(fbuf1[idx]);
+			fbuf1.clear();
+			fbuf1.shrink_to_fit();
+
+			node->relion_MPI_Recv(dims2, 4, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+			const size_t nvox2 = static_cast<size_t>(dims2[1]) * static_cast<size_t>(dims2[2]) * static_cast<size_t>(dims2[3]);
+			std::vector<float> fbuf2(nvox2);
+			node->relion_MPI_Recv(fbuf2.data(), static_cast<std::ptrdiff_t>(nvox2), MPI_FLOAT, reconstruct_rank2, MPITAG_WAIT + 72, MPI_COMM_WORLD, status);
+			Iunreg2_mpi().resize(dims2[1], dims2[2], dims2[3]);
+			RFLOAT *dst2 = MULTIDIM_ARRAY(Iunreg2_mpi());
+			for (size_t idx = 0; idx < nvox2; idx++)
+				dst2[idx] = static_cast<RFLOAT>(fbuf2[idx]);
 		}
 
 		if (node->rank == 0) // Let's do this on the leader (hopefully it has more memory)
@@ -5206,25 +5270,33 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 
 			// Read in the half-reconstruction from rank2 and perform the postprocessing-like FSC correction
 			Image<RFLOAT> Iunreg1, Iunreg2;
-			FileName fn_root1, fn_root2;
-			if (iter > -1)
-				fn_root1.compose(fn_out+"_it", iter, "", 3);
-			else
-				fn_root1 = fn_out;
-			if (mymodel.nr_bodies > 1)
+			if (use_async_unfil_mpi)
 			{
-				fn_root2.compose(fn_root1+"_half2_body", ibody+1, "", 3);
-				fn_root1.compose(fn_root1+"_half1_body", ibody+1, "", 3);
+				Iunreg1() = std::move(Iunreg1_mpi());
+				Iunreg2() = std::move(Iunreg2_mpi());
 			}
 			else
 			{
-				fn_root2.compose(fn_root1+"_half2_class", 1, "", 3);
-				fn_root1.compose(fn_root1+"_half1_class", 1, "", 3);
+				FileName fn_root1, fn_root2;
+				if (iter > -1)
+					fn_root1.compose(fn_out+"_it", iter, "", 3);
+				else
+					fn_root1 = fn_out;
+				if (mymodel.nr_bodies > 1)
+				{
+					fn_root2.compose(fn_root1+"_half2_body", ibody+1, "", 3);
+					fn_root1.compose(fn_root1+"_half1_body", ibody+1, "", 3);
+				}
+				else
+				{
+					fn_root2.compose(fn_root1+"_half2_class", 1, "", 3);
+					fn_root1.compose(fn_root1+"_half1_class", 1, "", 3);
+				}
+				fn_root1 += "_unfil.mrc";
+				fn_root2 += "_unfil.mrc";
+				Iunreg1.read(fn_root1);
+				Iunreg2.read(fn_root2);
 			}
-			fn_root1 += "_unfil.mrc";
-			fn_root2 += "_unfil.mrc";
-			Iunreg1.read(fn_root1);
-			Iunreg2.read(fn_root2);
 			Iunreg1().setXmippOrigin();
 			Iunreg2().setXmippOrigin();
 

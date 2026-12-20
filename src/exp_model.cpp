@@ -2471,14 +2471,9 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 #endif
 }
 
-// Write to file
-void Experiment::write(FileName fn_out, bool remove_offset_priors)
+// Write to stream (shared by synchronous Experiment::write and async checkpoint serializer)
+void Experiment::writeToStream(std::ostream &ofs, bool remove_offset_priors)
 {
-    std::vector<char> io_buf(4ULL << 20);
-    std::ofstream ofs;
-    ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
-    ofs.open(fn_out.c_str());
-
     if (is_tomo) obsModel.generalMdt.write(ofs);
 
     obsModel.opticsMdt.write(ofs);
@@ -2500,5 +2495,14 @@ void Experiment::write(FileName fn_out, bool remove_offset_priors)
             MDbodies[ibody].write(ofs);
         }
     }
+}
 
+// Write to file
+void Experiment::write(FileName fn_out, bool remove_offset_priors)
+{
+    std::vector<char> io_buf(4ULL << 20);
+    std::ofstream ofs;
+    ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
+    ofs.open(fn_out.c_str());
+    writeToStream(ofs, remove_offset_priors);
 }

@@ -2237,17 +2237,29 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
 
     // First write "main" STAR file with all information from this run
     // Do this for random_subset==0 and random_subset==1
+    const bool async_3d_ckpt = i49w::enabled() && (i49w::async3dMode() > 0) &&
+                               (iter > 0) && (iter < nr_iter) && !has_converged && !do_join_random_halves;
     if (do_write_optimiser && random_subset < 2)
     {
         fn_tmp = fn_root2+"_optimiser.star";
-        fh.open((fn_tmp).c_str(), std::ios::out);
-        if (!fh)
-            REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_tmp);
+        std::ostringstream opt_oss;
+        std::ostream *opt_out = nullptr;
+        if (async_3d_ckpt)
+        {
+            opt_out = &opt_oss;
+        }
+        else
+        {
+            fh.open((fn_tmp).c_str(), std::ios::out);
+            if (!fh)
+                REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_tmp);
+            opt_out = &fh;
+        }
 
         // Write the command line as a comment in the header
-        fh << "# RELION optimiser; version " << g_RELION_VERSION <<std::endl;
-        fh << "# ";
-        parser.writeCommandLine(fh);
+        (*opt_out) << "# RELION optimiser; version " << g_RELION_VERSION <<std::endl;
+        (*opt_out) << "# ";
+        parser.writeCommandLine(*opt_out);
 
         if (do_split_random_halves && !do_join_random_halves)
         {
@@ -2413,8 +2425,16 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         }
 
 
-        MD.write(fh);
-        fh.close();
+        if (async_3d_ckpt)
+        {
+            MD.write(opt_oss);
+            i49w::writer().pushBytes(opt_oss.str(), fn_tmp);
+        }
+        else
+        {
+            MD.write(fh);
+            fh.close();
+        }
     }
 
     // Then write the mymodel to file
@@ -2422,19 +2442,34 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
     {
         if (do_split_random_halves && !do_join_random_halves)
         {
-            i49w::AsyncScopeGuard i49_guard(iter > -1);
+            i49w::AsyncScopeGuard i49_guard(iter > -1 && !has_converged);
             mymodel.write(fn_root2 + "_half" + integerToString(random_subset), sampling, do_write_bild);
         }
         else
         {
-            i49w::AsyncScopeGuard i49_guard(iter > 0 && iter < nr_iter && do_grad && getVdamPipeOptMode() > 0);
+            const bool async_non_split = (iter > 0 && iter < nr_iter && !has_converged) &&
+                ((mymodel.ref_dim == 3 && i49w::async3dMode() > 0) || (do_grad && getVdamPipeOptMode() > 0));
+            i49w::AsyncScopeGuard i49_guard(async_non_split);
             mymodel.write(fn_root2, sampling, do_write_bild, false);
         }
     }
 
     // And write the mydata to file
     if (do_write_data)
-        mydata.write(fn_root + "_data.star", remove_offset_priors_again);
+    {
+        if (async_3d_ckpt)
+        {
+            // Serialize synchronously into an owned buffer before next iteration mutates MDimg,
+            // then offload the potentially multi-hundred-MB NFS write to the background writer thread.
+            std::ostringstream data_oss;
+            mydata.writeToStream(data_oss, remove_offset_priors_again);
+            i49w::writer().pushBytes(data_oss.str(), fn_root + "_data.star");
+        }
+        else
+        {
+            mydata.write(fn_root + "_data.star", remove_offset_priors_again);
+        }
+    }
 
     // And write the sampling object
     if (do_write_sampling)

@@ -506,11 +506,30 @@ class MovieLoader
 				}
 			}
 
+			// Runtime toggle for Wave 2 1-movie look-ahead NFS prefetch (MotionCorr & Polishing):
+			//   0 = off, 1 = on (default), 2 = live self-check verifying prefetched bytes vs direct read
+			static inline int getMoviePrefetchMode()
+			{
+				static const int mode = []() -> int {
+					const char *e = std::getenv("RELION_MOVIE_PREFETCH");
+					if (e == NULL || e[0] == '\0')
+						return 1;
+					int v = std::atoi(e);
+					if (v < 0) return 0;
+					if (v > 2) return 2;
+					return v;
+				}();
+				return mode;
+			}
+
 			void enqueue(const Request &req)
 			{
-				if (req.movieFn.empty() || CompressedMRCReader::isCompressedMRC(req.movieFn))
+				if (getMoviePrefetchMode() <= 0)
 					return;
-				if (!req.isEER && !isTiffFile(req.movieFn) && !isUncompressedMrcFile(req.movieFn))
+				if (req.movieFn.empty())
+					return;
+				const bool is_comp_mrc = CompressedMRCReader::isCompressedMRC(req.movieFn);
+				if (!req.isEER && !is_comp_mrc && !isTiffFile(req.movieFn) && !isUncompressedMrcFile(req.movieFn))
 					return;
 
 				startWorkerIfNeeded();
@@ -534,6 +553,13 @@ class MovieLoader
 					return true;
 				});
 
+				if (self_check_err_)
+				{
+					std::exception_ptr e = self_check_err_;
+					self_check_err_ = nullptr;
+					lk.unlock();
+					std::rethrow_exception(e);
+				}
 				if (has_ready_ && ready_.movieFn == movieFn)
 				{
 					out = std::move(ready_);
@@ -566,6 +592,11 @@ class MovieLoader
 		private:
 			void workerLoop()
 			{
+#ifdef _OPENMP
+				// Never spawn OpenMP teams inside background movie prefetcher
+				omp_set_num_threads(1);
+#endif
+				bool verified_once = false;
 				while (true)
 				{
 					Request req;
@@ -604,10 +635,35 @@ class MovieLoader
 							rsv = reserved_ram_bytes_;
 						}
 						const uint64_t avail_ram = getPerRankAvailableRamBytes(lmr, rsv);
+						uint64_t max_cap = (4ULL << 30);
+						if (const char *cap_env = std::getenv("RELION_MOVIE_PREFETCH_MAX_MB"))
+						{
+							long mb = std::strtol(cap_env, NULL, 10);
+							if (mb >= 64 && mb <= 32768)
+								max_cap = static_cast<uint64_t>(mb) << 20;
+						}
 						const uint64_t prefetch_cap = std::min<uint64_t>(
-							2ULL << 30, static_cast<uint64_t>(avail_ram * 0.10));
+							max_cap, static_cast<uint64_t>(avail_ram * 0.25));
 
 						const std::string clean_path = cleanMoviePath(req.movieFn);
+						if (CompressedMRCReader::isCompressedMRC(req.movieFn))
+						{
+#ifdef POSIX_FADV_WILLNEED
+							struct stat cst;
+							if (prefetch_cap > 0 && ::stat(clean_path.c_str(), &cst) == 0 && S_ISREG(cst.st_mode) &&
+							    cst.st_size > 0 && static_cast<uint64_t>(cst.st_size) <= prefetch_cap)
+							{
+								int fd = ::open(clean_path.c_str(), O_RDONLY);
+								if (fd >= 0)
+								{
+									(void)::posix_fadvise(fd, 0, cst.st_size, POSIX_FADV_WILLNEED);
+									::close(fd);
+								}
+							}
+#endif
+						}
+						else
+						{
 						struct stat st;
 						if (prefetch_cap > 0 && ::stat(clean_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
 						    st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= prefetch_cap)
@@ -650,6 +706,32 @@ class MovieLoader
 								auto bytes = std::make_shared<std::vector<unsigned char>>();
 								if (readWholeFileSequential(clean_path, *bytes, prefetch_cap, &cancel_))
 								{
+									if (getMoviePrefetchMode() == 2 && !verified_once && !cancel_.load(std::memory_order_relaxed))
+									{
+										std::vector<unsigned char> ref_bytes;
+										if (!readWholeFileSequential(clean_path, ref_bytes, prefetch_cap, &cancel_))
+										{
+											if (!cancel_.load(std::memory_order_relaxed))
+											{
+												std::lock_guard<std::mutex> lk(mu_);
+												self_check_err_ = std::make_exception_ptr(RelionError(
+													"RELION_MOVIE_PREFETCH=2 reference read failed on " + clean_path, __FILE__, __LINE__));
+											}
+										}
+										else if (ref_bytes.size() != bytes->size() ||
+										         (!ref_bytes.empty() && std::memcmp(ref_bytes.data(), bytes->data(), ref_bytes.size()) != 0))
+										{
+											std::lock_guard<std::mutex> lk(mu_);
+											self_check_err_ = std::make_exception_ptr(RelionError(
+												"RELION_MOVIE_PREFETCH=2 bitwise self-check FAILED on " + clean_path, __FILE__, __LINE__));
+										}
+										else
+										{
+											std::fprintf(stderr, "[RELION_MOVIE_PREFETCH=2] PASS verified %zu bytes on %s\n",
+											             ref_bytes.size(), clean_path.c_str());
+											verified_once = true;
+										}
+									}
 									result.raw_bytes = std::move(bytes);
 									result.isTiff = isTiffFile(req.movieFn);
 									result.isMrc  = isUncompressedMrcFile(req.movieFn);
@@ -665,6 +747,7 @@ class MovieLoader
 									ok = true;
 								}
 							}
+						}
 						}
 					}
 					catch (...)
@@ -700,6 +783,7 @@ class MovieLoader
 			bool has_ready_;
 			int local_mpi_ranks_;
 			uint64_t reserved_ram_bytes_;
+			std::exception_ptr self_check_err_;
 		};
 
 		// =========================================================================

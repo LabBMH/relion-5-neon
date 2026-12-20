@@ -746,32 +746,26 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 	else
 	{
 		Image<RFLOAT> img;
-		const bool i49_async = i49w::asyncScope() && i49w::enabled() && nr_bodies == 1;
+		const bool i49_async = i49w::asyncScope() && i49w::enabled() && (nr_bodies == 1 || i49w::async3dMode() > 0);
 		// Set correct voxel size in the header
 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
 		{
+			if (nr_bodies > 1)
+				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
+			else
+				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
+
 			if (i49_async)
 			{
-				// I49-S3: per-iteration single-body map written asynchronously (byte-identical to img.write)
+				// Per-iteration 3D class/body map written asynchronously (byte-identical to img.write)
 				Image<RFLOAT> *pimg = i49w::writer().acquire();
 				(*pimg)() = Iref[iclass];
 				pimg->setSamplingRateInHeader(pixel_size);
-				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
 				i49w::writer().push(pimg, fn_tmp);
 				continue;
 			}
 			img() = Iref[iclass];
 			img.setSamplingRateInHeader(pixel_size);
-			if (nr_bodies > 1)
-			{
-				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
-				// apply the body mask for output to the user
-				// No! That interferes with a clean continuation of multibody refinement, as ref will be masked 2x then!
-				// img() *= masks_bodies[iclass];
-			}
-			else
-				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
-
 			img.write(fn_tmp);
 		}
 

@@ -465,8 +465,25 @@ void MotionEstimator::processList(
 		}
 	}
 
-	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1);
+	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1
+	                           && MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0);
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
+	prefetcher.setRamBudget(local_mpi_ranks);
+	auto enqueuePrefetchFor = [&](long next_idx)
+	{
+		if (!use_prefetch || next_idx < 0 || next_idx >= my_nr_micrographs)
+			return;
+		const long g_next = mg_indices[next_idx];
+		if (mdts[g_next].numberOfObjects() > 0)
+		{
+			MovieLoader::AsyncMoviePrefetcher::Request req;
+			if (micrographHandler->buildPrefetchRequest(
+					mdts[g_next], micrographHandler->firstFrame, fc, req))
+				prefetcher.enqueue(req);
+		}
+	};
+	if (use_prefetch)
+		enqueuePrefetchFor(0);
 
 #ifdef _CUDA_ENABLED
 	const int gpuCropMode = parseEnvMode012("RELION_POLISH_GPU_CROP_CC", 1);
@@ -582,6 +599,8 @@ void MotionEstimator::processList(
 				NULL, NULL, -1, -1,
 				(allowPrefetch && use_prefetch) ? &prefetcher : NULL,
 				cache_last_movie_for_recomb);
+			if (allowPrefetch && use_prefetch)
+				enqueuePrefetchFor(oneIdx + 1);
 
 			micrographHandler->loadInitialTracks(
 				mdts[g_one], angpix[ogmg_one], positions, initialTracks, unregGlob, globComp);
@@ -905,20 +924,8 @@ void MotionEstimator::processList(
 			abortMotionJobCleanly();
 		}
 
-		// Enqueue 1-movie-ahead async prefetch for the next micrograph
-		if (use_prefetch && idx + 1 < my_nr_micrographs)
-		{
-			const long g_next = mg_indices[idx + 1];
-			if (mdts[g_next].numberOfObjects() > 0)
-			{
-				MovieLoader::AsyncMoviePrefetcher::Request req;
-				if (micrographHandler->buildPrefetchRequest(
-						mdts[g_next], micrographHandler->firstFrame, fc, req))
-				{
-					prefetcher.enqueue(req);
-				}
-			}
-		}
+		// Prefetch for idx+1 is enqueued strictly AFTER openMovieStream(idx) calls take(idx)
+		// so the worker never evicts ready_ before movie idx consumes it.
 
 		const int pc = mdts[g].numberOfObjects();
 		if (pc == 0)
@@ -1029,6 +1036,7 @@ void MotionEstimator::processList(
 					mdts[g], micrographHandler->firstFrame, fc,
 					session, stage1aThreads, NULL, true,
 					use_prefetch ? &prefetcher : NULL);
+				enqueuePrefetchFor(idx + 1);
 
 				micrographHandler->loadInitialTracks(
 					mdts[g], angpix[ogmg], job->positions, job->initialTracks, unregGlob, job->globComp);

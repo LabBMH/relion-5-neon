@@ -401,6 +401,7 @@ public:
 
 	// Write
 	void write(FileName fn_root, bool remove_offset_priors = false);
+	void writeToStream(std::ostream &ofs, bool remove_offset_priors = false);
 
 
 private:
