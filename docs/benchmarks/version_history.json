@@ -517,7 +517,7 @@
       "metric": "sum_ranks_hwm_MiB",
       "v5.0.4": 27652,
       "v5.0.5": 16873,
-      "parity": "Masks -97.5%, HWM -39.0% (-10.8 GiB), CC>0.99999"
+      "parity": "Masks -97.5%, HWM -39.0% (-10.53 GiB), CC>0.99999"
     },
     {
       "id": "80s_multibody3_bp_compact_vram_gpu0_blackwell",

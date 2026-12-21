@@ -988,7 +988,7 @@ def make_fig11(data):
         ax1.text(v * 1.12, yi, f"{v:.1f}x ({r['time_txt']})", va="center", ha="left",
                  fontsize=7.6, fontweight="bold", color=C_NEON_D)
     ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 (Log10 scale, higher is faster)")
-    ax1.set_title("A. Full EMPIAR-10164 STA Pipeline (2x RTX 4090) [Log10 Scale]")
+    ax1.set_title("A. Full EMPIAR-10164 STA Pipeline (2x RTX 4090; MotionCorr 2x BlkW) [Log10 Scale]")
     ax1.grid(axis="x", which="both", alpha=0.65)
     ax1.legend(loc="upper right", fontsize=8.0)
 
@@ -1205,12 +1205,13 @@ def make_fig12(data):
     ax4.legend(loc="upper right", fontsize=7.5)
     ax4.text(0.02, 0.96,
              "Gold-Standard Half-2 Corruption Canary:\n"
-             "  Wave 6B Half-1 max_diff = 2.33e-10 (Half-2 = 2.58)\n"
+             "  Wave 6B Half-1 unperturbed (max_diff = 2.33e-10;\n"
+             "  corrupted Half-2 delta = 2.58)\n"
              "Zero SPA Regression on HEAD (PR #2 + BP_COMPACT=1):\n"
              "  80S it021 (BlkW): 39.4s vs v5.0.3 42.8s | 3.25946 A\n"
              "  Beta-Gal Polish 2-GPU: 13.5s vs v5.0.3 17.7s\n"
-             "  Stock 5.1.1 job.star: 35/35 (19 SPA + 16 Tomo) 0 warn",
-             transform=ax4.transAxes, ha="left", va="top", fontsize=7.1,
+             "  Stock 5.1.1 job.star: 38/38 (22 SPA + 16 Tomo) 0 warn",
+             transform=ax4.transAxes, ha="left", va="top", fontsize=7.0,
              bbox=dict(boxstyle="round,pad=0.28", facecolor="#FFF8E6", edgecolor=C_ALT))
 
     fig.suptitle("RELION-5 Neon v5.0.5 Wave 6B Exact FP64, Memory Reductions (PR #2 & Issue #3) & Gold-Standard Parity",

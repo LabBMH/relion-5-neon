@@ -23,7 +23,7 @@
     "v503_delta_runs_pass": 239,
     "v504_delta_runs_total": 73,
     "v504_delta_runs_pass": 73,
-    "stock51_jobstar_compat": "35/35 (19/19 SPA + 16/16 Tomo, 0 stderr warnings)"
+    "stock51_jobstar_compat": "38/38 (22/22 SPA + 16/16 Tomo-mode, 0 stderr warnings)"
   },
   "fig1_headline": {
     "workloads": [
@@ -1387,7 +1387,7 @@
           "speedups": [
             4.0,
             33.21,
-            10.15,
+            10.1486,
             7.85,
             29.47,
             2.29
@@ -1470,7 +1470,36 @@
         "neon_s": 72.785,
         "cc": "CC=0.99976"
       }
-    ]
+    ],
+    "cryocare_multigpu_predict": {
+      "dataset": "EMPIAR-10164 (5 split tomograms, CryoCARE predict)",
+      "hardware": "2x RTX 4090 (24 GiB, sm_89)",
+      "pred_1gpu_s": 33.67,
+      "pred_2gpu_sharded_s": 24.8,
+      "speedup_2gpu_vs_1gpu": 1.36,
+      "per_tomogram_parity": {
+        "rec_TS_01.mrc": {
+          "cc": 1.0,
+          "max_abs_diff": 0.0
+        },
+        "rec_TS_03.mrc": {
+          "cc": 1.0,
+          "max_abs_diff": 0.0
+        },
+        "rec_TS_43.mrc": {
+          "cc": 1.0,
+          "max_abs_diff": 0.0
+        },
+        "rec_TS_45.mrc": {
+          "cc": 1.0,
+          "max_abs_diff": 0.0
+        },
+        "rec_TS_54.mrc": {
+          "cc": 1.0,
+          "max_abs_diff": 0.0
+        }
+      }
+    }
   },
   "fig12_v505_memory_parity": {
     "wave6b_recon_particle": [
@@ -1531,10 +1560,10 @@
       }
     ],
     "bp_compact_vram_and_wall": {
-      "mb3_gpu0_m0_gib": 21.35,
-      "mb3_gpu0_m1_gib": 19.35,
-      "mb3_gpu1_m0_gib": 20.72,
-      "mb3_gpu1_m1_gib": 18.62,
+      "mb3_gpu0_m0_gib": 21.3544921875,
+      "mb3_gpu0_m1_gib": 19.3466796875,
+      "mb3_gpu1_m0_gib": 20.716796875,
+      "mb3_gpu1_m1_gib": 18.62109375,
       "wall_checks": [
         {
           "label": "80S 512^3\n(BlkW)",
@@ -1550,8 +1579,8 @@
         },
         {
           "label": "Class3D K=8\n(Ada 20G)",
-          "m0_s": 24.33,
-          "m1_s": 23.64,
+          "m0_s": 35.982,
+          "m1_s": 36.334,
           "cc": "1.000000"
         },
         {
