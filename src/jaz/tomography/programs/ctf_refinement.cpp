@@ -322,6 +322,10 @@ void CtfRefinementProgram::parseInput()
 	do_refine_scale = parser.checkOption("--do_scale", "Refine the contrast scale");
 	bool per_frame_scale = parser.checkOption("--per_frame_scale", "Estimate the scale per frame (no Lambert fit)");
 	bool per_tomogram_scale = parser.checkOption("--per_tomogram_scale", "Estimate the scale per tomogram (luminance may become unstable)");
+	if (parser.checkOption("--per_tomo_scale", "Alias for --per_tomogram_scale (compatibility with legacy GUI command strings)"))
+	{
+		per_tomogram_scale = true;
+	}
 
 	if (per_frame_scale && per_tomogram_scale)
 	{
@@ -398,7 +402,7 @@ void CtfRefinementProgram::processTomograms(
 #ifdef _CUDA_ENABLED
 	relion_tomo::TomoCtfRefineGpuContext gpuCtx;
 	bool gpu_active = false;
-	if (use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
+	if (ttc > 0 && use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
 	{
 		gpu_active = gpuCtx.init(
 				referenceMap.image_FS,
@@ -660,8 +664,14 @@ void CtfRefinementProgram::refineDefocus(
 		}
 	}
 
-	const int f0 = min_frame;
-	const int f1 = max_frame > 0? max_frame : fc - 1;
+	const int f0 = std::max(0, min_frame);
+	const int f1 = (max_frame >= 0) ? std::min(max_frame, fc - 1) : (fc - 1);
+	if (f0 >= fc || f0 > f1)
+	{
+		REPORT_ERROR_STR("CtfRefinementProgram::refineDefocus: invalid frame range ["
+			<< min_frame << ", " << max_frame << "] for tomogram " << tomogram.name
+			<< " with " << fc << " frames.");
+	}
 	const int optMode = relion_tomo::cpuOptMode();
 
 	auto accumulateDefocusCpu = [&](BufferedImage<EvenData>& dstEven, bool showProgress)
@@ -1061,8 +1071,14 @@ void CtfRefinementProgram::updateScale(
 	const int fc = tomogram.frameCount;
 	const int pc = particles[t].size();
 
-	const int f0 = min_frame;
-	const int f1 = max_frame > 0? max_frame : fc - 1;
+	const int f0 = std::max(0, min_frame);
+	const int f1 = (max_frame >= 0) ? std::min(max_frame, fc - 1) : (fc - 1);
+	if (f0 >= fc || f0 > f1)
+	{
+		REPORT_ERROR_STR("CtfRefinementProgram::updateScale: invalid frame range ["
+			<< min_frame << ", " << max_frame << "] for tomogram " << tomogram.name
+			<< " with " << fc << " frames.");
+	}
 
 	if (only_do_unfinished && scaleAlreadyDone(tomogram.name))
 	{
@@ -1402,8 +1418,14 @@ void CtfRefinementProgram::updateAberrations(
 	const int pc = particles[t].size();
 	const int gc = particleSet.numberOfOpticsGroups();
 
-	const int f0 = min_frame;
-	const int f1 = max_frame > 0? max_frame : fc - 1;
+	const int f0 = std::max(0, min_frame);
+	const int f1 = (max_frame >= 0) ? std::min(max_frame, fc - 1) : (fc - 1);
+	if (f0 >= fc || f0 > f1)
+	{
+		REPORT_ERROR_STR("CtfRefinementProgram::updateAberrations: invalid frame range ["
+			<< min_frame << ", " << max_frame << "] for tomogram " << tomogram.name
+			<< " with " << fc << " frames.");
+	}
 
 
 	if (only_do_unfinished && aberrationsAlreadyDone(tomogram.name, gc))

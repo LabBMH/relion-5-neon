@@ -17,7 +17,9 @@
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/time.h>
+#include <algorithm>
 #include <iostream>
+#include <limits>
 
 
 using namespace gravis;
@@ -160,7 +162,7 @@ void ReconstructParticleProgramMpi::run()
 	std::vector<BufferedImage<double>> sumCtfImgFS(2);
 	std::vector<BufferedImage<dComplex>> sumDataImgFS(2);
 
-	size_t sizeData = sh*s*s;
+	const size_t sizeData = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(s);
 
 	if (node->isLeader())
 	{
@@ -174,6 +176,8 @@ void ReconstructParticleProgramMpi::run()
 	}
 
     int halfmax = (particleSet.hasHalfSets()) ? 2 : 1;
+	// Keep each MPI_Reduce well below 2 GiB (1<<25 complex doubles = 512 MiB)
+	const size_t maxChunk = static_cast<size_t>(1ULL << 25);
 	for (int i = 0; i < halfmax; i++)
 	{
 		if (node->isLeader())
@@ -181,11 +185,17 @@ void ReconstructParticleProgramMpi::run()
 			Log::print("Gathering half "+ZIO::itoa(i+1));
 		}
 
-		MPI_Reduce(dataImgFS[i].data, sumDataImgFS[i].data, sizeData,
-				MPI_C_DOUBLE_COMPLEX, MPI_SUM, 0, MPI_COMM_WORLD);
+		for (size_t off = 0; off < sizeData; off += maxChunk)
+		{
+			const int cnt = static_cast<int>(std::min(maxChunk, sizeData - off));
+			MPI_Reduce(dataImgFS[i].data + off,
+					node->isLeader() ? (sumDataImgFS[i].data + off) : nullptr,
+					cnt, MPI_C_DOUBLE_COMPLEX, MPI_SUM, 0, MPI_COMM_WORLD);
 
-		MPI_Reduce(ctfImgFS[i].data, sumCtfImgFS[i].data, sizeData,
-				MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+			MPI_Reduce(ctfImgFS[i].data + off,
+					node->isLeader() ? (sumCtfImgFS[i].data + off) : nullptr,
+					cnt, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+		}
 	}
 
 	if (no_reconstruction) return;

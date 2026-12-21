@@ -417,8 +417,11 @@ __global__ void postFftPrepSliceKernel(
 			double retval = -sin(gamma);
 			if (m.dose >= 0.0)
 			{
-				const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-				retval *= exp(-0.5 * m.dose / d0);
+				if (u2 > 0.0)
+				{
+					const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+					retval *= exp(-0.5 * m.dose / d0);
+				}
 			}
 			else if (m.K4 != 0.0)
 			{

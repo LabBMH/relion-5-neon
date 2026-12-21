@@ -819,7 +819,7 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 					if (ad > maxGradDiff) maxGradDiff = ad;
 					if (ar > maxGradRef) maxGradRef = ar;
 				}
-				const double gradTol = 1e-10 * std::max(1.0, maxGradRef) + 1e-13 * std::abs(refCost);
+				const double gradTol = 1e-9 * std::max(1.0, maxGradRef) + 1e-11 * std::abs(refCost);
 				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
 				{
 					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="

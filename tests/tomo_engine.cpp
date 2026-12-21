@@ -10,6 +10,7 @@
 #include "src/jaz/image/interpolation.h"
 #include "src/jaz/image/power_spectrum.h"
 #include "src/jaz/image/stack_helper.h"
+#include "src/jaz/math/Gaussian_process.h"
 #include "src/jaz/math/fft.h"
 #include "src/jaz/tomography/extraction.h"
 #include "src/jaz/tomography/motion/modular_alignment/GP_motion_model.h"
@@ -937,5 +938,52 @@ TEST_CASE("RelionJob default job.star Stock RELION 5.1.1 hygiene across all Tomo
 			REQUIRE(it != readBack.joboptions.end());
 			REQUIRE(it->second.value == kv.second.value);
 		}
+	}
+}
+
+TEST_CASE("STA GUI-to-CLI parity and GpKernel polymorphic delete", "[tomo][pipeline][gp]")
+{
+	// 1. Tomo CTF Refine per-tomogram scale flag must emit --per_tomogram_scale
+	{
+		RelionJob job;
+		job.setTomo(true);
+		job.initialise(PROC_TOMO_CTFREFINE);
+		job.joboptions["in_optimisation"].value = "optimisation_set.star";
+		job.joboptions["in_halfmaps"].value = "half1.mrc";
+		job.joboptions["in_refmask"].value = "mask.mrc";
+		job.joboptions["in_post"].value = "postprocess.star";
+		job.joboptions["do_scale"].value = "Yes";
+		job.joboptions["do_frame_scale"].value = "No";
+		job.joboptions["do_tomo_scale"].value = "Yes";
+
+		std::string outputname = "CtfRefine/job001/";
+		std::vector<std::string> commands;
+		std::string final_command;
+		std::string err;
+		REQUIRE(job.getCommands(outputname, commands, final_command, false, 1, err));
+		REQUIRE_FALSE(commands.empty());
+		REQUIRE(commands[0].find("--per_tomogram_scale") != std::string::npos);
+		REQUIRE(commands[0].find("--per_tomo_scale") == std::string::npos);
+	}
+
+	// 2. Tomo Align sigma_vel slider minimum must not exceed its default value
+	{
+		RelionJob job;
+		job.setTomo(true);
+		job.initialise(PROC_TOMO_ALIGN);
+		auto& opt = job.joboptions.at("sigma_vel");
+		std::string errmsg;
+		REQUIRE(opt.min_value <= opt.getNumber(errmsg));
+		REQUIRE(errmsg.empty());
+	}
+
+	// 3. GpKernel base class must have a virtual destructor (ASan sized-delete safety)
+	{
+		GpKernel* k1 = new SquareExponentialKernel(0.2, 5000.0);
+		GpKernel* k2 = new ExponentialKernel(0.2, 5000.0);
+		REQUIRE(k1->covariance(gravis::d3Vector(0, 0, 0), gravis::d3Vector(0, 0, 0)) > 0.0);
+		REQUIRE(k2->covariance(gravis::d3Vector(0, 0, 0), gravis::d3Vector(0, 0, 0)) > 0.0);
+		delete k1;
+		delete k2;
 	}
 }

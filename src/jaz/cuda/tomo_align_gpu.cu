@@ -1266,7 +1266,7 @@ bool gpuComputeCroppedCCs(
 	const int w0 = tomogram.stack.xdim;
 	const int h0 = tomogram.stack.ydim;
 
-	if (s < 4 || s_act < 4 || diam < 6 || border < 0 || w0_u < diam ||
+	if (s < 4 || s_act < 4 || (s_act & 1) != 0 || diam < 6 || border < 0 || w0_u < diam ||
 	    fc <= 0 || w0 <= 0 || h0 <= 0 || tomogram.stack.data == nullptr ||
 	    static_cast<int>(sequence.size()) < fc ||
 	    referenceMap.image_FS.size() < 2)

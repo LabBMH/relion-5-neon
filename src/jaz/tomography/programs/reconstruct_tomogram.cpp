@@ -780,6 +780,8 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
         // downscale to new pixel size
         new_box = ROUND(square_box * (pixelSizeAct / angpix_spacing));
         new_box -= new_box % 2; //make even in case it is not already
+        if (new_box <= 0)
+            REPORT_ERROR("ReconstructTomogramProgram::reconstructOneTomogramFourier: requested binned_angpix results in box size <= 0.");
 
         const double real_angpix_spacing = square_box * pixelSizeAct / new_box;
         if (fabs(real_angpix_spacing - angpix_spacing) / angpix_spacing > 0.001)
@@ -1229,15 +1231,19 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 					BufferedImage<float> cpu_frame(w_stackAct, h_stackAct);
 					FFT::inverseFourierTransform(frameFS, cpu_frame, FFT::Both);
 
-					BufferedImage<float> gpu_frame(w_stackAct, h_stackAct);
-					gpu_frame.copyFrom(stackAct.getSliceRef(f));
+					BufferedImage<float> gpu_frame(cpu_frame.xdim, cpu_frame.ydim);
+					for (int yy = 0; yy < cpu_frame.ydim; yy++)
+					for (int xx = 0; xx < cpu_frame.xdim; xx++)
+						gpu_frame(xx, yy) = stackAct(xx, yy, f);
 					selfCheckFloatVolumeGpuVsCpu("applyCtf/stackAct", gpu_frame, cpu_frame, 1e-4);
 
 					BufferedImage<float> cpu_psf(w_stackAct, h_stackAct);
 					FFT::inverseFourierTransform(ctf2ImageFS, cpu_psf, FFT::Both);
 
-					BufferedImage<float> gpu_psf_frame(w_stackAct, h_stackAct);
-					gpu_psf_frame.copyFrom(psfStack.getSliceRef(f));
+					BufferedImage<float> gpu_psf_frame(cpu_psf.xdim, cpu_psf.ydim);
+					for (int yy = 0; yy < cpu_psf.ydim; yy++)
+					for (int xx = 0; xx < cpu_psf.xdim; xx++)
+						gpu_psf_frame(xx, yy) = psfStack(xx, yy, f);
 					selfCheckFloatVolumeGpuVsCpu("applyCtf/psfStack", gpu_psf_frame, cpu_psf, 1e-4);
 				}
 			}
@@ -1276,10 +1282,36 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 				}
 				
 				FFT::inverseFourierTransform(frameFS, frame, FFT::Both);
-				stackAct.getSliceRef(f).copyFrom(frame);
+				if (frame.xdim == w_stackAct && frame.ydim == h_stackAct)
+				{
+					stackAct.getSliceRef(f).copyFrom(frame);
+				}
+				else
+				{
+					for (int yy = 0; yy < h_stackAct; yy++)
+					{
+						for (int xx = 0; xx < frame.xdim; xx++)
+							stackAct(xx, yy, f) = frame(xx, yy);
+						for (int xx = frame.xdim; xx < w_stackAct; xx++)
+							stackAct(xx, yy, f) = 0.0f;
+					}
+				}
 				
 				FFT::inverseFourierTransform(ctf2ImageFS, frame, FFT::Both);
-				psfStack.getSliceRef(f).copyFrom(frame);
+				if (frame.xdim == w_stackAct && frame.ydim == h_stackAct)
+				{
+					psfStack.getSliceRef(f).copyFrom(frame);
+				}
+				else
+				{
+					for (int yy = 0; yy < h_stackAct; yy++)
+					{
+						for (int xx = 0; xx < frame.xdim; xx++)
+							psfStack(xx, yy, f) = frame(xx, yy);
+						for (int xx = frame.xdim; xx < w_stackAct; xx++)
+							psfStack(xx, yy, f) = 0.0f;
+					}
+				}
 			}
 			relion_tomo::checkPendingSelfCheckError();
 		}

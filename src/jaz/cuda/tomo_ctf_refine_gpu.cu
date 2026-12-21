@@ -1033,7 +1033,11 @@ void buildHostSlices(
 	out_slices.clear();
 	const int fc = tomogram.frameCount;
 	const int pc = static_cast<int>(tomoParticles.size());
-	if (pc <= 0 || f0 > f1 || f0 < 0 || f1 >= fc) return;
+	const int f0_clamped = std::max(0, f0);
+	const int f1_clamped = std::min(f1, fc - 1);
+	if (pc <= 0 || fc <= 0 || f0_clamped > f1_clamped) return;
+	f0 = f0_clamped;
+	f1 = f1_clamped;
 
 	std::vector<std::vector<GpuCtfSliceMeta>> per_part(pc);
 	int bad_hs = -1;

@@ -539,10 +539,14 @@ bool tomoGpuApplyCtf(
 		cudaGetLastError();
 	};
 
+	const int nx_out = 2 * (wh - 1);
+	const size_t frame_out_elems = static_cast<size_t>(nx_out) * static_cast<size_t>(h);
+
 	bool plan_ok = false;
 	while (batch_size >= 1)
 	{
-		long long int n[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
+		long long int n_r2c[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
+		long long int n_c2r[2] = { static_cast<long long int>(h), static_cast<long long int>(nx_out) };
 		long long int r_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
 		long long int c_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(wh) };
 		const long long int rdist = static_cast<long long int>(frame_real_elems);
@@ -555,7 +559,7 @@ bool tomoGpuApplyCtf(
 		if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) ok = false;
 		else has_r2c = true;
 		if (ok && cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_r2c, 2, n,
+		if (ok && cufftMakePlanMany64(plan_r2c, 2, n_r2c,
 				r_embed, 1, rdist, c_embed, 1, cdist,
 				CUFFT_R2C, batch_size, &ws_r2c) != CUFFT_SUCCESS) ok = false;
 
@@ -565,7 +569,7 @@ bool tomoGpuApplyCtf(
 			else has_c2r = true;
 		}
 		if (ok && cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_c2r, 2, n,
+		if (ok && cufftMakePlanMany64(plan_c2r, 2, n_c2r,
 				c_embed, 1, cdist, r_embed, 1, rdist,
 				CUFFT_C2R, batch_size, &ws_c2r) != CUFFT_SUCCESS) ok = false;
 
@@ -625,7 +629,8 @@ bool tomoGpuApplyCtf(
 
 	const double inv_box_x = 1.0 / (pixelSizeAct * static_cast<double>(w));
 	const double inv_box_y = 1.0 / (pixelSizeAct * static_cast<double>(h));
-	const double inv_sqrtN = 1.0 / sqrt(static_cast<double>(frame_real_elems));
+	const double inv_sqrtN_in = 1.0 / sqrt(static_cast<double>(frame_real_elems));
+	const double inv_sqrtN_out = 1.0 / sqrt(static_cast<double>(frame_out_elems));
 	const int threads = 256;
 
 	for (int f0 = 0; f0 < fc; f0 += batch_size)
@@ -651,11 +656,20 @@ bool tomoGpuApplyCtf(
 		const int blocks_c = static_cast<int>(std::min<size_t>((cplx_elems + threads - 1) / threads, 65535ULL));
 		k_applyCtf2DBatch<<<blocks_c, threads>>>(
 			d_frameFS, d_psfFS, d_ctfs, f0, cur_batch,
-			wh, h, inv_box_x, inv_box_y, inv_sqrtN);
+			wh, h, inv_box_x, inv_box_y, inv_sqrtN_in);
 		if (cudaGetLastError() != cudaSuccess)
 		{
 			cleanup();
 			REPORT_ERROR("tomoGpuApplyCtf fatal error: k_applyCtf2DBatch launch failed");
+		}
+
+		if (nx_out < w)
+		{
+			if (cudaMemset(d_real, 0, real_elems * sizeof(float)) != cudaSuccess)
+			{
+				cleanup();
+				REPORT_ERROR("tomoGpuApplyCtf fatal error: cudaMemset (frame) failed");
+			}
 		}
 
 		if (cufftExecC2R(plan_c2r, d_frameFS, d_real) != CUFFT_SUCCESS)
@@ -665,7 +679,7 @@ bool tomoGpuApplyCtf(
 		}
 
 		const int blocks_r = static_cast<int>(std::min<size_t>((real_elems + threads - 1) / threads, 65535ULL));
-		k_scaleReal1D<<<blocks_r, threads>>>(d_real, real_elems, inv_sqrtN);
+		k_scaleReal1D<<<blocks_r, threads>>>(d_real, real_elems, inv_sqrtN_out);
 		if (cudaGetLastError() != cudaSuccess)
 		{
 			cleanup();
@@ -681,13 +695,22 @@ bool tomoGpuApplyCtf(
 
 		if (do_psf)
 		{
+			if (nx_out < w)
+			{
+				if (cudaMemset(d_real, 0, real_elems * sizeof(float)) != cudaSuccess)
+				{
+					cleanup();
+					REPORT_ERROR("tomoGpuApplyCtf fatal error: cudaMemset (psf) failed");
+				}
+			}
+
 			if (cufftExecC2R(plan_c2r, d_psfFS, d_real) != CUFFT_SUCCESS)
 			{
 				cleanup();
 				REPORT_ERROR("tomoGpuApplyCtf fatal error: cufftExecC2R (psf) failed");
 			}
 
-			k_scaleReal1D<<<blocks_r, threads>>>(d_real, real_elems, inv_sqrtN);
+			k_scaleReal1D<<<blocks_r, threads>>>(d_real, real_elems, inv_sqrtN_out);
 			if (cudaGetLastError() != cudaSuccess)
 			{
 				cleanup();

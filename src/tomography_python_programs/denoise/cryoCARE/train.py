@@ -199,16 +199,19 @@ def cryoCARE_train(
 
         if local_stage_dir is not None:
             staged_model = model_out_dir / f"{MODEL_NAME}.tar.gz"
-            if staged_model.exists():
-                dest_model = output_directory / f"{MODEL_NAME}.tar.gz"
-                tmp_model = output_directory / f".{MODEL_NAME}.tar.gz.tmp.{os.getpid()}"
-                try:
-                    shutil.copy2(staged_model, tmp_model)
-                    os.replace(tmp_model, dest_model)
-                except Exception:
-                    if tmp_model.exists():
-                        tmp_model.unlink()
-                    raise
+            if not staged_model.exists():
+                raise RuntimeError(
+                    f"cryoCARE training completed without creating expected model archive: {staged_model}"
+                )
+            dest_model = output_directory / f"{MODEL_NAME}.tar.gz"
+            tmp_model = output_directory / f".{MODEL_NAME}.tar.gz.tmp.{os.getpid()}"
+            try:
+                shutil.copy2(staged_model, tmp_model)
+                os.replace(tmp_model, dest_model)
+            except Exception:
+                if tmp_model.exists():
+                    tmp_model.unlink()
+                raise
     finally:
         if local_stage_dir is not None:
             shutil.rmtree(local_stage_dir, ignore_errors=True)
