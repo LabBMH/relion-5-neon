@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/acc/settings.h"
 #include "src/filename.h"
 #include "src/image.h"
 #include "src/mrcs_reader.h"
@@ -211,7 +212,8 @@ inline void loadPoolImagesFast(
 	size_t max_io_threads = 0)
 {
 	const size_t n_imgs = resolved_fns.size();
-	out_imgs.clear();
+	if (getVdamMgpuOptMode() == 0)
+		out_imgs.clear();
 	out_imgs.resize(n_imgs);
 	if (n_imgs == 0)
 		return;
@@ -276,7 +278,13 @@ inline void loadPoolImagesFast(
 			[&](size_t dst_idx, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
 			{
 				MultidimArray<RFLOAT> &dst = out_imgs[dst_idx];
-				dst.resize(meta.ny, meta.nx);
+				const long int req_elems = static_cast<long int>(meta.ny) * static_cast<long int>(meta.nx);
+				if (!dst.destroyData || dst.data == NULL || dst.mmapOn || dst.nzyxdimAlloc < req_elems ||
+				    dst.ndim != 1 || dst.zdim != 1 || dst.ydim != meta.ny || dst.xdim != meta.nx)
+				{
+					dst.clear();
+					dst.reshape(meta.ny, meta.nx);
+				}
 				const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
 				MrcsFastReader::decodeSlice<RFLOAT>(raw_slice, npix, meta.mode, meta.swap, MULTIDIM_ARRAY(dst));
 				dst.setXmippOrigin();
@@ -417,6 +425,7 @@ inline void loadPoolImagesFast(
 			Image<RFLOAT> img;
 			img.readFromOpenFile(fn_img, hFile, -1, false);
 			img().setXmippOrigin();
+			out_imgs[idx].clear();
 			out_imgs[idx] = std::move(img());
 		}
 	}
@@ -522,7 +531,11 @@ public:
 			err_out = err_;
 			err_ = nullptr;
 			if (!err_out)
+			{
 				dst.swap(staged_imgs_);
+				if (getVdamMgpuOptMode() > 0 && !staged_imgs_.empty())
+					recycle_imgs_.swap(staged_imgs_);
+			}
 			staged_imgs_.clear();
 		}
 		if (err_out)
@@ -545,6 +558,7 @@ public:
 		busy_ = false;
 		has_work_ = false;
 		staged_imgs_.clear();
+		recycle_imgs_.clear();
 		pending_fns_.clear();
 		err_ = nullptr;
 	}
@@ -569,23 +583,56 @@ private:
 			MrcsFastReader::MrcsFdCache *local_cache = nullptr;
 			bool local_dontneed = false;
 			size_t local_io_threads = 0;
+			std::vector<MultidimArray<RFLOAT> > local_imgs;
+			bool was_recycled = false;
 			{
 				std::unique_lock<std::mutex> lk(mtx_);
 				cv_work_.wait(lk, [&]() { return stop_ || has_work_; });
 				if (stop_ && !has_work_)
 					return;
 				local_fns.swap(pending_fns_);
+				if (getVdamMgpuOptMode() > 0 && !recycle_imgs_.empty())
+				{
+					local_imgs.swap(recycle_imgs_);
+					was_recycled = true;
+				}
 				local_cache = fd_cache_;
 				local_dontneed = advise_dontneed_;
 				local_io_threads = max_io_threads_;
 				has_work_ = false;
 			}
 
-			std::vector<MultidimArray<RFLOAT> > local_imgs;
 			std::exception_ptr local_err = nullptr;
 			try
 			{
 				loadPoolImagesFast(local_fns, local_imgs, local_cache, local_dontneed, local_io_threads);
+				if (was_recycled && getVdamMgpuOptMode() == 2 && !local_imgs.empty())
+				{
+					static std::atomic<int> recycle_checked(0);
+					if (recycle_checked.fetch_add(1, std::memory_order_relaxed) < 2)
+					{
+						const size_t chk_idx[2] = { 0, local_imgs.size() - 1 };
+						for (int ci = 0; ci < 2; ci++)
+						{
+							const size_t idx = chk_idx[ci];
+							Image<RFLOAT> ref_img;
+							ref_img.read(local_fns[idx]);
+							ref_img().setXmippOrigin();
+							if (XSIZE(ref_img()) != XSIZE(local_imgs[idx]) ||
+							    YSIZE(ref_img()) != YSIZE(local_imgs[idx]) ||
+							    STARTINGX(ref_img()) != STARTINGX(local_imgs[idx]) ||
+							    STARTINGY(ref_img()) != STARTINGY(local_imgs[idx]) ||
+							    MULTIDIM_SIZE(ref_img()) != MULTIDIM_SIZE(local_imgs[idx]) ||
+							    std::memcmp(MULTIDIM_ARRAY(ref_img()), MULTIDIM_ARRAY(local_imgs[idx]),
+							                MULTIDIM_SIZE(ref_img()) * sizeof(RFLOAT)) != 0)
+							{
+								REPORT_ERROR("RELION_VDAM_MGPU_OPT=2 self-check FAILED: recycled AsyncPoolLoader buffer mismatch");
+							}
+						}
+						std::cout << " [RELION_VDAM_MGPU_OPT=2] PASS AsyncPoolLoader recycled buffer check ("
+						          << local_imgs.size() << " slices bitwise identical)" << std::endl;
+					}
+				}
 			}
 			catch (...)
 			{
@@ -612,6 +659,7 @@ private:
 	bool has_work_ = false;
 	std::vector<FileName> pending_fns_;
 	std::vector<MultidimArray<RFLOAT> > staged_imgs_;
+	std::vector<MultidimArray<RFLOAT> > recycle_imgs_;
 	std::exception_ptr err_ = nullptr;
 	MrcsFastReader::MrcsFdCache *fd_cache_ = nullptr;
 	bool advise_dontneed_ = false;

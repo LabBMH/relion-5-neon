@@ -113,6 +113,75 @@ inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 	return base;
 }
 
+// Runtime toggle for v5.1 2-GPU Class2D VDAM acceleration (RELION_VDAM_MGPU_OPT):
+//   0 = legacy v5.0.3 behavior (uncapped 2D GPU scorers, per-iter M-step scratch free,
+//       3*K peer D2H backprojector transfers, 2x PCIe projector broadcast, non-recycling pool loader)
+//   1 = hardware-adaptive 2D GPU scorer cap, persistent 2D M-step scratch, GPU-packed 1-transfer/P2P
+//       BPref reduction, 1-transfer/P2P + D2D projector fan-out, and recycling AsyncPoolLoader [default]
+//   2 = live self-check verifying packed BPref reduction, projector broadcast, and recycled pool slices bitwise
+inline int getVdamMgpuOptMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_VDAM_MGPU_OPT");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+// Hardware-adaptive concurrent 2D E-step GPU scorer cap per GPU device (honors RELION_MAX_GPU_SCORERS override).
+// Keeps 2D A2_2D GEMM batches large (B=13..16) and avoids cuBLAS/allocator contention when --j >= 12.
+inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1)
+{
+	static const int env_cap = []() -> int {
+		const char *env = std::getenv("RELION_MAX_GPU_SCORERS");
+		if (env == NULL || env[0] == '\0')
+			return 0;
+		int v = std::atoi(env);
+		if (v < 1) return 1;
+		if (v > 32) return 32;
+		return v;
+	}();
+	if (env_cap > 0)
+		return env_cap;
+
+	int base = 4;
+#ifdef _CUDA_ENABLED
+	if (dev_id >= 0)
+	{
+		static std::atomic<int> cached_base2d[64];
+		int cb = (dev_id < 64) ? cached_base2d[dev_id].load(std::memory_order_acquire) : 0;
+		if (cb <= 0)
+		{
+			cudaDeviceProp prop;
+			if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess)
+			{
+				const size_t mib = prop.totalGlobalMem >> 20;
+				cb = (mib <= 13312) ? 3 : 4;
+				if (dev_id < 64)
+					cached_base2d[dev_id].store(cb, std::memory_order_release);
+			}
+			else
+			{
+				cudaGetLastError();
+				cb = 4;
+			}
+		}
+		base = cb;
+		if (ranks_on_gpu >= 2)
+			base = std::max(2, base / ranks_on_gpu);
+	}
+#else
+	(void)dev_id;
+	(void)ranks_on_gpu;
+#endif
+	return base;
+}
+
 // Runtime toggle for large-box FP64 2D-XY + 1D-Z slab/pencil GPU M-step reconstruction:
 //   0 = legacy single-call 3D cuFFT only (falls back to CPU FFTW when 3D workspace overflows VRAM)
 //   1 = slab/pencil FP64 cuFFT + slab-streamed upload when 3D single-call exceeds VRAM [default]

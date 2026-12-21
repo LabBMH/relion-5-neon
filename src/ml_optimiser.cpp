@@ -143,11 +143,16 @@ struct VdamTimingStats {
     double mstep_s = 0.0;
     double write_s = 0.0;
     double iter_total_s = 0.0;
+    double io_wait_s = 0.0;
+    double meta_s = 0.0;
+    double esp_s = 0.0;
+    double mon_s = 0.0;
     void reset() {
         const char *e = std::getenv("RELION_VDAM_TIMING");
         enabled = (e && *e && std::atoi(e) != 0);
         iters = 0;
         exp_setup_s = gpu_prep_s = bpref_xfer_s = mstep_s = write_s = iter_total_s = 0.0;
+        io_wait_s = meta_s = esp_s = mon_s = 0.0;
     }
     void print() const {
         if (!enabled || iters <= 0) return;
@@ -156,6 +161,8 @@ struct VdamTimingStats {
         std::cout << "[VDAM_TIMING] iters=" << iters
                   << " iter_total=" << iter_total_s << "s"
                   << " estep_core=" << estep_core << "s"
+                  << " [esp=" << esp_s << "s io_wait=" << io_wait_s
+                  << "s meta=" << meta_s << "s mon=" << mon_s << "s]"
                   << " mstep=" << mstep_s << "s (" << (mstep_s / iters) << "s/it)"
                   << " inter_iter=" << inter_iter << "s (" << (inter_iter / iters) << "s/it)"
                   << " [setup=" << exp_setup_s << "s prep=" << gpu_prep_s
@@ -3900,7 +3907,9 @@ std::string MlOptimiser::formatExternalGpuSpec() const
 bool MlOptimiser::shouldCapGpuScorerThreads() const
 {
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-    return do_gpu && (getRefineThrOptMode() > 0) && (mymodel.ref_dim == 3) && !do_skip_align && !gpuDevices.empty();
+    return do_gpu && !do_skip_align && !gpuDevices.empty() &&
+           ((mymodel.ref_dim == 3 && getRefineThrOptMode() > 0) ||
+            (mymodel.ref_dim == 2 && getVdamMgpuOptMode() > 0));
 #else
     return false;
 #endif
@@ -5592,7 +5601,9 @@ void MlOptimiser::expectation()
                 const int bidx = gpuOptimiserDeviceMap[i];
                 if (bidx >= 0 && (size_t)bidx < cnt.size())
                 {
-                    const unsigned max_sc = (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
+                    const unsigned max_sc = (mymodel.ref_dim == 2)
+                        ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1)
+                        : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
                     if (cnt[bidx] < max_sc)
                     {
                         cnt[bidx]++;
@@ -5668,7 +5679,9 @@ void MlOptimiser::expectation()
             for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
             {
                 const int bidx = gpuOptimiserDeviceMap[i];
-                const unsigned max_sc = (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
+                const unsigned max_sc = (mymodel.ref_dim == 2)
+                    ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1)
+                    : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
                 if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
                     continue;
                 std::stringstream didSs;
@@ -5683,9 +5696,11 @@ void MlOptimiser::expectation()
                 static std::atomic<bool> logged_cap(false);
                 if (!logged_cap.exchange(true, std::memory_order_acq_rel))
                 {
-                    std::cout << " Note: capping concurrent GPU 3D E-step workers to " << gpuOptimisers.size()
+                    std::cout << " Note: capping concurrent GPU " << (mymodel.ref_dim == 2 ? "2D" : "3D")
+                              << " E-step workers to " << gpuOptimisers.size()
                               << " (hardware-adaptive per GPU; full --j " << nr_threads
-                              << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
+                              << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or "
+                              << (mymodel.ref_dim == 2 ? "RELION_VDAM_MGPU_OPT=0" : "RELION_REFINE_THR_OPT=0") << ")."
                               << std::endl;
                 }
             }
@@ -6014,7 +6029,10 @@ void MlOptimiser::expectation()
         long int my_pool_last_part_id = XMIPP_MIN(my_last_part_id, my_pool_first_part_id + nr_pool - 1);
 
         // Get the metadata for these particles
+        const auto vdt_m0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         getMetaAndImageDataSubset(my_pool_first_part_id, my_pool_last_part_id, !do_parallel_disc_io);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.meta_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_m0).count();
 
 #ifdef TIMING
         timer.toc(TIMING_EXP_METADATA);
@@ -6029,6 +6047,7 @@ void MlOptimiser::expectation()
 
         if (use_async_pool)
         {
+            const auto vdt_io0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             persistent_async_loader.waitAndTake(exp_imgs);
             if (first_pool_active)
             {
@@ -6069,16 +6088,22 @@ void MlOptimiser::expectation()
                 long int next_last = XMIPP_MIN(my_last_part_id, next_first + nr_pool - 1);
                 persistent_async_loader.submit(resolvePoolFns(next_first, next_last));
             }
+            if (g_vdam_timing.enabled)
+                g_vdam_timing.io_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_io0).count();
         }
 
         // perform the actual expectation step on several particles
+        const auto vdt_e0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         expectationSomeParticles(my_pool_first_part_id, my_pool_last_part_id);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.esp_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_e0).count();
 
 #ifdef TIMING
         timer.tic(TIMING_EXP_CHANGES);
 #endif
 
         // Also monitor the changes in the optimal orientations and classes
+        const auto vdt_mon0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         monitorHiddenVariableChanges(my_pool_first_part_id, my_pool_last_part_id);
 
 #ifdef TIMING
@@ -6088,6 +6113,8 @@ void MlOptimiser::expectation()
 
         // Set the metadata for these particles
         setMetaDataSubset(my_pool_first_part_id, my_pool_last_part_id);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.mon_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_mon0).count();
 
 #ifdef TIMING
         timer.toc(TIMING_EXP_METADATA);

@@ -1832,7 +1832,9 @@ void MlOptimiserMpi::expectation()
 			const int bidx = gpuOptimiserDeviceMap[i];
 			const int dev_id = gpuDevices[bidx];
 			const int sharing = (bidx >= 0 && bidx < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[bidx]) : 1;
-			const unsigned max_sc = (unsigned)getMaxGpuScorers(dev_id, sharing);
+			const unsigned max_sc = (mymodel.ref_dim == 2)
+				? (unsigned)getMaxGpuScorers2D(dev_id, sharing)
+				: (unsigned)getMaxGpuScorers(dev_id, sharing);
 			if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
 				continue;
 			std::stringstream didSs;
@@ -1847,9 +1849,11 @@ void MlOptimiserMpi::expectation()
 			static std::atomic<bool> logged_mpi_cap(false);
 			if (!logged_mpi_cap.exchange(true, std::memory_order_acq_rel))
 			{
-				std::cout << " Note: capping concurrent GPU 3D E-step workers per rank to " << gpuOptimisers.size()
+				std::cout << " Note: capping concurrent GPU " << (mymodel.ref_dim == 2 ? "2D" : "3D")
+				          << " E-step workers per rank to " << gpuOptimisers.size()
 				          << " (hardware-adaptive per GPU; full --j " << nr_threads
-				          << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or RELION_REFINE_THR_OPT=0)."
+				          << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or "
+				          << (mymodel.ref_dim == 2 ? "RELION_VDAM_MGPU_OPT=0" : "RELION_REFINE_THR_OPT=0") << ")."
 				          << std::endl;
 			}
 		}
@@ -2127,13 +2131,15 @@ void MlOptimiserMpi::expectation()
 				if (!d1_pool_even || half_followers <= 1 || remaining <= 0)
 					return nr_pool;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-				const bool leader_cap = do_gpu && (getRefineThrOptMode() > 0) && (mymodel.ref_dim == 3) && !do_skip_align;
+				const bool leader_cap = do_gpu && !do_skip_align &&
+				                        ((mymodel.ref_dim == 3 && getRefineThrOptMode() > 0) ||
+				                         (mymodel.ref_dim == 2 && getVdamMgpuOptMode() > 0));
 #else
 				const bool leader_cap = false;
 #endif
 				const long int eff_floor_thr = (leader_cap && mpi_max_follower_gpu_thr > 0)
 					? (long int)mpi_max_follower_gpu_thr
-					: (leader_cap ? std::min<long int>((long int)nr_threads, (long int)getMaxGpuScorers())
+					: (leader_cap ? std::min<long int>((long int)nr_threads, (long int)(mymodel.ref_dim == 2 ? getMaxGpuScorers2D() : getMaxGpuScorers()))
 					              : (long int)nr_threads);
 				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, eff_floor_thr));
 				const long int denom = d1_pool_div * half_followers;
