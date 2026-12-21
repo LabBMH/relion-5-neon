@@ -1089,9 +1089,14 @@ bool tomoGpuCorrect3D_RS(
 		avail - kSafetyMarginBytes);
 
 	const int wh = nx / 2 + 1;
+	// Match FFT::inverseFourierTransform + FFT::resizeRealToMatch:
+	// when nx is odd, the C2R inverse transform produces nx_out = 2 * (wh - 1) = nx - 1.
+	const int nx_out = 2 * (wh - 1);
 	const size_t n_real = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
+	const size_t n_real_out = static_cast<size_t>(nx_out) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
 	const size_t n_cplx = static_cast<size_t>(wh) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
 	const size_t real_bytes = n_real * sizeof(float);
+	const size_t real_out_bytes = n_real_out * sizeof(float);
 	const size_t cplx_bytes = n_cplx * sizeof(cufftComplex);
 
 	// Fast pre-check before cuFFT plan creation: need d_real + d_dataFS + d_psfFS (+ workspace).
@@ -1121,21 +1126,33 @@ bool tomoGpuCorrect3D_RS(
 		cudaGetLastError();
 	};
 
-	long long int n[3];
-	long long int r_embed[3];
+	long long int n_fwd[3];
+	long long int n_inv[3];
+	long long int r_embed_fwd[3];
+	long long int r_embed_inv[3];
 	long long int c_embed[3];
 	int rank = 0;
 	if (nz > 1)
 	{
-		n[rank] = nz; r_embed[rank] = nz; c_embed[rank] = nz; rank++;
+		n_fwd[rank] = nz; n_inv[rank] = nz;
+		r_embed_fwd[rank] = nz; r_embed_inv[rank] = nz;
+		c_embed[rank] = nz;
+		rank++;
 	}
 	if (ny > 1 || nz > 1)
 	{
-		n[rank] = ny; r_embed[rank] = ny; c_embed[rank] = ny; rank++;
+		n_fwd[rank] = ny; n_inv[rank] = ny;
+		r_embed_fwd[rank] = ny; r_embed_inv[rank] = ny;
+		c_embed[rank] = ny;
+		rank++;
 	}
-	n[rank] = nx; r_embed[rank] = nx; c_embed[rank] = wh; rank++;
+	n_fwd[rank] = nx;     r_embed_fwd[rank] = nx;
+	n_inv[rank] = nx_out; r_embed_inv[rank] = nx_out;
+	c_embed[rank] = wh;
+	rank++;
 
-	const long long int rdist = static_cast<long long int>(n_real);
+	const long long int rdist_fwd = static_cast<long long int>(n_real);
+	const long long int rdist_inv = static_cast<long long int>(n_real_out);
 	const long long int cdist = static_cast<long long int>(n_cplx);
 
 	size_t ws_r2c = 0;
@@ -1149,8 +1166,8 @@ bool tomoGpuCorrect3D_RS(
 	}
 	has_r2c = true;
 	if (cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS ||
-	    cufftMakePlanMany64(plan_r2c, rank, n,
-			r_embed, 1, rdist, c_embed, 1, cdist,
+	    cufftMakePlanMany64(plan_r2c, rank, n_fwd,
+			r_embed_fwd, 1, rdist_fwd, c_embed, 1, cdist,
 			CUFFT_R2C, 1, &ws_r2c) != CUFFT_SUCCESS)
 	{
 		cleanup();
@@ -1166,8 +1183,8 @@ bool tomoGpuCorrect3D_RS(
 	}
 	has_c2r = true;
 	if (cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS ||
-	    cufftMakePlanMany64(plan_c2r, rank, n,
-			c_embed, 1, cdist, r_embed, 1, rdist,
+	    cufftMakePlanMany64(plan_c2r, rank, n_inv,
+			c_embed, 1, cdist, r_embed_inv, 1, rdist_inv,
 			CUFFT_C2R, 1, &ws_c2r) != CUFFT_SUCCESS)
 	{
 		cleanup();
@@ -1220,11 +1237,11 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
-	// 3. Wiener division in Fourier space with exact FFT::Both normalization
-	const double inv_sqrtN = 1.0 / sqrt(static_cast<double>(n_real));
+	// 3. Wiener division in Fourier space with exact FFT::Both forward normalization
+	const double inv_sqrtN_fwd = 1.0 / sqrt(static_cast<double>(n_real));
 	const int threads = 256;
 	const int blocks_c = static_cast<int>(std::min<size_t>((n_cplx + threads - 1) / threads, 65535ULL));
-	k_wienerDivide3D<<<blocks_c, threads>>>(d_dataFS, d_psfFS, n_cplx, inv_sqrtN, wiener_offset);
+	k_wienerDivide3D<<<blocks_c, threads>>>(d_dataFS, d_psfFS, n_cplx, inv_sqrtN_fwd, wiener_offset);
 	if (cudaGetLastError() != cudaSuccess)
 	{
 		cleanup();
@@ -1236,7 +1253,7 @@ bool tomoGpuCorrect3D_RS(
 	cudaFree(d_psfFS);
 	d_psfFS = nullptr;
 
-	// 4. Inverse 3D C2R and final 1/sqrt(N) normalization
+	// 4. Inverse 3D C2R and final 1/sqrt(N_out) normalization
 	if (cufftExecC2R(plan_c2r, d_dataFS, d_real) != CUFFT_SUCCESS)
 	{
 		cleanup();
@@ -1244,8 +1261,9 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
-	const int blocks_r = static_cast<int>(std::min<size_t>((n_real + threads - 1) / threads, 65535ULL));
-	k_scaleReal1D<<<blocks_r, threads>>>(d_real, n_real, inv_sqrtN);
+	const double inv_sqrtN_inv = 1.0 / sqrt(static_cast<double>(n_real_out));
+	const int blocks_r = static_cast<int>(std::min<size_t>((n_real_out + threads - 1) / threads, 65535ULL));
+	k_scaleReal1D<<<blocks_r, threads>>>(d_real, n_real_out, inv_sqrtN_inv);
 	if (cudaGetLastError() != cudaSuccess)
 	{
 		cleanup();
@@ -1253,7 +1271,7 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
-	if (cudaMemcpy(h_out, d_real, real_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+	if (cudaMemcpy(h_out, d_real, real_out_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
 	{
 		cleanup();
 		setFailReason(fail_reason, "D2H copy of output failed in tomoGpuCorrect3D_RS");

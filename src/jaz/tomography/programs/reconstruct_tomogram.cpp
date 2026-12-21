@@ -1443,11 +1443,20 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 				out_cpu_ref = out;
 			}
 
+			const int w1_out = 2 * (w1 / 2);
+			BufferedImage<float> out_even;
+			float* dst_ptr = out.data;
+			if (w1_out != w1)
+			{
+				out_even.resize(w1_out, h1, t1);
+				dst_ptr = out_even.data;
+			}
+
 			std::string fail_reason;
 			wiener_done_on_gpu = relion_tomo::tomoGpuCorrect3D_RS(
 				out.data,
 				psf.data,
-				out.data,
+				dst_ptr,
 				w1,
 				h1,
 				t1,
@@ -1455,6 +1464,11 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 				gpu_dev_id,
 				min_free_gpu_bytes,
 				&fail_reason);
+
+			if (wiener_done_on_gpu && w1_out != w1)
+			{
+				out = out_even;
+			}
 
 			if (!wiener_done_on_gpu && (!do_multiple || mpi_rank == 0))
 			{
