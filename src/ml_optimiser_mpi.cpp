@@ -2039,20 +2039,74 @@ void MlOptimiserMpi::expectation()
 	long int my_nr_particles = (subset_size > 0) ? subset_size : mydata.numberOfParticles();
 
 	// Decide collectively whether to use depth-2 async pool prefetching on followers
+	const bool tomo_io_opt = (relion_cache::tomoIoOptMode() > 0);
 	int use_depth2_pipeline = 0;
 	if (node->isLeader())
 	{
 		const long int nr_followers = node->size - 1;
-		const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
-		const long int depth2_factor = (MrcsFastReader::getIoNfsOptMode() > 0) ? 2L : 4L;
-		use_depth2_pipeline = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !mydata.is_tomo
+		const long int depth2_factor = (MrcsFastReader::getIoNfsOptMode() > 0 || (mydata.is_tomo && tomo_io_opt)) ? 2L : 4L;
+		bool spa_ram_ok = true;
+		if (!mydata.is_tomo)
+		{
+			const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
+			spa_ram_ok = (est_pool_bytes <= (1ULL << 30));
+		}
+		use_depth2_pipeline = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3
+			&& (!mydata.is_tomo || tomo_io_opt)
 			&& halt_all_followers_except_this <= 0
 			&& std::getenv("RELION_NO_POOL_PREFETCH") == NULL
 			&& nr_followers > 0
 			&& my_nr_particles > depth2_factor * (long int)nr_pool * nr_followers
-			&& est_pool_bytes <= (1ULL << 30)) ? 1 : 0;
+			&& spa_ram_ok) ? 1 : 0;
 	}
 	node->relion_MPI_Bcast(&use_depth2_pipeline, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+	// For STA 2D tilt-series stacks, verify every follower node fits double-buffered pool RAM
+	// within min(4 GiB/rank, 25% of node MemAvailable shared across co-located ranks).
+	if (mydata.is_tomo && use_depth2_pipeline != 0)
+	{
+		int local_ram_ok = 1;
+		if (!node->isLeader())
+		{
+			if (!tomo_io_opt)
+			{
+				local_ram_ok = 0;
+			}
+			else
+			{
+				double avg_nr_images = 1.0;
+				const long int n_total_p = mydata.numberOfParticles();
+				if (n_total_p > 0)
+				{
+					const long int n_sample = std::min<long int>(n_total_p, 1024L);
+					const long int step = std::max<long int>(1L, n_total_p / n_sample);
+					uint64_t sum_imgs = 0;
+					uint64_t cnt_imgs = 0;
+					for (long int p = 0; p < n_total_p && cnt_imgs < (uint64_t)n_sample; p += step)
+					{
+						sum_imgs += static_cast<uint64_t>(std::max<long int>(1L, mydata.numberOfImagesInParticle(p)));
+						cnt_imgs++;
+					}
+					if (cnt_imgs > 0)
+						avg_nr_images = static_cast<double>(sum_imgs) / static_cast<double>(cnt_imgs);
+				}
+				size_t max_box_sz = (size_t)std::max(1, mymodel.ori_size);
+				for (size_t og = 0; og < image_full_size.size(); og++)
+					max_box_sz = std::max(max_box_sz, (size_t)std::max(1, image_full_size[og]));
+				const double est_double_buf_d = 2.0 * static_cast<double>(nr_pool) * avg_nr_images
+					* static_cast<double>(max_box_sz) * static_cast<double>(max_box_sz) * static_cast<double>(sizeof(RFLOAT));
+				const uint64_t avail_ram = PoolPrefetch::queryAvailableRamBytes();
+				const uint64_t local_ranks = static_cast<uint64_t>(std::max(1, mpi_local_node_ranks));
+				const uint64_t safe_cap = (avail_ram > 0)
+					? std::min<uint64_t>(4ULL << 30, avail_ram / (4ULL * local_ranks))
+					: (1ULL << 30);
+				local_ram_ok = (est_double_buf_d > 0.0 && est_double_buf_d <= static_cast<double>(safe_cap)) ? 1 : 0;
+			}
+		}
+		int all_ram_ok = 0;
+		MPI_Allreduce(&local_ram_ok, &all_ram_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		use_depth2_pipeline = all_ram_ok;
+	}
 
 	if (node->isLeader())
 	{
@@ -2487,6 +2541,11 @@ void MlOptimiserMpi::expectation()
 
 				exp_imagedata.clear();
 				exp_metadata.clear();
+				if (mydata.is_tomo && tomo_io_opt)
+				{
+					exp_imgs.clear();
+					persistent_async_loader.clearRecycle();
+				}
 			}
 			else
 			{

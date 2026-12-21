@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <sys/types.h>
 
@@ -53,6 +54,26 @@ struct OpenResult
 
 // Runtime toggle: 0 = off/legacy, 1 = on (default), 2 = live self-check against source.
 int getMode();
+
+// Runtime toggle for Wave 2 STA Pool I/O and Local NVMe Cache optimizations:
+//   0 = off (stock/legacy behavior), 1 = on (default), 2 = live self-check.
+//   Respects RELION_STOCK_PARITY=1 -> 0.
+inline int tomoIoOptMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *env = std::getenv("RELION_TOMO_IO_OPT");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
 
 // Reload environment configuration (RELION_LOCAL_CACHE, RELION_LOCAL_CACHE_DIR,
 // RELION_LOCAL_CACHE_GB, RELION_LOCAL_CACHE_MIN_FREE_GB, RELION_LOCAL_CACHE_FORCE_LOCAL).

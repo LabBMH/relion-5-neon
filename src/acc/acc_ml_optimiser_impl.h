@@ -27,13 +27,17 @@ static inline bool d10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisati
 		return false;
 	if ((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc)
 		return false;
-	if (sp.nr_images != 1 || baseMLO->do_skip_align)
+	if (baseMLO->do_skip_align)
+		return false;
+	if (sp.nr_images != 1 && !(op.is_tomo && tomoRefineOptMode() > 0))
 		return false;
 	if (baseMLO->mymodel.nr_bodies != 1 && getMultibodyGpuOptMode() <= 0)
 		return false;
 	if (baseMLO->mymodel.nr_bodies == 1 && ibody != 0)
 		return false;
-	if (accMLO->dataIs3D || op.is_tomo || sp.itrans_min != 0)
+	if (sp.itrans_min != 0)
+		return false;
+	if ((accMLO->dataIs3D || op.is_tomo) && tomoRefineOptMode() <= 0)
 		return false;
 	if (baseMLO->mymodel.ref_dim == 2 && !d10_2d::enabled())
 		return false;
@@ -272,6 +276,8 @@ static inline XFLOAT *h7s10Minv(MlClass *accMLO, OptimisationParamters &op, int 
 
 static inline void h7s10EnsureHost(OptimisationParamters &op)
 {
+	if (op.is_tomo)
+		return;
 	h7s10::ParticleData *pd = h7s10::get(op.s10);
 	if (pd == NULL || pd->hostValid)
 		return;
@@ -297,6 +303,8 @@ template <class MlClass, class F>
 static inline XFLOAT *h7s10PassMinv(MlClass *accMLO, OptimisationParamters &op, F &f, size_t image_size,
 		int pass_size, int optics_group)
 {
+	if (op.is_tomo)
+		return NULL;
 	h7s10::ParticleData *pd = h7s10::get(op.s10);
 	if (pd == NULL || !pd->ready())
 		return NULL;
@@ -327,6 +335,165 @@ static inline void h7s10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, Optimi
 	{
 		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "pass Fimg_", (long) op.part_id);
 		h7s10::checkEqual(~corr_img, corr_img.getHostPtr(), image_size, corr_img.getStream(), "pass corr_img", (long) op.part_id);
+	}
+}
+
+// Wave 2B (STA Mode A): VRAM-budgeted multi-image H7-S10 device cache for 2D tilt stacks.
+// Stored in op.s10 strictly when op.is_tomo == true (disjoint from single-image h7s10::ParticleData).
+struct TomoS10Data
+{
+	std::unique_ptr<AccPtr<ACCCOMPLEX> > fimg;       // contiguous [nr_images * nF]
+	std::unique_ptr<AccPtr<ACCCOMPLEX> > fimgNomask; // contiguous [nr_images * nF]
+	std::unique_ptr<AccPtr<double> > fctf;           // contiguous [nr_images * nF]
+	int nr_images = 0;
+	int cy = 0, cx = 0;
+	size_t nF = 0;
+	bool hostValid = true;
+	bool ctfHostValid = true;
+	bool ready() const { return fimg && fimgNomask && fctf && cy > 0 && cx > 0 && nr_images > 0 && nF > 0; }
+};
+
+static inline TomoS10Data *tomoS10Get(const OptimisationParamters &op)
+{
+	return op.is_tomo ? static_cast<TomoS10Data *>(op.s10.get()) : nullptr;
+}
+
+template <class MlClass>
+static inline bool tomoS10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, OptimisationParamters &op, SamplingParameters &sp)
+{
+	if (tomoRefineOptMode() <= 0 || !h7s10::enabled() || sizeof(XFLOAT) != sizeof(float) || sizeof(RFLOAT) != sizeof(double))
+		return false;
+	if (!op.is_tomo || accMLO->dataIs3D || sp.nr_images <= 1)
+		return false;
+	if (baseMLO->do_focused_subtract && baseMLO->has_PPref_subtract)
+		return false;
+#ifdef RELION_PPS_EXP
+	if (baseMLO->shouldUseDeepJointPPS())
+		return false;
+#endif
+	return (baseMLO->mymodel.nr_bodies == 1) &&
+		!baseMLO->do_helical_refine &&
+		!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
+		!baseMLO->mydata.obsModel.hasOddZernike &&
+		!baseMLO->mydata.obsModel.hasMultipleMtfs &&
+		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) &&
+		baseMLO->do_map;
+}
+
+static inline void tomoS10EnsureHost(OptimisationParamters &op)
+{
+	TomoS10Data *ts = tomoS10Get(op);
+	if (ts == nullptr || !ts->ready())
+		return;
+	if (!ts->hostValid)
+	{
+		AccPtr<ACCCOMPLEX> *src[2] = { ts->fimg.get(), ts->fimgNomask.get() };
+		std::vector<MultidimArray<Complex > > *dst[2] = { &op.Fimg, &op.Fimg_nomask };
+		for (int k = 0; k < 2; k++)
+		{
+			if (src[k]->getHostPtr() == NULL)
+				src[k]->hostAlloc();
+			src[k]->cpToHost();
+			src[k]->streamSync();
+			for (int t = 0; t < ts->nr_images; t++)
+			{
+				MultidimArray<Complex > &o = dst[k]->at(t);
+				if ((size_t)o.nzyxdim != ts->nF)
+					o.resize(1, ts->cy, ts->cx);
+				const ACCCOMPLEX *p = src[k]->getHostPtr() + (size_t)t * ts->nF;
+				for (size_t i = 0; i < ts->nF; i++)
+				{
+					o.data[i].real = (RFLOAT)p[i].x;
+					o.data[i].imag = (RFLOAT)p[i].y;
+				}
+			}
+		}
+		ts->hostValid = true;
+	}
+	if (!ts->ctfHostValid)
+	{
+		if (ts->fctf->getHostPtr() == NULL)
+			ts->fctf->hostAlloc();
+		ts->fctf->cpToHost();
+		ts->fctf->streamSync();
+		for (int t = 0; t < ts->nr_images; t++)
+		{
+			MultidimArray<RFLOAT> &o = op.Fctf.at(t);
+			if ((size_t)o.nzyxdim != ts->nF)
+				o.resize(1, ts->cy, ts->cx);
+			const double *p = ts->fctf->getHostPtr() + (size_t)t * ts->nF;
+			std::memcpy(o.data, p, ts->nF * sizeof(double));
+		}
+		ts->ctfHostValid = true;
+	}
+}
+
+static inline void tomoFillLocalMinvsigma2(
+		MlOptimiser *baseMLO,
+		OptimisationParamters &op,
+		const SamplingParameters &sp,
+		int optics_group,
+		int pass_size)
+{
+	const long int f_y = (long int)pass_size;
+	const long int f_x = (long int)(pass_size / 2 + 1);
+	const bool coarse_grid = (pass_size == baseMLO->image_coarse_size[optics_group]);
+	const MultidimArray<int> &resol = coarse_grid ? baseMLO->Mresol_coarse[optics_group] : baseMLO->Mresol_fine[optics_group];
+	const int my_image_size = baseMLO->mydata.getOpticsImageSize(optics_group);
+	const RFLOAT my_pixel_size = baseMLO->mydata.getOpticsPixelSize(optics_group);
+	const RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
+
+	op.local_sqrtXi2.assign(sp.nr_images, (RFLOAT)0.);
+	op.local_Minvsigma2.initZeros(f_y, f_x);
+	const int *myMresol = resol.data;
+	const size_t n_tot = (size_t)op.local_Minvsigma2.nzyxdim;
+	const long int max_s2 = XSIZE(baseMLO->mymodel.sigma2_noise[optics_group]);
+	for (size_t n = 0; n < n_tot; n++)
+	{
+		const int ires = myMresol[n];
+		const int ires_remapped = ROUND(remap_image_sizes * ires);
+		if (ires > 0 && ires_remapped < max_s2)
+			op.local_Minvsigma2.data[n] = (RFLOAT)1.0 / (baseMLO->sigma2_fudge * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[optics_group], ires_remapped));
+	}
+}
+
+template <class MlClass, class F>
+static inline XFLOAT *tomoS10PassMinv(MlClass *accMLO, OptimisationParamters &op, F &f, size_t image_size,
+		int pass_size, int optics_group, int kind = 0)
+{
+	TomoS10Data *ts = tomoS10Get(op);
+	if (ts == nullptr || !ts->ready())
+		return NULL;
+	const int np = pass_size, nph = pass_size / 2 + 1;
+	if ((size_t)np * nph != image_size || np > ts->cy || nph > ts->cx)
+		return NULL;
+	return h7s10Minv(accMLO, op, optics_group, image_size, kind, f);
+}
+
+template <class MlClass>
+static inline void tomoS10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, OptimisationParamters &op,
+		unsigned long img_id, XFLOAT *minv, AccPtr<XFLOAT> &Fimg_, AccPtr<XFLOAT> &corr_img,
+		size_t image_size, int pass_size, long int group_id, XFLOAT scale_correction)
+{
+	TomoS10Data *ts = tomoS10Get(op);
+	const int np = pass_size, nph = pass_size / 2 + 1;
+	const bool identity = (np == ts->cy && nph == ts->cx);
+	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
+	const int nb = (int)((image_size + 255) / 256);
+	const size_t t_off = (size_t)img_id * ts->nF;
+	h7s10::cuda_kernel_s10_pass<<<nb, 256, 0, Fimg_.getStream()>>>(
+			((const float2 *)~(*ts->fimg)) + t_off,
+			(~(*ts->fctf)) + t_off,
+			minv,
+			~Fimg_, (~Fimg_) + image_size, ~corr_img,
+			np, nph, ts->cy, ts->cx, identity ? 1 : 0,
+			scale_correction, baseMLO->do_ctf_correction ? 1 : 0, baseMLO->refs_are_ctf_corrected ? 1 : 0,
+			baseMLO->do_scale_correction ? 1 : 0, myscale);
+	LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+	if (h7s10::checking() || tomoRefineOptMode() == 2)
+	{
+		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "tomo_s10 pass Fimg_", (long)op.part_id);
+		h7s10::checkEqual(~corr_img, corr_img.getHostPtr(), image_size, corr_img.getStream(), "tomo_s10 pass corr_img", (long)op.part_id);
 	}
 }
 #endif
@@ -706,7 +873,14 @@ void getFourierTransformsAndCtfs(long int part_id,
             else
             {
                 CTIC(accMLO->timer,"ParaRead2DImages");
-                img() = baseMLO->exp_imgs[op.metadata_offset];
+#ifdef _CUDA_ENABLED
+                if (!(op.is_tomo && !accMLO->dataIs3D && tomoRefineOptMode() > 0 && !use_mb_cache &&
+                      baseMLO->exp_imgs[op.metadata_offset].ndim >= sp.nr_images &&
+                      baseMLO->exp_imgs[op.metadata_offset].zdim == 1 &&
+                      baseMLO->exp_imgs[op.metadata_offset].xdim > 0 &&
+                      baseMLO->exp_imgs[op.metadata_offset].ydim > 0))
+#endif
+                    img() = baseMLO->exp_imgs[op.metadata_offset];
                 CTOC(accMLO->timer,"ParaRead2DImages");
             }
         }
@@ -772,24 +946,234 @@ void getFourierTransformsAndCtfs(long int part_id,
     const MultidimArray<RFLOAT> &img_src = use_mb_cache ? mb_cache->raw_img : img.data;
     const MultidimArray<RFLOAT> &rec_img_src = use_mb_cache ? mb_cache->raw_rec_img : rec_img.data;
 
+    const bool use_tomo_direct_stack =
+#ifdef _CUDA_ENABLED
+        (op.is_tomo && !accMLO->dataIs3D && tomoRefineOptMode() > 0 &&
+         baseMLO->do_parallel_disc_io && !baseMLO->do_preread_images && !use_mb_cache &&
+         baseMLO->exp_imgs[op.metadata_offset].ndim >= sp.nr_images &&
+         baseMLO->exp_imgs[op.metadata_offset].zdim == 1 &&
+         baseMLO->exp_imgs[op.metadata_offset].xdim > 0 &&
+         baseMLO->exp_imgs[op.metadata_offset].ydim > 0);
+#else
+        false;
+#endif
+    const MultidimArray<RFLOAT> *tomo_stack_ptr = use_tomo_direct_stack ? &baseMLO->exp_imgs[op.metadata_offset] : NULL;
+
     MultidimArray<RFLOAT> wholestack;
-    if (op.is_tomo) wholestack=img();
+    if (op.is_tomo && !use_tomo_direct_stack) wholestack=img();
 
     const bool is_helical_segment = (baseMLO->do_helical_refine) || ((baseMLO->mymodel.ref_dim == 2) && (baseMLO->helical_tube_outer_diameter > 0.));
 
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+    op.s10.reset();
+    TomoS10Data *ts10 = nullptr;
+    const size_t tomo_cur_x = baseMLO->image_current_size[optics_group] / 2 + 1;
+    const size_t tomo_cur_y = baseMLO->image_current_size[optics_group];
+    const size_t tomo_nF = tomo_cur_x * tomo_cur_y;
+    if (tomoS10Eligible(baseMLO, accMLO, op, sp) && tomo_nF > 0)
+    {
+        // Guard total contiguous multi-image cache <= 256 MiB per thread (fimg + fimgNomask + fctf = 24 B/elem)
+        const size_t cache_bytes = (size_t)sp.nr_images * tomo_nF * (2 * sizeof(ACCCOMPLEX) + sizeof(double));
+        size_t free_b = 0, total_b = 0;
+        bool vram_ok = (cache_bytes <= (256ULL << 20));
+        if (vram_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+            vram_ok = (cache_bytes < free_b / 4);
+        if (vram_ok)
+        {
+            ts10 = new TomoS10Data();
+            op.s10 = std::shared_ptr<void>(ts10, [](void *p) { delete static_cast<TomoS10Data *>(p); });
+            const size_t total_elems = (size_t)sp.nr_images * tomo_nF;
+            ts10->fimg.reset(new AccPtr<ACCCOMPLEX>(ptrFactory.make<ACCCOMPLEX>(total_elems)));
+            ts10->fimgNomask.reset(new AccPtr<ACCCOMPLEX>(ptrFactory.make<ACCCOMPLEX>(total_elems)));
+            ts10->fctf.reset(new AccPtr<double>(ptrFactory.make<double>(total_elems)));
+            ts10->fimg->deviceAlloc();
+            ts10->fimgNomask->deviceAlloc();
+            ts10->fctf->deviceAlloc();
+            ts10->nr_images = (int)sp.nr_images;
+            ts10->cy = (int)tomo_cur_y;
+            ts10->cx = (int)tomo_cur_x;
+            ts10->nF = tomo_nF;
+            const bool skip_h = h7s10::skipHost() && (tomoRefineOptMode() == 1);
+            ts10->hostValid = !skip_h;
+            ts10->ctfHostValid = !skip_h || ctf_premultiplied;
+        }
+    }
+#endif
+
+#ifdef _CUDA_ENABLED
+    // Wave 2B (Mode A): Batched GPU 2D CTF evaluation across all tilts of this subtomogram
+    bool tomo_gpu_ctf_ready = false;
+    AccPtr<double> tomo_gpu_ctf_tmp = ptrFactory.make<double>();
+    AccPtr<TomoCtf2DParams> ctf_params = ptrFactory.make<TomoCtf2DParams>();
+    if (op.is_tomo && !accMLO->dataIs3D && tomoRefineOptMode() > 0 &&
+        baseMLO->do_ctf_correction && !baseMLO->do_ctf_padding &&
+        !baseMLO->mydata.obsModel.hasEvenZernike && sizeof(RFLOAT) == sizeof(double) &&
+        !(use_mb_cache && mb_cache->has_ctf))
+    {
+        const size_t nF_ctf = (size_t)(baseMLO->image_current_size[optics_group] / 2 + 1) *
+                              (size_t)baseMLO->image_current_size[optics_group];
+        const size_t ctf_bytes = (size_t)sp.nr_images * nF_ctf * sizeof(double);
+        double *d_ctf_dst = nullptr;
+        cudaStream_t ctf_stream = cudaStreamPerThread;
+#ifndef ACC_DOUBLE_PRECISION
+        if (ts10 != nullptr && ts10->ready() && ts10->nF == nF_ctf)
+        {
+            d_ctf_dst = ~(*ts10->fctf);
+            ctf_stream = ts10->fctf->getStream();
+        }
+        else
+#endif
+        if (ctf_bytes <= (256ULL << 20))
+        {
+            tomo_gpu_ctf_tmp.setSize((size_t)sp.nr_images * nF_ctf);
+            tomo_gpu_ctf_tmp.allAlloc();
+            d_ctf_dst = ~tomo_gpu_ctf_tmp;
+            ctf_stream = tomo_gpu_ctf_tmp.getStream();
+        }
+        if (d_ctf_dst != nullptr && nF_ctf > 0)
+        {
+            ctf_params.setSize((size_t)sp.nr_images);
+            ctf_params.setStream(ctf_stream);
+            ctf_params.allAlloc();
+            std::vector<CTF> chk_ctfs;
+            bool do_ctf_chk = false;
+            if (tomoRefineOptMode() == 2)
+            {
+                static std::atomic<unsigned long long> tomo_ctf_chk_ctr{0};
+                const unsigned long long cidx = tomo_ctf_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+                if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+                {
+                    do_ctf_chk = true;
+                    chk_ctfs.resize(sp.nr_images);
+                }
+            }
+            bool hasMag = false;
+            RFLOAT M00 = 1.0, M01 = 0.0, M10 = 0.0, M11 = 1.0;
+            for (int t = 0; t < (int)sp.nr_images; t++)
+            {
+                CTF ctf;
+                ctf.setValuesByGroup(
+                    &(baseMLO->mydata).obsModel, optics_group,
+                    baseMLO->mydata.particles[part_id].images[t].defU,
+                    baseMLO->mydata.particles[part_id].images[t].defV,
+                    baseMLO->mydata.particles[part_id].images[t].defAngle,
+                    baseMLO->mydata.particles[part_id].images[t].bfactor,
+                    baseMLO->mydata.particles[part_id].images[t].scale,
+                    baseMLO->mydata.particles[part_id].images[t].phase_shift,
+                    baseMLO->mydata.particles[part_id].images[t].dose);
+                if (t == 0)
+                    ctf.getMagMatrixCoeffs(hasMag, M00, M01, M10, M11);
+                TomoCtf2DParams &tp = ctf_params[t];
+                tp.K1_Axx = (double)(ctf.getK1() * ctf.getAxx());
+                tp.K1_2Axy = (double)(ctf.getK1() * 2.0 * ctf.getAxy());
+                tp.K1_Ayy = (double)(ctf.getK1() * ctf.getAyy());
+                tp.K2 = (double)ctf.getK2();
+                tp.K4 = (double)ctf.getK4();
+                tp.gamma_const = (double)(-ctf.getK5() - ctf.getK3());
+                tp.scale = (double)ctf.scale;
+                tp.dose = (double)ctf.dose;
+                if (do_ctf_chk)
+                    chk_ctfs[t] = ctf;
+            }
+            ctf_params.cpToDevice();
+            const int rxdim = (int)(baseMLO->image_current_size[optics_group] / 2 + 1);
+            const int rydim = (int)baseMLO->image_current_size[optics_group];
+            const double inv_s = 1.0 / ((double)baseMLO->image_full_size[optics_group] * (double)my_pixel_size);
+            const dim3 cgrid((unsigned)((nF_ctf + 255) / 256), (unsigned)sp.nr_images);
+            cuda_kernel_get_ctf_2d_tomo<<<cgrid, 256, 0, ctf_stream>>>(
+                ~ctf_params, d_ctf_dst, (int)sp.nr_images, rxdim, rydim,
+                inv_s, inv_s, hasMag ? 1 : 0, (double)M00, (double)M01, (double)M10, (double)M11,
+                baseMLO->ctf_phase_flipped ? 1 : 0,
+                baseMLO->only_flip_phases ? 1 : 0,
+                baseMLO->intact_ctf_first_peak ? 1 : 0,
+                ctf_premultiplied ? 1 : 0);
+            LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+            bool need_host_ctf = true;
+#ifndef ACC_DOUBLE_PRECISION
+            if (ts10 != nullptr && ts10->ready() && d_ctf_dst == ~(*ts10->fctf))
+                need_host_ctf = ts10->ctfHostValid || do_ctf_chk;
+#endif
+            if (need_host_ctf)
+            {
+                const double *h_all_ctf = nullptr;
+#ifndef ACC_DOUBLE_PRECISION
+                if (ts10 != nullptr && ts10->ready() && d_ctf_dst == ~(*ts10->fctf))
+                {
+                    if (ts10->fctf->getHostPtr() == NULL)
+                        ts10->fctf->hostAlloc();
+                    ts10->fctf->cpToHost();
+                    ts10->fctf->streamSync();
+                    h_all_ctf = ts10->fctf->getHostPtr();
+                }
+                else
+#endif
+                {
+                    tomo_gpu_ctf_tmp.cpToHost();
+                    tomo_gpu_ctf_tmp.streamSync();
+                    h_all_ctf = tomo_gpu_ctf_tmp.getHostPtr();
+                }
+                for (int t = 0; t < (int)sp.nr_images; t++)
+                {
+                    op.Fctf.at(t).resize(1, rydim, rxdim);
+                    std::memcpy(op.Fctf.at(t).data, h_all_ctf + (size_t)t * nF_ctf, nF_ctf * sizeof(double));
+                }
+                if (do_ctf_chk)
+                {
+                    double max_abs_err = 0.0;
+                    MultidimArray<RFLOAT> ref_ctf(1, rydim, rxdim);
+                    for (int t = 0; t < (int)sp.nr_images; t++)
+                    {
+                        chk_ctfs[t].getFftwImage(ref_ctf, baseMLO->image_full_size[optics_group],
+                            baseMLO->image_full_size[optics_group], my_pixel_size,
+                            baseMLO->ctf_phase_flipped, baseMLO->only_flip_phases,
+                            baseMLO->intact_ctf_first_peak, true, false);
+                        if (ctf_premultiplied)
+                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(ref_ctf)
+                                DIRECT_MULTIDIM_ELEM(ref_ctf, n) *= DIRECT_MULTIDIM_ELEM(ref_ctf, n);
+                        const double *gp = h_all_ctf + (size_t)t * nF_ctf;
+                        for (size_t n = 0; n < nF_ctf; n++)
+                        {
+                            const double gv = gp[n], rv = (double)ref_ctf.data[n];
+                            if (!std::isfinite(gv) || !std::isfinite(rv))
+                                REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 GPU 2D CTF self-check non-finite");
+                            const double ad = std::fabs(gv - rv);
+                            if (ad > max_abs_err) max_abs_err = ad;
+                        }
+                    }
+                    if (max_abs_err > 1e-5)
+                        REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 GPU 2D CTF self-check mismatch vs CPU getFftwImage: max_abs_err=" + std::to_string(max_abs_err));
+                }
+            }
+            tomo_gpu_ctf_ready = true;
+        }
+    }
+#ifndef ACC_DOUBLE_PRECISION
+    else if (ts10 != nullptr && ts10->ready() && !baseMLO->do_ctf_correction)
+    {
+        deviceInitValue<double>(*ts10->fctf, 1.0);
+        if (ts10->ctfHostValid)
+        {
+            for (int t = 0; t < (int)sp.nr_images; t++)
+            {
+                op.Fctf.at(t).resize(1, ts10->cy, ts10->cx);
+                op.Fctf.at(t).initConstant(1.0);
+            }
+        }
+        tomo_gpu_ctf_ready = true;
+    }
+#endif
+#endif
+
     for (int img_id = 0; img_id < sp.nr_images; img_id++)
 	{
-#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-		if (img_id == 0)
-			op.s10.reset();
-#endif
 		CTIC(accMLO->timer,"init");
 		MultidimArray<Complex > Fimg;
 		MultidimArray<Complex > Faux;
 		MultidimArray<RFLOAT> Fctf, FstMulti;
 
         // For 2D stacks in subtomogram averaging:
-        if (op.is_tomo)
+        if (op.is_tomo && !use_tomo_direct_stack)
         {
             MultidimArray<RFLOAT> my_img;
             wholestack.getImage(img_id, my_img);
@@ -798,10 +1182,18 @@ void getFourierTransformsAndCtfs(long int part_id,
 
 		// ------------------------------------------------------------------------------------------
 
+		const long int slice_xdim = use_tomo_direct_stack ? tomo_stack_ptr->xdim : img_src.xdim;
+		const long int slice_ydim = use_tomo_direct_stack ? tomo_stack_ptr->ydim : img_src.ydim;
+		const long int slice_zdim = use_tomo_direct_stack ? tomo_stack_ptr->zdim : img_src.zdim;
+		const size_t slice_nzyx = (size_t)slice_xdim * (size_t)slice_ydim * (size_t)slice_zdim;
+		const RFLOAT *slice_data = use_tomo_direct_stack
+			? (tomo_stack_ptr->data + (size_t)img_id * slice_nzyx)
+			: img_src.data;
+
 		size_t current_size_x = baseMLO->image_current_size[optics_group] / 2 + 1;
 		size_t current_size_y = baseMLO->image_current_size[optics_group];
 		size_t current_size_z = (accMLO->dataIs3D) ? baseMLO->image_current_size[optics_group] : 1;
-		accMLO->transformer1.setSize(img_src.xdim,img_src.ydim,img_src.zdim);
+		accMLO->transformer1.setSize(slice_xdim, slice_ydim, slice_zdim);
 		Fimg.initZeros(current_size_z, current_size_y, current_size_x);
 
 		// ------------------------------------------------------------------------------------------
@@ -817,7 +1209,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 #else
                 false;
 #endif
-        AccDataTypes::Image<XFLOAT> RandomImage(const_cast<MultidimArray<RFLOAT>&>(img_src), ptrFactory);
+        AccDataTypes::Image<XFLOAT> RandomImage((int)slice_xdim, (int)slice_ydim, (int)slice_zdim, ptrFactory);
 
         if (!baseMLO->do_zero_mask) // prepare a acc-side Random image
         {
@@ -825,12 +1217,12 @@ void getFourierTransformsAndCtfs(long int part_id,
             {
                 if (!mb_cache->has_random)
                 {
-                    mb_cache->random_img.reset(new AccDataTypes::Image<XFLOAT>(const_cast<MultidimArray<RFLOAT>&>(img_src), ptrFactory));
+                    mb_cache->random_img.reset(new AccDataTypes::Image<XFLOAT>((int)slice_xdim, (int)slice_ydim, (int)slice_zdim, ptrFactory));
                     mb_cache->random_img->accAlloc();
 
                     XFLOAT temp_sigmaFudgeFactor = baseMLO->sigma2_fudge;
                     MultidimArray<RFLOAT > remapped_sigma2_noise;
-                    remapped_sigma2_noise.initZeros(XSIZE(img_src)/2+1);
+                    remapped_sigma2_noise.initZeros(slice_xdim/2+1);
                     RFLOAT remap_image_sizes = (baseMLO->image_full_size[optics_group] * my_pixel_size) / (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size);
                     FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(baseMLO->mymodel.sigma2_noise[optics_group])
                     {
@@ -874,7 +1266,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 
     			// Remap mymodel.sigma2_noise[optics_group] onto remapped_sigma2_noise for this images's size and angpix
     			MultidimArray<RFLOAT > remapped_sigma2_noise;
-    			remapped_sigma2_noise.initZeros(XSIZE(img_src)/2+1);
+    			remapped_sigma2_noise.initZeros(slice_xdim/2+1);
     			RFLOAT remap_image_sizes = (baseMLO->image_full_size[optics_group] * my_pixel_size) / (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size);
     			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(baseMLO->mymodel.sigma2_noise[optics_group])
     			{
@@ -922,11 +1314,12 @@ void getFourierTransformsAndCtfs(long int part_id,
 
 		CTIC(accMLO->timer,"TranslateAndNormCorrect");
 
-		AccDataTypes::Image<XFLOAT> d_img(const_cast<MultidimArray<RFLOAT>&>(img_src), ptrFactory);
-		AccDataTypes::Image<XFLOAT> d_rec_img(const_cast<MultidimArray<RFLOAT>&>(img_src), ptrFactory);
+		AccDataTypes::Image<XFLOAT> d_img((int)slice_xdim, (int)slice_ydim, (int)slice_zdim, ptrFactory);
+		AccDataTypes::Image<XFLOAT> d_rec_img((int)slice_xdim, (int)slice_ydim, (int)slice_zdim, ptrFactory);
 
 		d_img.allAlloc();
-		d_img.allInit(0);
+		if (!op.is_tomo)
+			d_img.allInit(0);
 
         // TODO!: think about applying 3D offsets as 2D shifts to the 2D STA stacks here...
         if (!op.is_tomo)
@@ -973,9 +1366,9 @@ void getFourierTransformsAndCtfs(long int part_id,
         }
         else
         {
-            // If op.is_tomo: don't translate, nor normalise: just set d_img and d_rec_img from img.data and rec_img.data
-            for (unsigned long i = 0; i < img_src.nzyxdim; i++)
-                d_img[i] = (XFLOAT) img_src.data[i];
+            // If op.is_tomo: don't translate, nor normalise: copy directly from slice_data into d_img
+            for (unsigned long i = 0; i < slice_nzyx; i++)
+                d_img[i] = (XFLOAT) slice_data[i];
             d_img.cpToDevice();
 
             if(baseMLO->has_converged && baseMLO->do_use_reconstruct_images)
@@ -1022,7 +1415,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
             // H7-S10: keep the device transforms of eligible particles (unmasked here, masked below)
             h7s10::ParticleData *s10pd = NULL;
-            if (img_id == 0 && h7s10Eligible(baseMLO, accMLO, op, sp))
+            if (img_id == 0 && !op.is_tomo && h7s10Eligible(baseMLO, accMLO, op, sp))
             {
                 s10pd = new h7s10::ParticleData();
                 op.s10 = std::shared_ptr<void>(s10pd, [](void *p) { delete (h7s10::ParticleData *) p; });
@@ -1033,6 +1426,9 @@ void getFourierTransformsAndCtfs(long int part_id,
                 s10pd->cx = (int) current_size_x;
                 s10pd->hostValid = !h7s10::skipHost();
             }
+            AccPtr<ACCCOMPLEX> ts10_tmp_nomask = d_img.make<ACCCOMPLEX>(
+                (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF) ? ts10->nF : (size_t)0);
+            const bool use_ts10_nomask = (ts10 != nullptr && ts10->ready() && ts10_tmp_nomask.getSize() == ts10->nF);
 #endif
             AccUtilities::normalizeAndTransformImage<MlClass>(	 d_img,		// input  acc-side  Array
                                                                  Fimg,		// output host-side MultidimArray
@@ -1041,10 +1437,21 @@ void getFourierTransformsAndCtfs(long int part_id,
                                                                  current_size_y,
                                                                  current_size_z
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-                                                                 , s10pd ? s10pd->fimgNomask.get() : NULL,
-                                                                 s10pd != NULL && h7s10::skipHost()
+                                                                 , use_ts10_nomask ? &ts10_tmp_nomask : (s10pd ? s10pd->fimgNomask.get() : NULL),
+                                                                 use_ts10_nomask ? (!ts10->hostValid) : (s10pd != NULL && h7s10::skipHost())
 #endif
                                                                  );
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+            if (use_ts10_nomask)
+            {
+                HANDLE_ERROR(cudaMemcpyAsync(
+                    (~(*ts10->fimgNomask)) + (size_t)img_id * ts10->nF,
+                    ~ts10_tmp_nomask,
+                    ts10->nF * sizeof(ACCCOMPLEX),
+                    cudaMemcpyDeviceToDevice,
+                    ts10_tmp_nomask.getStream()));
+            }
+#endif
 #ifdef _HIP_ENABLED
             LAUNCH_PRIVATE_ERROR(hipGetLastError(),accMLO->errorStatus);
             CTOC(hipMLO->timer,"normalizeAndTransform_recImg");
@@ -1087,7 +1494,15 @@ void getFourierTransformsAndCtfs(long int part_id,
             
             // download into scratch buffer so mb_cache->raw_img is never mutated
             MultidimArray<RFLOAT> helical_img;
-            helical_img.reshape(img_src);
+            if (use_tomo_direct_stack)
+            {
+                helical_img.resize(1, slice_zdim, slice_ydim, slice_xdim);
+                STARTINGX(helical_img) = STARTINGX(*tomo_stack_ptr);
+                STARTINGY(helical_img) = STARTINGY(*tomo_stack_ptr);
+                STARTINGZ(helical_img) = STARTINGZ(*tomo_stack_ptr);
+            }
+            else
+                helical_img.reshape(img_src);
             d_img.cpToHost();
             d_img.streamSync();
             d_img.getHost(helical_img);
@@ -1140,7 +1555,7 @@ void getFourierTransformsAndCtfs(long int part_id,
             XFLOAT cosine_width = baseMLO->width_mask_edge;
             XFLOAT radius = (XFLOAT) my_mask_radius;
             if (radius < 0)
-                radius = ((RFLOAT)img_src.xdim)/2.;
+                radius = ((RFLOAT)slice_xdim)/2.;
             XFLOAT radius_p = radius + cosine_width;
 
             // For zero-masking, we need the background-value
@@ -1320,6 +1735,11 @@ void getFourierTransformsAndCtfs(long int part_id,
 #else
         CTIC(cudaMLO->timer,"normalizeAndTransform");
 #endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+        AccPtr<ACCCOMPLEX> ts10_tmp_fimg = d_img.make<ACCCOMPLEX>(
+            (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF) ? ts10->nF : (size_t)0);
+        const bool use_ts10_fimg = (ts10 != nullptr && ts10->ready() && ts10_tmp_fimg.getSize() == ts10->nF);
+#endif
         AccUtilities::normalizeAndTransformImage<MlClass>(	 d_img,		// input
                                                                  Fimg,		// output
                                                                  accMLO,
@@ -1327,10 +1747,21 @@ void getFourierTransformsAndCtfs(long int part_id,
                                                                  current_size_y,
                                                                  current_size_z
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-                                                                 , (img_id == 0 && h7s10::get(op.s10) != NULL) ? h7s10::get(op.s10)->fimg.get() : NULL,
-                                                                 img_id == 0 && h7s10::get(op.s10) != NULL && h7s10::skipHost()
+                                                                 , use_ts10_fimg ? &ts10_tmp_fimg : ((img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL) ? h7s10::get(op.s10)->fimg.get() : NULL),
+                                                                 use_ts10_fimg ? (!ts10->hostValid) : (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL && h7s10::skipHost())
 #endif
                                                                  );
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+        if (use_ts10_fimg)
+        {
+            HANDLE_ERROR(cudaMemcpyAsync(
+                (~(*ts10->fimg)) + (size_t)img_id * ts10->nF,
+                ~ts10_tmp_fimg,
+                ts10->nF * sizeof(ACCCOMPLEX),
+                cudaMemcpyDeviceToDevice,
+                ts10_tmp_fimg.getStream()));
+        }
+#endif
 #ifdef _HIP_ENABLED
         LAUNCH_PRIVATE_ERROR(hipGetLastError(),accMLO->errorStatus);
         CTOC(hipMLO->timer,"normalizeAndTransform");
@@ -1418,6 +1849,12 @@ void getFourierTransformsAndCtfs(long int part_id,
 		{
 			// Reuse particle-invariant Fctf computed for ibody == 0
 		}
+#ifdef _CUDA_ENABLED
+		else if (tomo_gpu_ctf_ready)
+		{
+			// Already computed on GPU in one batched launch across all tilts
+		}
+#endif
 		else
 		{
 		Fctf.resize(Fimg);
@@ -1568,9 +2005,30 @@ void getFourierTransformsAndCtfs(long int part_id,
 
 		// Store Fimg and Fctf
 		op.Fimg.at(img_id) = Fimg;
-		op.Fctf.at(img_id) = Fctf_ref;
+#ifdef _CUDA_ENABLED
+		if (!tomo_gpu_ctf_ready)
+#endif
+			op.Fctf.at(img_id) = Fctf_ref;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-		if (img_id == 0 && h7s10::get(op.s10) != NULL)
+		if (ts10 != nullptr && ts10->ready() && !tomo_gpu_ctf_ready)
+		{
+			if ((size_t)NZYXSIZE(op.Fctf.at(img_id)) == ts10->nF && YSIZE(op.Fctf.at(img_id)) == ts10->cy)
+			{
+				HANDLE_ERROR(cudaMemcpyAsync(
+					(~(*ts10->fctf)) + (size_t)img_id * ts10->nF,
+					(const double *)MULTIDIM_ARRAY(op.Fctf.at(img_id)),
+					ts10->nF * sizeof(double),
+					cudaMemcpyHostToDevice,
+					ts10->fctf->getStream()));
+			}
+			else
+			{
+				tomoS10EnsureHost(op);
+				op.s10.reset();
+				ts10 = nullptr;
+			}
+		}
+		else if (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL)
 		{
 			h7s10::ParticleData *pd = h7s10::get(op.s10);
 			if ((size_t) NZYXSIZE(op.Fctf.at(0)) == (size_t) pd->cy * pd->cx && YSIZE(op.Fctf.at(0)) == pd->cy)
@@ -1593,7 +2051,13 @@ void getFourierTransformsAndCtfs(long int part_id,
 		if ( NZYXSIZE(FstMulti) > 0 )
 		{
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-			if (h7s10::get(op.s10) != NULL)
+			if (ts10 != nullptr)
+			{
+				tomoS10EnsureHost(op);
+				op.s10.reset();
+				ts10 = nullptr;
+			}
+			else if (!op.is_tomo && h7s10::get(op.s10) != NULL)
 			{
 				h7s10EnsureHost(op);
 				op.s10.reset();
@@ -1722,7 +2186,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 					const bool no_aberr_mtf = !baseMLO->do_ctf_correction ||
 						(!baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) &&
 						 !baseMLO->mydata.obsModel.hasMultipleMtfs);
-					h7s10::ParticleData *mb_s10 = (img_id == 0) ? h7s10::get(op.s10) : NULL;
+					h7s10::ParticleData *mb_s10 = (img_id == 0 && !op.is_tomo) ? h7s10::get(op.s10) : NULL;
 					const bool mb_use_s10 = (mb_s10 != NULL && mb_s10->ready() &&
 					                         mb_s10->cy == Y && mb_s10->cx == X);
 					const bool can_fuse = (mb_opt_mode > 0 && i72g_mode == 1 &&
@@ -1919,7 +2383,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 			   )
 			{
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-			if (!mb_fused_done && h7s10::get(op.s10) != NULL)
+			if (!mb_fused_done && !op.is_tomo && h7s10::get(op.s10) != NULL)
 			{
 				h7s10EnsureHost(op);
 				op.s10.reset();
@@ -2246,7 +2710,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 					REPORT_ERROR("RELION_MULTIBODY_GPU_OPT=2 self-check failed!");
 				op.Fimg.at(img_id) = mb_chk_gpu_Fimg;
 				op.Fimg_nomask.at(img_id) = mb_chk_gpu_Fimg_nomask;
-				if (h7s10::get(op.s10) != NULL)
+				if (!op.is_tomo && h7s10::get(op.s10) != NULL)
 					h7s10::get(op.s10)->hostValid = true;
 			}
 #endif
@@ -2467,12 +2931,36 @@ void getAllSquaredDifferencesCoarse(
 
 	CTIC(accMLO->timer,"diff_pre_gpu");
 
-	std::vector<MultidimArray<Complex > > dummy;
-	std::vector<std::vector<MultidimArray<Complex > > > dummy2;
-	MultidimArray<RFLOAT> dummyRF;
-	baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, false, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
-			sp.itrans_min, sp.itrans_max, op.Fimg, dummy, op.Fctf, op.old_offset, dummy2, dummy2,
-			op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, dummyRF);
+	int optics_group_pre = baseMLO->mydata.getOpticsGroup(op.part_id);
+	bool do_CC_pre = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
+	bool skipped_precalc_coarse = false;
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	{
+		TomoS10Data *ts10_pre = tomoS10Get(op);
+		const int pass_sz_pre = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
+			? baseMLO->image_coarse_size[optics_group_pre] : baseMLO->image_current_size[optics_group_pre];
+		if (ts10_pre != nullptr && ts10_pre->ready() && !do_CC_pre && YSIZE(op.FstMulti) <= 1 &&
+		    !h7s10::checking() && tomoRefineOptMode() == 1 &&
+		    pass_sz_pre <= ts10_pre->cy && (pass_sz_pre / 2 + 1) <= ts10_pre->cx)
+		{
+			tomoFillLocalMinvsigma2(baseMLO, op, sp, optics_group_pre, pass_sz_pre);
+			skipped_precalc_coarse = true;
+		}
+		else if (ts10_pre != nullptr && (!ts10_pre->hostValid || !ts10_pre->ctfHostValid))
+		{
+			tomoS10EnsureHost(op);
+		}
+	}
+#endif
+	if (!skipped_precalc_coarse)
+	{
+		std::vector<MultidimArray<Complex > > dummy;
+		std::vector<std::vector<MultidimArray<Complex > > > dummy2;
+		MultidimArray<RFLOAT> dummyRF;
+		baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, false, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
+				sp.itrans_min, sp.itrans_max, op.Fimg, dummy, op.Fctf, op.old_offset, dummy2, dummy2,
+				op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, dummyRF);
+	}
 
 	CTOC(accMLO->timer,"diff_pre_gpu");
 #ifdef _SYCL_ENABLED
@@ -2726,8 +3214,22 @@ void getAllSquaredDifferencesCoarse(
 	size_t img_re_offset = 0*(size_t)image_size;
 	size_t img_im_offset = 1*(size_t)image_size;
 
+	int exp_current_image_size_coarse = (baseMLO->strict_highres_exp > 0.|| baseMLO->adaptive_oversampling > 0) ?
+			baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	TomoS10Data *ts10_coarse = tomoS10Get(op);
+	XFLOAT *ts10_minv_coarse = (ts10_coarse != nullptr && ts10_coarse->ready() && !use_pps_coarse && !do_CC)
+			? tomoS10PassMinv(accMLO, op, ptrFactory, image_size, exp_current_image_size_coarse, optics_group, 0) : NULL;
+	const bool tomo_s10_nohost_coarse = (ts10_minv_coarse != NULL && !h7s10::checking() && tomoRefineOptMode() == 1);
+	const bool tomo_batch_trans_coarse = (tomo_s10_nohost_coarse && sp.nr_images > 1 &&
+			(size_t)sp.nr_images * (size_t)translation_num * 3 * sizeof(XFLOAT) <= (32ULL << 20));
+#else
+	const bool tomo_s10_nohost_coarse = false;
+	const bool tomo_batch_trans_coarse = false;
+#endif
+
 	AccPtr<XFLOAT> Fimg_ = ptrFactory.make<XFLOAT>((size_t)image_size*2);
-	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>(tomo_batch_trans_coarse ? ((size_t)sp.nr_images * (size_t)translation_num * 3) : ((size_t)translation_num*3));
 	AccPtr<XFLOAT> corr_img = ptrFactory.make<XFLOAT>((size_t)image_size);
 
 #ifdef _SYCL_ENABLED
@@ -2735,9 +3237,40 @@ void getAllSquaredDifferencesCoarse(
 	trans_xyz.setStreamAccType(devAcc);
 	corr_img.setStreamAccType(devAcc);
 #endif
-	Fimg_.allAlloc();
+	if (tomo_s10_nohost_coarse)
+	{
+		Fimg_.deviceAlloc();
+		corr_img.deviceAlloc();
+	}
+	else
+	{
+		Fimg_.allAlloc();
+		corr_img.allAlloc();
+	}
 	trans_xyz.allAlloc();
-	corr_img.allAlloc();
+
+	if (tomo_batch_trans_coarse)
+	{
+		std::vector<RFLOAT> ov_tx, ov_ty, ov_tz;
+		const double inv_box_rad = -2.0 * PI / (double)baseMLO->image_full_size[optics_group];
+		for (unsigned long t_img = 0; t_img < sp.nr_images; t_img++)
+		{
+			const size_t t_base = (size_t)t_img * (size_t)translation_num * 3;
+			for (long int itrans = 0; itrans < (long int)translation_num; itrans++)
+			{
+				baseMLO->sampling.getTranslationsInPixel(itrans, 0, my_pixel_size, ov_tx, ov_ty, ov_tz,
+						(baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
+				RFLOAT xshift = ov_tx[0] + XX(op.old_offset);
+				RFLOAT yshift = ov_ty[0] + YY(op.old_offset);
+				RFLOAT zshift = (accMLO->shiftsIs3D ? ov_tz[0] : (RFLOAT)0.) + ZZ(op.old_offset);
+				baseMLO->mydata.getTranslationInTiltSeries(op.part_id, t_img, xshift, yshift, zshift, xshift, yshift, zshift);
+				trans_xyz[t_base + trans_x_offset + itrans] = (XFLOAT)(xshift * inv_box_rad);
+				trans_xyz[t_base + trans_y_offset + itrans] = (XFLOAT)(yshift * inv_box_rad);
+				trans_xyz[t_base + trans_z_offset + itrans] = (XFLOAT)(zshift * inv_box_rad);
+			}
+		}
+		trans_xyz.cpToDevice();
+	}
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 	// K1/A3 register-tiled coarse diff2 scratch: capped to min(nr_active_classes, n_cstreams) slices
@@ -2769,6 +3302,9 @@ void getAllSquaredDifferencesCoarse(
 
 		CTIC(accMLO->timer,"translation_1");
 
+		const size_t t_slice_base = tomo_batch_trans_coarse ? ((size_t)img_id * (size_t)translation_num * 3) : (size_t)0;
+		if (!tomo_batch_trans_coarse)
+		{
 		std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
 
 		for (long int itrans = 0; itrans < translation_num; itrans++)
@@ -2813,17 +3349,23 @@ void getAllSquaredDifferencesCoarse(
 			trans_xyz[trans_y_offset+itrans] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
 			trans_xyz[trans_z_offset+itrans] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
 		}
+		}
 
 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
 
-		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.|| baseMLO->adaptive_oversampling > 0) ?
-				baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+		int exp_current_image_size = exp_current_image_size_coarse;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-		XFLOAT *s10minv = (img_id == 0 && !use_pps_coarse)
+		XFLOAT *s10minv = (!op.is_tomo && img_id == 0 && !use_pps_coarse)
 				? h7s10PassMinv(accMLO, op, ptrFactory, image_size, exp_current_image_size, optics_group) : NULL;
-		const bool s10host = (s10minv == NULL) || h7s10::checking();
+		const bool use_ts10_c = (ts10_minv_coarse != NULL);
+		const bool s10host = use_ts10_c
+				? (h7s10::checking() || tomoRefineOptMode() == 2)
+				: ((s10minv == NULL) || h7s10::checking());
 		if (s10host)
-			h7s10EnsureHost(op);
+		{
+			if (op.is_tomo) tomoS10EnsureHost(op);
+			else            h7s10EnsureHost(op);
+		}
 #else
 		const bool s10host = true;
 #endif
@@ -2871,7 +3413,8 @@ void getAllSquaredDifferencesCoarse(
 				Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
 			}
 
-			trans_xyz.cpToDevice();
+			if (!tomo_batch_trans_coarse)
+				trans_xyz.cpToDevice();
 
 			CTOC(accMLO->timer,"translation_1");
 
@@ -2888,7 +3431,10 @@ void getAllSquaredDifferencesCoarse(
 #endif
 			}
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-			if (s10minv != NULL)
+			if (use_ts10_c)
+				tomoS10PassLaunch(baseMLO, accMLO, op, img_id, ts10_minv_coarse, Fimg_, corr_img, image_size,
+						exp_current_image_size, group_id, scale_correction);
+			else if (s10minv != NULL)
 				h7s10PassLaunch(baseMLO, accMLO, op, s10minv, Fimg_, corr_img, image_size, exp_current_image_size,
 						group_id, scale_correction);
 			else
@@ -3017,11 +3563,24 @@ void getAllSquaredDifferencesCoarse(
 		devAcc->waitAll();
     #endif
 
-		// I93-P1: active pixels of this pass (Minvsigma2 != 0) for the tiled coarse kernel
+		// I93-P1: active pixels of this pass (Minvsigma2 != 0) for the tiled 2D coarse kernel
+		// and I93-P1-3D active-voxel sphere compaction for Mode B (dataIs3D == true)
 		const unsigned *d2c_act = nullptr;
 		int d2c_act_n = 0;
-#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-		if (d2c_scratch_ptr != nullptr)
+#ifdef _CUDA_ENABLED
+		if (accMLO->dataIs3D && !do_CC && tomoRefineOptMode() > 0)
+		{
+			const tomo3dact::List *al3 = tomo3dact::minvList(
+				op.local_Minvsigma2.data, (size_t)image_size,
+				(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.zdim);
+			if (al3 != nullptr)
+			{
+				d2c_act = al3->d;
+				d2c_act_n = al3->n;
+			}
+		}
+#ifndef ACC_DOUBLE_PRECISION
+		else if (d2c_scratch_ptr != nullptr)
 		{
 			const i93act::List *al = i93act::coarseList(op.local_Minvsigma2.data, (size_t) image_size,
 					(size_t) op.local_Minvsigma2.xdim);
@@ -3031,6 +3590,7 @@ void getAllSquaredDifferencesCoarse(
 				d2c_act_n = al->n;
 			}
 		}
+#endif
 #endif
 
 		for (unsigned long iclass = sp.iclass_min, allWeights_pos=0; iclass <= sp.iclass_max; iclass++)
@@ -3083,9 +3643,9 @@ void getAllSquaredDifferencesCoarse(
 #endif
                 runDiff2KernelCoarse(
 						projKernel,
-						&(~trans_xyz)[trans_x_offset], //~trans_x,
-						&(~trans_xyz)[trans_y_offset], //~trans_y,
-						&(~trans_xyz)[trans_z_offset], //~trans_z,
+						&(~trans_xyz)[t_slice_base + trans_x_offset], //~trans_x,
+						&(~trans_xyz)[t_slice_base + trans_y_offset], //~trans_y,
+						&(~trans_xyz)[t_slice_base + trans_z_offset], //~trans_z,
 						~corr_img,
 						&(~Fimg_)[img_re_offset], //~Fimg_real,
 						&(~Fimg_)[img_im_offset], //~Fimg_imag,
@@ -3101,6 +3661,8 @@ void getAllSquaredDifferencesCoarse(
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 						, d2c_scratch_ptr ? d2c_scratch_ptr + d2c_per_class * ((nr_cls_alloc < n_cstreams_alloc) ? (size_t)(iclass - sp.iclass_min) : (size_t)sidx) : nullptr
 						, d2c_act, d2c_act_n
+#elif defined(_CUDA_ENABLED)
+						, nullptr, d2c_act, d2c_act_n
 #endif
 						);
 #if !defined(_SYCL_ENABLED) || defined(USE_ONEDPL)
@@ -3141,7 +3703,8 @@ void getAllSquaredDifferencesCoarse(
 			}
 		}
 		// For multi-image tomo particles, wait before next img_id overwrites host staging buffers
-		if (img_id + 1 < sp.nr_images)
+		// (elided when tomo_batch_trans_coarse + device-resident TomoS10Data eliminate all per-tilt host staging)
+		if (img_id + 1 < sp.nr_images && !tomo_batch_trans_coarse)
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
 	#elif _SYCL_ENABLED
 		if (accMLO->useStream())
@@ -3204,7 +3767,8 @@ void getAllSquaredDifferencesCoarse(
 			(double)baseMLO->adaptive_fraction, baseMLO->maximum_significants, ptrFactory);
 		const bool d10_self_chk = (d10cand::mode() == 2) ||
 		                          (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking()) ||
-		                          (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2);
+		                          (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2) ||
+		                          ((op.is_tomo || accMLO->dataIs3D) && tomoRefineOptMode() == 2);
 		if (d10_out->ok && !d10_self_chk)
 		{
 			op.min_diff2 = (RFLOAT)d10_out->min_diff2;
@@ -3309,12 +3873,41 @@ void getAllSquaredDifferencesFine(
 	CTIC(accMLO->timer,"diff_pre_gpu");
 
 	CTIC(accMLO->timer,"precalculateShiftedImagesCtfsAndInvSigma2s");
-	std::vector<MultidimArray<Complex > > dummy;
-	std::vector<std::vector<MultidimArray<Complex > > > dummy2;
-	MultidimArray<RFLOAT> dummyRF;
-	baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, false, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
-			sp.itrans_min, sp.itrans_max, op.Fimg, dummy, op.Fctf, op.old_offset, dummy2, dummy2,
-			op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, dummyRF);
+	int optics_group_fpre = baseMLO->mydata.getOpticsGroup(op.part_id);
+	bool do_CC_fpre = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
+#if defined(RELION_PPS_EXP) && defined(_CUDA_ENABLED)
+	const bool use_pps_fine_pre = (ppsFineBufs != NULL && ppsFineBufs->active);
+#else
+	const bool use_pps_fine_pre = false;
+#endif
+	bool skipped_precalc_fine = false;
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	{
+		TomoS10Data *ts10_fpre = tomoS10Get(op);
+		const int pass_sz_fpre = (baseMLO->strict_highres_exp > 0.)
+			? baseMLO->image_coarse_size[optics_group_fpre] : baseMLO->image_current_size[optics_group_fpre];
+		if (ts10_fpre != nullptr && ts10_fpre->ready() && !do_CC_fpre && !use_pps_fine_pre && YSIZE(op.FstMulti) <= 1 &&
+		    !h7s10::checking() && tomoRefineOptMode() == 1 &&
+		    pass_sz_fpre <= ts10_fpre->cy && (pass_sz_fpre / 2 + 1) <= ts10_fpre->cx)
+		{
+			tomoFillLocalMinvsigma2(baseMLO, op, sp, optics_group_fpre, pass_sz_fpre);
+			skipped_precalc_fine = true;
+		}
+		else if (ts10_fpre != nullptr && (!ts10_fpre->hostValid || !ts10_fpre->ctfHostValid))
+		{
+			tomoS10EnsureHost(op);
+		}
+	}
+#endif
+	if (!skipped_precalc_fine)
+	{
+		std::vector<MultidimArray<Complex > > dummy;
+		std::vector<std::vector<MultidimArray<Complex > > > dummy2;
+		MultidimArray<RFLOAT> dummyRF;
+		baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, false, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
+				sp.itrans_min, sp.itrans_max, op.Fimg, dummy, op.Fctf, op.old_offset, dummy2, dummy2,
+				op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, dummyRF);
+	}
 	CTOC(accMLO->timer,"precalculateShiftedImagesCtfsAndInvSigma2s");
 
 
@@ -3341,8 +3934,26 @@ void getAllSquaredDifferencesFine(
 	size_t img_re_offset = 0*(size_t)image_size;
 	size_t img_im_offset = 1*(size_t)image_size;
 
+	int exp_current_image_size_fine = (baseMLO->strict_highres_exp > 0.) ? baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+#if defined(RELION_PPS_EXP) && defined(_CUDA_ENABLED)
+	const bool use_pps_fine = (ppsFineBufs != NULL && ppsFineBufs->active);
+#else
+	const bool use_pps_fine = false;
+#endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	TomoS10Data *ts10_fine = tomoS10Get(op);
+	XFLOAT *ts10_minv_fine = (ts10_fine != nullptr && ts10_fine->ready() && !use_pps_fine && !do_CC_fpre)
+			? tomoS10PassMinv(accMLO, op, ptrFactory, image_size, exp_current_image_size_fine, optics_group, 0) : NULL;
+	const bool tomo_s10_nohost_fine = (ts10_minv_fine != NULL && !h7s10::checking() && tomoRefineOptMode() == 1);
+	const bool tomo_batch_trans_fine = (tomo_s10_nohost_fine && sp.nr_images > 1 &&
+			(size_t)sp.nr_images * (size_t)translation_num * 3 * sizeof(XFLOAT) <= (32ULL << 20));
+#else
+	const bool tomo_s10_nohost_fine = false;
+	const bool tomo_batch_trans_fine = false;
+#endif
+
 	AccPtr<XFLOAT> Fimg_     = ptrFactory.make<XFLOAT>((size_t)image_size*2);
-	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>(tomo_batch_trans_fine ? ((size_t)sp.nr_images * (size_t)translation_num * 3) : ((size_t)translation_num*3));
 	AccPtr<XFLOAT> corr_img = ptrFactory.make<XFLOAT>((size_t)image_size);
 
 #ifdef _SYCL_ENABLED
@@ -3350,9 +3961,82 @@ void getAllSquaredDifferencesFine(
 	trans_xyz.setStreamAccType(devAcc);
 	corr_img.setStreamAccType(devAcc);
 #endif
-	Fimg_.allAlloc();
+	if (tomo_s10_nohost_fine)
+	{
+		Fimg_.deviceAlloc();
+		corr_img.deviceAlloc();
+	}
+	else
+	{
+		Fimg_.allAlloc();
+		corr_img.allAlloc();
+	}
 	trans_xyz.allAlloc();
-	corr_img.allAlloc();
+
+	if (tomo_batch_trans_fine)
+	{
+		std::vector<RFLOAT> ov_tx, ov_ty, ov_tz;
+		const double inv_box_rad = -2.0 * PI / (double)baseMLO->image_full_size[optics_group];
+		for (unsigned long t_img = 0; t_img < sp.nr_images; t_img++)
+		{
+			const size_t t_base = (size_t)t_img * (size_t)translation_num * 3;
+			int jj = 0;
+			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+			{
+				baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size, ov_tx, ov_ty, ov_tz,
+						(baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
+				for (long int iover_trans = 0; iover_trans < (long int)ov_tx.size(); iover_trans++)
+				{
+					RFLOAT xshift = ov_tx[iover_trans] + XX(op.old_offset);
+					RFLOAT yshift = ov_ty[iover_trans] + YY(op.old_offset);
+					RFLOAT zshift = (accMLO->shiftsIs3D ? ov_tz[iover_trans] : (RFLOAT)0.) + ZZ(op.old_offset);
+					baseMLO->mydata.getTranslationInTiltSeries(op.part_id, t_img, xshift, yshift, zshift, xshift, yshift, zshift);
+					trans_xyz[t_base + trans_x_offset + jj] = (XFLOAT)(xshift * inv_box_rad);
+					trans_xyz[t_base + trans_y_offset + jj] = (XFLOAT)(yshift * inv_box_rad);
+					trans_xyz[t_base + trans_z_offset + jj] = (XFLOAT)(zshift * inv_box_rad);
+					jj++;
+				}
+			}
+		}
+		trans_xyz.cpToDevice();
+	}
+
+#ifdef _CUDA_ENABLED
+	static const bool fd1_top = !(std::getenv("RELION_FD1") != nullptr && std::getenv("RELION_FD1")[0] == '0');
+	static const int fd3_mode_top = [] { const char *e = std::getenv("RELION_H13_FD3"); return (e && *e) ? std::atoi(e) : 1; }();
+#ifndef ACC_DOUBLE_PRECISION
+	const int fd2_mode_top = fd2fine::mode();
+#else
+	const int fd2_mode_top = 0;
+#endif
+	const bool tomo_reuse_jobs_fine = (op.is_tomo && sp.nr_images > 1 && tomoRefineOptMode() > 0 &&
+			!use_pps_fine && !(fd1_top && fd3_mode_top == 2));
+	const size_t per_img_eulers_bytes_fine = 9 * FineProjectionData.orientationNumAllClasses * sizeof(XFLOAT);
+	const bool tomo_batch_eulers_fine = (tomo_batch_trans_fine && tomo_reuse_jobs_fine &&
+			per_img_eulers_bytes_fine > 0 &&
+			(size_t)sp.nr_images * per_img_eulers_bytes_fine <= (32ULL << 20));
+	AccPtrBundle tomoAllEulersFine = ptrFactory.makeBundle();
+	if (tomo_batch_eulers_fine)
+	{
+		tomoAllEulersFine.setSize((size_t)sp.nr_images * per_img_eulers_bytes_fine);
+		tomoAllEulersFine.allAlloc();
+	}
+	const bool tomo_no_inter_tilt_sync_fine = (tomo_batch_trans_fine && tomo_batch_eulers_fine &&
+			fd2_mode_top != 2 && fd3_mode_top != 2 && tomoRefineOptMode() == 1);
+#ifndef ACC_DOUBLE_PRECISION
+	std::vector<uint16_t> tomo_cached_shift_ids;
+	std::vector<uint16_t> tomo_cached_orig_to_compact;
+	AccPtr<uint16_t> tomo_cached_d_shift_ids = ptrFactory.make<uint16_t>();
+	const unsigned *tomo_cached_d2f_act = nullptr;
+	unsigned tomo_cached_d2f_act_n = (unsigned)image_size;
+	unsigned tomo_cached_sl_n = 0;
+	bool tomo_cached_fd2_valid = false;
+#endif
+#else
+	const bool tomo_reuse_jobs_fine = false;
+	const bool tomo_batch_eulers_fine = false;
+	const bool tomo_no_inter_tilt_sync_fine = false;
+#endif
 
     for (unsigned long img_id = 0; img_id < sp.nr_images; img_id++)
 	{
@@ -3362,7 +4046,8 @@ void getAllSquaredDifferencesFine(
 
 
 		MultidimArray<Complex > Fref;
-		Fref.resize(op.local_Minvsigma2);
+		if (!tomo_s10_nohost_fine)
+			Fref.resize(op.local_Minvsigma2);
 
 		/*====================================
 				Generate Translations
@@ -3370,6 +4055,9 @@ void getAllSquaredDifferencesFine(
 
 		CTIC(accMLO->timer,"translation_2");
 
+		const size_t t_slice_base_f = tomo_batch_trans_fine ? ((size_t)img_id * (size_t)translation_num * 3) : (size_t)0;
+		if (!tomo_batch_trans_fine)
+		{
 		std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
 
 		int j = 0;
@@ -3419,21 +4107,23 @@ void getAllSquaredDifferencesFine(
 				j ++;
 			}
 		}
+		}
 
 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
 
-		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.) ? baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
-#if defined(RELION_PPS_EXP) && defined(_CUDA_ENABLED)
-		const bool use_pps_fine = (ppsFineBufs != NULL && ppsFineBufs->active);
-#else
-		const bool use_pps_fine = false;
-#endif
+		int exp_current_image_size = exp_current_image_size_fine;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-		XFLOAT *s10minv = (img_id == 0 && !use_pps_fine)
+		XFLOAT *s10minv = (!op.is_tomo && img_id == 0 && !use_pps_fine)
 				? h7s10PassMinv(accMLO, op, ptrFactory, image_size, exp_current_image_size, optics_group) : NULL;
-		const bool s10host = (s10minv == NULL) || h7s10::checking();
+		const bool use_ts10_f = (ts10_minv_fine != NULL);
+		const bool s10host = use_ts10_f
+				? (h7s10::checking() || tomoRefineOptMode() == 2)
+				: ((s10minv == NULL) || h7s10::checking());
 		if (s10host)
-			h7s10EnsureHost(op);
+		{
+			if (op.is_tomo) tomoS10EnsureHost(op);
+			else            h7s10EnsureHost(op);
+		}
 #else
 		const bool s10host = true;
 #endif
@@ -3504,10 +4194,14 @@ void getAllSquaredDifferencesFine(
 #endif
 			}
 
-			trans_xyz.cpToDevice();
+			if (!tomo_batch_trans_fine)
+				trans_xyz.cpToDevice();
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-			if (s10minv != NULL)
+			if (use_ts10_f)
+				tomoS10PassLaunch(baseMLO, accMLO, op, img_id, ts10_minv_fine, Fimg_, corr_img, image_size,
+						exp_current_image_size, group_id, scale_correction);
+			else if (s10minv != NULL)
 				h7s10PassLaunch(baseMLO, accMLO, op, s10minv, Fimg_, corr_img, image_size, exp_current_image_size,
 						group_id, scale_correction);
 			else
@@ -3520,26 +4214,36 @@ void getAllSquaredDifferencesFine(
 			CTOC(accMLO->timer,"kernel_init_1");
 		}
 
-		// FD1 + H13-S4 + H13-FD3 + Wave 2B (B2-2 fd2fine): pre-shifted fine images & grouped jobs.
+		// FD1 + H13-S4 + H13-FD3 + Wave 2B (B2-2 fd2fine + Mode A T > 256 OOM fix & compact/chunked fd2_v2):
 		// Strictly disabled when use_pps_fine is active (diff2_pps_exp requires contiguous trans_idx).
 #ifdef _CUDA_ENABLED
 		static const bool fd1 = !(std::getenv("RELION_FD1") != nullptr && std::getenv("RELION_FD1")[0] == '0');
-		const bool use_fd1 = fd1 && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
-				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc);
 		static const int fd3_mode = [] { const char *e = std::getenv("RELION_H13_FD3"); return (e && *e) ? std::atoi(e) : 1; }();
 		static const int fd3_chunk_env = [] { const char *e = std::getenv("RELION_H13_FD3_CHUNK"); return (e && *e) ? std::atoi(e) : 16; }();
-		const bool use_fd3 = use_fd1 && fd3_mode != 0;
 #ifdef ACC_DOUBLE_PRECISION
-		const int fd3_chunk = use_fd3 ? 16 : 0;
 		const int fd2_mode = 0;
+		const bool tomo_large_t_fd2 = false;
+		const bool use_fd1 = fd1 && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
+				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
+				!(tomoRefineOptMode() > 0 && translation_num > 256);
+		const bool use_fd3 = use_fd1 && fd3_mode != 0;
+		const int fd3_chunk = use_fd3 ? 16 : 0;
 		const bool use_fd2_v2 = false;
 #else
-		const int fd3_chunk = use_fd3 ? (fd3_chunk_env > 16 ? 32 : 16) : 0;
 		const int fd2_mode = fd2fine::mode();
-		bool use_fd2_v2 = (fd2_mode > 0) && use_fd1 && translation_num <= 256 && image_size > 0 &&
+		const bool tomo_large_t_fd2 = (tomoRefineOptMode() > 0 && translation_num > 256 &&
+				translation_num < 0xFFFEu && fd2_mode > 0 && image_size > 0 &&
+				(fd3_mode != 2 || fd2_mode == 2));
+		const bool use_fd1 = fd1 && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
+				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
+				!(tomoRefineOptMode() > 0 && translation_num > 256 && !tomo_large_t_fd2);
+		bool use_fd3 = use_fd1 && fd3_mode != 0;
+		int fd3_chunk = use_fd3 ? (fd3_chunk_env > 16 ? 32 : 16) : 0;
+		bool use_fd2_v2 = (fd2_mode > 0) && use_fd1 && (translation_num <= 256 || tomo_large_t_fd2) && image_size > 0 &&
 				(fd3_mode != 2 || fd2_mode == 2);
 #endif
-		const bool need_legacy_shifted = use_fd1 && (!use_fd2_v2 || fd2_mode == 2 || (use_fd3 && fd3_mode == 2));
+		const bool need_legacy_shifted = use_fd1 && !tomo_large_t_fd2 &&
+				(!use_fd2_v2 || fd2_mode == 2 || (use_fd3 && fd3_mode == 2));
 		AccPtr<XFLOAT> shifted = ptrFactory.make<XFLOAT>(need_legacy_shifted ? (size_t)translation_num * image_size * 2 : (size_t)0);
 		static const bool h13_shiftlist = !(std::getenv("RELION_H13_SHIFTLIST") != nullptr && std::getenv("RELION_H13_SHIFTLIST")[0] == '0');
 		const bool use_shiftlist = need_legacy_shifted && h13_shiftlist && translation_num <= H13_SHIFT_LIST_MAX;
@@ -3550,7 +4254,7 @@ void getAllSquaredDifferencesFine(
 			dim3 sgrid((image_size + 127) / 128, translation_num);
 			cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
 				&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-				&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
+				&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 				~shifted, (unsigned)image_size, (unsigned)translation_num,
 				(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
 			LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
@@ -3560,7 +4264,7 @@ void getAllSquaredDifferencesFine(
 		std::vector< AccPtr<size_t> > fd3_ref_extent(use_fd3 && fd3_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<size_t>());
 		std::vector< AccPtr<XFLOAT> > fd3_ref_w(use_fd3 && fd3_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<XFLOAT>());
 #ifndef ACC_DOUBLE_PRECISION
-		std::vector< AccPtr<XFLOAT> > fd2_v2_w(use_fd2_v2 && fd2_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<XFLOAT>());
+		std::vector< AccPtr<XFLOAT> > fd2_v2_w(use_fd2_v2 && !tomo_large_t_fd2 && fd2_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<XFLOAT>());
 		AccPtr<float2>   fd2_shifted_compact = ptrFactory.make<float2>();
 		AccPtr<float2>   fd2_pxy = ptrFactory.make<float2>();
 		AccPtr<float>    fd2_corr_half_act = ptrFactory.make<float>();
@@ -3585,27 +4289,39 @@ void getAllSquaredDifferencesFine(
 		const bool saveEulersForStore = false;
 #endif
 		AccPtrBundle localAllEulers = ptrFactory.makeBundle();
-		AccPtrBundle &AllEulers = saveEulersForStore ? (*savedAllEulers) : localAllEulers;
+		AccPtrBundle &AllEulers = saveEulersForStore ? (*savedAllEulers)
+#ifdef _CUDA_ENABLED
+			: (tomo_batch_eulers_fine ? tomoAllEulersFine : localAllEulers);
+#else
+			: localAllEulers;
+#endif
 #ifdef _SYCL_ENABLED
 		AllEulers.setStreamAccType(devAcc);
 #endif
-		AllEulers.setSize(9*FineProjectionData.orientationNumAllClasses*sizeof(XFLOAT));
-		if (FineProjectionData.orientationNumAllClasses > 0)
-			AllEulers.allAlloc();
+		if (!tomo_batch_eulers_fine)
+		{
+			AllEulers.setSize(9*FineProjectionData.orientationNumAllClasses*sizeof(XFLOAT));
+			if (FineProjectionData.orientationNumAllClasses > 0)
+				AllEulers.allAlloc();
+		}
 		if (saveEulersForStore)
 		{
 			savedEulerOffsets->assign(baseMLO->mymodel.nr_classes, 0);
 			*haveSavedEulers = (FineProjectionData.orientationNumAllClasses > 0);
 		}
-		size_t euler_byte_offset = 0;
+		const size_t euler_img_base_off = tomo_batch_eulers_fine ? ((size_t)img_id * 9 * FineProjectionData.orientationNumAllClasses * sizeof(XFLOAT)) : (size_t)0;
+		size_t euler_byte_offset = euler_img_base_off;
 
-		newDataSize = 0;
+		const bool build_jobs_this_img = (!tomo_reuse_jobs_fine || img_id == 0);
+		if (build_jobs_this_img)
+			newDataSize = 0;
 
 		// Precompute ihiddens / iover_transes once outside the class loop
 		std::vector< long unsigned > iover_transes, ihiddens;
-		iover_transes.reserve((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
-		ihiddens.reserve((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
+		if (build_jobs_this_img)
 		{
+			iover_transes.reserve((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
+			ihiddens.reserve((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
 			long unsigned ihidden(0);
 			for (long int itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++, ihidden++)
 			{
@@ -3645,7 +4361,8 @@ void getAllSquaredDifferencesFine(
 
 		for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
 		{
-			FPCMasks[exp_iclass].weightNum=0;
+			if (build_jobs_this_img)
+				FPCMasks[exp_iclass].weightNum=0;
 
 			if ((baseMLO->mymodel.pdf_class[exp_iclass] > 0.) && (FineProjectionData.class_entries[exp_iclass] > 0) )
 			{
@@ -3655,6 +4372,8 @@ void getAllSquaredDifferencesFine(
                if(orientation_num==0)
                     continue;
 
+                if (build_jobs_this_img)
+                {
                 CTIC(accMLO->timer,"pair_list_1");
                 long unsigned significant_num(0);
                 long int nr_over_orient = baseMLO->sampling.oversamplingFactorOrientations(sp.current_oversampling);
@@ -3798,6 +4517,7 @@ void getAllSquaredDifferencesFine(
                 FPCMasks[exp_iclass].jobOrigin.cpToDevice();
                 FPCMasks[exp_iclass].jobExtent.cpToDevice();
                 CTOC(accMLO->timer,"IndexedArrayMemCp2");
+                }
 
 				CTIC(accMLO->timer,"generateEulerMatrices");
 				const size_t euler_count = 9 * orientation_num;
@@ -3857,87 +4577,28 @@ void getAllSquaredDifferencesFine(
 				dim3 sgrid((image_size + 127) / 128, sl.n);
 				cuda_kernel_shift_images_2d_list<<<sgrid, 128, 0, cudaStreamPerThread>>>(
 					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-					&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 					~shifted, (unsigned)image_size, sl,
 					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 			}
 		}
 #ifndef ACC_DOUBLE_PRECISION
+		const uint16_t *fd2_d_shift_ids_ptr = nullptr;
+		const std::vector<uint16_t> *fd2_h_shift_ids_ptr = &fd2_h_shift_ids;
+		const std::vector<uint16_t> *fd2_h_orig_to_compact_ptr = &fd2_h_orig_to_compact;
 		if (use_fd2_v2 && newDataSize > 0)
 		{
-			bool fd2_can_run = (FinePassWeights.rot_idx.getHostPtr() != nullptr &&
-			                    FinePassWeights.trans_idx.getHostPtr() != nullptr &&
-			                    newDataSize <= (size_t)UINT32_MAX);
-			if (fd2_can_run)
+			if (tomo_reuse_jobs_fine && img_id > 0)
 			{
-				for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
+				if (tomo_cached_fd2_valid && tomo_cached_sl_n > 0 && tomo_cached_d2f_act_n > 0)
 				{
-					if (FineProjectionData.class_entries[iclass] == 0 || FPCMasks[iclass].weightNum == 0)
-						continue;
-					if (FineProjectionData.class_entries[iclass] > (unsigned long)UINT32_MAX ||
-					    FPCMasks[iclass].jobOrigin.getHostPtr() == nullptr ||
-					    FPCMasks[iclass].jobExtent.getHostPtr() == nullptr)
-					{
-						fd2_can_run = false;
-						break;
-					}
-				}
-			}
-			if (fd2_can_run)
-			{
-				const i93act::List *al = i93act::coarseList(
-					op.local_Minvsigma2.data, (size_t)image_size, (size_t)op.local_Minvsigma2.xdim);
-				if (al != nullptr && al->d != nullptr && al->n > 0)
-				{
-					d2f_act = al->d;
-					d2f_act_n = (unsigned)al->n;
-				}
-				else
-				{
-					d2f_act = nullptr;
-					d2f_act_n = (unsigned)image_size;
-				}
-
-				fd2_sl_n = fd2fine::buildCompactShiftMap(
-					(const unsigned long *)FinePassWeights.trans_idx.getHostPtr(),
-					newDataSize,
-					translation_num,
-					fd2_h_shift_ids,
-					fd2_h_orig_to_compact);
-
-				if (fd2_sl_n > 0 && d2f_act_n > 0)
-				{
-					fd2_shifted_compact.setSize((size_t)fd2_sl_n * (size_t)d2f_act_n);
-					fd2_shifted_compact.deviceAlloc();
-					fd2_pxy.setSize((size_t)d2f_act_n);
-					fd2_pxy.deviceAlloc();
-					fd2_corr_half_act.setSize((size_t)d2f_act_n);
-					fd2_corr_half_act.deviceAlloc();
-					fd2_shift_ids.setSize((size_t)fd2_sl_n);
-					fd2_shift_ids.allAlloc();
-					std::memcpy(fd2_shift_ids.getHostPtr(), fd2_h_shift_ids.data(), (size_t)fd2_sl_n * sizeof(uint16_t));
-					fd2_shift_ids.cpToDevice();
-
-					cudaError_t sh_err = fd2fine::launchShiftImages2DCompactAct(
-						&(~Fimg_)[img_re_offset],
-						&(~Fimg_)[img_im_offset],
-						&(~trans_xyz)[trans_x_offset],
-						&(~trans_xyz)[trans_y_offset],
-						~fd2_shift_ids,
-						d2f_act,
-						~corr_img,
-						~fd2_shifted_compact,
-						~fd2_pxy,
-						~fd2_corr_half_act,
-						(unsigned)image_size,
-						d2f_act_n,
-						fd2_sl_n,
-						(int)op.local_Minvsigma2.xdim,
-						(int)op.local_Minvsigma2.ydim,
-						(int)op.local_Minvsigma2.xdim - 1,
-						cudaStreamPerThread);
-					LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
+					d2f_act = tomo_cached_d2f_act;
+					d2f_act_n = tomo_cached_d2f_act_n;
+					fd2_sl_n = tomo_cached_sl_n;
+					fd2_d_shift_ids_ptr = ~tomo_cached_d_shift_ids;
+					fd2_h_shift_ids_ptr = &tomo_cached_shift_ids;
+					fd2_h_orig_to_compact_ptr = &tomo_cached_orig_to_compact;
 				}
 				else
 				{
@@ -3946,32 +4607,213 @@ void getAllSquaredDifferencesFine(
 			}
 			else
 			{
-				use_fd2_v2 = false;
+				bool fd2_can_run = (FinePassWeights.rot_idx.getHostPtr() != nullptr &&
+				                    FinePassWeights.trans_idx.getHostPtr() != nullptr &&
+				                    newDataSize <= (size_t)UINT32_MAX);
+				if (fd2_can_run)
+				{
+					for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
+					{
+						if (FineProjectionData.class_entries[iclass] == 0 || FPCMasks[iclass].weightNum == 0)
+							continue;
+						if (FineProjectionData.class_entries[iclass] > (unsigned long)UINT32_MAX ||
+						    FPCMasks[iclass].jobOrigin.getHostPtr() == nullptr ||
+						    FPCMasks[iclass].jobExtent.getHostPtr() == nullptr)
+						{
+							fd2_can_run = false;
+							break;
+						}
+					}
+				}
+				if (fd2_can_run)
+				{
+					const i93act::List *al = i93act::coarseList(
+						op.local_Minvsigma2.data, (size_t)image_size, (size_t)op.local_Minvsigma2.xdim);
+					if (al != nullptr && al->d != nullptr && al->n > 0)
+					{
+						d2f_act = al->d;
+						d2f_act_n = (unsigned)al->n;
+					}
+					else
+					{
+						d2f_act = nullptr;
+						d2f_act_n = (unsigned)image_size;
+					}
+
+					if (tomo_reuse_jobs_fine)
+					{
+						fd2_sl_n = fd2fine::buildCompactShiftMap(
+							(const unsigned long *)FinePassWeights.trans_idx.getHostPtr(),
+							newDataSize,
+							translation_num,
+							tomo_cached_shift_ids,
+							tomo_cached_orig_to_compact);
+						tomo_cached_d2f_act = d2f_act;
+						tomo_cached_d2f_act_n = d2f_act_n;
+						tomo_cached_sl_n = fd2_sl_n;
+						if (fd2_sl_n > 0 && d2f_act_n > 0)
+						{
+							tomo_cached_d_shift_ids.setSize((size_t)fd2_sl_n);
+							tomo_cached_d_shift_ids.allAlloc();
+							std::memcpy(tomo_cached_d_shift_ids.getHostPtr(), tomo_cached_shift_ids.data(), (size_t)fd2_sl_n * sizeof(uint16_t));
+							tomo_cached_d_shift_ids.cpToDevice();
+							fd2_d_shift_ids_ptr = ~tomo_cached_d_shift_ids;
+							fd2_h_shift_ids_ptr = &tomo_cached_shift_ids;
+							fd2_h_orig_to_compact_ptr = &tomo_cached_orig_to_compact;
+							tomo_cached_fd2_valid = true;
+						}
+						else
+						{
+							tomo_cached_fd2_valid = false;
+							use_fd2_v2 = false;
+						}
+					}
+					else
+					{
+						fd2_sl_n = fd2fine::buildCompactShiftMap(
+							(const unsigned long *)FinePassWeights.trans_idx.getHostPtr(),
+							newDataSize,
+							translation_num,
+							fd2_h_shift_ids,
+							fd2_h_orig_to_compact);
+						if (fd2_sl_n > 0 && d2f_act_n > 0)
+						{
+							fd2_shift_ids.setSize((size_t)fd2_sl_n);
+							fd2_shift_ids.allAlloc();
+							std::memcpy(fd2_shift_ids.getHostPtr(), fd2_h_shift_ids.data(), (size_t)fd2_sl_n * sizeof(uint16_t));
+							fd2_shift_ids.cpToDevice();
+							fd2_d_shift_ids_ptr = ~fd2_shift_ids;
+						}
+						else
+						{
+							use_fd2_v2 = false;
+						}
+					}
+				}
+				else
+				{
+					use_fd2_v2 = false;
+				}
+			}
+
+			if (use_fd2_v2 && fd2_sl_n > 0 && d2f_act_n > 0 && fd2_d_shift_ids_ptr != nullptr)
+			{
+				// Strictly bound compact shift buffer to <= H13_SHIFT_LIST_MAX (256) shifts per chunk!
+				const unsigned fd2_alloc_sl = (tomo_large_t_fd2 && fd2_sl_n > (unsigned)H13_SHIFT_LIST_MAX)
+					? (unsigned)H13_SHIFT_LIST_MAX : fd2_sl_n;
+				fd2_shifted_compact.setSize((size_t)fd2_alloc_sl * (size_t)d2f_act_n);
+				fd2_shifted_compact.deviceAlloc();
+				fd2_pxy.setSize((size_t)d2f_act_n);
+				fd2_pxy.deviceAlloc();
+				fd2_corr_half_act.setSize((size_t)d2f_act_n);
+				fd2_corr_half_act.deviceAlloc();
+
+				cudaError_t sh_err = fd2fine::launchShiftImages2DCompactAct(
+					&(~Fimg_)[img_re_offset],
+					&(~Fimg_)[img_im_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+					fd2_d_shift_ids_ptr,
+					d2f_act,
+					~corr_img,
+					~fd2_shifted_compact,
+					~fd2_pxy,
+					~fd2_corr_half_act,
+					(unsigned)image_size,
+					d2f_act_n,
+					fd2_alloc_sl,
+					(int)op.local_Minvsigma2.xdim,
+					(int)op.local_Minvsigma2.ydim,
+					(int)op.local_Minvsigma2.xdim - 1,
+					cudaStreamPerThread);
+				LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
 			}
 
 			// If B2-2 could not engage and legacy shifted was skipped, allocate & shift now before mainEvent
-			if (!use_fd2_v2 && use_fd1 && !need_legacy_shifted)
+			if (!use_fd2_v2 && use_fd1 && !need_legacy_shifted && !tomo_large_t_fd2)
 			{
 				shifted.setSize((size_t)translation_num * image_size * 2);
 				shifted.deviceAlloc();
 				dim3 sgrid((image_size + 127) / 128, translation_num);
 				cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
 					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-					&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 					~shifted, (unsigned)image_size, (unsigned)translation_num,
 					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+			}
+			else if (!use_fd2_v2 && tomo_large_t_fd2 && use_fd3 && newDataSize > 0)
+			{
+				// Wave 2B P1(a) guard: fd2_v2 disabled after use_fd3 built wide (> D2F_CHUNK_REF3D) jobs
+				// without allocating legacy shifted. Re-partition FPCMasks into contiguous runs <= D2F_CHUNK_REF3D
+				// so stock diff2_fine<true, false, D2F_BLOCK_SIZE_REF3D, D2F_CHUNK_REF3D> is 100% in-bounds.
+				if (build_jobs_this_img)
+				{
+					for (unsigned long ic = sp.iclass_min; ic <= sp.iclass_max; ic++)
+					{
+						const size_t snum = FPCMasks[ic].weightNum;
+						if (FineProjectionData.class_entries[ic] == 0 || snum == 0)
+							continue;
+						const size_t fp = FPCMasks[ic].firstPos;
+						std::vector<size_t> ro, rx;
+						size_t prev_r = 0, prev_t = 0;
+						int tk = 0;
+						for (size_t w = 0; w < snum; w++)
+						{
+							const size_t r = FinePassWeights.rot_idx[fp + w];
+							const size_t t = FinePassWeights.trans_idx[fp + w];
+							if (w == 0 || r != prev_r || t != prev_t + 1 || tk >= D2F_CHUNK_REF3D)
+							{
+								ro.push_back(w);
+								rx.push_back(0);
+								tk = 0;
+							}
+							rx.back()++;
+							tk++;
+							prev_r = r;
+							prev_t = t;
+						}
+						FPCMasks[ic].jobOrigin.freeIfSet();
+						FPCMasks[ic].jobExtent.freeIfSet();
+						FPCMasks[ic].setNumberOfJobs(ro.size());
+						FPCMasks[ic].jobOrigin.allAlloc();
+						FPCMasks[ic].jobExtent.allAlloc();
+						std::memcpy(FPCMasks[ic].jobOrigin.getHostPtr(), ro.data(), ro.size() * sizeof(size_t));
+						std::memcpy(FPCMasks[ic].jobExtent.getHostPtr(), rx.data(), rx.size() * sizeof(size_t));
+						FPCMasks[ic].jobOrigin.cpToDevice();
+						FPCMasks[ic].jobExtent.cpToDevice();
+					}
+				}
+				fd3_chunk = D2F_CHUNK_REF3D;
+				use_fd3 = false;
 			}
 		}
 #endif
 #endif
 //		bundleD2.cpToDevice();
 		if (FineProjectionData.orientationNumAllClasses > 0)
-			AllEulers.cpToDevice();
+		{
+#ifdef _CUDA_ENABLED
+			if (tomo_batch_eulers_fine)
+			{
+				HANDLE_ERROR(cudaMemcpyAsync(
+					AllEulers.getDevicePtr() + euler_img_base_off,
+					AllEulers.getHostPtr() + euler_img_base_off,
+					per_img_eulers_bytes_fine,
+					cudaMemcpyHostToDevice,
+					cudaStreamPerThread));
+			}
+			else
+#endif
+				AllEulers.cpToDevice();
+		}
 
-		FinePassWeights.rot_id.cpToDevice(); //FIXME this is not used
-		FinePassWeights.rot_idx.cpToDevice();
-		FinePassWeights.trans_idx.cpToDevice();
+		if (build_jobs_this_img)
+		{
+			FinePassWeights.rot_id.cpToDevice(); //FIXME this is not used
+			FinePassWeights.rot_idx.cpToDevice();
+			FinePassWeights.trans_idx.cpToDevice();
+		}
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 		// Wave F-B (fd2fine-2D): fused multi-class register-tiled 2D fine diff2 over layered2DTex
@@ -4186,8 +5028,64 @@ void getAllSquaredDifferencesFine(
 			DEBUG_HANDLE_ERROR(hipStreamSynchronize(accMLO->classStreams[exp_iclass]));
 		DEBUG_HANDLE_ERROR(hipStreamSynchronize(hipStreamPerThread));
     #elif _CUDA_ENABLED
-		DEBUG_HANDLE_ERROR(cudaEventRecord(accMLO->mainEvent, cudaStreamPerThread));
 		const unsigned n_cstreams = (unsigned)accMLO->classStreams.size();
+#ifndef ACC_DOUBLE_PRECISION
+		// Wave 2B: RELION_TOMO_REFINE_OPT=2 live self-check snapshot for T > 256 compact/chunked fd2_v2
+		bool do_tomo_fd2_chk = false;
+		AccPtr<XFLOAT> tomo_fd2_ref_w = ptrFactory.make<XFLOAT>();
+		if (tomo_large_t_fd2 && (tomoRefineOptMode() == 2 || fd2_mode == 2) && use_fd2_v2 && fd2_sl_n > 0 && newDataSize > 0)
+		{
+			static std::atomic<unsigned long long> tomo_fd2_chk_ctr{0};
+			const unsigned long long cidx = tomo_fd2_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+			if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+			{
+				do_tomo_fd2_chk = true;
+				tomo_fd2_ref_w.setSize(newDataSize);
+				tomo_fd2_ref_w.deviceAlloc();
+				DEBUG_HANDLE_ERROR(cudaMemcpyAsync(~tomo_fd2_ref_w, ~FinePassWeights.weights,
+					newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+			}
+		}
+		const unsigned fd2_num_chunks = (use_fd2_v2 && tomo_large_t_fd2 && fd2_sl_n > (unsigned)H13_SHIFT_LIST_MAX)
+			? ((fd2_sl_n + (unsigned)H13_SHIFT_LIST_MAX - 1u) / (unsigned)H13_SHIFT_LIST_MAX)
+			: 1u;
+		std::vector<uint16_t> fd2_chunk_orig_to_compact;
+		for (unsigned fd2_chunk_i = 0; fd2_chunk_i < fd2_num_chunks; fd2_chunk_i++)
+		{
+			const uint16_t *fd2_active_map_ptr = fd2_h_orig_to_compact_ptr->data();
+			if (fd2_num_chunks > 1u)
+			{
+				const unsigned c0 = fd2_chunk_i * (unsigned)H13_SHIFT_LIST_MAX;
+				const unsigned c_len = std::min<unsigned>((unsigned)H13_SHIFT_LIST_MAX, fd2_sl_n - c0);
+				if (fd2_chunk_i > 0u)
+				{
+					cudaError_t sh_err = fd2fine::launchShiftImages2DCompactAct(
+						&(~Fimg_)[img_re_offset],
+						&(~Fimg_)[img_im_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+						fd2_d_shift_ids_ptr + c0,
+						d2f_act,
+						nullptr,
+						~fd2_shifted_compact,
+						nullptr,
+						nullptr,
+						(unsigned)image_size,
+						d2f_act_n,
+						c_len,
+						(int)op.local_Minvsigma2.xdim,
+						(int)op.local_Minvsigma2.ydim,
+						(int)op.local_Minvsigma2.xdim - 1,
+						cudaStreamPerThread);
+					LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
+				}
+				fd2_chunk_orig_to_compact.assign(translation_num, (uint16_t)0xFFFEu);
+				for (unsigned k = 0; k < c_len; k++)
+					fd2_chunk_orig_to_compact[(*fd2_h_shift_ids_ptr)[c0 + k]] = (uint16_t)k;
+				fd2_active_map_ptr = fd2_chunk_orig_to_compact.data();
+			}
+#endif
+		DEBUG_HANDLE_ERROR(cudaEventRecord(accMLO->mainEvent, cudaStreamPerThread));
 		uint16_t touched_mask = 0;
 	#elif _SYCL_ENABLED
 		if (accMLO->useStream())
@@ -4292,10 +5190,10 @@ void getAllSquaredDifferencesFine(
 						fd2_args.h_trans_idx = (const unsigned long *)thisClassFinePassWeights.trans_idx.getHostPtr();
 						fd2_args.h_job_idx = (const unsigned long *)FPCMasks[iclass].jobOrigin.getHostPtr();
 						fd2_args.h_job_num = (const unsigned long *)FPCMasks[iclass].jobExtent.getHostPtr();
-						fd2_args.h_orig_to_compact = fd2_h_orig_to_compact.data();
+						fd2_args.h_orig_to_compact = fd2_active_map_ptr;
 						fd2_args.ws = accMLO->fd2ws;
 					}
-					if (run_v2_this_class && fd2_mode == 2)
+					if (run_v2_this_class && !tomo_large_t_fd2 && fd2_mode == 2)
 					{
 						const size_t c = iclass - sp.iclass_min;
 						fd2_v2_w[c].setSize(significant_num);
@@ -4310,9 +5208,9 @@ void getAllSquaredDifferencesFine(
 							~corr_img,
 							&(~Fimg_)[img_re_offset], //~Fimg_real,
 							&(~Fimg_)[img_im_offset], //~Fimg_imag,
-							&(~trans_xyz)[trans_x_offset], //~trans_x,
-							&(~trans_xyz)[trans_y_offset], //~trans_y,
-							&(~trans_xyz)[trans_z_offset], //~trans_z,
+							&(~trans_xyz)[t_slice_base_f + trans_x_offset], //~trans_x,
+							&(~trans_xyz)[t_slice_base_f + trans_y_offset], //~trans_y,
+							&(~trans_xyz)[t_slice_base_f + trans_z_offset], //~trans_z,
 							~eulers[iclass-sp.iclass_min],
 							~thisClassFinePassWeights.rot_id,
 							~thisClassFinePassWeights.rot_idx,
@@ -4336,12 +5234,12 @@ void getAllSquaredDifferencesFine(
 							, (shifted.getSize() > 0) ? ~shifted : (XFLOAT *)nullptr
 							, fd3_chunk
 #ifndef ACC_DOUBLE_PRECISION
-							, (run_v2_this_class && fd2_mode != 2) ? &fd2_args : (const Fd2FineV2Args *)nullptr
+							, (run_v2_this_class && (tomo_large_t_fd2 || fd2_mode != 2)) ? &fd2_args : (const Fd2FineV2Args *)nullptr
 #endif
 #endif
 							);
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-					if (run_v2_this_class && fd2_mode == 2)
+					if (run_v2_this_class && !tomo_large_t_fd2 && fd2_mode == 2)
 					{
 						const size_t c = iclass - sp.iclass_min;
 						runDiff2KernelFine(
@@ -4349,9 +5247,9 @@ void getAllSquaredDifferencesFine(
 								~corr_img,
 								&(~Fimg_)[img_re_offset],
 								&(~Fimg_)[img_im_offset],
-								&(~trans_xyz)[trans_x_offset],
-								&(~trans_xyz)[trans_y_offset],
-								&(~trans_xyz)[trans_z_offset],
+								&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+								&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+								&(~trans_xyz)[t_slice_base_f + trans_z_offset],
 								~eulers[iclass-sp.iclass_min],
 								~thisClassFinePassWeights.rot_id,
 								~thisClassFinePassWeights.rot_idx,
@@ -4413,6 +5311,112 @@ void getAllSquaredDifferencesFine(
 				DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(cudaStreamPerThread, accMLO->classEvents[s], 0));
 			}
 		}
+#ifndef ACC_DOUBLE_PRECISION
+		} // end loop fd2_chunk_i
+		if (do_tomo_fd2_chk)
+		{
+			// Compare compact/chunked fd2_v2 output against stock need_legacy_shifted (or stock diff2_fine if shifted > VRAM/2)
+			size_t free_b = 0, total_b = 0;
+			const size_t full_sh_b = (size_t)translation_num * (size_t)image_size * 2 * sizeof(XFLOAT);
+			XFLOAT *tmp_ref_shifted = nullptr;
+			const bool use_legacy_sh_ref = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+			                                full_sh_b < free_b / 2 &&
+			                                cudaMalloc(&tmp_ref_shifted, full_sh_b) == cudaSuccess);
+			if (!use_legacy_sh_ref)
+				cudaGetLastError();
+			if (use_legacy_sh_ref)
+			{
+				dim3 sgrid((image_size + 127) / 128, translation_num);
+				cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
+					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
+					tmp_ref_shifted, (unsigned)image_size, (unsigned)translation_num,
+					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
+				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+			}
+			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
+			{
+				const long unsigned onum = FineProjectionData.class_entries[iclass];
+				const long unsigned snum = FPCMasks[iclass].weightNum;
+				if (onum == 0 || snum == 0) continue;
+				const int iproj = (baseMLO->mymodel.nr_bodies > 1) ? ibody : (int)iclass;
+				AccProjectorKernel pk = AccProjectorKernel::makeKernel(
+					accMLO->bundle->projectors[iproj],
+					op.local_Minvsigma2.xdim, op.local_Minvsigma2.ydim, op.local_Minvsigma2.zdim,
+					op.local_Minvsigma2.xdim - 1);
+				IndexedDataArray tcFPW(FinePassWeights, FPCMasks[iclass]);
+				if (use_legacy_sh_ref)
+				{
+					runDiff2KernelFine(
+						pk, ~corr_img, &(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_z_offset],
+						~eulers[iclass - sp.iclass_min],
+						~tcFPW.rot_id, ~tcFPW.rot_idx, ~tcFPW.trans_idx,
+						~FPCMasks[iclass].jobOrigin, ~FPCMasks[iclass].jobExtent,
+						&(~tomo_fd2_ref_w)[FPCMasks[iclass].firstPos],
+						op, baseMLO, onum, translation_num, snum, image_size, img_id, iclass,
+						cudaStreamPerThread, FPCMasks[iclass].jobOrigin.getSize(),
+						false, false, tmp_ref_shifted, fd3_chunk, nullptr);
+				}
+				else
+				{
+					// Re-partition jobs into contiguous runs of <= D2F_CHUNK_REF3D for stock diff2_fine
+					const size_t fp = FPCMasks[iclass].firstPos;
+					std::vector<size_t> ro, rx;
+					size_t prev_r = 0, prev_t = 0; int tk = 0;
+					for (size_t w = 0; w < snum; w++)
+					{
+						const size_t r = FinePassWeights.rot_idx[fp + w], t = FinePassWeights.trans_idx[fp + w];
+						if (w == 0 || r != prev_r || t != prev_t + 1 || tk >= D2F_CHUNK_REF3D)
+						{
+							ro.push_back(w); rx.push_back(0); tk = 0;
+						}
+						rx.back()++; tk++; prev_r = r; prev_t = t;
+					}
+					AccPtr<size_t> d_ro = ptrFactory.make<size_t>(ro.size());
+					AccPtr<size_t> d_rx = ptrFactory.make<size_t>(rx.size());
+					d_ro.allAlloc(); d_rx.allAlloc();
+					std::memcpy(d_ro.getHostPtr(), ro.data(), ro.size() * sizeof(size_t));
+					std::memcpy(d_rx.getHostPtr(), rx.data(), rx.size() * sizeof(size_t));
+					d_ro.cpToDevice(); d_rx.cpToDevice();
+					AccUtilities::diff2_fine<true, false, D2F_BLOCK_SIZE_REF3D, D2F_CHUNK_REF3D>(
+						ro.size(), D2F_BLOCK_SIZE_REF3D, ~eulers[iclass - sp.iclass_min],
+						&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+						&(~trans_xyz)[t_slice_base_f + trans_z_offset],
+						pk, ~corr_img, &(~tomo_fd2_ref_w)[fp], image_size,
+						(XFLOAT)(op.highres_Xi2_img[img_id] / 2.), onum, translation_num, ro.size(),
+						~tcFPW.rot_idx, ~tcFPW.trans_idx, ~d_ro, ~d_rx, cudaStreamPerThread);
+				}
+			}
+			std::vector<XFLOAT> h_got(newDataSize), h_ref(newDataSize);
+			DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_got.data(), ~FinePassWeights.weights, newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+			DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_ref.data(), ~tomo_fd2_ref_w, newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
+			if (tmp_ref_shifted != nullptr)
+				cudaFree(tmp_ref_shifted);
+			double max_rel = 0.0;
+			size_t worst_i = 0;
+			bool non_fin = false;
+			for (size_t i = 0; i < newDataSize; i++)
+			{
+				const double a = (double)h_got[i], b = (double)h_ref[i];
+				if (!std::isfinite(a) || !std::isfinite(b)) { non_fin = true; worst_i = i; break; }
+				const double rel = std::abs(a - b) / std::max(1.0, std::abs(b));
+				if (rel > max_rel) { max_rel = rel; worst_i = i; }
+			}
+			if (non_fin || max_rel > 1e-4)
+			{
+				std::fprintf(stderr, "TOMO_FD2_CHECK MISMATCH part=%ld img=%lu idx=%zu/%lu got=%.9g ref=%.9g max_rel=%.3e (T=%lu sl_n=%u chunks=%u)\n",
+					(long)op.part_id, img_id, worst_i, newDataSize, (double)h_got[worst_i], (double)h_ref[worst_i],
+					max_rel, translation_num, fd2_sl_n, fd2_num_chunks);
+				REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 self-check: compact/chunked T>256 fd2_v2 differs from stock");
+			}
+		}
+#endif
 		if (use_fd3 && fd3_mode == 2)
 		{
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
@@ -4439,7 +5443,7 @@ void getAllSquaredDifferencesFine(
 			}
 		}
 #ifndef ACC_DOUBLE_PRECISION
-		if (use_fd2_v2 && fd2_mode == 2)
+		if (use_fd2_v2 && !tomo_large_t_fd2 && fd2_mode == 2)
 		{
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
 			static std::atomic<long> fd2_calls(0), fd2_scores(0);
@@ -4486,7 +5490,8 @@ void getAllSquaredDifferencesFine(
 		}
 #endif
 		// For multi-image tomo particles, wait before next img_id overwrites host staging buffers
-		if (img_id + 1 < sp.nr_images)
+		// (elided when tomo_no_inter_tilt_sync_fine guarantees disjoint trans_xyz/AllEulers and device-resident TomoS10Data)
+		if (img_id + 1 < sp.nr_images && !tomo_no_inter_tilt_sync_fine)
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
 	#elif _SYCL_ENABLED
 		if (accMLO->useStream())
@@ -5861,14 +6866,37 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 	MultidimArray<RFLOAT> exp_local_STMulti;
 	bool do_subtomo_correction = YSIZE(op.FstMulti) > 1;
 
+	int group_id = baseMLO->mydata.getGroupId(op.part_id);
+	int optics_group = baseMLO->mydata.getOpticsGroup(op.part_id);
+	RFLOAT my_pixel_size = baseMLO->mydata.getImagePixelSize(op.part_id);
+	int my_image_size = baseMLO->mydata.getOpticsImageSize(optics_group);
+
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	TomoS10Data *ts10_sws_pre = tomoS10Get(op);
+	const int sws_s10np = baseMLO->image_current_size[optics_group];
+	const int sws_s10nph = sws_s10np / 2 + 1;
+	const bool sws_ctf_premul = baseMLO->mydata.obsModel.getCtfPremultiplied(optics_group);
+	const bool skip_precalc_sws = (ts10_sws_pre != nullptr && ts10_sws_pre->ready() &&
+			baseMLO->do_map && !do_subtomo_correction && !sws_ctf_premul &&
+			!h7s10::checking() && tomoRefineOptMode() == 1 &&
+			sws_s10np <= ts10_sws_pre->cy && sws_s10nph <= ts10_sws_pre->cx);
+	if (skip_precalc_sws)
+	{
+		tomoFillLocalMinvsigma2(baseMLO, op, sp, optics_group, sws_s10np);
+	}
+	else
+	{
+		if (ts10_sws_pre != nullptr && (!ts10_sws_pre->hostValid || !ts10_sws_pre->ctfHostValid))
+			tomoS10EnsureHost(op);
+		baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, true, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
+				sp.itrans_min, sp.itrans_max, op.Fimg, op.Fimg_nomask, op.Fctf, op.old_offset, dummy2, dummy2,
+				op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, exp_local_STMulti);
+	}
+#else
 	baseMLO->precalculateShiftedImagesCtfsAndInvSigma2s(false, true, op.part_id, sp.current_oversampling, op.metadata_offset, // inserted SHWS 12112015
 			sp.itrans_min, sp.itrans_max, op.Fimg, op.Fimg_nomask, op.Fctf, op.old_offset, dummy2, dummy2,
 			op.local_Fctf, op.local_sqrtXi2, op.local_Minvsigma2, op.FstMulti, exp_local_STMulti);
-
-    int group_id = baseMLO->mydata.getGroupId(op.part_id);
-    int optics_group = baseMLO->mydata.getOpticsGroup(op.part_id);
-    RFLOAT my_pixel_size = baseMLO->mydata.getImagePixelSize(op.part_id);
-    int my_image_size = baseMLO->mydata.getOpticsImageSize(optics_group);
+#endif
 
     // In doThreadPrecalculateShiftedImagesCtfsAndInvSigma2s() the origin of the op.local_Minvsigma2s was omitted.
     // Set those back here
@@ -6368,11 +7396,132 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 		size_t trans_y_offset = 1*(size_t)translation_num;
 		size_t trans_z_offset = 2*(size_t)translation_num;
 
-		AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		TomoS10Data *ts10_sws = tomoS10Get(op);
+		const int s10np_sws = baseMLO->image_current_size[optics_group];
+		const int s10nph_sws = s10np_sws / 2 + 1;
+		const size_t s10_img_sz_sws = (size_t)s10np_sws * (size_t)s10nph_sws;
+		XFLOAT *ts10_minv_sws = (ts10_sws != nullptr && ts10_sws->ready() && baseMLO->do_map &&
+				s10np_sws <= ts10_sws->cy && s10nph_sws <= ts10_sws->cx)
+			? tomoS10PassMinv(accMLO, op, ptrFactory, s10_img_sz_sws, s10np_sws, optics_group, 1)
+			: NULL;
+		const bool ts10_sws_chk = (ts10_minv_sws != NULL) && (h7s10::checking() || tomoRefineOptMode() == 2);
+		const bool ts10_sws_nohost = (ts10_minv_sws != NULL) && !ts10_sws_chk;
+
+		const size_t tomo_sws_trans_bytes = (size_t)sp.nr_images * (size_t)translation_num * 3ULL * sizeof(XFLOAT);
+		const size_t tomo_sws_euler_bytes = (size_t)sp.nr_images * (size_t)ProjectionData.orientationNumAllClasses * 9ULL * sizeof(XFLOAT);
+		const bool tomo_hoist_sws = (tomoRefineOptMode() == 1 && op.is_tomo && !accMLO->dataIs3D && accMLO->refIs3D &&
+				sp.nr_images > 1 && !do_pps && !use_e1_sws && !do_subtomo_correction &&
+				!(baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry) &&
+				h14::wdiffMode() != 2 && i86tab::mode() != 2 &&
+				ts10_sws_nohost &&
+				tomo_sws_trans_bytes <= (32ULL << 20) &&
+				tomo_sws_euler_bytes <= (32ULL << 20));
+#else
+		const bool tomo_hoist_sws = false;
+#endif
+
+		AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>(
+				tomo_hoist_sws ? ((size_t)sp.nr_images * (size_t)translation_num * 3) : ((size_t)translation_num * 3));
 #ifdef _SYCL_ENABLED
 		trans_xyz.setStreamAccType(devAcc);
 #endif
 		trans_xyz.allAlloc();
+
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		// Hoisted Mode A multi-tilt device buffers (allocated once, reused across tilts via GPU stream events,
+		// eliminating per-tilt host syncs, per-tilt sorted_weights scatters, and per-tilt wdiff2s reductions)
+		AccPtr<XFLOAT> hoisted_Fimgs = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_ctfs = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_Minvsigma2s = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_wdiff2s = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_sorted_weights = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_all_eulers = ptrFactory.make<XFLOAT>();
+		AccPtr<XFLOAT> hoisted_i86tab_buf = ptrFactory.make<XFLOAT>();
+		h14::ShellMap *hoisted_h14sm = NULL;
+		if (tomo_hoist_sws)
+		{
+			std::vector<RFLOAT> base_tx((size_t)translation_num), base_ty((size_t)translation_num), base_tz((size_t)translation_num);
+			int j_b = 0;
+			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+			{
+				baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
+						oversampled_translations_x, oversampled_translations_y, oversampled_translations_z, false);
+				for (long int iover_trans = 0; iover_trans < (long int)oversampled_translations_x.size(); iover_trans++, j_b++)
+				{
+					base_tx[j_b] = oversampled_translations_x[iover_trans] + XX(op.old_offset);
+					base_ty[j_b] = oversampled_translations_y[iover_trans] + YY(op.old_offset);
+					base_tz[j_b] = (accMLO->shiftsIs3D ? oversampled_translations_z[iover_trans] : (RFLOAT)0.) + ZZ(op.old_offset);
+				}
+			}
+			const double inv_full_sws = -2.0 * PI / (double)baseMLO->image_full_size[optics_group];
+			for (unsigned long t_img = 0; t_img < sp.nr_images; t_img++)
+			{
+				const size_t tbase = (size_t)t_img * (size_t)translation_num * 3;
+				for (unsigned long jt = 0; jt < translation_num; jt++)
+				{
+					RFLOAT xs = base_tx[jt], ys = base_ty[jt], zs = base_tz[jt];
+					baseMLO->mydata.getTranslationInTiltSeries(op.part_id, t_img, xs, ys, zs, xs, ys, zs);
+					trans_xyz[tbase + trans_x_offset + jt] = (XFLOAT)(xs * inv_full_sws);
+					trans_xyz[tbase + trans_y_offset + jt] = (XFLOAT)(ys * inv_full_sws);
+					trans_xyz[tbase + trans_z_offset + jt] = (XFLOAT)(zs * inv_full_sws);
+				}
+			}
+			trans_xyz.cpToDevice();
+
+			hoisted_Fimgs.setSize(4 * s10_img_sz_sws);
+			hoisted_Fimgs.deviceAlloc();
+			hoisted_ctfs.setSize(s10_img_sz_sws);
+			hoisted_ctfs.deviceAlloc();
+			hoisted_Minvsigma2s.setSize(s10_img_sz_sws);
+			hoisted_Minvsigma2s.deviceAlloc();
+			HANDLE_ERROR(cudaMemcpyAsync(~hoisted_Minvsigma2s, ts10_minv_sws, s10_img_sz_sws * sizeof(XFLOAT),
+					cudaMemcpyDeviceToDevice, hoisted_Minvsigma2s.getStream()));
+
+			const bool need_scale_hoist = baseMLO->do_scale_correction || do_pps;
+			const size_t wdiff_hoist_sz = need_scale_hoist
+				? ((size_t)(baseMLO->mymodel.nr_classes * s10_img_sz_sws) * 2 + s10_img_sz_sws)
+				: s10_img_sz_sws;
+			hoisted_h14sm = (h14::wdiffMode() != 0)
+				? h14::shellMap(accMLO->h14shells, optics_group, MULTIDIM_ARRAY(baseMLO->Mresol_fine[optics_group]),
+						(size_t)MULTIDIM_SIZE(baseMLO->Mresol_fine[optics_group]), s10_img_sz_sws, ptrFactory)
+				: NULL;
+			hoisted_wdiff2s.setSize(wdiff_hoist_sz);
+			if (hoisted_h14sm != NULL)
+				hoisted_wdiff2s.accAlloc();
+			else
+				hoisted_wdiff2s.allAlloc();
+			hoisted_wdiff2s.accInit(0);
+
+			hoisted_sorted_weights.setSize((size_t)(ProjectionData.orientationNumAllClasses * translation_num));
+			hoisted_sorted_weights.deviceAlloc();
+			if (hoisted_sorted_weights.getSize() > 0)
+				deviceInitValue<XFLOAT>(hoisted_sorted_weights, std::numeric_limits<XFLOAT>::lowest());
+			size_t h_cpos = 0;
+			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
+			{
+				if ((baseMLO->mymodel.pdf_class[iclass] == 0.) || (ProjectionData.class_entries[iclass] == 0))
+					continue;
+				IndexedDataArray thisClassFPW(FinePassWeights, FPCMasks[iclass]);
+				const size_t n_w = thisClassFPW.weights.getSize();
+				if (n_w > 0)
+				{
+					const int scatter_blocks = (int)((n_w + ELEMENTWISE_BLOCK_SIZE - 1) / ELEMENTWISE_BLOCK_SIZE);
+					cuda_kernel_scatter_weights<<<scatter_blocks, ELEMENTWISE_BLOCK_SIZE, 0, cudaStreamPerThread>>>(
+						~thisClassFPW.weights, ~thisClassFPW.rot_idx, ~thisClassFPW.trans_idx,
+						&(~hoisted_sorted_weights)[h_cpos], n_w, translation_num);
+					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+				}
+				h_cpos += (size_t)ProjectionData.orientation_num[iclass] * (size_t)translation_num;
+			}
+
+			if (ProjectionData.orientationNumAllClasses > 0)
+			{
+				hoisted_all_eulers.setSize((size_t)sp.nr_images * (size_t)ProjectionData.orientationNumAllClasses * 9);
+				hoisted_all_eulers.allAlloc();
+			}
+		}
+#endif
 
         for (unsigned long img_id = 0; img_id < sp.nr_images; img_id++)
 		{
@@ -6381,56 +7530,60 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			                     TRANSLATIONS
 			======================================================*/
 
-			int j = 0;
-			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+			const size_t t_slice_base_sws = tomo_hoist_sws ? ((size_t)img_id * (size_t)translation_num * 3) : (size_t)0;
+			if (!tomo_hoist_sws)
 			{
-				//TODO Called multiple time to generate same list, reuse the same list
-				baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
-						oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
-						(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
-
-				for (long int iover_trans = 0; iover_trans < oversampled_translations_x.size(); iover_trans++)
+				int j = 0;
+				for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
 				{
-					RFLOAT xshift(0.), yshift(0.), zshift(0.);
+					//TODO Called multiple time to generate same list, reuse the same list
+					baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
+							oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
+							(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
 
-					xshift = oversampled_translations_x[iover_trans];
-					yshift = oversampled_translations_y[iover_trans];
-					if (accMLO->shiftsIs3D)
-						zshift = oversampled_translations_z[iover_trans];
-
-                    if (op.is_tomo)
-                    {
-                        // op.old_offset was not yet applied for subtomos!
-                        // For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
-                        xshift += XX(op.old_offset);
-                        yshift += YY(op.old_offset);
-                        zshift += ZZ(op.old_offset);
-                    }
-
-					if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
+					for (long int iover_trans = 0; iover_trans < oversampled_translations_x.size(); iover_trans++)
 					{
-						RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
-						RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
-						RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
-						transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
-                                                           (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
+						RFLOAT xshift(0.), yshift(0.), zshift(0.);
+
+						xshift = oversampled_translations_x[iover_trans];
+						yshift = oversampled_translations_y[iover_trans];
+						if (accMLO->shiftsIs3D)
+							zshift = oversampled_translations_z[iover_trans];
+
+	                    if (op.is_tomo)
+	                    {
+	                        // op.old_offset was not yet applied for subtomos!
+	                        // For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
+	                        xshift += XX(op.old_offset);
+	                        yshift += YY(op.old_offset);
+	                        zshift += ZZ(op.old_offset);
+	                    }
+
+						if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
+						{
+							RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+							RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+							RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+							transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
+	                                                           (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
+						}
+
+	                    if (op.is_tomo)
+	                    {
+	                        baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
+	                                                                   xshift, yshift, zshift,
+	                                                                   xshift, yshift, zshift);
+	                    }
+
+	                    trans_xyz[trans_x_offset+j] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
+						trans_xyz[trans_y_offset+j] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
+						trans_xyz[trans_z_offset+j] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
+						j ++;
 					}
-
-                    if (op.is_tomo)
-                    {
-                        baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
-                                                                   xshift, yshift, zshift,
-                                                                   xshift, yshift, zshift);
-                    }
-
-                    trans_xyz[trans_x_offset+j] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
-					trans_xyz[trans_y_offset+j] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
-					trans_xyz[trans_z_offset+j] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
-					j ++;
 				}
-			}
 
-			trans_xyz.cpToDevice();
+				trans_xyz.cpToDevice();
+			}
 
 
 			/*======================================================
@@ -6442,14 +7595,23 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			CTIC(accMLO->timer,"translation_3");
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-			h7s10::ParticleData *s10pd = h7s10::get(op.s10);
+			h7s10::ParticleData *s10pd = (!op.is_tomo) ? h7s10::get(op.s10) : NULL;
 			const int s10np = baseMLO->image_current_size[optics_group], s10nph = s10np / 2 + 1;
-			XFLOAT *s10minv = (s10pd != NULL && s10pd->ready() && img_id == 0 && baseMLO->do_map &&
-					s10np <= s10pd->cy && s10nph <= s10pd->cx) ?
-					h7s10Minv(accMLO, op, optics_group, (size_t) s10np * s10nph, 1, ptrFactory) : NULL;
-			const bool s10host = (s10minv == NULL) || h7s10::checking();
+			XFLOAT *s10minv = NULL;
+			const bool use_ts10_sws = (ts10_minv_sws != NULL);
+			if (use_ts10_sws)
+				s10minv = ts10_minv_sws;
+			else if (s10pd != NULL && s10pd->ready() && img_id == 0 && baseMLO->do_map &&
+					s10np <= s10pd->cy && s10nph <= s10pd->cx)
+				s10minv = h7s10Minv(accMLO, op, optics_group, (size_t) s10np * s10nph, 1, ptrFactory);
+			const bool s10host = (s10minv == NULL) || h7s10::checking() || (use_ts10_sws && ts10_sws_chk);
 			if (s10host)
-				h7s10EnsureHost(op);
+			{
+				if (op.is_tomo)
+					tomoS10EnsureHost(op);
+				else
+					h7s10EnsureHost(op);
+			}
 #else
 			const bool s10host = true;
 #endif
@@ -6471,12 +7633,20 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			size_t re_nomask_offset = 2*(size_t)image_size;
 			size_t im_nomask_offset = 3*(size_t)image_size;
 
-			AccPtr<XFLOAT> Fimgs = ptrFactory.make<XFLOAT>(4*(size_t)image_size);
+			AccPtr<XFLOAT> local_Fimgs = ptrFactory.make<XFLOAT>(tomo_hoist_sws ? (size_t)0 : (4*(size_t)image_size));
 #ifdef _SYCL_ENABLED
-			Fimgs.setStreamAccType(devAcc);
+			local_Fimgs.setStreamAccType(devAcc);
 #endif
-			if (s10host) Fimgs.allAlloc();
-			else Fimgs.deviceAlloc();
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			AccPtr<XFLOAT> &Fimgs = tomo_hoist_sws ? hoisted_Fimgs : local_Fimgs;
+#else
+			AccPtr<XFLOAT> &Fimgs = local_Fimgs;
+#endif
+			if (!tomo_hoist_sws)
+			{
+				if (s10host) Fimgs.allAlloc();
+				else Fimgs.deviceAlloc();
+			}
 
 			for (unsigned long i = 0; s10host && i < image_size; i ++)
 			{
@@ -6520,12 +7690,20 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				}
 			}
 
-			AccPtr<XFLOAT> ctfs = ptrFactory.make<XFLOAT>((size_t)image_size);
+			AccPtr<XFLOAT> local_ctfs = ptrFactory.make<XFLOAT>(tomo_hoist_sws ? (size_t)0 : (size_t)image_size);
 #ifdef _SYCL_ENABLED
-			ctfs.setStreamAccType(devAcc);
+			local_ctfs.setStreamAccType(devAcc);
 #endif
-			if (s10host) ctfs.allAlloc();
-			else ctfs.deviceAlloc();
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			AccPtr<XFLOAT> &ctfs = tomo_hoist_sws ? hoisted_ctfs : local_ctfs;
+#else
+			AccPtr<XFLOAT> &ctfs = local_ctfs;
+#endif
+			if (!tomo_hoist_sws)
+			{
+				if (s10host) ctfs.allAlloc();
+				else ctfs.deviceAlloc();
+			}
 
 			if (baseMLO->do_ctf_correction)
 			{
@@ -6547,12 +7725,20 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			                       MINVSIGMA
 			======================================================*/
 
-			AccPtr<XFLOAT> Minvsigma2s = ptrFactory.make<XFLOAT>((size_t)image_size);
+			AccPtr<XFLOAT> local_Minvsigma2s = ptrFactory.make<XFLOAT>(tomo_hoist_sws ? (size_t)0 : (size_t)image_size);
 #ifdef _SYCL_ENABLED
-			Minvsigma2s.setStreamAccType(devAcc);
+			local_Minvsigma2s.setStreamAccType(devAcc);
 #endif
-			if (s10host) Minvsigma2s.allAlloc();
-			else Minvsigma2s.deviceAlloc();
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			AccPtr<XFLOAT> &Minvsigma2s = tomo_hoist_sws ? hoisted_Minvsigma2s : local_Minvsigma2s;
+#else
+			AccPtr<XFLOAT> &Minvsigma2s = local_Minvsigma2s;
+#endif
+			if (!tomo_hoist_sws)
+			{
+				if (s10host) Minvsigma2s.allAlloc();
+				else Minvsigma2s.deviceAlloc();
+			}
 
 			if (baseMLO->do_map)
 				for (unsigned long i = 0; s10host && i < image_size; i++)
@@ -6564,18 +7750,41 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 			if (s10minv != NULL)
 			{
-				const bool identity = (s10np == s10pd->cy && s10nph == s10pd->cx);
-				h7s10::cuda_kernel_s10_sws<<<(int) ((image_size + 255) / 256), 256, 0, Fimgs.getStream()>>>(
-						(const float2 *) ~(*s10pd->fimg), (const float2 *) ~(*s10pd->fimgNomask), ~(*s10pd->fctf),
-						~Fimgs, ~ctfs, s10np, s10nph, s10pd->cy, s10pd->cx, identity ? 1 : 0,
-						baseMLO->do_ctf_correction ? 1 : 0, part_scale);
-				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-				HANDLE_ERROR(cudaMemcpyAsync(~Minvsigma2s, s10minv, image_size * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, Minvsigma2s.getStream()));
-				if (h7s10::checking())
+				if (use_ts10_sws)
 				{
-					h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "sws Fimgs", (long) op.part_id);
-					h7s10::checkEqual(~ctfs, ctfs.getHostPtr(), image_size, ctfs.getStream(), "sws ctfs", (long) op.part_id);
-					h7s10::checkEqual(~Minvsigma2s, Minvsigma2s.getHostPtr(), image_size, Minvsigma2s.getStream(), "sws Minvsigma2s", (long) op.part_id);
+					const bool identity = (s10np == ts10_sws->cy && s10nph == ts10_sws->cx);
+					const size_t t_off = (size_t)img_id * ts10_sws->nF;
+					h7s10::cuda_kernel_s10_sws<<<(int) ((image_size + 255) / 256), 256, 0, Fimgs.getStream()>>>(
+							((const float2 *) ~(*ts10_sws->fimg)) + t_off,
+							((const float2 *) ~(*ts10_sws->fimgNomask)) + t_off,
+							(~(*ts10_sws->fctf)) + t_off,
+							~Fimgs, ~ctfs, s10np, s10nph, ts10_sws->cy, ts10_sws->cx, identity ? 1 : 0,
+							baseMLO->do_ctf_correction ? 1 : 0, part_scale);
+					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+					if (!tomo_hoist_sws)
+						HANDLE_ERROR(cudaMemcpyAsync(~Minvsigma2s, s10minv, image_size * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, Minvsigma2s.getStream()));
+					if (ts10_sws_chk)
+					{
+						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "tomo sws Fimgs", (long) op.part_id);
+						h7s10::checkEqual(~ctfs, ctfs.getHostPtr(), image_size, ctfs.getStream(), "tomo sws ctfs", (long) op.part_id);
+						h7s10::checkEqual(~Minvsigma2s, Minvsigma2s.getHostPtr(), image_size, Minvsigma2s.getStream(), "tomo sws Minvsigma2s", (long) op.part_id);
+					}
+				}
+				else
+				{
+					const bool identity = (s10np == s10pd->cy && s10nph == s10pd->cx);
+					h7s10::cuda_kernel_s10_sws<<<(int) ((image_size + 255) / 256), 256, 0, Fimgs.getStream()>>>(
+							(const float2 *) ~(*s10pd->fimg), (const float2 *) ~(*s10pd->fimgNomask), ~(*s10pd->fctf),
+							~Fimgs, ~ctfs, s10np, s10nph, s10pd->cy, s10pd->cx, identity ? 1 : 0,
+							baseMLO->do_ctf_correction ? 1 : 0, part_scale);
+					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+					HANDLE_ERROR(cudaMemcpyAsync(~Minvsigma2s, s10minv, image_size * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, Minvsigma2s.getStream()));
+					if (h7s10::checking())
+					{
+						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "sws Fimgs", (long) op.part_id);
+						h7s10::checkEqual(~ctfs, ctfs.getHostPtr(), image_size, ctfs.getStream(), "sws ctfs", (long) op.part_id);
+						h7s10::checkEqual(~Minvsigma2s, Minvsigma2s.getHostPtr(), image_size, Minvsigma2s.getStream(), "sws Minvsigma2s", (long) op.part_id);
+					}
 				}
 			}
 			else
@@ -6602,37 +7811,55 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			size_t XA_offset  = need_scale_buf ? (size_t)(baseMLO->mymodel.nr_classes*image_size) : 0;
 			size_t sum_offset = need_scale_buf ? (size_t)(baseMLO->mymodel.nr_classes*image_size)*2 : 0;
 
-			AccPtr<XFLOAT> wdiff2s    = ptrFactory.make<XFLOAT>(wdiff2s_buf);
+			AccPtr<XFLOAT> local_wdiff2s = ptrFactory.make<XFLOAT>(tomo_hoist_sws ? (size_t)0 : wdiff2s_buf);
 #ifdef _SYCL_ENABLED
-			wdiff2s.setStreamAccType(devAcc);
+			local_wdiff2s.setStreamAccType(devAcc);
 #endif
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			AccPtr<XFLOAT> &wdiff2s = tomo_hoist_sws ? hoisted_wdiff2s : local_wdiff2s;
 			// H14-S2 (adapted from genisvalentin/relion): per-shell sums on device instead of downloading wdiff2s.
 			// Disabled when do_pps is active (per-pixel inv_s2 weighting in host loop).
-			h14::ShellMap *h14sm = use_e1_sws ? e1_h14sm :
+			h14::ShellMap *h14sm = tomo_hoist_sws ? hoisted_h14sm :
+					(use_e1_sws ? e1_h14sm :
 					((!do_pps && h14::wdiffMode() != 0) ?
 					h14::shellMap(accMLO->h14shells, optics_group, MULTIDIM_ARRAY(baseMLO->Mresol_fine[optics_group]),
-							(size_t) MULTIDIM_SIZE(baseMLO->Mresol_fine[optics_group]), image_size, ptrFactory) : NULL);
-			if (h14sm != NULL && h14::wdiffMode() != 2)
-				wdiff2s.accAlloc();
-			else
-#endif
+							(size_t) MULTIDIM_SIZE(baseMLO->Mresol_fine[optics_group]), image_size, ptrFactory) : NULL));
+			if (!tomo_hoist_sws)
+			{
+				if (h14sm != NULL && h14::wdiffMode() != 2)
+					wdiff2s.accAlloc();
+				else
+					wdiff2s.allAlloc();
+				wdiff2s.accInit(0);
+			}
+#else
+			AccPtr<XFLOAT> &wdiff2s = local_wdiff2s;
 			wdiff2s.allAlloc();
 			wdiff2s.accInit(0);
+#endif
 
 			unsigned long AAXA_pos=0;
 
 			CUSTOM_ALLOCATOR_REGION_NAME("BP_data");
 
 			// Loop from iclass_min to iclass_max to deal with seed generation in first iteration
-			AccPtr<XFLOAT> sorted_weights = ptrFactory.make<XFLOAT>((size_t)(ProjectionData.orientationNumAllClasses * translation_num));
+			AccPtr<XFLOAT> local_sorted_weights = ptrFactory.make<XFLOAT>(
+					tomo_hoist_sws ? (size_t)0 : (size_t)(ProjectionData.orientationNumAllClasses * translation_num));
 #ifdef _SYCL_ENABLED
-			sorted_weights.setStreamAccType(devAcc);
+			local_sorted_weights.setStreamAccType(devAcc);
+#endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			AccPtr<XFLOAT> &sorted_weights = tomo_hoist_sws ? hoisted_sorted_weights : local_sorted_weights;
+#else
+			AccPtr<XFLOAT> &sorted_weights = local_sorted_weights;
 #endif
 #ifdef _CUDA_ENABLED
-			sorted_weights.deviceAlloc();
-			if (sorted_weights.getSize() > 0)
-				deviceInitValue<XFLOAT>(sorted_weights, std::numeric_limits<XFLOAT>::lowest());
+			if (!tomo_hoist_sws)
+			{
+				sorted_weights.deviceAlloc();
+				if (sorted_weights.getSize() > 0)
+					deviceInitValue<XFLOAT>(sorted_weights, std::numeric_limits<XFLOAT>::lowest());
+			}
 #else
 			sorted_weights.allAlloc();
 #endif
@@ -6674,6 +7901,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			}
 
 			unsigned long classPos = 0;
+			size_t hoisted_euler_ori_pos = 0;
 #ifdef _CUDA_ENABLED
 			const unsigned n_cstreams = (unsigned)accMLO->classStreams.size();
 #endif
@@ -6719,6 +7947,25 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					eulers[iclass].setDevicePtr((XFLOAT*)(savedAllEulers->getDevicePtr() + e_off));
 					eulers[iclass].setHostPtr((XFLOAT*)(savedAllEulers->getHostPtr() + e_off));
 				}
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+				else if (tomo_hoist_sws)
+				{
+					const size_t e_off = ((size_t)img_id * (size_t)ProjectionData.orientationNumAllClasses + hoisted_euler_ori_pos) * 9;
+					eulers[iclass].setDevicePtr(&(~hoisted_all_eulers)[e_off]);
+					eulers[iclass].setHostPtr(&hoisted_all_eulers[e_off]);
+					CTIC(accMLO->timer,"generateEulerMatricesProjector");
+					generateEulerMatrices(
+							ProjectionData,
+							class_start,
+							class_start + orientation_num,
+							&hoisted_all_eulers[e_off],
+							true,
+							MBL_sws,
+							MBR_sws);
+					CTOC(accMLO->timer,"generateEulerMatricesProjector");
+					hoisted_euler_ori_pos += orientation_num;
+				}
+#endif
 				else
 				{
 					eulers[iclass].hostAlloc();
@@ -6742,18 +7989,21 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 
 				CTIC(accMLO->timer,"pre_wavg_map");
 #ifdef _CUDA_ENABLED
-				const size_t n_w = thisClassFinePassWeights.weights.getSize();
-				if (n_w > 0)
+				if (!tomo_hoist_sws)
 				{
-					const int scatter_blocks = (int)((n_w + ELEMENTWISE_BLOCK_SIZE - 1) / ELEMENTWISE_BLOCK_SIZE);
-					cuda_kernel_scatter_weights<<<scatter_blocks, ELEMENTWISE_BLOCK_SIZE, 0, cudaStreamPerThread>>>(
-						~thisClassFinePassWeights.weights,
-						~thisClassFinePassWeights.rot_idx,
-						~thisClassFinePassWeights.trans_idx,
-						&(~sorted_weights)[classPos],
-						n_w,
-						translation_num);
-					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+					const size_t n_w = thisClassFinePassWeights.weights.getSize();
+					if (n_w > 0)
+					{
+						const int scatter_blocks = (int)((n_w + ELEMENTWISE_BLOCK_SIZE - 1) / ELEMENTWISE_BLOCK_SIZE);
+						cuda_kernel_scatter_weights<<<scatter_blocks, ELEMENTWISE_BLOCK_SIZE, 0, cudaStreamPerThread>>>(
+							~thisClassFinePassWeights.weights,
+							~thisClassFinePassWeights.rot_idx,
+							~thisClassFinePassWeights.trans_idx,
+							&(~sorted_weights)[classPos],
+							n_w,
+							translation_num);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+					}
 				}
 #else
 				for (long unsigned i = 0; i < orientation_num*translation_num; i++)
@@ -6766,6 +8016,18 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				classPos+=orientation_num*translation_num;
 				CTOC(accMLO->timer,"pre_wavg_map");
 			}
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			if (tomo_hoist_sws && hoisted_euler_ori_pos > 0)
+			{
+				const size_t slice_base = (size_t)img_id * (size_t)ProjectionData.orientationNumAllClasses * 9;
+				HANDLE_ERROR(cudaMemcpyAsync(
+						&(~hoisted_all_eulers)[slice_base],
+						&hoisted_all_eulers[slice_base],
+						hoisted_euler_ori_pos * 9 * sizeof(XFLOAT),
+						cudaMemcpyHostToDevice,
+						cudaStreamPerThread));
+			}
+#endif
 #ifndef _CUDA_ENABLED
 			sorted_weights.cpToDevice();
 #endif
@@ -6816,7 +8078,8 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			// I86 translated-image tables for wavg_tiled_grp and BP8 (allocated via Neon dynamic
 			// pool on cudaStreamPerThread; uses op.nr_significant_fine_samples with zero host scan).
 			// Skip i86tab allocation when D9 handles wide translations in mode 1.
-			AccPtr<XFLOAT> i86tab_buf = ptrFactory.make<XFLOAT>();
+			AccPtr<XFLOAT> local_i86tab_buf = ptrFactory.make<XFLOAT>();
+			AccPtr<XFLOAT> &i86tab_buf = tomo_hoist_sws ? hoisted_i86tab_buf : local_i86tab_buf;
 			unsigned long long *i86chk = nullptr;
 			i86tab::CtxGuard i86_guard;
 			const bool i86_2d_ok = (!accMLO->refIs3D && !accMLO->dataIs3D && (fine2d::enabled() || bp8_2d::enabled()));
@@ -6840,19 +8103,24 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					AccProjectorKernel pk0 = AccProjectorKernel::makeKernel(accMLO->bundle->projectors[iproj0],
 							op.local_Minvsigma2.xdim, op.local_Minvsigma2.ydim, op.local_Minvsigma2.zdim,
 							op.local_Minvsigma2.xdim - 1);
-					i86tab_buf.setSize(i86_tab_floats_eff);
-					i86tab_buf.deviceAlloc();
+					if (~i86tab_buf == nullptr || i86tab_buf.getSize() < i86_tab_floats_eff)
+					{
+						i86tab_buf.setSize(i86_tab_floats_eff);
+						i86tab_buf.deviceAlloc();
+					}
 					float2 *tab_w = (float2 *)~i86tab_buf;
 					float2 *tab_b = tab_w + (size_t)translation_num * image_size;
 					const dim3 tg((unsigned)((image_size + 127) / 128), (unsigned)translation_num);
 					i86tab::cuda_kernel_i86_shift_table<1><<<tg, 128, 0, cudaStreamPerThread>>>(
 							&(~Fimgs)[re_offset], &(~Fimgs)[im_offset],
-							&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset], tab_w, (unsigned)image_size,
+							&(~trans_xyz)[t_slice_base_sws + trans_x_offset], &(~trans_xyz)[t_slice_base_sws + trans_y_offset],
+							tab_w, (unsigned)image_size,
 							(unsigned)pk0.imgX, (unsigned)pk0.imgY, pk0.maxR);
 					if (i86_bp_tab_eff)
 						i86tab::cuda_kernel_i86_shift_table<0><<<tg, 128, 0, cudaStreamPerThread>>>(
 								&(~Fimgs)[re_nomask_offset], &(~Fimgs)[im_nomask_offset],
-								&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset], tab_b, (unsigned)image_size,
+								&(~trans_xyz)[t_slice_base_sws + trans_x_offset], &(~trans_xyz)[t_slice_base_sws + trans_y_offset],
+								tab_b, (unsigned)image_size,
 								(unsigned)op.local_Minvsigma2.xdim, (unsigned)op.local_Minvsigma2.ydim, 0);
 					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 					i86tab::Ctx &tc = i86tab::ctx();
@@ -6861,7 +8129,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					tc.bp_col = i86_2d_ok ? false : i86_bp_col;
 					tc.src_wavg = &(~Fimgs)[re_offset];
 					tc.src_bp = &(~Fimgs)[re_nomask_offset];
-					tc.trans_x = &(~trans_xyz)[trans_x_offset];
+					tc.trans_x = &(~trans_xyz)[t_slice_base_sws + trans_x_offset];
 					tc.wavg_imgX = pk0.imgX;
 					tc.wavg_imgY = pk0.imgY;
 					tc.wavg_maxR = pk0.maxR;
@@ -6891,7 +8159,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			devAcc->waitAll();
 		#endif
 
-			// I93-P1: active pixels for wavg (Mresol_fine > -1)
+			// I93-P1 / I93-P1-3D: active pixels/voxels for wavg (Mresol_fine > -1)
 			const unsigned *wavg_act = nullptr;
 			unsigned wavg_act_n = 0;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
@@ -6903,6 +8171,23 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				{
 					wavg_act = al->d;
 					wavg_act_n = (unsigned) al->n;
+				}
+			}
+#endif
+#ifdef _CUDA_ENABLED
+			if (accMLO->dataIs3D && tomoRefineOptMode() > 0 &&
+				(size_t)baseMLO->Mresol_fine[optics_group].nzyxdim == (size_t)image_size)
+			{
+				const tomo3dact::List *al3 = tomo3dact::mresolList(
+						baseMLO->Mresol_fine[optics_group].data,
+						(size_t)image_size,
+						(int)baseMLO->Mresol_fine[optics_group].xdim,
+						(int)baseMLO->Mresol_fine[optics_group].ydim,
+						(int)baseMLO->Mresol_fine[optics_group].zdim);
+				if (al3 != nullptr && al3->n > 0)
+				{
+					wavg_act = al3->d;
+					wavg_act_n = (unsigned)al3->n;
 				}
 			}
 #endif
@@ -7022,9 +8307,9 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 						~eulers[iclass],
 						&(~Fimgs)[re_offset], //~Fimgs_real,
 						&(~Fimgs)[im_offset], //~Fimgs_imag,
-						&(~trans_xyz)[trans_x_offset], //~trans_x,
-						&(~trans_xyz)[trans_y_offset], //~trans_y,
-						&(~trans_xyz)[trans_z_offset], //~trans_z,
+						&(~trans_xyz)[t_slice_base_sws + trans_x_offset], //~trans_x,
+						&(~trans_xyz)[t_slice_base_sws + trans_y_offset], //~trans_y,
+						&(~trans_xyz)[t_slice_base_sws + trans_z_offset], //~trans_z,
 						&(~sorted_weights)[classPos],
 						~ctfs,
 						&(~wdiff2s)[sum_offset],
@@ -7302,6 +8587,19 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 #endif
 
 			classPos = 0;
+#ifdef _CUDA_ENABLED
+			const tomo3dact::List *bp_act3d = nullptr;
+			if (accMLO->dataIs3D && tomoRefineOptMode() > 0 && baseMLO->do_map &&
+				(size_t)op.local_Minvsigma2.nzyxdim == (size_t)image_size)
+			{
+				bp_act3d = tomo3dact::bpMinvList(
+						op.local_Minvsigma2.data,
+						(size_t)image_size,
+						(int)op.local_Minvsigma2.xdim,
+						(int)op.local_Minvsigma2.ydim,
+						(int)op.local_Minvsigma2.zdim);
+			}
+#endif
 			for (unsigned long iclass = sp.iclass_min; !ran_bp8_2d_multi && iclass <= sp.iclass_max; iclass++)
 			{
 
@@ -7343,6 +8641,25 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(accMLO->classStreams[sidx], accMLO->mainEvent, 0));
 					touched_mask |= (uint16_t)(1u << sidx);
 				}
+				const tomo3dact::List *bp_act_cls = bp_act3d;
+				if (bp_act_cls == nullptr && accMLO->dataIs3D && tomoRefineOptMode() > 0 && !baseMLO->do_map &&
+					!baseMLO->mydata.obsModel.hasMagMatrices &&
+					baseMLO->mydata.obsModel.getBoxSize(optics_group) == baseMLO->mymodel.ori_size &&
+					ABS(baseMLO->mydata.obsModel.getPixelSize(optics_group) - baseMLO->mymodel.pixel_size) < 1e-6)
+				{
+					bp_act_cls = tomo3dact::bpSphereList(
+							(size_t)image_size,
+							(int)op.local_Minvsigma2.xdim,
+							(int)op.local_Minvsigma2.ydim,
+							(int)op.local_Minvsigma2.zdim,
+							accMLO->bundle->backprojectors[iproj + iproj_offset].maxR2 + 1);
+				}
+				tomo3dact::BpActGuard bp_act_guard(
+						bp_act_cls ? bp_act_cls->d : nullptr,
+						bp_act_cls ? (unsigned)bp_act_cls->n : 0u,
+						(int)op.local_Minvsigma2.xdim,
+						(int)op.local_Minvsigma2.ydim,
+						(int)op.local_Minvsigma2.zdim);
 #else
 				const unsigned sidx = (unsigned)iclass;
 #endif
@@ -7351,9 +8668,9 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					projKernel,
 					&(~Fimgs)[re_nomask_offset], //~Fimgs_nomask_real,
 					&(~Fimgs)[im_nomask_offset], //~Fimgs_nomask_imag,
-					&(~trans_xyz)[trans_x_offset], //~trans_x,
-					&(~trans_xyz)[trans_y_offset], //~trans_y,
-					&(~trans_xyz)[trans_z_offset], //~trans_z,
+					&(~trans_xyz)[t_slice_base_sws + trans_x_offset], //~trans_x,
+					&(~trans_xyz)[t_slice_base_sws + trans_y_offset], //~trans_y,
+					&(~trans_xyz)[t_slice_base_sws + trans_z_offset], //~trans_z,
 					&(~sorted_weights)[classPos],
 					~Minvsigma2s,
 					~ctfs,
@@ -7404,6 +8721,10 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(cudaStreamPerThread, accMLO->classEvents[s], 0));
 				}
 			}
+#ifndef ACC_DOUBLE_PRECISION
+			if (tomo_hoist_sws && img_id + 1 < sp.nr_images)
+				continue;
+#endif
 
 #ifndef ACC_DOUBLE_PRECISION
 			// H14-S2: per-shell sums on device (when !need_scale_buf, h14_nact == 0 reduces ONLY sum_offset)
@@ -8033,7 +9354,8 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 				const bool d10_self_chk_1p = (d10cand::mode() == 2) ||
 				                             (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking()) ||
-				                             (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2);
+				                             (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2) ||
+				                             ((op.is_tomo || myInstance->dataIs3D) && tomoRefineOptMode() == 2);
 				if (try_d10 && d10_res.ok && !d10_self_chk_1p)
 				{
 					op.sum_weight = (RFLOAT)d10_res.sum_weight;

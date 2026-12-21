@@ -5902,11 +5902,50 @@ void MlOptimiser::expectation()
     };
     static VdamLookaheadState vdam_la;
 
-    const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
-    const bool use_async_pool = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !mydata.is_tomo
+    const bool tomo_io_opt = (relion_cache::tomoIoOptMode() > 0);
+    size_t max_box_sz = (size_t)std::max(1, mymodel.ori_size);
+    for (size_t og = 0; og < image_full_size.size(); og++)
+        max_box_sz = std::max(max_box_sz, (size_t)std::max(1, image_full_size[og]));
+    const size_t single_slice_bytes = max_box_sz * max_box_sz * sizeof(RFLOAT);
+    bool pool_ram_ok = false;
+    if (mydata.is_tomo)
+    {
+        if (tomo_io_opt)
+        {
+            double avg_nr_images = 1.0;
+            const long int n_total_p = mydata.numberOfParticles();
+            if (n_total_p > 0)
+            {
+                const long int n_sample = std::min<long int>(n_total_p, 1024L);
+                const long int step = std::max<long int>(1L, n_total_p / n_sample);
+                uint64_t sum_imgs = 0;
+                uint64_t cnt_imgs = 0;
+                for (long int p = 0; p < n_total_p && cnt_imgs < (uint64_t)n_sample; p += step)
+                {
+                    sum_imgs += static_cast<uint64_t>(std::max<long int>(1L, mydata.numberOfImagesInParticle(p)));
+                    cnt_imgs++;
+                }
+                if (cnt_imgs > 0)
+                    avg_nr_images = static_cast<double>(sum_imgs) / static_cast<double>(cnt_imgs);
+            }
+            const double est_double_buf_d = 2.0 * static_cast<double>(nr_pool) * avg_nr_images * static_cast<double>(single_slice_bytes);
+            const uint64_t avail_ram = PoolPrefetch::queryAvailableRamBytes();
+            const uint64_t safe_cap = (avail_ram > 0)
+                ? std::min<uint64_t>(4ULL << 30, avail_ram / 4ULL)
+                : (1ULL << 30);
+            pool_ram_ok = (est_double_buf_d > 0.0 && est_double_buf_d <= static_cast<double>(safe_cap));
+        }
+    }
+    else
+    {
+        const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
+        pool_ram_ok = (est_pool_bytes <= (1ULL << 30));
+    }
+    const bool use_async_pool = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3
+        && (!mydata.is_tomo || tomo_io_opt)
         && std::getenv("RELION_NO_POOL_PREFETCH") == NULL
         && ((vdam_prefetch_mode > 0 && do_grad) || my_nr_particles > (long int)nr_pool)
-        && est_pool_bytes <= (1ULL << 30));
+        && pool_ram_ok);
 
     // Drain any stale cross-iteration look-ahead if owner switched or async pool became ineligible
     if (vdam_la.armed && vdam_la.owner == this && (!use_async_pool || vdam_la.target_iter != iter))
@@ -6142,6 +6181,10 @@ void MlOptimiser::expectation()
         progress_bar(my_nr_particles);
     i85FinishNoiseGrids(0);
 
+    // Release multi-tilt stack pool RAM before M-step when STA async pool is active
+    if (mydata.is_tomo && tomo_io_opt)
+        exp_imgs.clear();
+
     // Deterministic cross-iteration VDAM look-ahead prefetch: submit iter+1's first pool before
     // GPU backproject sync + symmetriseReconstructions + maximization so disk I/O overlaps with M-step.
     if (vdam_prefetch_mode > 0 && use_async_pool && do_grad && !do_split_random_halves &&
@@ -6195,6 +6238,8 @@ void MlOptimiser::expectation()
             }
         }
     }
+    if (mydata.is_tomo && tomo_io_opt && !(vdam_la.armed && vdam_la.owner == this))
+        persistent_async_loader.clearRecycle();
 
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
     if (do_gpu)

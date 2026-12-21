@@ -652,6 +652,17 @@ MetaRecord readMetaFile(const std::string &meta_path)
 	return rec;
 }
 
+bool shouldFsyncCacheBlobs()
+{
+	if (tomoIoOptMode() == 0)
+		return true;
+	static const bool force_fsync = []() -> bool {
+		const char *env = std::getenv("RELION_LOCAL_CACHE_FSYNC");
+		return (env != nullptr && env[0] != '\0' && std::atoi(env) != 0);
+	}();
+	return force_fsync;
+}
+
 bool writeMetaAtomic(const std::string &meta_path, const std::string &tmp_meta_path,
                      const std::string &canonical_path, const struct stat &src_st)
 {
@@ -668,7 +679,7 @@ bool writeMetaAtomic(const std::string &meta_path, const std::string &tmp_meta_p
 		return false;
 	(void)::fchmod(fd, 0664);
 	bool ok = writeAll(fd, data.data(), data.size());
-	if (ok && ::fdatasync(fd) != 0)
+	if (ok && shouldFsyncCacheBlobs() && ::fdatasync(fd) != 0)
 		ok = false;
 	if (::close(fd) != 0)
 		ok = false;
@@ -963,7 +974,7 @@ bool copyFileSequential(const std::string &src_path, const std::string &dst_tmp_
 	}
 
 	::close(sfd);
-	if (ok && ::fdatasync(dfd) != 0)
+	if (ok && shouldFsyncCacheBlobs() && ::fdatasync(dfd) != 0)
 		ok = false;
 	if (::close(dfd) != 0)
 		ok = false;

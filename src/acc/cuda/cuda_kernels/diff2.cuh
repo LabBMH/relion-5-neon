@@ -42,7 +42,9 @@ __global__ void cuda_kernel_diff2_coarse(
 		XFLOAT *g_corr,
 		XFLOAT *g_diff2s,
 		int translation_num,
-		int image_size
+		int image_size,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		int active_num = 0
 		)
 {
 	const int tid = threadIdx.x;
@@ -92,16 +94,18 @@ __global__ void cuda_kernel_diff2_coarse(
 
 	const int p_local = tid / prefetch_fraction;
 	const int p_lane  = tid % prefetch_fraction;
+	const int n_pix = (DATA3D && g_active_idx != nullptr) ? active_num : image_size;
 
-	// Step through data up to image_size (skip trailing empty sub-passes)
-	for (int init_pixel = 0; init_pixel < image_size; init_pixel += PREFETCH_PIXELS)
+	// Step through data up to n_pix (skip trailing empty sub-passes)
+	for (int init_pixel = 0; init_pixel < n_pix; init_pixel += PREFETCH_PIXELS)
 	{
 		__syncthreads();
 
 		// Prefetch block-fraction-wise reference projections and cache (x, y[, z]) once
-		const int pix = init_pixel + p_local;
-		if (pix < image_size)
+		const int slot = init_pixel + p_local;
+		if (slot < n_pix)
 		{
+			const int pix = (DATA3D && g_active_idx != nullptr) ? (int)__ldg(&g_active_idx[slot]) : slot;
 			int x, y, z = 0;
 			if (DATA3D)
 			{
@@ -169,11 +173,12 @@ __global__ void cuda_kernel_diff2_coarse(
 
 		// Prefetch block-wise particle data
 		const int block_offset = init_pixel % block_sz;
-		if (block_offset == 0 && init_pixel + tid < image_size)
+		if (block_offset == 0 && init_pixel + tid < n_pix)
 		{
-			s_real[tid] = g_real[init_pixel + tid];
-			s_imag[tid] = g_imag[init_pixel + tid];
-			s_corr[tid] = g_corr[init_pixel + tid] * (XFLOAT)0.5;
+			const int pix_d = (DATA3D && g_active_idx != nullptr) ? (int)__ldg(&g_active_idx[init_pixel + tid]) : (init_pixel + tid);
+			s_real[tid] = g_real[pix_d];
+			s_imag[tid] = g_imag[pix_d];
+			s_corr[tid] = g_corr[pix_d] * (XFLOAT)0.5;
 		}
 
 		__syncthreads();
@@ -182,7 +187,7 @@ __global__ void cuda_kernel_diff2_coarse(
 		{
 			for (int i = group_id; i < PREFETCH_PIXELS; i += num_groups)
 			{
-				if ((init_pixel + i) >= image_size) break;
+				if ((init_pixel + i) >= n_pix) break;
 
 				const int x = (int)s_x[i];
 				const int y = (int)s_y[i];
@@ -278,7 +283,9 @@ __global__ void cuda_kernel_diff2_fine(
 		unsigned long *d_rot_idx,
 		unsigned long *d_trans_idx,
 		unsigned long *d_job_idx,
-		unsigned long *d_job_num
+		unsigned long *d_job_num,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		int active_num = 0
 		)
 {
 	const int bid = blockIdx.x;
@@ -328,13 +335,15 @@ __global__ void cuda_kernel_diff2_fine(
 		step_y = block_sz / imgX;
 	}
 
-	const unsigned pass_num = (unsigned)ceilfracf(image_size, block_sz);
+	const unsigned n_pix = (DATA3D && g_active_idx != nullptr) ? (unsigned)active_num : image_size;
+	const unsigned pass_num = (unsigned)ceilfracf(n_pix, block_sz);
 	for (unsigned pass = 0; pass < pass_num; pass++)
 	{
-		const unsigned pixel = (pass * block_sz) + tid;
+		const unsigned slot = (pass * block_sz) + tid;
 
-		if (pixel < image_size)
+		if (slot < n_pix)
 		{
+			const unsigned pixel = (DATA3D && g_active_idx != nullptr) ? __ldg(&g_active_idx[slot]) : slot;
 			int x, y, z = 0;
 			if (DATA3D)
 			{
@@ -1795,7 +1804,7 @@ inline unsigned buildCompactShiftMap(
 	std::vector<uint16_t> &h_shift_ids,
 	std::vector<uint16_t> &h_orig_to_compact)
 {
-	if (translation_num >= 0xFFFFu)
+	if (translation_num >= 0xFFFEu)
 	{
 		h_shift_ids.clear();
 		h_orig_to_compact.clear();
@@ -2584,6 +2593,8 @@ inline bool launchDiff2FineV2(
 	}
 
 	// Step 1: Merge consecutive jobs sharing the same rot_idx & contiguous output range.
+	// If h_orig_to_compact marks out-of-chunk translations with 0xFFFEu (chunked T > 256 STA mode),
+	// emit maximal contiguous sub-runs belonging to the current shift chunk.
 	struct OrientSpan
 	{
 		uint32_t rot;
@@ -2601,15 +2612,60 @@ inline bool launchDiff2FineV2(
 		const unsigned long rot = h_rot_idx[w0];
 		if (w0 + cnt > (unsigned long)UINT32_MAX || rot > (unsigned long)UINT32_MAX)
 			return false;
-		if (!spans.empty() &&
-		    spans.back().rot == (uint32_t)rot &&
-		    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == w0)
+		if (h_orig_to_compact == nullptr)
 		{
-			spans.back().w_len += (uint32_t)cnt;
+			if (!spans.empty() &&
+			    spans.back().rot == (uint32_t)rot &&
+			    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == w0)
+			{
+				spans.back().w_len += (uint32_t)cnt;
+			}
+			else
+			{
+				spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)w0, (uint32_t)cnt});
+			}
 		}
 		else
 		{
-			spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)w0, (uint32_t)cnt});
+			unsigned long run_start = 0;
+			unsigned long run_len = 0;
+			for (unsigned long k = 0; k < cnt; k++)
+			{
+				const unsigned long orig_t = h_trans_idx[w0 + k];
+				if (orig_t >= translation_num)
+					return false;
+				const uint16_t cs = h_orig_to_compact[orig_t];
+				if (cs == (uint16_t)0xFFFFu)
+					return false;
+				if (cs == (uint16_t)0xFFFEu)
+				{
+					if (run_len > 0)
+					{
+						if (!spans.empty() &&
+						    spans.back().rot == (uint32_t)rot &&
+						    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == run_start)
+							spans.back().w_len += (uint32_t)run_len;
+						else
+							spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)run_start, (uint32_t)run_len});
+						run_len = 0;
+					}
+				}
+				else
+				{
+					if (run_len == 0)
+						run_start = w0 + k;
+					run_len++;
+				}
+			}
+			if (run_len > 0)
+			{
+				if (!spans.empty() &&
+				    spans.back().rot == (uint32_t)rot &&
+				    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == run_start)
+					spans.back().w_len += (uint32_t)run_len;
+				else
+					spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)run_start, (uint32_t)run_len});
+			}
 		}
 	}
 	if (spans.empty())
@@ -2698,7 +2754,7 @@ inline bool launchDiff2FineV2(
 					if (orig_t >= translation_num)
 						return false;
 					compact_s = h_orig_to_compact[orig_t];
-					if (compact_s == (uint16_t)0xFFFFu)
+					if (compact_s >= (uint16_t)0xFFFEu)
 						return false;
 				}
 				else

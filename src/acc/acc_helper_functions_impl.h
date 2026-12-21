@@ -746,6 +746,112 @@ void runWavgKernel(
 {
 	//cudaFuncSetCacheConfig(cuda_kernel_wavg_fast, cudaFuncCachePreferShared);
 
+#ifdef _CUDA_ENABLED
+	// Wave 2B (I93-P1-3D): 3D active-voxel sphere compaction for Mode B (data_is_3D == true)
+	if (data_is_3D && act_list != nullptr && act_n > 0 && tomoRefineOptMode() > 0 && orientation_num > 0)
+	{
+		if (tomoRefineOptMode() == 2)
+		{
+			static std::atomic<unsigned long long> wavg3d_chk_ctr{0};
+			const unsigned long long cidx = wavg3d_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+			if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+			{
+				const bool do_scale = (wdiff2s_AA != NULL && wdiff2s_XA != NULL);
+				const size_t nbytes = (size_t)image_size * sizeof(XFLOAT);
+				XFLOAT *gp = nullptr, *rp = nullptr, *gaa = nullptr, *raa = nullptr, *gxa = nullptr, *rxa = nullptr;
+				const bool alloc_ok =
+					cudaMalloc(&gp, nbytes) == cudaSuccess && cudaMalloc(&rp, nbytes) == cudaSuccess &&
+					(!do_scale || (cudaMalloc(&gaa, nbytes) == cudaSuccess && cudaMalloc(&raa, nbytes) == cudaSuccess &&
+					               cudaMalloc(&gxa, nbytes) == cudaSuccess && cudaMalloc(&rxa, nbytes) == cudaSuccess));
+				if (alloc_ok)
+				{
+					cudaMemsetAsync(gp, 0, nbytes, stream); cudaMemsetAsync(rp, 0, nbytes, stream);
+					if (do_scale)
+					{
+						cudaMemsetAsync(gaa, 0, nbytes, stream); cudaMemsetAsync(raa, 0, nbytes, stream);
+						cudaMemsetAsync(gxa, 0, nbytes, stream); cudaMemsetAsync(rxa, 0, nbytes, stream);
+					}
+					if (refs_are_ctf_corrected)
+					{
+						cuda_kernel_wavg<true,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+							eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+							trans_x, trans_y, trans_z, sorted_weights, ctfs, gp, gaa, gxa,
+							translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale,
+							act_list, act_n);
+						cuda_kernel_wavg<true,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+							eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+							trans_x, trans_y, trans_z, sorted_weights, ctfs, rp, raa, rxa,
+							translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale);
+					}
+					else
+					{
+						cuda_kernel_wavg<false,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+							eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+							trans_x, trans_y, trans_z, sorted_weights, ctfs, gp, gaa, gxa,
+							translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale,
+							act_list, act_n);
+						cuda_kernel_wavg<false,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+							eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+							trans_x, trans_y, trans_z, sorted_weights, ctfs, rp, raa, rxa,
+							translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale);
+					}
+					std::vector<unsigned> h_act(act_n);
+					std::vector<XFLOAT> hgp(image_size), hrp(image_size), hgaa, hraa, hgxa, hrxa;
+					cudaMemcpyAsync(h_act.data(), act_list, (size_t)act_n * sizeof(unsigned), cudaMemcpyDeviceToHost, stream);
+					cudaMemcpyAsync(hgp.data(), gp, nbytes, cudaMemcpyDeviceToHost, stream);
+					cudaMemcpyAsync(hrp.data(), rp, nbytes, cudaMemcpyDeviceToHost, stream);
+					if (do_scale)
+					{
+						hgaa.resize(image_size); hraa.resize(image_size);
+						hgxa.resize(image_size); hrxa.resize(image_size);
+						cudaMemcpyAsync(hgaa.data(), gaa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(hraa.data(), raa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(hgxa.data(), gxa, nbytes, cudaMemcpyDeviceToHost, stream);
+						cudaMemcpyAsync(hrxa.data(), rxa, nbytes, cudaMemcpyDeviceToHost, stream);
+					}
+					cudaStreamSynchronize(stream);
+					auto chk3d = [&](const std::vector<XFLOAT> &a, const std::vector<XFLOAT> &b, const char *tag) {
+						double e2 = 0.0, r2 = 0.0;
+						for (unsigned k = 0; k < act_n; k++)
+						{
+							const unsigned idx = h_act[k];
+							const double va = (double)a[idx], vb = (double)b[idx];
+							if (!std::isfinite(va) || !std::isfinite(vb))
+								REPORT_ERROR(std::string("RELION_TOMO_REFINE_OPT=2 I93-P1-3D wavg non-finite on ") + tag);
+							const double d = va - vb;
+							e2 += d * d; r2 += vb * vb;
+						}
+						const double rel = (r2 > 1e-24) ? std::sqrt(e2 / r2) : std::sqrt(e2);
+						if (rel > 1e-5)
+							REPORT_ERROR(std::string("RELION_TOMO_REFINE_OPT=2 I93-P1-3D wavg mismatch on ") + tag + ": rel=" + std::to_string(rel));
+					};
+					chk3d(hgp, hrp, "wdiff2s_parts");
+					if (do_scale) { chk3d(hgaa, hraa, "wdiff2s_AA"); chk3d(hgxa, hrxa, "wdiff2s_XA"); }
+				}
+				else
+					cudaGetLastError();
+				if (gp) cudaFree(gp); if (rp) cudaFree(rp);
+				if (gaa) cudaFree(gaa); if (raa) cudaFree(raa);
+				if (gxa) cudaFree(gxa); if (rxa) cudaFree(rxa);
+			}
+		}
+		if (refs_are_ctf_corrected)
+			cuda_kernel_wavg<true,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+				eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+				trans_x, trans_y, trans_z, sorted_weights, ctfs, wdiff2s_parts, wdiff2s_AA, wdiff2s_XA,
+				translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale,
+				act_list, act_n);
+		else
+			cuda_kernel_wavg<false,true,true,WAVG_BLOCK_SIZE_DATA3D><<<(unsigned)orientation_num,WAVG_BLOCK_SIZE_DATA3D,0,stream>>>(
+				eulers, projector, (unsigned)image_size, orientation_num, Fimg_real, Fimg_imag,
+				trans_x, trans_y, trans_z, sorted_weights, ctfs, wdiff2s_parts, wdiff2s_AA, wdiff2s_XA,
+				translation_num, (XFLOAT)op.sum_weight, (XFLOAT)op.significant_weight, part_scale,
+				act_list, act_n);
+		LAUNCH_HANDLE_ERROR(cudaGetLastError());
+		return;
+	}
+#endif
+
 	if (refs_are_ctf_corrected)
 	{
 		if(data_is_3D)
@@ -1163,6 +1269,86 @@ void runBackProjectKernel(
 		{
 			if(data_is_3D)
 #ifdef _CUDA_ENABLED
+			{
+				const tomo3dact::BpActCtx &bact = tomo3dact::bpCtx();
+				const bool use_3d_act = (tomoRefineOptMode() > 0 && bact.d != nullptr && bact.n > 0 &&
+						bact.imgX == imgX && bact.imgY == imgY && bact.imgZ == imgZ);
+				if (use_3d_act && tomoRefineOptMode() == 2 && BP.mdlXYZ > 0 && imageCount > 0)
+				{
+					static std::atomic<unsigned long long> bp3d_sgd_chk_ctr{0};
+					const unsigned long long cidx = bp3d_sgd_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+					if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+					{
+						size_t free_b = 0, total_b = 0;
+						const size_t vol_b = BP.mdlXYZ * sizeof(XFLOAT);
+						if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && 6 * vol_b < free_b / 2)
+						{
+							XFLOAT *tr = nullptr, *ti = nullptr, *tw = nullptr;
+							XFLOAT *rr = nullptr, *ri = nullptr, *rw = nullptr;
+							const bool ok =
+								cudaMalloc(&tr, vol_b) == cudaSuccess && cudaMalloc(&ti, vol_b) == cudaSuccess && cudaMalloc(&tw, vol_b) == cudaSuccess &&
+								cudaMalloc(&rr, vol_b) == cudaSuccess && cudaMalloc(&ri, vol_b) == cudaSuccess && cudaMalloc(&rw, vol_b) == cudaSuccess;
+							if (ok)
+							{
+								cudaMemsetAsync(tr, 0, vol_b, optStream); cudaMemsetAsync(ti, 0, vol_b, optStream); cudaMemsetAsync(tw, 0, vol_b, optStream);
+								cudaMemsetAsync(rr, 0, vol_b, optStream); cudaMemsetAsync(ri, 0, vol_b, optStream); cudaMemsetAsync(rw, 0, vol_b, optStream);
+								if (ctf_premultiplied)
+								{
+									cuda_kernel_backproject3D_SGD<true, true><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
+										projector, d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										tr, ti, tw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, bact.d, bact.n);
+									cuda_kernel_backproject3D_SGD<true, true><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
+										projector, d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+								}
+								else
+								{
+									cuda_kernel_backproject3D_SGD<true, false><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
+										projector, d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										tr, ti, tw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, bact.d, bact.n);
+									cuda_kernel_backproject3D_SGD<true, false><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
+										projector, d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+								}
+								std::vector<XFLOAT> htr(BP.mdlXYZ), hti(BP.mdlXYZ), htw(BP.mdlXYZ), hrr(BP.mdlXYZ), hri(BP.mdlXYZ), hrw(BP.mdlXYZ);
+								cudaMemcpyAsync(htr.data(), tr, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hti.data(), ti, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(htw.data(), tw, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hrr.data(), rr, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hri.data(), ri, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hrw.data(), rw, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaStreamSynchronize(optStream);
+								double er = 0, rr2 = 0, ei = 0, ri2 = 0, ew = 0, rw2 = 0;
+								for (size_t idx = 0; idx < BP.mdlXYZ; ++idx)
+								{
+									if (!std::isfinite((double)htr[idx]) || !std::isfinite((double)hti[idx]) || !std::isfinite((double)htw[idx]) ||
+									    !std::isfinite((double)hrr[idx]) || !std::isfinite((double)hri[idx]) || !std::isfinite((double)hrw[idx]))
+										REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D backproject3D_SGD non-finite");
+									const double dr = (double)htr[idx] - (double)hrr[idx]; er += dr * dr; rr2 += (double)hrr[idx] * (double)hrr[idx];
+									const double di = (double)hti[idx] - (double)hri[idx]; ei += di * di; ri2 += (double)hri[idx] * (double)hri[idx];
+									const double dw = (double)htw[idx] - (double)hrw[idx]; ew += dw * dw; rw2 += (double)hrw[idx] * (double)hrw[idx];
+								}
+								const double rel_r = (rr2 > 1e-24) ? std::sqrt(er / rr2) : std::sqrt(er);
+								const double rel_i = (ri2 > 1e-24) ? std::sqrt(ei / ri2) : std::sqrt(ei);
+								const double rel_w = (rw2 > 1e-24) ? std::sqrt(ew / rw2) : std::sqrt(ew);
+								if (rel_r > 1e-5 || rel_i > 1e-5 || rel_w > 1e-5)
+									REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D backproject3D_SGD mismatch vs full-cube");
+							}
+							else
+								cudaGetLastError();
+							if (tr) cudaFree(tr); if (ti) cudaFree(ti); if (tw) cudaFree(tw);
+							if (rr) cudaFree(rr); if (ri) cudaFree(ri); if (rw) cudaFree(rw);
+						}
+					}
+				}
 				if(ctf_premultiplied)
                     cuda_kernel_backproject3D_SGD<true, true><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
                             projector, d_img_real, d_img_imag,
@@ -1172,7 +1358,8 @@ void runBackProjectKernel(
                             BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
                             BP.maxR, BP.maxR2, BP.padding_factor,
                             imgX, imgY, imgZ, imgX * imgY * imgZ,
-                            BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+                            BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+                            use_3d_act ? bact.d : nullptr, use_3d_act ? bact.n : 0u);
 				else
                     cuda_kernel_backproject3D_SGD<true, false><<<imageCount, BP_DATA3D_BLOCK_SIZE, 0, optStream>>>(
                             projector, d_img_real, d_img_imag,
@@ -1182,7 +1369,9 @@ void runBackProjectKernel(
                             BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
                             BP.maxR, BP.maxR2, BP.padding_factor,
                             imgX, imgY, imgZ, imgX * imgY * imgZ,
-                            BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+                            BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+                            use_3d_act ? bact.d : nullptr, use_3d_act ? bact.n : 0u);
+			}
 #elif _HIP_ENABLED
 				if(ctf_premultiplied)
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_kernel_backproject3D_SGD<true, true>),dim3(imageCount), dim3(BP_DATA3D_BLOCK_SIZE), 0, optStream,
@@ -1263,7 +1452,8 @@ void runBackProjectKernel(
 				const bool use_bp8_grad = (bp8_grad_mode > 0) && bp8_grad_env_on &&
 						relion_cuda::allowsVoltaPaths(relion_cuda::deviceComputeMajor()) && bb7_grad_req &&
 						!accUseOrigBackprojectKernel() && imageCount > 0 &&
-						imageCount <= ACC_TILED_MAX_ORIENTATIONS && translation_num <= BP8_CAP_PAIRS;
+						imageCount <= ACC_TILED_MAX_ORIENTATIONS &&
+						(translation_num <= BP8_CAP_PAIRS || tomoRefineOptMode() > 0);
 				if (use_bp8_grad)
 				{
 					static const int bp8_split_env = std::getenv("RELION_BP8_SPLIT") ? std::atoi(std::getenv("RELION_BP8_SPLIT")) : 0;
@@ -1323,7 +1513,36 @@ void runBackProjectKernel(
 
 					auto launchBp8Grad = [&](XFLOAT *dst_r, XFLOAT *dst_i, XFLOAT *dst_w, float4 *dst_in, int in_r_arg, int in_rep_arg, size_t in_xyz_arg)
 					{
-						if (tc.bp_col && tc_same)
+						if (translation_num > BP8_CAP_PAIRS)
+						{
+							for (unsigned long t0 = 0; t0 < translation_num; t0 += BP8_CAP_PAIRS)
+							{
+								const unsigned t_chunk = (unsigned)std::min<unsigned long>((unsigned long)BP8_CAP_PAIRS, translation_num - t0);
+								if (ctf_premultiplied)
+									cuda_kernel_backproject3D_bp8<true, 0, false, true><<<nblk, BP8_THREADS, 0, optStream>>>(
+										d_img_real, d_img_imag, trans_x + t0, trans_y + t0,
+										d_weights, d_Minvsigma2s, d_ctfs,
+										t_chunk, (unsigned)imageCount, significant_weight, weight_norm, d_eulers,
+										dst_r, dst_i, dst_w,
+										BP.maxR2, BP.padding_factor,
+										imgX, imgY, imgX * imgY,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+										nullptr, nullptr, dst_in, in_r_arg, in_rep_arg, in_xyz_arg, projector,
+										(unsigned)translation_num, (unsigned)t0);
+								else
+									cuda_kernel_backproject3D_bp8<false, 0, false, true><<<nblk, BP8_THREADS, 0, optStream>>>(
+										d_img_real, d_img_imag, trans_x + t0, trans_y + t0,
+										d_weights, d_Minvsigma2s, d_ctfs,
+										t_chunk, (unsigned)imageCount, significant_weight, weight_norm, d_eulers,
+										dst_r, dst_i, dst_w,
+										BP.maxR2, BP.padding_factor,
+										imgX, imgY, imgX * imgY,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+										nullptr, nullptr, dst_in, in_r_arg, in_rep_arg, in_xyz_arg, projector,
+										(unsigned)translation_num, (unsigned)t0);
+							}
+						}
+						else if (tc.bp_col && tc_same)
 						{
 							const size_t colsm = (size_t)translation_num * BP8_THREADS * sizeof(float2);
 							const bool pack = (i86tab::bp8Col() == 2);
@@ -1428,8 +1647,8 @@ void runBackProjectKernel(
 								nullptr, nullptr, dst_in, in_r_arg, in_rep_arg, in_xyz_arg, projector);
 					};
 
-					// RELION_BP8_GRAD=2: live parity self-check against legacy cuda_kernel_backproject3D_SGD
-					if (bp8_grad_mode == 2 && BP.mdlXYZ > 0)
+					// RELION_BP8_GRAD=2 or RELION_TOMO_REFINE_OPT=2 (T > 512): live parity self-check vs cuda_kernel_backproject3D_SGD
+					if ((bp8_grad_mode == 2 || (translation_num > BP8_CAP_PAIRS && tomoRefineOptMode() == 2)) && BP.mdlXYZ > 0)
 					{
 						static std::atomic<unsigned long long> bp8_grad_chk_ctr{0};
 						const unsigned long long cidx = bp8_grad_chk_ctr.fetch_add(1, std::memory_order_relaxed);
@@ -1482,6 +1701,9 @@ void runBackProjectKernel(
 									double er = 0, rr2 = 0, ei = 0, ri2 = 0, ew = 0, rw2 = 0;
 									for (size_t idx = 0; idx < BP.mdlXYZ; ++idx)
 									{
+										if (!std::isfinite((double)htr[idx]) || !std::isfinite((double)hti[idx]) || !std::isfinite((double)htw[idx]) ||
+										    !std::isfinite((double)hrr[idx]) || !std::isfinite((double)hri[idx]) || !std::isfinite((double)hrw[idx]))
+											REPORT_ERROR("RELION_BP8_GRAD=2 self-check non-finite value");
 										const double dr = (double)htr[idx] - (double)hrr[idx]; er += dr * dr; rr2 += (double)hrr[idx] * (double)hrr[idx];
 										const double di = (double)hti[idx] - (double)hri[idx]; ei += di * di; ri2 += (double)hri[idx] * (double)hri[idx];
 										const double dw = (double)htw[idx] - (double)hrw[idx]; ew += dw * dw; rw2 += (double)hrw[idx] * (double)hrw[idx];
@@ -1489,7 +1711,8 @@ void runBackProjectKernel(
 									const double rel_r = (rr2 > 0) ? std::sqrt(er / rr2) : std::sqrt(er);
 									const double rel_i = (ri2 > 0) ? std::sqrt(ei / ri2) : std::sqrt(ei);
 									const double rel_w = (rw2 > 0) ? std::sqrt(ew / rw2) : std::sqrt(ew);
-									if (rel_r > 1e-5 || rel_i > 1e-5 || rel_w > 1e-5)
+									const double tol = (translation_num > BP8_CAP_PAIRS) ? 1e-4 : 1e-5;
+									if (rel_r > tol || rel_i > tol || rel_w > tol)
 										REPORT_ERROR("RELION_BP8_GRAD=2 self-check mismatch vs cuda_kernel_backproject3D_SGD");
 								}
 								else
@@ -1597,6 +1820,86 @@ void runBackProjectKernel(
 		{
 			if(data_is_3D)
 #ifdef _CUDA_ENABLED
+			{
+				const tomo3dact::BpActCtx &bact = tomo3dact::bpCtx();
+				const bool use_3d_act = (tomoRefineOptMode() > 0 && bact.d != nullptr && bact.n > 0 &&
+						bact.imgX == imgX && bact.imgY == imgY && bact.imgZ == imgZ);
+				if (use_3d_act && tomoRefineOptMode() == 2 && BP.mdlXYZ > 0 && imageCount > 0)
+				{
+					static std::atomic<unsigned long long> bp3d_chk_ctr{0};
+					const unsigned long long cidx = bp3d_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+					if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+					{
+						size_t free_b = 0, total_b = 0;
+						const size_t vol_b = BP.mdlXYZ * sizeof(XFLOAT);
+						if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && 6 * vol_b < free_b / 2)
+						{
+							XFLOAT *tr = nullptr, *ti = nullptr, *tw = nullptr;
+							XFLOAT *rr = nullptr, *ri = nullptr, *rw = nullptr;
+							const bool ok =
+								cudaMalloc(&tr, vol_b) == cudaSuccess && cudaMalloc(&ti, vol_b) == cudaSuccess && cudaMalloc(&tw, vol_b) == cudaSuccess &&
+								cudaMalloc(&rr, vol_b) == cudaSuccess && cudaMalloc(&ri, vol_b) == cudaSuccess && cudaMalloc(&rw, vol_b) == cudaSuccess;
+							if (ok)
+							{
+								cudaMemsetAsync(tr, 0, vol_b, optStream); cudaMemsetAsync(ti, 0, vol_b, optStream); cudaMemsetAsync(tw, 0, vol_b, optStream);
+								cudaMemsetAsync(rr, 0, vol_b, optStream); cudaMemsetAsync(ri, 0, vol_b, optStream); cudaMemsetAsync(rw, 0, vol_b, optStream);
+								if (ctf_premultiplied)
+								{
+									cuda_kernel_backproject3D<true, true><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
+										d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										tr, ti, tw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX*imgY*imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, bact.d, bact.n);
+									cuda_kernel_backproject3D<true, true><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
+										d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX*imgY*imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+								}
+								else
+								{
+									cuda_kernel_backproject3D<true, false><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
+										d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										tr, ti, tw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX*imgY*imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, bact.d, bact.n);
+									cuda_kernel_backproject3D<true, false><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
+										d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+										d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+										rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX*imgY*imgZ,
+										BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+								}
+								std::vector<XFLOAT> htr(BP.mdlXYZ), hti(BP.mdlXYZ), htw(BP.mdlXYZ), hrr(BP.mdlXYZ), hri(BP.mdlXYZ), hrw(BP.mdlXYZ);
+								cudaMemcpyAsync(htr.data(), tr, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hti.data(), ti, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(htw.data(), tw, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hrr.data(), rr, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hri.data(), ri, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaMemcpyAsync(hrw.data(), rw, vol_b, cudaMemcpyDeviceToHost, optStream);
+								cudaStreamSynchronize(optStream);
+								double er = 0, rr2 = 0, ei = 0, ri2 = 0, ew = 0, rw2 = 0;
+								for (size_t idx = 0; idx < BP.mdlXYZ; ++idx)
+								{
+									if (!std::isfinite((double)htr[idx]) || !std::isfinite((double)hti[idx]) || !std::isfinite((double)htw[idx]) ||
+									    !std::isfinite((double)hrr[idx]) || !std::isfinite((double)hri[idx]) || !std::isfinite((double)hrw[idx]))
+										REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D backproject3D non-finite");
+									const double dr = (double)htr[idx] - (double)hrr[idx]; er += dr * dr; rr2 += (double)hrr[idx] * (double)hrr[idx];
+									const double di = (double)hti[idx] - (double)hri[idx]; ei += di * di; ri2 += (double)hri[idx] * (double)hri[idx];
+									const double dw = (double)htw[idx] - (double)hrw[idx]; ew += dw * dw; rw2 += (double)hrw[idx] * (double)hrw[idx];
+								}
+								const double rel_r = (rr2 > 1e-24) ? std::sqrt(er / rr2) : std::sqrt(er);
+								const double rel_i = (ri2 > 1e-24) ? std::sqrt(ei / ri2) : std::sqrt(ei);
+								const double rel_w = (rw2 > 1e-24) ? std::sqrt(ew / rw2) : std::sqrt(ew);
+								if (rel_r > 1e-5 || rel_i > 1e-5 || rel_w > 1e-5)
+									REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D backproject3D mismatch vs full-cube");
+							}
+							else
+								cudaGetLastError();
+							if (tr) cudaFree(tr); if (ti) cudaFree(ti); if (tw) cudaFree(tw);
+							if (rr) cudaFree(rr); if (ri) cudaFree(ri); if (rw) cudaFree(rw);
+						}
+					}
+				}
 				if(ctf_premultiplied)
 					cuda_kernel_backproject3D<true, true><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
 						d_img_real, d_img_imag,
@@ -1606,7 +1909,8 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, BP.padding_factor,
 						imgX, imgY, imgZ, imgX*imgY*imgZ,
-						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ);
+						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ,
+						use_3d_act ? bact.d : nullptr, use_3d_act ? bact.n : 0u);
 				else
 					cuda_kernel_backproject3D<true, false><<<imageCount,BP_DATA3D_BLOCK_SIZE,0,optStream>>>(
 						d_img_real, d_img_imag,
@@ -1616,7 +1920,9 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, BP.padding_factor,
 						imgX, imgY, imgZ, imgX*imgY*imgZ,
-						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ);
+						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ,
+						use_3d_act ? bact.d : nullptr, use_3d_act ? bact.n : 0u);
+			}
 #elif _HIP_ENABLED
 				if(ctf_premultiplied)
 					hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_kernel_backproject3D<true, true>), dim3(imageCount), dim3(BP_DATA3D_BLOCK_SIZE), 0, optStream,
@@ -1780,7 +2086,8 @@ void runBackProjectKernel(
 						BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, zc.dev);
 			}
 			else if (!accUseOrigBackprojectKernel() &&
-				imageCount <= ACC_TILED_MAX_ORIENTATIONS && translation_num <= ACC_TILED_MAX_TRANSLATIONS)
+				imageCount <= ACC_TILED_MAX_ORIENTATIONS &&
+				(translation_num <= ACC_TILED_MAX_TRANSLATIONS || tomoRefineOptMode() > 0))
 			{
 					if (imageCount > 0)
 					{
@@ -1791,7 +2098,7 @@ void runBackProjectKernel(
 						const bool bb7 = relion_cuda::allowsVoltaPaths(dev_major) && bb7_requested;
 						static const bool bp8 = !(std::getenv("RELION_BP8") != nullptr && std::getenv("RELION_BP8")[0] == '0');
 						static_assert(i86tab::kBp8MaxT == BP8_CAP_PAIRS, "i86tab::kBp8MaxT must equal BP8_CAP_PAIRS");
-						if (bp8 && bb7 && translation_num <= BP8_CAP_PAIRS)
+						if (bp8 && bb7 && (translation_num <= BP8_CAP_PAIRS || tomoRefineOptMode() > 0))
 						{
 							static const int bp8_split_env = std::getenv("RELION_BP8_SPLIT") ? std::atoi(std::getenv("RELION_BP8_SPLIT")) : 0;
 							static const bool h13_policy = !(std::getenv("RELION_H13_BP8POLICY") != nullptr && std::getenv("RELION_H13_BP8POLICY")[0] == '0');
@@ -1849,6 +2156,113 @@ void runBackProjectKernel(
 							const int bp_in_rep = (bp_inner != nullptr) ? BP.innerRep : 1;
 							const size_t bp_in_xyz = (bp_inner != nullptr) ? BP.innerXYZ : 0;
 
+							// Wave 2B: Chunked BP8 + E3 inner-sphere for Mode A 3D fine T > BP8_CAP_PAIRS (512)
+							if (translation_num > BP8_CAP_PAIRS)
+							{
+								auto launchBp8Chunked = [&](XFLOAT *dst_r, XFLOAT *dst_i, XFLOAT *dst_w, float4 *dst_in, int in_r_arg, int in_rep_arg, size_t in_xyz_arg)
+								{
+									for (unsigned long t0 = 0; t0 < translation_num; t0 += BP8_CAP_PAIRS)
+									{
+										const unsigned t_chunk = (unsigned)std::min<unsigned long>((unsigned long)BP8_CAP_PAIRS, translation_num - t0);
+										if (ctf_premultiplied)
+											cuda_kernel_backproject3D_bp8<true><<<nblk, BP8_THREADS, 0, optStream>>>(
+												d_img_real, d_img_imag, trans_x + t0, trans_y + t0,
+												d_weights, d_Minvsigma2s, d_ctfs,
+												t_chunk, (unsigned)imageCount, significant_weight, weight_norm, d_eulers,
+												dst_r, dst_i, dst_w,
+												BP.maxR2, BP.padding_factor,
+												imgX, imgY, imgX * imgY,
+												BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+												nullptr, nullptr, dst_in, in_r_arg, in_rep_arg, in_xyz_arg,
+												AccProjectorKernel(), (unsigned)translation_num, (unsigned)t0);
+										else
+											cuda_kernel_backproject3D_bp8<false><<<nblk, BP8_THREADS, 0, optStream>>>(
+												d_img_real, d_img_imag, trans_x + t0, trans_y + t0,
+												d_weights, d_Minvsigma2s, d_ctfs,
+												t_chunk, (unsigned)imageCount, significant_weight, weight_norm, d_eulers,
+												dst_r, dst_i, dst_w,
+												BP.maxR2, BP.padding_factor,
+												imgX, imgY, imgX * imgY,
+												BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
+												nullptr, nullptr, dst_in, in_r_arg, in_rep_arg, in_xyz_arg,
+												AccProjectorKernel(), (unsigned)translation_num, (unsigned)t0);
+									}
+								};
+								if (tomoRefineOptMode() == 2 && BP.mdlXYZ > 0)
+								{
+									static std::atomic<unsigned long long> bp8_chunk_chk_ctr{0};
+									const unsigned long long cidx = bp8_chunk_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+									if (cidx < 8ULL || (cidx & 63ULL) == 0ULL)
+									{
+										size_t free_b = 0, total_b = 0;
+										const size_t vol_b = BP.mdlXYZ * sizeof(XFLOAT);
+										const size_t in_b = (bp_inner != nullptr) ? ((size_t)bp_in_rep * bp_in_xyz * sizeof(float4)) : 0;
+										if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && 6 * vol_b + in_b < free_b / 2)
+										{
+											XFLOAT *tr = nullptr, *ti = nullptr, *tw = nullptr;
+											XFLOAT *rr = nullptr, *ri = nullptr, *rw = nullptr;
+											float4 *tin = nullptr;
+											const bool ok =
+												cudaMalloc(&tr, vol_b) == cudaSuccess && cudaMalloc(&ti, vol_b) == cudaSuccess && cudaMalloc(&tw, vol_b) == cudaSuccess &&
+												cudaMalloc(&rr, vol_b) == cudaSuccess && cudaMalloc(&ri, vol_b) == cudaSuccess && cudaMalloc(&rw, vol_b) == cudaSuccess &&
+												(in_b == 0 || cudaMalloc(&tin, in_b) == cudaSuccess);
+											if (ok)
+											{
+												cudaMemsetAsync(tr, 0, vol_b, optStream); cudaMemsetAsync(ti, 0, vol_b, optStream); cudaMemsetAsync(tw, 0, vol_b, optStream);
+												cudaMemsetAsync(rr, 0, vol_b, optStream); cudaMemsetAsync(ri, 0, vol_b, optStream); cudaMemsetAsync(rw, 0, vol_b, optStream);
+												if (tin != nullptr) cudaMemsetAsync(tin, 0, in_b, optStream);
+												launchBp8Chunked(tr, ti, tw, tin, bp_in_r, bp_in_rep, bp_in_xyz);
+												if (tin != nullptr)
+													e3inner::launchFlushInnerToMdl(tin, bp_in_r, bp_in_rep, bp_in_xyz, tr, ti, tw,
+														(size_t)BP.mdlX, (size_t)BP.mdlX * (size_t)BP.mdlY, BP.mdlInitY, BP.mdlInitZ, optStream);
+												if (ctf_premultiplied)
+													cuda_kernel_backproject3D<false, true><<<imageCount, BP_REF3D_BLOCK_SIZE, 0, optStream>>>(
+														d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+														d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+														rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+														BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+												else
+													cuda_kernel_backproject3D<false, false><<<imageCount, BP_REF3D_BLOCK_SIZE, 0, optStream>>>(
+														d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+														d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight, weight_norm, d_eulers,
+														rr, ri, rw, BP.maxR, BP.maxR2, BP.padding_factor, imgX, imgY, imgZ, imgX * imgY * imgZ,
+														BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+												std::vector<XFLOAT> htr(BP.mdlXYZ), hti(BP.mdlXYZ), htw(BP.mdlXYZ), hrr(BP.mdlXYZ), hri(BP.mdlXYZ), hrw(BP.mdlXYZ);
+												cudaMemcpyAsync(htr.data(), tr, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaMemcpyAsync(hti.data(), ti, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaMemcpyAsync(htw.data(), tw, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaMemcpyAsync(hrr.data(), rr, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaMemcpyAsync(hri.data(), ri, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaMemcpyAsync(hrw.data(), rw, vol_b, cudaMemcpyDeviceToHost, optStream);
+												cudaStreamSynchronize(optStream);
+												double er = 0, rr2 = 0, ei = 0, ri2 = 0, ew = 0, rw2 = 0;
+												for (size_t idx = 0; idx < BP.mdlXYZ; ++idx)
+												{
+													if (!std::isfinite((double)htr[idx]) || !std::isfinite((double)hti[idx]) || !std::isfinite((double)htw[idx]) ||
+													    !std::isfinite((double)hrr[idx]) || !std::isfinite((double)hri[idx]) || !std::isfinite((double)hrw[idx]))
+														REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 chunked BP8 non-finite value");
+													const double dr = (double)htr[idx] - (double)hrr[idx]; er += dr * dr; rr2 += (double)hrr[idx] * (double)hrr[idx];
+													const double di = (double)hti[idx] - (double)hri[idx]; ei += di * di; ri2 += (double)hri[idx] * (double)hri[idx];
+													const double dw = (double)htw[idx] - (double)hrw[idx]; ew += dw * dw; rw2 += (double)hrw[idx] * (double)hrw[idx];
+												}
+												const double rel_r = (rr2 > 0) ? std::sqrt(er / rr2) : std::sqrt(er);
+												const double rel_i = (ri2 > 0) ? std::sqrt(ei / ri2) : std::sqrt(ei);
+												const double rel_w = (rw2 > 0) ? std::sqrt(ew / rw2) : std::sqrt(ew);
+												if (rel_r > 1e-4 || rel_i > 1e-4 || rel_w > 1e-4)
+													REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 chunked BP8 mismatch vs cuda_kernel_backproject3D");
+											}
+											else
+												cudaGetLastError();
+											if (tr) cudaFree(tr); if (ti) cudaFree(ti); if (tw) cudaFree(tw);
+											if (rr) cudaFree(rr); if (ri) cudaFree(ri); if (rw) cudaFree(rw);
+											if (tin) cudaFree(tin);
+										}
+									}
+								}
+								launchBp8Chunked(BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight, bp_inner, bp_in_r, bp_in_rep, bp_in_xyz);
+							}
+							else
+							{
 							// Optional E3=2 isolated live self-check (once per 64 calls to keep =2 gate fast)
 							if (e3m == 2 && bp_inner != nullptr && BP.mdlXYZ > 0)
 							{
@@ -2035,6 +2449,28 @@ void runBackProjectKernel(
 									imgX, imgY, imgX*imgY,
 									BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
 									nullptr, nullptr, bp_inner, bp_in_r, bp_in_rep, bp_in_xyz);
+							}
+						}
+						else if (translation_num > ACC_TILED_MAX_TRANSLATIONS)
+						{
+							if (ctf_premultiplied)
+								cuda_kernel_backproject3D<false, true><<<imageCount,BP_REF3D_BLOCK_SIZE,0,optStream>>>(
+									d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+									d_weights, d_Minvsigma2s, d_ctfs,
+									translation_num, significant_weight, weight_norm, d_eulers,
+									BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+									BP.maxR, BP.maxR2, BP.padding_factor,
+									imgX, imgY, imgZ, imgX*imgY*imgZ,
+									BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
+							else
+								cuda_kernel_backproject3D<false, false><<<imageCount,BP_REF3D_BLOCK_SIZE,0,optStream>>>(
+									d_img_real, d_img_imag, trans_x, trans_y, trans_z,
+									d_weights, d_Minvsigma2s, d_ctfs,
+									translation_num, significant_weight, weight_norm, d_eulers,
+									BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+									BP.maxR, BP.maxR2, BP.padding_factor,
+									imgX, imgY, imgZ, imgX*imgY*imgZ,
+									BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ);
 						}
 						else if (bb7 && (BP_TILED_BLOCK_SIZE % 32) == 0)
 						{
@@ -2301,6 +2737,121 @@ void runDiff2KernelCoarse(
 			DEBUG_HANDLE_ERROR(cudaFree(d_i93));
 		if (d_check)
 			DEBUG_HANDLE_ERROR(cudaFree(d_check));
+	}
+#endif
+
+#ifdef _CUDA_ENABLED
+	// Wave 2B (I93-P1-3D): 3D active-voxel sphere compaction for Mode B coarse diff2 (data_is_3D == true)
+	if (!do_CC && projector.mdlZ != 0 && data_is_3D && act_list != nullptr && act_n > 0 && tomoRefineOptMode() > 0)
+	{
+#ifdef ACC_DOUBLE_PRECISION
+		if (translation_num > blocks3D * 4)
+			CRITICAL(ERR_TRANSLIM);
+#else
+		if (translation_num > blocks3D * 8)
+			CRITICAL(ERR_TRANSLIM);
+#endif
+		const long unsigned eulersPerBlock3D = (unsigned long)D2C_EULERS_PER_BLOCK_DATA3D;
+		const long unsigned rest = orientation_num % eulersPerBlock3D;
+		const long unsigned even_orientation_num = orientation_num - rest;
+
+		auto launch3DCoarse = [&](XFLOAT *dst, const unsigned *a_ptr, int a_n)
+		{
+			if (translation_num <= blocks3D)
+			{
+				if (even_orientation_num != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D, D2C_EULERS_PER_BLOCK_DATA3D, 4>
+						<<<even_orientation_num / eulersPerBlock3D, D2C_BLOCK_SIZE_DATA3D, 0, stream>>>(
+							d_eulers, trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img, dst,
+							(int)translation_num, (int)image_size, a_ptr, a_n);
+				if (rest != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D, 1, 4>
+						<<<rest, D2C_BLOCK_SIZE_DATA3D, 0, stream>>>(
+							&d_eulers[9 * even_orientation_num], trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img,
+							&dst[translation_num * even_orientation_num], (int)translation_num, (int)image_size, a_ptr, a_n);
+			}
+			else if (translation_num <= blocks3D * 2)
+			{
+				if (even_orientation_num != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 2, D2C_EULERS_PER_BLOCK_DATA3D, 4>
+						<<<even_orientation_num / eulersPerBlock3D, D2C_BLOCK_SIZE_DATA3D * 2, 0, stream>>>(
+							d_eulers, trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img, dst,
+							(int)translation_num, (int)image_size, a_ptr, a_n);
+				if (rest != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 2, 1, 4>
+						<<<rest, D2C_BLOCK_SIZE_DATA3D * 2, 0, stream>>>(
+							&d_eulers[9 * even_orientation_num], trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img,
+							&dst[translation_num * even_orientation_num], (int)translation_num, (int)image_size, a_ptr, a_n);
+			}
+			else if (translation_num <= blocks3D * 4)
+			{
+				if (even_orientation_num != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 4, D2C_EULERS_PER_BLOCK_DATA3D, 4>
+						<<<even_orientation_num / eulersPerBlock3D, D2C_BLOCK_SIZE_DATA3D * 4, 0, stream>>>(
+							d_eulers, trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img, dst,
+							(int)translation_num, (int)image_size, a_ptr, a_n);
+				if (rest != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 4, 1, 4>
+						<<<rest, D2C_BLOCK_SIZE_DATA3D * 4, 0, stream>>>(
+							&d_eulers[9 * even_orientation_num], trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img,
+							&dst[translation_num * even_orientation_num], (int)translation_num, (int)image_size, a_ptr, a_n);
+			}
+#ifndef ACC_DOUBLE_PRECISION
+			else
+			{
+				if (even_orientation_num != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 8, D2C_EULERS_PER_BLOCK_DATA3D, 4>
+						<<<even_orientation_num / eulersPerBlock3D, D2C_BLOCK_SIZE_DATA3D * 8, 0, stream>>>(
+							d_eulers, trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img, dst,
+							(int)translation_num, (int)image_size, a_ptr, a_n);
+				if (rest != 0)
+					cuda_kernel_diff2_coarse<true,true, D2C_BLOCK_SIZE_DATA3D * 8, 1, 4>
+						<<<rest, D2C_BLOCK_SIZE_DATA3D * 8, 0, stream>>>(
+							&d_eulers[9 * even_orientation_num], trans_x, trans_y, trans_z, Fimg_real, Fimg_imag, projector, corr_img,
+							&dst[translation_num * even_orientation_num], (int)translation_num, (int)image_size, a_ptr, a_n);
+			}
+#endif
+		};
+
+		if (tomoRefineOptMode() == 2 && orientation_num > 0 && translation_num > 0)
+		{
+			static std::atomic<unsigned long long> d2c3d_chk_ctr{0};
+			const unsigned long long cidx = d2c3d_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+			if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+			{
+				const size_t nchk = (size_t)orientation_num * (size_t)translation_num;
+				XFLOAT *d_ref = nullptr;
+				if (cudaMalloc(&d_ref, nchk * sizeof(XFLOAT)) == cudaSuccess)
+				{
+					cudaMemcpyAsync(d_ref, diff2s, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, stream);
+					launch3DCoarse(diff2s, act_list, act_n);
+					launch3DCoarse(d_ref, nullptr, 0);
+					std::vector<XFLOAT> h_got(nchk), h_ref(nchk);
+					cudaMemcpyAsync(h_got.data(), diff2s, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream);
+					cudaMemcpyAsync(h_ref.data(), d_ref, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream);
+					cudaStreamSynchronize(stream);
+					cudaFree(d_ref);
+					double max_rel = 0.0;
+					for (size_t i = 0; i < nchk; i++)
+					{
+						const double a = (double)h_got[i], b = (double)h_ref[i];
+						if (!std::isfinite(a) || !std::isfinite(b))
+							REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D diff2_coarse non-finite");
+						const double rel = std::abs(a - b) / std::max(1.0, std::abs(b));
+						if (rel > max_rel) max_rel = rel;
+					}
+					if (max_rel > 1e-5)
+						REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D diff2_coarse mismatch vs full-cube: max_rel=" + std::to_string(max_rel));
+					LAUNCH_HANDLE_ERROR(cudaGetLastError());
+					return;
+				}
+				else
+					cudaGetLastError();
+			}
+		}
+		launch3DCoarse(diff2s, act_list, act_n);
+		LAUNCH_HANDLE_ERROR(cudaGetLastError());
+		return;
 	}
 #endif
 
@@ -3024,6 +3575,62 @@ void runDiff2KernelFine(
 // TODO - find a more compact way to represent these combinations resulting in
 // a single call to diff2_fine?
 			if(data_is_3D)
+			{
+#ifdef _CUDA_ENABLED
+				const tomo3dact::List *al3 = (tomoRefineOptMode() > 0)
+					? tomo3dact::minvList(op.local_Minvsigma2.data, (size_t)image_size, projector.imgX, projector.imgY, projector.imgZ)
+					: nullptr;
+				if (al3 != nullptr && al3->d != nullptr && al3->n > 0)
+				{
+					const XFLOAT seed3d = (XFLOAT)(op.highres_Xi2_img[img_id] / 2.);
+					if (tomoRefineOptMode() == 2 && significant_num > 0 && block_dim > 0)
+					{
+						static std::atomic<unsigned long long> d2f3d_chk_ctr{0};
+						const unsigned long long cidx = d2f3d_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+						if (cidx < 8ULL || (cidx & 31ULL) == 0ULL)
+						{
+							XFLOAT *d_ref = nullptr;
+							if (cudaMalloc(&d_ref, significant_num * sizeof(XFLOAT)) == cudaSuccess)
+							{
+								cudaMemcpyAsync(d_ref, diff2s, significant_num * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, stream);
+								cuda_kernel_diff2_fine<true,true, D2F_BLOCK_SIZE_DATA3D, D2F_CHUNK_DATA3D><<<block_dim, D2F_BLOCK_SIZE_DATA3D, 0, stream>>>(
+									eulers, Fimgs_real, Fimgs_imag, trans_x, trans_y, trans_z, projector, corr_img, diff2s,
+									(unsigned)image_size, seed3d, orientation_num, translation_num, job_num_count,
+									rot_idx, trans_idx, job_idx, job_num, al3->d, al3->n);
+								cuda_kernel_diff2_fine<true,true, D2F_BLOCK_SIZE_DATA3D, D2F_CHUNK_DATA3D><<<block_dim, D2F_BLOCK_SIZE_DATA3D, 0, stream>>>(
+									eulers, Fimgs_real, Fimgs_imag, trans_x, trans_y, trans_z, projector, corr_img, d_ref,
+									(unsigned)image_size, seed3d, orientation_num, translation_num, job_num_count,
+									rot_idx, trans_idx, job_idx, job_num);
+								std::vector<XFLOAT> h_got(significant_num), h_ref(significant_num);
+								cudaMemcpyAsync(h_got.data(), diff2s, significant_num * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream);
+								cudaMemcpyAsync(h_ref.data(), d_ref, significant_num * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream);
+								cudaStreamSynchronize(stream);
+								cudaFree(d_ref);
+								double max_rel = 0.0;
+								for (size_t i = 0; i < significant_num; i++)
+								{
+									const double a = (double)h_got[i], b = (double)h_ref[i];
+									if (!std::isfinite(a) || !std::isfinite(b))
+										REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D diff2_fine non-finite");
+									const double rel = std::abs(a - b) / std::max(1.0, std::abs(b));
+									if (rel > max_rel) max_rel = rel;
+								}
+								if (max_rel > 1e-5)
+									REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 I93-P1-3D diff2_fine mismatch vs full-cube: max_rel=" + std::to_string(max_rel));
+								LAUNCH_HANDLE_ERROR(cudaGetLastError());
+								return;
+							}
+							else
+								cudaGetLastError();
+						}
+					}
+					cuda_kernel_diff2_fine<true,true, D2F_BLOCK_SIZE_DATA3D, D2F_CHUNK_DATA3D><<<block_dim, D2F_BLOCK_SIZE_DATA3D, 0, stream>>>(
+						eulers, Fimgs_real, Fimgs_imag, trans_x, trans_y, trans_z, projector, corr_img, diff2s,
+						(unsigned)image_size, seed3d, orientation_num, translation_num, job_num_count,
+						rot_idx, trans_idx, job_idx, job_num, al3->d, al3->n);
+				}
+				else
+#endif
 				AccUtilities::diff2_fine<true,true, D2F_BLOCK_SIZE_DATA3D, D2F_CHUNK_DATA3D>(
 					block_dim,
 					D2F_BLOCK_SIZE_DATA3D,
@@ -3046,6 +3653,7 @@ void runDiff2KernelFine(
 					job_idx,
 					job_num,
 					stream);
+			}
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 			else if (projector.mdlZ != 0 && fd2_v2 != nullptr && fd2_v2->d_shifted_compact != nullptr)
 			{
@@ -3074,6 +3682,24 @@ void runDiff2KernelFine(
 					static_cast<fd2fine::Workspace *>(fd2_v2->ws));
 				if (!ran_v2)
 				{
+					// Wave 2B P1(b) guard: when chunked T > 256 mode is active (0xFFFEu skip-sentinels in map),
+					// never fall back to full-T launchFinePre inside one chunk (would double-count diff2s or OOM).
+					bool is_chunked_fd2 = false;
+					if (fd2_v2->h_orig_to_compact != nullptr)
+					{
+						for (unsigned long ti = 0; ti < translation_num; ti++)
+						{
+							if (fd2_v2->h_orig_to_compact[ti] == (uint16_t)0xFFFEu)
+							{
+								is_chunked_fd2 = true;
+								break;
+							}
+						}
+					}
+					if (is_chunked_fd2)
+					{
+						REPORT_ERROR("B2-2 chunked fd2fine launch failed for T > 256 (refusing unsafe full-T fallback)");
+					}
 					static const bool elide = [] {
 						const char *flag = std::getenv("RELION_H7_FINE_ELIDE_BARRIERS");
 						return flag == nullptr || flag[0] == '\0' || flag[0] == '1';

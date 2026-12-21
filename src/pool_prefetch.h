@@ -22,9 +22,11 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -33,11 +35,31 @@
 #include "src/acc/settings.h"
 #include "src/filename.h"
 #include "src/image.h"
+#include "src/local_cache.h"
 #include "src/mrcs_reader.h"
 #include "src/multidim_array.h"
 
 namespace PoolPrefetch
 {
+
+// Query Linux /proc/meminfo MemAvailable in bytes (returns 0 if unavailable).
+inline uint64_t queryAvailableRamBytes()
+{
+	std::ifstream mi("/proc/meminfo");
+	std::string line;
+	while (std::getline(mi, line))
+	{
+		if (line.compare(0, 13, "MemAvailable:") == 0)
+		{
+			std::istringstream iss(line.substr(13));
+			uint64_t kb = 0;
+			if (iss >> kb)
+				return kb * 1024ULL;
+			break;
+		}
+	}
+	return 0;
+}
 
 inline size_t getPoolReaderThreads()
 {
@@ -406,27 +428,154 @@ inline void loadPoolImagesFast(
 			fallback_indices.insert(fallback_indices.end(), thread_fb[t].begin(), thread_fb[t].end());
 	}
 
+	const int tomo_io_opt = relion_cache::tomoIoOptMode();
 	if (!fallback_indices.empty())
 	{
-		fImageHandler hFile;
-		FileName fn_open_stack = "";
-		for (size_t k = 0; k < fallback_indices.size(); k++)
+		bool ran_parallel_fb = false;
+		if (tomo_io_opt > 0 && fallback_indices.size() > 1 && req_io > 1)
 		{
-			const size_t idx = fallback_indices[k];
-			const FileName &fn_img = resolved_fns[idx];
-			long int dump = 0;
-			FileName fn_stack;
-			fn_img.decompose(dump, fn_stack);
-			if (fn_stack != fn_open_stack)
+			struct FallbackGroup
 			{
-				hFile.openFile(fn_stack, WRITE_READONLY);
-				fn_open_stack = fn_stack;
+				FileName fn_stack;
+				std::vector<size_t> indices;
+			};
+			std::unordered_map<std::string, size_t> fb_to_idx;
+			std::vector<FallbackGroup> fb_groups;
+			fb_groups.reserve(fallback_indices.size());
+			for (size_t k = 0; k < fallback_indices.size(); k++)
+			{
+				const size_t idx = fallback_indices[k];
+				long int dump = 0;
+				FileName fn_stack;
+				resolved_fns[idx].decompose(dump, fn_stack);
+				auto it = fb_to_idx.find(fn_stack);
+				if (it == fb_to_idx.end())
+				{
+					fb_to_idx[fn_stack] = fb_groups.size();
+					fb_groups.push_back(FallbackGroup{fn_stack, {idx}});
+				}
+				else
+				{
+					fb_groups[it->second].indices.push_back(idx);
+				}
 			}
-			Image<RFLOAT> img;
-			img.readFromOpenFile(fn_img, hFile, -1, false);
-			img().setXmippOrigin();
-			out_imgs[idx].clear();
-			out_imgs[idx] = std::move(img());
+
+			const size_t n_fb_io = std::min<size_t>(req_io, fb_groups.size());
+			if (n_fb_io > 1)
+			{
+				ran_parallel_fb = true;
+				std::atomic<size_t> next_fb(0);
+				std::atomic<bool> fb_failed(false);
+				PoolReaderExecutor::instance().execute(n_fb_io, [&](size_t /*tid*/, std::vector<uint8_t> &/*raw_buf*/) {
+					try
+					{
+						while (!fb_failed.load(std::memory_order_relaxed))
+						{
+							const size_t g = next_fb.fetch_add(1, std::memory_order_relaxed);
+							if (g >= fb_groups.size())
+								break;
+							fImageHandler hFile;
+							hFile.openFile(fb_groups[g].fn_stack, WRITE_READONLY);
+							for (size_t r = 0; r < fb_groups[g].indices.size(); r++)
+							{
+								const size_t idx = fb_groups[g].indices[r];
+								Image<RFLOAT> img;
+								img.readFromOpenFile(resolved_fns[idx], hFile, -1, false);
+								img().setXmippOrigin();
+								out_imgs[idx].clear();
+								out_imgs[idx] = std::move(img());
+							}
+						}
+					}
+					catch (...)
+					{
+						fb_failed.store(true, std::memory_order_relaxed);
+						throw;
+					}
+				});
+			}
+		}
+
+		if (!ran_parallel_fb)
+		{
+			fImageHandler hFile;
+			FileName fn_open_stack = "";
+			for (size_t k = 0; k < fallback_indices.size(); k++)
+			{
+				const size_t idx = fallback_indices[k];
+				const FileName &fn_img = resolved_fns[idx];
+				long int dump = 0;
+				FileName fn_stack;
+				fn_img.decompose(dump, fn_stack);
+				if (fn_stack != fn_open_stack)
+				{
+					hFile.openFile(fn_stack, WRITE_READONLY);
+					fn_open_stack = fn_stack;
+				}
+				Image<RFLOAT> img;
+				img.readFromOpenFile(fn_img, hFile, -1, false);
+				img().setXmippOrigin();
+				out_imgs[idx].clear();
+				out_imgs[idx] = std::move(img());
+			}
+		}
+
+		// Live self-check (RELION_TOMO_IO_OPT=2): compare sampled whole-stack fallback slots
+		// per pool against fresh synchronous Image<RFLOAT>::read calls.
+		if (tomo_io_opt == 2)
+		{
+			static std::atomic<uint64_t> tomo_io_pool_seq(0);
+			const uint64_t pseq = tomo_io_pool_seq.fetch_add(1, std::memory_order_relaxed);
+			const size_t n_fb = fallback_indices.size();
+			const size_t sample_a = fallback_indices[static_cast<size_t>(pseq % n_fb)];
+			const size_t sample_b = fallback_indices[n_fb - 1];
+			const size_t sample_list[2] = { sample_a, sample_b };
+			const size_t n_samples = (sample_a == sample_b) ? 1 : 2;
+			double max_abs_diff = 0.0;
+
+			for (size_t si = 0; si < n_samples; si++)
+			{
+				const size_t idx = sample_list[si];
+				Image<RFLOAT> ref;
+				ref.read(resolved_fns[idx]);
+				ref().setXmippOrigin();
+				const MultidimArray<RFLOAT> &got = out_imgs[idx];
+				if (NSIZE(got) != NSIZE(ref()) ||
+				    ZSIZE(got) != ZSIZE(ref()) ||
+				    YSIZE(got) != YSIZE(ref()) ||
+				    XSIZE(got) != XSIZE(ref()) ||
+				    STARTINGZ(got) != STARTINGZ(ref()) ||
+				    STARTINGY(got) != STARTINGY(ref()) ||
+				    STARTINGX(got) != STARTINGX(ref()) ||
+				    NZYXSIZE(got) != NZYXSIZE(ref()))
+				{
+					REPORT_ERROR("RELION_TOMO_IO_OPT=2 self-check FAILED: shape/origin mismatch on " + std::string(resolved_fns[idx]));
+				}
+				const size_t npix = static_cast<size_t>(NZYXSIZE(got));
+				const RFLOAT *gp = MULTIDIM_ARRAY(got);
+				const RFLOAT *rp = MULTIDIM_ARRAY(ref());
+				for (size_t p = 0; p < npix; p++)
+				{
+					const double gv = static_cast<double>(gp[p]);
+					const double rv = static_cast<double>(rp[p]);
+					if (std::isnan(gv) && std::isnan(rv))
+						continue;
+					const double d = std::fabs(gv - rv);
+					if (d > 0.0 || !std::isfinite(d))
+					{
+						REPORT_ERROR("RELION_TOMO_IO_OPT=2 self-check FAILED on " + std::string(resolved_fns[idx])
+							+ " element " + std::to_string(p) + ": diff=" + std::to_string(d));
+					}
+					if (d > max_abs_diff)
+						max_abs_diff = d;
+				}
+			}
+			if (pseq < 2)
+			{
+				std::cout << " [RELION_TOMO_IO_OPT=2] PASS: verified " << n_samples
+				          << " whole-stack fallback entries against synchronous Image::read (pool="
+				          << pseq << ", n_fallback=" << n_fb << ", max_abs_diff=" << max_abs_diff << ")" << std::endl;
+			}
 		}
 	}
 
@@ -540,6 +689,13 @@ public:
 		}
 		if (err_out)
 			std::rethrow_exception(err_out);
+	}
+
+	void clearRecycle()
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		if (!busy_)
+			recycle_imgs_.clear();
 	}
 
 	void shutdown()

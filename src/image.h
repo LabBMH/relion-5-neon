@@ -345,7 +345,9 @@ public:
 		else
 		{
 			fimg = NULL;
-			if (mode == WRITE_READONLY && (ext_name == "mrcs" || ext_name == "MRCS") && relion_cache::isEnabled())
+			const bool cache_ext_ok = (ext_name == "mrcs" || ext_name == "MRCS") ||
+			    (relion_cache::tomoIoOptMode() > 0 && (ext_name == "mrc" || ext_name == "MRC"));
+			if (mode == WRITE_READONLY && cache_ext_ok && relion_cache::isEnabled())
 			{
 				relion_cache::OpenResult cres = relion_cache::openForRead(fileName);
 				if (cres.fd >= 0)

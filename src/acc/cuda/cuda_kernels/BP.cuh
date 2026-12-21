@@ -251,7 +251,9 @@ __global__ void cuda_kernel_backproject3D(
 		unsigned mdl_x,
 		unsigned mdl_y,
 		int mdl_inity,
-		int mdl_initz)
+		int mdl_initz,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		unsigned active_num = 0u)
 {
 	const unsigned tid = threadIdx.x;
 	const unsigned img = blockIdx.x;
@@ -314,16 +316,18 @@ __global__ void cuda_kernel_backproject3D(
 
 	const unsigned img_xy = img_x * img_y;
 	const size_t mdl_xy = (size_t)mdl_x * (size_t)mdl_y;
-	const unsigned pixel_pass_num = (unsigned)ceilfracf(img_xyz, BLOCK_SZ);
+	const unsigned n_pix = (DATA3D && g_active_idx != nullptr) ? active_num : img_xyz;
+	const unsigned pixel_pass_num = (unsigned)ceilfracf(n_pix, BLOCK_SZ);
 	unsigned p_idx = (pixel_pass_num > 0) ? (img % pixel_pass_num) : 0;
 
 	for (unsigned pass = 0; pass < pixel_pass_num; pass++)
 	{
-		const unsigned pixel = (p_idx * BLOCK_SZ) + tid;
+		const unsigned slot = (p_idx * BLOCK_SZ) + tid;
 		p_idx = (p_idx + 1 == pixel_pass_num) ? 0 : (p_idx + 1);
 
-		if (pixel >= img_xyz)
+		if (slot >= n_pix)
 			continue;
+		const unsigned pixel = (DATA3D && g_active_idx != nullptr) ? __ldg(&g_active_idx[slot]) : slot;
 
 		int x, y, z = 0;
 		if (DATA3D)
@@ -544,7 +548,9 @@ __global__ void cuda_kernel_backproject3D_SGD(
 		unsigned mdl_x,
 		unsigned mdl_y,
 		int mdl_inity,
-		int mdl_initz)
+		int mdl_initz,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		unsigned active_num = 0u)
 {
 	const unsigned tid = threadIdx.x;
 	const unsigned img = blockIdx.x;
@@ -606,18 +612,20 @@ __global__ void cuda_kernel_backproject3D_SGD(
 
 	const unsigned img_xy = img_x * img_y;
 	const size_t mdl_xy = (size_t)mdl_x * (size_t)mdl_y;
-	const unsigned pixel_pass_num = (unsigned)ceilfracf(img_xyz, BLOCK_SZ);
+	const unsigned n_pix = (DATA3D && g_active_idx != nullptr) ? active_num : img_xyz;
+	const unsigned pixel_pass_num = (unsigned)ceilfracf(n_pix, BLOCK_SZ);
 	unsigned p_idx = (pixel_pass_num > 0) ? (img % pixel_pass_num) : 0;
 	const bool same_pad = (projector.padding_factor == padding_factor);
 	const XFLOAT pad_ratio = same_pad ? (XFLOAT)1.0 : (projector.padding_factor / padding_factor);
 
 	for (unsigned pass = 0; pass < pixel_pass_num; pass++)
 	{
-		const unsigned pixel = (p_idx * BLOCK_SZ) + tid;
+		const unsigned slot = (p_idx * BLOCK_SZ) + tid;
 		p_idx = (p_idx + 1 == pixel_pass_num) ? 0 : (p_idx + 1);
 
-		if (pixel >= img_xyz)
+		if (slot >= n_pix)
 			continue;
+		const unsigned pixel = (DATA3D && g_active_idx != nullptr) ? __ldg(&g_active_idx[slot]) : slot;
 
 		int x, y, z = 0;
 		if (DATA3D)
@@ -1308,7 +1316,9 @@ __global__ void __launch_bounds__(BP8_THREADS) cuda_kernel_backproject3D_bp8(
 		int in_r = 0,
 		int in_rep = 1,
 		size_t in_xyz = 0,
-		AccProjectorKernel projector = AccProjectorKernel())
+		AccProjectorKernel projector = AccProjectorKernel(),
+		unsigned trans_stride = 0u,
+		unsigned trans_offset = 0u)
 {
 	__shared__ __align__(8) XFLOAT s_pw[PACK ? 2 * BP8_CAP_PAIRS : BP8_CAP_PAIRS];
 	__shared__ XFLOAT s_ptx[(TAB == 0 || TAB == 2) ? BP8_CAP_PAIRS : 1], s_pty[(TAB == 0 || TAB == 2) ? BP8_CAP_PAIRS : 1];
@@ -1415,7 +1425,10 @@ __global__ void __launch_bounds__(BP8_THREADS) cuda_kernel_backproject3D_bp8(
 			bool sig = false;
 			if (f < nflat)
 			{
-				w = g_weights[(size_t)o0 * translation_num + f];
+				const size_t w_idx = (trans_stride == 0u)
+					? ((size_t)o0 * (size_t)translation_num + (size_t)f)
+					: ((size_t)(o0 + f / translation_num) * (size_t)trans_stride + (size_t)trans_offset + (size_t)(f % translation_num));
+				w = g_weights[w_idx];
 				sig = (w >= significant_weight);
 			}
 			const unsigned mask = __ballot_sync(0xffffffffu, sig);
