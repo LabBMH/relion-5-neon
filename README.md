@@ -73,12 +73,20 @@ Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush a
 
 ---
 
-## Quick Build & Verification
+## Quick Install & Validation
 
-See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for prerequisites, Blackwell (`sm_120`) CUDA 12.8+ flags, and out-of-process `neon_tools/` setup recipes (Blush daemon, CTFFIND 5.0.2, Topaz v0.3.21, SideSplitter GPU, spIsoNet, RECOVAR, pyem, `relion_neon_diag`).
+See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for prerequisites, custom multi-arch cluster builds (`--cuda-arch "75;86;89;120"`), and validation steps. Both commands below auto-detect GPUs, build with `-O3 -march=native` (and `Ninja` if available), run all Catch2 tests, and run the SPA + STA smoke test:
+
+```bash
+# Core RELION-5 Neon only (SPA + Cryo-ET/STA + relion_neon_diag)
+git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh
+
+# Core RELION-5 Neon + all out-of-process companion tools (Blush daemon, CTFFIND 5.0.2, Topaz, pyem, SideSplitter GPU, spIsoNet, RECOVAR)
+git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh --with-tools
+```
 
 <details>
-<summary><b>Click to expand: CMake Multi-Arch Build & Unit Test Commands</b></summary>
+<summary><b>Click to expand: Manual CMake Multi-Arch Build Commands</b></summary>
 
 ```bash
 git clone https://github.com/LabBMH/relion-5-neon.git
@@ -93,7 +101,7 @@ cmake .. \
 
 make -j$(nproc)
 ./bin/tests                              # 17,892,091 Catch2 assertions across 23 test cases
-../neon_tools/verify_relion_neon.sh      # Optional fast GPU/MPI/Blush node smoke test
+../neon_tools/verify_relion_neon.sh      # Optional fast GPU/MPI/SPA+STA node smoke test
 ```
 
 </details>

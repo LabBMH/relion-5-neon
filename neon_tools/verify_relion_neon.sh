@@ -8,6 +8,9 @@
 #   - Pass --no-gpu for a 0-VRAM / 0-GPU check.
 set -euo pipefail
 
+export LC_NUMERIC=C
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+
 NO_GPU=0
 MIN_FREE_MIB=1500
 FORCED_GPU=""
@@ -101,10 +104,10 @@ fi
 
 # 5. Blush daemon Python + PyTorch + weights check (0 GPU VRAM allocated)
 echo "[5/8] Blush persistent daemon & PyTorch environment"
-PY_EXE="$(grep -m1 '^python_executable=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
-BLUSH_DIR="$(grep -m1 '^blush_source_dir=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
-TORCH_HOME_CFG="$(grep -m1 '^torch_home=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
-if [[ -x "${PY_EXE}" && -d "${BLUSH_DIR}" ]]; then
+PY_EXE="$(grep -m1 '^python_executable=' "${NEON_BIN}/relion_python_blush" 2>/dev/null | cut -d'"' -f2 || true)"
+BLUSH_DIR="$(grep -m1 '^blush_source_dir=' "${NEON_BIN}/relion_python_blush" 2>/dev/null | cut -d'"' -f2 || true)"
+TORCH_HOME_CFG="$(grep -m1 '^torch_home=' "${NEON_BIN}/relion_python_blush" 2>/dev/null | cut -d'"' -f2 || true)"
+if [[ -n "${PY_EXE}" && -x "${PY_EXE}" && -n "${BLUSH_DIR}" && -d "${BLUSH_DIR}" ]]; then
     BLUSH_CHECK="$(PYTHONPATH="${BLUSH_DIR}" TORCH_HOME="${TORCH_HOME_CFG}" "${PY_EXE}" -c "
 import os, torch, relion_blush.daemon, relion_blush.command_line
 has_cuda = torch.cuda.is_available()
@@ -123,6 +126,8 @@ print(f'torch={torch.__version__} cuda={has_cuda} gpus={n_dev} daemon_mod={os.pa
     else
         warn "No cached Blush weights found yet in ${TORCH_HOME_CFG} (will download on first --blush run)"
     fi
+elif [[ -z "${BLUSH_DIR}" ]]; then
+    warn "Optional Blush Neon daemon not configured (core-only build; install with ./scripts/install_relion_neon.sh --with-tools to enable)"
 else
     fail "Blush python (${PY_EXE}) or source dir (${BLUSH_DIR}) missing"
 fi
@@ -149,7 +154,14 @@ else
         trap 'rm -rf "${TMPDIR}"' EXIT
 
         # Generate tiny 32x32x32 reference + 8 synthetic 32x32 particles + STAR file (~200 KB)
-        "${PY_EXE}" - "${TMPDIR}" << 'PYGEN'
+        GEN_PY="${PY_EXE}"
+        if [[ -z "${GEN_PY}" || ! -x "${GEN_PY}" ]]; then
+            GEN_PY="$(command -v python3 || true)"
+        fi
+        if [[ -z "${GEN_PY}" ]]; then
+            fail "No python3 interpreter found to generate synthetic smoke-test MRC files"
+        fi
+        "${GEN_PY}" - "${TMPDIR}" << 'PYGEN'
 import os, sys, struct, math
 
 out_dir = sys.argv[1]
@@ -331,6 +343,17 @@ else
     else
         ok "All 5 STA GPU binaries resolved on PATH"
     fi
+fi
+
+# Companion tools summary (informational; optional tools never fail core-only builds)
+FOUND_COMPANIONS=()
+for tool in ctffind5_neon sidesplitter_neon relion_neon_diag relion_csparc2star relion_spisonet_neon relion_recovar; do
+    if [[ -x "${NEON_BIN}/${tool}" ]]; then
+        FOUND_COMPANIONS+=("${tool}")
+    fi
+done
+if [[ "${#FOUND_COMPANIONS[@]}" -gt 0 ]]; then
+    ok "Companion tools present in ${NEON_BIN}: ${FOUND_COMPANIONS[*]}"
 fi
 
 echo "================================================================"
