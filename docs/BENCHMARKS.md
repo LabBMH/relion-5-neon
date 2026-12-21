@@ -122,17 +122,17 @@ Across all 5 workstations, **`1,571 / 1,579`** public benchmark jobs passed (`99
 
 ![Hardware Scaling Unlock and Cold-Cache NVMe vs NFS](benchmarks/fig8_hardware_scaling_and_io.png)
 
-*Figure 8: Relative 2-GPU throughput normalized to `2x RTX 4000 Ada` under Stock 5.1.1 vs Neon `v5.0.3` (Panel A) and strictly cold-cache (`drop_caches`) local NVMe vs shared NFS timings on `20k 360^3` 3-iteration `Refine3D` (Panel B).*
+*Figure 8: Relative 2-GPU throughput normalized to `2x RTX 4000 Ada` under Stock 5.1.1 vs Neon `v5.0.4` (Panel A) and strictly cold-cache (`drop_caches`) local NVMe vs shared NFS timings on `20k 360^3` 3-iteration `Refine3D` (Panel B).*
 
 Two system-level findings stand out across our controlled workstation comparisons:
 
 1. **Stock RELION 5.1.1 flattens faster GPUs; Neon unlocks the hardware**:
    - On `80S it021 (105k)`, Stock RELION actually ran `2x RTX 4090` (`315.5 s`, `0.93x`) **slower** than `2x RTX 4000 Ada` (`294.6 s`, `1.00x`), and left `2x RTX PRO 4000 Blackwell` (`299.9 s`, `0.98x`) completely flat despite identical `12C TR PRO 7945WX / 250 GiB RAM` host twins!
-   - Under Neon `v5.0.3`, clean silicon scaling re-emerges: `2x RTX 4090` (`32.3 s`, **`1.56x`**) > `2x RTX PRO 4000 Blackwell` (`41.6 s`, **`1.22x`**) > `2x RTX 4000 Ada` (`50.6 s`, `1.00x`).
+   - Under Neon `v5.0.4`, clean silicon scaling re-emerges: `2x RTX 4090` (`32.3 s`, **`1.56x`**) > `2x RTX PRO 4000 Blackwell` (`41.6 s`, **`1.22x`**) > `2x RTX 4000 Ada` (`50.6 s`, `1.00x`).
    - On the controlled **Blackwell vs Ada** twin comparison (`Workstation E` vs `Workstation B`, identical CPU/RAM), Blackwell leads by **`1.15x-1.22x`** on standard 3D refinement and jumps to **`1.38x-1.79x`** on Blush-regularized 3D workloads (`Refine3D+Blush 20k` `1.38x`, `Class3D+Blush 20k` `1.58x`, `512^3+Blush` `1.67x`, `360^3 Skip K=8 + Blush` `1.79x`), reflecting Blackwell's higher GDDR7 bandwidth and 5th-generation Tensor Core throughput.
-2. **Cold- & Warm-Cache Shared NFS I/O (`v5.0.3` `RELION_IO_NFS_OPT=1` & `--auto_scratch`)**:
+2. **Cold- & Warm-Cache Shared NFS I/O (`RELION_IO_NFS_OPT=1`, `--auto_scratch`, and `v5.0.4` `RELION_LOCAL_CACHE_DIR`)**:
    - With Linux page caches explicitly evicted before every run (`20k 360^3`, 3-iter `Refine3D`), Neon streaming from local NVMe finishes in **`37.1 s`**, whereas streaming directly from shared NFS took **`423.0 s`** (**`11.4x` slower**), and even NFS `--preread_images` (`144.7 s`) remained **`4.1x` slower** than local NVMe (`35.3 s`).
-   - In `v5.0.3`, `RELION_IO_NFS_OPT=1` speeds up warm-cache multi-file NFS reads across `1,082` `.mrcs` stacks (`ulimit -Sn 1024`) by **`2.94x`** on first pass (`300.6 -> 102.3 ms`) and **`2.46x`** steady-state (`16.09 -> 6.55 ms/it`). On single-stack `20k` NFS (`ribo20k.mrcs`) controlled A/B tests (archived in `benchmark_data.json` / `nfs_ab_results.json`), `RELION_IO_NFS_OPT=1` reduces streaming time from `98.9 s -> 91.5 s`, while opt-in **`--auto_scratch`** stages to local NVMe and drops runtime to **`55.2 s`** (matching `--preread_images` at `54.4 s`, with `42%` less host RAM as measured in `v503_b6_nfs`: `32.3 -> 18.8 GiB`). Always pair Neon with `--scratch_dir` or `--auto_scratch` on local NVMe whenever raw particle stacks live on network storage.
+   - In `v5.0.3`, `RELION_IO_NFS_OPT=1` sped up warm-cache multi-file NFS reads across `1,082` `.mrcs` stacks (`ulimit -Sn 1024`) by **`2.94x`** on first pass (`300.6 -> 102.3 ms`) and **`2.46x`** steady-state (`16.09 -> 6.55 ms/it`). On single-stack `20k` NFS (`ribo20k.mrcs`) controlled A/B tests (archived in `benchmark_data.json` / `nfs_ab_results.json`), `RELION_IO_NFS_OPT=1` reduced streaming time from `98.9 s -> 91.5 s`, while opt-in **`--auto_scratch`** staged to local NVMe and dropped runtime to **`55.2 s`** (matching `--preread_images` at `54.4 s`, with `42%` less host RAM as measured in `v503_b6_nfs`: `32.3 -> 18.8 GiB`). Starting in **`v5.0.4`**, pair Neon with the persistent source-mirrored **`RELION_LOCAL_CACHE_DIR`** (plus async 3D checkpoints, 1-movie prefetch, and local stage-out; see [`STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md)) or legacy `--scratch_dir` / `--auto_scratch` whenever raw particle stacks live on network storage.
 
 ---
 
@@ -153,7 +153,7 @@ Two system-level findings stand out across our controlled workstation comparison
 
 *Figure 4: 100% public large-box scaling using `30,000` EMPIAR-10028 80S particles upsampled to `448^3` and `512^3` (`--pad 2`, 3 iterations) across `2x RTX 4090 (24 GiB)`, `2x RTX PRO 4000 Blackwell (24 GiB)`, and `2x RTX 4000 Ada (20 GiB)` with zero manual `--free_gpu_memory` flags and zero OOMs.*
 
-| Box Size & Mode (`30k` Public 80S, `--pad 2`, 3 it) | Hardware | Stock 5.1.1 | Neon `v5.0.3` | Speedup | Neon Peak VRAM | Notes |
+| Box Size & Mode (`30k` Public 80S, `--pad 2`, 3 it) | Hardware | Stock 5.1.1 | Neon `v5.0.4` | Speedup | Neon Peak VRAM | Notes |
 |---|---|---:|---:|---:|---:|---|
 | **`360^3` Refine3D Std / Blush** | `2x RTX 4090 (24G)` | `172.7` / `401.7 s` | **`43.4`** / **`84.9 s`** | **`3.98x`** / **`4.73x`** | `7.3` / `9.4 GiB` | Clean headroom |
 | **`448^3` Refine3D Std / Blush** | `2x RTX 4090 (24G)` | `324.7` / `834.8 s` | **`60.6`** / **`101.5 s`** | **`5.36x`** / **`8.23x`** | `12.8` / `15.8 GiB` | Zero tuning |
