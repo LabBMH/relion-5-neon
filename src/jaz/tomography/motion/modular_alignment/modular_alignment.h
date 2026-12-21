@@ -819,12 +819,12 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 					if (ad > maxGradDiff) maxGradDiff = ad;
 					if (ar > maxGradRef) maxGradRef = ar;
 				}
-				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
-				if (!std::isfinite(gradRel) || !(gradRel <= 1e-10))
+				const double gradTol = 1e-10 * std::max(1.0, maxGradRef) + 1e-13 * std::abs(refCost);
+				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
 				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: rel_err="
-						<< gradRel << ", maxDiff=" << maxGradDiff << ", maxRef=" << maxGradRef
-						<< ", eval=" << evalIdx);
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="
+						<< maxGradDiff << ", tol=" << gradTol << ", maxRef=" << maxGradRef
+						<< ", refCost=" << refCost << ", eval=" << evalIdx);
 				}
 			}
 		}
@@ -1154,7 +1154,9 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValueCpu(
 			if (ad > maxGradDiff) maxGradDiff = ad;
 			if (ar > maxGradRef) maxGradRef = ar;
 		}
-		const double gradTol = 1e-11 * std::max(1.0, maxGradRef);
+		// At L-BFGS convergence the true gradient approaches zero via cancellation of
+		// O(|refCost|) particle/frame terms, so include an O(1e-14 * |refCost|) FP64 floor.
+		const double gradTol = 1e-11 * std::max(1.0, maxGradRef) + 1e-14 * std::abs(refCost);
 		if (!(maxGradDiff <= gradTol))
 		{
 			REPORT_ERROR_STR("ModularAlignment::gradAndValue live self-check grad mismatch: maxDiff="

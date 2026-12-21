@@ -9385,12 +9385,12 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
 						if (dense_pairs != d10_res.sig_pairs)
 						{
 							if (baseMLO->mymodel.ref_dim == 2)
-							{
 								d10_2d::totals().mismatches++;
-								std::fprintf(stderr, "D10_2D_1P=2 mismatch iter=%d part=%ld dense_n=%zu sparse_n=%zu sw_dense=%.8g sw_sparse=%.8g mw_dense=%.8g mw_sparse=%.8g\n",
-									baseMLO->iter, (long)op.part_id, dense_pairs.size(), d10_res.sig_pairs.size(),
-									(double)op.sum_weight, d10_res.sum_weight, (double)op.max_weight, (double)d10_res.max_weight);
-							}
+							std::fprintf(stderr, "D10_1P=2 mismatch iter=%d part=%ld is_tomo=%d K=%lu nr_imgs=%d dense_n=%zu sparse_n=%zu sw_dense=%.8g sw_sparse=%.8g sigw_dense=%.8g sigw_sparse=%.8g mw_dense=%.8g mw_sparse=%.8g\n",
+								baseMLO->iter, (long)op.part_id, (int)op.is_tomo, (unsigned long)(sp.iclass_max - sp.iclass_min + 1), (int)sp.nr_images,
+								dense_pairs.size(), d10_res.sig_pairs.size(),
+								(double)op.sum_weight, d10_res.sum_weight, (double)op.significant_weight, (double)d10_res.significant_weight,
+								(double)op.max_weight, (double)d10_res.max_weight);
 							REPORT_ERROR("RELION_D10_SPARSE_CAND=2 self-check: sparse significant set differs from dense");
 						}
 						if (baseMLO->mymodel.ref_dim == 2) d10_2d::totals().checked++;

@@ -744,7 +744,7 @@ void CtfRefinementProgram::refineDefocus(
 					prediction(0,0) = fComplex(0.f, 0.f);
 
 					BufferedImage<EvenData>& even_out = evenData_thread[th];
-					const float prdScale = signScale * ctf.scale;
+					const double prdScale = static_cast<double>(signScale) * ctf.scale;
 
 					for (int y = 0; y < s; y++)
 					{
