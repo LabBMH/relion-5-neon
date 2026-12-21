@@ -144,13 +144,33 @@ static unsigned computeDesiredProjectorCount(
 	if (backprojectors != NULL)
 	{
 		const unsigned nr_bproj = (unsigned)baseMLO->wsum_model.BPref.size();
+#ifndef ACC_DOUBLE_PRECISION
+		const bool allow_compact = (bpCompactMode() >= 1 &&
+		                            baseMLO->mymodel.data_dim != 3 &&
+		                            !baseMLO->do_gpu_skip_align &&
+		                            !baseMLO->do_skip_align &&
+		                            !baseMLO->mayUseVdamGpuMstep());
+#endif
 		for (unsigned ib = 0; ib < nr_bproj; ib++)
 		{
-			const size_t need_bp = (size_t)baseMLO->wsum_model.BPref[ib].data.xdim *
-			                       (size_t)baseMLO->wsum_model.BPref[ib].data.ydim *
-			                       (size_t)baseMLO->wsum_model.BPref[ib].data.zdim;
+			const auto &bpr = baseMLO->wsum_model.BPref[ib];
+			const int bpr_z = std::max(1, (int)bpr.data.zdim);
+			size_t need_bp = (size_t)bpr.data.xdim *
+			                 (size_t)bpr.data.ydim *
+			                 (size_t)bpr_z;
+#ifndef ACC_DOUBLE_PRECISION
+			if (allow_compact)
+			{
+				const bpcompact::BpCompactPlan plan = bpcompact::buildBpCompactPlan(
+						(int)bpr.data.xdim, (int)bpr.data.ydim, bpr_z,
+						(int)bpr.data.yinit, (int)bpr.data.zinit,
+						(int)bpr.r_max, (double)bpr.padding_factor);
+				if (plan.eligible)
+					need_bp = plan.compact_xyz;
+			}
+#endif
 			const size_t cur_bp = (ib < backprojectors->size() && (*backprojectors)[ib].d_mdlReal != NULL)
-			                      ? (*backprojectors)[ib].mdlXYZ : 0;
+			                      ? (*backprojectors)[ib].deviceVoxelCount() : 0;
 			if (need_bp > cur_bp)
 				extra_bytes += (need_bp - cur_bp) * (size_t)(3 * sizeof(XFLOAT));
 		}
@@ -632,9 +652,14 @@ void MlDeviceBundle::setupFixedSizedObjects()
 
 	uploadProjectors(NULL);
 
+	const bool allow_compact = (baseMLO->mymodel.data_dim != 3 &&
+	                            !baseMLO->do_gpu_skip_align &&
+	                            !baseMLO->do_skip_align &&
+	                            !baseMLO->mayUseVdamGpuMstep());
 	for (unsigned imodel = 0; imodel < nr_bproj; imodel++)
 	{
 		backprojectors[imodel].setInnerBprojCountHint((int)nr_bproj);
+		backprojectors[imodel].setCompactAllowed(allow_compact);
 		backprojectors[imodel].setMdlDim(
 				baseMLO->wsum_model.BPref[imodel].data.xdim,
 				baseMLO->wsum_model.BPref[imodel].data.ydim,
@@ -811,7 +836,8 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 			{
 				if (backprojectors[imodel].mdlX != baseMLO->wsum_model.BPref[imodel].data.xdim ||
 				    backprojectors[imodel].mdlY != baseMLO->wsum_model.BPref[imodel].data.ydim ||
-				    backprojectors[imodel].mdlZ != std::max(1, (int)baseMLO->wsum_model.BPref[imodel].data.zdim))
+				    backprojectors[imodel].mdlZ != std::max(1, (int)baseMLO->wsum_model.BPref[imodel].data.zdim) ||
+				    backprojectors[imodel].maxR != baseMLO->wsum_model.BPref[imodel].r_max)
 				{
 					any_dim_changed = true;
 					break;
@@ -828,11 +854,20 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 	if (backprojectors.size() != nr_bproj)
 		backprojectors.resize(nr_bproj);
 
+	const bool allow_compact = (baseMLO->mymodel.data_dim != 3 &&
+	                            !baseMLO->do_gpu_skip_align &&
+	                            !baseMLO->do_skip_align &&
+	                            !baseMLO->mayUseVdamGpuMstep());
 	for (unsigned imodel = 0; imodel < nr_bproj; imodel++)
 	{
 		const XFLOAT *prev_mdl_real = backprojectors[imodel].d_mdlReal;
 		const size_t prev_xyz = backprojectors[imodel].mdlXYZ;
+		const int prev_maxR = backprojectors[imodel].maxR;
+#ifndef ACC_DOUBLE_PRECISION
+		const size_t prev_compact_xyz = backprojectors[imodel].compactXYZ;
+#endif
 		backprojectors[imodel].setInnerBprojCountHint((int)nr_bproj);
+		backprojectors[imodel].setCompactAllowed(allow_compact);
 		backprojectors[imodel].setMdlDim(
 				baseMLO->wsum_model.BPref[imodel].data.xdim,
 				baseMLO->wsum_model.BPref[imodel].data.ydim,
@@ -841,7 +876,14 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 				baseMLO->wsum_model.BPref[imodel].data.zinit,
 				baseMLO->wsum_model.BPref[imodel].r_max,
 				baseMLO->wsum_model.BPref[imodel].padding_factor);
-		const bool dim_changed = (prev_mdl_real == NULL) || (prev_mdl_real != backprojectors[imodel].d_mdlReal) || (prev_xyz != backprojectors[imodel].mdlXYZ);
+		const bool dim_changed = (prev_mdl_real == NULL) ||
+		                         (prev_mdl_real != backprojectors[imodel].d_mdlReal) ||
+		                         (prev_xyz != backprojectors[imodel].mdlXYZ) ||
+		                         (prev_maxR != backprojectors[imodel].maxR)
+#ifndef ACC_DOUBLE_PRECISION
+		                         || (prev_compact_xyz != backprojectors[imodel].compactXYZ)
+#endif
+		                         ;
 		if (dim_changed || backprojectors[imodel].d_mdlReal == NULL)
 			backprojectors[imodel].initMdl();
 		else
@@ -1571,6 +1613,8 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					{
 						og_cache.d_projs[c] = AccProjectorKernel::makeKernel(bundle->projectors[c], imgX, imgY, 1, baseMLO->mymodel.PPref[c].r_max);
 						const AccBackprojector &bp = bundle->backprojectors[c];
+						if (bp.isCompact())
+							REPORT_ERROR("BUG: SkipAlignBPParam received compact backprojector");
 						SkipAlignBPParam pbp;
 						pbp.d_mdlReal = bp.d_mdlReal;
 						pbp.d_mdlImag = bp.d_mdlImag;

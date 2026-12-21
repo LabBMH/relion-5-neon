@@ -65,6 +65,7 @@
 #include "src/i49_writer.h"
 #ifdef _CUDA_ENABLED
     #include "src/acc/cuda/cuda_ml_optimiser.h"
+    #include "src/acc/cuda/cuda_settings.h"
     #include "src/acc/cuda/vdam_gpu_mstep.h"
     #ifdef CUDA_PROFILING
         #include <nvtx3/nvToolsExt.h>
@@ -259,7 +260,7 @@ void MlOptimiser::teardownGpuBundles()
 }
 
 #ifdef _CUDA_ENABLED
-bool MlOptimiser::canUseVdamGpuMstepThisIter() const
+bool MlOptimiser::mayUseVdamGpuMstep() const
 {
 	if (vdam_mstep::vdamGpuMstepMode() <= 0)
 		return false;
@@ -279,8 +280,6 @@ bool MlOptimiser::canUseVdamGpuMstepThisIter() const
 		return false;
 	if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != 2 * sizeof(double))
 		return false;
-	if (accDataBundles.empty() || accDataBundles.size() != gpuDevices.size())
-		return false;
 	if (wsum_model.BPref.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Iref.size() < (size_t)mymodel.nr_classes ||
 	    mymodel.Igrad1.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Igrad2.size() < (size_t)mymodel.nr_classes)
 		return false;
@@ -298,6 +297,15 @@ bool MlOptimiser::canUseVdamGpuMstepThisIter() const
 		if (bp0_chk.pad_size != expected_pad_size)
 			return false;
 	}
+	return true;
+}
+
+bool MlOptimiser::canUseVdamGpuMstepThisIter() const
+{
+	if (!mayUseVdamGpuMstep())
+		return false;
+	if (accDataBundles.empty() || accDataBundles.size() != gpuDevices.size())
+		return false;
 	return true;
 }
 
@@ -6310,6 +6318,11 @@ void MlOptimiser::expectation()
                     bp_views[i].d_weight.resize(n_bproj);
                     for (int j = 0; j < n_bproj; j++)
                     {
+                        if (b->backprojectors[j].isCompact())
+                        {
+                            ptrs_ok = false;
+                            break;
+                        }
                         b->backprojectors[j].flushInnerToMdl();
                         bp_views[i].d_real[j] = b->backprojectors[j].d_mdlReal;
                         bp_views[i].d_imag[j] = b->backprojectors[j].d_mdlImag;
@@ -6317,6 +6330,7 @@ void MlOptimiser::expectation()
                         if (!bp_views[i].d_real[j] || !bp_views[i].d_imag[j] || !bp_views[i].d_weight[j])
                             ptrs_ok = false;
                     }
+                    if (!ptrs_ok) break;
                 }
                 if (ptrs_ok)
                 {
@@ -6418,13 +6432,39 @@ void MlOptimiser::expectation()
             for (int j = 0; j < b->backprojectors.size(); j++)
             {
                 unsigned long s = wsum_model.BPref[j].data.nzyxdim;
-                stage.ensure(s);
+                unsigned long dl_elems = (unsigned long)b->backprojectors[j].deviceVoxelCount();
+                stage.ensure(dl_elems);
 
-                b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
+                b->backprojectors[j].getDeviceMdlData(stage.reals, stage.imags, stage.weights);
 
                 Complex* dst_d = wsum_model.BPref[j].data.data;
                 RFLOAT*  dst_w = wsum_model.BPref[j].weight.data;
                 const XFLOAT *src_r = stage.reals, *src_i = stage.imags, *src_w = stage.weights;
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+                if (b->backprojectors[j].isCompact())
+                {
+                    if (bpCompactMode() == 2)
+                    {
+                        size_t bad_pad = 0;
+                        if (!bpcompact::checkCompactPaddingZero(src_r, src_i, src_w, b->backprojectors[j].compactHostPlanes, bad_pad))
+                            REPORT_ERROR("RELION_BP_COMPACT=2 Level B canary FAILED (non-MPI): non-zero compact padding voxels=" + std::to_string(bad_pad));
+                    }
+                    bpcompact::expandCompactToBPref(
+                            src_r, src_i, src_w, dst_d, dst_w,
+                            b->backprojectors[j].mdlX, b->backprojectors[j].mdlY, b->backprojectors[j].mdlZ,
+                            b->backprojectors[j].compactHostPlanes, overwrite_bpref, nr_threads);
+                    if (bpCompactMode() == 2)
+                    {
+                        size_t bad_out = 0;
+                        if (!bpcompact::checkOutsideSupportZero(
+                                dst_d, dst_w,
+                                b->backprojectors[j].mdlX, b->backprojectors[j].mdlY, b->backprojectors[j].mdlZ,
+                                b->backprojectors[j].compactHostPlanes, bad_out))
+                            REPORT_ERROR("RELION_BP_COMPACT=2 Level B canary FAILED (non-MPI): non-zero outside-support voxels=" + std::to_string(bad_out));
+                    }
+                }
+                else
+#endif
                 if (overwrite_bpref)
                 {
                     #pragma omp parallel for schedule(static) num_threads(nr_threads) if(s > 131072)

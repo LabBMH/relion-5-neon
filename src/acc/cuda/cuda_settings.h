@@ -178,4 +178,24 @@ inline int tomoRefineOptMode()
 	return mode;
 }
 
+// Z-plane compact 3D device back-projector runtime toggle:
+// 0 = off (dense volume), 1 = on (default), 2 = live self-check vs dense.
+// Respects RELION_STOCK_PARITY=1 -> 0.
+inline int bpCompactMode()
+{
+	static const int mode = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_BP_COMPACT");
+		if (e == nullptr || e[0] == '\0')
+			return 1;
+		int v = std::atoi(e);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return mode;
+}
+
 #endif /* CUDA_SETTINGS_H_ */

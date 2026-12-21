@@ -37,6 +37,7 @@
 #include <sstream>
 #ifdef _CUDA_ENABLED
 	#include "src/acc/cuda/cuda_ml_optimiser.h"
+	#include "src/acc/cuda/cuda_settings.h"
 	#include "src/acc/cuda/cuda_mask_create.h"
 #elif _HIP_ENABLED
 	#include "src/acc/hip/hip_ml_optimiser.h"
@@ -2859,17 +2860,18 @@ void MlOptimiserMpi::expectation()
 					for (int j = 0; j < b->backprojectors.size(); j++)
 					{
 						unsigned long s = wsum_model.BPref[j].data.nzyxdim;
-						if (refine_thr_opt == 2 && j == 0 && i == 0 && s > 0)
+						unsigned long dl_elems = (unsigned long)b->backprojectors[j].deviceVoxelCount();
+						if (refine_thr_opt == 2 && j == 0 && i == 0 && dl_elems > 0)
 						{
 							static std::atomic<bool> checked_bpref(false);
 							if (!checked_bpref.exchange(true, std::memory_order_acq_rel))
 							{
-								stage.ensure(s);
-								b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
-								std::vector<XFLOAT> ref_r(s), ref_i(s), ref_w(s);
-								b->backprojectors[j].getMdlData(ref_r.data(), ref_i.data(), ref_w.data());
+								stage.ensure(dl_elems);
+								b->backprojectors[j].getDeviceMdlData(stage.reals, stage.imags, stage.weights);
+								std::vector<XFLOAT> ref_r(dl_elems), ref_i(dl_elems), ref_w(dl_elems);
+								b->backprojectors[j].getDeviceMdlData(ref_r.data(), ref_i.data(), ref_w.data());
 								double max_d = 0.0;
-								for (unsigned long k = 0; k < s; k++)
+								for (unsigned long k = 0; k < dl_elems; k++)
 								{
 									max_d = std::max(max_d, std::fabs((double)stage.reals[k] - (double)ref_r[k]));
 									max_d = std::max(max_d, std::fabs((double)stage.imags[k] - (double)ref_i[k]));
@@ -2878,17 +2880,42 @@ void MlOptimiserMpi::expectation()
 								if (max_d > 0.0 || !std::isfinite(max_d))
 									REPORT_ERROR("RELION_REFINE_THR_OPT=2 self-check FAILED in persistent BPref D2H: max_diff=" + std::to_string(max_d));
 								if (node->rank == 1)
-									std::cout << " [RELION_REFINE_THR_OPT=2] PASS: verified persistent pinned BPref D2H (" << s
+									std::cout << " [RELION_REFINE_THR_OPT=2] PASS: verified persistent pinned BPref D2H (" << dl_elems
 									          << " voxels, max_diff=0, eff_gpu_thr=" << gpuOptimisers.size() << "/" << nr_threads << ")" << std::endl;
 							}
 						}
-						stage.ensure(s);
+						stage.ensure(dl_elems);
 
-						b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
+						b->backprojectors[j].getDeviceMdlData(stage.reals, stage.imags, stage.weights);
 
 						Complex* dst_d = wsum_model.BPref[j].data.data;
 						RFLOAT*  dst_w = wsum_model.BPref[j].weight.data;
 						const XFLOAT *src_r = stage.reals, *src_i = stage.imags, *src_w = stage.weights;
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+						if (b->backprojectors[j].isCompact())
+						{
+							if (bpCompactMode() == 2)
+							{
+								size_t bad_pad = 0;
+								if (!bpcompact::checkCompactPaddingZero(src_r, src_i, src_w, b->backprojectors[j].compactHostPlanes, bad_pad))
+									REPORT_ERROR("RELION_BP_COMPACT=2 Level B canary FAILED (MPI): non-zero compact padding voxels=" + std::to_string(bad_pad));
+							}
+							bpcompact::expandCompactToBPref(
+									src_r, src_i, src_w, dst_d, dst_w,
+									b->backprojectors[j].mdlX, b->backprojectors[j].mdlY, b->backprojectors[j].mdlZ,
+									b->backprojectors[j].compactHostPlanes, overwrite_bpref, nr_threads);
+							if (bpCompactMode() == 2)
+							{
+								size_t bad_out = 0;
+								if (!bpcompact::checkOutsideSupportZero(
+										dst_d, dst_w,
+										b->backprojectors[j].mdlX, b->backprojectors[j].mdlY, b->backprojectors[j].mdlZ,
+										b->backprojectors[j].compactHostPlanes, bad_out))
+									REPORT_ERROR("RELION_BP_COMPACT=2 Level B canary FAILED (MPI): non-zero outside-support voxels=" + std::to_string(bad_out));
+							}
+						}
+						else
+#endif
 						if (overwrite_bpref)
 						{
 							#pragma omp parallel for schedule(static) num_threads(nr_threads) if(s > 131072)

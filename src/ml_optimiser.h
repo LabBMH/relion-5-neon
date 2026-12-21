@@ -793,6 +793,7 @@ public:
 	bool vdam_part_prep_logged = false;
 #ifdef _CUDA_ENABLED
 	void *vdam_gpu_state = NULL; // opaque vdam_mstep::VdamGpuState*
+	bool mayUseVdamGpuMstep() const;
 	bool canUseVdamGpuMstepThisIter() const;
 	void syncVdamGpuStateToHost(bool include_grads);
 	void releaseVdamGpuState(bool sync_first);

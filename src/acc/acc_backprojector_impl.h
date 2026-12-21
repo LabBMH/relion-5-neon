@@ -10,6 +10,7 @@
 //#include "src/acc/acc_backprojector.h"
 #include "src/acc/acc_projector.h"
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+#include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/e3_bp8_inner.cuh"
 #endif
 
@@ -22,13 +23,27 @@ size_t AccBackprojector::setMdlDim(
 			int max_r, XFLOAT paddingFactor)
 {
 	const int eff_zdim = (zdim < 1) ? 1 : zdim;
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	bpcompact::BpCompactPlan compact_plan;
+	bool want_compact = false;
+	if (compactAllowed && bpCompactMode() >= 1)
+	{
+		compact_plan = bpcompact::buildBpCompactPlan(
+				xdim, ydim, eff_zdim, inity, initz, max_r, (double)paddingFactor);
+		want_compact = compact_plan.eligible;
+	}
+	const bool compact_mode_changed = (want_compact != isCompact());
+#else
+	const bool compact_mode_changed = false;
+#endif
 	if (xdim != mdlX ||
 		ydim != mdlY ||
 		eff_zdim != mdlZ ||
 		inity != mdlInitY ||
 		initz != mdlInitZ ||
 		max_r != maxR ||
-		paddingFactor != padding_factor)
+		paddingFactor != padding_factor ||
+		compact_mode_changed)
 	{
 		clear();
 
@@ -42,11 +57,43 @@ size_t AccBackprojector::setMdlDim(
 		maxR2 = max_r*max_r;
 		padding_factor = paddingFactor;
 
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		if (want_compact)
+		{
+			const size_t planes_bytes = compact_plan.dev_planes.size() * sizeof(bpcompact::BpCompactPlane);
+			if (cudaMalloc((void**)&d_compactPlanes, planes_bytes) == cudaSuccess)
+			{
+				if (cudaMemcpy(d_compactPlanes, compact_plan.dev_planes.data(), planes_bytes, cudaMemcpyHostToDevice) == cudaSuccess)
+				{
+					compactXYZ = compact_plan.compact_xyz;
+					compactHostPlanes = std::move(compact_plan.host_planes);
+				}
+				else
+				{
+					cudaGetLastError();
+					cudaFree(d_compactPlanes);
+					d_compactPlanes = NULL;
+					compactXYZ = 0;
+					compactHostPlanes.clear();
+				}
+			}
+			else
+			{
+				cudaGetLastError();
+				d_compactPlanes = NULL;
+				compactXYZ = 0;
+				compactHostPlanes.clear();
+			}
+		}
+#endif
+
+		const size_t dev_voxels = deviceVoxelCount();
+
 		//Allocate space for model
 #ifdef _CUDA_ENABLED
-		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlReal,   mdlXYZ * sizeof(XFLOAT)));
-		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlImag,   mdlXYZ * sizeof(XFLOAT)));
-		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlWeight, mdlXYZ * sizeof(XFLOAT)));
+		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlReal,   dev_voxels * sizeof(XFLOAT)));
+		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlImag,   dev_voxels * sizeof(XFLOAT)));
+		HANDLE_ERROR(cudaMalloc( (void**) &d_mdlWeight, dev_voxels * sizeof(XFLOAT)));
 #ifndef ACC_DOUBLE_PRECISION
 		{
 			int dev = 0;
@@ -84,7 +131,7 @@ size_t AccBackprojector::setMdlDim(
         mutexes = new tbb::spin_mutex[mdlZ*mdlY];
 #endif
 
-		allocaton_size = mdlXYZ * sizeof(XFLOAT) * 3;
+		allocaton_size = dev_voxels * sizeof(XFLOAT) * 3;
 	}
 
 	return allocaton_size;
@@ -107,9 +154,10 @@ void AccBackprojector::initMdl()
 
 	//Initiate model with zeros
 #ifdef _CUDA_ENABLED
-	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT)));
-	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT)));
-	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT)));
+	const size_t dev_voxels = deviceVoxelCount();
+	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlReal,   0, dev_voxels * sizeof(XFLOAT)));
+	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlImag,   0, dev_voxels * sizeof(XFLOAT)));
+	DEBUG_HANDLE_ERROR(cudaMemset( d_mdlWeight, 0, dev_voxels * sizeof(XFLOAT)));
 #ifndef ACC_DOUBLE_PRECISION
 	if (d_inner != NULL && innerXYZ > 0)
 		DEBUG_HANDLE_ERROR(cudaMemset(d_inner, 0, (size_t)innerRep * innerXYZ * sizeof(float4)));
@@ -137,9 +185,10 @@ void AccBackprojector::resetMdl()
 	if (mdlXYZ == 0 || d_mdlReal == NULL)
 		return;
 #ifdef _CUDA_ENABLED
-	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlReal,   0, mdlXYZ * sizeof(XFLOAT), stream));
-	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlImag,   0, mdlXYZ * sizeof(XFLOAT), stream));
-	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT), stream));
+	const size_t dev_voxels = deviceVoxelCount();
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlReal,   0, dev_voxels * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlImag,   0, dev_voxels * sizeof(XFLOAT), stream));
+	DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_mdlWeight, 0, dev_voxels * sizeof(XFLOAT), stream));
 #ifndef ACC_DOUBLE_PRECISION
 	if (d_inner != NULL && innerXYZ > 0)
 		DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_inner, 0, (size_t)innerRep * innerXYZ * sizeof(float4), stream));
@@ -174,14 +223,14 @@ void AccBackprojector::flushInnerToMdl()
 				d_inner, innerR, innerRep, innerXYZ,
 				d_mdlReal, d_mdlImag, d_mdlWeight,
 				(size_t)mdlX, (size_t)mdlX * (size_t)mdlY,
-				mdlInitY, mdlInitZ, stream));
+				mdlInitY, mdlInitZ, stream, d_compactPlanes));
 		DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
 	}
 #endif
 #endif
 }
 
-void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+void AccBackprojector::getDeviceMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
 {
 #ifdef _CUDA_ENABLED
 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
@@ -194,15 +243,37 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
 				d_inner, innerR, innerRep, innerXYZ,
 				d_mdlReal, d_mdlImag, d_mdlWeight,
 				(size_t)mdlX, (size_t)mdlX * (size_t)mdlY,
-				mdlInitY, mdlInitZ, stream));
+				mdlInitY, mdlInitZ, stream, d_compactPlanes));
 	}
 #endif
-
-	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( r, d_mdlReal,   mdlXYZ * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
-	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( i, d_mdlImag,   mdlXYZ * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
-	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( w, d_mdlWeight, mdlXYZ * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
+	const size_t dev_voxels = deviceVoxelCount();
+	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( r, d_mdlReal,   dev_voxels * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
+	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( i, d_mdlImag,   dev_voxels * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
+	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( w, d_mdlWeight, dev_voxels * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
 
 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Wait for copy
+#else
+	getMdlData(r, i, w);
+#endif
+}
+
+void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+{
+#ifdef _CUDA_ENABLED
+#ifndef ACC_DOUBLE_PRECISION
+	if (isCompact())
+	{
+		std::vector<XFLOAT> cr(compactXYZ), ci(compactXYZ), cw(compactXYZ);
+		getDeviceMdlData(cr.data(), ci.data(), cw.data());
+		bpcompact::expandCompactToDense(
+				cr.data(), ci.data(), cw.data(),
+				r, i, w,
+				mdlX, mdlY, mdlZ,
+				compactHostPlanes);
+		return;
+	}
+#endif
+	getDeviceMdlData(r, i, w);
 #elif _HIP_ENABLED
 	DEBUG_HANDLE_ERROR(hipStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
 
@@ -281,6 +352,13 @@ void AccBackprojector::clear()
 	innerR = 0;
 	innerRep = 1;
 	innerXYZ = 0;
+	if (d_compactPlanes != NULL)
+	{
+		DEBUG_HANDLE_ERROR(cudaFree(d_compactPlanes));
+		d_compactPlanes = NULL;
+	}
+	compactXYZ = 0;
+	compactHostPlanes.clear();
 #endif
 }
 
