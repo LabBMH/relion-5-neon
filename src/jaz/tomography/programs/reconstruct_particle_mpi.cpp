@@ -80,7 +80,6 @@ void ReconstructParticleProgramMpi::run()
 	const int s02D = (int)(binning * s + 0.5);
 
 	const bool flip_value = true;
-	const bool do_ctf = true;
 
 	Tomogram tomo0 = tomoSet.loadTomogram(0, false);
 	const double binnedOutPixelSize = tomo0.optics.pixelSize * binning;
@@ -99,7 +98,7 @@ void ReconstructParticleProgramMpi::run()
 		if (maxThreads < outer_threads)
 		{
 			int lastOuterThreads = outer_threads;
-			outer_threads = (int) maxThreads;
+			outer_threads = std::max(1, (int) maxThreads);
 
 			if (verb > 0)
 			{
@@ -165,22 +164,27 @@ void ReconstructParticleProgramMpi::run()
 		}
 
 		MPI_Reduce(dataImgFS[i].data, sumDataImgFS[i].data, sizeData,
-				MY_MPI_COMPLEX, MPI_SUM, 0, MPI_COMM_WORLD);
+				MPI_C_DOUBLE_COMPLEX, MPI_SUM, 0, MPI_COMM_WORLD);
 
 		MPI_Reduce(ctfImgFS[i].data, sumCtfImgFS[i].data, sizeData,
-				MY_MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+				MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
 	}
+
+	if (no_reconstruction) return;
 
 	if (rank == 0)
 	{
-		if (no_reconstruction) return;
-
 		finalise(sumDataImgFS, sumCtfImgFS, particleSet, binnedOutPixelSize);
 	}
 
-	// Delete temporary files (or try to; no error checking intentional)
-	if (system(("rm -rf "+ tmpOutRootBase + "*.mrc").c_str()))
-		std::cerr << "WARNING: deleting temporary files in folder " << tmpOutRootBase <<
-		" failed." << std::endl;
+	MPI_Barrier(MPI_COMM_WORLD);
+
+	if (node->rank == 0)
+	{
+		// Delete temporary files (or try to; no error checking intentional)
+		if (system(("rm -rf "+ tmpOutRootBase + "*.mrc").c_str()))
+			std::cerr << "WARNING: deleting temporary files in folder " << tmpOutRootBase <<
+			" failed." << std::endl;
+	}
 }
 

@@ -41,6 +41,8 @@ void CtfRefinementProgramMpi::run()
 		initTempDirectories();
 	}
 
+	MPI_Barrier(MPI_COMM_WORLD);
+
 	AberrationsCache aberrationsCache(particleSet.optTable, boxSize, particleSet.getTiltSeriesPixelSize(0));
 
 	if (verbosity > 0)

@@ -105,20 +105,14 @@ void MotioncorrRunnerMpi::initialise()
 
 			if (continue_old)
 			{
-				if (even_odd_split)
+				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
+				const bool expect_even_odd = even_odd_split && (!do_own || !do_dose_weighting || save_noDW);
+				if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
+				    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")) &&
+				    (!expect_even_odd || (exists(fn_avg.withoutExtension() + "_EVN.mrc") &&
+				                          exists(fn_avg.withoutExtension() + "_ODD.mrc"))))
 				{
-					FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic], true);
-					if (exists(fn_avg))
-						process_this = false;
-				}
-				else
-				{
-					FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
-					if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
-					    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")))
-					{
-						process_this = false;
-					}
+					process_this = false;
 				}
 			}
 
@@ -261,7 +255,9 @@ void MotioncorrRunnerMpi::run()
 		shared_gpu_alloc_counter = NULL;
 
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
-	const bool use_prefetch = do_own && total_mics > 1 && !isMpiPrefetchDisabled();
+	const bool use_prefetch = do_own && total_mics > 1
+	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
+	                        && !isMpiPrefetchDisabled();
 
 	// RAII local teardown guard guarantees prefetcher.stop() -> releaseGpuEngine() on throw
 	// without calling collective MPI_Win_free during single-rank stack unwinding (avoids deadlock before MPI_Abort).

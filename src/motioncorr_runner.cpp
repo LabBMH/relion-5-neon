@@ -399,6 +399,14 @@ void MotioncorrRunner::initialiseCommonPreScan(
 			if (verb > 0)
 				std::cerr << "The number of patches is too small (<= 2). Patch based alignment will be skipped." << std::endl;
 		}
+		if (even_odd_split && do_dose_weighting && !save_noDW)
+		{
+			if (verb > 0)
+			{
+				std::cerr << "WARNING: --even_odd_split with --dose_weighting and --use_own requires --save_noDW to write _EVN.mrc and _ODD.mrc files." << std::endl;
+				std::cerr << "WARNING: Because --save_noDW was not specified, _EVN.mrc/_ODD.mrc files and their STAR columns will not be written." << std::endl;
+			}
+		}
 	}
 	else
 	{
@@ -627,20 +635,14 @@ void MotioncorrRunner::initialise()
 
 		if (continue_old)
 		{
-			if (even_odd_split)
+			FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
+			const bool expect_even_odd = even_odd_split && (!do_own || !do_dose_weighting || save_noDW);
+			if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
+			    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")) &&
+			    (!expect_even_odd || (exists(fn_avg.withoutExtension() + "_EVN.mrc") &&
+			                          exists(fn_avg.withoutExtension() + "_ODD.mrc"))))
 			{
-				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic], true);
-				if (exists(fn_avg))
-					process_this = false;
-			}
-			else
-			{
-				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
-				if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
-				    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")))
-				{
-					process_this = false;
-				}
+				process_this = false;
 			}
 		}
 
@@ -1268,7 +1270,7 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 			}
 			if (is_tomo)
 			{
-				if (even_odd_split)
+				if (even_odd_split && (!do_own || !do_dose_weighting || save_noDW))
 				{
 					FileName even_micrograph = fn_avg.withoutExtension() + "_EVN.mrc";
 					FileName odd_micrograph = fn_avg.withoutExtension() + "_ODD.mrc";

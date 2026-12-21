@@ -12,6 +12,7 @@
 #include <src/jaz/tomography/prediction.h>
 #include <src/jaz/tomography/projection/projection.h>
 #include <src/jaz/tomography/tomogram.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/jaz/tomography/tilt_geometry.h>
 #include <src/jaz/math/Zernike_helper.h>
 #include <src/jaz/optimization/nelder_mead.h>
@@ -347,9 +348,6 @@ void CtfRefinementProgram::refineDefocus(
 	BufferedImage<EvenData> evenData(sh,s,fc);
 	evenData.fill(evenZero);
 
-	BufferedImage<OddData> oddData(sh,s,fc);
-	oddData.fill(oddZero);
-
 	if (do_regularise_defocus && do_reset_to_common)
 	{
 		// temporarily set all CTFs to that of the (chronologically) first frame:
@@ -369,42 +367,219 @@ void CtfRefinementProgram::refineDefocus(
 
 	const int f0 = min_frame;
 	const int f1 = max_frame > 0? max_frame : fc - 1;
+	const int optMode = relion_tomo::cpuOptMode();
 
-	for (int f = f0; f <= f1; f++)
+	if (optMode > 0)
 	{
-		if (verbosity > 0)
-		{
-			Log::updateProgress(f);
-		}
-
-		std::vector<BufferedImage<EvenData>> evenData_thread(num_threads);
-		std::vector<BufferedImage<OddData>> oddData_thread(num_threads);
-
-		for (int th = 0; th < num_threads; th++)
-		{
-			evenData_thread[th] = BufferedImage<EvenData>(sh,s);
-			evenData_thread[th].fill(evenZero);
-
-			oddData_thread[th] = BufferedImage<OddData>(sh,s);
-			oddData_thread[th].fill(oddZero);
-		}
+		// Hoist per-particle trajectory/visibility/position/optics lookup outside the frame loop
+		// and skip unused oddData allocation, accumulation, and reduction.
+		std::vector<std::vector<d3Vector>> partTraj(pc);
+		std::vector<std::vector<bool>> partVisible(pc);
+		std::vector<d3Vector> partPos(pc);
+		std::vector<int> partOg(pc);
 
 		#pragma omp parallel for num_threads(num_threads)
 		for (int p = 0; p < pc; p++)
 		{
-			const int th = omp_get_thread_num();
-
-			AberrationFit::considerParticle(
-				particles[t][p], tomogram, referenceMap, particleSet,
-				aberrationsCache, true, freqWeights, doseWeights, xRanges,
-				f, f,
-				evenData_thread[th], oddData_thread[th]);
+			const ParticleIndex part_id = particles[t][p];
+			partTraj[p] = particleSet.getTrajectoryInPixels(
+				part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
+			partVisible[p] = tomogram.determineVisiblity(partTraj[p], s/2.0);
+			partPos[p] = particleSet.getPosition(part_id, tomogram.centre);
+			partOg[p] = particleSet.getOpticsGroup(part_id);
 		}
 
+		// Hoist thread-local EvenData buffers outside the frame loop
+		std::vector<BufferedImage<EvenData>> evenData_thread(num_threads);
 		for (int th = 0; th < num_threads; th++)
 		{
-			evenData.getSliceRef(f) += evenData_thread[th];
-			oddData.getSliceRef(f)  += oddData_thread[th];
+			evenData_thread[th] = BufferedImage<EvenData>(sh, s);
+		}
+
+		const double pix2ang = 1.0 / ((double)s * tomogram.optics.pixelSize);
+		const float signScale = -1.f;
+
+		for (int f = f0; f <= f1; f++)
+		{
+			if (verbosity > 0)
+			{
+				Log::updateProgress(f);
+			}
+
+			for (int th = 0; th < num_threads; th++)
+			{
+				evenData_thread[th].fill(evenZero);
+			}
+
+			const RawImage<float> doseSlice = doseWeights.getConstSliceRef(f);
+
+			#pragma omp parallel for num_threads(num_threads)
+			for (int p = 0; p < pc; p++)
+			{
+				if (!partVisible[p][f]) continue;
+
+				const int th = omp_get_thread_num();
+				const ParticleIndex part_id = particles[t][p];
+				const int og = partOg[p];
+
+				d4Matrix projCut;
+				BufferedImage<fComplex> observation(sh, s);
+
+				TomoExtraction::extractFrameAt3D_Fourier(
+					tomogram.stack, f, s, 1.0, tomogram, partTraj[p][f],
+					observation, projCut, 1, true);
+
+				CTF ctf = tomogram.getCtf(f, partPos[p]);
+
+				BufferedImage<fComplex> prediction = Prediction::predictModulated(
+					part_id, particleSet, projCut, s,
+					ctf, tomogram.centre, tomogram.optics.pixelSize,
+					aberrationsCache, referenceMap.image_FS,
+					Prediction::OwnHalf, Prediction::Unmodulated,
+					&doseSlice, Prediction::CtfScaled, &xRanges(0, f));
+
+				observation(0,0) = fComplex(0.f, 0.f);
+				prediction(0,0) = fComplex(0.f, 0.f);
+
+				BufferedImage<EvenData>& even_out = evenData_thread[th];
+				const float prdScale = signScale * ctf.scale;
+
+				for (int y = 0; y < s; y++)
+				{
+					const double y_ang = pix2ang * (y < s/2 ? y : y - s);
+					const int xMax = xRanges(y, f);
+
+					for (int x = 0; x < xMax; x++)
+					{
+						const double x_ang = pix2ang * x;
+
+						double gamma = ctf.getLowOrderGamma(x_ang, y_ang);
+						if (aberrationsCache.hasSymmetrical)
+						{
+							gamma += aberrationsCache.symmetrical[og](x, y);
+						}
+
+						const double cg = cos(gamma);
+						const double sg = sin(gamma);
+
+						fComplex zobs = observation(x, y);
+						const fComplex zprd = prdScale * prediction(x, y);
+
+						if (aberrationsCache.hasAntisymmetrical)
+						{
+							const fComplex r = aberrationsCache.phaseShift[og](x, y);
+							const fComplex z = zobs;
+							zobs.real = z.real * r.real + z.imag * r.imag;
+							zobs.imag = z.imag * r.real - z.real * r.imag;
+						}
+
+						const double zz = zobs.real * zprd.real + zobs.imag * zprd.imag;
+						const double nr = zprd.norm();
+						const double wg = freqWeights(x, y, f);
+
+						EvenData& ed = even_out(x, y);
+						ed.Axx += wg * nr * sg * sg;
+						ed.Axy += wg * nr * cg * sg;
+						ed.Ayy += wg * nr * cg * cg;
+						ed.bx  -= wg * zz * sg;
+						ed.by  -= wg * zz * cg;
+					}
+				}
+			}
+
+			for (int th = 0; th < num_threads; th++)
+			{
+				evenData.getSliceRef(f) += evenData_thread[th];
+			}
+		}
+
+		relion_tomo::checkPendingSelfCheckError();
+
+		if (optMode == 2 && f0 <= f1)
+		{
+			BufferedImage<EvenData> refEven(sh, s);
+			BufferedImage<OddData> refOdd(sh, s);
+			refEven.fill(evenZero);
+			refOdd.fill(oddZero);
+			for (int p = 0; p < pc; p++)
+			{
+				AberrationFit::considerParticle(
+					particles[t][p], tomogram, referenceMap, particleSet,
+					aberrationsCache, true,
+					freqWeights, doseWeights, xRanges,
+					f0, f0, refEven, refOdd);
+			}
+			double maxDiff = 0.0;
+			double maxRef = 0.0;
+			for (int y = 0; y < s; y++)
+			for (int x = 0; x < sh; x++)
+			{
+				const EvenData& g = evenData(x, y, f0);
+				const EvenData& r = refEven(x, y);
+				const double gv[5] = {g.Axx, g.Axy, g.Ayy, g.bx, g.by};
+				const double rv[5] = {r.Axx, r.Axy, r.Ayy, r.bx, r.by};
+				for (int k = 0; k < 5; k++)
+				{
+					if (!std::isfinite(gv[k]) || !std::isfinite(rv[k]))
+					{
+						REPORT_ERROR_STR("CtfRefinementProgram::refineDefocus live self-check non-finite EvenData at ("
+							<< x << "," << y << "," << f0 << ")");
+					}
+					const double d = std::abs(gv[k] - rv[k]);
+					const double a = std::abs(rv[k]);
+					if (d > maxDiff) maxDiff = d;
+					if (a > maxRef) maxRef = a;
+				}
+			}
+			const double tol = 1e-10 * std::max(1.0, maxRef);
+			if (!(maxDiff <= tol))
+			{
+				REPORT_ERROR_STR("CtfRefinementProgram::refineDefocus live self-check failed on frame " << f0
+					<< ": maxDiff=" << maxDiff << ", tol=" << tol);
+			}
+		}
+	}
+	else
+	{
+		BufferedImage<OddData> oddData(sh,s,fc);
+		oddData.fill(oddZero);
+
+		for (int f = f0; f <= f1; f++)
+		{
+			if (verbosity > 0)
+			{
+				Log::updateProgress(f);
+			}
+
+			std::vector<BufferedImage<EvenData>> evenData_thread(num_threads);
+			std::vector<BufferedImage<OddData>> oddData_thread(num_threads);
+
+			for (int th = 0; th < num_threads; th++)
+			{
+				evenData_thread[th] = BufferedImage<EvenData>(sh,s);
+				evenData_thread[th].fill(evenZero);
+
+				oddData_thread[th] = BufferedImage<OddData>(sh,s);
+				oddData_thread[th].fill(oddZero);
+			}
+
+			#pragma omp parallel for num_threads(num_threads)
+			for (int p = 0; p < pc; p++)
+			{
+				const int th = omp_get_thread_num();
+
+				AberrationFit::considerParticle(
+					particles[t][p], tomogram, referenceMap, particleSet,
+					aberrationsCache, true, freqWeights, doseWeights, xRanges,
+					f, f,
+					evenData_thread[th], oddData_thread[th]);
+			}
+
+			for (int th = 0; th < num_threads; th++)
+			{
+				evenData.getSliceRef(f) += evenData_thread[th];
+				oddData.getSliceRef(f)  += oddData_thread[th];
+			}
 		}
 	}
 
@@ -464,6 +639,7 @@ void CtfRefinementProgram::refineDefocus(
 	}
 	else
 	{
+		#pragma omp parallel for num_threads(num_threads) if(optMode > 0)
 		for (int f = f0; f <= f1; f++)
 		{
 			int best_di = deltaSteps / 2;
@@ -601,22 +777,47 @@ void CtfRefinementProgram::updateScale(
 				&doseSlice,
 				Prediction::CtfUnscaled);
 
-			for (int y = 0; y < sh; y++)
-			for (int x = 0; x < s;  x++)
+			if (!relion_tomo::stockBugCompat())
 			{
-				const double xx = x;
-				const double yy = y < s/2? y : y - s;
-				const double r = sqrt(xx*xx + yy*yy);
-
-				const fComplex obs = -observation(x,y);
-				const fComplex prd =  prediction(x,y);
-
-				const int ri = (int) r;
-
-				if (ri < sh)
+				for (int y = 0; y < s;  y++)
+				for (int x = 0; x < sh; x++)
 				{
-					sum_prdObs_f[f] += freqWeights(x,y) * (prd.real * obs.real + prd.imag * obs.imag);
-					sum_prdSqr_f[f] += freqWeights(x,y) * (prd.real * prd.real + prd.imag * prd.imag);
+					const double xx = x;
+					const double yy = y < s/2? y : y - s;
+					const double r = sqrt(xx*xx + yy*yy);
+
+					const fComplex obs = -observation(x,y);
+					const fComplex prd =  prediction(x,y);
+
+					const int ri = (int) r;
+
+					if (ri < sh)
+					{
+						const float fw = freqWeights(x,y,f);
+						sum_prdObs_f[f] += fw * (prd.real * obs.real + prd.imag * obs.imag);
+						sum_prdSqr_f[f] += fw * (prd.real * prd.real + prd.imag * prd.imag);
+					}
+				}
+			}
+			else
+			{
+				for (int y = 0; y < sh; y++)
+				for (int x = 0; x < s;  x++)
+				{
+					const double xx = x;
+					const double yy = y < s/2? y : y - s;
+					const double r = sqrt(xx*xx + yy*yy);
+
+					const fComplex obs = -observation(x,y);
+					const fComplex prd =  prediction(x,y);
+
+					const int ri = (int) r;
+
+					if (ri < sh)
+					{
+						sum_prdObs_f[f] += freqWeights(x,y) * (prd.real * obs.real + prd.imag * obs.imag);
+						sum_prdSqr_f[f] += freqWeights(x,y) * (prd.real * prd.real + prd.imag * prd.imag);
+					}
 				}
 			}
 
@@ -1336,57 +1537,168 @@ BufferedImage<double> CtfRefinementProgram::evaluateDefocusRange(
 
 	BufferedImage<double> out(fc,steps);
 
+	const int optMode = relion_tomo::cpuOptMode();
 
+	auto computeStock = [&](BufferedImage<double>& dst)
+	{
+		for (int f = 0; f < fc; f++)
+		{
+			CTF ctfz = ctfs[f];
+
+			for (int di = 0; di < steps; di++)
+			{
+				const double deltaZ = minDefocus + di * deltaStep;
+
+				ctfz.DeltafU = ctfs[f].DeltafU + deltaZ;
+				ctfz.DeltafV = ctfs[f].DeltafV + deltaZ;
+
+				ctfz.initialise();
+
+				double cost = 0.0;
+
+				for (int y = 0; y < s;  y++)
+				for (int x = 0; x < sh; x++)
+				{
+					const double xx = x;
+					const double yy = y < s/2? y : y - s;
+					const double r2 = xx * xx + yy * yy;
+
+					if (r2 < s*s/4 && r2 >= k_min_sq)
+					{
+						EvenData d = evenData(x,y,f);
+
+						d2Vector b(d.bx, d.by);
+						d2Matrix A(d.Axx, d.Axy, d.Axy, d.Ayy);
+
+						const double det = A(0,0) * A(1,1) - A(0,1) * A(1,0);
+
+						if (std::abs(det) > eps)
+						{
+							d2Matrix Ai = A;
+							Ai.invert();
+
+							const d2Vector opt = Ai * b;
+
+							const double gamma_0 = ctfs[f].getLowOrderGamma(xx/as, yy/as);
+							const double gamma_z = ctfz.getLowOrderGamma(xx/as, yy/as);
+							const double delta = gamma_z - gamma_0;
+
+							const d2Vector dx = d2Vector(cos(delta), sin(delta)) - opt;
+
+							cost += dx.dot(A * dx);
+						}
+					}
+				}
+
+				dst(f,di) = cost / (s*s);
+			}
+		}
+	};
+
+	if (optMode == 0)
+	{
+		computeStock(out);
+		return out;
+	}
+
+	const double as2 = as * as;
+	const double inv_s2 = 1.0 / (double)(s * s);
+	const int r2_lim = s * s / 4;
+
+	#pragma omp parallel for num_threads(num_threads)
 	for (int f = 0; f < fc; f++)
 	{
-		CTF ctfz = ctfs[f];
+		CTF ctf0 = ctfs[f];
+		ctf0.initialise();
+		const double K1 = ctf0.getK1();
+		bool hasMag = false;
+		RFLOAT m00 = 1.0, m01 = 0.0, m10 = 0.0, m11 = 1.0;
+		ctf0.getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
 
-		for (int di = 0; di < steps; di++)
+		std::vector<double> costs(steps, 0.0);
+
+		for (int y = 0; y < s; y++)
 		{
-			const double deltaZ = minDefocus + di * deltaStep;
+			const double yy = y < s/2 ? y : y - s;
+			const double yy2 = yy * yy;
 
-			ctfz.DeltafU = ctfs[f].DeltafU + deltaZ;
-			ctfz.DeltafV = ctfs[f].DeltafV + deltaZ;
-
-			ctfz.initialise();
-
-			double cost = 0.0;
-
-			for (int y = 0; y < s;  y++)
 			for (int x = 0; x < sh; x++)
 			{
 				const double xx = x;
-				const double yy = y < s/2? y : y - s;
-				const double r2 = xx * xx + yy * yy;
+				const double r2 = xx * xx + yy2;
 
-				if (r2 < s*s/4 && r2 >= k_min_sq)
+				if (r2 < r2_lim && r2 >= k_min_sq)
 				{
-					EvenData d = evenData(x,y,f);
-
-					d2Vector b(d.bx, d.by);
-					d2Matrix A(d.Axx, d.Axy, d.Axy, d.Ayy);
-
-					const double det = A(0,0) * A(1,1) - A(0,1) * A(1,0);
+					const EvenData d = evenData(x, y, f);
+					const double Axx = d.Axx;
+					const double Axy = d.Axy;
+					const double Ayy = d.Ayy;
+					const double det = Axx * Ayy - Axy * Axy;
 
 					if (std::abs(det) > eps)
 					{
-						d2Matrix Ai = A;
-						Ai.invert();
+						const double invDet = 1.0 / det;
+						const double optx = ( Ayy * d.bx - Axy * d.by) * invDet;
+						const double opty = (-Axy * d.bx + Axx * d.by) * invDet;
 
-						const d2Vector opt = Ai * b;
+						double u2;
+						if (hasMag)
+						{
+							const double X = xx / as;
+							const double Y = yy / as;
+							const double XX = m00 * X + m01 * Y;
+							const double YY = m10 * X + m11 * Y;
+							u2 = XX * XX + YY * YY;
+						}
+						else
+						{
+							u2 = r2 / as2;
+						}
 
-						const double gamma_0 = ctfs[f].getLowOrderGamma(xx/as, yy/as);
-						const double gamma_z = ctfz.getLowOrderGamma(xx/as, yy/as);
-						const double delta = gamma_z - gamma_0;
-
-						const d2Vector dx = d2Vector(cos(delta), sin(delta)) - opt;
-
-						cost += dx.dot(A * dx);
+						const double coeff = -K1 * u2;
+						for (int di = 0; di < steps; di++)
+						{
+							const double deltaZ = minDefocus + di * deltaStep;
+							const double delta = coeff * deltaZ;
+							const double dx0 = cos(delta) - optx;
+							const double dx1 = sin(delta) - opty;
+							costs[di] += dx0 * (Axx * dx0 + Axy * dx1) + dx1 * (Axy * dx0 + Ayy * dx1);
+						}
 					}
 				}
 			}
+		}
 
-			out(f,di) = cost / (s*s);
+		for (int di = 0; di < steps; di++)
+		{
+			out(f, di) = costs[di] * inv_s2;
+		}
+	}
+
+	if (optMode == 2)
+	{
+		BufferedImage<double> ref(fc, steps);
+		computeStock(ref);
+
+		double maxAbsDiff = 0.0;
+		double maxRelDiff = 0.0;
+		for (int di = 0; di < steps; di++)
+		for (int f = 0; f < fc; f++)
+		{
+			if (!std::isfinite(out(f, di)) || !std::isfinite(ref(f, di)))
+			{
+				REPORT_ERROR_STR("CtfRefinementProgram::evaluateDefocusRange live self-check non-finite value at f="
+					<< f << ", di=" << di);
+			}
+			const double diff = std::abs(out(f, di) - ref(f, di));
+			const double denom = std::max(1.0, std::abs(ref(f, di)));
+			if (diff > maxAbsDiff) maxAbsDiff = diff;
+			if (diff / denom > maxRelDiff) maxRelDiff = diff / denom;
+		}
+		if (!(maxRelDiff <= 1e-9))
+		{
+			REPORT_ERROR_STR("CtfRefinementProgram::evaluateDefocusRange live self-check failed: maxAbsDiff="
+				<< maxAbsDiff << ", maxRelDiff=" << maxRelDiff);
 		}
 	}
 
@@ -1917,9 +2229,12 @@ double MultiLambertFit::gradAndValue(const std::vector<double> &x, std::vector<d
 		gradDest[i] = 0.0;
 	}
 
+	const bool stockCompat = relion_tomo::stockBugCompat();
+
 	for (int t = 0; t < tc; t++)
 	{
-		const double kappa  = x[2*t + 1] > kappa_min? x[2*t + 1] : kappa_min;
+		const bool kappa_clamped = (x[2*t + 1] <= kappa_min);
+		const double kappa  = kappa_clamped ? kappa_min : x[2*t + 1];
 		const double phi    = x[2*t + 2];
 
 		d3Vector n = cos(phi) * tilt_q[t] + sin(phi) * tilt_p[t];
@@ -1932,23 +2247,41 @@ double MultiLambertFit::gradAndValue(const std::vector<double> &x, std::vector<d
 		for (int f = 0; f < fc; f++)
 		{
 			const double cos_f = n.dot(view_dir[t][f]);
-			const double est = a * pow(kappa, 1.0 / std::abs(cos_f));
+			const double abs_cos_f = std::abs(cos_f);
+			const double pow_k = pow(kappa, 1.0 / abs_cos_f);
+			const double est = a * pow_k;
 			const double d = sum_prdSqr[t][f] * est - sum_prdObs[t][f];
 
 			out += d * d;
 
 			const double dout_dd = 2.0 * d;
 			const double dd_dest = sum_prdSqr[t][f];
-			const double dest_da = pow(kappa, 1.0 / std::abs(cos_f));
-			const double dest_dkappa = a * pow(kappa, 1.0 / std::abs(cos_f)) / (kappa * cos_f);
 			const d3Vector dn_dphi = cos(phi) * tilt_p[t] - sin(phi) * tilt_q[t];
 			const double dcosf_dphi = view_dir[t][f].dot(dn_dphi);
-			const double dest_dphi = a * pow(kappa, 1.0 / std::abs(cos_f)) * log(kappa) * dcosf_dphi / (-cos_f * cos_f);
 
-			gradDest[0] += dout_dd * dd_dest * dest_da;
+			if (!stockCompat)
+			{
+				const double dest_da = fractional_dose[t] * pow_k;
+				const double dest_dkappa = a * pow_k / (kappa * abs_cos_f);
+				const double dest_dphi = a * pow_k * log(kappa) * dcosf_dphi / (-cos_f * abs_cos_f);
 
-			gradDest[2*t + 1] += dout_dd * dd_dest * dest_dkappa;
-			gradDest[2*t + 2] += dout_dd * dd_dest * dest_dphi;
+				gradDest[0] += dout_dd * dd_dest * dest_da;
+				if (!kappa_clamped)
+				{
+					gradDest[2*t + 1] += dout_dd * dd_dest * dest_dkappa;
+				}
+				gradDest[2*t + 2] += dout_dd * dd_dest * dest_dphi;
+			}
+			else
+			{
+				const double dest_da = pow_k;
+				const double dest_dkappa = a * pow_k / (kappa * cos_f);
+				const double dest_dphi = a * pow_k * log(kappa) * dcosf_dphi / (-cos_f * cos_f);
+
+				gradDest[0] += dout_dd * dd_dest * dest_da;
+				gradDest[2*t + 1] += dout_dd * dd_dest * dest_dkappa;
+				gradDest[2*t + 2] += dout_dd * dd_dest * dest_dphi;
+			}
 		}
 	}
 

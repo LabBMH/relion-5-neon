@@ -17,6 +17,8 @@
 #include <src/time.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/util/log.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/fftw.h>
 #include <src/jaz/math/Euler_angles_relion.h>
 #include <mpi.h>
 #include <iostream>
@@ -153,6 +155,8 @@ void SubtomoProgram::setBoxsizes(TomogramSet &tomogramSet, bool verb)
     }
 
     if (cropSize < 0) cropSize = boxSize;
+
+    relionInitCpuThreading(num_threads);
 
 }
 
@@ -520,28 +524,20 @@ void SubtomoProgram::writeParticleSet(
 	optimisationSet.write(outDir + "optimisation_set.star");
 }
 
-BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
+namespace
+{
+BufferedImage<float> extractRealSubtomogramsWithDose(
         ParticleIndex part_id, MultidimArray<RFLOAT> &recTomo,
         const Tomogram& tomogram, const ParticleSet &particleSet,
-        RFLOAT tomogram_angpix, BufferedImage<float> &ctfImage, BufferedImage<float> &projImage)
+        RFLOAT tomogram_angpix, int cropSize_tomogram,
+        bool apply_offsets, float sign,
+        const BufferedImage<float> &doseWeights,
+        BufferedImage<float> &ctfImage, BufferedImage<float> &projImage)
 {
-
     // get decentered coordinates of the particle (in tilt series pixels)
     d3Vector pos = particleSet.getPosition(part_id, tomogram.centre, apply_offsets);
     // convert from tilt series pixel to tomogram pixel
     d3Vector tomopos = pos * (tomogram.optics.pixelSize / tomogram_angpix);
-
-    const float sign = flip_value ? -1.f : 1.f;
-
-    // Center the subtomo in a box that is as wide as the cropSize in Angstroms, but only fill the center sphere. Leave the rest at zero
-    int cropSize_tomogram = ROUND(cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix);
-    if (cropSize_tomogram%2 != 0)
-    {
-        if ( (cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix) - cropSize_tomogram >= 0. ) cropSize_tomogram++;
-        else cropSize_tomogram--;
-    }
-    //std::cerr << " tomogram_angpix= " << tomogram_angpix << std::endl;
-    //std::cerr << " cropSize_tomogram= " << cropSize_tomogram << " cropSize  * tomogram.optics.pixelSize / tomogram_angpix = " << cropSize * tomogram.optics.pixelSize / tomogram_angpix << std::endl;
 
     MultidimArray<RFLOAT> subtom(cropSize_tomogram, cropSize_tomogram, cropSize_tomogram);
     subtom.setXmippOrigin();
@@ -596,7 +592,6 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
                         kp > 0  && kp < ZSIZE(recTomo))
                 {
                     A3D_ELEM(subtom, k, i, j) -= bg_mean;
-                    //A3D_ELEM(subtom, k, i, j) /= stddev;
                     // Also apply a slightly softer edge
                     if (r2 >= r2_max_smaller)
                     {
@@ -606,19 +601,15 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
                 }
             }
 
-    //Image<RFLOAT> It;
-    //It()= subtom;
-    //It.write("subtom.mrc");
-    //exit(0);
-
     // Make 2D projection along Z-axis
     BufferedImage<float> resultImg;
     resultImg.resize(cropSize_tomogram, cropSize_tomogram, cropSize_tomogram);
     projImage.resize(cropSize_tomogram, cropSize_tomogram);
+    projImage.fill(0.f);
     ctfImage.resize(cropSize_tomogram / 2 + 1, cropSize_tomogram, cropSize_tomogram);
     FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(subtom)
     {
-        projImage(i, j) += DIRECT_A3D_ELEM(subtom, k, i, j);
+        projImage(j, i) += DIRECT_A3D_ELEM(subtom, k, i, j);
         resultImg(j, i, k) = DIRECT_A3D_ELEM(subtom, k, i, j);
     }
 
@@ -626,8 +617,8 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
     RFLOAT psum = 0., psum2 = 0., pn = 0.;
     FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(projImage)
     {
-        psum  += projImage(i, j);
-        psum2 += projImage(i, j) * projImage(i, j);
+        psum  += projImage(j, i);
+        psum2 += projImage(j, i) * projImage(j, i);
         pn   += 1.;
     }
     psum /= pn;
@@ -636,7 +627,7 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
     {
         FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(projImage)
         {
-            projImage(i, j) = (projImage(i, j) - psum) / psum2;
+            projImage(j, i) = (projImage(j, i) - psum) / psum2;
         }
     }
 
@@ -650,11 +641,8 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
     F2D.initZeros(cropSize_tomogram, cropSize_tomogram/2 + 1);
     Fw.initConstant(1.);
 
-    BufferedImage<float> doseWeights = tomogram.computeDoseWeight(cropSize_tomogram, binning);
-
     for (int f = 0; f < tomogram.frameCount; f++)
     {
-
         d4Matrix Aproj = tomogram.projectionMatrices[f];
         Matrix2D<RFLOAT> A(3,3);
         for (int row= 0; row < 3; row++)
@@ -672,7 +660,6 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
         }
 
         backprojector.set2DFourierTransform(F2D, A, &Fw);
-
     }
 
     // Do division in 3D
@@ -717,9 +704,30 @@ BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
                 ctfImage(j, i, k) = A3D_ELEM(CTF3D, -kp, -ip, -jp);
             }
 
-
     return resultImg;
+}
+} // anonymous namespace
 
+BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
+        ParticleIndex part_id, MultidimArray<RFLOAT> &recTomo,
+        const Tomogram& tomogram, const ParticleSet &particleSet,
+        RFLOAT tomogram_angpix, BufferedImage<float> &ctfImage, BufferedImage<float> &projImage)
+{
+    const float sign = flip_value ? -1.f : 1.f;
+    const RFLOAT tomogram_binning = tomogram_angpix / tomogram.optics.pixelSize;
+
+    // Center the subtomo in a box that is as wide as the cropSize in Angstroms, but only fill the center sphere. Leave the rest at zero
+    int cropSize_tomogram = ROUND(cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix);
+    if (cropSize_tomogram%2 != 0)
+    {
+        if ( (cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix) - cropSize_tomogram >= 0. ) cropSize_tomogram++;
+        else cropSize_tomogram--;
+    }
+
+    BufferedImage<float> doseWeights = tomogram.computeDoseWeight(cropSize_tomogram, tomogram_binning);
+    return extractRealSubtomogramsWithDose(
+            part_id, recTomo, tomogram, particleSet, tomogram_angpix, cropSize_tomogram,
+            apply_offsets, sign, doseWeights, ctfImage, projImage);
 }
 
 void SubtomoProgram::processTomograms(
@@ -829,16 +837,19 @@ void SubtomoProgram::processTomograms(
 		if (do_sum_all) omp_init_lock(&writelock);
 
         BufferedImage<float> proj2d;
+        BufferedImage<float> realDoseWeights;
+        int cropSize_tomogram = 0;
         std::string outProj;
         if (do_real_subtomo)
         {
-            int cropSize_tomogram = ROUND(cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix);
+            cropSize_tomogram = ROUND(cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix);
             if (cropSize_tomogram%2 != 0)
             {
                 if ( (cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix) - cropSize_tomogram >= 0. ) cropSize_tomogram++;
                 else cropSize_tomogram--;
             }
             proj2d.resize(cropSize_tomogram, cropSize_tomogram, pc);
+            realDoseWeights = tomogram.computeDoseWeight(cropSize_tomogram, tomogram_binning);
             outProj = outDir + "Subtomograms/" + tomogram.name + "/proj2d.mrcs";
         }
 
@@ -880,18 +891,14 @@ void SubtomoProgram::processTomograms(
             if (!tomogram.getVisibilityMinFramesMaxDose(traj, binning * cropSize / 2.0, maxDose, min_frames, isVisible))
                 continue;
 
-            std::vector<d4Matrix> projCut(fc), projPart(fc);
-
-            BufferedImage<fComplex> particleStack = BufferedImage<fComplex>(sh2D, s2D, fc);
-            BufferedImage<float> weightStack(sh2D, s2D, fc);
-
             if (do_real_subtomo)
             {
                 // This will extract the true subtomograms and calculate their FTs in the directions of the tilt series
                 BufferedImage<float> ctfImage, projImage;
-                BufferedImage<float> subtomo = extractRealSubtomograms(part_id, recTomo(),
-                                                                       tomogram, particleSet, tomogram_angpix,
-                                                                       ctfImage, projImage);
+                const float sign = flip_value ? -1.f : 1.f;
+                BufferedImage<float> subtomo = extractRealSubtomogramsWithDose(
+                        part_id, recTomo(), tomogram, particleSet, tomogram_angpix, cropSize_tomogram,
+                        apply_offsets, sign, realDoseWeights, ctfImage, projImage);
 
                 subtomo.write(outData, tomogram_angpix, write_float16);
                 ctfImage.write(outCtf, tomogram_angpix, write_float16);
@@ -899,12 +906,19 @@ void SubtomoProgram::processTomograms(
             }
             else
             {
+                std::vector<d4Matrix> projCut(fc);
+                std::vector<d4Matrix> projPart;
+                if (!do_stack2d) projPart.resize(fc);
+
+                BufferedImage<fComplex> particleStack(sh2D, s2D, fc);
+                BufferedImage<float> weightStack;
+                if (!do_stack2d) weightStack = BufferedImage<float>(sh2D, s2D, fc);
 
                 TomoExtraction::extractAt3D_Fourier(
                         tomogram.stack, s02D, binning, tomogram, traj, isVisible,
                         particleStack, projCut, inner_thread_num, do_circle_precrop);
 
-                if (!do_ctf) weightStack.fill(1.f);
+                if (!do_ctf && !do_stack2d) weightStack.fill(1.f);
 
                 const int og = particleSet.getOpticsGroup(part_id);
 
@@ -912,37 +926,52 @@ void SubtomoProgram::processTomograms(
                         aberrationsCache.hasSymmetrical ? &aberrationsCache.symmetrical[og] : 0;
 
                 const float sign = flip_value ? -1.f : 1.f;
+                const d3Vector pos = do_ctf ? particleSet.getPosition(part_id, tomogram.centre, apply_offsets) : d3Vector(0.0, 0.0, 0.0);
+                d4Matrix A4;
+                if (!do_stack2d)
+                {
+                    d3Matrix A = apply_orientations ? particleSet.getMatrix3x3(part_id)
+                                                    : particleSet.getSubtomogramMatrix(part_id);
+                    A4 = d4Matrix(A);
+                }
+
                 for (int f = 0; f < fc; f++)
                 {
                     if (!isVisible[f]) continue;
 
-                    d3Matrix A;
-
-                    if (apply_orientations)
+                    if (!do_stack2d)
                     {
-                        A = particleSet.getMatrix3x3(part_id);
-                    } else {
-                        A = particleSet.getSubtomogramMatrix(part_id);
+                        projPart[f] = projCut[f] * A4;
                     }
-
-                    projPart[f] = projCut[f] * d4Matrix(A);
 
                     if (do_ctf)
                     {
-                        const d3Vector pos = particleSet.getPosition(part_id, tomogram.centre, apply_offsets);
                         CTF ctf = tomogram.getCtf(f, pos);
                         BufferedImage<float> ctfImg(sh2D, s2D);
                         ctf.draw(s2D, s2D, binnedPixelSize, gammaOffset, &ctfImg(0, 0, 0));
 
                         // Apply doseWeigths until Nyquist frequency! Otherwise, convolution artefacts when do_circle_crop invFFT/FFT below
-                        for (int y = 0; y < s2D; y++)
+                        if (do_stack2d)
                         {
-                            for (int x = 0; x < sh2D; x++)
+                            for (int y = 0; y < s2D; y++)
                             {
-                                const double c = ctfImg(x, y) * doseWeights(x, y, f);
-
-                                particleStack(x, y, f) *= sign * c;
-                                weightStack(x, y, f) = c * c;
+                                for (int x = 0; x < sh2D; x++)
+                                {
+                                    const double c = ctfImg(x, y) * doseWeights(x, y, f);
+                                    particleStack(x, y, f) *= sign * c;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int y = 0; y < s2D; y++)
+                            {
+                                for (int x = 0; x < sh2D; x++)
+                                {
+                                    const double c = ctfImg(x, y) * doseWeights(x, y, f);
+                                    particleStack(x, y, f) *= sign * c;
+                                    weightStack(x, y, f) = c * c;
+                                }
                             }
                         }
                     } // end if do_ctf
@@ -956,7 +985,7 @@ void SubtomoProgram::processTomograms(
                 if (do_whiten)
                 {
                     particleStack *= noiseWeights;
-                    weightStack *= noiseWeights;
+                    if (!do_stack2d) weightStack *= noiseWeights;
                 }
 
                 // Make sure output greyscale of 2D stacks does not depend on binning
@@ -975,12 +1004,12 @@ void SubtomoProgram::processTomograms(
                 if (do_circle_crop)
                 {
                     const double crop_boundary = do_narrow_circle_crop ? boundary : 0.0;
-                    TomoExtraction::cropCircle(particlesRS, crop_boundary, 5, num_threads);
+                    TomoExtraction::cropCircle(particlesRS, crop_boundary, 5, inner_thread_num);
                 }
 
                 if (do_gridding_precorrection)
                 {
-                    TomoExtraction::griddingPreCorrect(particlesRS, boundary, num_threads);
+                    TomoExtraction::griddingPreCorrect(particlesRS, boundary, inner_thread_num);
                 }
 
                 if (do_stack2d)
@@ -1132,6 +1161,8 @@ void SubtomoProgram::processTomograms(
                 } // end if do_stack2d
             } // end if do_real_subtomo
         } // end loop particles p
+
+        relion_tomo::checkPendingSelfCheckError();
 
         if (do_real_subtomo) proj2d.write(outProj, tomogram_angpix, write_float16);
 

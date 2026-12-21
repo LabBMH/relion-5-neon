@@ -2499,7 +2499,16 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         optimisationSet.setValue(EMDL_TOMO_TOMOGRAMS_FILE_NAME, fn_tomo);
         optimisationSet.setValue(EMDL_TOMO_TRAJECTORIES_FILE_NAME, fn_motion);
 
-        optimisationSet.write(fn_root + "_optimisation_set.star");
+        if (async_3d_ckpt)
+        {
+            std::ostringstream optset_oss;
+            optimisationSet.write(optset_oss);
+            i49w::writer().pushBytes(optset_oss.str(), fn_root + "_optimisation_set.star");
+        }
+        else
+        {
+            optimisationSet.write(fn_root + "_optimisation_set.star");
+        }
     }
 }
 

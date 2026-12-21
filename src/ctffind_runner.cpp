@@ -1112,6 +1112,8 @@ void CtffindRunner::validateCtffindOptions()
 			    << "; pass --is_ctffind5 to override if using a wrapper).";
 			REPORT_ERROR(oss.str());
 		}
+		if (use_given_ps)
+			REPORT_ERROR("ERROR: --do_thickness cannot be used with --use_given_ps (amplitude spectrum input).");
 		if (thickness_res_max <= 0. || thickness_res_min <= thickness_res_max)
 			REPORT_ERROR("ERROR: --thickness_res_min must be strictly greater than --thickness_res_max (> 0).");
 	}
@@ -1160,7 +1162,7 @@ void CtffindRunner::loadInputMicrographs(std::vector<FileName> &fn_mic_given_all
 
 		if (is_tomo && (localsearch_nominal_defocus_range > 0.) && !MDin.containsLabel(EMDL_TOMO_NOMINAL_DEFOCUS))
 		{
-			if (verb > 0) std::cout << "WARNING: you specified --localsearch_nominal_defocus, but there is no rlnTomoNomicalDefocus in the STAR file; using min and max defocus instead..." << std::endl;
+			if (verb > 0) std::cout << "WARNING: you specified --localsearch_nominal_defocus, but there is no rlnTomoNominalDefocus in the STAR file; using min and max defocus instead..." << std::endl;
 			localsearch_nominal_defocus_range = 0.;
 		}
 
@@ -1183,12 +1185,12 @@ void CtffindRunner::loadInputMicrographs(std::vector<FileName> &fn_mic_given_all
 
 			if (is_tomo)
 			{
-				RFLOAT exposure;
+				RFLOAT exposure = 0.0;
 				MDin.getValue(EMDL_MICROGRAPH_PRE_EXPOSURE, exposure);
 				pre_exp_given_all.push_back(exposure);
 				if (localsearch_nominal_defocus_range > 0.)
 				{
-					RFLOAT nominal_defocus;
+					RFLOAT nominal_defocus = 0.0;
 					MDin.getValue(EMDL_TOMO_NOMINAL_DEFOCUS, nominal_defocus);
 					nom_def_given_all.push_back(-10000. * nominal_defocus); // in positive Angstroms instead of negative um!
 				}
@@ -1853,8 +1855,14 @@ void CtffindRunner::getMySearchParameters(long int imic, RFLOAT &my_def_min, RFL
 
 	if (localsearch_nominal_defocus_range > 0. && imic < (long int)nominal_defocus_micrographs.size())
 	{
-		my_def_min = XMIPP_MAX(min_defocus, nominal_defocus_micrographs[imic] - localsearch_nominal_defocus_range);
-		my_def_max = nominal_defocus_micrographs[imic] + localsearch_nominal_defocus_range;
+		RFLOAT nom = nominal_defocus_micrographs[imic];
+		my_def_min = XMIPP_MAX(min_defocus, nom - localsearch_nominal_defocus_range);
+		my_def_max = XMIPP_MIN(max_defocus, nom + localsearch_nominal_defocus_range);
+		if (my_def_min >= my_def_max)
+		{
+			my_def_min = min_defocus;
+			my_def_max = max_defocus;
+		}
 	}
 }
 

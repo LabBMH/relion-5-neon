@@ -15,6 +15,8 @@
 #include <src/jaz/optics/aberrations_cache.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/util/log.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/fftw.h>
 #include <src/time.h>
 #include <mpi.h>
 #include <iostream>
@@ -94,6 +96,8 @@ void ReconstructParticleProgram::readBasicParameters(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	relionInitCpuThreading(num_threads);
 }
 
 void ReconstructParticleProgram::run()
@@ -133,7 +137,7 @@ void ReconstructParticleProgram::run()
 		if (maxThreads < outer_threads)
 		{
 			int lastOuterThreads = outer_threads;
-			outer_threads = (int) maxThreads;
+			outer_threads = std::max(1, (int) maxThreads);
 		
 			Log::print("Outer thread number reduced from " + ZIO::itoa(lastOuterThreads) + 
 					  " to " + ZIO::itoa(outer_threads) + " due to memory constraints (--mem).");
@@ -222,9 +226,12 @@ void ReconstructParticleProgram::processTomograms(
 
 	if (only_do_unfinished)
 	{
+		const int halfmax = particleSet.hasHalfSets() ? 2 : 1;
+		const std::string checkSuffix = "_data_half" + ZIO::itoa(halfmax - 1) + ".mrc";
+
 		for (int tt = tc-1; tt > -1; tt--)
 		{
-			if (ZIO::fileExists(tmpOutRoot + ZIO::itoa(tt) + "_data_half1.mrc"))
+			if (ZIO::fileExists(tmpOutRoot + ZIO::itoa(tt) + checkSuffix))
 			{
 				ttPrevious = tt;
 				ttIni = tt + 1;
@@ -235,11 +242,11 @@ void ReconstructParticleProgram::processTomograms(
 		if (ttIni > 0)
 		{
 			//Read temporary files
-			std::vector<BufferedImage<double>> tmpDataImg(2);
+			std::vector<BufferedImage<double>> tmpDataImg(halfmax);
 
 			std::string tmpOutRootTT = tmpOutRoot + ZIO::itoa(ttIni-1);
 
-			for (int half = 0; half < 2; half++)
+			for (int half = 0; half < halfmax; half++)
 			{
 				tmpDataImg[half].read(tmpOutRootTT + "_data_half" + ZIO::itoa(half) + ".mrc");
 				ctfImgFS[half].read(tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc");
@@ -248,7 +255,7 @@ void ReconstructParticleProgram::processTomograms(
 				for (int y = 0; y < s;  y++)
 				for (int x = 0; x < sh; x++)
 				{
-					dataImgFS[half](x,y,z) = fComplex(tmpDataImg[half](x,y,z), tmpDataImg[half](x,y,z+s));
+					dataImgFS[half](x,y,z) = dComplex(tmpDataImg[half](x,y,z), tmpDataImg[half](x,y,z+s));
 				}
 			}
 		}
@@ -426,6 +433,8 @@ void ReconstructParticleProgram::processTomograms(
 
 		} // particles
 
+		relion_tomo::checkPendingSelfCheckError();
+
 		if (!no_backup)
 		{
 			for (int i = 2; i < dataImgFS.size(); i++)
@@ -551,7 +560,7 @@ void ReconstructParticleProgram::finalise(
 		dataImgFS_both);
 
 	writeOutput(
-		dataImgDivRS[0], dataImgRS[0], ctfImgFS[0],
+		dataImgDivRS[0], dataImgRS[0], ctfImgFS_both,
 			"merged", binnedOutPixelSize);
 
     Log::endSection();

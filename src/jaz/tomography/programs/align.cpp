@@ -273,6 +273,11 @@ void AlignProgram::processTomograms(
 					referenceMap, freqWeight, doseWeights, tomogram.frameSequence, xRanges,
 					range, true, num_threads, padding, Prediction::OwnHalf,
 					per_tomogram_progress && verbosity > 0);
+
+			// Release raw tilt-series image buffer (3-6 GB) before GP eigendecomposition and L-BFGS.
+			// Preserve xdim/ydim metadata because performAlignment queries tomogram.stack.xdim/ydim for 2D deformations.
+			std::vector<float>().swap(tomogram.stack.dataVec);
+			tomogram.stack.data = nullptr;
 		}
 		
 		const int progress_bar_offset = per_tomogram_progress? 0 : tt * num_iters;

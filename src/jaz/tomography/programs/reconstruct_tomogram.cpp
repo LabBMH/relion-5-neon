@@ -9,6 +9,7 @@
 #include <src/jaz/util/log.h>
 #include <src/args.h>
 #include <src/backprojector.h>
+#include <src/fftw.h>
 #include <src/parallel.h>
 
 
@@ -159,6 +160,8 @@ void TomoBackprojectProgram::readParameters(int argc, char *argv[])
 }
 void TomoBackprojectProgram::initialise(bool verbose)
 {
+    relionInitCpuThreading(n_threads);
+
     if (!tomogramSet.read(optimisationSet.tomograms))
         REPORT_ERROR("ERROR: there was a problem reading the tomogram set");
 
@@ -422,27 +425,35 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
 
     double pixelSizeAct = tomogramSet.getTiltSeriesPixelSize(tomoIndex);
     int new_box = square_box;
+    double angpix_act = (angpix_spacing > 0.) ? angpix_spacing : pixelSizeAct;
+    double spacing_act = spacing;
     if (angpix_spacing > 0.)
     {
         // downscale to new pixel size
         new_box = ROUND(square_box * (pixelSizeAct / angpix_spacing));
         new_box -= new_box % 2; //make even in case it is not already
 
-        RFLOAT real_angpix_spacing = square_box * pixelSizeAct / new_box;
+        const double real_angpix_spacing = square_box * pixelSizeAct / new_box;
         if (fabs(real_angpix_spacing - angpix_spacing) / angpix_spacing > 0.001)
             std::cerr << "WARNING: Although the requested pixel size is " << angpix_spacing << " A/px, the actual pixel size will be " << real_angpix_spacing << " A/px due to rounding of the box size to an even number. The latter value is set to the image header. You can overwrite the header pixel size by --force_header_angpix." << std::endl;
 
-        angpix_spacing = real_angpix_spacing;
-        spacing = angpix_spacing / pixelSizeAct;
+        angpix_act = real_angpix_spacing;
+        spacing_act = angpix_act / pixelSizeAct;
     }
-    tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing, tomoIndex);
+    tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing_act, tomoIndex);
+
+    relionInitCpuThreading(n_threads);
 
     BackProjector BP = BackProjector(new_box, 3,
                                      "C1", TRILINEAR, 1.,
                                      10, 0, 1.9, 15, 2, true);
 	BP.initZeros();
 
-    #pragma omp parallel for num_threads(n_threads)
+    #pragma omp parallel num_threads(n_threads)
+    {
+    FourierTransformer transformer;
+
+    #pragma omp for
     for (int f = 0; f < fc; f++)
     {
         CTF ctf = tomogram1.centralCTFs[f];
@@ -534,13 +545,9 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
             //It.write(outFn + "rec_frame"+ integerToString(f)+".mrc");
 
             // FT and get SNRs
-            // Not entirely sure this is necessary, but FFTW transformers have been troublesome with threads in the past...
-#pragma omp critical
-            {
-                FourierTransformer transformer;
-                if (ihalf == 0) transformer.FourierTransform(frame, FT1);
-                else transformer.FourierTransform(frame, FT2);
-            };
+            // Plan creation/destruction inside FourierTransformer is protected by critical(FourierTransformer_fftw_plan)
+            if (ihalf == 0) transformer.FourierTransform(frame, FT1);
+            else transformer.FourierTransform(frame, FT2);
         }
 
         MultidimArray<RFLOAT> FSC, SNR;
@@ -554,12 +561,12 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
 
         // Center and shift
         CenterFFTbySign(FT1);
-        shiftImageInFourierTransform(FT1, FT1, XSIZE(frame), -xshift_angst / angpix_spacing, -yshift_angst / angpix_spacing);
+        shiftImageInFourierTransform(FT1, FT1, XSIZE(frame), -xshift_angst / angpix_act, -yshift_angst / angpix_act);
 
         // Get CTF
         MultidimArray<RFLOAT>  Fctf;
         Fctf.resize(YSIZE(FT1), XSIZE(FT1));
-        ctf.getFftwImage(Fctf, new_box, new_box, angpix_spacing, false, false, ctf_intact_first_peak, false);
+        ctf.getFftwImage(Fctf, new_box, new_box, angpix_act, false, false, ctf_intact_first_peak, false);
 
         //Image<RFLOAT> Ictf;
         //Ictf()=Fctf;
@@ -595,6 +602,7 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
         };
 
     } // end for loop over frames
+    } // end parallel region
 
     Image<RFLOAT> vol;
     vol().resize(new_box, new_box, new_box);
@@ -605,10 +613,10 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
     BP.reconstruct(vol(), 0, fourierWienerFilter, tau2);
     if (!do_multiple) Log::print("Writing output");
 
-    vol().window(FIRST_XMIPP_INDEX(d/spacing), FIRST_XMIPP_INDEX(h/spacing), FIRST_XMIPP_INDEX(w/spacing),
-                 LAST_XMIPP_INDEX(d/spacing), LAST_XMIPP_INDEX(h/spacing), LAST_XMIPP_INDEX(w/spacing), 0.);
+    vol().window(FIRST_XMIPP_INDEX(d/spacing_act), FIRST_XMIPP_INDEX(h/spacing_act), FIRST_XMIPP_INDEX(w/spacing_act),
+                 LAST_XMIPP_INDEX(d/spacing_act), LAST_XMIPP_INDEX(h/spacing_act), LAST_XMIPP_INDEX(w/spacing_act), 0.);
 
-    vol.setSamplingRateInHeader(angpix_spacing);
+    vol.setSamplingRateInHeader(angpix_act);
     FileName fn_vol = getOutputFileName(tomoIndex, false, false, false);
     vol.write(fn_vol);
 
@@ -620,8 +628,8 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
 
     if (do_2dproj)
     {
-        const int w1 = w / spacing + 0.5;
-        const int h1 = h / spacing + 0.5;
+        const int w1 = w / spacing_act + 0.5;
+        const int h1 = h / spacing_act + 0.5;
         BufferedImage<float> proj(w1, h1);
         proj.fill(0.f);
         int minz = vol().zdim/2 + centre_2dproj - thickness_2dproj/2;
@@ -635,7 +643,7 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
                         proj(x, y) += DIRECT_A3D_ELEM(vol(), z, y, x);
             }
         }
-        proj.write(getOutputFileName(tomoIndex, false, false, true), angpix_spacing);
+        proj.write(getOutputFileName(tomoIndex, false, false, true), angpix_act);
 
         tomogramSet.globalTable.setValue(EMDL_TOMO_RECONSTRUCTED_TOMOGRAM_PROJ2D_FILE_NAME, getOutputFileName(tomoIndex, false, false, true), tomoIndex);
 
@@ -664,7 +672,7 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
     // Initialise CTF scale factors to cosine(tilt) if they're not present yet
     initialiseCtfScaleFactors(tomoIndex, tomogram);
 
-	if (zeroDC) Normalization::zeroDC_stack(tomogram.stack);
+	if (zeroDC) Normalization::zeroDC_stack(tomogram.stack, n_threads);
 	
 	const int fc = tomogram.frameCount;
 
@@ -672,19 +680,20 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 	std::vector<d4Matrix> projAct(fc);
 
 	double pixelSizeAct = tomogramSet.getTiltSeriesPixelSize(tomoIndex);
+	double spacing_act = spacing;
 
     if (angpix_spacing > 0.)
     {
-        spacing = angpix_spacing / pixelSizeAct;
+        spacing_act = angpix_spacing / pixelSizeAct;
     }
 
     if (!tomogram.hasMatrices) REPORT_ERROR("ERROR; tomograms do not have tilt series alignment parameters to calculate projectionMatrices!");
 
-    const int w1 = w / spacing + 0.5;
-	const int h1 = h / spacing + 0.5;
-	const int t1 = d / spacing;
+    const int w1 = w / spacing_act + 0.5;
+	const int h1 = h / spacing_act + 0.5;
+	const int t1 = d / spacing_act;
 
-	if (std::abs(spacing - 1.0) < 1e-2)
+	if (std::abs(spacing_act - 1.0) < 1e-2)
 	{
 		projAct = tomogram.projectionMatrices;
 		stackAct = tomogram.stack;
@@ -693,34 +702,41 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 	{
 		for (int f = 0; f < fc; f++)
 		{
-			projAct[f] = tomogram.projectionMatrices[f] / spacing;
+			projAct[f] = tomogram.projectionMatrices[f] / spacing_act;
 			projAct[f](3,3) = 1.0;
 		}
 		
-		if (std::abs(spacing - 1.0) > 1e-2)
+		if (std::abs(spacing_act - 1.0) > 1e-2)
 		{
 			if (!do_multiple) Log::print("Resampling image stack");
 			
 			if (FourierCrop)
 			{
 				stackAct = Resampling::FourierCrop_fullStack(
-						tomogram.stack, spacing, n_threads, true);
+						tomogram.stack, spacing_act, n_threads, true);
 			}
 			else
 			{
 				stackAct = Resampling::downsampleFiltStack_2D_full(
-						tomogram.stack, spacing, n_threads);
+						tomogram.stack, spacing_act, n_threads);
 			}
 			
-			pixelSizeAct *= spacing;
+			pixelSizeAct *= spacing_act;
 
-            tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing, tomoIndex);
+            tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing_act, tomoIndex);
 		}
 		else
 		{
 			stackAct = tomogram.stack;
 		}
 	}
+
+	// Release original full-resolution stack immediately after resampling/copying into stackAct
+	std::vector<float>().swap(tomogram.stack.dataVec);
+	tomogram.stack.data = nullptr;
+	tomogram.stack.xdim = 0;
+	tomogram.stack.ydim = 0;
+	tomogram.stack.zdim = 0;
 	
 	const int w_stackAct = stackAct.xdim;
 	const int h_stackAct = stackAct.ydim;
@@ -738,7 +754,6 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 		// modulate stackAct with CTF (mind the spacing)
 		
 		psfStack.resize(w_stackAct, h_stackAct, fc);
-		BufferedImage<fComplex> debug(wh_stackAct, h_stackAct, fc);
 		
 		#pragma omp parallel for num_threads(n_threads)
 		for (int f = 0; f < fc; f++)
@@ -775,9 +790,8 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 			
 			FFT::inverseFourierTransform(ctf2ImageFS, frame, FFT::Both);
 			psfStack.getSliceRef(f).copyFrom(frame);
-			
-			debug.getSliceRef(f).copyFrom(ctf2ImageFS);
 		}
+		relion_tomo::checkPendingSelfCheckError();
 	}	
 	
 	if (applyPreWeight)
@@ -789,7 +803,7 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 	
 	RealSpaceBackprojection::backproject(
 		stackAct, projAct, out, n_threads,
-		orig, spacing, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+		orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
 	
 	
 	if ((applyWeight || applyCtf) && doWiener)
@@ -801,12 +815,12 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 		{
 			RealSpaceBackprojection::backproject(
 					psfStack, projAct, psf, n_threads, 
-					orig, spacing, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+					orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
 		}
 		else
 		{
 			RealSpaceBackprojection::backprojectPsf(
-					stackAct, projAct, psf, n_threads, orig, spacing);
+					stackAct, projAct, psf, n_threads, orig, spacing_act);
 		}
 		
 		Reconstruction::correct3D_RS(out, psf, out, 1.0 / SNR, n_threads);
@@ -814,7 +828,7 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 
     if (!do_multiple) Log::print("Writing output");
 
-    const double samplingRate = tomogramSet.getTiltSeriesPixelSize(tomoIndex) * spacing;
+    const double samplingRate = tomogramSet.getTiltSeriesPixelSize(tomoIndex) * spacing_act;
 
     if (doEven)
     	out.write(getOutputFileName(tomoIndex, true, false), samplingRate);
@@ -880,10 +894,42 @@ void TomoBackprojectProgram::setMetaDataAllTomograms()
         tomogram = tomogramSet.loadTomogram(tomoIndex, false);
         if (!tomogram.hasMatrices) REPORT_ERROR("ERROR: tomograms do not have tilt series alignment parameters to calculate projectionMatrices");
 
+        if (!fourierInversion)
+        {
+            // Ensure rlnCtfScalefactor is initialised consistently on rank 0 for tomograms processed by follower ranks
+            initialiseCtfScaleFactors(tomoIndex, tomogram);
+        }
+
         double pixelSizeAct = tomogramSet.getTiltSeriesPixelSize(tomoIndex);
-        if (angpix_spacing > 0.) spacing = angpix_spacing / pixelSizeAct;
-        if (std::abs(spacing - 1.0) > 1e-2)
-            tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing, tomoIndex);
+        double spacing_act = spacing;
+        if (angpix_spacing > 0.)
+        {
+            if (fourierInversion && tomogram.imageSize.x > 0 && tomogram.imageSize.y > 0)
+            {
+                int square_box = (tomogram.imageSize.x == tomogram.imageSize.y)
+                        ? tomogram.imageSize.x
+                        : XMIPP_MAX(tomogram.imageSize.x, tomogram.imageSize.y);
+                square_box += static_cast<int>(0.2 * square_box);
+                if (square_box % 2 != 0) square_box++;
+                int new_box = ROUND(square_box * (pixelSizeAct / angpix_spacing));
+                new_box -= new_box % 2;
+                if (new_box > 0)
+                {
+                    const double real_angpix_spacing = square_box * pixelSizeAct / new_box;
+                    spacing_act = real_angpix_spacing / pixelSizeAct;
+                }
+                else
+                {
+                    spacing_act = angpix_spacing / pixelSizeAct;
+                }
+            }
+            else
+            {
+                spacing_act = angpix_spacing / pixelSizeAct;
+            }
+        }
+        if (fourierInversion || std::abs(spacing_act - 1.0) > 1e-2)
+            tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing_act, tomoIndex);
 
         // Also add the tomogram sizes and name to the tomogramSet
         tomogramSet.globalTable.setValue(EMDL_TOMO_SIZE_X, w, tomoIndex);

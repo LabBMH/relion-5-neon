@@ -1221,13 +1221,13 @@ struct CudaMotionCorrEngine::Impl
 	int *shared_alloc_counter = NULL;
 	bool registered_in_shared_counter = false;
 
-	// Shape signature for reuse
-	int nx_raw = 0, ny_raw = 0, n_frames = 0;
+	// Shape signature & high-water-mark capacities for reuse across variable-frame movies
+	int nx_raw = 0, ny_raw = 0, n_frames = 0, cap_frames = 0;
 	int nx = 0, ny = 0, out_nx = 0, out_ny = 0;
 	bool early_binning = false, late_binning = false;
 	bool do_local = false, skip_defect = false;
 	bool do_dose_weighting = false, save_noDW = false, even_odd_split = false;
-	int patch_x = 1, patch_y = 1, n_groups = 0;
+	int patch_x = 1, patch_y = 1, n_groups = 0, cap_groups = 0;
 	int grouping_for_ps = -1, ps_size = 512;
 	double bfactor = 150.0, ccf_downsample = 0.0, prescaling = 1.0;
 	double ps_angpix_in = 1.0;
@@ -1421,19 +1421,23 @@ struct CudaMotionCorrEngine::Impl
 		shared_alloc_counter = NULL;
 		allocated = false;
 		tier = 0;
+		cap_frames = 0;
+		cap_groups = 0;
 	}
 
 	bool matchesConfig(const CudaMotionCorrConfig &cfg) const
 	{
 		if (!allocated) return false;
 		return dev_id == cfg.gpu_dev_id &&
-		       nx_raw == cfg.nx_raw && ny_raw == cfg.ny_raw && n_frames == cfg.n_frames &&
+		       nx_raw == cfg.nx_raw && ny_raw == cfg.ny_raw &&
+		       cfg.n_frames > 0 && cfg.n_frames <= cap_frames &&
 		       nx == cfg.nx && ny == cfg.ny && out_nx == cfg.out_nx && out_ny == cfg.out_ny &&
 		       early_binning == cfg.early_binning && late_binning == cfg.late_binning &&
 		       do_local == cfg.do_local && skip_defect == cfg.skip_defect &&
 		       do_dose_weighting == cfg.do_dose_weighting && save_noDW == cfg.save_noDW &&
 		       even_odd_split == cfg.even_odd_split &&
-		       patch_x == cfg.patch_x && patch_y == cfg.patch_y && n_groups == cfg.n_groups &&
+		       patch_x == cfg.patch_x && patch_y == cfg.patch_y &&
+		       cfg.n_groups >= 0 && cfg.n_groups <= cap_groups &&
 		       grouping_for_ps == cfg.grouping_for_ps && ps_size == cfg.ps_size &&
 		       bfactor == cfg.bfactor && ccf_downsample == cfg.ccf_downsample &&
 		       prescaling == cfg.prescaling && ps_angpix_in == cfg.ps_angpix_in;
@@ -1511,13 +1515,18 @@ struct CudaMotionCorrEngine::Impl
 			fail_reason = "cufftMakePlanMany(ccf_g_B) failed";
 			return false;
 		}
-		if (B_ccf_g > 1 && (cfg.n_frames % B_ccf_g) != 0)
+		// Always build batch-1 tail plan when B_ccf_g > 1 so smaller n_frames <= cap_frames reuse plans safely
+		if (B_ccf_g > 1)
 		{
 			if (!accPlan(plan_ccf_g_1, global_ccf.ccf_ny, global_ccf.ccf_nx, CUFFT_C2R, 1))
 			{
 				fail_reason = "cufftMakePlanMany(ccf_g_1) failed";
 				return false;
 			}
+		}
+		else
+		{
+			plan_ccf_g_1 = 0;
 		}
 
 		// Power spectrum plans
@@ -1585,13 +1594,18 @@ struct CudaMotionCorrEngine::Impl
 						fail_reason = "cufftMakePlanMany(patch) failed";
 						return false;
 					}
-					if (B_ccf_p > 1 && (cfg.n_groups % B_ccf_p) != 0)
+					// Always build batch-1 tail plan when B_ccf_p > 1 so smaller n_groups <= cap_groups reuse plans safely
+					if (B_ccf_p > 1)
 					{
 						if (!accPlan(pset.ccf_1, ps.ccf_ny, ps.ccf_nx, CUFFT_C2R, 1))
 						{
 							fail_reason = "cufftMakePlanMany(patch_1) failed";
 							return false;
 						}
+					}
+					else
+					{
+						pset.ccf_1 = 0;
 					}
 					patch_plans[key] = pset;
 				}
@@ -1728,7 +1742,7 @@ struct CudaMotionCorrEngine::Impl
 			ok = ok && dalloc(d_patch_fft, max_patch_fft * sizeof(cufftComplex));
 		}
 
-		const size_t max_sh = static_cast<size_t>(std::max(cfg.n_frames, std::max(cfg.n_groups, 1)));
+		const size_t max_sh = static_cast<size_t>(std::max(std::max(cfg.n_frames, cfg.n_groups), std::max(st_B_alloc, 1)));
 		ok = ok && dalloc(d_shifts_xy, max_sh * 2ULL * sizeof(double));
 		shift_table_B = st_B_alloc;
 		shift_table_nfx = st_nfx;
@@ -1808,7 +1822,12 @@ struct CudaMotionCorrEngine::Impl
 	bool ensureContext(const CudaMotionCorrConfig &cfg, std::string &fail_reason)
 	{
 		if (matchesConfig(cfg))
+		{
+			// Reuse high-water-mark device buffers and cuFFT plans with updated live counts
+			n_frames = cfg.n_frames;
+			n_groups = cfg.n_groups;
 			return true;
+		}
 
 		// Release any previous context before acquiring semaphore and re-allocating
 		releaseAll();
@@ -1964,14 +1983,16 @@ struct CudaMotionCorrEngine::Impl
 		}
 		sem.unlock();
 
-		// Record config signature
-		nx_raw = cfg.nx_raw; ny_raw = cfg.ny_raw; n_frames = cfg.n_frames;
+		// Record config signature & high-water-mark capacities
+		nx_raw = cfg.nx_raw; ny_raw = cfg.ny_raw;
+		n_frames = cfg.n_frames; cap_frames = cfg.n_frames;
 		nx = cfg.nx; ny = cfg.ny; out_nx = cfg.out_nx; out_ny = cfg.out_ny;
 		early_binning = cfg.early_binning; late_binning = cfg.late_binning;
 		do_local = cfg.do_local; skip_defect = cfg.skip_defect;
 		do_dose_weighting = cfg.do_dose_weighting; save_noDW = cfg.save_noDW;
 		even_odd_split = cfg.even_odd_split;
-		patch_x = cfg.patch_x; patch_y = cfg.patch_y; n_groups = cfg.n_groups;
+		patch_x = cfg.patch_x; patch_y = cfg.patch_y;
+		n_groups = cfg.n_groups; cap_groups = cfg.n_groups;
 		grouping_for_ps = cfg.grouping_for_ps; ps_size = cfg.ps_size;
 		bfactor = cfg.bfactor; ccf_downsample = cfg.ccf_downsample;
 		prescaling = cfg.prescaling; ps_angpix_in = cfg.ps_angpix_in;
