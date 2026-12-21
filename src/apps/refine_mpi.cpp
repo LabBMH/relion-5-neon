@@ -29,6 +29,8 @@ int main(int argc, char **argv)
 	try
 	{
 		// Read in parameters from the command line
+		// I102: store multi-body body masks compactly (bit-exact; RELION_MULTIBODY_HOST_MEM=0 keeps the stock storage)
+		MlModel::compact_body_masks = (MlModel::multibodyHostMemMode() >= 1);
 		optimiser.read(argc, argv);
 
 		// Set things up
