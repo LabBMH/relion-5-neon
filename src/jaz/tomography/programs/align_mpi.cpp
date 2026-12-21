@@ -43,6 +43,8 @@ void AlignProgramMpi::run()
 		Log::beginSection("Initialising");
 	}
 
+	initGpuDevice(rank, nodeCount, "relion_tomo_align_mpi", verbosity > 0);
+
 	initialise();
 
 	AberrationsCache aberrationsCache(particleSet.optTable, boxSize, particleSet.getTiltSeriesPixelSize(0));

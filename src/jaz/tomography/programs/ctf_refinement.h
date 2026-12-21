@@ -15,6 +15,11 @@
 
 class CTF;
 
+namespace relion_tomo
+{
+	class TomoCtfRefineGpuContext;
+}
+
 class CtfRefinementProgram : public RefinementProgram
 {
 	public:
@@ -29,6 +34,10 @@ class CtfRefinementProgram : public RefinementProgram
 
 			int deltaSteps, n_even, n_odd, min_frame, max_frame;
 			double minDelta, maxDelta, lambda_reg, k_min_Ang, freqCutoffFract;
+
+			bool do_gpu, use_gpu;
+			std::string gpu_ids;
+			int gpu_device_id;
 			
 		void run();
 		
@@ -36,6 +45,12 @@ class CtfRefinementProgram : public RefinementProgram
 	protected:
 
 		void parseInput();
+
+		bool initGpuDevice(
+				int mpi_rank,
+				int mpi_size,
+				const char* prog_name,
+				bool verbose);
 
 		void initTempDirectories();
 
@@ -56,7 +71,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const BufferedImage<float>& doseWeights,
 				const BufferedImage<int>& xRanges,
 				double k_min_px,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 		void updateScale(
 				int t,
@@ -64,7 +81,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const AberrationsCache& aberrationsCache,
 				const BufferedImage<float>& freqWeights,
 				const BufferedImage<float>& doseWeights,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 		void updateAberrations(
 				int t,
@@ -73,7 +92,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const BufferedImage<float>& freqWeights,
 				const BufferedImage<float>& doseWeights,
 				const BufferedImage<int>& xRanges,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 
 		void collectDefocus();

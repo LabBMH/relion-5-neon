@@ -19,8 +19,13 @@
 #include <src/jaz/image/color_helper.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/error.h>
+#ifdef _CUDA_ENABLED
+#include <src/jaz/cuda/tomo_align_gpu.h>
+#endif
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <memory>
 #include <omp.h>
 
 namespace modular_alignment_detail
@@ -200,8 +205,20 @@ class ModularAlignment : public FastDifferentiableOptimization
 				const std::vector<double>& x,
 				std::ofstream& stream);
 
+#ifdef _CUDA_ENABLED
+		bool enableGpu(
+				const relion_tomo::AlignGpuMotionDesc& motionDesc,
+				const relion_tomo::AlignGpuDeformDesc& deformDesc,
+				bool verboseGpu);
+#endif
+
 
 	protected:
+
+#ifdef _CUDA_ENABLED
+		std::unique_ptr<relion_tomo::TomoAlignLbfgsGpuContext> gpuCtx;
+		mutable uint64_t gpuEvalCount = 0;
+#endif
 
 		// Persistent reusable scratch buffers to avoid per-L-BFGS-eval heap allocations
 		mutable std::vector<double> scratch_shared_grad_par;
@@ -212,6 +229,14 @@ class ModularAlignment : public FastDifferentiableOptimization
 		mutable std::vector<double> scratch_g_packed;
 
 		double gradAndValueStock(
+			const std::vector<double>& x,
+			std::vector<double>& gradDest,
+			const std::vector<gravis::d4Matrix>& P,
+			const std::vector<gravis::d4Matrix>& P_phi,
+			const std::vector<gravis::d4Matrix>& P_theta,
+			const std::vector<gravis::d4Matrix>& P_psi) const;
+
+		double gradAndValueCpu(
 			const std::vector<double>& x,
 			std::vector<double>& gradDest,
 			const std::vector<gravis::d4Matrix>& P,
@@ -620,14 +645,66 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValueStock(
 	return cost;
 }
 
+#ifdef _CUDA_ENABLED
+template<class MotionModel, class DeformationModel2D>
+bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
+		const relion_tomo::AlignGpuMotionDesc& motionDesc,
+		const relion_tomo::AlignGpuDeformDesc& deformDesc,
+		bool verboseGpu)
+{
+	gpuCtx.reset();
+	gpuEvalCount = 0;
+
+	if (pc <= 0 || fc <= 0 || CCs.empty() ||
+	    relion_tomo::stockBugCompat() || relion_tomo::alignGpuMode() == 0)
+	{
+		return false;
+	}
+
+	const int fs = getFrameStride();
+	relion_tomo::AlignGpuLbfgsConfig cfg;
+	cfg.pc = pc;
+	cfg.fc = fc;
+	cfg.diam = CCs[0].xdim;
+	cfg.firstFrame = firstFrame;
+	cfg.lastFrame = lastFrame;
+	cfg.fs = fs;
+	cfg.xs = getParamCount();
+	cfg.posBlock = getPositionsBlockOffset(fs);
+	cfg.motBlock = getMotionBlockOffset(fs);
+	cfg.defBlock = get2DDeformationsBlockOffset(fs);
+	cfg.mpc = mpc;
+	cfg.dc = dc;
+	cfg.constParticles = settings.constParticles;
+	cfg.constAngles = settings.constAngles;
+	cfg.constShifts = settings.constShifts;
+	cfg.perFrame2DDeformation = settings.perFrame2DDeformation;
+	cfg.alignFirstFrame = (ALIGN_FIRST_FRAME != 0);
+	cfg.maxRange = maxRange;
+	cfg.paddingFactor = paddingFactor;
+	cfg.rangeRegulariser = settings.rangeRegulariser;
+	cfg.angleScale = ANGLE_SCALE;
+	cfg.motion = motionDesc;
+	cfg.deform = deformDesc;
+
+	std::unique_ptr<relion_tomo::TomoAlignLbfgsGpuContext> ctx(
+			new relion_tomo::TomoAlignLbfgsGpuContext());
+	if (!ctx->init(cfg, CCs, initialPos, original2DPos, verboseGpu))
+	{
+		return false;
+	}
+
+	gpuCtx = std::move(ctx);
+	return true;
+}
+#endif
+
 template<class MotionModel, class DeformationModel2D>
 double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
         const std::vector<double>& x, std::vector<double>& gradDest) const
 {
 	const int fs = getFrameStride();
 	const int xs = x.size();
-	const int data_pad = 64;
-	const int pos_block = getPositionsBlockOffset(fs);
 	const int mot_block = getMotionBlockOffset(fs);
 	const int def_block = get2DDeformationsBlockOffset(fs);
 
@@ -672,6 +749,108 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 		P[f](0,3) += dx;
 		P[f](1,3) += dy;
 	}
+
+#ifdef _CUDA_ENABLED
+	if (gpuCtx && gpuCtx->isInitialized())
+	{
+		double cost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, gradDest);
+
+		if (!settings.constParticles)
+		{
+			cost += motionModel.computePriorValueAndGradient(
+				&x[mot_block], fc, &gradDest[mot_block]);
+		}
+
+		if (settings.deformationRegulariser > 0.0)
+		{
+			if (settings.perFrame2DDeformation)
+			{
+				for (int f = 0; f < fc; f++)
+				{
+					const int def_block_f = def_block + f * dc;
+
+					cost += deformationModel2D.computePriorValueAndGradient(
+						settings.deformationRegulariser,
+						&x[def_block_f],
+						&gradDest[def_block_f]);
+				}
+			}
+			else
+			{
+				cost += deformationModel2D.computePriorValueAndGradient(
+					settings.deformationRegulariser,
+					&x[def_block],
+					&gradDest[def_block]);
+			}
+		}
+
+		if (relion_tomo::alignGpuMode() == 2)
+		{
+			const uint64_t evalIdx = gpuEvalCount++;
+			if (evalIdx < 3 || (evalIdx % 64) == 0)
+			{
+				std::vector<double> refGrad(xs, 0.0);
+				const double refCost = gradAndValueCpu(x, refGrad, P, P_phi, P_theta, P_psi);
+
+				if (!std::isfinite(cost) || !std::isfinite(refCost))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite cost: gpu="
+						<< cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+				}
+
+				const double costRel = std::abs(cost - refCost) / std::max(1.0, std::abs(refCost));
+				if (!std::isfinite(costRel) || !(costRel <= 1e-10))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check cost mismatch: rel_err="
+						<< costRel << ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+				}
+
+				double maxGradDiff = 0.0;
+				double maxGradRef = 0.0;
+				for (int i = 0; i < xs; i++)
+				{
+					if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
+					{
+						REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite grad at idx="
+							<< i << ", eval=" << evalIdx);
+					}
+					const double ad = std::abs(gradDest[i] - refGrad[i]);
+					const double ar = std::abs(refGrad[i]);
+					if (ad > maxGradDiff) maxGradDiff = ad;
+					if (ar > maxGradRef) maxGradRef = ar;
+				}
+				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
+				if (!std::isfinite(gradRel) || !(gradRel <= 1e-10))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: rel_err="
+						<< gradRel << ", maxDiff=" << maxGradDiff << ", maxRef=" << maxGradRef
+						<< ", eval=" << evalIdx);
+				}
+			}
+		}
+
+		return cost;
+	}
+#endif
+
+	return gradAndValueCpu(x, gradDest, P, P_phi, P_theta, P_psi);
+}
+
+template<class MotionModel, class DeformationModel2D>
+double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValueCpu(
+        const std::vector<double>& x,
+        std::vector<double>& gradDest,
+        const std::vector<gravis::d4Matrix>& P,
+        const std::vector<gravis::d4Matrix>& P_phi,
+        const std::vector<gravis::d4Matrix>& P_theta,
+        const std::vector<gravis::d4Matrix>& P_psi) const
+{
+	const int fs = getFrameStride();
+	const int xs = x.size();
+	const int data_pad = 64;
+	const int pos_block = getPositionsBlockOffset(fs);
+	const int mot_block = getMotionBlockOffset(fs);
+	const int def_block = get2DDeformationsBlockOffset(fs);
 
 	const int optMode = relion_tomo::cpuOptMode();
 	if (optMode == 0)
