@@ -7,15 +7,303 @@
 #include <src/jaz/image/centering.h>
 #include <src/jaz/gravis/t4Matrix.h>
 #include <src/jaz/util/log.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/jaz/cuda/tomo_gpu_common.h>
+#include <src/jaz/cuda/tomo_reconstruct_tomogram_gpu.h>
 #include <src/args.h>
 #include <src/backprojector.h>
 #include <src/fftw.h>
 #include <src/parallel.h>
 
-
+#include <algorithm>
+#include <cmath>
 #include <omp.h>
 
 using namespace gravis;
+
+namespace
+{
+
+#ifdef _CUDA_ENABLED
+std::vector<relion_tomo::TomoReconProj2x4> packProj2x4(const std::vector<d4Matrix>& projAct)
+{
+    std::vector<relion_tomo::TomoReconProj2x4> out(projAct.size());
+    for (size_t f = 0; f < projAct.size(); f++)
+    {
+        const d4Matrix& P = projAct[f];
+        out[f].r00 = P(0, 0); out[f].r01 = P(0, 1); out[f].r02 = P(0, 2); out[f].r03 = P(0, 3);
+        out[f].r10 = P(1, 0); out[f].r11 = P(1, 1); out[f].r12 = P(1, 2); out[f].r13 = P(1, 3);
+    }
+    return out;
+}
+
+std::vector<relion_tomo::TomoReconCtfParams> packCtfParams(const std::vector<CTF>& ctfs, int fc)
+{
+    std::vector<relion_tomo::TomoReconCtfParams> out(static_cast<size_t>(fc));
+    for (int f = 0; f < fc; f++)
+    {
+        const CTF& ctf = ctfs[f];
+        relion_tomo::TomoReconCtfParams& p = out[static_cast<size_t>(f)];
+        p.K1 = ctf.getK1();
+        p.K2 = ctf.getK2();
+        p.K3 = ctf.getK3();
+        p.K5 = ctf.getK5();
+        p.Axx = ctf.getAxx();
+        p.Axy = ctf.getAxy();
+        p.Ayy = ctf.getAyy();
+        p.scale = ctf.scale;
+        bool hasMag = false;
+        RFLOAT m00 = 1.0, m01 = 0.0, m10 = 0.0, m11 = 1.0;
+        ctf.getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
+        p.has_mag = hasMag ? 1 : 0;
+        p._pad = 0;
+        p.m00 = m00; p.m01 = m01; p.m10 = m10; p.m11 = m11;
+    }
+    return out;
+}
+
+std::vector<int> pickSelfCheckZSlices(int nx, int ny, int nz)
+{
+    std::vector<int> slices;
+    if (nz <= 0) return slices;
+    const size_t total_voxels =
+        static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
+    if (total_voxels <= 16777216ULL || nz <= 8)
+    {
+        slices.reserve(static_cast<size_t>(nz));
+        for (int z = 0; z < nz; z++) slices.push_back(z);
+    }
+    else
+    {
+        const int n_samples = 8;
+        slices.reserve(n_samples);
+        for (int i = 0; i < n_samples; i++)
+        {
+            const int z = static_cast<int>((static_cast<long long>(i) * (nz - 1)) / (n_samples - 1));
+            if (slices.empty() || slices.back() != z) slices.push_back(z);
+        }
+    }
+    return slices;
+}
+
+bool isVoxelNearImageBoundary(
+    int x, int y, int z,
+    int sx, int sy,
+    const std::vector<d4Matrix>& projAct,
+    const d3Vector& orig,
+    double spacing_act)
+{
+    const d4Vector pw(
+        orig.x + x * spacing_act,
+        orig.y + y * spacing_act,
+        orig.z + z * spacing_act,
+        1.0);
+    const double sxd = static_cast<double>(sx);
+    const double syd = static_cast<double>(sy);
+    for (size_t f = 0; f < projAct.size(); f++)
+    {
+        const d4Vector pi = projAct[f] * pw;
+        if (std::fabs(pi.x) < 1e-7 || std::fabs(pi.x - sxd) < 1e-7 ||
+            std::fabs(pi.y) < 1e-7 || std::fabs(pi.y - syd) < 1e-7)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void selfCheckBackprojectGpuVsCpu(
+    const char* label,
+    const RawImage<float>& stack,
+    const std::vector<d4Matrix>& projAct,
+    const BufferedImage<float>& gpu_vol,
+    const d3Vector& orig,
+    double spacing_act,
+    double taperFalloff,
+    double taperDist,
+    int n_threads)
+{
+    const int nx = gpu_vol.xdim;
+    const int ny = gpu_vol.ydim;
+    const int nz = gpu_vol.zdim;
+    const std::vector<int> z_slices = pickSelfCheckZSlices(nx, ny, nz);
+
+    double max_abs_diff = 0.0;
+    double max_ref = 0.0;
+    bool all_finite = true;
+
+    BufferedImage<float> cpu_slice(nx, ny, 1);
+
+    for (size_t si = 0; si < z_slices.size() && all_finite; si++)
+    {
+        const int z_s = z_slices[si];
+        cpu_slice.fill(0.f);
+        RealSpaceBackprojection::backproject(
+            stack, projAct, cpu_slice, n_threads,
+            d3Vector(orig.x, orig.y, orig.z + z_s * spacing_act),
+            spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+
+        for (int y = 0; y < ny && all_finite; y++)
+        {
+            for (int x = 0; x < nx; x++)
+            {
+                const double vg = static_cast<double>(gpu_vol(x, y, z_s));
+                const double vc = static_cast<double>(cpu_slice(x, y, 0));
+                if (!std::isfinite(vg) || !std::isfinite(vc))
+                {
+                    all_finite = false;
+                    break;
+                }
+                const double a_ref = std::fabs(vc);
+                if (a_ref > max_ref) max_ref = a_ref;
+                const double diff = std::fabs(vg - vc);
+                if (diff > max_abs_diff)
+                {
+                    if (diff > 1e-4 * std::max(1.0, a_ref) &&
+                        isVoxelNearImageBoundary(x, y, z_s, stack.xdim, stack.ydim, projAct, orig, spacing_act))
+                    {
+                        continue;
+                    }
+                    max_abs_diff = diff;
+                }
+            }
+        }
+    }
+
+    const double max_rel_err = max_abs_diff / std::max(1.0, max_ref);
+    if (!all_finite || !(max_rel_err <= 1e-4))
+    {
+        REPORT_ERROR_STR("relion_tomo_reconstruct_tomogram GPU self-check (" << label
+            << ") FAILED: all_finite=" << (all_finite ? 1 : 0)
+            << ", max_abs_diff=" << max_abs_diff
+            << ", max_ref=" << max_ref
+            << ", max_rel_err=" << max_rel_err
+            << " (limit 1e-4)");
+    }
+}
+
+void selfCheckBackprojectPsfGpuVsCpu(
+    const std::vector<d4Matrix>& projAct,
+    const BufferedImage<float>& gpu_psf,
+    double spacing_act,
+    int n_threads)
+{
+    const int nx = gpu_psf.xdim;
+    const int ny = gpu_psf.ydim;
+    const int nz = gpu_psf.zdim;
+    const int fc = static_cast<int>(projAct.size());
+    const std::vector<int> z_slices = pickSelfCheckZSlices(nx, ny, nz);
+
+    std::vector<d2Vector> originProj(static_cast<size_t>(fc));
+    for (int f = 0; f < fc; f++)
+    {
+        const d4Vector orig4 = projAct[f] * d4Vector(nx / 2, ny / 2, nz / 2, 1.0);
+        originProj[static_cast<size_t>(f)] = d2Vector(orig4.x, orig4.y);
+    }
+
+    double max_abs_diff = 0.0;
+    double max_ref = 0.0;
+    bool all_finite = true;
+    BufferedImage<float> cpu_slice(nx, ny, 1);
+
+    for (size_t si = 0; si < z_slices.size() && all_finite; si++)
+    {
+        const int z_s = z_slices[si];
+
+        #pragma omp parallel for num_threads(n_threads)
+        for (int y = 0; y < ny; y++)
+        {
+            for (int x = 0; x < nx; x++)
+            {
+                double sum = 0.0;
+                const d4Vector pw(x, y, z_s, 1.0);
+                for (int f = 0; f < fc; f++)
+                {
+                    const d4Vector pi = projAct[f] * pw;
+                    const double dx = (pi.x - originProj[static_cast<size_t>(f)].x) * spacing_act;
+                    const double dy = (pi.y - originProj[static_cast<size_t>(f)].y) * spacing_act;
+                    sum += Interpolation::linearXYkernel(dx, dy);
+                }
+                cpu_slice(x, y, 0) = static_cast<float>(sum);
+            }
+        }
+
+        for (int y = 0; y < ny && all_finite; y++)
+        {
+            for (int x = 0; x < nx; x++)
+            {
+                const double vg = static_cast<double>(gpu_psf(x, y, z_s));
+                const double vc = static_cast<double>(cpu_slice(x, y, 0));
+                if (!std::isfinite(vg) || !std::isfinite(vc))
+                {
+                    all_finite = false;
+                    break;
+                }
+                const double a_ref = std::fabs(vc);
+                if (a_ref > max_ref) max_ref = a_ref;
+                const double diff = std::fabs(vg - vc);
+                if (diff > max_abs_diff) max_abs_diff = diff;
+            }
+        }
+    }
+
+    const double max_rel_err = max_abs_diff / std::max(1.0, max_ref);
+    if (!all_finite || !(max_rel_err <= 1e-4))
+    {
+        REPORT_ERROR_STR("relion_tomo_reconstruct_tomogram GPU self-check (backprojectPsf) FAILED: "
+            << "all_finite=" << (all_finite ? 1 : 0)
+            << ", max_abs_diff=" << max_abs_diff
+            << ", max_ref=" << max_ref
+            << ", max_rel_err=" << max_rel_err
+            << " (limit 1e-4)");
+    }
+}
+
+void selfCheckFloatVolumeGpuVsCpu(
+    const char* label,
+    const BufferedImage<float>& gpu_vol,
+    const BufferedImage<float>& cpu_vol,
+    double tol)
+{
+    if (gpu_vol.xdim != cpu_vol.xdim || gpu_vol.ydim != cpu_vol.ydim || gpu_vol.zdim != cpu_vol.zdim)
+    {
+        REPORT_ERROR_STR("relion_tomo_reconstruct_tomogram GPU self-check (" << label << "): shape mismatch");
+    }
+
+    const size_t n_elems = gpu_vol.getSize();
+    double max_abs_diff = 0.0;
+    double max_ref = 0.0;
+    bool all_finite = true;
+
+    for (size_t i = 0; i < n_elems; i++)
+    {
+        const double vg = static_cast<double>(gpu_vol.data[i]);
+        const double vc = static_cast<double>(cpu_vol.data[i]);
+        if (!std::isfinite(vg) || !std::isfinite(vc))
+        {
+            all_finite = false;
+            break;
+        }
+        const double a_ref = std::fabs(vc);
+        if (a_ref > max_ref) max_ref = a_ref;
+        const double diff = std::fabs(vg - vc);
+        if (diff > max_abs_diff) max_abs_diff = diff;
+    }
+
+    const double max_rel_err = max_abs_diff / std::max(1.0, max_ref);
+    if (!all_finite || !(max_rel_err <= tol))
+    {
+        REPORT_ERROR_STR("relion_tomo_reconstruct_tomogram GPU self-check (" << label
+            << ") FAILED: all_finite=" << (all_finite ? 1 : 0)
+            << ", max_abs_diff=" << max_abs_diff
+            << ", max_ref=" << max_ref
+            << ", max_rel_err=" << max_rel_err
+            << " (limit " << tol << ")");
+    }
+}
+#endif // _CUDA_ENABLED
+
+} // anonymous namespace
 
 double ReconstructSnrOptimisation::gradAndValue(const std::vector<double> &x, std::vector<double> &gradDest) const
 {
@@ -144,6 +432,14 @@ void TomoBackprojectProgram::readParameters(int argc, char *argv[])
     centre_2dproj = textToInteger(parser.getOption("--centre_proj", "Central Z-slice for 2D projection (in tomogram pixels from the middle)", "0"));
     thickness_2dproj = textToInteger(parser.getOption("--thickness_proj", "Thickness of the 2D projection (in tomogram pixels)", "10"));
 
+    int gpu_section = parser.addSection("GPU options");
+    do_gpu = parser.checkOption("--gpu", "Use available GPU resources for tomogram reconstruction (optional device ids: \"\", \"0\", \"0:1\")");
+    gpu_ids = parser.getOption("--gpu", "Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+    double raw_free_gpu_mb = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation", "0"));
+    if (!std::isfinite(raw_free_gpu_mb) || raw_free_gpu_mb < 0.0 || raw_free_gpu_mb > 1e12)
+        REPORT_ERROR("Invalid --free_gpu_memory value.");
+    min_free_gpu_bytes = static_cast<size_t>(raw_free_gpu_mb * 1024.0 * 1024.0);
+
 	Log::readParams(parser);
 
 	if (parser.checkForErrors())
@@ -158,9 +454,56 @@ void TomoBackprojectProgram::readParameters(int argc, char *argv[])
 
 	ZIO::ensureParentDir(outFn);
 }
+void TomoBackprojectProgram::configureGpuDevice(int rank, int size, bool verbose)
+{
+    mpi_rank = rank;
+    mpi_size = size;
+    gpu_active = false;
+    gpu_dev_id = -1;
+
+    if (!do_gpu) return;
+
+    const int gpu_mode = relion_tomo::reconTomoGpuMode();
+    if (gpu_mode == 0)
+    {
+        if (verbose)
+        {
+            std::cout << " + GPU acceleration disabled via RELION_TOMO_RECON_TOMO_GPU=0 / RELION_STOCK_PARITY; running on CPU." << std::endl;
+        }
+        return;
+    }
+
+#ifndef _CUDA_ENABLED
+    if (verbose)
+    {
+        std::cerr << " + WARNING: RELION was compiled without CUDA - ignoring --gpu and running on CPU." << std::endl;
+    }
+    return;
+#else
+    std::string norm_gpu_ids = gpu_ids;
+    if (norm_gpu_ids == "default" || norm_gpu_ids.rfind("--", 0) == 0)
+    {
+        norm_gpu_ids.clear();
+    }
+    const int dev = relion_tomo::selectTomoGpuDevice(
+        norm_gpu_ids, rank, size, "relion_tomo_reconstruct_tomogram", verbose);
+    if (dev < 0)
+    {
+        if (verbose)
+        {
+            std::cerr << " + WARNING: No usable CUDA devices found for --gpu; falling back to CPU." << std::endl;
+        }
+        return;
+    }
+    gpu_dev_id = dev;
+    gpu_active = true;
+#endif
+}
+
 void TomoBackprojectProgram::initialise(bool verbose)
 {
     relionInitCpuThreading(n_threads);
+    configureGpuDevice(mpi_rank, mpi_size, verbose);
 
     if (!tomogramSet.read(optimisationSet.tomograms))
         REPORT_ERROR("ERROR: there was a problem reading the tomogram set");
@@ -240,6 +583,11 @@ void TomoBackprojectProgram::initialise(bool verbose)
 
 void TomoBackprojectProgram::run(int rank, int size)
 {
+    if (do_gpu && (rank != mpi_rank || size != mpi_size))
+    {
+        configureGpuDevice(rank, size, rank == 0);
+    }
+
     long my_first_idx, my_last_idx;
     divide_equally(tomoIndexTodo.size(), size, rank , my_first_idx, my_last_idx);
 
@@ -610,7 +958,65 @@ void TomoBackprojectProgram::reconstructOneTomogramFourier(int tomoIndex)
     MultidimArray<RFLOAT> tau2(new_box);
     tau2.initConstant(1.);
 
-    BP.reconstruct(vol(), 0, fourierWienerFilter, tau2);
+#ifdef _CUDA_ENABLED
+    if (gpu_active)
+    {
+        const int gpu_mode = relion_tomo::reconTomoGpuMode();
+        BP.reconstruct(vol(), 0, fourierWienerFilter, tau2,
+                       1., 1., -1, false, NULL,
+                       true, gpu_dev_id, min_free_gpu_bytes);
+
+        if (gpu_mode == 2)
+        {
+            MultidimArray<RFLOAT> vol_cpu;
+            BP.reconstruct(vol_cpu, 0, fourierWienerFilter, tau2,
+                           1., 1., -1, false, NULL,
+                           false, 0, 0);
+
+            if (!vol().sameShape(vol_cpu))
+            {
+                REPORT_ERROR("relion_tomo_reconstruct_tomogram GPU self-check (Fourier): shape mismatch vs CPU");
+            }
+
+            double max_abs_diff = 0.0;
+            double max_ref = 0.0;
+            bool all_finite = true;
+            const long int n_elems = NZYXSIZE(vol());
+            const RFLOAT* p_gpu = MULTIDIM_ARRAY(vol());
+            const RFLOAT* p_cpu = MULTIDIM_ARRAY(vol_cpu);
+
+            for (long int n = 0; n < n_elems; n++)
+            {
+                const double vg = static_cast<double>(p_gpu[n]);
+                const double vc = static_cast<double>(p_cpu[n]);
+                if (!std::isfinite(vg) || !std::isfinite(vc))
+                {
+                    all_finite = false;
+                    break;
+                }
+                const double a_ref = std::fabs(vc);
+                if (a_ref > max_ref) max_ref = a_ref;
+                const double diff = std::fabs(vg - vc);
+                if (diff > max_abs_diff) max_abs_diff = diff;
+            }
+
+            const double max_rel_err = max_abs_diff / std::max(1.0, max_ref);
+            if (!all_finite || !(max_rel_err <= 1e-10))
+            {
+                REPORT_ERROR_STR("relion_tomo_reconstruct_tomogram GPU self-check (Fourier) FAILED: "
+                    << "all_finite=" << (all_finite ? 1 : 0)
+                    << ", max_abs_diff=" << max_abs_diff
+                    << ", max_ref=" << max_ref
+                    << ", max_rel_err=" << max_rel_err
+                    << " (limit 1e-10)");
+            }
+        }
+    }
+    else
+#endif
+    {
+        BP.reconstruct(vol(), 0, fourierWienerFilter, tau2);
+    }
     if (!do_multiple) Log::print("Writing output");
 
     vol().window(FIRST_XMIPP_INDEX(d/spacing_act), FIRST_XMIPP_INDEX(h/spacing_act), FIRST_XMIPP_INDEX(w/spacing_act),
@@ -754,44 +1160,129 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 		// modulate stackAct with CTF (mind the spacing)
 		
 		psfStack.resize(w_stackAct, h_stackAct, fc);
-		
-		#pragma omp parallel for num_threads(n_threads)
-		for (int f = 0; f < fc; f++)
-		{
-			BufferedImage<float> frame = stackAct.getSliceRef(f);
-			
-			BufferedImage<fComplex> frameFS;
-			FFT::FourierTransform(frame, frameFS, FFT::Both);
-			
-			CTF ctf = tomogram.centralCTFs[f];
-			
-			
-			BufferedImage<fComplex> ctf2ImageFS(wh_stackAct, h_stackAct);
-			
-			const double box_size_x = pixelSizeAct * w_stackAct;
-			const double box_size_y = pixelSizeAct * h_stackAct;
-			
-			for (int y = 0; y < h_stackAct;  y++)
-			for (int x = 0; x < wh_stackAct; x++)
-			{
-				const double xA = x / box_size_x;
-				const double yA = (y < h_stackAct/2? y : y - h_stackAct) / box_size_y;
-				
-                const float c = ctf.getCTF(xA, yA, false, false,
-                                           true, false, 0.0, false);
 
-				
-				ctf2ImageFS(x,y) = fComplex(c*c,0);
-				frameFS(x,y) *= c;
+		bool ctf_done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+		if (gpu_active)
+		{
+			const int gpu_mode = relion_tomo::reconTomoGpuMode();
+			std::vector<int> check_frames;
+			std::vector<BufferedImage<float>> saved_frames;
+			if (gpu_mode == 2 && fc > 0)
+			{
+				const int n_chk = std::min(fc, 4);
+				for (int i = 0; i < n_chk; i++)
+				{
+					const int fi = (n_chk == 1) ? 0 : static_cast<int>((static_cast<long long>(i) * (fc - 1)) / (n_chk - 1));
+					if (check_frames.empty() || check_frames.back() != fi)
+					{
+						check_frames.push_back(fi);
+						BufferedImage<float> cp(w_stackAct, h_stackAct);
+						cp.copyFrom(stackAct.getSliceRef(fi));
+						saved_frames.push_back(std::move(cp));
+					}
+				}
 			}
-			
-			FFT::inverseFourierTransform(frameFS, frame, FFT::Both);
-			stackAct.getSliceRef(f).copyFrom(frame);
-			
-			FFT::inverseFourierTransform(ctf2ImageFS, frame, FFT::Both);
-			psfStack.getSliceRef(f).copyFrom(frame);
+
+			const std::vector<relion_tomo::TomoReconCtfParams> h_ctfs = packCtfParams(tomogram.centralCTFs, fc);
+			std::string fail_reason;
+			ctf_done_on_gpu = relion_tomo::tomoGpuApplyCtf(
+				stackAct.data,
+				psfStack.data,
+				w_stackAct,
+				h_stackAct,
+				fc,
+				pixelSizeAct,
+				h_ctfs.data(),
+				gpu_dev_id,
+				min_free_gpu_bytes,
+				&fail_reason);
+
+			if (!ctf_done_on_gpu && (!do_multiple || mpi_rank == 0))
+			{
+				std::cerr << " + WARNING: GPU applyCtf fallback to CPU (" << fail_reason << ")" << std::endl;
+			}
+
+			if (ctf_done_on_gpu && gpu_mode == 2)
+			{
+				const double box_size_x = pixelSizeAct * w_stackAct;
+				const double box_size_y = pixelSizeAct * h_stackAct;
+				for (size_t ci = 0; ci < check_frames.size(); ci++)
+				{
+					const int f = check_frames[ci];
+					BufferedImage<float> frame = saved_frames[ci];
+					BufferedImage<fComplex> frameFS;
+					FFT::FourierTransform(frame, frameFS, FFT::Both);
+
+					CTF ctf = tomogram.centralCTFs[f];
+					BufferedImage<fComplex> ctf2ImageFS(wh_stackAct, h_stackAct);
+					for (int y = 0; y < h_stackAct; y++)
+					for (int x = 0; x < wh_stackAct; x++)
+					{
+						const double xA = x / box_size_x;
+						const double yA = (y < h_stackAct / 2 ? y : y - h_stackAct) / box_size_y;
+						const float c = ctf.getCTF(xA, yA, false, false, true, false, 0.0, false);
+						ctf2ImageFS(x, y) = fComplex(c * c, 0);
+						frameFS(x, y) *= c;
+					}
+
+					BufferedImage<float> cpu_frame(w_stackAct, h_stackAct);
+					FFT::inverseFourierTransform(frameFS, cpu_frame, FFT::Both);
+
+					BufferedImage<float> gpu_frame(w_stackAct, h_stackAct);
+					gpu_frame.copyFrom(stackAct.getSliceRef(f));
+					selfCheckFloatVolumeGpuVsCpu("applyCtf/stackAct", gpu_frame, cpu_frame, 1e-4);
+
+					BufferedImage<float> cpu_psf(w_stackAct, h_stackAct);
+					FFT::inverseFourierTransform(ctf2ImageFS, cpu_psf, FFT::Both);
+
+					BufferedImage<float> gpu_psf_frame(w_stackAct, h_stackAct);
+					gpu_psf_frame.copyFrom(psfStack.getSliceRef(f));
+					selfCheckFloatVolumeGpuVsCpu("applyCtf/psfStack", gpu_psf_frame, cpu_psf, 1e-4);
+				}
+			}
 		}
-		relion_tomo::checkPendingSelfCheckError();
+#endif
+		if (!ctf_done_on_gpu)
+		{
+			#pragma omp parallel for num_threads(n_threads)
+			for (int f = 0; f < fc; f++)
+			{
+				BufferedImage<float> frame = stackAct.getSliceRef(f);
+				
+				BufferedImage<fComplex> frameFS;
+				FFT::FourierTransform(frame, frameFS, FFT::Both);
+				
+				CTF ctf = tomogram.centralCTFs[f];
+				
+				
+				BufferedImage<fComplex> ctf2ImageFS(wh_stackAct, h_stackAct);
+				
+				const double box_size_x = pixelSizeAct * w_stackAct;
+				const double box_size_y = pixelSizeAct * h_stackAct;
+				
+				for (int y = 0; y < h_stackAct;  y++)
+				for (int x = 0; x < wh_stackAct; x++)
+				{
+					const double xA = x / box_size_x;
+					const double yA = (y < h_stackAct/2? y : y - h_stackAct) / box_size_y;
+					
+	                const float c = ctf.getCTF(xA, yA, false, false,
+	                                           true, false, 0.0, false);
+
+					
+					ctf2ImageFS(x,y) = fComplex(c*c,0);
+					frameFS(x,y) *= c;
+				}
+				
+				FFT::inverseFourierTransform(frameFS, frame, FFT::Both);
+				stackAct.getSliceRef(f).copyFrom(frame);
+				
+				FFT::inverseFourierTransform(ctf2ImageFS, frame, FFT::Both);
+				psfStack.getSliceRef(f).copyFrom(frame);
+			}
+			relion_tomo::checkPendingSelfCheckError();
+		}
 	}	
 	
 	if (applyPreWeight)
@@ -801,9 +1292,53 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 
     if (!do_multiple) Log::print("Backprojecting");
 	
-	RealSpaceBackprojection::backproject(
-		stackAct, projAct, out, n_threads,
-		orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+	bool bp_done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+	std::vector<relion_tomo::TomoReconProj2x4> h_proj_gpu;
+	if (gpu_active)
+	{
+		h_proj_gpu = packProj2x4(projAct);
+		std::string fail_reason;
+		bp_done_on_gpu = relion_tomo::tomoGpuBackproject(
+			stackAct.data,
+			stackAct.xdim,
+			stackAct.ydim,
+			fc,
+			h_proj_gpu.data(),
+			out.data,
+			w1,
+			h1,
+			t1,
+			orig.x,
+			orig.y,
+			orig.z,
+			spacing_act,
+			taperFalloff,
+			taperDist,
+			false,
+			gpu_dev_id,
+			min_free_gpu_bytes,
+			&fail_reason);
+
+		if (!bp_done_on_gpu && (!do_multiple || mpi_rank == 0))
+		{
+			std::cerr << " + WARNING: GPU backproject fallback to CPU (" << fail_reason << ")" << std::endl;
+		}
+		if (bp_done_on_gpu && relion_tomo::reconTomoGpuMode() == 2)
+		{
+			selfCheckBackprojectGpuVsCpu(
+				"backproject", stackAct, projAct, out, orig,
+				spacing_act, taperFalloff, taperDist, n_threads);
+		}
+	}
+#endif
+	if (!bp_done_on_gpu)
+	{
+		out.fill(0.f);
+		RealSpaceBackprojection::backproject(
+			stackAct, projAct, out, n_threads,
+			orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+	}
 	
 	
 	if ((applyWeight || applyCtf) && doWiener)
@@ -813,17 +1348,131 @@ void TomoBackprojectProgram::reconstructOneTomogram(int tomoIndex, bool doEven, 
 		
 		if (applyCtf)
 		{
-			RealSpaceBackprojection::backproject(
-					psfStack, projAct, psf, n_threads, 
-					orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+			bool psf_bp_done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+			if (gpu_active)
+			{
+				std::string fail_reason;
+				psf_bp_done_on_gpu = relion_tomo::tomoGpuBackproject(
+					psfStack.data,
+					psfStack.xdim,
+					psfStack.ydim,
+					fc,
+					h_proj_gpu.data(),
+					psf.data,
+					w1,
+					h1,
+					t1,
+					orig.x,
+					orig.y,
+					orig.z,
+					spacing_act,
+					taperFalloff,
+					taperDist,
+					false,
+					gpu_dev_id,
+					min_free_gpu_bytes,
+					&fail_reason);
+
+				if (!psf_bp_done_on_gpu && (!do_multiple || mpi_rank == 0))
+				{
+					std::cerr << " + WARNING: GPU PSF backproject fallback to CPU (" << fail_reason << ")" << std::endl;
+				}
+				if (psf_bp_done_on_gpu && relion_tomo::reconTomoGpuMode() == 2)
+				{
+					selfCheckBackprojectGpuVsCpu(
+						"backproject/psf", psfStack, projAct, psf, orig,
+						spacing_act, taperFalloff, taperDist, n_threads);
+				}
+			}
+#endif
+			if (!psf_bp_done_on_gpu)
+			{
+				psf.fill(0.f);
+				RealSpaceBackprojection::backproject(
+						psfStack, projAct, psf, n_threads, 
+						orig, spacing_act, RealSpaceBackprojection::Linear, taperFalloff, taperDist);
+			}
 		}
 		else
 		{
-			RealSpaceBackprojection::backprojectPsf(
-					stackAct, projAct, psf, n_threads, orig, spacing_act);
+			bool psf_done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+			if (gpu_active)
+			{
+				std::string fail_reason;
+				psf_done_on_gpu = relion_tomo::tomoGpuBackprojectPsf(
+					h_proj_gpu.data(),
+					fc,
+					psf.data,
+					w1,
+					h1,
+					t1,
+					spacing_act,
+					false,
+					gpu_dev_id,
+					min_free_gpu_bytes,
+					&fail_reason);
+
+				if (!psf_done_on_gpu && (!do_multiple || mpi_rank == 0))
+				{
+					std::cerr << " + WARNING: GPU backprojectPsf fallback to CPU (" << fail_reason << ")" << std::endl;
+				}
+				if (psf_done_on_gpu && relion_tomo::reconTomoGpuMode() == 2)
+				{
+					selfCheckBackprojectPsfGpuVsCpu(projAct, psf, spacing_act, n_threads);
+				}
+			}
+#endif
+			if (!psf_done_on_gpu)
+			{
+				psf.fill(0.f);
+				RealSpaceBackprojection::backprojectPsf(
+						stackAct, projAct, psf, n_threads, orig, spacing_act);
+			}
 		}
-		
-		Reconstruction::correct3D_RS(out, psf, out, 1.0 / SNR, n_threads);
+
+		bool wiener_done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+		if (gpu_active)
+		{
+			const int gpu_mode = relion_tomo::reconTomoGpuMode();
+			BufferedImage<float> out_cpu_ref;
+			if (gpu_mode == 2)
+			{
+				out_cpu_ref = out;
+			}
+
+			std::string fail_reason;
+			wiener_done_on_gpu = relion_tomo::tomoGpuCorrect3D_RS(
+				out.data,
+				psf.data,
+				out.data,
+				w1,
+				h1,
+				t1,
+				1.0 / SNR,
+				gpu_dev_id,
+				min_free_gpu_bytes,
+				&fail_reason);
+
+			if (!wiener_done_on_gpu && (!do_multiple || mpi_rank == 0))
+			{
+				std::cout << " + Note: GPU 3D Wiener filter falling back to multi-threaded CPU FFTW ("
+				          << fail_reason << ")" << std::endl;
+			}
+
+			if (wiener_done_on_gpu && gpu_mode == 2)
+			{
+				Reconstruction::correct3D_RS(out_cpu_ref, psf, out_cpu_ref, 1.0 / SNR, n_threads);
+				selfCheckFloatVolumeGpuVsCpu("correct3D_RS", out, out_cpu_ref, 1e-4);
+			}
+		}
+#endif
+		if (!wiener_done_on_gpu)
+		{
+			Reconstruction::correct3D_RS(out, psf, out, 1.0 / SNR, n_threads);
+		}
 	}
 
     if (!do_multiple) Log::print("Writing output");

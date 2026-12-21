@@ -29,6 +29,8 @@ void SubtomoProgramMpi::readParameters(int argc, char *argv[])
 	node = new MpiNode(argc, argv);
 	rank = node->rank;
 	nodeCount = node->size;
+	mpi_rank = rank;
+	mpi_size = nodeCount;
 
 	// Don't put any output to screen for mpi followers
 	verb = (node->isLeader()) ? 1 : 0;

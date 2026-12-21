@@ -16,16 +16,101 @@
 #include <src/jaz/util/zio.h>
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/jaz/cuda/tomo_gpu_common.h>
+#ifdef _CUDA_ENABLED
+#include <src/jaz/cuda/tomo_reconstruct_particle_gpu.h>
+#endif
 #include <src/fftw.h>
 #include <src/time.h>
 #include <mpi.h>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <sstream>
 
 using namespace gravis;
 
+namespace
+{
+
+#ifdef _CUDA_ENABLED
+void verifyComplexParity(
+		const BufferedImage<dComplex>& gpuImg,
+		const BufferedImage<dComplex>& cpuImg,
+		double tol,
+		const char* label,
+		double& out_rel_err)
+{
+	const size_t n = static_cast<size_t>(gpuImg.xdim) * static_cast<size_t>(gpuImg.ydim) * static_cast<size_t>(gpuImg.zdim);
+	double max_diff = 0.0;
+	double max_ref = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		const dComplex& g = gpuImg.data[i];
+		const dComplex& c = cpuImg.data[i];
+		if (!std::isfinite(g.real) || !std::isfinite(g.imag) ||
+		    !std::isfinite(c.real) || !std::isfinite(c.imag))
+		{
+			REPORT_ERROR_STR(label << ": non-finite value detected in GPU/CPU self-check at index " << i);
+		}
+		const double dr = std::abs(g.real - c.real);
+		const double di = std::abs(g.imag - c.imag);
+		const double d = (dr > di) ? dr : di;
+		const double rr = std::abs(c.real);
+		const double ri = std::abs(c.imag);
+		const double r = (rr > ri) ? rr : ri;
+		if (d > max_diff) max_diff = d;
+		if (r > max_ref) max_ref = r;
+	}
+	const double denom = std::max(1.0e-12, max_ref);
+	const double rel_err = max_diff / denom;
+	out_rel_err = rel_err;
+	if (!std::isfinite(rel_err) || !(rel_err <= tol))
+	{
+		REPORT_ERROR_STR(label << ": GPU/CPU self-check FAILED (max_rel_err=" << rel_err
+				<< ", max_diff=" << max_diff << ", max_ref=" << max_ref << ", tol=" << tol << ")");
+	}
+}
+
+void verifyRealParity(
+		const BufferedImage<double>& gpuImg,
+		const BufferedImage<double>& cpuImg,
+		double tol,
+		const char* label,
+		double& out_rel_err)
+{
+	const size_t n = static_cast<size_t>(gpuImg.xdim) * static_cast<size_t>(gpuImg.ydim) * static_cast<size_t>(gpuImg.zdim);
+	double max_diff = 0.0;
+	double max_ref = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		const double g = gpuImg.data[i];
+		const double c = cpuImg.data[i];
+		if (!std::isfinite(g) || !std::isfinite(c))
+		{
+			REPORT_ERROR_STR(label << ": non-finite value detected in GPU/CPU self-check at index " << i);
+		}
+		const double d = std::abs(g - c);
+		const double r = std::abs(c);
+		if (d > max_diff) max_diff = d;
+		if (r > max_ref) max_ref = r;
+	}
+	const double denom = std::max(1.0e-12, max_ref);
+	const double rel_err = max_diff / denom;
+	out_rel_err = rel_err;
+	if (!std::isfinite(rel_err) || !(rel_err <= tol))
+	{
+		REPORT_ERROR_STR(label << ": GPU/CPU self-check FAILED (max_rel_err=" << rel_err
+				<< ", max_diff=" << max_diff << ", max_ref=" << max_ref << ", tol=" << tol << ")");
+	}
+}
+#endif // _CUDA_ENABLED
+
+} // anonymous namespace
+
 
 ReconstructParticleProgram::ReconstructParticleProgram()
-: run_from_MPI(false)
+: run_from_MPI(false), do_gpu(false), gpu_device_id(-1)
 {
 
 }
@@ -88,6 +173,13 @@ void ReconstructParticleProgram::readBasicParameters(int argc, char *argv[])
 	no_reconstruction = parser.checkOption("--no_recon", "Do not reconstruct the volume, only backproject (for benchmarking purposes)");
 	freqCutoffFract = textToDouble(parser.getOption("--cutoff_fract", "Ignore shells for which the dose weight falls below this value", "0.01"));
 
+	do_gpu = parser.checkOption("--gpu", "Use available GPU resources for exact-FP64 backprojection and reconstruction (optional device ids: \"\", \"0\", \"0:1\")");
+	gpu_ids = parser.getOption("--gpu", "Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+	if (gpu_ids == "default" || gpu_ids.rfind("--", 0) == 0)
+	{
+		gpu_ids.clear();
+	}
+
 	outDir = parser.getOption("--o", "Output directory");
 
 	Log::readParams(parser);
@@ -100,9 +192,55 @@ void ReconstructParticleProgram::readBasicParameters(int argc, char *argv[])
 	relionInitCpuThreading(num_threads);
 }
 
+bool ReconstructParticleProgram::initGpuDevice(
+		int mpi_rank,
+		int mpi_size,
+		const char* prog_name,
+		bool verbose)
+{
+	gpu_device_id = -1;
+	if (!do_gpu) return false;
+
+	const int gpu_mode = relion_tomo::reconPartGpuMode();
+	if (gpu_mode == 0)
+	{
+		if (verbose)
+		{
+			Log::print("RELION_TOMO_RECON_PART_GPU=0: forcing CPU fallback.");
+		}
+		return false;
+	}
+
+#ifdef _CUDA_ENABLED
+	gpu_device_id = relion_tomo::selectTomoGpuDevice(
+			gpu_ids, mpi_rank, mpi_size, prog_name, verbose);
+	if (gpu_device_id < 0)
+	{
+		if (verbose)
+		{
+			Log::warn("No usable CUDA GPU found for --gpu; falling back to CPU.");
+		}
+		return false;
+	}
+	return true;
+#else
+	(void)mpi_rank;
+	(void)mpi_size;
+	(void)prog_name;
+	if (verbose)
+	{
+		Log::warn("RELION was compiled without CUDA - ignoring --gpu and running on CPU.");
+	}
+	return false;
+#endif
+}
+
 void ReconstructParticleProgram::run()
 {
 	Log::beginSection("Initialising");
+
+	const bool use_gpu = initGpuDevice(0, 1, "relion_tomo_reconstruct_particle", true);
+	const int gpu_mode = relion_tomo::reconPartGpuMode();
 
 	TomogramSet tomoSet(optimisationSet.tomograms, true);
 	ParticleSet particleSet(optimisationSet.particles, optimisationSet.trajectories, true, &tomoSet);
@@ -130,23 +268,32 @@ void ReconstructParticleProgram::run()
 			2.0 * voxelNum * 3.0 * sizeof(double)   // two halves  *  box size  *  (data (x2) + ctf)
 			/ (1024.0 * 1024.0 * 1024.0);           // in GB
 
-	if (max_mem_GB > 0)
+	int outCount = 2 * outer_threads;
+	if (use_gpu && gpu_mode != 2)
 	{
-		const double maxThreads = max_mem_GB / GB_per_thread;
-		
-		if (maxThreads < outer_threads)
-		{
-			int lastOuterThreads = outer_threads;
-			outer_threads = std::max(1, (int) maxThreads);
-		
-			Log::print("Outer thread number reduced from " + ZIO::itoa(lastOuterThreads) + 
-					  " to " + ZIO::itoa(outer_threads) + " due to memory constraints (--mem).");
-		}
+		outCount = 2;
+		Log::print("Memory required for accumulation (GPU mode, 2 host halves): " + ZIO::itoa(GB_per_thread) + " GB");
 	}
-	
-	const int outCount = 2 * outer_threads;
+	else
+	{
+		if (max_mem_GB > 0)
+		{
+			const double maxThreads = max_mem_GB / GB_per_thread;
+			
+			if (maxThreads < outer_threads)
+			{
+				int lastOuterThreads = outer_threads;
+				outer_threads = std::max(1, (int) maxThreads);
+			
+				Log::print("Outer thread number reduced from " + ZIO::itoa(lastOuterThreads) + 
+						  " to " + ZIO::itoa(outer_threads) + " due to memory constraints (--mem).");
+			}
+		}
 		
-	Log::print("Memory required for accumulation: " + ZIO::itoa(GB_per_thread  * outer_threads) + " GB");
+		outCount = 2 * outer_threads;
+			
+		Log::print("Memory required for accumulation: " + ZIO::itoa(GB_per_thread  * outer_threads) + " GB");
+	}
 	
 	std::vector<BufferedImage<double>> ctfImgFS(outCount);
 	std::vector<BufferedImage<dComplex>> dataImgFS(outCount);
@@ -202,6 +349,7 @@ void ReconstructParticleProgram::processTomograms(
 	const int s = dataImgFS[0].ydim;
 	const int sh = s/2 + 1;
 	const int tc = tomoIndices.size();
+	const int halfmax = particleSet.hasHalfSets() ? 2 : 1;
 
     if (verbosity > 0 && !per_tomogram_progress)
 	{
@@ -226,7 +374,6 @@ void ReconstructParticleProgram::processTomograms(
 
 	if (only_do_unfinished)
 	{
-		const int halfmax = particleSet.hasHalfSets() ? 2 : 1;
 		const std::string checkSuffix = "_data_half" + ZIO::itoa(halfmax - 1) + ".mrc";
 
 		for (int tt = tc-1; tt > -1; tt--)
@@ -260,6 +407,26 @@ void ReconstructParticleProgram::processTomograms(
 			}
 		}
 	}
+
+#ifdef _CUDA_ENABLED
+	const int gpu_mode = relion_tomo::reconPartGpuMode();
+	bool did_tomo_self_check = false;
+	bool gpu_accum_dirty = false;
+	relion_tomo::TomoReconPartGpuContext gpuCtx;
+	if (do_gpu && gpu_device_id >= 0 && gpu_mode > 0 && ttIni < tc)
+	{
+		if (gpuCtx.init(s, halfmax, verbosity > 0))
+		{
+			if (gpuCtx.isFullVolumeResident() && ttIni > 0)
+			{
+				if (!gpuCtx.uploadAccumulators(dataImgFS, ctfImgFS))
+				{
+					gpuCtx.release();
+				}
+			}
+		}
+	}
+#endif
 
 	for (int tt = ttIni; tt < tc; tt++)
 	{
@@ -310,130 +477,300 @@ void ReconstructParticleProgram::processTomograms(
 
 		const double binnedPixelSize = tomogram.optics.pixelSize * binning;
 
-		std::vector<BufferedImage<float>> weightStack(outer_threads, BufferedImage<float>(sh,s,fc));
-		std::vector<BufferedImage<fComplex>> particleStack(outer_threads, BufferedImage<fComplex>(sh,s,fc));
-
-		if (!do_ctf)
-		{
-			for (int i = 0; i < outer_threads; i++)
-			{
-				weightStack[i].fill(1.f);
-			}
-		}
-
 		if (verbosity > 0 && per_tomogram_progress)
 		{
 			Log::beginProgress("Backprojecting", (int)ceil(pc/(double)outer_threads));
 		}
 
-		#pragma omp parallel for num_threads(outer_threads)
-		for (int p = 0; p < pc; p++)
+		auto runCpuTomogram = [&](
+				std::vector<BufferedImage<dComplex>>& dstData,
+				std::vector<BufferedImage<double>>& dstCtf,
+				bool report_progress)
 		{
-			const int th = omp_get_thread_num();
+			const int max_outer = std::max(1, static_cast<int>(dstData.size() / 2));
+			const int eff_outer = std::min(outer_threads, max_outer);
+			const int eff_inner = (eff_outer < outer_threads)
+					? std::max(inner_threads, num_threads / eff_outer)
+					: inner_threads;
 
-			if (th == 0 && verbosity > 0)
+			std::vector<BufferedImage<float>> weightStack(eff_outer, BufferedImage<float>(sh,s,fc));
+			std::vector<BufferedImage<fComplex>> particleStack(eff_outer, BufferedImage<fComplex>(sh,s,fc));
+
+			if (!do_ctf)
 			{
-				if (per_tomogram_progress)
+				for (int i = 0; i < eff_outer; i++)
 				{
-					Log::updateProgress(p);
-				}
-				else
-				{
-					Log::updateProgress(particles_in_previous_tomograms + p);
+					weightStack[i].fill(1.f);
 				}
 			}
 
-			const ParticleIndex part_id = particles[t][p];
-
-			const d3Vector pos = particleSet.getPosition(part_id, tomogram.centre);
-			const std::vector<d3Vector> traj = particleSet.getTrajectoryInPixels(
-						part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
-			std::vector<d4Matrix> projCut(fc), projPart(fc);
-
-			const std::vector<bool> isVisible = tomogram.determineVisiblity(traj, binning * s / 2.0);
-
-			const bool circle_crop = do_circle_crop;
-
-			TomoExtraction::extractAt3D_Fourier(
-					tomogram.stack, s02D, binning, tomogram, traj, isVisible,
-					particleStack[th], projCut, inner_threads, circle_crop);
-
-
-			const d4Matrix particleToTomo = particleSet.getMatrix4x4(part_id, tomogram.centre, s,s,s);
-
-            const int halfSet = (particleSet.hasHalfSets()) ? particleSet.getHalfSet(part_id) : 0;
-
-			const int og = particleSet.getOpticsGroup(part_id);
-
-			const BufferedImage<double>* gammaOffset =
-				aberrationsCache.hasSymmetrical? &aberrationsCache.symmetrical[og] : 0;
-
-            const float sign = flip_value? -1.f : 1.f;
-			for (int f = 0; f < fc; f++)
+			#pragma omp parallel for num_threads(eff_outer)
+			for (int p = 0; p < pc; p++)
 			{
-				if (!isVisible[f]) continue;
-				
-				const double scaleRatio = binnedOutPixelSize / binnedPixelSize;
-				projPart[f] = scaleRatio * projCut[f] * particleToTomo;
+				const int th = omp_get_thread_num();
 
-				if (do_ctf)
+				if (report_progress && th == 0 && verbosity > 0)
 				{
-					CTF ctf = tomogram.getCtf(f, pos);
-					BufferedImage<float> ctfImg(sh,s);
-					ctf.draw(s, s, binnedPixelSize, gammaOffset, &ctfImg(0,0,0));
-
-
-					for (int y = 0; y < s;  y++)
+					if (per_tomogram_progress)
 					{
-						for (int x = 0; x < xRanges(y,f); x++)
-						{
-							const float c = sign * ctfImg(x,y) * doseWeights(x,y,f);
+						Log::updateProgress(p);
+					}
+					else
+					{
+						Log::updateProgress(particles_in_previous_tomograms + p);
+					}
+				}
 
-							particleStack[th](x,y,f) *= c;
-							weightStack[th](x,y,f) = c * c;
-						}
-						for (int x = xRanges(y,f); x < sh; x++)
-						{
+				const ParticleIndex part_id = particles[t][p];
 
-							particleStack[th](x,y,f) = fComplex(0.f, 0.f);
-							weightStack[th](x,y,f) = 0.f;
+				const d3Vector pos = particleSet.getPosition(part_id, tomogram.centre);
+				const std::vector<d3Vector> traj = particleSet.getTrajectoryInPixels(
+							part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
+				std::vector<d4Matrix> projCut(fc), projPart(fc);
+
+				const std::vector<bool> isVisible = tomogram.determineVisiblity(traj, binning * s / 2.0);
+
+				const bool circle_crop = do_circle_crop;
+
+				TomoExtraction::extractAt3D_Fourier(
+						tomogram.stack, s02D, binning, tomogram, traj, isVisible,
+						particleStack[th], projCut, eff_inner, circle_crop);
+
+				const d4Matrix particleToTomo = particleSet.getMatrix4x4(part_id, tomogram.centre, s,s,s);
+
+				const int halfSet = (particleSet.hasHalfSets()) ? particleSet.getHalfSet(part_id) : 0;
+
+				const int og = particleSet.getOpticsGroup(part_id);
+
+				const BufferedImage<double>* gammaOffset =
+					aberrationsCache.hasSymmetrical? &aberrationsCache.symmetrical[og] : 0;
+
+				const float sign = flip_value? -1.f : 1.f;
+				for (int f = 0; f < fc; f++)
+				{
+					if (!isVisible[f]) continue;
+					
+					const double scaleRatio = binnedOutPixelSize / binnedPixelSize;
+					projPart[f] = scaleRatio * projCut[f] * particleToTomo;
+
+					if (do_ctf)
+					{
+						CTF ctf = tomogram.getCtf(f, pos);
+						BufferedImage<float> ctfImg(sh,s);
+						ctf.draw(s, s, binnedPixelSize, gammaOffset, &ctfImg(0,0,0));
+
+						for (int y = 0; y < s;  y++)
+						{
+							for (int x = 0; x < xRanges(y,f); x++)
+							{
+								const float c = sign * ctfImg(x,y) * doseWeights(x,y,f);
+
+								particleStack[th](x,y,f) *= c;
+								weightStack[th](x,y,f) = c * c;
+							}
+							for (int x = xRanges(y,f); x < sh; x++)
+							{
+								particleStack[th](x,y,f) = fComplex(0.f, 0.f);
+								weightStack[th](x,y,f) = 0.f;
+							}
 						}
 					}
 				}
-			}
 
-			// If we're not doing CTF premultiplication, we may still want to invert the contrast
-			if (!do_ctf) particleStack[th] *= sign;
+				if (!do_ctf) particleStack[th] *= sign;
 
-			if (aberrationsCache.hasAntisymmetrical)
-			{
-				aberrationsCache.correctObservations(particleStack[th], og);
-			}
-
-			if (do_whiten)
-			{
-				particleStack[th] *= noiseWeights;
-				weightStack[th] *= noiseWeights;
-			}
-
-			for (int f = 0; f < fc; f++)
-			{
-				if (isVisible[f])
+				if (aberrationsCache.hasAntisymmetrical)
 				{
-					FourierBackprojection::backprojectSlice_backward(
-						xRanges(0,f),
-						particleStack[th].getSliceRef(f),
-						weightStack[th].getSliceRef(f),
-						projPart[f],
-						dataImgFS[2*th + halfSet],
-						ctfImgFS[2*th + halfSet],
-						inner_threads);
+					aberrationsCache.correctObservations(particleStack[th], og);
+				}
+
+				if (do_whiten)
+				{
+					particleStack[th] *= noiseWeights;
+					weightStack[th] *= noiseWeights;
+				}
+
+				for (int f = 0; f < fc; f++)
+				{
+					if (isVisible[f])
+					{
+						FourierBackprojection::backprojectSlice_backward(
+							xRanges(0,f),
+							particleStack[th].getSliceRef(f),
+							weightStack[th].getSliceRef(f),
+							projPart[f],
+							dstData[2*th + halfSet],
+							dstCtf[2*th + halfSet],
+							eff_inner);
+					}
+				}
+			} // particles
+
+			relion_tomo::checkPendingSelfCheckError();
+		};
+
+		bool gpu_used_this_tomo = false;
+
+#ifdef _CUDA_ENABLED
+		if (gpuCtx.isInitialized())
+		{
+			const BufferedImage<float>* nwPtr = do_whiten ? &noiseWeights : nullptr;
+
+			if (gpu_mode == 2 && !did_tomo_self_check)
+			{
+				// Live self-check on first non-empty tomogram: run GPU and CPU side-by-side on isolated buffers
+				std::vector<BufferedImage<dComplex>> gpuData(halfmax);
+				std::vector<BufferedImage<double>> gpuCtf(halfmax);
+				for (int h = 0; h < halfmax; h++)
+				{
+					gpuData[h] = BufferedImage<dComplex>(sh, s, s);
+					gpuCtf[h] = BufferedImage<double>(sh, s, s);
+					gpuData[h].fill(dComplex(0.0, 0.0));
+					gpuCtf[h].fill(0.0);
+				}
+
+				bool gpu_ok = true;
+				if (gpuCtx.isFullVolumeResident())
+				{
+					gpu_ok = gpuCtx.zeroAccumulators();
+				}
+				if (gpu_ok)
+				{
+					gpu_ok = gpuCtx.processTomogram(
+							tomogram, particleSet, particles[t], aberrationsCache,
+							doseWeights, xRanges, nwPtr,
+							binnedOutPixelSize, binning, s02D,
+							do_ctf, flip_value, do_circle_crop, do_whiten,
+							num_threads, gpuData, gpuCtf, verbosity > 0);
+				}
+				if (gpu_ok && gpuCtx.isFullVolumeResident())
+				{
+					gpu_ok = gpuCtx.downloadAccumulators(gpuData, gpuCtf);
+				}
+
+				if (gpu_ok)
+				{
+					const int cpuSlots = 2 * outer_threads;
+					std::vector<BufferedImage<dComplex>> cpuData(cpuSlots);
+					std::vector<BufferedImage<double>> cpuCtf(cpuSlots);
+					for (int i = 0; i < cpuSlots; i++)
+					{
+						cpuData[i] = BufferedImage<dComplex>(sh, s, s);
+						cpuCtf[i] = BufferedImage<double>(sh, s, s);
+						cpuData[i].fill(dComplex(0.0, 0.0));
+						cpuCtf[i].fill(0.0);
+					}
+					runCpuTomogram(cpuData, cpuCtf, false);
+					for (int i = 2; i < cpuSlots; i++)
+					{
+						cpuData[i % 2] += cpuData[i];
+						cpuCtf[i % 2] += cpuCtf[i];
+					}
+
+					double max_data_err = 0.0;
+					double max_ctf_err = 0.0;
+					for (int h = 0; h < halfmax; h++)
+					{
+						double de = 0.0, ce = 0.0;
+						verifyComplexParity(gpuData[h], cpuData[h], 1e-4, "reconstruct_particle GPU backproject data", de);
+						verifyRealParity(gpuCtf[h], cpuCtf[h], 1e-4, "reconstruct_particle GPU backproject ctf", ce);
+						if (de > max_data_err) max_data_err = de;
+						if (ce > max_ctf_err) max_ctf_err = ce;
+					}
+
+					if (verbosity > 0)
+					{
+						std::ostringstream oss;
+						oss << "GPU backprojection self-check PASSED (data_max_rel_err=" << max_data_err
+						    << ", ctf_max_rel_err=" << max_ctf_err << ")";
+						Log::print(oss.str());
+					}
+
+					for (int h = 0; h < halfmax; h++)
+					{
+						dataImgFS[h] += gpuData[h];
+						ctfImgFS[h] += gpuCtf[h];
+					}
+					if (gpuCtx.isFullVolumeResident())
+					{
+						if (!gpuCtx.uploadAccumulators(dataImgFS, ctfImgFS))
+						{
+							gpuCtx.release();
+						}
+					}
+
+					did_tomo_self_check = true;
+					gpu_used_this_tomo = true;
+					gpu_accum_dirty = false;
+				}
+				else
+				{
+					gpuCtx.release();
+				}
+			}
+			else
+			{
+				if (gpuCtx.processTomogram(
+						tomogram, particleSet, particles[t], aberrationsCache,
+						doseWeights, xRanges, nwPtr,
+						binnedOutPixelSize, binning, s02D,
+						do_ctf, flip_value, do_circle_crop, do_whiten,
+						num_threads, dataImgFS, ctfImgFS, verbosity > 0))
+				{
+					gpu_used_this_tomo = true;
+					if (gpuCtx.isFullVolumeResident())
+					{
+						if (!no_backup)
+						{
+							if (!gpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
+							{
+								REPORT_ERROR("relion_tomo_reconstruct_particle GPU: failed to download GPU accumulators for backup.");
+							}
+							gpu_accum_dirty = false;
+						}
+						else
+						{
+							gpu_accum_dirty = true;
+						}
+					}
+					else
+					{
+						gpu_accum_dirty = false;
+					}
+				}
+				else
+				{
+					if (gpuCtx.isFullVolumeResident() && gpu_accum_dirty)
+					{
+						if (!gpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
+						{
+							REPORT_ERROR("relion_tomo_reconstruct_particle GPU: failed to recover GPU accumulators before CPU fallback.");
+						}
+						gpu_accum_dirty = false;
+					}
+					gpuCtx.release();
 				}
 			}
 
-		} // particles
+			if (gpu_used_this_tomo && verbosity > 0)
+			{
+				const int done_units = (int)ceil(pc / (double)outer_threads);
+				if (per_tomogram_progress)
+				{
+					Log::updateProgress(done_units);
+				}
+				else
+				{
+					Log::updateProgress(particles_in_previous_tomograms + done_units);
+				}
+			}
+		}
+#endif
 
-		relion_tomo::checkPendingSelfCheckError();
+		if (!gpu_used_this_tomo)
+		{
+			runCpuTomogram(dataImgFS, ctfImgFS, true);
+		}
 
 		if (!no_backup)
 		{
@@ -450,7 +787,6 @@ void ReconstructParticleProgram::processTomograms(
 			}
 
 			//Save temporary files
-            int halfmax = particleSet.hasHalfSets() ? 2 : 1;
 			for (int half = 0; half < halfmax; half++)
 			{
 				BufferedImage<double> tmpDataImg(sh, s, s*2);
@@ -491,6 +827,21 @@ void ReconstructParticleProgram::processTomograms(
 		particles_in_previous_tomograms += (int)ceil(pc/(double)outer_threads);
 
 	} // tomograms
+
+#ifdef _CUDA_ENABLED
+	if (gpuCtx.isInitialized())
+	{
+		if (gpuCtx.isFullVolumeResident() && gpu_accum_dirty)
+		{
+			if (!gpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
+			{
+				REPORT_ERROR("relion_tomo_reconstruct_particle GPU: failed to download final GPU accumulators.");
+			}
+			gpu_accum_dirty = false;
+		}
+		gpuCtx.release();
+	}
+#endif
 
 	if (no_backup)
 	{
@@ -593,13 +944,49 @@ void ReconstructParticleProgram::symmetrise(
                         helicalSymmetryMatrices.end());
 		}
 
+#ifdef _CUDA_ENABLED
+		const int gpu_mode = relion_tomo::reconPartGpuMode();
+		const bool try_gpu_sym = (do_gpu && gpu_device_id >= 0 && gpu_mode > 0 && nr_helical_asu <= 1);
+#endif
+
 		for (int half = 0; half < 2; half++)
 		{
-			dataImgFS[half] = Symmetry::symmetrise_FS_complex(
-						dataImgFS[half], symmetryMatrices, num_threads);
+			bool done_gpu = false;
+#ifdef _CUDA_ENABLED
+			if (try_gpu_sym)
+			{
+				if (gpu_mode == 2)
+				{
+					BufferedImage<dComplex> cpuData = dataImgFS[half];
+					BufferedImage<double> cpuCtf = ctfImgFS[half];
+					if (relion_tomo::gpuSymmetriseFS(dataImgFS[half], ctfImgFS[half], symmetryMatrices, true))
+					{
+						cpuData = Symmetry::symmetrise_FS_complex(cpuData, symmetryMatrices, num_threads);
+						cpuCtf = Symmetry::symmetrise_FS_real(cpuCtf, symmetryMatrices, num_threads);
+						double de = 0.0, ce = 0.0;
+						verifyComplexParity(dataImgFS[half], cpuData, 1e-4, "reconstruct_particle GPU symmetrise data", de);
+						verifyRealParity(ctfImgFS[half], cpuCtf, 1e-4, "reconstruct_particle GPU symmetrise ctf", ce);
+						std::ostringstream oss;
+						oss << "GPU symmetrise self-check PASSED (half=" << half
+						    << ", data_rel_err=" << de << ", ctf_rel_err=" << ce << ")";
+						Log::print(oss.str());
+						done_gpu = true;
+					}
+				}
+				else
+				{
+					done_gpu = relion_tomo::gpuSymmetriseFS(dataImgFS[half], ctfImgFS[half], symmetryMatrices, true);
+				}
+			}
+#endif
+			if (!done_gpu)
+			{
+				dataImgFS[half] = Symmetry::symmetrise_FS_complex(
+							dataImgFS[half], symmetryMatrices, num_threads);
 
-			ctfImgFS[half] = Symmetry::symmetrise_FS_real(
-						ctfImgFS[half], symmetryMatrices, num_threads);
+				ctfImgFS[half] = Symmetry::symmetrise_FS_real(
+							ctfImgFS[half], symmetryMatrices, num_threads);
+			}
 		}
 	}
 }
@@ -610,6 +997,48 @@ void ReconstructParticleProgram::reconstruct(
 		BufferedImage<double>& ctfImgFS,
 		BufferedImage<dComplex>& dataImgFS)
 {
+#ifdef _CUDA_ENABLED
+	const int gpu_mode = relion_tomo::reconPartGpuMode();
+	if (do_gpu && gpu_device_id >= 0 && gpu_mode > 0)
+	{
+		if (gpu_mode == 2)
+		{
+			BufferedImage<dComplex> cpuDataFS = dataImgFS;
+			BufferedImage<double> cpuCtfFS = ctfImgFS;
+			BufferedImage<double> cpuRS(dataImgRS.xdim, dataImgRS.ydim, dataImgRS.zdim);
+			BufferedImage<double> cpuDivRS(dataImgDivRS.xdim, dataImgDivRS.ydim, dataImgDivRS.zdim);
+
+			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true))
+			{
+				Reconstruction::griddingCorrect3D_sinc2(cpuDataFS, cpuRS, true, num_threads);
+				if (SNR > 0.0)
+				{
+					Reconstruction::ctfCorrect3D_Wiener(cpuRS, cpuCtfFS, cpuDivRS, 1.0 / SNR, num_threads);
+				}
+				else
+				{
+					Reconstruction::ctfCorrect3D_heuristic(cpuRS, cpuCtfFS, cpuDivRS, 0.001, num_threads);
+				}
+				double re1 = 0.0, re2 = 0.0;
+				verifyRealParity(dataImgRS, cpuRS, 1e-4, "reconstruct_particle GPU griddingCorrect3D", re1);
+				verifyRealParity(dataImgDivRS, cpuDivRS, 1e-4, "reconstruct_particle GPU ctfCorrect3D", re2);
+				std::ostringstream oss;
+				oss << "GPU finalise reconstruct self-check PASSED (gridding_rel_err=" << re1
+				    << ", ctf_corr_rel_err=" << re2 << ")";
+				Log::print(oss.str());
+				return;
+			}
+		}
+		else
+		{
+			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true))
+			{
+				return;
+			}
+		}
+	}
+#endif
+
 	Reconstruction::griddingCorrect3D_sinc2(
 			dataImgFS, dataImgRS, true, num_threads);
 
@@ -635,6 +1064,39 @@ void ReconstructParticleProgram::writeOutput(
 		const std::string& tag,
 		double pixelSize)
 {
+	auto applyTaper = [&](BufferedImage<double>& vol)
+	{
+		bool done_gpu = false;
+#ifdef _CUDA_ENABLED
+		const int gpu_mode = relion_tomo::reconPartGpuMode();
+		if (do_gpu && gpu_device_id >= 0 && gpu_mode > 0)
+		{
+			if (gpu_mode == 2)
+			{
+				BufferedImage<double> cpuVol = vol;
+				if (relion_tomo::gpuTaper3D(vol, taper, true, true))
+				{
+					Reconstruction::taper(cpuVol, taper, true, num_threads);
+					double te = 0.0;
+					verifyRealParity(vol, cpuVol, 1e-4, "reconstruct_particle GPU taper", te);
+					std::ostringstream oss;
+					oss << "GPU taper self-check PASSED (tag=" << tag << ", rel_err=" << te << ")";
+					Log::print(oss.str());
+					done_gpu = true;
+				}
+			}
+			else
+			{
+				done_gpu = relion_tomo::gpuTaper3D(vol, taper, true, false);
+			}
+		}
+#endif
+		if (!done_gpu)
+		{
+			Reconstruction::taper(vol, taper, true, num_threads);
+		}
+	};
+
 	data.write(outDir+"data_"+tag+".mrc", pixelSize);
 
 	Centering::fftwHalfToHumanFull(weight).write(outDir+"weight_"+tag+".mrc", pixelSize);
@@ -646,14 +1108,14 @@ void ReconstructParticleProgram::writeOutput(
 		BufferedImage<double> cropped = Padding::unpadCenter3D_full(
 					corrected, (boxSize - cropSize)/2);
 
-		Reconstruction::taper(cropped, taper, true, num_threads);
+		applyTaper(cropped);
 
 		cropped.write(outDir+tag+".mrc", pixelSize);
 	}
 	else
 	{
 		BufferedImage<double> tapered = corrected;
-		Reconstruction::taper(tapered, taper, true, num_threads);
+		applyTaper(tapered);
 
 		tapered.write(outDir+tag+".mrc", pixelSize);
 	}

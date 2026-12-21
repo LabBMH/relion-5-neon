@@ -15,6 +15,7 @@
 #include <src/jaz/optics/aberrations_cache.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/util/log.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/time.h>
 #include <iostream>
 
@@ -65,6 +66,9 @@ void ReconstructParticleProgramMpi::run()
 		Log::beginSection("Initialising");
 	}
 
+	const bool use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_reconstruct_particle_mpi", verb > 0);
+	const int gpu_mode = relion_tomo::reconPartGpuMode();
+
 	TomogramSet tomoSet(optimisationSet.tomograms, verb > 0);
 	ParticleSet particleSet(optimisationSet.particles, optimisationSet.trajectories, verb > 0, &tomoSet);
 
@@ -91,28 +95,40 @@ void ReconstructParticleProgramMpi::run()
 			2.0 * voxelNum * 3.0 * sizeof(double)   // two halves  *  box size  *  (data (x2) + ctf)
 			/ (1024.0 * 1024.0 * 1024.0);           // in GB
 
-	if (max_mem_GB > 0)
+	int outCount = 2 * outer_threads;
+	if (use_gpu && gpu_mode != 2)
 	{
-		const double maxThreads = max_mem_GB / GB_per_thread;
-
-		if (maxThreads < outer_threads)
+		outCount = 2;
+		if (verb > 0)
 		{
-			int lastOuterThreads = outer_threads;
-			outer_threads = std::max(1, (int) maxThreads);
-
-			if (verb > 0)
-			{
-				Log::print("Outer thread number reduced from " + ZIO::itoa(lastOuterThreads) +
-					  " to " + ZIO::itoa(outer_threads) + " due to memory constraints (--mem).");
-			}
+			Log::print("Memory required for accumulation (GPU mode, 2 host halves): " + ZIO::itoa(GB_per_thread) + " GB");
 		}
 	}
-
-	const int outCount = 2 * outer_threads; // One more count for the accumulated sum
-
-	if (verb > 0)
+	else
 	{
-		Log::print("Memory required for accumulation: " + ZIO::itoa(GB_per_thread  * outer_threads) + " GB");
+		if (max_mem_GB > 0)
+		{
+			const double maxThreads = max_mem_GB / GB_per_thread;
+
+			if (maxThreads < outer_threads)
+			{
+				int lastOuterThreads = outer_threads;
+				outer_threads = std::max(1, (int) maxThreads);
+
+				if (verb > 0)
+				{
+					Log::print("Outer thread number reduced from " + ZIO::itoa(lastOuterThreads) +
+						  " to " + ZIO::itoa(outer_threads) + " due to memory constraints (--mem).");
+				}
+			}
+		}
+
+		outCount = 2 * outer_threads; // One more count for the accumulated sum
+
+		if (verb > 0)
+		{
+			Log::print("Memory required for accumulation: " + ZIO::itoa(GB_per_thread  * outer_threads) + " GB");
+		}
 	}
 
 	std::vector<BufferedImage<double>> ctfImgFS(outCount);
@@ -152,6 +168,8 @@ void ReconstructParticleProgramMpi::run()
 		{
 			sumDataImgFS[i] = BufferedImage<dComplex>(sh,s,s);
 			sumCtfImgFS[i] = BufferedImage<double>(sh,s,s);
+			sumDataImgFS[i].fill(dComplex(0.0, 0.0));
+			sumCtfImgFS[i].fill(0.0);
 		}
 	}
 

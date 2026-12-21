@@ -25,7 +25,11 @@ class ReconstructParticleProgram
 			bool
 				do_whiten, no_reconstruction, only_do_unfinished,
 				run_from_GUI, run_from_MPI,
-				no_backup, do_circle_crop, do_ctf;
+				no_backup, do_circle_crop, do_ctf,
+				do_gpu;
+
+			std::string gpu_ids;
+			int gpu_device_id;
 
 			int boxSize, cropSize, num_threads, outer_threads, inner_threads, max_mem_GB;
 
@@ -41,6 +45,12 @@ class ReconstructParticleProgram
 
 
 	protected:
+
+		bool initGpuDevice(
+				int mpi_rank,
+				int mpi_size,
+				const char* prog_name,
+				bool verbose);
 
 		void processTomograms(
 				const std::vector<int>& tomoIndices,

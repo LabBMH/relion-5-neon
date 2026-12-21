@@ -73,7 +73,12 @@ class SubtomoProgram
 				write_float16,
 				run_from_GUI,
 				run_from_MPI,
-                do_real_subtomo;
+                do_real_subtomo,
+				do_gpu;
+
+			std::string gpu_ids;
+			int mpi_rank;
+			int mpi_size;
 
 		void readBasicParameters(IOParser& parser);
 		virtual void readParameters(int argc, char *argv[]);

@@ -1,0 +1,2353 @@
+#include "tomo_reconstruct_particle_gpu.h"
+
+#ifdef _CUDA_ENABLED
+
+#include <cuda_runtime.h>
+#include <cufft.h>
+#include <omp.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <vector>
+
+#include <src/ctf.h>
+#include <src/error.h>
+#include <src/jaz/cuda/tomo_gpu_common.h>
+#include <src/jaz/gravis/t2Vector.h>
+#include <src/jaz/gravis/t3Matrix.h>
+#include <src/jaz/gravis/t3Vector.h>
+#include <src/jaz/gravis/t4Matrix.h>
+#include <src/jaz/optics/aberrations_cache.h>
+#include <src/jaz/tomography/particle_set.h>
+#include <src/jaz/tomography/tomogram.h>
+
+static_assert(sizeof(dComplex) == sizeof(cuDoubleComplex), "dComplex must match cuDoubleComplex layout");
+static_assert(sizeof(fComplex) == sizeof(cuComplex), "fComplex must match cuComplex layout");
+
+namespace relion_tomo
+{
+
+namespace
+{
+
+constexpr double kPi = 3.14159265358979323846;
+
+inline bool checkCudaOk(cudaError_t err, const char* what, bool verbose)
+{
+	if (err == cudaSuccess) return true;
+	cudaGetLastError();
+	if (verbose)
+	{
+		std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: " << what
+		          << " failed (" << cudaGetErrorString(err) << "); falling back to CPU." << std::endl;
+	}
+	return false;
+}
+
+inline bool checkCufftOk(cufftResult res, const char* what, bool verbose)
+{
+	if (res == CUFFT_SUCCESS) return true;
+	if (verbose)
+	{
+		std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: " << what
+		          << " failed (cuFFT status " << static_cast<int>(res) << "); falling back to CPU." << std::endl;
+	}
+	return false;
+}
+
+template <typename T>
+inline void safeCudaFree(T*& ptr)
+{
+	if (ptr != nullptr)
+	{
+		cudaFree(ptr);
+		ptr = nullptr;
+	}
+}
+
+__device__ inline double atomicAddDouble(double* addr, double val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+	return atomicAdd(addr, val);
+#else
+	unsigned long long int* addr_ull = reinterpret_cast<unsigned long long int*>(addr);
+	unsigned long long int old = *addr_ull;
+	unsigned long long int assumed;
+	do
+	{
+		assumed = old;
+		const double updated = __longlong_as_double(assumed) + val;
+		old = atomicCAS(addr_ull, assumed, __double_as_longlong(updated));
+	} while (assumed != old);
+	return __longlong_as_double(old);
+#endif
+}
+
+// Per-slice metadata for extraction, shift, CTF, aberrations, and whitening
+struct GpuSliceMeta
+{
+	int frame;
+	int origin_x;
+	int origin_y;
+	int og;
+	int hasMag;
+	int pad0;
+
+	double posInNew_x;
+	double posInNew_y;
+
+	double K1, K2, K3, K4, K5;
+	double Axx, Axy, Ayy;
+	double dose, scale;
+	double m00, m01, m10, m11;
+};
+
+// Lightweight FP32 pre-filter for the gather backprojection loop (16 bytes)
+struct GpuSlicePrefilter
+{
+	float fm20;
+	float fm21;
+	float fm22;
+	float margin;
+};
+
+// Exact FP64 3x3 projInvTransp + maxFreq for hits passing the conservative FP32 pre-filter
+struct GpuSliceBackproj
+{
+	double m00, m01, m02;
+	double m10, m11, m12;
+	double m20, m21, m22;
+	int maxFreq;
+	int pad0;
+};
+
+// Host-side combined slice descriptor (grouped strictly per half-set)
+struct HostSliceEntry
+{
+	GpuSliceMeta meta;
+	GpuSlicePrefilter pf;
+	GpuSliceBackproj bp;
+};
+
+struct SymMatDevice
+{
+	double r00, r01, r02;
+	double r10, r11, r12;
+	double r20, r21, r22;
+	double t0, t1, t2;
+};
+
+// -----------------------------------------------------------------------------
+// Extraction + optional circle crop + center shift kernels
+// -----------------------------------------------------------------------------
+
+__global__ void extractAndCropCenterKernel(
+		const float* __restrict__ d_tomo_stack,
+		int w0, int h0,
+		int s02D,
+		bool do_circle_crop,
+		const GpuSliceMeta* __restrict__ d_meta,
+		float* __restrict__ d_rs_batch)
+{
+	const int k = blockIdx.x;
+	const int tid = threadIdx.x;
+	const GpuSliceMeta m = d_meta[k];
+
+	const int half_s = s02D / 2;
+	const double mx = static_cast<double>(half_s);
+	const double my = static_cast<double>(half_s);
+	const double crop_rad = mx;
+	const double falloff = 5.0; // EDGE_FALLOFF
+
+	const size_t frame_off = static_cast<size_t>(m.frame) * static_cast<size_t>(w0) * static_cast<size_t>(h0);
+	const size_t out_off = static_cast<size_t>(k) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
+	const int n_pix = s02D * s02D;
+
+	double local_sum = 0.0;
+	int local_cnt = 0;
+
+	for (int idx = tid; idx < n_pix; idx += blockDim.x)
+	{
+		const int y_out = idx / s02D;
+		const int x_out = idx - y_out * s02D;
+		const int x_in = (x_out + half_s) % s02D;
+		const int y_in = (y_out + half_s) % s02D;
+
+		int sx = x_in + m.origin_x;
+		int sy = y_in + m.origin_y;
+		if (sx < 0) sx = 0;
+		else if (sx >= w0) sx = w0 - 1;
+		if (sy < 0) sy = 0;
+		else if (sy >= h0) sy = h0 - 1;
+
+		const float val = d_tomo_stack[frame_off + static_cast<size_t>(sy) * static_cast<size_t>(w0) + static_cast<size_t>(sx)];
+		d_rs_batch[out_off + static_cast<size_t>(idx)] = val;
+
+		if (do_circle_crop)
+		{
+			const double dx = static_cast<double>(x_in) - mx;
+			const double dy = static_cast<double>(y_in) - my;
+			const double r = sqrt(dx * dx + dy * dy);
+			if (r > crop_rad)
+			{
+				local_sum += static_cast<double>(val);
+				local_cnt += 1;
+			}
+		}
+	}
+
+	if (!do_circle_crop) return;
+
+	__shared__ double s_sum[256];
+	__shared__ int s_cnt[256];
+	s_sum[tid] = local_sum;
+	s_cnt[tid] = local_cnt;
+	__syncthreads();
+
+	for (int stride = 128; stride > 0; stride >>= 1)
+	{
+		if (tid < stride)
+		{
+			s_sum[tid] += s_sum[tid + stride];
+			s_cnt[tid] += s_cnt[tid + stride];
+		}
+		__syncthreads();
+	}
+
+	const double meanOutside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
+
+	for (int idx = tid; idx < n_pix; idx += blockDim.x)
+	{
+		const int y_out = idx / s02D;
+		const int x_out = idx - y_out * s02D;
+		const int x_in = (x_out + half_s) % s02D;
+		const int y_in = (y_out + half_s) % s02D;
+
+		const double dx = static_cast<double>(x_in) - mx;
+		const double dy = static_cast<double>(y_in) - my;
+		const double r = sqrt(dx * dx + dy * dy);
+
+		double c;
+		if (r < crop_rad - falloff) c = 1.0;
+		else if (r < crop_rad) c = 0.5 - 0.5 * cos(kPi * (crop_rad - r) / falloff);
+		else c = 0.0;
+
+		const double val = static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
+		d_rs_batch[out_off + static_cast<size_t>(idx)] = static_cast<float>(c * (val - meanOutside));
+	}
+}
+
+__global__ void cropCircleInplaceCenteredKernel(
+		int s02D,
+		float* __restrict__ d_rs_batch)
+{
+	const int k = blockIdx.x;
+	const int tid = threadIdx.x;
+
+	const int half_s = s02D / 2;
+	const double mx = static_cast<double>(half_s);
+	const double my = static_cast<double>(half_s);
+	const double crop_rad = mx;
+	const double falloff = 5.0;
+
+	const size_t out_off = static_cast<size_t>(k) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
+	const int n_pix = s02D * s02D;
+
+	double local_sum = 0.0;
+	int local_cnt = 0;
+
+	for (int idx = tid; idx < n_pix; idx += blockDim.x)
+	{
+		const int y_out = idx / s02D;
+		const int x_out = idx - y_out * s02D;
+		const int x_in = (x_out + half_s) % s02D;
+		const int y_in = (y_out + half_s) % s02D;
+
+		const double dx = static_cast<double>(x_in) - mx;
+		const double dy = static_cast<double>(y_in) - my;
+		const double r = sqrt(dx * dx + dy * dy);
+		if (r > crop_rad)
+		{
+			local_sum += static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
+			local_cnt += 1;
+		}
+	}
+
+	__shared__ double s_sum[256];
+	__shared__ int s_cnt[256];
+	s_sum[tid] = local_sum;
+	s_cnt[tid] = local_cnt;
+	__syncthreads();
+
+	for (int stride = 128; stride > 0; stride >>= 1)
+	{
+		if (tid < stride)
+		{
+			s_sum[tid] += s_sum[tid + stride];
+			s_cnt[tid] += s_cnt[tid + stride];
+		}
+		__syncthreads();
+	}
+
+	const double meanOutside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
+
+	for (int idx = tid; idx < n_pix; idx += blockDim.x)
+	{
+		const int y_out = idx / s02D;
+		const int x_out = idx - y_out * s02D;
+		const int x_in = (x_out + half_s) % s02D;
+		const int y_in = (y_out + half_s) % s02D;
+
+		const double dx = static_cast<double>(x_in) - mx;
+		const double dy = static_cast<double>(y_in) - my;
+		const double r = sqrt(dx * dx + dy * dy);
+
+		double c;
+		if (r < crop_rad - falloff) c = 1.0;
+		else if (r < crop_rad) c = 0.5 - 0.5 * cos(kPi * (crop_rad - r) / falloff);
+		else c = 0.0;
+
+		const double val = static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
+		d_rs_batch[out_off + static_cast<size_t>(idx)] = static_cast<float>(c * (val - meanOutside));
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Fused post-FFT kernel:
+// Fourier crop (s02D -> s, /binning) + FFT::Both norm (/s02D) +
+// exact FP64 shiftStack + exact 2D CTF + doseWeights + xRanges +
+// antisymmetric aberrations + optional whitening
+// -----------------------------------------------------------------------------
+
+__global__ void postFftPrepSliceKernel(
+		const cuComplex* __restrict__ d_fs_raw_batch,
+		int s02D, int sh0,
+		int s, int sh,
+		double binning,
+		double binnedPixelSize,
+		bool do_ctf,
+		bool flip_value,
+		const GpuSliceMeta* __restrict__ d_meta,
+		const float* __restrict__ d_doseWeights,
+		const int* __restrict__ d_xRanges,
+		const float* __restrict__ d_noiseWeights,
+		const double* __restrict__ d_symmetrical,
+		const cuComplex* __restrict__ d_phaseShift,
+		cuComplex* __restrict__ d_fs_batch,
+		float* __restrict__ d_wgh_batch)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int k = blockIdx.z;
+
+	if (x >= sh || y >= s) return;
+
+	const GpuSliceMeta m = d_meta[k];
+
+	// 1. Fourier crop + FFT::Both normalization + binning division
+	const int src_y = (binning != 1.0) ? ((y < s / 2) ? y : (y - s + s02D)) : y;
+	const size_t src_idx = (static_cast<size_t>(k) * static_cast<size_t>(s02D) + static_cast<size_t>(src_y))
+	                     * static_cast<size_t>(sh0) + static_cast<size_t>(x);
+	cuComplex v = d_fs_raw_batch[src_idx];
+
+	const float fft_scale = static_cast<float>(s02D);
+	v.x /= fft_scale;
+	v.y /= fft_scale;
+	if (binning != 1.0)
+	{
+		const float bin_f = static_cast<float>(binning);
+		v.x /= bin_f;
+		v.y /= bin_f;
+	}
+
+	// 2. Exact FP64 Fourier phase shift (NewStackHelper::shiftStack, centered = true)
+	const int w_shift = (sh - 1) * 2;
+	const double tx = m.posInNew_x - static_cast<double>(w_shift / 2);
+	const double ty = m.posInNew_y - static_cast<double>(s / 2);
+	const double mx = 2.0 * kPi * tx / static_cast<double>(w_shift);
+	const double my = 2.0 * kPi * ty / static_cast<double>(s);
+	const double yy_s = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
+	const double phi = mx * static_cast<double>(x) + my * yy_s;
+	double sp, cp;
+	sincos(phi, &sp, &cp);
+	const float zr = static_cast<float>(cp);
+	const float zi = static_cast<float>(sp);
+	{
+		const float vr = zr * v.x - zi * v.y;
+		const float vi = zr * v.y + zi * v.x;
+		v.x = vr;
+		v.y = vi;
+	}
+
+	// 3. Depth-adjusted 2D CTF + doseWeights + xRanges + flip_value sign
+	const float sign = flip_value ? -1.0f : 1.0f;
+	float wgh = 1.0f;
+	const size_t frame_pix_off = (static_cast<size_t>(m.frame) * static_cast<size_t>(s) + static_cast<size_t>(y))
+	                           * static_cast<size_t>(sh) + static_cast<size_t>(x);
+
+	if (do_ctf)
+	{
+		const int xrng = d_xRanges[static_cast<size_t>(m.frame) * static_cast<size_t>(s) + static_cast<size_t>(y)];
+		if (x < xrng)
+		{
+			const double xs = static_cast<double>(s) * binnedPixelSize;
+			double xx = static_cast<double>(x) / xs;
+			double yy = yy_s / xs;
+			if (m.hasMag)
+			{
+				const double xd = m.m00 * xx + m.m01 * yy;
+				const double yd = m.m10 * xx + m.m11 * yy;
+				xx = xd;
+				yy = yd;
+			}
+			const double u2 = xx * xx + yy * yy;
+			const double u4 = u2 * u2;
+			double gamma_off = 0.0;
+			if (d_symmetrical != nullptr)
+			{
+				const size_t og_off = (static_cast<size_t>(m.og) * static_cast<size_t>(s) + static_cast<size_t>(y))
+				                    * static_cast<size_t>(sh) + static_cast<size_t>(x);
+				gamma_off = d_symmetrical[og_off];
+			}
+			const double gamma = m.K1 * (m.Axx * xx * xx + 2.0 * m.Axy * xx * yy + m.Ayy * yy * yy)
+			                   + m.K2 * u4 - m.K5 - m.K3 + gamma_off;
+			double retval = -sin(gamma);
+			if (m.dose >= 0.0)
+			{
+				const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+				retval *= exp(-0.5 * m.dose / d0);
+			}
+			else if (m.K4 != 0.0)
+			{
+				retval *= exp(m.K4 * u2);
+			}
+			retval *= m.scale;
+			if (fabs(retval) < 1e-8)
+			{
+				retval = ((retval >= 0.0) ? 1.0 : -1.0) * 1e-8;
+			}
+
+			const float dw = d_doseWeights[frame_pix_off];
+			const float c = sign * static_cast<float>(retval) * dw;
+			v.x *= c;
+			v.y *= c;
+			wgh = c * c;
+		}
+		else
+		{
+			v.x = 0.0f;
+			v.y = 0.0f;
+			wgh = 0.0f;
+		}
+	}
+	else
+	{
+		v.x *= sign;
+		v.y *= sign;
+		wgh = 1.0f;
+	}
+
+	// 4. Antisymmetrical aberrations (AberrationsCache::correctObservations: multiply by conj(phaseShift))
+	if (d_phaseShift != nullptr)
+	{
+		const size_t og_off = (static_cast<size_t>(m.og) * static_cast<size_t>(s) + static_cast<size_t>(y))
+		                    * static_cast<size_t>(sh) + static_cast<size_t>(x);
+		const cuComplex r = d_phaseShift[og_off];
+		const float re = v.x * r.x + v.y * r.y;
+		const float im = v.y * r.x - v.x * r.y;
+		v.x = re;
+		v.y = im;
+	}
+
+	// 5. Optional noise whitening
+	if (d_noiseWeights != nullptr)
+	{
+		const float nw = d_noiseWeights[frame_pix_off];
+		v.x *= nw;
+		v.y *= nw;
+		wgh *= nw;
+	}
+
+	const size_t dst_idx = (static_cast<size_t>(k) * static_cast<size_t>(s) + static_cast<size_t>(y))
+	                     * static_cast<size_t>(sh) + static_cast<size_t>(x);
+	d_fs_batch[dst_idx] = v;
+	d_wgh_batch[dst_idx] = wgh;
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Gather-Style FP64 3D Backprojection Kernel
+// Zero atomics, 100% deterministic, Z-slab safe, conservative FP32 pre-filter
+// with exact FP64 geometry & FP64 accumulation.
+// -----------------------------------------------------------------------------
+
+constexpr int kGatherTileK = 256;
+
+__global__ void backprojectGatherFP64Kernel(
+		const cuComplex* __restrict__ d_fs_batch,
+		const float* __restrict__ d_wgh_batch,
+		const GpuSlicePrefilter* __restrict__ d_pf_batch,
+		const GpuSliceBackproj* __restrict__ d_bp_batch,
+		int n_slices,
+		int maxFreq_batch,
+		int s, int sh,
+		int z0, int z_len,
+		cuDoubleComplex* __restrict__ d_data,
+		double* __restrict__ d_ctf)
+{
+	const int z_local = blockIdx.z;
+	if (z_local >= z_len) return;
+	const int z_global = z0 + z_local;
+	const int half_s = s / 2;
+	const double dzz = (z_global >= half_s) ? static_cast<double>(z_global - s) : static_cast<double>(z_global);
+	const double zz2 = dzz * dzz;
+	const double maxFreq_batch2 = static_cast<double>(maxFreq_batch) * static_cast<double>(maxFreq_batch);
+
+	// Uniform block-level sphere rejection (no divergence, safe before __syncthreads)
+	if (zz2 > maxFreq_batch2) return;
+	const int bx0 = blockIdx.x * blockDim.x;
+	const int by0 = blockIdx.y * blockDim.y;
+	if (bx0 >= sh || by0 >= s) return;
+	const double min_x2 = static_cast<double>(bx0) * static_cast<double>(bx0);
+	double min_yy2 = 1e30;
+	const int by1 = min(by0 + static_cast<int>(blockDim.y) - 1, s - 1);
+	for (int yb = by0; yb <= by1; yb++)
+	{
+		const double yyd = (yb >= half_s) ? static_cast<double>(yb - s) : static_cast<double>(yb);
+		const double y2 = yyd * yyd;
+		if (y2 < min_yy2) min_yy2 = y2;
+	}
+	if (min_x2 + min_yy2 + zz2 > maxFreq_batch2) return;
+
+	const int x = bx0 + threadIdx.x;
+	const int y = by0 + threadIdx.y;
+	const double dx = static_cast<double>(x);
+	const double dyy = (y >= half_s) ? static_cast<double>(y - s) : static_cast<double>(y);
+	const double r3d2 = dx * dx + dyy * dyy + zz2;
+	const bool active = (x < sh && y < s && r3d2 <= maxFreq_batch2);
+
+	const float fx = static_cast<float>(x);
+	const float fyy = static_cast<float>(dyy);
+	const float fzz = static_cast<float>(dzz);
+	const double h2_lim = static_cast<double>(half_s + 1);
+	const double wh2_lim = static_cast<double>(sh);
+	const size_t slice_stride = static_cast<size_t>(s) * static_cast<size_t>(sh);
+
+	double acc_re = 0.0;
+	double acc_im = 0.0;
+	double acc_ctf = 0.0;
+	bool touched = false;
+
+	__shared__ GpuSlicePrefilter s_pf[kGatherTileK];
+	const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+
+	for (int tile_base = 0; tile_base < n_slices; tile_base += kGatherTileK)
+	{
+		const int tile_n = min(kGatherTileK, n_slices - tile_base);
+		if (tid < tile_n)
+		{
+			s_pf[tid] = d_pf_batch[tile_base + tid];
+		}
+		__syncthreads();
+
+		if (active)
+		{
+			for (int j = 0; j < tile_n; j++)
+			{
+				const GpuSlicePrefilter pf = s_pf[j];
+				const float piz_f = pf.fm20 * fx + pf.fm21 * fyy + pf.fm22 * fzz;
+				if (fabsf(piz_f) < pf.margin)
+				{
+					const int k = tile_base + j;
+					const GpuSliceBackproj bp = d_bp_batch[k];
+					const double mf = static_cast<double>(bp.maxFreq);
+					if (bp.maxFreq >= 0 && r3d2 <= mf * mf)
+					{
+						const double pi_z = bp.m20 * dx + bp.m21 * dyy + bp.m22 * dzz;
+						if (pi_z > -1.0 && pi_z < 1.0)
+						{
+							const double pi_x = bp.m00 * dx + bp.m01 * dyy + bp.m02 * dzz;
+							const double pi_y = bp.m10 * dx + bp.m11 * dyy + bp.m12 * dzz;
+							if (fabs(pi_x) < wh2_lim && fabs(pi_y) < h2_lim)
+							{
+								double xd, yd;
+								bool conj_flag;
+								if (pi_x >= 0.0)
+								{
+									xd = pi_x;
+									yd = pi_y;
+									conj_flag = false;
+								}
+								else
+								{
+									xd = -pi_x;
+									yd = -pi_y;
+									conj_flag = true;
+								}
+
+								if (yd < 0.0) yd += static_cast<double>(s);
+
+								int x0 = static_cast<int>(xd);
+								int y0 = static_cast<int>(yd);
+								const double xf = xd - static_cast<double>(x0);
+								const double yf = yd - static_cast<double>(y0);
+
+								if (x0 >= sh) x0 = sh - 1;
+								int x1 = x0 + 1;
+								if (x1 >= sh) x1 = (sh >= 2) ? (sh - 2) : 0;
+
+								if (y0 < 0) y0 = 0;
+								else if (y0 >= s) y0 = s - 1;
+								const int y1 = (y0 + 1) % s;
+
+								const size_t base = static_cast<size_t>(k) * slice_stride;
+								const size_t r0 = base + static_cast<size_t>(y0) * static_cast<size_t>(sh);
+								const size_t r1 = base + static_cast<size_t>(y1) * static_cast<size_t>(sh);
+
+								const cuComplex c00 = __ldg(&d_fs_batch[r0 + x0]);
+								const cuComplex c10 = __ldg(&d_fs_batch[r0 + x1]);
+								const cuComplex c01 = __ldg(&d_fs_batch[r1 + x0]);
+								const cuComplex c11 = __ldg(&d_fs_batch[r1 + x1]);
+
+								const double omxf = 1.0 - xf;
+								const double omyf = 1.0 - yf;
+
+								const double re0 = omxf * static_cast<double>(c00.x) + xf * static_cast<double>(c10.x);
+								const double im0 = omxf * static_cast<double>(c00.y) + xf * static_cast<double>(c10.y);
+								const double re1 = omxf * static_cast<double>(c01.x) + xf * static_cast<double>(c11.x);
+								const double im1 = omxf * static_cast<double>(c01.y) + xf * static_cast<double>(c11.y);
+
+								const double z_re = omyf * re0 + yf * re1;
+								const double z_im = omyf * im0 + yf * im1;
+
+								const float w00 = __ldg(&d_wgh_batch[r0 + x0]);
+								const float w10 = __ldg(&d_wgh_batch[r0 + x1]);
+								const float w01 = __ldg(&d_wgh_batch[r1 + x0]);
+								const float w11 = __ldg(&d_wgh_batch[r1 + x1]);
+
+								const double wx0 = omxf * static_cast<double>(w00) + xf * static_cast<double>(w10);
+								const double wx1 = omxf * static_cast<double>(w01) + xf * static_cast<double>(w11);
+								const double wgh_val = omyf * wx0 + yf * wx1;
+
+								const double c = 1.0 - fabs(pi_z);
+								acc_re += c * z_re;
+								acc_im += c * (conj_flag ? -z_im : z_im);
+								acc_ctf += c * wgh_val;
+								touched = true;
+							}
+						}
+					}
+				}
+			}
+		}
+		__syncthreads();
+	}
+
+	if (touched)
+	{
+		const size_t out_idx = (static_cast<size_t>(z_local) * static_cast<size_t>(s) + static_cast<size_t>(y))
+		                     * static_cast<size_t>(sh) + static_cast<size_t>(x);
+		d_data[out_idx].x += acc_re;
+		d_data[out_idx].y += acc_im;
+		d_ctf[out_idx] += acc_ctf;
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Rank-0 FP64 Finalise Kernels
+// -----------------------------------------------------------------------------
+
+__global__ void symmetriseFSComplexKernel(
+		const cuDoubleComplex* __restrict__ d_in,
+		cuDoubleComplex* __restrict__ d_out,
+		const SymMatDevice* __restrict__ d_mats,
+		int sc,
+		int w, int wh, int h, int d)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= wh || y >= h || z >= d) return;
+
+	const double xx = static_cast<double>(x);
+	const double yy = (y < h / 2) ? static_cast<double>(y) : static_cast<double>(y - h);
+	const double zz = (z < d / 2) ? static_cast<double>(z) : static_cast<double>(z - d);
+
+	const size_t self_idx = (static_cast<size_t>(z) * static_cast<size_t>(h) + static_cast<size_t>(y))
+	                      * static_cast<size_t>(wh) + static_cast<size_t>(x);
+	double acc_re = d_in[self_idx].x;
+	double acc_im = d_in[self_idx].y;
+
+	const double inv_w = 1.0 / static_cast<double>(w);
+	const double inv_h = 1.0 / static_cast<double>(h);
+	const double inv_d = 1.0 / static_cast<double>(d);
+
+	for (int sym = 0; sym < sc; sym++)
+	{
+		const SymMatDevice M = d_mats[sym];
+		const double px = M.r00 * xx + M.r01 * yy + M.r02 * zz;
+		const double py = M.r10 * xx + M.r11 * yy + M.r12 * zz;
+		const double pz = M.r20 * xx + M.r21 * yy + M.r22 * zz;
+
+		double xd, yd, zd;
+		bool conj_flag;
+		if (px > 0.0)
+		{
+			xd = px; yd = py; zd = pz; conj_flag = false;
+		}
+		else
+		{
+			xd = -px; yd = -py; zd = -pz; conj_flag = true;
+		}
+
+		if (yd < 0.0) yd += static_cast<double>(h);
+		if (zd < 0.0) zd += static_cast<double>(d);
+
+		int x0 = static_cast<int>(xd);
+		int y0 = static_cast<int>(yd);
+		int z0 = static_cast<int>(zd);
+		const double xf = xd - static_cast<double>(x0);
+		const double yf = yd - static_cast<double>(y0);
+		const double zf = zd - static_cast<double>(z0);
+
+		if (x0 >= wh) x0 = wh - 1;
+		int x1 = x0 + 1;
+		if (x1 >= wh) x1 = (wh >= 2) ? (wh - 2) : 0;
+
+		if (y0 < 0) y0 = 0;
+		else if (y0 >= h) y0 = h - 1;
+		const int y1 = (y0 + 1) % h;
+
+		if (z0 < 0) z0 = 0;
+		else if (z0 >= d) z0 = d - 1;
+		const int z1 = (z0 + 1) % d;
+
+		const size_t s00 = (static_cast<size_t>(z0) * static_cast<size_t>(h) + static_cast<size_t>(y0)) * static_cast<size_t>(wh);
+		const size_t s10 = (static_cast<size_t>(z0) * static_cast<size_t>(h) + static_cast<size_t>(y1)) * static_cast<size_t>(wh);
+		const size_t s01 = (static_cast<size_t>(z1) * static_cast<size_t>(h) + static_cast<size_t>(y0)) * static_cast<size_t>(wh);
+		const size_t s11 = (static_cast<size_t>(z1) * static_cast<size_t>(h) + static_cast<size_t>(y1)) * static_cast<size_t>(wh);
+
+		const cuDoubleComplex c000 = d_in[s00 + x0];
+		const cuDoubleComplex c100 = d_in[s00 + x1];
+		const cuDoubleComplex c010 = d_in[s10 + x0];
+		const cuDoubleComplex c110 = d_in[s10 + x1];
+		const cuDoubleComplex c001 = d_in[s01 + x0];
+		const cuDoubleComplex c101 = d_in[s01 + x1];
+		const cuDoubleComplex c011 = d_in[s11 + x0];
+		const cuDoubleComplex c111 = d_in[s11 + x1];
+
+		const double omx = 1.0 - xf;
+		const double omy = 1.0 - yf;
+		const double omz = 1.0 - zf;
+
+		const double r00 = omx * c000.x + xf * c100.x;
+		const double i00 = omx * c000.y + xf * c100.y;
+		const double r10 = omx * c010.x + xf * c110.x;
+		const double i10 = omx * c010.y + xf * c110.y;
+		const double r01 = omx * c001.x + xf * c101.x;
+		const double i01 = omx * c001.y + xf * c101.y;
+		const double r11 = omx * c011.x + xf * c111.x;
+		const double i11 = omx * c011.y + xf * c111.y;
+
+		const double r_0 = omy * r00 + yf * r10;
+		const double i_0 = omy * i00 + yf * i10;
+		const double r_1 = omy * r01 + yf * r11;
+		const double i_1 = omy * i01 + yf * i11;
+
+		double vr = omz * r_0 + zf * r_1;
+		double vi = omz * i_0 + zf * i_1;
+		if (conj_flag) vi = -vi;
+
+		const double dotp = 2.0 * kPi * ((xx * inv_w) * M.t0 + (yy * inv_h) * M.t1 + (zz * inv_d) * M.t2);
+		double sp, cp;
+		sincos(dotp, &sp, &cp);
+		const double sr = vr * cp - vi * sp;
+		const double si = vr * sp + vi * cp;
+		acc_re += sr;
+		acc_im += si;
+	}
+
+	const double inv_n = 1.0 / static_cast<double>(sc + 1);
+	d_out[self_idx].x = acc_re * inv_n;
+	d_out[self_idx].y = acc_im * inv_n;
+}
+
+__global__ void symmetriseFSRealKernel(
+		const double* __restrict__ d_in,
+		double* __restrict__ d_out,
+		const SymMatDevice* __restrict__ d_mats,
+		int sc,
+		int wh, int h, int d)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= wh || y >= h || z >= d) return;
+
+	const double xx = static_cast<double>(x);
+	const double yy = (y < h / 2) ? static_cast<double>(y) : static_cast<double>(y - h);
+	const double zz = (z < d / 2) ? static_cast<double>(z) : static_cast<double>(z - d);
+
+	const size_t self_idx = (static_cast<size_t>(z) * static_cast<size_t>(h) + static_cast<size_t>(y))
+	                      * static_cast<size_t>(wh) + static_cast<size_t>(x);
+	double acc = d_in[self_idx];
+
+	for (int sym = 0; sym < sc; sym++)
+	{
+		const SymMatDevice M = d_mats[sym];
+		const double px = M.r00 * xx + M.r01 * yy + M.r02 * zz;
+		const double py = M.r10 * xx + M.r11 * yy + M.r12 * zz;
+		const double pz = M.r20 * xx + M.r21 * yy + M.r22 * zz;
+
+		double xd, yd, zd;
+		if (px > 0.0)
+		{
+			xd = px; yd = py; zd = pz;
+		}
+		else
+		{
+			xd = -px; yd = -py; zd = -pz;
+		}
+
+		if (yd < 0.0) yd += static_cast<double>(h);
+		if (zd < 0.0) zd += static_cast<double>(d);
+
+		int x0 = static_cast<int>(xd);
+		int y0 = static_cast<int>(yd);
+		int z0 = static_cast<int>(zd);
+		const double xf = xd - static_cast<double>(x0);
+		const double yf = yd - static_cast<double>(y0);
+		const double zf = zd - static_cast<double>(z0);
+
+		if (x0 >= wh) x0 = wh - 1;
+		int x1 = x0 + 1;
+		if (x1 >= wh) x1 = (wh >= 2) ? (wh - 2) : 0;
+
+		if (y0 < 0) y0 = 0;
+		else if (y0 >= h) y0 = h - 1;
+		const int y1 = (y0 + 1) % h;
+
+		if (z0 < 0) z0 = 0;
+		else if (z0 >= d) z0 = d - 1;
+		const int z1 = (z0 + 1) % d;
+
+		const size_t s00 = (static_cast<size_t>(z0) * static_cast<size_t>(h) + static_cast<size_t>(y0)) * static_cast<size_t>(wh);
+		const size_t s10 = (static_cast<size_t>(z0) * static_cast<size_t>(h) + static_cast<size_t>(y1)) * static_cast<size_t>(wh);
+		const size_t s01 = (static_cast<size_t>(z1) * static_cast<size_t>(h) + static_cast<size_t>(y0)) * static_cast<size_t>(wh);
+		const size_t s11 = (static_cast<size_t>(z1) * static_cast<size_t>(h) + static_cast<size_t>(y1)) * static_cast<size_t>(wh);
+
+		const double omx = 1.0 - xf;
+		const double omy = 1.0 - yf;
+		const double omz = 1.0 - zf;
+
+		const double v00 = omx * d_in[s00 + x0] + xf * d_in[s00 + x1];
+		const double v10 = omx * d_in[s10 + x0] + xf * d_in[s10 + x1];
+		const double v01 = omx * d_in[s01 + x0] + xf * d_in[s01 + x1];
+		const double v11 = omx * d_in[s11 + x0] + xf * d_in[s11 + x1];
+
+		const double v_0 = omy * v00 + yf * v10;
+		const double v_1 = omy * v01 + yf * v11;
+		acc += omz * v_0 + zf * v_1;
+	}
+
+	d_out[self_idx] = acc / static_cast<double>(sc + 1);
+}
+
+__global__ void centerShift3DFsKernel(
+		cuDoubleComplex* __restrict__ d_fs,
+		int wh, int h, int d)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= wh || y >= h || z >= d) return;
+
+	if (((x ^ y ^ z) & 1) != 0)
+	{
+		const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(h) + static_cast<size_t>(y))
+		                 * static_cast<size_t>(wh) + static_cast<size_t>(x);
+		d_fs[idx].x = -d_fs[idx].x;
+		d_fs[idx].y = -d_fs[idx].y;
+	}
+}
+
+__global__ void griddingSinc2Kernel(
+		double* __restrict__ d_rs,
+		int w, int h, int d,
+		double inv_sqrtN)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= w || y >= h || z >= d) return;
+
+	const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(h) + static_cast<size_t>(y))
+	                 * static_cast<size_t>(w) + static_cast<size_t>(x);
+	double val = d_rs[idx] * inv_sqrtN;
+
+	const double xx = static_cast<double>(x - w / 2);
+	const double yy = static_cast<double>(y - h / 2);
+	const double zz = static_cast<double>(z - d / 2);
+
+	if (!(xx == 0.0 && yy == 0.0 && zz == 0.0))
+	{
+		const double r = sqrt(xx * xx + yy * yy + zz * zz);
+		const double dd = r / static_cast<double>(w);
+		const double sinc = sin(kPi * dd) / (kPi * dd);
+		const double sinc2 = sinc * sinc;
+		const double eps = 1e-2;
+		if (sinc2 < eps || dd > 1.0)
+		{
+			val /= eps;
+		}
+		else
+		{
+			val /= sinc2;
+		}
+	}
+
+	d_rs[idx] = val;
+}
+
+__global__ void ctfWiener3DKernel(
+		cuDoubleComplex* __restrict__ d_fs,
+		const double* __restrict__ d_ctf,
+		size_t n_elems,
+		double wienerOffset,
+		double inv_sqrtN)
+{
+	const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+	if (idx >= n_elems) return;
+
+	const double denom = d_ctf[idx] + wienerOffset;
+	const double scale = inv_sqrtN / denom;
+	d_fs[idx].x *= scale;
+	d_fs[idx].y *= scale;
+}
+
+__global__ void radialAvg3DSliceKernel(
+		const double* __restrict__ d_ctf,
+		int wh, int h, int d,
+		double* __restrict__ d_slice_avg,
+		double* __restrict__ d_slice_wgh)
+{
+	const int z = blockIdx.x;
+	const int tid = threadIdx.x;
+	if (z >= d) return;
+
+	const double zz = (z >= d / 2) ? static_cast<double>(z - d) : static_cast<double>(z);
+	const double zz2 = zz * zz;
+	const size_t slice_base = static_cast<size_t>(z) * static_cast<size_t>(h) * static_cast<size_t>(wh);
+	const size_t row_off = static_cast<size_t>(z) * static_cast<size_t>(wh);
+	const int slice_n = h * wh;
+
+	for (int p = tid; p < slice_n; p += blockDim.x)
+	{
+		const int y = p / wh;
+		const int x = p - y * wh;
+		const double xx = static_cast<double>(x);
+		const double yy = (y >= h / 2) ? static_cast<double>(y - h) : static_cast<double>(y);
+		const double r = sqrt(xx * xx + yy * yy + zz2);
+		const int r0 = static_cast<int>(r);
+		const int r1 = r0 + 1;
+		const double val = d_ctf[slice_base + static_cast<size_t>(p)];
+		const double w1 = r - static_cast<double>(r0);
+		const double w0 = 1.0 - w1;
+		if (r0 < wh)
+		{
+			atomicAddDouble(&d_slice_avg[row_off + r0], w0 * val);
+			atomicAddDouble(&d_slice_wgh[row_off + r0], w0);
+		}
+		if (r1 < wh)
+		{
+			atomicAddDouble(&d_slice_avg[row_off + r1], w1 * val);
+			atomicAddDouble(&d_slice_wgh[row_off + r1], w1);
+		}
+	}
+}
+
+__global__ void radialAvg3DFinaliseKernel(
+		const double* __restrict__ d_slice_avg,
+		const double* __restrict__ d_slice_wgh,
+		int wh, int d,
+		double* __restrict__ d_rad_avg)
+{
+	const int r = blockIdx.x * blockDim.x + threadIdx.x;
+	if (r >= wh) return;
+
+	double sum_avg = 0.0;
+	double sum_wgh = 0.0;
+	for (int z = 0; z < d; z++)
+	{
+		const size_t idx = static_cast<size_t>(z) * static_cast<size_t>(wh) + static_cast<size_t>(r);
+		sum_avg += d_slice_avg[idx];
+		sum_wgh += d_slice_wgh[idx];
+	}
+	d_rad_avg[r] = (sum_wgh > 0.0) ? (sum_avg / sum_wgh) : 0.0;
+}
+
+__global__ void ctfHeuristic3DKernel(
+		cuDoubleComplex* __restrict__ d_fs,
+		const double* __restrict__ d_ctf,
+		const double* __restrict__ d_rad_avg,
+		int wh, int h, int d,
+		double weightFraction,
+		double inv_sqrtN)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= wh || y >= h || z >= d) return;
+
+	const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(h) + static_cast<size_t>(y))
+	                 * static_cast<size_t>(wh) + static_cast<size_t>(x);
+
+	const double xx = static_cast<double>(x);
+	const double yy = (y >= h / 2) ? static_cast<double>(y - h) : static_cast<double>(y);
+	const double zz = (z >= d / 2) ? static_cast<double>(z - d) : static_cast<double>(z);
+
+	const double r = sqrt(xx * xx + yy * yy + zz * zz);
+	const int r0 = static_cast<int>(r);
+	const int r1 = r0 + 1;
+
+	if (r1 >= wh)
+	{
+		d_fs[idx].x = 0.0;
+		d_fs[idx].y = 0.0;
+	}
+	else
+	{
+		const double v1 = d_rad_avg[r1];
+		const double v0 = d_rad_avg[r0];
+		const double f = r - static_cast<double>(r0);
+		const double avgWeight = f * v1 + (1.0 - f) * v0;
+		const double threshold = avgWeight * weightFraction;
+		double wg = d_ctf[idx];
+		if (wg < threshold) wg = threshold;
+
+		double scale = inv_sqrtN;
+		if (wg > 0.0) scale /= wg;
+		d_fs[idx].x *= scale;
+		d_fs[idx].y *= scale;
+	}
+}
+
+__global__ void scaleReal3DKernel(
+		double* __restrict__ d_rs,
+		size_t n_elems,
+		double scale)
+{
+	const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+	if (idx >= n_elems) return;
+	d_rs[idx] *= scale;
+}
+
+__global__ void taperMeanSliceKernel(
+		const double* __restrict__ d_img,
+		int s,
+		double dist,
+		double* __restrict__ d_slice_avg,
+		double* __restrict__ d_slice_wgh)
+{
+	const int z = blockIdx.x;
+	const int tid = threadIdx.x;
+	if (z >= s) return;
+
+	const double m = static_cast<double>(s) / 2.0;
+	const double m2 = m * m;
+	const double dz = static_cast<double>(z) - m;
+	const double dz2 = dz * dz;
+	const size_t slice_off = static_cast<size_t>(z) * static_cast<size_t>(s) * static_cast<size_t>(s);
+	const int slice_n = s * s;
+
+	double local_avg = 0.0;
+	double local_wgh = 0.0;
+
+	for (int p = tid; p < slice_n; p += blockDim.x)
+	{
+		const int y = p / s;
+		const int x = p - y * s;
+		const double dx = static_cast<double>(x) - m;
+		const double dy = static_cast<double>(y) - m;
+		const double r2 = dx * dx + dy * dy + dz2;
+		if (r2 < m2)
+		{
+			const double r = sqrt(r2);
+			if (r < m)
+			{
+				const double c = (r < m - dist) ? 1.0 : (0.5 - 0.5 * cos(kPi * (m - r) / dist));
+				local_avg += c * d_img[slice_off + static_cast<size_t>(p)];
+				local_wgh += c;
+			}
+		}
+	}
+
+	__shared__ double s_avg[256];
+	__shared__ double s_wgh[256];
+	s_avg[tid] = local_avg;
+	s_wgh[tid] = local_wgh;
+	__syncthreads();
+
+	for (int stride = 128; stride > 0; stride >>= 1)
+	{
+		if (tid < stride)
+		{
+			s_avg[tid] += s_avg[tid + stride];
+			s_wgh[tid] += s_wgh[tid + stride];
+		}
+		__syncthreads();
+	}
+
+	if (tid == 0)
+	{
+		d_slice_avg[z] = s_avg[0];
+		d_slice_wgh[z] = s_wgh[0];
+	}
+}
+
+__global__ void taperApplyKernel(
+		double* __restrict__ d_img,
+		int s,
+		double dist,
+		double innerAvg)
+{
+	const int x = blockIdx.x * blockDim.x + threadIdx.x;
+	const int y = blockIdx.y * blockDim.y + threadIdx.y;
+	const int z = blockIdx.z;
+	if (x >= s || y >= s || z >= s) return;
+
+	const double m = static_cast<double>(s) / 2.0;
+	const double dx = static_cast<double>(x) - m;
+	const double dy = static_cast<double>(y) - m;
+	const double dz = static_cast<double>(z) - m;
+	const double r2 = dx * dx + dy * dy + dz * dz;
+	const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(s) + static_cast<size_t>(y))
+	                 * static_cast<size_t>(s) + static_cast<size_t>(x);
+
+	if (r2 < m * m)
+	{
+		const double r = sqrt(r2);
+		if (r < m)
+		{
+			const double c = (r < m - dist) ? 1.0 : (0.5 - 0.5 * cos(kPi * (m - r) / dist));
+			d_img[idx] = c * (d_img[idx] - innerAvg);
+			return;
+		}
+	}
+	d_img[idx] = 0.0;
+}
+
+} // anonymous namespace
+
+// -----------------------------------------------------------------------------
+// TomoReconPartGpuContext Implementation
+// -----------------------------------------------------------------------------
+
+struct TomoReconPartGpuContext::Impl
+{
+	bool initialized = false;
+	int s = 0;
+	int sh = 0;
+	int halfCount = 0;
+	int zSlab = 0;
+
+	// Strictly isolated per-half FP64 accumulators (index 0 = half1, index 1 = half2)
+	cuDoubleComplex* d_data[2] = {nullptr, nullptr};
+	double* d_ctf[2] = {nullptr, nullptr};
+};
+
+TomoReconPartGpuContext::TomoReconPartGpuContext()
+: impl_(new Impl())
+{}
+
+TomoReconPartGpuContext::~TomoReconPartGpuContext()
+{
+	release();
+	delete impl_;
+	impl_ = nullptr;
+}
+
+bool TomoReconPartGpuContext::isInitialized() const
+{
+	return impl_->initialized;
+}
+
+bool TomoReconPartGpuContext::isFullVolumeResident() const
+{
+	return impl_->initialized && (impl_->zSlab == impl_->s);
+}
+
+int TomoReconPartGpuContext::zSlabSize() const
+{
+	return impl_->zSlab;
+}
+
+void TomoReconPartGpuContext::release()
+{
+	for (int h = 0; h < 2; h++)
+	{
+		safeCudaFree(impl_->d_data[h]);
+		safeCudaFree(impl_->d_ctf[h]);
+	}
+	impl_->initialized = false;
+	impl_->s = 0;
+	impl_->sh = 0;
+	impl_->halfCount = 0;
+	impl_->zSlab = 0;
+}
+
+bool TomoReconPartGpuContext::init(int boxSize, int halfCount, bool verbose)
+{
+	release();
+
+	if (boxSize < 2 || halfCount < 1 || halfCount > 2)
+	{
+		return false;
+	}
+
+	const int s = boxSize;
+	const int sh = s / 2 + 1;
+	const size_t free_vram = queryFreeVramBytes();
+	if (free_vram < 128ULL * 1024ULL * 1024ULL)
+	{
+		if (verbose)
+		{
+			std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: insufficient free VRAM ("
+			          << (free_vram / (1024ULL * 1024ULL)) << " MiB); falling back to CPU." << std::endl;
+		}
+		return false;
+	}
+
+	const size_t bytes_per_z = static_cast<size_t>(halfCount) * static_cast<size_t>(sh)
+	                         * static_cast<size_t>(s) * (sizeof(cuDoubleComplex) + sizeof(double));
+	const size_t full_bytes = bytes_per_z * static_cast<size_t>(s);
+	const size_t accum_budget = static_cast<size_t>(0.60 * static_cast<double>(free_vram));
+
+	int slab = s;
+	if (full_bytes > accum_budget)
+	{
+		slab = static_cast<int>(accum_budget / std::max<size_t>(1, bytes_per_z));
+		if (slab < 8)
+		{
+			if (verbose)
+			{
+				std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: box size " << s
+				          << " exceeds VRAM Z-slab budget (" << (free_vram / (1024ULL * 1024ULL))
+				          << " MiB free); falling back to CPU." << std::endl;
+			}
+			return false;
+		}
+		if (slab > s) slab = s;
+	}
+
+	// Attempt allocation, halving Z-slab cleanly if fragmentation causes cudaMalloc failure
+	while (slab >= 8)
+	{
+		const size_t slab_voxels = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(slab);
+		bool ok = true;
+		for (int h = 0; h < halfCount; h++)
+		{
+			if (cudaMalloc(&impl_->d_data[h], slab_voxels * sizeof(cuDoubleComplex)) != cudaSuccess ||
+			    cudaMalloc(&impl_->d_ctf[h], slab_voxels * sizeof(double)) != cudaSuccess)
+			{
+				cudaGetLastError();
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+		{
+			impl_->s = s;
+			impl_->sh = sh;
+			impl_->halfCount = halfCount;
+			impl_->zSlab = slab;
+			impl_->initialized = true;
+			if (!zeroAccumulators())
+			{
+				release();
+				return false;
+			}
+			if (verbose && slab < s)
+			{
+				std::cout << " + relion_tomo_reconstruct_particle GPU: using Z-slab partitioning ("
+				          << slab << " / " << s << " Z-slices per pass) to stay within VRAM headroom." << std::endl;
+			}
+			return true;
+		}
+		for (int h = 0; h < 2; h++)
+		{
+			safeCudaFree(impl_->d_data[h]);
+			safeCudaFree(impl_->d_ctf[h]);
+		}
+		if (slab == 8) break;
+		slab = std::max(8, slab / 2);
+	}
+
+	if (verbose)
+	{
+		std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: failed to allocate FP64 accumulators; "
+		          << "falling back to CPU." << std::endl;
+	}
+	return false;
+}
+
+bool TomoReconPartGpuContext::zeroAccumulators()
+{
+	if (!impl_->initialized) return false;
+	const size_t slab_voxels = static_cast<size_t>(impl_->sh) * static_cast<size_t>(impl_->s) * static_cast<size_t>(impl_->zSlab);
+	for (int h = 0; h < impl_->halfCount; h++)
+	{
+		if (cudaMemset(impl_->d_data[h], 0, slab_voxels * sizeof(cuDoubleComplex)) != cudaSuccess ||
+		    cudaMemset(impl_->d_ctf[h], 0, slab_voxels * sizeof(double)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+	return true;
+}
+
+bool TomoReconPartGpuContext::uploadAccumulators(
+		const std::vector<BufferedImage<dComplex>>& dataImgFS,
+		const std::vector<BufferedImage<double>>& ctfImgFS)
+{
+	if (!isFullVolumeResident()) return false;
+	const size_t voxels = static_cast<size_t>(impl_->sh) * static_cast<size_t>(impl_->s) * static_cast<size_t>(impl_->s);
+	for (int h = 0; h < impl_->halfCount; h++)
+	{
+		if (cudaMemcpy(impl_->d_data[h], dataImgFS[h].data, voxels * sizeof(cuDoubleComplex), cudaMemcpyHostToDevice) != cudaSuccess ||
+		    cudaMemcpy(impl_->d_ctf[h], ctfImgFS[h].data, voxels * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+	return true;
+}
+
+bool TomoReconPartGpuContext::downloadAccumulators(
+		std::vector<BufferedImage<dComplex>>& dataImgFS,
+		std::vector<BufferedImage<double>>& ctfImgFS)
+{
+	if (!isFullVolumeResident()) return false;
+	const size_t voxels = static_cast<size_t>(impl_->sh) * static_cast<size_t>(impl_->s) * static_cast<size_t>(impl_->s);
+	for (int h = 0; h < impl_->halfCount; h++)
+	{
+		if (cudaMemcpy(dataImgFS[h].data, impl_->d_data[h], voxels * sizeof(cuDoubleComplex), cudaMemcpyDeviceToHost) != cudaSuccess ||
+		    cudaMemcpy(ctfImgFS[h].data, impl_->d_ctf[h], voxels * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+	return true;
+}
+
+bool TomoReconPartGpuContext::processTomogram(
+		const Tomogram& tomogram,
+		const ParticleSet& particleSet,
+		const std::vector<ParticleIndex>& tomoParticles,
+		const AberrationsCache& aberrationsCache,
+		const BufferedImage<float>& doseWeights,
+		const BufferedImage<int>& xRanges,
+		const BufferedImage<float>* noiseWeights,
+		double binnedOutPixelSize,
+		double binning,
+		int s02D,
+		bool do_ctf,
+		bool flip_value,
+		bool do_circle_crop,
+		bool do_whiten,
+		int cpu_threads,
+		std::vector<BufferedImage<dComplex>>& hostDataImgFS,
+		std::vector<BufferedImage<double>>& hostCtfImgFS,
+		bool verbose)
+{
+	if (!impl_->initialized) return false;
+
+	const int pc = static_cast<int>(tomoParticles.size());
+	if (pc == 0) return true;
+
+	const int s = impl_->s;
+	const int sh = impl_->sh;
+	const int sh0 = s02D / 2 + 1;
+	const int fc = tomogram.frameCount;
+	const int w0 = tomogram.stack.xdim;
+	const int h0 = tomogram.stack.ydim;
+
+	if (s02D < s || binning < 1.0 || fc <= 0 || w0 <= 0 || h0 <= 0)
+	{
+		return false;
+	}
+
+	if (binning != 1.0)
+	{
+		const int w0_even = (sh0 - 1) * 2;
+		const int w1 = static_cast<int>(w0_even / binning + 0.5);
+		const int h1 = static_cast<int>(s02D / binning + 0.5);
+		if (w1 != s || h1 != s)
+		{
+			return false;
+		}
+	}
+
+	const double binnedPixelSize = tomogram.optics.pixelSize * binning;
+	const double scaleRatio = binnedOutPixelSize / binnedPixelSize;
+	const bool hasHalfSets = particleSet.hasHalfSets();
+	const int halfCount = impl_->halfCount;
+
+	// Validate aberration cache dimensions match box size
+	if (do_ctf && aberrationsCache.hasSymmetrical)
+	{
+		for (size_t g = 0; g < aberrationsCache.symmetrical.size(); g++)
+		{
+			if (aberrationsCache.symmetrical[g].ydim != s || aberrationsCache.symmetrical[g].xdim != sh)
+			{
+				REPORT_ERROR_STR("CTF::draw: wrong cached gamma-offset size. Box size: "
+						<< s << ", cache size: " << aberrationsCache.symmetrical[g].ydim);
+			}
+		}
+	}
+	if (aberrationsCache.hasAntisymmetrical)
+	{
+		for (size_t g = 0; g < aberrationsCache.phaseShift.size(); g++)
+		{
+			if (aberrationsCache.phaseShift[g].ydim != s || aberrationsCache.phaseShift[g].xdim != sh)
+			{
+				REPORT_ERROR_STR("reconstruct_particle: wrong cached phase-shift size. Box size: "
+						<< s << ", cache size: " << aberrationsCache.phaseShift[g].ydim);
+			}
+		}
+	}
+
+	// 1. Build deterministic per-particle visible slice descriptors (grouped strictly by half-set)
+	std::vector<std::vector<HostSliceEntry>> perPartSlices(pc);
+	std::vector<int> perPartHalf(pc, 0);
+
+	const int prep_threads = std::max(1, std::min(cpu_threads, pc));
+	#pragma omp parallel for num_threads(prep_threads) schedule(static)
+	for (int p = 0; p < pc; p++)
+	{
+		const ParticleIndex part_id = tomoParticles[p];
+		const gravis::d3Vector pos = particleSet.getPosition(part_id, tomogram.centre);
+		const std::vector<gravis::d3Vector> traj = particleSet.getTrajectoryInPixels(
+				part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
+		const std::vector<bool> isVisible = tomogram.determineVisiblity(traj, binning * s / 2.0);
+		const gravis::d4Matrix particleToTomo = particleSet.getMatrix4x4(part_id, tomogram.centre, s, s, s);
+		const int halfSet = hasHalfSets ? particleSet.getHalfSet(part_id) : 0;
+		const int og = particleSet.getOpticsGroup(part_id);
+		perPartHalf[p] = halfSet;
+
+		std::vector<HostSliceEntry>& dst = perPartSlices[p];
+		dst.reserve(fc);
+
+		for (int f = 0; f < fc; f++)
+		{
+			if (!isVisible[f]) continue;
+
+			const gravis::d2Vector center2D = tomogram.projectPoint(traj[f], f);
+			const double ox_d = std::round(center2D.x) - static_cast<double>(s02D / 2);
+			const double oy_d = std::round(center2D.y) - static_cast<double>(s02D / 2);
+
+			gravis::d4Matrix projCut = tomogram.projectionMatrices[f];
+			projCut(0, 3) += static_cast<double>(s / 2) - center2D.x;
+			projCut(1, 3) += static_cast<double>(s / 2) - center2D.y;
+
+			const gravis::d4Matrix projPart = scaleRatio * projCut * particleToTomo;
+			gravis::d3Matrix A(
+					projPart(0, 0), projPart(0, 1), projPart(0, 2),
+					projPart(1, 0), projPart(1, 1), projPart(1, 2),
+					projPart(2, 0), projPart(2, 1), projPart(2, 2));
+			gravis::d3Matrix pit = A.invert().transpose();
+
+			HostSliceEntry entry;
+			std::memset(&entry, 0, sizeof(entry));
+
+			entry.meta.frame = f;
+			entry.meta.origin_x = static_cast<int>(ox_d);
+			entry.meta.origin_y = static_cast<int>(oy_d);
+			entry.meta.og = og;
+			entry.meta.posInNew_x = (center2D.x - ox_d) / binning;
+			entry.meta.posInNew_y = (center2D.y - oy_d) / binning;
+
+			if (do_ctf)
+			{
+				CTF ctf = tomogram.getCtf(f, pos);
+				entry.meta.K1 = ctf.getK1();
+				entry.meta.K2 = ctf.getK2();
+				entry.meta.K3 = ctf.getK3();
+				entry.meta.K4 = ctf.getK4();
+				entry.meta.K5 = ctf.getK5();
+				entry.meta.Axx = ctf.getAxx();
+				entry.meta.Axy = ctf.getAxy();
+				entry.meta.Ayy = ctf.getAyy();
+				entry.meta.dose = ctf.dose;
+				entry.meta.scale = ctf.scale;
+				bool hasMag = false;
+				RFLOAT m00 = 1.0, m01 = 0.0, m10 = 0.0, m11 = 1.0;
+				ctf.getMagMatrixCoeffs(hasMag, m00, m01, m10, m11);
+				entry.meta.hasMag = hasMag ? 1 : 0;
+				entry.meta.m00 = static_cast<double>(m00);
+				entry.meta.m01 = static_cast<double>(m01);
+				entry.meta.m10 = static_cast<double>(m10);
+				entry.meta.m11 = static_cast<double>(m11);
+			}
+
+			entry.bp.m00 = pit(0, 0); entry.bp.m01 = pit(0, 1); entry.bp.m02 = pit(0, 2);
+			entry.bp.m10 = pit(1, 0); entry.bp.m11 = pit(1, 1); entry.bp.m12 = pit(1, 2);
+			entry.bp.m20 = pit(2, 0); entry.bp.m21 = pit(2, 1); entry.bp.m22 = pit(2, 2);
+			entry.bp.maxFreq = xRanges(0, f);
+
+			entry.pf.fm20 = static_cast<float>(entry.bp.m20);
+			entry.pf.fm21 = static_cast<float>(entry.bp.m21);
+			entry.pf.fm22 = static_cast<float>(entry.bp.m22);
+			const double norm1 = (std::abs(entry.bp.m20) + std::abs(entry.bp.m21) + std::abs(entry.bp.m22))
+			                   * static_cast<double>(s);
+			entry.pf.margin = static_cast<float>(1.02 + 1e-5 * norm1);
+
+			dst.push_back(entry);
+		}
+	}
+
+	// Deterministically concatenate into strictly separate half-set lists
+	std::vector<HostSliceEntry> slicesByHalf[2];
+	size_t countByHalf[2] = {0, 0};
+	for (int p = 0; p < pc; p++)
+	{
+		const int h = perPartHalf[p];
+		if (h < 0 || h >= halfCount)
+		{
+			REPORT_ERROR_STR("relion_tomo_reconstruct_particle GPU: invalid halfSet index " << h);
+		}
+		countByHalf[h] += perPartSlices[p].size();
+	}
+	for (int h = 0; h < halfCount; h++)
+	{
+		slicesByHalf[h].reserve(countByHalf[h]);
+	}
+	for (int p = 0; p < pc; p++)
+	{
+		const int h = perPartHalf[p];
+		slicesByHalf[h].insert(slicesByHalf[h].end(), perPartSlices[p].begin(), perPartSlices[p].end());
+	}
+	perPartSlices.clear();
+	perPartSlices.shrink_to_fit();
+
+	const size_t maxHalfSlices = std::max(slicesByHalf[0].size(),
+			(halfCount > 1) ? slicesByHalf[1].size() : static_cast<size_t>(0));
+	if (maxHalfSlices == 0)
+	{
+		return true;
+	}
+
+	// 2. Upload per-tomogram static tables
+	float* d_doseWeights = nullptr;
+	int* d_xRanges = nullptr;
+	float* d_noiseWeights = nullptr;
+	double* d_symmetrical = nullptr;
+	cuComplex* d_phaseShift = nullptr;
+	float* d_tomo_stack = nullptr;
+
+	float* d_rs_batch = nullptr;
+	cuComplex* d_fs_raw_batch = nullptr;
+	cuComplex* d_fs_batch = nullptr;
+	float* d_wgh_batch = nullptr;
+	GpuSliceMeta* d_meta_batch = nullptr;
+	GpuSlicePrefilter* d_pf_batch = nullptr;
+	GpuSliceBackproj* d_bp_batch = nullptr;
+	cufftHandle plan_2d = 0;
+	bool has_plan = false;
+
+	auto cleanup = [&]() {
+		if (has_plan)
+		{
+			cufftDestroy(plan_2d);
+			has_plan = false;
+		}
+		safeCudaFree(d_bp_batch);
+		safeCudaFree(d_pf_batch);
+		safeCudaFree(d_meta_batch);
+		safeCudaFree(d_wgh_batch);
+		safeCudaFree(d_fs_batch);
+		safeCudaFree(d_fs_raw_batch);
+		safeCudaFree(d_rs_batch);
+		safeCudaFree(d_tomo_stack);
+		safeCudaFree(d_phaseShift);
+		safeCudaFree(d_symmetrical);
+		safeCudaFree(d_noiseWeights);
+		safeCudaFree(d_xRanges);
+		safeCudaFree(d_doseWeights);
+	};
+
+	const size_t dose_bytes = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(fc) * sizeof(float);
+	const size_t xrng_bytes = static_cast<size_t>(s) * static_cast<size_t>(fc) * sizeof(int);
+
+	if (do_ctf)
+	{
+		if (!checkCudaOk(cudaMalloc(&d_doseWeights, dose_bytes), "cudaMalloc(doseWeights)", verbose) ||
+		    !checkCudaOk(cudaMemcpy(d_doseWeights, doseWeights.data, dose_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(doseWeights)", verbose) ||
+		    !checkCudaOk(cudaMalloc(&d_xRanges, xrng_bytes), "cudaMalloc(xRanges)", verbose) ||
+		    !checkCudaOk(cudaMemcpy(d_xRanges, xRanges.data, xrng_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(xRanges)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+	}
+
+	if (do_whiten && noiseWeights != nullptr)
+	{
+		if (!checkCudaOk(cudaMalloc(&d_noiseWeights, dose_bytes), "cudaMalloc(noiseWeights)", verbose) ||
+		    !checkCudaOk(cudaMemcpy(d_noiseWeights, noiseWeights->data, dose_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(noiseWeights)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+	}
+
+	if (do_ctf && aberrationsCache.hasSymmetrical && !aberrationsCache.symmetrical.empty())
+	{
+		const size_t gc = aberrationsCache.symmetrical.size();
+		const size_t og_elems = static_cast<size_t>(sh) * static_cast<size_t>(s);
+		if (!checkCudaOk(cudaMalloc(&d_symmetrical, gc * og_elems * sizeof(double)), "cudaMalloc(symmetrical)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+		for (size_t g = 0; g < gc; g++)
+		{
+			if (!checkCudaOk(cudaMemcpy(d_symmetrical + g * og_elems, aberrationsCache.symmetrical[g].data,
+					og_elems * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy(symmetrical)", verbose))
+			{
+				cleanup();
+				return false;
+			}
+		}
+	}
+
+	if (aberrationsCache.hasAntisymmetrical && !aberrationsCache.phaseShift.empty())
+	{
+		const size_t gc = aberrationsCache.phaseShift.size();
+		const size_t og_elems = static_cast<size_t>(sh) * static_cast<size_t>(s);
+		if (!checkCudaOk(cudaMalloc(&d_phaseShift, gc * og_elems * sizeof(cuComplex)), "cudaMalloc(phaseShift)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+		for (size_t g = 0; g < gc; g++)
+		{
+			if (!checkCudaOk(cudaMemcpy(d_phaseShift + g * og_elems, aberrationsCache.phaseShift[g].data,
+					og_elems * sizeof(cuComplex), cudaMemcpyHostToDevice), "cudaMemcpy(phaseShift)", verbose))
+			{
+				cleanup();
+				return false;
+			}
+		}
+	}
+
+	// 3. Decide whether tomogram.stack stays GPU-resident or streams extracted squares per batch
+	const size_t per_slice_bytes =
+			static_cast<size_t>(s02D) * static_cast<size_t>(s02D) * sizeof(float)
+		  + static_cast<size_t>(s02D) * static_cast<size_t>(sh0) * sizeof(cuComplex)
+		  + static_cast<size_t>(s) * static_cast<size_t>(sh) * (sizeof(cuComplex) + sizeof(float))
+		  + sizeof(GpuSliceMeta) + sizeof(GpuSlicePrefilter) + sizeof(GpuSliceBackproj);
+
+	const size_t stack_bytes = static_cast<size_t>(w0) * static_cast<size_t>(h0) * static_cast<size_t>(fc) * sizeof(float);
+	const size_t free_after_tables = queryFreeVramBytes();
+	const size_t min_batch_reserve = std::max<size_t>(64ULL * 1024ULL * 1024ULL, 64ULL * per_slice_bytes * 2ULL);
+
+	bool gpu_resident_stack = false;
+	if (free_after_tables > stack_bytes + min_batch_reserve &&
+	    stack_bytes <= static_cast<size_t>(0.65 * static_cast<double>(free_after_tables)))
+	{
+		if (cudaMalloc(&d_tomo_stack, stack_bytes) == cudaSuccess)
+		{
+			if (cudaMemcpy(d_tomo_stack, tomogram.stack.data, stack_bytes, cudaMemcpyHostToDevice) == cudaSuccess)
+			{
+				gpu_resident_stack = true;
+			}
+			else
+			{
+				cudaGetLastError();
+				safeCudaFree(d_tomo_stack);
+			}
+		}
+		else
+		{
+			cudaGetLastError();
+			d_tomo_stack = nullptr;
+		}
+	}
+
+	// 4. Size slice batch to live VRAM headroom (cap at 1024 slices and 384 MiB)
+	const size_t free_for_batch = queryFreeVramBytes();
+	const size_t batch_mem_budget = std::min<size_t>(
+			384ULL * 1024ULL * 1024ULL,
+			static_cast<size_t>(0.45 * static_cast<double>(free_for_batch)));
+	// Account for ~2x cuFFT internal workspace overhead
+	int B_slices = static_cast<int>(batch_mem_budget / std::max<size_t>(1, per_slice_bytes * 2ULL));
+	B_slices = std::min<int>(B_slices, 1024);
+	B_slices = std::min<int>(B_slices, static_cast<int>(maxHalfSlices));
+	if (B_slices < 1)
+	{
+		if (verbose)
+		{
+			std::cerr << "WARNING: relion_tomo_reconstruct_particle GPU: insufficient VRAM for slice batch; "
+			          << "falling back to CPU." << std::endl;
+		}
+		cleanup();
+		return false;
+	}
+
+	// Allocate batch buffers and batched 2D R2C cuFFT plan
+	const size_t rs_batch_bytes = static_cast<size_t>(B_slices) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D) * sizeof(float);
+	const size_t fs_raw_bytes = static_cast<size_t>(B_slices) * static_cast<size_t>(s02D) * static_cast<size_t>(sh0) * sizeof(cuComplex);
+	const size_t fs_batch_bytes = static_cast<size_t>(B_slices) * static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(cuComplex);
+	const size_t wgh_batch_bytes = static_cast<size_t>(B_slices) * static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(float);
+
+	if (!checkCudaOk(cudaMalloc(&d_rs_batch, rs_batch_bytes), "cudaMalloc(rs_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_fs_raw_batch, fs_raw_bytes), "cudaMalloc(fs_raw_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_fs_batch, fs_batch_bytes), "cudaMalloc(fs_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_wgh_batch, wgh_batch_bytes), "cudaMalloc(wgh_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_meta_batch, static_cast<size_t>(B_slices) * sizeof(GpuSliceMeta)), "cudaMalloc(meta_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_pf_batch, static_cast<size_t>(B_slices) * sizeof(GpuSlicePrefilter)), "cudaMalloc(pf_batch)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_bp_batch, static_cast<size_t>(B_slices) * sizeof(GpuSliceBackproj)), "cudaMalloc(bp_batch)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	int n_dims[2] = {s02D, s02D};
+	int inembed[2] = {s02D, s02D};
+	int onembed[2] = {s02D, sh0};
+	if (!checkCufftOk(cufftPlanMany(
+			&plan_2d, 2, n_dims,
+			inembed, 1, s02D * s02D,
+			onembed, 1, s02D * sh0,
+			CUFFT_R2C, B_slices), "cufftPlanMany(2D R2C)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+	has_plan = true;
+
+	std::vector<GpuSliceMeta> h_meta(B_slices);
+	std::vector<GpuSlicePrefilter> h_pf(B_slices);
+	std::vector<GpuSliceBackproj> h_bp(B_slices);
+	std::vector<float> h_rs_stream;
+	if (!gpu_resident_stack)
+	{
+		h_rs_stream.resize(static_cast<size_t>(B_slices) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D));
+	}
+
+	// Host staging buffers for Z-slab mode only
+	std::vector<dComplex> h_slab_data;
+	std::vector<double> h_slab_ctf;
+	const bool full_res = isFullVolumeResident();
+	if (!full_res)
+	{
+		const size_t slab_voxels = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(impl_->zSlab);
+		h_slab_data.resize(slab_voxels);
+		h_slab_ctf.resize(slab_voxels);
+	}
+
+	// 5. Execute Z-slab pass(es) (1 pass when full-volume resident)
+	// All pre-flight allocations and cuFFT plans succeeded; any runtime failure inside
+	// the accumulation loop is fatal (never return false after partially mutating accumulators).
+	const int z_step = impl_->zSlab;
+	for (int z0 = 0; z0 < s; z0 += z_step)
+	{
+		const int z_len = std::min(z_step, s - z0);
+		const size_t slab_voxels = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(z_len);
+
+		// Process half 0 and half 1 STRICTLY SEPARATELY into isolated d_data[h] / d_ctf[h]
+		for (int h = 0; h < halfCount; h++)
+		{
+			const std::vector<HostSliceEntry>& hSlices = slicesByHalf[h];
+			const size_t n_total = hSlices.size();
+			if (n_total == 0) continue;
+
+			if (!full_res)
+			{
+				if (!checkCudaOk(cudaMemset(impl_->d_data[h], 0, slab_voxels * sizeof(cuDoubleComplex)), "cudaMemset(slab_data)", verbose) ||
+				    !checkCudaOk(cudaMemset(impl_->d_ctf[h], 0, slab_voxels * sizeof(double)), "cudaMemset(slab_ctf)", verbose))
+				{
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cudaMemset failed during Z-slab accumulation");
+				}
+			}
+
+			for (size_t offset = 0; offset < n_total; offset += static_cast<size_t>(B_slices))
+			{
+				const int n_batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(B_slices), n_total - offset));
+				int maxFreq_batch = 0;
+				for (int i = 0; i < n_batch; i++)
+				{
+					const HostSliceEntry& e = hSlices[offset + static_cast<size_t>(i)];
+					h_meta[i] = e.meta;
+					h_pf[i] = e.pf;
+					h_bp[i] = e.bp;
+					if (e.bp.maxFreq > maxFreq_batch) maxFreq_batch = e.bp.maxFreq;
+				}
+
+				if (!checkCudaOk(cudaMemcpy(d_meta_batch, h_meta.data(), static_cast<size_t>(n_batch) * sizeof(GpuSliceMeta), cudaMemcpyHostToDevice), "cudaMemcpy(meta)", verbose) ||
+				    !checkCudaOk(cudaMemcpy(d_pf_batch, h_pf.data(), static_cast<size_t>(n_batch) * sizeof(GpuSlicePrefilter), cudaMemcpyHostToDevice), "cudaMemcpy(pf)", verbose) ||
+				    !checkCudaOk(cudaMemcpy(d_bp_batch, h_bp.data(), static_cast<size_t>(n_batch) * sizeof(GpuSliceBackproj), cudaMemcpyHostToDevice), "cudaMemcpy(bp)", verbose))
+				{
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: H2D metadata copy failed during accumulation");
+				}
+
+				// Zero tail slots of d_rs_batch on partial last batch so cuFFT never sees uninitialized NaNs
+				if (n_batch < B_slices)
+				{
+					const size_t used_elems = static_cast<size_t>(n_batch) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
+					const size_t tail_bytes = (static_cast<size_t>(B_slices - n_batch)) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D) * sizeof(float);
+					if (!checkCudaOk(cudaMemset(d_rs_batch + used_elems, 0, tail_bytes), "cudaMemset(rs_tail)", verbose))
+					{
+						cleanup();
+						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cudaMemset(rs_tail) failed during accumulation");
+					}
+				}
+
+				// Step A: Extract squares + center-shift + optional circle crop
+				if (gpu_resident_stack)
+				{
+					extractAndCropCenterKernel<<<n_batch, 256>>>(
+							d_tomo_stack, w0, h0, s02D, do_circle_crop, d_meta_batch, d_rs_batch);
+					if (!checkCudaOk(cudaGetLastError(), "extractAndCropCenterKernel", verbose))
+					{
+						cleanup();
+						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: extractAndCropCenterKernel failed");
+					}
+				}
+				else
+				{
+					const int half_s02D = s02D / 2;
+					const size_t frame_stride = static_cast<size_t>(w0) * static_cast<size_t>(h0);
+					const size_t slice_elems = static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
+					const int ext_threads = std::max(1, std::min(cpu_threads, n_batch));
+					#pragma omp parallel for num_threads(ext_threads) schedule(static)
+					for (int i = 0; i < n_batch; i++)
+					{
+						const GpuSliceMeta& m = h_meta[i];
+						const float* src = tomogram.stack.data + static_cast<size_t>(m.frame) * frame_stride;
+						float* dst = h_rs_stream.data() + static_cast<size_t>(i) * slice_elems;
+						for (int y_out = 0; y_out < s02D; y_out++)
+						{
+							const int y_in = (y_out + half_s02D) % s02D;
+							int sy = y_in + m.origin_y;
+							if (sy < 0) sy = 0;
+							else if (sy >= h0) sy = h0 - 1;
+							const float* src_row = src + static_cast<size_t>(sy) * static_cast<size_t>(w0);
+							float* dst_row = dst + static_cast<size_t>(y_out) * static_cast<size_t>(s02D);
+							for (int x_out = 0; x_out < s02D; x_out++)
+							{
+								const int x_in = (x_out + half_s02D) % s02D;
+								int sx = x_in + m.origin_x;
+								if (sx < 0) sx = 0;
+								else if (sx >= w0) sx = w0 - 1;
+								dst_row[x_out] = src_row[sx];
+							}
+						}
+					}
+					const size_t used_bytes = static_cast<size_t>(n_batch) * slice_elems * sizeof(float);
+					if (!checkCudaOk(cudaMemcpy(d_rs_batch, h_rs_stream.data(), used_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(rs_stream)", verbose))
+					{
+						cleanup();
+						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: H2D rs_stream copy failed");
+					}
+					if (do_circle_crop)
+					{
+						cropCircleInplaceCenteredKernel<<<n_batch, 256>>>(s02D, d_rs_batch);
+						if (!checkCudaOk(cudaGetLastError(), "cropCircleInplaceCenteredKernel", verbose))
+						{
+							cleanup();
+							REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cropCircleInplaceCenteredKernel failed");
+						}
+					}
+				}
+
+				// Step B: Batched 2D R2C FFT
+				if (!checkCufftOk(cufftExecR2C(plan_2d, d_rs_batch, d_fs_raw_batch), "cufftExecR2C", verbose))
+				{
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cufftExecR2C failed during accumulation");
+				}
+
+				// Step C: Fused Fourier crop + norm + phase shift + CTF + dose + xRanges + antisymm + whiten
+				{
+					const dim3 block(16, 16, 1);
+					const dim3 grid((sh + 15) / 16, (s + 15) / 16, n_batch);
+					postFftPrepSliceKernel<<<grid, block>>>(
+							d_fs_raw_batch, s02D, sh0,
+							s, sh, binning, binnedPixelSize,
+							do_ctf, flip_value,
+							d_meta_batch, d_doseWeights, d_xRanges,
+							d_noiseWeights, d_symmetrical, d_phaseShift,
+							d_fs_batch, d_wgh_batch);
+					if (!checkCudaOk(cudaGetLastError(), "postFftPrepSliceKernel", verbose))
+					{
+						cleanup();
+						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: postFftPrepSliceKernel failed");
+					}
+				}
+
+				// Step D: Deterministic Gather-Style FP64 3D Backprojection
+				{
+					const dim3 block(32, 8, 1);
+					const dim3 grid((sh + 31) / 32, (s + 7) / 8, z_len);
+					backprojectGatherFP64Kernel<<<grid, block>>>(
+							d_fs_batch, d_wgh_batch,
+							d_pf_batch, d_bp_batch,
+							n_batch, maxFreq_batch,
+							s, sh, z0, z_len,
+							impl_->d_data[h], impl_->d_ctf[h]);
+					if (!checkCudaOk(cudaGetLastError(), "backprojectGatherFP64Kernel", verbose))
+					{
+						cleanup();
+						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: backprojectGatherFP64Kernel failed");
+					}
+				}
+			} // batches
+
+			if (!full_res)
+			{
+				if (!checkCudaOk(cudaMemcpy(h_slab_data.data(), impl_->d_data[h], slab_voxels * sizeof(cuDoubleComplex), cudaMemcpyDeviceToHost), "cudaMemcpy(slab_data_d2h)", verbose) ||
+				    !checkCudaOk(cudaMemcpy(h_slab_ctf.data(), impl_->d_ctf[h], slab_voxels * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(slab_ctf_d2h)", verbose))
+				{
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: Z-slab D2H copy failed");
+				}
+				const size_t dst_off = static_cast<size_t>(z0) * static_cast<size_t>(s) * static_cast<size_t>(sh);
+				for (size_t i = 0; i < slab_voxels; i++)
+				{
+					hostDataImgFS[h].data[dst_off + i] += h_slab_data[i];
+					hostCtfImgFS[h].data[dst_off + i] += h_slab_ctf[i];
+				}
+			}
+		} // halves
+	} // Z-slabs
+
+	if (!checkCudaOk(cudaDeviceSynchronize(), "cudaDeviceSynchronize(processTomogram)", verbose))
+	{
+		cleanup();
+		REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cudaDeviceSynchronize failed after accumulation");
+	}
+
+	cleanup();
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Rank-0 FP64 GPU Finalise Functions
+// -----------------------------------------------------------------------------
+
+bool gpuSymmetriseFS(
+		BufferedImage<dComplex>& dataImgFS,
+		BufferedImage<double>& ctfImgFS,
+		const std::vector<gravis::d4Matrix>& symmetryMatrices,
+		bool verbose)
+{
+	const int sc = static_cast<int>(symmetryMatrices.size());
+	if (sc <= 0) return true;
+
+	const int wh = dataImgFS.xdim;
+	const int w = 2 * (wh - 1);
+	const int h = dataImgFS.ydim;
+	const int d = dataImgFS.zdim;
+	const size_t voxels = static_cast<size_t>(wh) * static_cast<size_t>(h) * static_cast<size_t>(d);
+
+	const size_t peak_bytes = 2ULL * voxels * sizeof(cuDoubleComplex) + static_cast<size_t>(sc) * sizeof(SymMatDevice);
+	const size_t free_vram = queryFreeVramBytes();
+	if (peak_bytes > static_cast<size_t>(0.75 * static_cast<double>(free_vram)))
+	{
+		if (verbose)
+		{
+			std::cout << " + relion_tomo_reconstruct_particle GPU: symmetrise requires "
+			          << (peak_bytes / (1024ULL * 1024ULL)) << " MiB (> 75% of "
+			          << (free_vram / (1024ULL * 1024ULL)) << " MiB free); using CPU." << std::endl;
+		}
+		return false;
+	}
+
+	std::vector<SymMatDevice> h_mats(sc);
+	for (int i = 0; i < sc; i++)
+	{
+		const gravis::d4Matrix& R = symmetryMatrices[i];
+		h_mats[i].r00 = R(0, 0); h_mats[i].r01 = R(0, 1); h_mats[i].r02 = R(0, 2);
+		h_mats[i].r10 = R(1, 0); h_mats[i].r11 = R(1, 1); h_mats[i].r12 = R(1, 2);
+		h_mats[i].r20 = R(2, 0); h_mats[i].r21 = R(2, 1); h_mats[i].r22 = R(2, 2);
+		h_mats[i].t0 = R(0, 3);  h_mats[i].t1 = R(1, 3);  h_mats[i].t2 = R(2, 3);
+	}
+
+	SymMatDevice* d_mats = nullptr;
+	cuDoubleComplex* d_cin = nullptr;
+	cuDoubleComplex* d_cout = nullptr;
+	double* d_rin = nullptr;
+	double* d_rout = nullptr;
+
+	auto cleanup = [&]() {
+		safeCudaFree(d_rout);
+		safeCudaFree(d_rin);
+		safeCudaFree(d_cout);
+		safeCudaFree(d_cin);
+		safeCudaFree(d_mats);
+	};
+
+	const dim3 block(16, 16, 1);
+	const dim3 grid((wh + 15) / 16, (h + 15) / 16, d);
+
+	if (!checkCudaOk(cudaMalloc(&d_mats, static_cast<size_t>(sc) * sizeof(SymMatDevice)), "cudaMalloc(sym_mats)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(d_mats, h_mats.data(), static_cast<size_t>(sc) * sizeof(SymMatDevice), cudaMemcpyHostToDevice), "cudaMemcpy(sym_mats)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	// Complex data volume first (freed before real CTF volume to minimize peak VRAM)
+	if (!checkCudaOk(cudaMalloc(&d_cin, voxels * sizeof(cuDoubleComplex)), "cudaMalloc(sym_cin)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_cout, voxels * sizeof(cuDoubleComplex)), "cudaMalloc(sym_cout)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(d_cin, dataImgFS.data, voxels * sizeof(cuDoubleComplex), cudaMemcpyHostToDevice), "cudaMemcpy(sym_cin)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	symmetriseFSComplexKernel<<<grid, block>>>(d_cin, d_cout, d_mats, sc, w, wh, h, d);
+	if (!checkCudaOk(cudaGetLastError(), "symmetriseFSComplexKernel", verbose) ||
+	    !checkCudaOk(cudaDeviceSynchronize(), "cudaDeviceSynchronize(sym_complex)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	BufferedImage<dComplex> outData(wh, h, d);
+	if (!checkCudaOk(cudaMemcpy(outData.data, d_cout, voxels * sizeof(cuDoubleComplex), cudaMemcpyDeviceToHost), "cudaMemcpy(sym_cout)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+	safeCudaFree(d_cout);
+	safeCudaFree(d_cin);
+
+	// Real CTF weight volume second
+	if (!checkCudaOk(cudaMalloc(&d_rin, voxels * sizeof(double)), "cudaMalloc(sym_rin)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_rout, voxels * sizeof(double)), "cudaMalloc(sym_rout)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(d_rin, ctfImgFS.data, voxels * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy(sym_rin)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	symmetriseFSRealKernel<<<grid, block>>>(d_rin, d_rout, d_mats, sc, wh, h, d);
+	if (!checkCudaOk(cudaGetLastError(), "symmetriseFSRealKernel", verbose) ||
+	    !checkCudaOk(cudaDeviceSynchronize(), "cudaDeviceSynchronize(sym_real)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	BufferedImage<double> outCtf(wh, h, d);
+	if (!checkCudaOk(cudaMemcpy(outCtf.data, d_rout, voxels * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(sym_rout)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	cleanup();
+	dataImgFS = outData;
+	ctfImgFS = outCtf;
+	return true;
+}
+
+bool gpuReconstruct3D(
+		BufferedImage<double>& dataImgRS,
+		BufferedImage<double>& dataImgDivRS,
+		const BufferedImage<double>& ctfImgFS,
+		const BufferedImage<dComplex>& dataImgFS,
+		double SNR,
+		bool verbose)
+{
+	const int wh = dataImgFS.xdim;
+	const int w = 2 * (wh - 1);
+	const int h = dataImgFS.ydim;
+	const int d = dataImgFS.zdim;
+
+	if (w <= 0 || h <= 0 || d <= 0) return false;
+	if (dataImgRS.xdim != w || dataImgRS.ydim != h || dataImgRS.zdim != d ||
+	    dataImgDivRS.xdim != w || dataImgDivRS.ydim != h || dataImgDivRS.zdim != d)
+	{
+		return false;
+	}
+
+	const size_t fs_elems = static_cast<size_t>(wh) * static_cast<size_t>(h) * static_cast<size_t>(d);
+	const size_t rs_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(d);
+	const double inv_sqrtN = 1.0 / std::sqrt(static_cast<double>(rs_elems));
+
+	cufftHandle plan_z2d = 0;
+	cufftHandle plan_d2z = 0;
+	bool has_z2d = false;
+	bool has_d2z = false;
+
+	cuDoubleComplex* d_fs = nullptr;
+	double* d_ctf = nullptr;
+	double* d_rs = nullptr;
+	void* d_work = nullptr;
+	double* d_slice_avg = nullptr;
+	double* d_slice_wgh = nullptr;
+	double* d_rad_avg = nullptr;
+
+	auto cleanup = [&]() {
+		safeCudaFree(d_rad_avg);
+		safeCudaFree(d_slice_wgh);
+		safeCudaFree(d_slice_avg);
+		safeCudaFree(d_work);
+		safeCudaFree(d_rs);
+		safeCudaFree(d_ctf);
+		safeCudaFree(d_fs);
+		if (has_d2z) { cufftDestroy(plan_d2z); has_d2z = false; }
+		if (has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
+	};
+
+	// Create manual-workarea 3D FP64 plans so both share one workspace and exact VRAM is known upfront
+	size_t ws_z2d = 0, ws_d2z = 0;
+	if (!checkCufftOk(cufftCreate(&plan_z2d), "cufftCreate(Z2D)", verbose)) { cleanup(); return false; }
+	has_z2d = true;
+	if (!checkCufftOk(cufftSetAutoAllocation(plan_z2d, 0), "cufftSetAutoAllocation(Z2D)", verbose) ||
+	    !checkCufftOk(cufftMakePlan3d(plan_z2d, d, h, w, CUFFT_Z2D, &ws_z2d), "cufftMakePlan3d(Z2D)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	if (!checkCufftOk(cufftCreate(&plan_d2z), "cufftCreate(D2Z)", verbose)) { cleanup(); return false; }
+	has_d2z = true;
+	if (!checkCufftOk(cufftSetAutoAllocation(plan_d2z, 0), "cufftSetAutoAllocation(D2Z)", verbose) ||
+	    !checkCufftOk(cufftMakePlan3d(plan_d2z, d, h, w, CUFFT_D2Z, &ws_d2z), "cufftMakePlan3d(D2Z)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	const size_t ws_max = std::max(ws_z2d, ws_d2z);
+	const size_t rad_bytes = (SNR <= 0.0)
+			? (2ULL * static_cast<size_t>(d) * static_cast<size_t>(wh) * sizeof(double) + static_cast<size_t>(wh) * sizeof(double))
+			: 0ULL;
+	const size_t total_bytes =
+			fs_elems * sizeof(cuDoubleComplex)
+		  + fs_elems * sizeof(double)
+		  + rs_elems * sizeof(double)
+		  + ws_max
+		  + rad_bytes;
+
+	const size_t free_vram = queryFreeVramBytes();
+	if (total_bytes > static_cast<size_t>(0.75 * static_cast<double>(free_vram)))
+	{
+		if (verbose)
+		{
+			std::cout << " + relion_tomo_reconstruct_particle GPU: 3D FP64 finalise requires "
+			          << (total_bytes / (1024ULL * 1024ULL)) << " MiB (> 75% of "
+			          << (free_vram / (1024ULL * 1024ULL)) << " MiB free); using CPU FFTW." << std::endl;
+		}
+		cleanup();
+		return false;
+	}
+
+	if (!checkCudaOk(cudaMalloc(&d_fs, fs_elems * sizeof(cuDoubleComplex)), "cudaMalloc(finalise_fs)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_ctf, fs_elems * sizeof(double)), "cudaMalloc(finalise_ctf)", verbose) ||
+	    !checkCudaOk(cudaMalloc(&d_rs, rs_elems * sizeof(double)), "cudaMalloc(finalise_rs)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	if (ws_max > 0)
+	{
+		if (!checkCudaOk(cudaMalloc(&d_work, ws_max), "cudaMalloc(finalise_cufft_work)", verbose) ||
+		    !checkCufftOk(cufftSetWorkArea(plan_z2d, d_work), "cufftSetWorkArea(Z2D)", verbose) ||
+		    !checkCufftOk(cufftSetWorkArea(plan_d2z, d_work), "cufftSetWorkArea(D2Z)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+	}
+
+	if (!checkCudaOk(cudaMemcpy(d_fs, dataImgFS.data, fs_elems * sizeof(cuDoubleComplex), cudaMemcpyHostToDevice), "cudaMemcpy(finalise_fs)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(d_ctf, ctfImgFS.data, fs_elems * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy(finalise_ctf)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	// Step 1: griddingCorrect3D_sinc2 (center shift -> Z2D -> inv_sqrtN / sinc^2)
+	{
+		const dim3 block(16, 16, 1);
+		const dim3 grid_fs((wh + 15) / 16, (h + 15) / 16, d);
+		centerShift3DFsKernel<<<grid_fs, block>>>(d_fs, wh, h, d);
+		if (!checkCudaOk(cudaGetLastError(), "centerShift3DFsKernel", verbose)) { cleanup(); return false; }
+
+		if (!checkCufftOk(cufftExecZ2D(plan_z2d, d_fs, d_rs), "cufftExecZ2D(gridding)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+
+		const dim3 grid_rs((w + 15) / 16, (h + 15) / 16, d);
+		griddingSinc2Kernel<<<grid_rs, block>>>(d_rs, w, h, d, inv_sqrtN);
+		if (!checkCudaOk(cudaGetLastError(), "griddingSinc2Kernel", verbose)) { cleanup(); return false; }
+
+		if (!checkCudaOk(cudaMemcpy(dataImgRS.data, d_rs, rs_elems * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(dataImgRS)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+	}
+
+	// Step 2: ctfCorrect3D_Wiener (SNR > 0) or ctfCorrect3D_heuristic (SNR <= 0)
+	if (!checkCufftOk(cufftExecD2Z(plan_d2z, d_rs, d_fs), "cufftExecD2Z(ctf_corr)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	if (SNR > 0.0)
+	{
+		const int threads = 256;
+		const int blocks = static_cast<int>((fs_elems + threads - 1) / threads);
+		ctfWiener3DKernel<<<blocks, threads>>>(d_fs, d_ctf, fs_elems, 1.0 / SNR, inv_sqrtN);
+		if (!checkCudaOk(cudaGetLastError(), "ctfWiener3DKernel", verbose)) { cleanup(); return false; }
+	}
+	else
+	{
+		const size_t slice_rad_bytes = static_cast<size_t>(d) * static_cast<size_t>(wh) * sizeof(double);
+		if (!checkCudaOk(cudaMalloc(&d_slice_avg, slice_rad_bytes), "cudaMalloc(slice_avg)", verbose) ||
+		    !checkCudaOk(cudaMalloc(&d_slice_wgh, slice_rad_bytes), "cudaMalloc(slice_wgh)", verbose) ||
+		    !checkCudaOk(cudaMalloc(&d_rad_avg, static_cast<size_t>(wh) * sizeof(double)), "cudaMalloc(rad_avg)", verbose) ||
+		    !checkCudaOk(cudaMemset(d_slice_avg, 0, slice_rad_bytes), "cudaMemset(slice_avg)", verbose) ||
+		    !checkCudaOk(cudaMemset(d_slice_wgh, 0, slice_rad_bytes), "cudaMemset(slice_wgh)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+
+		radialAvg3DSliceKernel<<<d, 256>>>(d_ctf, wh, h, d, d_slice_avg, d_slice_wgh);
+		if (!checkCudaOk(cudaGetLastError(), "radialAvg3DSliceKernel", verbose)) { cleanup(); return false; }
+
+		radialAvg3DFinaliseKernel<<<(wh + 255) / 256, 256>>>(d_slice_avg, d_slice_wgh, wh, d, d_rad_avg);
+		if (!checkCudaOk(cudaGetLastError(), "radialAvg3DFinaliseKernel", verbose)) { cleanup(); return false; }
+
+		const dim3 block(16, 16, 1);
+		const dim3 grid_fs((wh + 15) / 16, (h + 15) / 16, d);
+		ctfHeuristic3DKernel<<<grid_fs, block>>>(d_fs, d_ctf, d_rad_avg, wh, h, d, 0.001, inv_sqrtN);
+		if (!checkCudaOk(cudaGetLastError(), "ctfHeuristic3DKernel", verbose)) { cleanup(); return false; }
+	}
+
+	if (!checkCufftOk(cufftExecZ2D(plan_z2d, d_fs, d_rs), "cufftExecZ2D(ctf_corr)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	{
+		const int threads = 256;
+		const int blocks = static_cast<int>((rs_elems + threads - 1) / threads);
+		scaleReal3DKernel<<<blocks, threads>>>(d_rs, rs_elems, inv_sqrtN);
+		if (!checkCudaOk(cudaGetLastError(), "scaleReal3DKernel", verbose)) { cleanup(); return false; }
+	}
+
+	if (!checkCudaOk(cudaDeviceSynchronize(), "cudaDeviceSynchronize(finalise_recon)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(dataImgDivRS.data, d_rs, rs_elems * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(dataImgDivRS)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	cleanup();
+	return true;
+}
+
+bool gpuTaper3D(
+		BufferedImage<double>& img,
+		double dist,
+		bool do_subtract_mean,
+		bool verbose)
+{
+	const int s = img.xdim;
+	if (s <= 0 || img.ydim != s || img.zdim != s) return false;
+
+	const size_t elems = static_cast<size_t>(s) * static_cast<size_t>(s) * static_cast<size_t>(s);
+	const size_t needed = elems * sizeof(double) + 2ULL * static_cast<size_t>(s) * sizeof(double);
+	const size_t free_vram = queryFreeVramBytes();
+	if (needed > static_cast<size_t>(0.75 * static_cast<double>(free_vram)))
+	{
+		return false;
+	}
+
+	double* d_img = nullptr;
+	double* d_slice_avg = nullptr;
+	double* d_slice_wgh = nullptr;
+
+	auto cleanup = [&]() {
+		safeCudaFree(d_slice_wgh);
+		safeCudaFree(d_slice_avg);
+		safeCudaFree(d_img);
+	};
+
+	if (!checkCudaOk(cudaMalloc(&d_img, elems * sizeof(double)), "cudaMalloc(taper_img)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(d_img, img.data, elems * sizeof(double), cudaMemcpyHostToDevice), "cudaMemcpy(taper_img)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	double innerAvg = 0.0;
+	if (do_subtract_mean)
+	{
+		if (!checkCudaOk(cudaMalloc(&d_slice_avg, static_cast<size_t>(s) * sizeof(double)), "cudaMalloc(taper_avg)", verbose) ||
+		    !checkCudaOk(cudaMalloc(&d_slice_wgh, static_cast<size_t>(s) * sizeof(double)), "cudaMalloc(taper_wgh)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+		taperMeanSliceKernel<<<s, 256>>>(d_img, s, dist, d_slice_avg, d_slice_wgh);
+		if (!checkCudaOk(cudaGetLastError(), "taperMeanSliceKernel", verbose))
+		{
+			cleanup();
+			return false;
+		}
+		std::vector<double> h_avg(s), h_wgh(s);
+		if (!checkCudaOk(cudaMemcpy(h_avg.data(), d_slice_avg, static_cast<size_t>(s) * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(taper_avg)", verbose) ||
+		    !checkCudaOk(cudaMemcpy(h_wgh.data(), d_slice_wgh, static_cast<size_t>(s) * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(taper_wgh)", verbose))
+		{
+			cleanup();
+			return false;
+		}
+		double totalAvg = 0.0, totalWgh = 0.0;
+		for (int z = 0; z < s; z++)
+		{
+			totalAvg += h_avg[z];
+			totalWgh += h_wgh[z];
+		}
+		if (totalWgh > 0.0) innerAvg = totalAvg / totalWgh;
+	}
+
+	const dim3 block(16, 16, 1);
+	const dim3 grid((s + 15) / 16, (s + 15) / 16, s);
+	taperApplyKernel<<<grid, block>>>(d_img, s, dist, innerAvg);
+	if (!checkCudaOk(cudaGetLastError(), "taperApplyKernel", verbose) ||
+	    !checkCudaOk(cudaDeviceSynchronize(), "cudaDeviceSynchronize(taper)", verbose) ||
+	    !checkCudaOk(cudaMemcpy(img.data, d_img, elems * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(taper_d2h)", verbose))
+	{
+		cleanup();
+		return false;
+	}
+
+	cleanup();
+	return true;
+}
+
+} // namespace relion_tomo
+
+#endif // _CUDA_ENABLED
