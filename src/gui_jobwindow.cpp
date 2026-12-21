@@ -495,7 +495,7 @@ void JobWindow::initialise(int my_job_type, bool _is_tomo)
 		myjob.initialise(my_job_type);
 		initialiseTomoImportWindow();
 	}
-    else if (my_job_type == PROC_TOMO_SELECT_TILTSERIES)
+    else if (my_job_type == PROC_TOMO_SELECT_TILTSERIES || my_job_type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
     {
         myjob.initialise(my_job_type);
         initialiseTomoSelectTiltSeriesWindow();
@@ -2178,7 +2178,7 @@ void JobWindow::initialiseMultiBodyWindow()
 
 void JobWindow::initialiseMaskcreateWindow()
 {
-	setupTabs(3);
+	setupTabs(4);
 	tab1->begin();
 	tab1->label("I/O");
 	resetHeight();
@@ -2218,6 +2218,20 @@ void JobWindow::initialiseMaskcreateWindow()
 	guientries["do_helix"].cb_menu_i(); // to make default effective
 
 	tab3->end();
+
+	tab4->begin();
+	tab4->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_mask_gpu = makeSubGroup();
+	grp_mask_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_mask_gpu);
+	grp_mask_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_mask_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab4->end();
 }
 
 
@@ -3066,7 +3080,7 @@ void JobWindow::initialiseTomoAlignTiltseriesWindow()
 
 void JobWindow::initialiseTomoReconstructTomogramsWindow()
 {
-    setupTabs(2);
+    setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -3122,6 +3136,20 @@ void JobWindow::initialiseTomoReconstructTomogramsWindow()
     guientries["do_fourier"].cb_menu_i();
 
     tab2->end();
+
+    tab3->begin();
+    tab3->label("Neon");
+    resetHeight();
+
+    Fl_Group *grp_tomo_rec_gpu = makeSubGroup();
+    grp_tomo_rec_gpu->end();
+    place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_tomo_rec_gpu);
+    grp_tomo_rec_gpu->begin();
+    place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+    grp_tomo_rec_gpu->end();
+    guientries["use_gpu"].cb_menu_i();
+
+    tab3->end();
 
 }
 
@@ -3218,7 +3246,7 @@ void JobWindow::initialiseTomoPickTomogramsWindow()
 
 void JobWindow::initialiseTomoSubtomoWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -3247,11 +3275,25 @@ void JobWindow::initialiseTomoSubtomoWindow()
     place("do_float16", TOGGLE_DEACTIVATE);
 
 	tab2->end();
+
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_tomo_sub_gpu = makeSubGroup();
+	grp_tomo_sub_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_tomo_sub_gpu);
+	grp_tomo_sub_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_tomo_sub_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab3->end();
 }
 
 void JobWindow::initialiseTomoCtfRefineWindow()
 {
-	setupTabs(2);
+	setupTabs(3);
 
     tab1->begin();
     tab1->label("I/O");
@@ -3310,6 +3352,20 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 	tab2->end();
 
+	tab3->begin();
+	tab3->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_tomo_ctf_gpu = makeSubGroup();
+	grp_tomo_ctf_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_tomo_ctf_gpu);
+	grp_tomo_ctf_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_tomo_ctf_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab3->end();
+
     /*
     tab3->begin();
 	tab3->label("Aberrations");
@@ -3345,7 +3401,7 @@ void JobWindow::initialiseTomoCtfRefineWindow()
 
 void JobWindow::initialiseTomoAlignWindow()
 {
-	setupTabs(3);
+	setupTabs(4);
 
     tab1->begin();
     tab1->label("I/O");
@@ -3398,11 +3454,25 @@ void JobWindow::initialiseTomoAlignWindow()
 	guientries["do_motion"].cb_menu_i();
 
 	tab3->end();
+
+	tab4->begin();
+	tab4->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_tomo_align_gpu = makeSubGroup();
+	grp_tomo_align_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_tomo_align_gpu);
+	grp_tomo_align_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_tomo_align_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab4->end();
 }
 
 void JobWindow::initialiseTomoReconParWindow()
 {
-	setupTabs(3);
+	setupTabs(4);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -3453,6 +3523,19 @@ void JobWindow::initialiseTomoReconParWindow()
 
     tab3->end();
 
+	tab4->begin();
+	tab4->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_tomo_recpart_gpu = makeSubGroup();
+	grp_tomo_recpart_gpu->end();
+	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_tomo_recpart_gpu);
+	grp_tomo_recpart_gpu->begin();
+	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_tomo_recpart_gpu->end();
+	guientries["use_gpu"].cb_menu_i();
+
+	tab4->end();
 
 }
 

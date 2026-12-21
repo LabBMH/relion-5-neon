@@ -1,5 +1,6 @@
 add_executable(tests
 		tests.cpp
+		tomo_engine.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)

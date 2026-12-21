@@ -45,7 +45,7 @@ echo " Install: ${SCRIPT_DIR}"
 echo "================================================================"
 
 # 1. PATH default check (interactive shell)
-echo "[1/6] Interactive shell PATH check"
+echo "[1/8] Interactive shell PATH check"
 TERM_RELION="$(bash -lic 'command -v relion 2>/dev/null || true' 2>/dev/null | tail -n 1)"
 if [[ "${TERM_RELION}" == "${NEON_BIN}/relion" ]] || [[ "$(readlink -f "${TERM_RELION}" 2>/dev/null || true)" == "$(readlink -f "${NEON_BIN}/relion")" ]]; then
     ok "Default terminal 'relion' -> ${TERM_RELION}"
@@ -54,7 +54,7 @@ else
 fi
 
 # 2. Binary versions & shared library check (0 GPU, 0 load)
-echo "[2/6] Binary versions & shared library resolution"
+echo "[2/8] Binary versions & shared library resolution"
 VER="$(DISPLAY="" "${NEON_BIN}/relion" --version 2>&1 | grep -m1 'RELION version' || true)"
 if [[ -n "${VER}" ]]; then
     ok "GUI binary: ${VER}"
@@ -76,7 +76,7 @@ else
 fi
 
 # 3. Native GPU architecture cubin check
-echo "[3/6] Compiled CUDA architectures vs installed GPUs"
+echo "[3/8] Compiled CUDA architectures vs installed GPUs"
 CUOBJ="$(command -v cuobjdump || ls /usr/local/cuda*/bin/cuobjdump 2>/dev/null | head -n 1 || true)"
 if [[ -n "${CUOBJ}" ]]; then
     BUILT_ARCHS="$("${CUOBJ}" --list-elf "${NEON_BIN}/relion_refine" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
@@ -91,7 +91,7 @@ else
 fi
 
 # 4. Tiny OpenMPI launch check (0 GPU, <0.2s)
-echo "[4/6] OpenMPI launch sanity check"
+echo "[4/8] OpenMPI launch sanity check"
 MPI_OUT="$(mpirun -np 2 "${NEON_BIN}/relion_refine_mpi" --version 2>&1 | grep -c 'RELION version' || true)"
 if [[ "${MPI_OUT}" -ge 2 ]]; then
     ok "mpirun -np 2 relion_refine_mpi --version returned ${MPI_OUT} ranks cleanly"
@@ -100,7 +100,7 @@ else
 fi
 
 # 5. Blush daemon Python + PyTorch + weights check (0 GPU VRAM allocated)
-echo "[5/6] Blush persistent daemon & PyTorch environment"
+echo "[5/8] Blush persistent daemon & PyTorch environment"
 PY_EXE="$(grep -m1 '^python_executable=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
 BLUSH_DIR="$(grep -m1 '^blush_source_dir=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
 TORCH_HOME_CFG="$(grep -m1 '^torch_home=' "${NEON_BIN}/relion_python_blush" | cut -d'"' -f2)"
@@ -128,7 +128,7 @@ else
 fi
 
 # 6. Featherweight end-to-end 3D GPU refinement smoke test (1 CPU thread, ~200 MiB VRAM, ~1-2s)
-echo "[6/6] Featherweight 3D GPU refinement smoke test (8x 32px synthetic particles, --j 1)"
+echo "[6/8] Featherweight 3D GPU refinement smoke test (8x 32px synthetic particles, --j 1)"
 if [[ "${NO_GPU}" -eq 1 ]]; then
     warn "Skipped GPU test (--no-gpu requested)"
 else
@@ -265,6 +265,7 @@ PYGEN
         fi
 
         # 7. Featherweight standalone relion_reconstruct --gpu check (~0.2s, ~150 MiB VRAM)
+        echo "[7/8] Featherweight standalone relion_reconstruct --gpu check"
         T0_R=$(LC_ALL=C date +%s.%N)
         set +e
         CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_reconstruct" \
@@ -282,6 +283,53 @@ PYGEN
             fail "GPU ${BEST_GPU} relion_reconstruct --gpu failed (rc=${RC_R}, ${ELAPSED_R}s). Tail:"
             tail -n 15 "${TMPDIR}/recon.out" || true
         fi
+    fi
+fi
+
+# 8. STA / Cryo-ET GPU CLI smoke check (0 GPU VRAM, works with --no-gpu)
+echo "[8/8] STA / Cryo-ET GPU CLI smoke check"
+STA_BINS=(
+    relion_tomo_reconstruct_tomogram
+    relion_tomo_subtomo
+    relion_tomo_reconstruct_particle
+    relion_tomo_refine_ctf
+    relion_tomo_align
+)
+STA_MISSING_BINS=""
+STA_MISSING_LIBS=""
+STA_MISSING_GPU_FLAG=""
+STA_OFF_PATH=0
+for bin in "${STA_BINS[@]}"; do
+    BIN_PATH="${NEON_BIN}/${bin}"
+    if [[ ! -x "${BIN_PATH}" ]]; then
+        STA_MISSING_BINS="${STA_MISSING_BINS} ${bin}"
+        continue
+    fi
+    if ! command -v "${bin}" >/dev/null 2>&1; then
+        STA_OFF_PATH=$((STA_OFF_PATH + 1))
+    fi
+    miss="$(ldd "${BIN_PATH}" 2>&1 | grep 'not found' || true)"
+    if [[ -n "${miss}" ]]; then
+        STA_MISSING_LIBS="${STA_MISSING_LIBS}${bin}: ${miss}\n"
+    fi
+    help_out="$("${BIN_PATH}" --help 2>&1 || true)"
+    if ! grep -qE '(^|[[:space:]])--gpu([[:space:]]|$)' <<< "${help_out}"; then
+        STA_MISSING_GPU_FLAG="${STA_MISSING_GPU_FLAG} ${bin}"
+    fi
+done
+
+if [[ -n "${STA_MISSING_BINS}" ]]; then
+    fail "Missing STA GPU binaries in ${NEON_BIN}:${STA_MISSING_BINS}"
+elif [[ -n "${STA_MISSING_LIBS}" ]]; then
+    fail "Missing shared libraries in STA GPU binaries:\n${STA_MISSING_LIBS}"
+elif [[ -n "${STA_MISSING_GPU_FLAG}" ]]; then
+    fail "STA binaries missing --gpu in --help:${STA_MISSING_GPU_FLAG}"
+else
+    ok "All 5 STA GPU binaries exist, link cleanly, and advertise --gpu in --help"
+    if [[ "${STA_OFF_PATH}" -gt 0 ]]; then
+        warn "${STA_OFF_PATH}/5 STA binaries not on current shell PATH (found in ${NEON_BIN})"
+    else
+        ok "All 5 STA GPU binaries resolved on PATH"
     fi
 fi
 

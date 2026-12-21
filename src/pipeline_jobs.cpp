@@ -508,6 +508,7 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 		    type != PROC_TOMO_PICK_TOMOGRAM &&
 		    type != PROC_TOMO_RECONSTRUCT &&
 		    type != PROC_TOMO_SELECT_TILTSERIES &&
+		    type != PROC_TOMO_EXCLUDE_TILT_IMAGES &&
 		    type != PROC_EXTERNAL)
 			return false;
 
@@ -517,6 +518,15 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 	{
 		return false;
 	}
+}
+
+static std::string neonTrimWhitespace(const std::string &s)
+{
+	const size_t first = s.find_first_not_of(" \t\r\n");
+	if (first == std::string::npos)
+		return std::string("");
+	const size_t last = s.find_last_not_of(" \t\r\n");
+	return s.substr(first, last - first + 1);
 }
 
 static bool isNeonOnlyJobOption(int job_type, const std::string &key)
@@ -536,7 +546,13 @@ static bool isNeonOnlyJobOption(int job_type, const std::string &key)
 	     job_type == PROC_POST || job_type == PROC_RESMAP) &&
 	    (key == "nr_threads" || key == "use_gpu" || key == "gpu_ids"))
 		return true;
-	if ((job_type == PROC_MOTIONREFINE || job_type == PROC_CTFREFINE) &&
+	if ((job_type == PROC_MOTIONREFINE || job_type == PROC_CTFREFINE ||
+	     job_type == PROC_MASKCREATE ||
+	     job_type == PROC_TOMO_RECONSTRUCT_TOMOGRAM ||
+	     job_type == PROC_TOMO_SUBTOMO ||
+	     job_type == PROC_TOMO_RECONSTRUCT ||
+	     job_type == PROC_TOMO_CTFREFINE ||
+	     job_type == PROC_TOMO_ALIGN) &&
 	    (key == "use_gpu" || key == "gpu_ids"))
 		return true;
 	return false;
@@ -1107,10 +1123,12 @@ void RelionJob::initialise(int _job_type)
 		has_mpi = has_thread = false;
 		initialiseTomoImportJob();
 	}
-	else if (type == PROC_TOMO_SELECT_TILTSERIES)
+	else if (type == PROC_TOMO_SELECT_TILTSERIES || type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
 	{
 		has_mpi = has_thread = false;
         initialiseTomoSelectTiltSeriesJob();
+		if (type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
+			hidden_name = ".gui_tomo_exclude_tilt_images";
 	}
 	else if (type == PROC_TOMO_ALIGN_TILTSERIES)
 	{
@@ -1396,7 +1414,7 @@ bool RelionJob::getCommands(std::string &outputname, std::vector<std::string> &c
 	{
 		result = getCommandsTomoAlignTiltSeriesJob(outputname, commands, final_command, do_makedir, job_counter, error_message);
 	}
-	else if (type == PROC_TOMO_SELECT_TILTSERIES)
+	else if (type == PROC_TOMO_SELECT_TILTSERIES || type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
 	{
 		result = getCommandsTomoSelectTiltSeriesJob(outputname, commands, final_command, do_makedir, job_counter,
                                                     error_message);
@@ -1669,7 +1687,7 @@ void RelionJob::initialiseMotioncorrJob()
 	joboptions["do_float16"] = JobOption("Write output in float16?", true ,"If set to Yes, RelionCor2 will write output images in float16 MRC format. This will save a factor of two in disk space compared to the default of writing in float32. Note that RELION and CCPEM will read float16 images, but other programs may not (yet) do so. For example, Gctf will not work with float16 images. Also note that this option does not work with UCSF MotionCor2. For CTF estimation, use CTFFIND-4.1 with pre-calculated power spectra (activate the 'Save sum of power spectra' option).");
 	if (is_tomo)
 	{
-	joboptions["do_even_odd_split"] = JobOption("Save images for denoising?", false ,"If set to Yes, MotionCor2 will write output images summed from both the even frames of the input movie and the odd frames of the input movie. This generates two versions of the same movie which essential if you wish to carry out denoising later. If you are unsure whether you will need denoising later, it is best to select Yes, but be aware this option increases the processing time for MotionCor. At the moment, this is only available in Shawn Zheng's MotionCor2 (>=v1.3.0)  and therefore do_float_16 must equal false too.");
+	joboptions["do_even_odd_split"] = JobOption("Save images for denoising?", false ,"If set to Yes, write output images summed separately from the even frames and odd frames of the input movie. This generates two half-sum versions of each movie, which is required for CryoCARE denoising later. If you are unsure whether you will need denoising later, it is best to select Yes, though this increases processing time and disk usage. Supported by RELION's own CPU and Neon GPU implementations (including with float16 output) as well as UCSF MotionCor2 (>=v1.3.0, which requires float16 to be disabled).");
 	}
 
 	// Motioncor2
@@ -5637,6 +5655,10 @@ If you don't know what value to use, display one of the unfiltered half-maps in 
 	joboptions["do_helix"] = JobOption("Mask a 3D helix?", false, "Generate a mask for 3D helix which spans across Z axis of the box.");
 	joboptions["helical_z_percentage"] = JobOption("Central Z length (%):", 30., 5., 80., 1., "Reconstructed helix suffers from inaccuracies of orientation searches. \
 The central part of the box contains more reliable information compared to the top and bottom parts along Z axis. Set this value (%) to the central part length along Z axis divided by the box size. Values around 30% are commonly used but you may want to try different lengths.");
+
+	// RELION-5 Neon: strictly opt-in exact-FP64 GPU acceleration for relion_mask_create
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT low-pass + 3D morphology/distance transform) for relion_mask_create. Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0'). Leave empty for automatic GPU assignment.");
 }
 
 bool RelionJob::getCommandsMaskcreateJob(std::string &outputname, std::vector<std::string> &commands,
@@ -5686,6 +5708,12 @@ bool RelionJob::getCommandsMaskcreateJob(std::string &outputname, std::vector<st
 
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
+
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+		command += " --gpu \"" + gpu_ids + "\"";
+	}
 
 	// Other arguments
 	command += " " + joboptions["other_args"].getString();
@@ -7413,7 +7441,6 @@ bool RelionJob::getCommandsTomoImportJob(std::string &outputname, std::vector<st
         command += " --voltage " + joboptions["kV"].getString();
         command += " --spherical-aberration " + joboptions["Cs"].getString();
         command += " --amplitude-contrast " + joboptions["Q0"].getString();
-        command += " --tilt-image-movie-pattern \"" + joboptions["movie_files"].getString() + "\"";
         command += " --optics-group-name \"" + joboptions["optics_group_name"].getString() + "\"";
 
         if (joboptions["dose_is_per_movie_frame"].getBoolean())
@@ -7576,7 +7603,9 @@ bool RelionJob::getCommandsTomoAlignTiltSeriesJob(std::string &outputname, std::
 
 
         command += " --other_wrapper_args \" " + joboptions["other_aretomo_args"].getString() + " \"";
-        command += " --gpu " + joboptions["gpu_ids"].getString() + ' ';
+        const std::string aretomo_gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+        if (!aretomo_gpu_ids.empty())
+            command += " --gpu \"" + aretomo_gpu_ids + "\"";
 
 	}
 
@@ -7627,6 +7656,9 @@ void RelionJob::initialiseTomoReconstructTomogramsJob()
     joboptions["centre_proj"] = JobOption("Central Z-slice (in binned pix): ", 0., -50, 50, 10, "This defines the central Z-slice of all Z-slices that will be summed to generate the 2D projection (in pixels in the tomogram). Zero means the middle (centre) of the tomogram.");
     joboptions["thickness_proj"] = JobOption("Number of Z-slices (in binned pix): ", 10., 1, 30, 1, "This defines how many Z-slices will be summed to generate the 2D projection (in pixels in the tomogram). Half of the slices will be above and half will be below the central slice defined above.");
 
+	// RELION-5 Neon: strictly opt-in GPU acceleration for relion_tomo_reconstruct_tomogram
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in GPU acceleration for relion_tomo_reconstruct_tomogram (real-space WBP and Fourier-inversion tomogram reconstruction). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 
 }
 
@@ -7712,6 +7744,12 @@ bool RelionJob::getCommandsTomoReconstructTomogramsJob(std::string &outputname, 
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+		command += " --gpu \"" + gpu_ids + "\"";
+	}
+
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
 	commands.push_back(command);
@@ -7740,7 +7778,7 @@ void RelionJob::initialiseTomoDenoiseTomogramsJob()
 	joboptions["ntiles_y"] = JobOption("Number of tiles - Y:", std::string("2"), "Number of tiles to use in denoised tomogram generation (X, Y, and Z dimension)");
 	joboptions["ntiles_z"] = JobOption("Number of tiles - Z:", std::string("2"), "Number of tiles to use in denoised tomogram generation (X, Y, and Z dimension). Default is 2,2,2. Increase if you get a Out of Memory (OOM) error in prediction. For us, 8,8,8 works well on a Nvidia GeForce RTX 2080.");
 
-	joboptions["gpu_ids"] = JobOption("Which GPU to use:", std::string(""), "State which GPU (e.g. 0) to use in CryoCARE. Only a single GPU can be used. This must be provided.");
+	joboptions["gpu_ids"] = JobOption("Which GPU to use:", std::string(""), "State which GPU (e.g. 0) to use in CryoCARE. Training uses a single GPU; prediction can optionally shard multiple tomograms across multiple GPUs separated by ':' or ',' (e.g. 0:1). This must be provided.");
 }
 
 bool RelionJob::getCommandsTomoDenoiseTomogramsJob(std::string &outputname, std::vector<std::string> &commands,
@@ -7760,10 +7798,6 @@ bool RelionJob::getCommandsTomoDenoiseTomogramsJob(std::string &outputname, std:
 		return false;
 	}
 
-	if (joboptions["do_cryocare_train"].getBoolean() && joboptions["do_cryocare_predict"].getBoolean())
-	{
-		error_message = "ERROR: you should (only) enable ONE of the methods: cryoCARE:train (--do_cryocare_train), cryoCARE:predict (--do_cryocare_predict)";
-	}
 	if (joboptions["do_cryocare_train"].getBoolean() &&  joboptions["tomograms_for_training"].getString().length() == 0)
 	{
 		error_message = "ERROR: cryoCARE training is enabled but the tomograms to train (--tomograms_for_training) on have not been specified.";
@@ -7803,16 +7837,47 @@ bool RelionJob::getCommandsTomoDenoiseTomogramsJob(std::string &outputname, std:
 	Node node2(outputname+"tomograms.star", LABEL_DENOISE_TOMOGRAMS);
 	outputNodes.push_back(node2);  
 
-	if (joboptions["gpu_ids"].getString().length() > 0)
+	const std::string gpu_str = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+	if (!gpu_str.empty())
 	{
-		std::string s = joboptions["gpu_ids"].getString();
-		if (s.find(':') != std::string::npos || s.find(',') != std::string::npos) 
+		if (joboptions["do_cryocare_train"].getBoolean())
 		{
-			error_message = "ERROR: cryoCARE cannot currently use MPI or multiple GPUs in parallel. Only select one GPU.";
-			return false;
+			if (gpu_str.find_first_of(":, \t") != std::string::npos)
+			{
+				error_message = "ERROR: cryoCARE:train cannot currently use MPI or multiple GPUs in parallel. Only select one GPU.";
+				return false;
+			}
+			command += " --gpu " + gpu_str + " ";
 		}
 		else
-			command += " --gpu " + joboptions["gpu_ids"].getString() + ' ';
+		{
+			// cryoCARE:predict supports multiple GPUs separated by ':' or ',' (emitted as repeated --gpu <id>)
+			size_t pos = 0;
+			int n_gpus = 0;
+			while (pos < gpu_str.size())
+			{
+				while (pos < gpu_str.size() && (gpu_str[pos] == ':' || gpu_str[pos] == ',' || gpu_str[pos] == ' ' || gpu_str[pos] == '\t'))
+					pos++;
+				if (pos >= gpu_str.size())
+					break;
+				size_t end = gpu_str.find_first_of(":, \t", pos);
+				if (end == std::string::npos)
+					end = gpu_str.size();
+				std::string tok = gpu_str.substr(pos, end - pos);
+				if (!tok.empty())
+				{
+					command += " --gpu " + tok;
+					n_gpus++;
+				}
+				pos = end;
+			}
+			if (n_gpus == 0)
+			{
+				error_message = "ERROR: You must state desired GPU ID.";
+				return false;
+			}
+			command += " ";
+		}
 	}
 	else
 	{
@@ -8107,6 +8172,10 @@ void RelionJob::initialiseTomoSubtomoJob()
     joboptions["subtomo_format"] = JobOption("Subtomogram format:", job_subtomo_format_options, 0, "Format of the extracted subtomograms. Relion-5 type 2D stacks, relion-4 type 3D pseudo-subtomograms, or relion-3 type real-space subtomograms. Some people have reported that real-space 3D subtomograms are better for initial alignments than 2D stacks or 3D pseudo-subtomograms. You may want to use AreTomo2 reconstructions for extracting real-space subtomograms. They can be made as part of the Align tilt-series job.");
 	joboptions["do_float16"] = JobOption("Write output in float16?", true ,"If set to Yes, this program will write output images in float16 MRC format. This will save a factor of two in disk space compared to the default of writing in float32. Note that RELION and CCPEM will read float16 images, but other programs may not (yet) do so.");
 
+	// RELION-5 Neon: strictly opt-in GPU acceleration for relion_tomo_subtomo
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in GPU acceleration for relion_tomo_subtomo (2D stack and 3D pseudo-subtomogram extraction). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
+
 }
 
 bool RelionJob::getCommandsTomoSubtomoJob(std::string &outputname, std::vector<std::string> &commands,
@@ -8171,6 +8240,12 @@ bool RelionJob::getCommandsTomoSubtomoJob(std::string &outputname, std::vector<s
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+		command += " --gpu \"" + gpu_ids + "\"";
+	}
+
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
 	commands.push_back(command);
@@ -8211,6 +8286,10 @@ void RelionJob::initialiseTomoCtfRefineJob()
 	//joboptions["nr_even_aberr"] = JobOption("Order of even aberrations:", 4, 4, 8, 2, "The maximum order for the even aberrations to be estimated.");
 	//joboptions["do_odd_aberr"] = JobOption("Refine odd aberrations?", false, "If set to Yes, then estimates the odd higher-order aberrations.");
 	//joboptions["nr_odd_aberr"] = JobOption("Order of odd aberrations:", 3, 3, 7, 2, "The maximum order for the odd aberrations to be estimated.");
+
+	// RELION-5 Neon: strictly opt-in GPU acceleration for relion_tomo_refine_ctf
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in GPU acceleration for relion_tomo_refine_ctf (batched Fourier extraction, reference slicing, and defocus/scale cost evaluation). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 }
 
 bool RelionJob::getCommandsTomoCtfRefineJob(std::string &outputname, std::vector<std::string> &commands,
@@ -8321,6 +8400,12 @@ bool RelionJob::getCommandsTomoCtfRefineJob(std::string &outputname, std::vector
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+		command += " --gpu \"" + gpu_ids + "\"";
+	}
+
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
 	commands.push_back(command);
@@ -8348,6 +8433,10 @@ void RelionJob::initialiseTomoAlignJob()
 	joboptions["sigma_vel"] = JobOption("Sigma for velocity (A/dose): ", 0.2, 1., 10., 0.1, "The expected amount of motion (i.e. the std. deviation of particle positions in Angstroms after 1 electron per A^2 of radiation)");
 	joboptions["sigma_div"] = JobOption("Sigma for divergence (A): ", 5000, 0, 10000, 10000, "The expected spatial smoothness of the particle trajectories in A (a greater value means spatially smoother motion");
 	joboptions["do_sq_exp_ker"] = JobOption("Use Gaussian decay?", false, "If set to Yes, then assume that the correlation of the velocities of two particles decays as a Gaussian over their distance, instead of as an exponential. This will produce spatially smoother motion and result in a shorter program runtime.");
+
+	// RELION-5 Neon: strictly opt-in GPU acceleration for relion_tomo_align
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in GPU acceleration for relion_tomo_align (batched cross-correlation and GPU L-BFGS alignment). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 
 }
 
@@ -8463,6 +8552,12 @@ bool RelionJob::getCommandsTomoAlignJob(std::string &outputname, std::vector<std
 	// Running stuff
 	command += " --j " + joboptions["nr_threads"].getString();
 
+	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+	{
+		const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+		command += " --gpu \"" + gpu_ids + "\"";
+	}
+
 	// Other arguments for extraction
 	command += " " + joboptions["other_args"].getString();
 	commands.push_back(command);
@@ -8504,6 +8599,10 @@ Helical rise is a positive value in Angstroms.");
 The central part of the box contains more reliable information compared to the top and bottom parts along Z axis, where Fourier artefacts are also present if the \
 number of helical asymmetrical units is larger than 1. Therefore, information from the central part of the box is used for searching and imposing \
 helical symmetry in real space. Set this value (%) to the central part length along Z axis divided by the box size. Values around 30% are commonly used.");
+
+	// RELION-5 Neon: strictly opt-in exact-FP64 GPU acceleration for relion_tomo_reconstruct_particle
+	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration for relion_tomo_reconstruct_particle (batched 2D cuFFT and 3D Fourier backprojection). Defaults to No.");
+	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
 
 }
 
@@ -8558,6 +8657,12 @@ bool RelionJob::getCommandsTomoReconPartJob(std::string &outputname, std::vector
     command += " --j " + joboptions["nr_threads"].getString();
     command += " --j_out " + joboptions["nr_threads"].getString();
     command += " --j_in 1 ";
+
+    if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
+    {
+        const std::string gpu_ids = neonTrimWhitespace(joboptions["gpu_ids"].getString());
+        command += " --gpu \"" + gpu_ids + "\"";
+    }
 
     if (is_continue)
     {

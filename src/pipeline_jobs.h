@@ -546,6 +546,7 @@ static std::map<std::string, int> proc_dirname2type = {
         {PROC_TOMO_DENOISE_DIRNAME, PROC_TOMO_DENOISE_TOMOGRAM},
         {PROC_TOMO_PICK_DIRNAME, PROC_TOMO_PICK_TOMOGRAM},
 	    {PROC_TOMO_EXCLUDE_TILT_IMAGES_DIRNAME, PROC_TOMO_EXCLUDE_TILT_IMAGES},
+        {PROC_TOMO_SELECT_TILTSERIES_DIRNAME, PROC_TOMO_SELECT_TILTSERIES},
         {PROC_EXTERNAL_DIRNAME,         PROC_EXTERNAL}};
 
 static std::map<std::string, int> proc_labelnew2type = {

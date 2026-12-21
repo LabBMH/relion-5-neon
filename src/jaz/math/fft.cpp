@@ -134,10 +134,7 @@ class GlobalDoublePlanPool
 				if (it != plans_.end()) return it->second;
 			}
 
-			if (key.nthreads > 1)
-			{
-				ensureJazFftwThreadsInitialized();
-			}
+			ensureJazFftwThreadsInitialized();
 
 			std::vector<double> realDummy;
 			std::vector<dComplex> complexDummy;
@@ -236,10 +233,7 @@ class GlobalFloatPlanPool
 				if (it != plans_.end()) return it->second;
 			}
 
-			if (key.nthreads > 1)
-			{
-				ensureJazFftwThreadsInitialized();
-			}
+			ensureJazFftwThreadsInitialized();
 
 			std::vector<float> realDummy;
 			std::vector<fComplex> complexDummy;
@@ -1046,6 +1040,8 @@ FFT::DoublePlan::DoublePlan(int w, int h, int d, unsigned int flags)
 	
 	const int ndim = N.size();
 
+	ensureJazFftwThreadsInitialized();
+
 	fftw_plan planForward, planBackward;	
 	#pragma omp critical(FourierTransformer_fftw_plan)
 	{
@@ -1087,6 +1083,8 @@ FFT::DoublePlan::DoublePlan(
 	
 	const int ndim = N.size();
 
+	ensureJazFftwThreadsInitialized();
+
 	fftw_plan planForward, planBackward;	
 	#pragma omp critical(FourierTransformer_fftw_plan)
 	{	
@@ -1126,6 +1124,8 @@ FFT::FloatPlan::FloatPlan(int w, int h, int d, unsigned int flags)
 	           N.push_back(w);
 	
 	const int ndim = N.size();
+
+	ensureJazFftwThreadsInitialized();
 
 	fftwf_plan planForward, planBackward;	
 	#pragma omp critical(FourierTransformer_fftw_plan)
@@ -1167,6 +1167,8 @@ FFT::FloatPlan::FloatPlan(
 	           N.push_back(w);
 	
 	const int ndim = N.size();
+
+	ensureJazFftwThreadsInitialized();
 
 	fftwf_plan planForward, planBackward;	
 	#pragma omp critical(FourierTransformer_fftw_plan)
