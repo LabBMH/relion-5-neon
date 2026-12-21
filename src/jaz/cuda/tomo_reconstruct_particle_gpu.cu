@@ -656,6 +656,248 @@ __global__ void backprojectGatherFP64Kernel(
 }
 
 // -----------------------------------------------------------------------------
+// Exact Analytical Dominant-Axis Plane-Slab FP64 3D Backprojection Kernel
+// O(b^2 * N_slices) complexity: evaluates the exact same (x, y, z) voxel set,
+// projInvTransp geometry, bilinear pull interpolation, and linear |pi_z| weight
+// as FourierBackprojection::backprojectSlice_backward, reducing inner-loop checks
+// by ~160x at b = 512 while remaining Z-slab safe and strictly half-set isolated.
+// -----------------------------------------------------------------------------
+
+__device__ inline void evalAndDepositVoxelFP64(
+		const cuComplex* __restrict__ d_fs_batch,
+		const float* __restrict__ d_wgh_batch,
+		const GpuSliceBackproj& bp,
+		int k,
+		int s, int sh,
+		int z0, int z_len,
+		int x, int y, int z,
+		int yy, int zz,
+		cuDoubleComplex* __restrict__ d_data,
+		double* __restrict__ d_ctf)
+{
+	if (z < z0 || z >= z0 + z_len) return;
+	const double dx = static_cast<double>(x);
+	const double dyy = static_cast<double>(yy);
+	const double dzz = static_cast<double>(zz);
+	const double mf = static_cast<double>(bp.maxFreq);
+	if (dx * dx + dyy * dyy + dzz * dzz > mf * mf) return;
+
+	const double pi_z = bp.m20 * dx + bp.m21 * dyy + bp.m22 * dzz;
+	if (!(pi_z > -1.0 && pi_z < 1.0)) return;
+
+	const double pi_x = bp.m00 * dx + bp.m01 * dyy + bp.m02 * dzz;
+	const double pi_y = bp.m10 * dx + bp.m11 * dyy + bp.m12 * dzz;
+	const double wh2_lim = static_cast<double>(sh);
+	const double h2_lim = static_cast<double>(s / 2 + 1);
+	if (!(fabs(pi_x) < wh2_lim && fabs(pi_y) < h2_lim)) return;
+
+	double xd, yd;
+	bool conj_flag;
+	if (pi_x >= 0.0)
+	{
+		xd = pi_x;
+		yd = pi_y;
+		conj_flag = false;
+	}
+	else
+	{
+		xd = -pi_x;
+		yd = -pi_y;
+		conj_flag = true;
+	}
+
+	if (yd < 0.0) yd += static_cast<double>(s);
+
+	int x0 = static_cast<int>(xd);
+	int y0 = static_cast<int>(yd);
+	const double xf = xd - static_cast<double>(x0);
+	const double yf = yd - static_cast<double>(y0);
+
+	if (x0 >= sh) x0 = sh - 1;
+	int x1 = x0 + 1;
+	if (x1 >= sh) x1 = (sh >= 2) ? (sh - 2) : 0;
+
+	if (y0 < 0) y0 = 0;
+	else if (y0 >= s) y0 = s - 1;
+	const int y1 = (y0 + 1) % s;
+
+	const size_t slice_stride = static_cast<size_t>(s) * static_cast<size_t>(sh);
+	const size_t base = static_cast<size_t>(k) * slice_stride;
+	const size_t r0 = base + static_cast<size_t>(y0) * static_cast<size_t>(sh);
+	const size_t r1 = base + static_cast<size_t>(y1) * static_cast<size_t>(sh);
+
+	const cuComplex c00 = __ldg(&d_fs_batch[r0 + x0]);
+	const cuComplex c10 = __ldg(&d_fs_batch[r0 + x1]);
+	const cuComplex c01 = __ldg(&d_fs_batch[r1 + x0]);
+	const cuComplex c11 = __ldg(&d_fs_batch[r1 + x1]);
+
+	const double omxf = 1.0 - xf;
+	const double omyf = 1.0 - yf;
+
+	const double re0 = omxf * static_cast<double>(c00.x) + xf * static_cast<double>(c10.x);
+	const double im0 = omxf * static_cast<double>(c00.y) + xf * static_cast<double>(c10.y);
+	const double re1 = omxf * static_cast<double>(c01.x) + xf * static_cast<double>(c11.x);
+	const double im1 = omxf * static_cast<double>(c01.y) + xf * static_cast<double>(c11.y);
+
+	const double z_re = omyf * re0 + yf * re1;
+	const double z_im = omyf * im0 + yf * im1;
+
+	const float w00 = __ldg(&d_wgh_batch[r0 + x0]);
+	const float w10 = __ldg(&d_wgh_batch[r0 + x1]);
+	const float w01 = __ldg(&d_wgh_batch[r1 + x0]);
+	const float w11 = __ldg(&d_wgh_batch[r1 + x1]);
+
+	const double wx0 = omxf * static_cast<double>(w00) + xf * static_cast<double>(w10);
+	const double wx1 = omxf * static_cast<double>(w01) + xf * static_cast<double>(w11);
+	const double wgh_val = omyf * wx0 + yf * wx1;
+
+	const double c = 1.0 - fabs(pi_z);
+	const size_t out_idx = (static_cast<size_t>(z - z0) * static_cast<size_t>(s) + static_cast<size_t>(y))
+	                     * static_cast<size_t>(sh) + static_cast<size_t>(x);
+	atomicAddDouble(&d_data[out_idx].x, c * z_re);
+	atomicAddDouble(&d_data[out_idx].y, c * (conj_flag ? -z_im : z_im));
+	atomicAddDouble(&d_ctf[out_idx], c * wgh_val);
+}
+
+__global__ void backprojectExactPlaneFP64Kernel(
+		const cuComplex* __restrict__ d_fs_batch,
+		const float* __restrict__ d_wgh_batch,
+		const GpuSliceBackproj* __restrict__ d_bp_batch,
+		int s, int sh,
+		int z0, int z_len,
+		cuDoubleComplex* __restrict__ d_data,
+		double* __restrict__ d_ctf)
+{
+	const int k = blockIdx.z;
+	const GpuSliceBackproj bp = d_bp_batch[k];
+	if (bp.maxFreq < 0) return;
+
+	const int half_s = s / 2;
+	const int coord_min = half_s - s;
+	const int coord_max = half_s - 1;
+	const int Rk = min(bp.maxFreq, s - half_s);
+	const int Wk = 2 * Rk + 1;
+	const double mf2 = static_cast<double>(bp.maxFreq) * static_cast<double>(bp.maxFreq);
+
+	const int bx0 = blockIdx.x * blockDim.x;
+	const int by0 = blockIdx.y * blockDim.y;
+	if (by0 >= Wk) return;
+
+	const double ax = fabs(bp.m20);
+	const double ay = fabs(bp.m21);
+	const double az = fabs(bp.m22);
+
+	const int u = bx0 + threadIdx.x;
+	const int v = by0 + threadIdx.y;
+
+	if (ax >= ay && ax >= az)
+	{
+		if (bx0 >= Wk) return;
+		const int u0 = bx0 - Rk;
+		const int u1 = u0 + static_cast<int>(blockDim.x) - 1;
+		const int min_ay = (u0 <= 0 && u1 >= 0) ? 0 : min(abs(u0), abs(u1));
+		const int v0 = by0 - Rk;
+		const int v1 = v0 + static_cast<int>(blockDim.y) - 1;
+		const int min_az = (v0 <= 0 && v1 >= 0) ? 0 : min(abs(v0), abs(v1));
+		if (static_cast<double>(min_ay) * min_ay + static_cast<double>(min_az) * min_az > mf2) return;
+
+		if (u >= Wk || v >= Wk) return;
+		const int yy = u - Rk;
+		const int zz = v - Rk;
+		if (yy < coord_min || yy > coord_max || zz < coord_min || zz > coord_max) return;
+		const int z = (zz < 0) ? (zz + s) : zz;
+		if (z < z0 || z >= z0 + z_len) return;
+		if (static_cast<double>(yy) * yy + static_cast<double>(zz) * zz > mf2) return;
+
+		const double base = bp.m21 * static_cast<double>(yy) + bp.m22 * static_cast<double>(zz);
+		const double a0 = (-base - 1.0) / bp.m20;
+		const double a1 = (-base + 1.0) / bp.m20;
+		double lo_d = ((a0 < a1) ? a0 : a1) - 1e-9;
+		double hi_d = ((a0 < a1) ? a1 : a0) + 1e-9;
+		if (hi_d < -1.0 || lo_d > static_cast<double>(sh)) return;
+		lo_d = fmax(lo_d, 0.0);
+		hi_d = fmin(hi_d, static_cast<double>(sh - 1));
+		const int x_lo = max(0, static_cast<int>(floor(lo_d)));
+		const int x_hi = min(sh - 1, static_cast<int>(ceil(hi_d)));
+		const int y = (yy < 0) ? (yy + s) : yy;
+		for (int x = x_lo; x <= x_hi; x++)
+		{
+			evalAndDepositVoxelFP64(
+					d_fs_batch, d_wgh_batch, bp, k, s, sh, z0, z_len,
+					x, y, z, yy, zz, d_data, d_ctf);
+		}
+	}
+	else if (ay >= az)
+	{
+		if (bx0 >= sh || bx0 > bp.maxFreq) return;
+		const int v0 = by0 - Rk;
+		const int v1 = v0 + static_cast<int>(blockDim.y) - 1;
+		const int min_az = (v0 <= 0 && v1 >= 0) ? 0 : min(abs(v0), abs(v1));
+		if (static_cast<double>(bx0) * bx0 + static_cast<double>(min_az) * min_az > mf2) return;
+
+		const int x = u;
+		if (x >= sh || x > bp.maxFreq || v >= Wk) return;
+		const int zz = v - Rk;
+		if (zz < coord_min || zz > coord_max) return;
+		const int z = (zz < 0) ? (zz + s) : zz;
+		if (z < z0 || z >= z0 + z_len) return;
+		if (static_cast<double>(x) * x + static_cast<double>(zz) * zz > mf2) return;
+
+		const double base = bp.m20 * static_cast<double>(x) + bp.m22 * static_cast<double>(zz);
+		const double a0 = (-base - 1.0) / bp.m21;
+		const double a1 = (-base + 1.0) / bp.m21;
+		double lo_d = ((a0 < a1) ? a0 : a1) - 1e-9;
+		double hi_d = ((a0 < a1) ? a1 : a0) + 1e-9;
+		if (hi_d < static_cast<double>(coord_min) - 1.0 || lo_d > static_cast<double>(coord_max) + 1.0) return;
+		lo_d = fmax(lo_d, static_cast<double>(coord_min));
+		hi_d = fmin(hi_d, static_cast<double>(coord_max));
+		const int yy_lo = max(coord_min, static_cast<int>(floor(lo_d)));
+		const int yy_hi = min(coord_max, static_cast<int>(ceil(hi_d)));
+		for (int yy = yy_lo; yy <= yy_hi; yy++)
+		{
+			const int y = (yy < 0) ? (yy + s) : yy;
+			evalAndDepositVoxelFP64(
+					d_fs_batch, d_wgh_batch, bp, k, s, sh, z0, z_len,
+					x, y, z, yy, zz, d_data, d_ctf);
+		}
+	}
+	else
+	{
+		if (bx0 >= sh || bx0 > bp.maxFreq) return;
+		const int v0 = by0 - Rk;
+		const int v1 = v0 + static_cast<int>(blockDim.y) - 1;
+		const int min_ay = (v0 <= 0 && v1 >= 0) ? 0 : min(abs(v0), abs(v1));
+		if (static_cast<double>(bx0) * bx0 + static_cast<double>(min_ay) * min_ay > mf2) return;
+
+		const int x = u;
+		if (x >= sh || x > bp.maxFreq || v >= Wk) return;
+		const int yy = v - Rk;
+		if (yy < coord_min || yy > coord_max) return;
+		if (static_cast<double>(x) * x + static_cast<double>(yy) * yy > mf2) return;
+
+		const double base = bp.m20 * static_cast<double>(x) + bp.m21 * static_cast<double>(yy);
+		const double a0 = (-base - 1.0) / bp.m22;
+		const double a1 = (-base + 1.0) / bp.m22;
+		double lo_d = ((a0 < a1) ? a0 : a1) - 1e-9;
+		double hi_d = ((a0 < a1) ? a1 : a0) + 1e-9;
+		if (hi_d < static_cast<double>(coord_min) - 1.0 || lo_d > static_cast<double>(coord_max) + 1.0) return;
+		lo_d = fmax(lo_d, static_cast<double>(coord_min));
+		hi_d = fmin(hi_d, static_cast<double>(coord_max));
+		const int zz_lo = max(coord_min, static_cast<int>(floor(lo_d)));
+		const int zz_hi = min(coord_max, static_cast<int>(ceil(hi_d)));
+		const int y = (yy < 0) ? (yy + s) : yy;
+		for (int zz = zz_lo; zz <= zz_hi; zz++)
+		{
+			const int z = (zz < 0) ? (zz + s) : zz;
+			if (z < z0 || z >= z0 + z_len) continue;
+			evalAndDepositVoxelFP64(
+					d_fs_batch, d_wgh_batch, bp, k, s, sh, z0, z_len,
+					x, y, z, yy, zz, d_data, d_ctf);
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Rank-0 FP64 Finalise Kernels
 // -----------------------------------------------------------------------------
 
@@ -1781,7 +2023,8 @@ bool TomoReconPartGpuContext::processTomogram(
 			for (size_t offset = 0; offset < n_total; offset += static_cast<size_t>(B_slices))
 			{
 				const int n_batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(B_slices), n_total - offset));
-				int maxFreq_batch = 0;
+				int maxFreq_batch = -1;
+				bool plane_normals_ok = true;
 				for (int i = 0; i < n_batch; i++)
 				{
 					const HostSliceEntry& e = hSlices[offset + static_cast<size_t>(i)];
@@ -1789,6 +2032,13 @@ bool TomoReconPartGpuContext::processTomogram(
 					h_pf[i] = e.pf;
 					h_bp[i] = e.bp;
 					if (e.bp.maxFreq > maxFreq_batch) maxFreq_batch = e.bp.maxFreq;
+					const double max_n = std::max(std::abs(e.bp.m20),
+							std::max(std::abs(e.bp.m21), std::abs(e.bp.m22)));
+					if (!std::isfinite(e.bp.m20) || !std::isfinite(e.bp.m21) || !std::isfinite(e.bp.m22) ||
+					    !(max_n >= 1e-6))
+					{
+						plane_normals_ok = false;
+					}
 				}
 
 				if (!checkCudaOk(cudaMemcpy(d_meta_batch, h_meta.data(), static_cast<size_t>(n_batch) * sizeof(GpuSliceMeta), cudaMemcpyHostToDevice), "cudaMemcpy(meta)", verbose) ||
@@ -1894,20 +2144,47 @@ bool TomoReconPartGpuContext::processTomogram(
 					}
 				}
 
-				// Step D: Deterministic Gather-Style FP64 3D Backprojection
+				// Step D: Exact FP64 3D Backprojection
+				// Use O(b^2 * N) analytical dominant-axis plane-slab kernel for s >= 128
+				// (or when RELION_TOMO_RECON_PART_PLANE=2), and deterministic atomic-free
+				// gather kernel for small boxes (or RELION_TOMO_RECON_PART_PLANE=0).
+				if (maxFreq_batch >= 0)
 				{
-					const dim3 block(32, 8, 1);
-					const dim3 grid((sh + 31) / 32, (s + 7) / 8, z_len);
-					backprojectGatherFP64Kernel<<<grid, block>>>(
-							d_fs_batch, d_wgh_batch,
-							d_pf_batch, d_bp_batch,
-							n_batch, maxFreq_batch,
-							s, sh, z0, z_len,
-							impl_->d_data[h], impl_->d_ctf[h]);
-					if (!checkCudaOk(cudaGetLastError(), "backprojectGatherFP64Kernel", verbose))
+					const int plane_mode = reconPartPlaneMode();
+					const bool use_plane = plane_normals_ok && ((plane_mode == 2) || (plane_mode == 1 && s >= 128));
+					if (use_plane)
 					{
-						cleanup();
-						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: backprojectGatherFP64Kernel failed");
+						const int half_s = s / 2;
+						const int R_batch = std::min(maxFreq_batch, s - half_s);
+						const int W_batch = 2 * R_batch + 1;
+						const dim3 block(16, 16, 1);
+						const dim3 grid((W_batch + 15) / 16, (W_batch + 15) / 16, n_batch);
+						backprojectExactPlaneFP64Kernel<<<grid, block>>>(
+								d_fs_batch, d_wgh_batch,
+								d_bp_batch,
+								s, sh, z0, z_len,
+								impl_->d_data[h], impl_->d_ctf[h]);
+						if (!checkCudaOk(cudaGetLastError(), "backprojectExactPlaneFP64Kernel", verbose))
+						{
+							cleanup();
+							REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: backprojectExactPlaneFP64Kernel failed");
+						}
+					}
+					else
+					{
+						const dim3 block(32, 8, 1);
+						const dim3 grid((sh + 31) / 32, (s + 7) / 8, z_len);
+						backprojectGatherFP64Kernel<<<grid, block>>>(
+								d_fs_batch, d_wgh_batch,
+								d_pf_batch, d_bp_batch,
+								n_batch, maxFreq_batch,
+								s, sh, z0, z_len,
+								impl_->d_data[h], impl_->d_ctf[h]);
+						if (!checkCudaOk(cudaGetLastError(), "backprojectGatherFP64Kernel", verbose))
+						{
+							cleanup();
+							REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: backprojectGatherFP64Kernel failed");
+						}
 					}
 				}
 			} // batches

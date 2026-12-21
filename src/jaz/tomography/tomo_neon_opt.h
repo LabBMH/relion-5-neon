@@ -54,6 +54,14 @@ inline int reconPartGpuMode()
 	return mode;
 }
 
+// Analytical dominant-axis plane-slab FP64 backprojection kernel for reconstruct_particle --gpu:
+// 0 = force gather kernel, 1 = auto (plane-slab for boxSize >= 128, gather otherwise), 2 = always plane-slab
+inline int reconPartPlaneMode()
+{
+	static const int mode = parseToggleEnv("RELION_TOMO_RECON_PART_PLANE", 1);
+	return mode;
+}
+
 inline int reconTomoGpuMode()
 {
 	static const int mode = parseToggleEnv("RELION_TOMO_RECON_TOMO_GPU", 1);
