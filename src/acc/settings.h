@@ -314,6 +314,25 @@ inline int getBlushMpiParallelMode()
 	return mode;
 }
 
+// Runtime toggle for v5.1 Multi-Body GPU acceleration (RELION_MULTIBODY_GPU_OPT):
+//   0 = off (legacy: only nr_bodies projectors on GPU, host/sync subtraction path, D10/I82 gated)
+//   1 = on  (default: upload overlap projectors when VRAM allows, fused zero-sync GPU subtraction/mask/shift,
+//            enable D10 sparse coarse->fine and I82 bitmap fine-job emission for multi-body)
+//   2 = live self-check (compare fused GPU subtraction vs legacy reference path + D10 dense verification)
+inline int getMultibodyGpuOptMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_MULTIBODY_GPU_OPT");
+		if (env == nullptr || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
 #ifdef ACC_DOUBLE_PRECISION
 	#define XFLOAT double
 	#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED)

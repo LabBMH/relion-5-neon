@@ -91,6 +91,84 @@ size_t MlDeviceBundle::checkFixedSizedObjects(int shares)
 
 	return(BoxLimit);
 }
+
+static unsigned computeDesiredProjectorCount(
+		MlOptimiser *baseMLO,
+		const std::vector<AccProjector> &projectors,
+		const std::vector<AccBackprojector> *backprojectors,
+		bool use_direct_size,
+		int direct_current_size)
+{
+	const unsigned total_ppref = (unsigned)baseMLO->mymodel.PPref.size();
+	if (baseMLO->mymodel.nr_bodies <= 1)
+		return total_ppref;
+	const unsigned base_bodies = std::min((unsigned)baseMLO->mymodel.nr_bodies, total_ppref);
+#ifndef RELION_CUDA_FLOAT2_TEX
+	(void)projectors;
+	(void)backprojectors;
+	(void)use_direct_size;
+	(void)direct_current_size;
+	return base_bodies;
+#else
+	if (total_ppref <= base_bodies || getMultibodyGpuOptMode() <= 0)
+		return base_bodies;
+
+	// Upload overlap-masked projectors too (enabling 100% GPU I72_GPU subtraction) when VRAM allows
+	// >= 1 GiB headroom after ALL incremental projector (base + overlap) and backprojector growth.
+	size_t extra_bytes = 0;
+	for (unsigned imodel = 0; imodel < total_ppref; imodel++)
+	{
+		size_t need_vox = 0;
+		if (use_direct_size)
+		{
+			const int ori_size = baseMLO->mymodel.PPref[imodel].ori_size;
+			const float pf_in = baseMLO->mymodel.PPref[imodel].padding_factor;
+			int padoridim = ROUND(pf_in * ori_size);
+			padoridim += padoridim % 2;
+			const float eff_pf = (float)padoridim / (float)ori_size;
+			int r_max = (direct_current_size < 0) ? (ori_size / 2) : (direct_current_size / 2);
+			r_max = XMIPP_MIN(r_max, ori_size / 2);
+			const int pad_size = 2 * (ROUND(eff_pf * r_max) + 1) + 1;
+			need_vox = (size_t)(pad_size / 2 + 1) * (size_t)pad_size * (size_t)pad_size;
+		}
+		else
+		{
+			need_vox = (size_t)baseMLO->mymodel.PPref[imodel].data.xdim *
+			           (size_t)baseMLO->mymodel.PPref[imodel].data.ydim *
+			           (size_t)baseMLO->mymodel.PPref[imodel].data.zdim;
+		}
+		const size_t cur_vox = (imodel < projectors.size()) ? projectors[imodel].getMdlXYZ() : 0;
+		if (need_vox > cur_vox)
+			extra_bytes += (need_vox - cur_vox) * sizeof(float2);
+	}
+	if (backprojectors != NULL)
+	{
+		const unsigned nr_bproj = (unsigned)baseMLO->wsum_model.BPref.size();
+		for (unsigned ib = 0; ib < nr_bproj; ib++)
+		{
+			const size_t need_bp = (size_t)baseMLO->wsum_model.BPref[ib].data.xdim *
+			                       (size_t)baseMLO->wsum_model.BPref[ib].data.ydim *
+			                       (size_t)baseMLO->wsum_model.BPref[ib].data.zdim;
+			const size_t cur_bp = (ib < backprojectors->size() && (*backprojectors)[ib].d_mdlReal != NULL)
+			                      ? (*backprojectors)[ib].mdlXYZ : 0;
+			if (need_bp > cur_bp)
+				extra_bytes += (need_bp - cur_bp) * (size_t)(3 * sizeof(XFLOAT));
+		}
+	}
+	size_t free_mem = 0, total_mem = 0;
+	if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess)
+	{
+		const size_t reserve_bytes = (size_t)1024 * 1024 * 1024; // keep >= 1 GiB VRAM headroom
+		if (free_mem > reserve_bytes && (free_mem - reserve_bytes) > extra_bytes)
+			return total_ppref;
+	}
+	else
+	{
+		cudaGetLastError();
+	}
+	return base_bodies;
+#endif
+}
 #ifdef RELION_CUDA_FLOAT2_TEX
 void MlDeviceBundle::clearLayered2DProjector()
 {
@@ -236,9 +314,7 @@ void MlDeviceBundle::prepareProjectorTexturesForDirectUpload(int current_size, s
 {
 	HANDLE_ERROR(cudaSetDevice(device_id));
 	a2ReleaseCache();
-	unsigned nr_proj = (baseMLO->mymodel.nr_bodies > 1)
-			? std::min((unsigned)baseMLO->mymodel.nr_bodies, (unsigned)baseMLO->mymodel.PPref.size())
-			: (unsigned)baseMLO->mymodel.PPref.size();
+	unsigned nr_proj = computeDesiredProjectorCount(baseMLO, projectors, &backprojectors, true, current_size);
 
 	if (projectors.size() != nr_proj)
 		projectors.resize(nr_proj);
@@ -440,10 +516,9 @@ bool MlDeviceBundle::prepareProjectorTexturesForDirectUpload2D(
 
 void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploaded)
 {
+	HANDLE_ERROR(cudaSetDevice(device_id));
 	a2_2dReleaseCache();
-	unsigned nr_proj = (baseMLO->mymodel.nr_bodies > 1)
-			? std::min((unsigned)baseMLO->mymodel.nr_bodies, (unsigned)baseMLO->mymodel.PPref.size())
-			: (unsigned)baseMLO->mymodel.PPref.size();
+	unsigned nr_proj = computeDesiredProjectorCount(baseMLO, projectors, &backprojectors, false, -1);
 
 	if (projectors.size() != nr_proj)
 		projectors.resize(nr_proj);
