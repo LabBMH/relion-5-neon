@@ -262,6 +262,9 @@ void MlOptimiser::teardownGpuBundles()
 #ifdef _CUDA_ENABLED
 bool MlOptimiser::mayUseVdamGpuMstep() const
 {
+#ifdef ACC_DOUBLE_PRECISION
+	return false;
+#endif
 	if (vdam_mstep::vdamGpuMstepMode() <= 0)
 		return false;
 	if (!do_gpu || !do_grad || !grad_pseudo_halfsets || is_mpi_run || do_blush || do_external_reconstruct)
@@ -366,8 +369,27 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 	// Build avgctf2 if needed
 	MultidimArray<RFLOAT> avgctf2;
 	const bool do_corr_avgctf2 = setAverageCTF2(avgctf2);
+	std::vector<double> avgctf2_d;
+	const double *avgctf2_ptr = NULL;
+	if (do_corr_avgctf2)
+	{
+		if (sizeof(RFLOAT) == sizeof(double))
+		{
+			avgctf2_ptr = reinterpret_cast<const double*>(MULTIDIM_ARRAY(avgctf2));
+		}
+		else
+		{
+			const size_t n_ctf = MULTIDIM_SIZE(avgctf2);
+			avgctf2_d.resize(n_ctf);
+			const RFLOAT *src = MULTIDIM_ARRAY(avgctf2);
+			for (size_t i = 0; i < n_ctf; i++)
+				avgctf2_d[i] = static_cast<double>(src[i]);
+			avgctf2_ptr = avgctf2_d.data();
+		}
+	}
 
 	// Prepare optional external solvent mask if fn_mask != "None"
+	std::vector<double> ext_mask_d;
 	const double *ext_mask_ptr = NULL;
 	uint64_t ext_mask_hash = 0;
 	const bool want_solvent = (do_solvent && !has_converged);
@@ -391,7 +413,19 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 			solvent_mask_cache.ref_dim = mymodel.ref_dim;
 			solvent_mask_cache.valid = true;
 		}
-		ext_mask_ptr = MULTIDIM_ARRAY(solvent_mask_cache.mask1);
+		if (sizeof(RFLOAT) == sizeof(double))
+		{
+			ext_mask_ptr = reinterpret_cast<const double*>(MULTIDIM_ARRAY(solvent_mask_cache.mask1));
+		}
+		else
+		{
+			const size_t n_msk = MULTIDIM_SIZE(solvent_mask_cache.mask1);
+			ext_mask_d.resize(n_msk);
+			const RFLOAT *src = MULTIDIM_ARRAY(solvent_mask_cache.mask1);
+			for (size_t i = 0; i < n_msk; i++)
+				ext_mask_d[i] = static_cast<double>(src[i]);
+			ext_mask_ptr = ext_mask_d.data();
+		}
 		ext_mask_hash = std::hash<std::string>{}(fn_mask) ^ (uint64_t)MULTIDIM_SIZE(solvent_mask_cache.mask1);
 	}
 
@@ -441,7 +475,7 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 	cfg.wsum_pdf_class = wsum_pdf_cls.data();
 	cfg.tau2_flat = tau2_flat.data();
 	cfg.fsc_flat = fsc_flat.data();
-	cfg.avgctf2 = do_corr_avgctf2 ? MULTIDIM_ARRAY(avgctf2) : NULL;
+	cfg.avgctf2 = avgctf2_ptr;
 	cfg.h_ext_solvent_mask = ext_mask_ptr;
 	cfg.ext_mask_hash = ext_mask_hash;
 	cfg.min_free_bytes = requested_free_gpu_memory;
@@ -6273,7 +6307,7 @@ void MlOptimiser::expectation()
         vdam_gpu_mstep_ingested_this_iter = false;
         vdam_host_bpref_downloaded_this_iter = false;
         bool need_host_bpref_download = true;
-#ifdef _CUDA_ENABLED
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
         // Wave F-C: Ingest GPU backprojectors directly on GPU for GPU-resident VDAM M-step
         // (Works on ALL VDAM iterations including final iter == nr_iter before !keep_bundles_alive clears bundles!)
         if (!did_deep_joint_pps_this_iter && canUseVdamGpuMstepThisIter())

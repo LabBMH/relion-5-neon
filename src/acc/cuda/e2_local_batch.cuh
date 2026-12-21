@@ -259,11 +259,12 @@ struct UnionCone
 	uint64_t hash = 0;                // deterministic canonical 64-bit hash of sorted (u_dir, u_psi)
 };
 
+template <typename RealT>
 inline void buildExactUnionCone(
 	const std::vector<const std::vector<int>*> &dirs_list,
 	const std::vector<const std::vector<int>*> &psis_list,
-	const std::vector<const std::vector<double>*> &dir_priors,
-	const std::vector<const std::vector<double>*> &psi_priors,
+	const std::vector<const std::vector<RealT>*> &dir_priors,
+	const std::vector<const std::vector<RealT>*> &psi_priors,
 	UnionCone &out)
 {
 	const size_t B = dirs_list.size();
@@ -300,8 +301,8 @@ inline void buildExactUnionCone(
 
 		// Compute exact max_o(-log(dir_p * psi_p)) - min_o(-log(dir_p * psi_p))
 		// Using -log(dp * pp) = (-log dp) + (-log pp) when all factors are finite and > 0.
-		const std::vector<double> *dpv = (b < dir_priors.size()) ? dir_priors[b] : nullptr;
-		const std::vector<double> *ppv = (b < psi_priors.size()) ? psi_priors[b] : nullptr;
+		const std::vector<RealT> *dpv = (b < dir_priors.size()) ? dir_priors[b] : nullptr;
+		const std::vector<RealT> *ppv = (b < psi_priors.size()) ? psi_priors[b] : nullptr;
 		if (ob > 0 && dpv && ppv && dpv->size() >= nd && ppv->size() >= np)
 		{
 			double d_min = std::numeric_limits<double>::infinity();

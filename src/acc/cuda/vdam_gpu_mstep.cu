@@ -2279,9 +2279,9 @@ static bool runGrad3DCoreOnDevice(
     double grad_stepsize,
     double tau2_fudge,
     bool use_fsc,
-    const RFLOAT *h_fsc_spectrum,
+    const double *h_fsc_spectrum,
     int fsc_len,
-    const RFLOAT *h_mom1_noise_power,
+    const double *h_mom1_noise_power,
     int mom1_noise_len,
     size_t reserve_bytes)
 {
@@ -2499,8 +2499,9 @@ bool cudaReconstructGrad3DPersistent(
         static_cast<const double2*>(cache->d_grad),
         cache->d_vol, // safe in-place overwrite: stage 1 already read d_vol before stage 7 writes d_vol
         ori_size, pad_size, padoridim, padding_factor, normfft, max_r2,
-        grad_stepsize, tau2_fudge, use_fsc, h_fsc_spectrum, fsc_len,
-        h_mom1_noise_power, mom1_noise_len, reserve);
+        grad_stepsize, tau2_fudge, use_fsc,
+        reinterpret_cast<const double*>(h_fsc_spectrum), fsc_len,
+        reinterpret_cast<const double*>(h_mom1_noise_power), mom1_noise_len, reserve);
 
     if (!ok ||
         cudaMemcpyAsync(h_vol_out, cache->d_vol, vol_bytes, cudaMemcpyDeviceToHost, cache->stream) != cudaSuccess ||
@@ -2530,9 +2531,9 @@ static bool runProj3DCoreOnDevice(
     bool do_gridding,
     int interpolator,
     int r_min_nn,
-    const RFLOAT *h_fourier_mask,
+    const double *h_fourier_mask,
     int fm_x, int fm_y, int fm_z,
-    RFLOAT *h_power_spectrum_out,
+    double *h_power_spectrum_out,
     Complex *h_data_out,
     void *dst_tex_array_3d,
     size_t reserve_bytes)
@@ -2742,8 +2743,8 @@ bool cudaProjectorComputeFT3DPersistent(
     const bool ok = runProj3DCoreOnDevice(
         *cache, cache->d_vol, ori_size, padoridim, pad_size, padding_factor, normfft,
         max_r2, min_r2, do_gridding, interpolator, r_min_nn,
-        h_fourier_mask, fm_x, fm_y, fm_z,
-        h_power_spectrum_out, h_data_out, dst_tex_array_3d, reserve);
+        reinterpret_cast<const double*>(h_fourier_mask), fm_x, fm_y, fm_z,
+        reinterpret_cast<double*>(h_power_spectrum_out), h_data_out, dst_tex_array_3d, reserve);
     // Keep zero-VRAM plan_d2z cached, but always release device scratch before returning
     // so Refine3D / Class3D / MPI / E-step never see pinned scratch VRAM!
     cache->releaseScratchOnly();
