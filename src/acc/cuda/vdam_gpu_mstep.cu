@@ -3490,7 +3490,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
         }
 
         // Pass 2: Bulk async transfer of peer bundles
-        // v5.1 (RELION_VDAM_MGPU_OPT >= 1): pack all 3*n_bproj arrays on peer GPU via 1 kernel launch,
+        // v5.0.4 (RELION_VDAM_MGPU_OPT >= 1): pack all 3*n_bproj arrays on peer GPU via 1 kernel launch,
         // then transfer via 1 single cudaMemcpyPeerAsync (when P2P enabled) or 1 single contiguous D2H->H2D!
         const int mgpu_opt = getVdamMgpuOptMode();
         for (size_t bi = 0; bi < bundles.size(); bi++)

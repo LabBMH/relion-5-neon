@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "version": "v5.0.3",
+    "version": "v5.0.4",
     "baseline": "Stock RELION 5.1.1 (3dem/relion ver5.1 @ e7823d26)",
     "datasets": [
       "EMPIAR-10028 (P. falciparum 80S Ribosome, 360^3, 1.34 A/px, 105,247 pts + 448^3/512^3 upsampled + 2-body Multi-Body)",
@@ -14,12 +14,14 @@
       "workstation_c": "1x RTX 3080 Ti (12 GiB, sm_86) + 1x RTX 2080 Ti (11 GiB, sm_75) + Core i9-9940X (14C/28T), 125 GiB RAM",
       "workstation_d": "1x Quadro RTX 5000 (16 GiB, sm_75) + 1x RTX 2080 Ti (11 GiB, sm_75) + Core i7-7700K (4C/8T), 62 GiB RAM"
     },
-    "public_runs_total": 1506,
-    "public_runs_pass": 1498,
-    "edge_cases_pass": "100/100",
+    "public_runs_total": 1579,
+    "public_runs_pass": 1571,
+    "edge_cases_pass": "100/100 + all v5.0.4 live =2 self-checks PASS",
     "v503_delta_runs_total": 239,
     "v503_delta_runs_pass": 239,
-    "stock51_jobstar_compat": "13/13 (0 stderr warnings)"
+    "v504_delta_runs_total": 73,
+    "v504_delta_runs_pass": 73,
+    "stock51_jobstar_compat": "18/18 (0 stderr warnings)"
   },
   "fig1_headline": {
     "workloads": [
@@ -56,8 +58,8 @@
       {
         "label": "Class2D VDAM (80S K=100, 2-GPU 200 it)",
         "stock_s": 1497.55,
-        "neon_s": 158.25,
-        "time_txt": "25.0m -> 2.6m"
+        "neon_s": 108.02,
+        "time_txt": "25.0m -> 1.8m"
       },
       {
         "label": "Class2D EM 25it (80S K=50, 10k)",
@@ -98,8 +100,8 @@
       {
         "label": "Multi-Body 2-Body (80S 360^3, 5 it)",
         "stock_s": 1698.98,
-        "neon_s": 396.08,
-        "time_txt": "28.3m -> 6.6m"
+        "neon_s": 303.21,
+        "time_txt": "28.3m -> 5.1m"
       },
       {
         "label": "CtfRefine Full Aberr (80S 360^3, 10k)",
@@ -240,10 +242,10 @@
         257.08
       ],
       "vdam_neon_s": [
-        127.19,
-        137.83,
-        159.34,
-        216.36,
+        127.58,
+        136.39,
+        165.45,
+        195.14,
         223.28,
         566.21
       ],
@@ -309,10 +311,10 @@
       {
         "label": "80S Class2D VDAM (1-GPU)",
         "vals": [
-          13.39,
-          12.23,
-          8.55,
-          10.1,
+          13.34,
+          12.36,
+          8.23,
+          11.2,
           9.75,
           4.07
         ]
@@ -641,6 +643,11 @@
         "time_txt": "5h29m -> 22.5m"
       },
       {
+        "stage": "Class2D VDAM (2-GPU 200 it)",
+        "sp": 13.86,
+        "time_txt": "25.0m -> 1.8m"
+      },
+      {
         "stage": "Class3D Skip + Blush (448^3)",
         "sp": 13.54,
         "time_txt": "19.9m -> 88s"
@@ -661,11 +668,6 @@
         "time_txt": "59.3m -> 6.1m"
       },
       {
-        "stage": "Class2D VDAM (2-GPU 200 it)",
-        "sp": 9.46,
-        "time_txt": "25.0m -> 2.6m"
-      },
-      {
         "stage": "Refine3D + Blush (512^3 30k)",
         "sp": 8.66,
         "time_txt": "17.8m -> 2.1m"
@@ -676,14 +678,14 @@
         "time_txt": "313s -> 50s"
       },
       {
+        "stage": "Multi-Body 2-Body (5 it)",
+        "sp": 5.6,
+        "time_txt": "28.3m -> 5.1m"
+      },
+      {
         "stage": "PostProcess (--gpu)",
         "sp": 4.63,
         "time_txt": "9.7s -> 2.1s"
-      },
-      {
-        "stage": "Multi-Body 2-Body (5 it)",
-        "sp": 4.29,
-        "time_txt": "28.3m -> 6.6m"
       },
       {
         "stage": "flex_analyse 4-Body (EMPIAR-10180)",
@@ -1120,6 +1122,134 @@
           "wall_s": 55.22
         }
       }
+    }
+  },
+  "fig10_v504_gains": {
+    "vdam_2gpu_vs_1gpu": [
+      {
+        "label": "2x RTX 4090\n(24G, 24C)",
+        "tier": "4090",
+        "v503_2gpu_s": 158.25,
+        "v504_1gpu_s": 127.58,
+        "v504_2gpu_s": 108.02
+      },
+      {
+        "label": "2x PRO 4000\nBlkW (24G)",
+        "tier": "blackwell",
+        "v503_2gpu_s": 159.2,
+        "v504_1gpu_s": 136.39,
+        "v504_2gpu_s": 115.98
+      },
+      {
+        "label": "2x RTX 4000\nAda (20G, ACS)",
+        "tier": "ada4k",
+        "v503_2gpu_s": 167.6,
+        "v504_1gpu_s": 165.45,
+        "v504_2gpu_s": 131.37
+      },
+      {
+        "label": "3080 Ti + 2080 Ti\n(12G + 11G)",
+        "tier": "3080ti",
+        "v503_2gpu_s": 202.65,
+        "v504_1gpu_s": 195.14,
+        "v504_2gpu_s": 177.72
+      }
+    ],
+    "multibody_5ws": [
+      {
+        "label": "2x RTX 4090\n(105k, 5 it)",
+        "tier": "4090",
+        "v503_s": 543.7,
+        "v504_s": 330.24
+      },
+      {
+        "label": "2x PRO 4000\nBlkW (105k, 5 it)",
+        "tier": "blackwell",
+        "v503_s": 725.46,
+        "v504_s": 355.8
+      },
+      {
+        "label": "2x RTX 4000\nAda (105k, 5 it)",
+        "tier": "ada4k",
+        "v503_s": 792.74,
+        "v504_s": 521.8
+      },
+      {
+        "label": "3080Ti+2080Ti\n(105k, 2 it)",
+        "tier": "3080ti",
+        "v503_s": 598.54,
+        "v504_s": 373.26
+      },
+      {
+        "label": "Q5000+2080Ti\n(10k, 2 it)",
+        "tier": "q5000",
+        "v503_s": 170.29,
+        "v504_s": 119.6
+      }
+    ],
+    "tight_vram_slab_and_l2": [
+      {
+        "label": "1083^3 Slab\n3080 Ti 12G",
+        "tier": "3080ti",
+        "v503_s": 69.28,
+        "v504_s": 61.39
+      },
+      {
+        "label": "1083^3 Slab\n2080 Ti 11G",
+        "tier": "2080ti",
+        "v503_s": 76.97,
+        "v504_s": 67.24
+      },
+      {
+        "label": "1083^3 Slab\nQ5000 16G",
+        "tier": "q5000",
+        "v503_s": 94.87,
+        "v504_s": 78.72
+      },
+      {
+        "label": "1083^3 Slab\n2080 Ti (4C)",
+        "tier": "2080ti",
+        "v503_s": 138.58,
+        "v504_s": 121.37
+      },
+      {
+        "label": "Small-L2 it021\nQ5000 (4M L2)",
+        "tier": "q5000",
+        "v503_s": 91.65,
+        "v504_s": 79.09
+      }
+    ],
+    "group_a_real_nfs": [
+      {
+        "label": "Async 3D Ckpt\n(360^3 NFS)",
+        "v503_s": 60.0,
+        "v504_s": 51.5,
+        "note": "1.17x"
+      },
+      {
+        "label": "MotionCorr\nPrefetch (NFS)",
+        "v503_s": 26.19,
+        "v504_s": 24.62,
+        "note": "1.06x"
+      },
+      {
+        "label": "Subtract\nStage-Out (NFS)",
+        "v503_s": 8.56,
+        "v504_s": 7.78,
+        "note": "1.10x"
+      },
+      {
+        "label": "NVMe Cache\nSelect Subset",
+        "v503_s": 32.42,
+        "v504_s": 30.38,
+        "note": "60/60 hits\n0 NFS reads"
+      }
+    ],
+    "blush_auto_bench": {
+      "blackwell_fp32_ms": 6.17,
+      "blackwell_bf16_ms": 4.86,
+      "blackwell_choice": "bf16 (1.27x)",
+      "ada_4090_choice": "fp32 (avoids +15% Ada BF16 slowdown)"
     }
   }
 }

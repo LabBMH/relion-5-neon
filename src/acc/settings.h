@@ -113,7 +113,7 @@ inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 	return base;
 }
 
-// Runtime toggle for v5.1 2-GPU Class2D VDAM acceleration (RELION_VDAM_MGPU_OPT):
+// Runtime toggle for v5.0.4 2-GPU Class2D VDAM acceleration (RELION_VDAM_MGPU_OPT):
 //   0 = legacy v5.0.3 behavior (uncapped 2D GPU scorers, per-iter M-step scratch free,
 //       3*K peer D2H backprojector transfers, 2x PCIe projector broadcast, non-recycling pool loader)
 //   1 = hardware-adaptive 2D GPU scorer cap, persistent 2D M-step scratch, GPU-packed 1-transfer/P2P
@@ -175,13 +175,12 @@ inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1, int nr_gpus
 			}
 		}
 		base = single_gpu ? (cb * 2) : cb;
-		if (ranks_on_gpu >= 2)
-			base = std::max(2, base / ranks_on_gpu);
 	}
 #else
 	(void)dev_id;
-	(void)ranks_on_gpu;
 #endif
+	if (ranks_on_gpu >= 2)
+		base = std::max(2, base / ranks_on_gpu);
 	return base;
 }
 
@@ -203,7 +202,7 @@ inline int getReconSlabGpuMode()
 	return mode;
 }
 
-// Runtime toggle for v5.1 double-buffered 2-stream Z-pencil + pinned host-staged slab overlap
+// Runtime toggle for v5.0.4 double-buffered 2-stream Z-pencil + pinned host-staged slab overlap
 // (RELION_RECON_SLAB_2STREAM):
 //   0 = legacy single-stream unpinned slab path (v5.0.3 behavior)
 //   1 = double-buffered 2-stream Z-pencil, coalesced tiled Z-transpose, pinned double-buffered host staging & fused update/prepare [default]
@@ -317,7 +316,7 @@ inline int getBlushMpiParallelMode()
 	return mode;
 }
 
-// Runtime toggle for v5.1 Multi-Body GPU acceleration (RELION_MULTIBODY_GPU_OPT):
+// Runtime toggle for v5.0.4 Multi-Body GPU acceleration (RELION_MULTIBODY_GPU_OPT):
 //   0 = off (legacy: only nr_bodies projectors on GPU, host/sync subtraction path, D10/I82 gated)
 //   1 = on  (default: upload overlap projectors when VRAM allows, fused zero-sync GPU subtraction/mask/shift,
 //            enable D10 sparse coarse->fine and I82 bitmap fine-job emission for multi-body)

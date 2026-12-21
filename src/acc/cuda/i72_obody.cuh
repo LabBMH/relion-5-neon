@@ -497,7 +497,7 @@ inline void compareTail(const double *hi, const double *di, const double *hn, co
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// v5.1 Fused zero-sync Multi-Body GPU subtraction + FP32 circular soft-mask + FP64 body shift.
+// v5.0.4 Fused zero-sync Multi-Body GPU subtraction + FP32 circular soft-mask + FP64 body shift.
 // Uses persistent per-(thread, device) GPU workspace (no per-particle cudaMalloc/cudaFree) and
 // zero intermediate D2H synchronizations (cosineFilterFromSums replaces two getSumOnDevice syncs).
 // Preserves exact FP64 obody_sum, CTF multiplication, unmasked subtraction, and Fourier shift math,

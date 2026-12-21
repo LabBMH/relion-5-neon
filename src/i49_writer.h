@@ -10,7 +10,7 @@
 // Runtime toggles:
 //   RELION_I49_ASYNCWRITE=0  -> disable all async writes (fully synchronous)
 //   RELION_ASYNC_3D_WRITE=0  -> v5.0.3 behavior (2D VDAM + Refine3D half-maps only)
-//   RELION_ASYNC_3D_WRITE=1  -> v5.1 default (adds Class3D/MultiBody maps, _unfil.mrc, STAR checkpoints)
+//   RELION_ASYNC_3D_WRITE=1  -> v5.0.4 default (adds Class3D/MultiBody maps, _unfil.mrc, STAR checkpoints)
 //   RELION_ASYNC_3D_WRITE=2  -> live self-check (verifies every async-written .mrc and .star byte-for-byte)
 //   RELION_ASYNC_WRITE_MAX_MB -> bounded in-flight RAM budget (default 2048 MiB)
 #include "src/image.h"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate all 9 unified, publication-grade benchmark figures for RELION-5 Neon.
+Generate all 10 unified, publication-grade benchmark figures for RELION-5 Neon.
 Reads canonical 100% public measurements from benchmark_data.json in the same directory.
 
 Design rules:
@@ -557,14 +557,15 @@ def make_fig6(data):
     ax2.set_title("B. Gold-Standard Cryo-EM Compliance Audit (100% PASS)")
     ax2.grid(axis="x", alpha=0.7)
     nc = data["fig6_tuning_gold"]["null_6A_controls"]
-    ec_str = data["metadata"].get("edge_cases_pass", "100/100")
+    js_str = data["metadata"].get("stock51_jobstar_compat", "18/18").split()[0]
     ax2.text(0.98, 0.03,
              f"_rlnRandomSubset mismatches: 0 / 105,247\n"
-             f">6 A Phase-Rand Null: Stock {nc['stock_res_A']:.2f} A |\n"
-             f"  PPS {nc['pps_res_A']:.2f} A | DynMask {nc['dynmask_res_A']:.2f} A (no overfit in test)\n"
-             f"Half-2 Canary: 0.0000 | Edge Cases: {ec_str} | Stock 5.1.1 job.star: 13/13",
-             transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.4,
-             bbox=dict(boxstyle="round,pad=0.32", facecolor="#E6F7F2", edgecolor=C_NEON))
+             f">6 A Null: Stock {nc['stock_res_A']:.2f} A | PPS {nc['pps_res_A']:.2f} A |\n"
+             f"  DynMask {nc['dynmask_res_A']:.2f} A (no overfit in test)\n"
+             f"Half-2 Canary: 0.0000 | Edge: 100/100 + v5.0.4 =2\n"
+             f"Stock 5.1.1 default job.star: {js_str} (0 warnings)",
+             transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.0,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#E6F7F2", edgecolor=C_NEON))
 
     fig.suptitle(f"RELION-5 Neon {ver}: Multi-Workstation Saturation Tuning & Gold-Standard Verification",
                  fontsize=13.0, fontweight="bold", y=0.98)
@@ -831,6 +832,140 @@ def make_fig9(data):
     return out
 
 
+# ==============================================================================
+# FIGURE 10 (NEW): RELION-5 Neon v5.0.4 Release Gains Over v5.0.3 (Group A + B)
+# ==============================================================================
+def make_fig10(data):
+    d10 = data["fig10_v504_gains"]
+    fig, axes = plt.subplots(2, 2, figsize=(17.4, 10.8))
+    ax1, ax2, ax3, ax4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+
+    # Panel A: 2-GPU Class2D VDAM vs 1-GPU across all 4 2-GPU workstations
+    vd = d10["vdam_2gpu_vs_1gpu"]
+    xa = np.arange(len(vd))
+    wa = 0.26
+    v_old2 = [r["v503_2gpu_s"] for r in vd]
+    v_new1 = [r["v504_1gpu_s"] for r in vd]
+    v_new2 = [r["v504_2gpu_s"] for r in vd]
+    cols_a = [TIER_COL[r["tier"]][0] for r in vd]
+    edgs_a = [TIER_COL[r["tier"]][1] for r in vd]
+
+    ba0 = ax1.bar(xa - wa, v_old2, wa, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="v5.0.3 2-GPU VDAM")
+    ba1 = ax1.bar(xa,      v_new1, wa, color="#B6C2CF", edgecolor="#424A53", linewidth=0.75, label="v5.0.4 1-GPU VDAM")
+    ba2 = ax1.bar(xa + wa, v_new2, wa, color=cols_a, edgecolor=edgs_a, linewidth=0.9, label="v5.0.4 2-GPU VDAM (fastest)")
+    annotate_vbars(ax1, ba0, "{:.0f}s", fontsize=7.0, color=C_MUTED, dy=2)
+    annotate_vbars(ax1, ba1, "{:.0f}s", fontsize=7.0, color="#424A53", dy=2)
+    for b, o, n, ec in zip(ba2, v_old2, v_new2, edgs_a):
+        ax1.annotate(f"{n:.0f}s\n{o/n:.2f}x", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.2, color=ec, fontweight="bold")
+    ax1.set_ylim(0, 265)
+    ax1.set_ylabel("Wall Time (seconds, 80S 105k K=100 200 it)")
+    ax1.set_title("A. 2-GPU Class2D VDAM Beats 1-GPU on Every 2-GPU Host")
+    ax1.set_xticks(xa)
+    ax1.set_xticklabels([r["label"] for r in vd], fontsize=8.0)
+    ax1.grid(axis="y", alpha=0.7)
+    ax1.legend(loc="upper left", fontsize=7.8)
+
+    # Panel B: Multi-Body 2-Body Zero-Copy GPU Acceleration Across All 5 Workstations
+    mb = d10["multibody_5ws"]
+    xb = np.arange(len(mb))
+    wb = 0.36
+    mb_old = [r["v503_s"] for r in mb]
+    mb_new = [r["v504_s"] for r in mb]
+    cols_b = [TIER_COL[r["tier"]][0] for r in mb]
+    edgs_b = [TIER_COL[r["tier"]][1] for r in mb]
+
+    bb0 = ax2.bar(xb - wb/2, mb_old, wb, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="v5.0.3 (RELION_MULTIBODY_GPU_OPT=0)")
+    bb1 = ax2.bar(xb + wb/2, mb_new, wb, color=cols_b, edgecolor=edgs_b, linewidth=0.85, label="v5.0.4 Zero-Copy Multi-Body GPU (0 OOMs)")
+    annotate_vbars(ax2, bb0, "{:.0f}s", fontsize=7.2, color=C_MUTED, dy=2)
+    for b, o, n, ec in zip(bb1, mb_old, mb_new, edgs_b):
+        ax2.annotate(f"{n:.0f}s\n{o/n:.2f}x", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.3, color=ec, fontweight="bold")
+    ax2.set_ylim(0, 960)
+    ax2.set_ylabel("Wall Time (seconds, lower is faster)")
+    ax2.set_title("B. Multi-Body 2-Body GPU Acceleration Across All 5 Workstations")
+    ax2.set_xticks(xb)
+    ax2.set_xticklabels([r["label"] for r in mb], fontsize=7.9)
+    ax2.grid(axis="y", alpha=0.7)
+    ax2.legend(loc="upper right", fontsize=7.7)
+    ax2.text(0.98, 0.78,
+             "Stock PP Parity: exact 3.6000 A (60S) & 3.8592 A (40S)\n"
+             "Half-2 Canary: 0/980 H1 diffs | =2 check: 32/32 PASS",
+             transform=ax2.transAxes, ha="right", va="top", fontsize=7.4,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#E6F7F2", edgecolor=C_NEON))
+
+    # Panel C: Tight-VRAM 2-Stream 1083^3 Slab & Small-L2 diff2_fine Swizzling
+    tl = d10["tight_vram_slab_and_l2"]
+    xc = np.arange(len(tl))
+    wc = 0.36
+    tl_old = [r["v503_s"] for r in tl]
+    tl_new = [r["v504_s"] for r in tl]
+    cols_c = [TIER_COL[r["tier"]][0] for r in tl]
+    edgs_c = [TIER_COL[r["tier"]][1] for r in tl]
+
+    bc0 = ax3.bar(xc - wc/2, tl_old, wc, color=C_STOCK, edgecolor="#424A53", linewidth=0.7, label="v5.0.3 (single-stream / unswizzled fine)")
+    bc1 = ax3.bar(xc + wc/2, tl_new, wc, color=cols_c, edgecolor=edgs_c, linewidth=0.85, label="v5.0.4 (2-stream slab / small-L2 fine)")
+    annotate_vbars(ax3, bc0, "{:.1f}s", fontsize=7.2, color=C_MUTED, dy=2)
+    for b, o, n, ec in zip(bc1, tl_old, tl_new, edgs_c):
+        ax3.annotate(f"{n:.1f}s\n{o/n:.2f}x", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.3, color=ec, fontweight="bold")
+    ax3.set_ylim(0, 175)
+    ax3.set_ylabel("Wall Time (seconds, lower is faster)")
+    ax3.set_title("C. Tight-VRAM 1083^3 2-Stream Slab (11-16G) & Small-L2 Fine")
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in tl], fontsize=7.9)
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper left", fontsize=7.7)
+    ba = d10["blush_auto_bench"]
+    ax3.text(0.02, 0.78,
+             f"24G cards stay 100% GPU-resident (0 regression)\n"
+             f"Blush opt-in auto-bench (default fp32):\n"
+             f"  Blackwell: {ba['blackwell_fp32_ms']:.2f} -> {ba['blackwell_bf16_ms']:.2f} ms ({ba['blackwell_choice']})\n"
+             f"  Ada/Ampere/Turing: {ba['ada_4090_choice']}",
+             transform=ax3.transAxes, ha="left", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#EEF6FC", edgecolor=C_BLKW))
+
+    # Panel D: Real-NFS Group A Slow-Storage Acceleration
+    ga = d10["group_a_real_nfs"]
+    xd = np.arange(len(ga))
+    wd = 0.36
+    ga_old = [r["v503_s"] for r in ga]
+    ga_new = [r["v504_s"] for r in ga]
+
+    bd0 = ax4.bar(xd - wd/2, ga_old, wd, color=C_WARN, edgecolor="#8A3B00", linewidth=0.7, label="v5.0.3 / Legacy NFS (mode=0)")
+    bd1 = ax4.bar(xd + wd/2, ga_new, wd, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label="v5.0.4 Slow-Storage & NVMe Cache (mode=1)")
+    annotate_vbars(ax4, bd0, "{:.1f}s", fontsize=7.3, color="#8A3B00", dy=2)
+    for b, n, r in zip(bd1, ga_new, ga):
+        ax4.annotate(f"{n:.1f}s\n{r['note']}", xy=(b.get_x() + b.get_width()/2.0, n),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.2, color=C_NEON_D, fontweight="bold")
+    ax4.set_ylim(0, 82)
+    ax4.set_ylabel("Wall Time on Real Shared NFS (seconds)")
+    ax4.set_title("D. Real-NFS Slow-Storage Pipeline & Persistent NVMe Cache")
+    ax4.set_xticks(xd)
+    ax4.set_xticklabels([r["label"] for r in ga], fontsize=8.0)
+    ax4.grid(axis="y", alpha=0.7)
+    ax4.legend(loc="upper right", fontsize=7.8)
+    ax4.text(0.98, 0.77,
+             "Persistent NVMe Cache (MPI lazy copy-on-first-pass):\n"
+             "  Survives 50% Select subset (60/60 hits, 0 NFS reads)\n"
+             "  =2 self-check: 4,499 chunks / 3,104 MiB byte-exact\n"
+             "  Legacy scratch: 100% PASS | Stock job.star: 18/18",
+             transform=ax4.transAxes, ha="right", va="top", fontsize=7.3,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#FFF8E6", edgecolor=C_ALT))
+
+    fig.suptitle("RELION-5 Neon v5.0.4 Release Gains Over v5.0.3 (All 11 Group A + Group B Items, Math-Preserving)",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig10_v504_release_gains.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
 def main():
     data = load_data()
     outs = [
@@ -845,6 +980,8 @@ def main():
     ]
     if "fig9_v503_gains" in data:
         outs.append(make_fig9(data))
+    if "fig10_v504_gains" in data:
+        outs.append(make_fig10(data))
     for p in outs:
         print(f"Generated {p.name} ({p.stat().st_size:,} B)")
 

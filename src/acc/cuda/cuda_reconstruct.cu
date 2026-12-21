@@ -666,7 +666,7 @@ __global__ void k_windowFourierDownsizeAndCenterSignSlab(
 
 // Reusable exact FP64 2D-XY + 1D-Z slab/pencil 3D cuFFT executor.
 // Replaces multi-GB 3D Bluestein workspaces (17-34 GiB at 512^3) with ~100-300 MiB total workspace.
-// v5.1: supports double-buffered 2-stream Z-pencil/2D-XY overlap + coalesced 16x16 tiled Z-transpose.
+// v5.0.4: supports double-buffered 2-stream Z-pencil/2D-XY overlap + coalesced 16x16 tiled Z-transpose.
 struct SlabFft3DExecutor
 {
 	int N = 0;

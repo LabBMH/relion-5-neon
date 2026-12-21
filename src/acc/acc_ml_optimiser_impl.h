@@ -1612,7 +1612,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 
 			// I72-G1 (adapted from genisvalentin/relion): GPU other-body projection sum using
 			// Neon's zero-VRAM mdlComplexPoint texture when all needed projectors are on GPU.
-			// v5.1 RELION_MULTIBODY_GPU_OPT: when eligible, keep the entire obody_sum -> CTF ->
+			// v5.0.4 RELION_MULTIBODY_GPU_OPT: when eligible, keep the entire obody_sum -> CTF ->
 			// window-up -> cuFFT -> zero-sync cosineFilterFromSums -> cuFFT -> window-down ->
 			// subtract -> FP64 shift pipeline resident in a persistent per-(thread, device) workspace
 			// with a single stream sync at the end.

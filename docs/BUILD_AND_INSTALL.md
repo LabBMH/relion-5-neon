@@ -1,6 +1,6 @@
 # Build & Installation Guide
 
-This guide covers building **RELION-5 Neon** (`v5.0.0`) from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, running the built-in test suites, and optionally installing the out-of-process companion tools under `neon_tools/`.
+This guide covers building **RELION-5 Neon** (`v5.0.4`) from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, running the built-in test suites, and optionally installing the out-of-process companion tools under `neon_tools/`.
 
 ---
 
