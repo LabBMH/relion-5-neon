@@ -75,7 +75,7 @@ Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush a
 
 ## Quick Install & Validation
 
-See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for prerequisites, custom multi-arch cluster builds (`--cuda-arch "75;86;89;120"`), and validation steps. Both commands below auto-detect GPUs, build with `-O3 -march=native` (and `Ninja` if available), run all Catch2 tests, and run the SPA + STA smoke test:
+See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for Linux prerequisite commands (`apt` / `dnf`, CUDA 12.4+), multi-arch cluster builds (`--cuda-arch "75;86;89;120"`), and validation steps. Both commands below check prerequisites upfront, auto-detect GPUs, compile with `-O3 -march=native` (and `Ninja` if available), run all Catch2 tests, and run the SPA + STA smoke test:
 
 ```bash
 # Core RELION-5 Neon only (SPA + Cryo-ET/STA + relion_neon_diag)

@@ -31,6 +31,7 @@ INSTALL_PREFIX=""
 PYTHON_EXE=""
 JOBS="$(nproc)"
 BUILD_TESTS=1
+BUILD_GUI=1
 BUILD_PPS_EXP=0
 SKIP_VERIFY=0
 CLEAN_BUILD=0
@@ -61,6 +62,7 @@ Core options:
   --python PATH            Explicit Python executable for RELION conda wrappers
   -j, --jobs N             Parallel build jobs (default: nproc=${JOBS})
   --with-pps-exp           Also compile experimental relion_refine_pps_exp[_mpi]
+  --no-gui                 Build without FLTK GUI (-DGUI=OFF, for headless nodes)
   --no-tests               Skip building and running the Catch2 test binary
   --skip-verify            Skip post-build Catch2 and verify_relion_neon.sh checks
   --clean-build            Remove existing build directory before configuring
@@ -82,6 +84,7 @@ while [[ $# -gt 0 ]]; do
         --python)          PYTHON_EXE="$2"; shift 2 ;;
         -j|--jobs)         JOBS="$2"; shift 2 ;;
         --with-pps-exp)    BUILD_PPS_EXP=1; shift ;;
+        --no-gui)          BUILD_GUI=0; shift ;;
         --no-tests)        BUILD_TESTS=0; shift ;;
         --skip-verify)     SKIP_VERIFY=1; shift ;;
         --clean-build)     CLEAN_BUILD=1; shift ;;
@@ -142,35 +145,89 @@ detect_conda_bin() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Check required host tools & compilers
+# 1. Preflight check for required host tools, compilers, and C/C++ libraries
 # ---------------------------------------------------------------------------
 echo "================================================================"
 echo " RELION-5 Neon Installer"
 echo " Repo: ${REPO_DIR}"
 echo "================================================================"
 
-for req in cmake git; do
+MISSING_DEPS=()
+for req in cmake git mpicxx mpirun; do
     if ! command -v "${req}" >/dev/null 2>&1; then
-        echo "ERROR: Required command not found in PATH: ${req}" >&2
-        exit 1
+        MISSING_DEPS+=("${req}")
     fi
 done
+
+CXX_BIN="${CXX:-g++}"
+if ! command -v "${CXX_BIN}" >/dev/null 2>&1; then
+    MISSING_DEPS+=("${CXX_BIN}")
+fi
+
+check_header() {
+    local hdr="$1"
+    local label="$2"
+    if [[ -f "/usr/include/${hdr}" || -f "/usr/local/include/${hdr}" ]]; then
+        return 0
+    fi
+    if command -v "${CXX_BIN}" >/dev/null 2>&1; then
+        if printf '#include <%s>\n' "${hdr}" | "${CXX_BIN}" -E -x c++ - >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    MISSING_DEPS+=("${label}")
+}
+
+check_header "fftw3.h" "fftw3 headers (libfftw3-dev / fftw-devel)"
+check_header "tiff.h"  "libtiff headers (libtiff-dev / libtiff-devel)"
+check_header "png.h"   "libpng headers (libpng-dev / libpng-devel)"
+check_header "zlib.h"  "zlib headers (zlib1g-dev / zlib-devel)"
+if [[ "${BUILD_GUI}" -eq 1 ]]; then
+    check_header "FL/Fl.H" "FLTK headers (libfltk1.3-dev / fltk-devel; or pass --no-gui)"
+fi
 
 if [[ "${WITH_TOOLS}" -eq 1 ]]; then
     for req in patch tar; do
         if ! command -v "${req}" >/dev/null 2>&1; then
-            echo "ERROR: Required command for --with-tools not found in PATH: ${req}" >&2
-            exit 1
+            MISSING_DEPS+=("${req}")
         fi
     done
-    if tool_enabled ctffind5 && ! command -v curl >/dev/null 2>&1; then
-        echo "ERROR: curl is required to build CTFFIND 5.0.2 (static wxBase download)" >&2
-        exit 1
+    if tool_enabled ctffind5; then
+        for req in curl bzip2; do
+            if ! command -v "${req}" >/dev/null 2>&1; then
+                MISSING_DEPS+=("${req}")
+            fi
+        done
     fi
 fi
 
+if [[ "${#MISSING_DEPS[@]}" -gt 0 ]]; then
+    echo "ERROR: Missing required system prerequisites:" >&2
+    for dep in "${MISSING_DEPS[@]}"; do
+        echo "  - ${dep}" >&2
+    done
+    echo "" >&2
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "Install prerequisites on Ubuntu / Debian:" >&2
+        echo "  sudo apt-get update && sudo apt-get install -y \\" >&2
+        echo "    build-essential cmake ninja-build git curl bzip2 patch pkg-config \\" >&2
+        echo "    openmpi-bin libopenmpi-dev libfftw3-dev libtiff-dev libpng-dev zlib1g-dev \\" >&2
+        echo "    libfltk1.3-dev libx11-dev libxft-dev libxext-dev" >&2
+    elif command -v dnf >/dev/null 2>&1; then
+        echo "Install prerequisites on Rocky / AlmaLinux / RHEL / Fedora:" >&2
+        echo "  sudo dnf install -y \\" >&2
+        echo "    gcc gcc-c++ make cmake ninja-build git curl bzip2 patch pkgconf-pkg-config \\" >&2
+        echo "    openmpi-devel fftw-devel libtiff-devel libpng-devel zlib-devel \\" >&2
+        echo "    fltk-devel libX11-devel libXft-devel libXext-devel" >&2
+        echo "  # On RHEL/Rocky/AlmaLinux, also load OpenMPI into PATH:" >&2
+        echo "  # module load mpi/openmpi-x86_64" >&2
+    else
+        echo "See docs/BUILD_AND_INSTALL.md for the full prerequisite list." >&2
+    fi
+    exit 1
+fi
+
 # Warn if GCC < 8 (required for <charconv> in metadata_table.cpp)
-CXX_BIN="${CXX:-g++}"
 if command -v "${CXX_BIN}" >/dev/null 2>&1; then
     GCC_MAJOR="$("${CXX_BIN}" -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
     if [[ "${GCC_MAJOR}" =~ ^[0-9]+$ && "${GCC_MAJOR}" -gt 0 && "${GCC_MAJOR}" -lt 8 ]]; then
@@ -443,7 +500,7 @@ CMAKE_ARGS=(
     -DCMAKE_BUILD_TYPE=Release
     "-DCMAKE_C_FLAGS_RELEASE=-O3 -march=native"
     "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -march=native"
-    -DGUI=ON
+    "-DGUI=$([[ "${BUILD_GUI}" -eq 1 ]] && echo ON || echo OFF)"
 )
 
 if [[ "${CPU_ONLY}" -eq 0 ]]; then

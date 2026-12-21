@@ -2,11 +2,42 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers building **RELION-5 Neon (`v5.0.5`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, installing optional out-of-process companion tools (`neon_tools/`), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.5`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
 
 ---
 
-## 1. One-Command Install (Recommended)
+## 1. Install Linux Prerequisites (Run Once)
+
+`scripts/install_relion_neon.sh` checks for all required compilers, MPI, and headers upfront and exits immediately with the exact install command if anything is missing (it does not invoke `sudo` automatically, so it stays HPC-safe).
+
+### Ubuntu / Debian (Tested on Ubuntu 24.04 LTS)
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build git curl bzip2 patch pkg-config \
+  openmpi-bin libopenmpi-dev libfftw3-dev libtiff-dev libpng-dev zlib1g-dev \
+  libfltk1.3-dev libx11-dev libxft-dev libxext-dev
+```
+
+### Rocky Linux / AlmaLinux / RHEL / Fedora
+```bash
+sudo dnf install -y \
+  gcc gcc-c++ make cmake ninja-build git curl bzip2 patch pkgconf-pkg-config \
+  openmpi-devel fftw-devel libtiff-devel libpng-devel zlib-devel \
+  fltk-devel libX11-devel libXft-devel libXext-devel
+
+# On Rocky / AlmaLinux / RHEL, load OpenMPI into PATH before building:
+module load mpi/openmpi-x86_64
+```
+*(On Rocky / AlmaLinux 8/9, `fltk-devel` requires enabling the `CRB` / `PowerTools` + `EPEL` repositories; on headless HPC nodes without GUI, pass `--no-gui` to skip FLTK.)*
+
+### Additional Requirements
+- **Compiler**: GCC 11+ recommended (`GCC >= 8` required for `<charconv>` in `src/metadata_table.cpp`). On older HPC clusters where the default MPI wrapper targets GCC 7, export `OMPI_CXX` and `OMPI_CC` pointing to GCC 8+ before running the installer.
+- **CUDA Toolkit**: CUDA 12.4+ (`12.6`-`12.9` tested; `sm_120` Blackwell requires CUDA 12.8+). For CPU-only builds, pass `--cpu-only`.
+- **Optional Python / Conda Environment** (for Blush, Topaz, pyem, spIsoNet, `relion_neon_diag`, and RELION-5 Cryo-ET Python tools): Standard RELION 5 conda environment (`relion-5.1` or `relion-5.0`, or pass `--python /path/to/python`) with PyTorch + CUDA, NumPy, SciPy, and Numba.
+
+---
+
+## 2. One-Command Install (Recommended)
 
 `scripts/install_relion_neon.sh` auto-detects your GPUs (`nvidia-smi` + `nvcc`), enables full optimization flags (`-O3 -march=native`, `Ninja` when available, all CPU cores), builds the Catch2 test suite, and runs post-build validation automatically.
 
@@ -33,22 +64,12 @@ git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./s
 | `--skip-recovar` | off | With `--with-tools`, skip creating the isolated `recovar-neon` conda environment. |
 | `--cuda-arch ARCHS` | `auto` | Override auto-detected GPU architectures (e.g. `--cuda-arch "75;86;89"` or `"75;86;89;120"` for shared multi-node builds). |
 | `--cpu-only` | off | Compile without CUDA (`-DCUDA=OFF`). |
+| `--no-gui` | off | Compile without FLTK GUI (`-DGUI=OFF`, useful on headless HPC clusters). |
 | `--prefix DIR` | none | Also install binaries and wrappers into `DIR/bin` (`cmake --install`). |
 | `--python PATH` | auto | Explicit Python executable for RELION conda wrappers (e.g. `.../envs/relion-5.0/bin/python`). |
 | `--with-pps-exp` | off | Also build experimental `relion_refine_pps_exp[_mpi]` (Deep Joint Pose+Scale PPS). |
 | `--jobs N` | `nproc` | Limit parallel compilation jobs. |
 | `--dry-run` | off | Print resolved configuration and commands without modifying anything. |
-
----
-
-## 2. Prerequisites
-
-- **OS**: Linux x86_64 (tested on Ubuntu 24.04 LTS)
-- **Compiler**: GCC 11+ recommended (`GCC >= 8` required for `<charconv>` in `src/metadata_table.cpp`; tested with GCC 13.3.0). On older HPC clusters where the default MPI wrapper targets GCC 7, export `OMPI_CXX` and `OMPI_CC` pointing to GCC 8+ before running `cmake`.
-- **CUDA Toolkit**: CUDA 12.4+ (`12.6`-`12.9` tested; `sm_120` Blackwell requires CUDA 12.8+)
-- **MPI**: Open MPI 4.1+ (or MPICH)
-- **Core Libraries**: FFTW3 (double + single precision, OpenMP/threads), `libtiff`, `libpng`, `zlib`, FLTK 1.3+ (for GUI), CMake 3.21+, `git`, `patch`, `curl` (optional `ninja` for faster builds)
-- **Optional Python Environment** (for Blush, Topaz, pyem, spIsoNet, `relion_neon_diag`, and RELION-5 Cryo-ET Python programs): Standard RELION 5 conda environment (`relion-5.1` default via `CONDA_ENV_NAME`, or pass `--python /path/to/python` / `-DPYTHON_EXE_PATH=...`) with PyTorch + CUDA, NumPy, SciPy, Numba.
 
 ---
 
