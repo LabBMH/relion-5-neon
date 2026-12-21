@@ -161,7 +161,7 @@ inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1)
 			if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess)
 			{
 				const size_t mib = prop.totalGlobalMem >> 20;
-				cb = (mib <= 13312) ? 3 : 4;
+				cb = (mib <= 9216) ? 3 : 4;
 				if (dev_id < 64)
 					cached_base2d[dev_id].store(cb, std::memory_order_release);
 			}

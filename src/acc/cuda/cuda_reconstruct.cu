@@ -973,12 +973,19 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 	bool host_staged = force_host_staged;
 	size_t io_slab_bytes = 0;
 	bool plan_fits = false;
-	for (int attempt = 0; attempt < 9; attempt++)
+	// Never evict a GPU that can fit the full device-resident volume (host_staged=false) into
+	// host_staged=true just because 2-stream auxBytes exceeded remaining headroom (e.g. 1083^3 on 24 GiB).
+	const size_t min_dev_res = buf_bytes + lut_bytes + fw_bytes + fnw_bytes + (64ULL << 20);
+	const bool prefer_dev_res = (!force_host_staged && avail > min_dev_res);
+	for (int attempt = 0; attempt < 11; attempt++)
 	{
 		if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams, use_2stream))
 		{
-			if (fft_streams > 1 && slab_z <= 8)
+			if (fft_streams > 1 && (prefer_dev_res || slab_z <= 8))
+			{
 				fft_streams = 1;
+				continue;
+			}
 			slab_z = std::max(4, slab_z / 2);
 			pencil_batch = std::max(512, pencil_batch / 2);
 			io_slab_z = std::max(4, io_slab_z / 2);
@@ -992,6 +999,31 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 			host_staged = false;
 			plan_fits = true;
 			break;
+		}
+		if (prefer_dev_res && attempt < 7)
+		{
+			// Try shrinking aux footprint or dropping to 1 FFT stream first to stay 100% GPU-resident.
+			const size_t cur_aux = fft.auxBytes();
+			fft.destroy();
+			if (fft_streams > 1 && avail > (req_dev_res - cur_aux / 2))
+			{
+				fft_streams = 1;
+				continue;
+			}
+			if (slab_z > 4 || pencil_batch > 512)
+			{
+				slab_z = std::max(4, slab_z / 2);
+				pencil_batch = std::max(512, pencil_batch / 2);
+				continue;
+			}
+			if (fft_streams > 1)
+			{
+				fft_streams = 1;
+				continue;
+			}
+			// Re-try once more below with host_staged fallback allowed
+			if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams, use_2stream))
+				continue;
 		}
 		if (avail > req_host_st)
 		{
