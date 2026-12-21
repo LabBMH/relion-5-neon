@@ -14,6 +14,7 @@
 # build/bin/ discover every companion tool automatically.
 set -euo pipefail
 
+unset LC_ALL
 export LC_NUMERIC=C
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
@@ -584,7 +585,7 @@ echo " Binaries: ${FINAL_BIN}"
 echo "================================================================"
 echo "Add to your shell profile (~/.bashrc):"
 echo "  export PATH=\"${FINAL_BIN}:\$PATH\""
-echo "  export LC_NUMERIC=C"
+echo "  unset LC_ALL && export LC_NUMERIC=C"
 echo "  export CUDA_DEVICE_ORDER=PCI_BUS_ID"
 echo "  # Optional: persistent local NVMe cache if your project lives on NFS/NAS:"
 echo "  # export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache"

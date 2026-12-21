@@ -8,6 +8,7 @@
 #   - Pass --no-gpu for a 0-VRAM / 0-GPU check.
 set -euo pipefail
 
+unset LC_ALL
 export LC_NUMERIC=C
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
@@ -147,11 +148,11 @@ else
         BEST_GPU="$(echo "${BEST_GPU_LINE}" | awk '{print $2}')"
     fi
 
-    if [[ -z "${FREE_MIB}" || "${FREE_MIB}" -lt "${MIN_FREE_MIB}" ]]; then
+    if [[ -z "${FREE_MIB}" || ! "${FREE_MIB}" =~ ^[0-9]+$ || "${FREE_MIB}" -lt "${MIN_FREE_MIB}" ]]; then
         warn "Skipped GPU test: max free VRAM is ${FREE_MIB:-0} MiB (< ${MIN_FREE_MIB} MiB safety threshold)"
     else
-        TMPDIR="$(mktemp -d /tmp/relion_neon_smoke.XXXXXX)"
-        trap 'rm -rf "${TMPDIR}"' EXIT
+        SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/relion_neon_smoke.XXXXXX")"
+        trap 'rm -rf "${SMOKE_DIR}"' EXIT
 
         # Generate tiny 32x32x32 reference + 8 synthetic 32x32 particles + STAR file (~200 KB)
         GEN_PY="${PY_EXE}"
@@ -161,7 +162,7 @@ else
         if [[ -z "${GEN_PY}" ]]; then
             fail "No python3 interpreter found to generate synthetic smoke-test MRC files"
         fi
-        "${GEN_PY}" - "${TMPDIR}" << 'PYGEN'
+        "${GEN_PY}" - "${SMOKE_DIR}" << 'PYGEN'
 import os, sys, struct, math
 
 out_dir = sys.argv[1]
@@ -242,22 +243,22 @@ PYGEN
         T0=$(LC_ALL=C date +%s.%N)
         # Run 1-iter single-process GPU refinement (0 --free_gpu_memory, --j 1, dynamic VRAM!)
         CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_refine" \
-            --i "${TMPDIR}/parts.star" \
-            --ref "${TMPDIR}/ref.mrc" \
-            --o "${TMPDIR}/run" \
+            --i "${SMOKE_DIR}/parts.star" \
+            --ref "${SMOKE_DIR}/ref.mrc" \
+            --o "${SMOKE_DIR}/run" \
             --iter 1 --K 1 --pad 1 \
             --particle_diameter 48 \
             --healpix_order 1 --offset_range 2 --offset_step 2 \
             --sym C1 --j 1 --gpu 0 --pool 8 \
             --dont_combine_weights_via_disc \
             --random_seed 42 \
-            > "${TMPDIR}/run.out" 2>&1 &
+            > "${SMOKE_DIR}/run.out" 2>&1 &
         RPID=$!
 
         PEAK_MIB=0
         while kill -0 "${RPID}" 2>/dev/null; do
-            MEM="$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | awk -F',' -v p="${RPID}" '{gsub(/ /,""); if($1==p) print $2}' || true)"
-            if [[ -n "${MEM}" && "${MEM}" -gt "${PEAK_MIB}" ]]; then
+            MEM="$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | awk -F',' -v p="${RPID}" '{gsub(/ /,""); if($1==p && $2 ~ /^[0-9]+$/) print $2}' | sort -rn | head -n 1 || true)"
+            if [[ -n "${MEM}" && "${MEM}" =~ ^[0-9]+$ && "${MEM}" -gt "${PEAK_MIB}" ]]; then
                 PEAK_MIB="${MEM}"
             fi
             sleep 0.1
@@ -269,11 +270,11 @@ PYGEN
         T1=$(LC_ALL=C date +%s.%N)
         ELAPSED="$(LC_ALL=C awk -v a="${T0}" -v b="${T1}" 'BEGIN{printf "%.2f", b-a}')"
 
-        if [[ "${RC}" -eq 0 && -s "${TMPDIR}/run_it001_class001.mrc" && -s "${TMPDIR}/run_it001_data.star" ]]; then
+        if [[ "${RC}" -eq 0 && -s "${SMOKE_DIR}/run_it001_class001.mrc" && -s "${SMOKE_DIR}/run_it001_data.star" ]]; then
             ok "GPU ${BEST_GPU} 1-iter 3D refine passed in ${ELAPSED}s (peak process VRAM: ~${PEAK_MIB} MiB, free before: ${FREE_MIB} MiB)"
         else
             fail "GPU ${BEST_GPU} smoke test failed (rc=${RC}, ${ELAPSED}s). Tail:"
-            tail -n 15 "${TMPDIR}/run.out" || true
+            tail -n 15 "${SMOKE_DIR}/run.out" || true
         fi
 
         # 7. Featherweight standalone relion_reconstruct --gpu check (~0.2s, ~150 MiB VRAM)
@@ -281,19 +282,19 @@ PYGEN
         T0_R=$(LC_ALL=C date +%s.%N)
         set +e
         CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_reconstruct" \
-            --i "${TMPDIR}/parts.star" \
-            --o "${TMPDIR}/recon.mrc" \
+            --i "${SMOKE_DIR}/parts.star" \
+            --o "${SMOKE_DIR}/recon.mrc" \
             --sym C1 --j 1 --gpu 0 \
-            > "${TMPDIR}/recon.out" 2>&1
+            > "${SMOKE_DIR}/recon.out" 2>&1
         RC_R=$?
         set -e
         T1_R=$(LC_ALL=C date +%s.%N)
         ELAPSED_R="$(LC_ALL=C awk -v a="${T0_R}" -v b="${T1_R}" 'BEGIN{printf "%.2f", b-a}')"
-        if [[ "${RC_R}" -eq 0 && -s "${TMPDIR}/recon.mrc" ]]; then
+        if [[ "${RC_R}" -eq 0 && -s "${SMOKE_DIR}/recon.mrc" ]]; then
             ok "GPU ${BEST_GPU} relion_reconstruct --gpu passed in ${ELAPSED_R}s"
         else
             fail "GPU ${BEST_GPU} relion_reconstruct --gpu failed (rc=${RC_R}, ${ELAPSED_R}s). Tail:"
-            tail -n 15 "${TMPDIR}/recon.out" || true
+            tail -n 15 "${SMOKE_DIR}/recon.out" || true
         fi
     fi
 fi

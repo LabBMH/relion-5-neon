@@ -72,11 +72,11 @@ inline bool copyFileToAtomicTarget(
 	oss << dest_path << ".tmp." << (long)getpid() << "." << nfs_tmp_seq.fetch_add(1, std::memory_order_relaxed);
 	const std::string nfs_tmp = oss.str();
 
-	int sfd = ::open(local_src.c_str(), O_RDONLY);
+	int sfd = ::open(local_src.c_str(), O_RDONLY | O_CLOEXEC);
 	if (sfd < 0)
 		REPORT_ERROR("copyFileToAtomicTarget: cannot open local stage " + local_src + ": " + std::strerror(errno));
 
-	int dfd = ::open(nfs_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+	int dfd = ::open(nfs_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0666);
 	if (dfd < 0)
 	{
 		const int err = errno;
@@ -123,7 +123,7 @@ inline bool copyFileToAtomicTarget(
 
 	if (verify_mode2)
 	{
-		int lfd = ::open(local_src.c_str(), O_RDONLY);
+		int lfd = ::open(local_src.c_str(), O_RDONLY | O_CLOEXEC);
 		if (lfd < 0)
 			REPORT_ERROR("RELION_LOCAL_STAGE_OUT=2: failed reopening local stage " + local_src);
 		std::string verr;
@@ -271,7 +271,7 @@ inline void writeBytesAtomically(const std::string &path, const void *data, size
 	oss << path << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
 	const std::string tmp_path = oss.str();
 
-	int fd = ::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+	int fd = ::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0666);
 	if (fd < 0)
 		REPORT_ERROR("writeBytesAtomically: failed to open " + tmp_path + ": " + std::strerror(errno));
 
@@ -498,7 +498,7 @@ public:
 			std::string local_tmp;
 			if (makeLocalStagePath(local_tmp))
 			{
-				fd_ = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0664);
+				fd_ = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0664);
 				if (fd_ >= 0)
 				{
 					tmp_path_ = local_tmp;
@@ -519,7 +519,7 @@ public:
 			oss << path_ << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
 			tmp_path_ = oss.str();
 
-			fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+			fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0666);
 			if (fd_ < 0)
 			{
 				const int err = errno;
@@ -738,7 +738,7 @@ public:
 		oss << path << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
 		const std::string tmp_path = oss.str();
 
-		int fd = ::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+		int fd = ::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0666);
 		if (fd < 0)
 			REPORT_ERROR("MrcsBufferedStackWriter::writeFullStack: failed to open " + tmp_path + ": " + std::strerror(errno));
 
@@ -782,7 +782,7 @@ public:
 			std::string local_tmp;
 			if (makeLocalStagePath(local_tmp))
 			{
-				int lfd = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0664);
+				int lfd = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0664);
 				if (lfd >= 0)
 				{
 					bool ok = true;

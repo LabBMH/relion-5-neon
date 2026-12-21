@@ -3,6 +3,7 @@ add_executable(tests
 		tomo_engine.cpp
 		multibody_host_mem.cpp
 		bp_compact.cpp
+		io_cache_hygiene.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)

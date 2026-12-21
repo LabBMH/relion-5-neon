@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <iostream>
+#include <locale>
 #include <mutex>
 #include <signal.h>
 #include <sstream>
@@ -159,6 +160,7 @@ struct Config
 	uint64_t budget_bytes = 500ULL << 30;
 	uint64_t min_free_bytes = 100ULL << 30;
 	uint64_t max_file_bytes = 250ULL << 30;
+	bool fsync_blobs = false;
 };
 
 std::mutex g_cfg_mtx;
@@ -166,6 +168,9 @@ Config g_cfg;
 std::atomic<bool> g_cfg_loaded{false};
 std::atomic<int> g_fast_mode{1};
 std::atomic<bool> g_fast_active{false};
+std::atomic<bool> g_fast_fsync_blobs{false};
+
+const std::string &currentBootId();
 std::atomic<bool> g_legacy_scratch_active{false};
 thread_local int t_scoped_disable_depth = 0;
 
@@ -406,15 +411,27 @@ void loadConfigLocked()
 					uint64_t fs_total = 0, fs_avail = 0;
 					const bool have_fs = queryFsSpace(dir, fs_total, fs_avail);
 
+					auto parseDoubleC = [](const char *s, double &out_v) -> bool {
+						if (s == nullptr || s[0] == '\0')
+							return false;
+						std::istringstream iss(s);
+						iss.imbue(std::locale::classic());
+						double v = 0.0;
+						if (!(iss >> v) || !std::isfinite(v))
+							return false;
+						char trailing = '\0';
+						if (iss >> trailing)
+							return false;
+						out_v = v;
+						return true;
+					};
+
 					double budget_gb = 500.0;
 					if (const char *gb_env = std::getenv("RELION_LOCAL_CACHE_GB"))
 					{
-						if (gb_env[0] != '\0')
-						{
-							double v = std::atof(gb_env);
-							if (std::isfinite(v) && v > 0.0)
-								budget_gb = v;
-						}
+						double v = 0.0;
+						if (parseDoubleC(gb_env, v) && v > 0.0)
+							budget_gb = v;
 					}
 					else if (have_fs && fs_total > 0)
 					{
@@ -432,12 +449,9 @@ void loadConfigLocked()
 					double min_free_gb = 100.0;
 					if (const char *mf_env = std::getenv("RELION_LOCAL_CACHE_MIN_FREE_GB"))
 					{
-						if (mf_env[0] != '\0')
-						{
-							double v = std::atof(mf_env);
-							if (std::isfinite(v) && v >= 0.0)
-								min_free_gb = v;
-						}
+						double v = 0.0;
+						if (parseDoubleC(mf_env, v) && v >= 0.0)
+							min_free_gb = v;
 					}
 					else if (have_fs && fs_total < (300ULL << 30))
 					{
@@ -449,12 +463,9 @@ void loadConfigLocked()
 					double max_file_gb = 0.0;
 					if (const char *mxf_env = std::getenv("RELION_LOCAL_CACHE_MAX_FILE_GB"))
 					{
-						if (mxf_env[0] != '\0')
-						{
-							double v = std::atof(mxf_env);
-							if (std::isfinite(v) && v > 0.0)
-								max_file_gb = v;
-						}
+						double v = 0.0;
+						if (parseDoubleC(mxf_env, v) && v > 0.0)
+							max_file_gb = v;
 					}
 					if (max_file_gb > 0.0)
 						c.max_file_bytes = static_cast<uint64_t>(std::min(max_file_gb, 1e6) * 1024.0 * 1024.0 * 1024.0);
@@ -465,9 +476,20 @@ void loadConfigLocked()
 		}
 	}
 
+	c.fsync_blobs = (tomoIoOptMode() == 0);
+	if (!c.fsync_blobs)
+	{
+		const char *fs_env = std::getenv("RELION_LOCAL_CACHE_FSYNC");
+		if (fs_env != nullptr && fs_env[0] != '\0' && std::atoi(fs_env) != 0)
+			c.fsync_blobs = true;
+		else if (currentBootId().empty())
+			c.fsync_blobs = true; // Non-Linux fallback when boot_id is unavailable
+	}
+
 	g_cfg = c;
 	g_fast_mode.store(c.mode, std::memory_order_relaxed);
 	g_fast_active.store(c.configured && c.mode > 0, std::memory_order_release);
+	g_fast_fsync_blobs.store(c.fsync_blobs, std::memory_order_release);
 	g_cfg_loaded.store(true, std::memory_order_release);
 
 	static std::atomic<bool> atexit_registered{false};
@@ -561,8 +583,35 @@ struct MetaRecord
 	uint64_t size = 0;
 	int64_t mtime_sec = 0;
 	int64_t mtime_nsec = 0;
+	std::string boot_id; // non-empty for un-fsynced entries; must match currentBootId()
 	bool valid = false;
 };
+
+const std::string& currentBootId()
+{
+	static const std::string id = []() -> std::string {
+#ifdef __linux__
+		int fd = ::open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+		if (fd >= 0)
+		{
+			char b[128];
+			ssize_t n = ::read(fd, b, sizeof(b) - 1);
+			::close(fd);
+			if (n > 0)
+			{
+				b[n] = '\0';
+				std::string s(b);
+				while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+					s.pop_back();
+				if (!s.empty())
+					return s;
+			}
+		}
+#endif
+		return std::string();
+	}();
+	return id;
+}
 
 MetaRecord readMetaFile(const std::string &meta_path)
 {
@@ -647,6 +696,10 @@ MetaRecord readMetaFile(const std::string &meta_path)
 			if (parseI64Strict(v, rec.mtime_nsec))
 				have_nsec = true;
 		}
+		else if (k == "boot_id" && !v.empty())
+		{
+			rec.boot_id = v;
+		}
 	}
 	rec.valid = (have_v && have_path && have_size && have_sec && have_nsec);
 	return rec;
@@ -654,24 +707,22 @@ MetaRecord readMetaFile(const std::string &meta_path)
 
 bool shouldFsyncCacheBlobs()
 {
-	if (tomoIoOptMode() == 0)
-		return true;
-	static const bool force_fsync = []() -> bool {
-		const char *env = std::getenv("RELION_LOCAL_CACHE_FSYNC");
-		return (env != nullptr && env[0] != '\0' && std::atoi(env) != 0);
-	}();
-	return force_fsync;
+	return g_fast_fsync_blobs.load(std::memory_order_acquire);
 }
 
 bool writeMetaAtomic(const std::string &meta_path, const std::string &tmp_meta_path,
                      const std::string &canonical_path, const struct stat &src_st)
 {
+	const bool do_fsync = shouldFsyncCacheBlobs();
 	std::ostringstream oss;
+	oss.imbue(std::locale::classic());
 	oss << "v=1\n"
 	    << "path=" << canonical_path << "\n"
 	    << "size=" << static_cast<uint64_t>(src_st.st_size) << "\n"
 	    << "mtime_sec=" << static_cast<int64_t>(src_st.st_mtim.tv_sec) << "\n"
 	    << "mtime_nsec=" << static_cast<int64_t>(src_st.st_mtim.tv_nsec) << "\n";
+	if (!do_fsync && !currentBootId().empty())
+		oss << "boot_id=" << currentBootId() << "\n";
 	const std::string data = oss.str();
 
 	int fd = ::open(tmp_meta_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
@@ -679,7 +730,7 @@ bool writeMetaAtomic(const std::string &meta_path, const std::string &tmp_meta_p
 		return false;
 	(void)::fchmod(fd, 0664);
 	bool ok = writeAll(fd, data.data(), data.size());
-	if (ok && shouldFsyncCacheBlobs() && ::fdatasync(fd) != 0)
+	if (ok && do_fsync && ::fdatasync(fd) != 0)
 		ok = false;
 	if (::close(fd) != 0)
 		ok = false;
@@ -698,6 +749,8 @@ bool writeMetaAtomic(const std::string &meta_path, const std::string &tmp_meta_p
 
 bool metaMatchesSource(const MetaRecord &rec, const std::string &canonical_path, const struct stat &src_st)
 {
+	if (!rec.boot_id.empty() && rec.boot_id != currentBootId())
+		return false;
 	return rec.valid &&
 	       rec.path == canonical_path &&
 	       rec.size == static_cast<uint64_t>(src_st.st_size) &&
@@ -1113,8 +1166,10 @@ OpenResult openForRead(const std::string &src_path)
 	std::string canonical_path;
 	if (::realpath(src_path.c_str(), rp_buf) != nullptr)
 		canonical_path = rp_buf;
-	else
+	else if (!src_path.empty() && src_path[0] == '/')
 		canonical_path = src_path;
+	else
+		return out; // Never hash a CWD-dependent relative path on realpath() failure
 
 	// Reject paths containing newlines (incompatible with line-oriented .meta sidecar)
 	if (canonical_path.find('\n') != std::string::npos || canonical_path.find('\r') != std::string::npos)
@@ -1430,7 +1485,13 @@ bool ingestFromLocalFile(const std::string &nfs_dest_path, const std::string &lo
 		return false;
 
 	char rp_buf[PATH_MAX];
-	std::string canonical_dest = (::realpath(nfs_dest_path.c_str(), rp_buf) != nullptr) ? std::string(rp_buf) : nfs_dest_path;
+	std::string canonical_dest;
+	if (::realpath(nfs_dest_path.c_str(), rp_buf) != nullptr)
+		canonical_dest = rp_buf;
+	else if (!nfs_dest_path.empty() && nfs_dest_path[0] == '/')
+		canonical_dest = nfs_dest_path;
+	else
+		return false; // Never hash a CWD-dependent relative path on realpath() failure
 	if (canonical_dest.find('\n') != std::string::npos || canonical_dest.find('\r') != std::string::npos)
 		return false;
 
@@ -1454,7 +1515,32 @@ bool ingestFromLocalFile(const std::string &nfs_dest_path, const std::string &lo
 	{
 		// Atomic same-FS ownership transfer (zero copy & no shared-inode mutation risk!)
 		if (::rename(local_staged_path.c_str(), tmp_blob.c_str()) == 0)
-			staged_ok = true;
+		{
+			(void)::chmod(tmp_blob.c_str(), 0664);
+			if (shouldFsyncCacheBlobs())
+			{
+				int dfd = ::open(tmp_blob.c_str(), O_RDWR | O_CLOEXEC);
+				if (dfd < 0)
+					dfd = ::open(tmp_blob.c_str(), O_RDONLY | O_CLOEXEC);
+				if (dfd >= 0)
+				{
+					const bool sync_ok = (::fdatasync(dfd) == 0);
+					const bool close_ok = (::close(dfd) == 0);
+					if (sync_ok && close_ok)
+						staged_ok = true;
+					else
+						(void)::unlink(tmp_blob.c_str());
+				}
+				else
+				{
+					(void)::unlink(tmp_blob.c_str());
+				}
+			}
+			else
+			{
+				staged_ok = true;
+			}
+		}
 	}
 	if (!staged_ok)
 	{

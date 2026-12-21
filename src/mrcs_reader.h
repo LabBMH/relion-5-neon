@@ -475,7 +475,7 @@ public:
 		}
 		if (fd < 0)
 		{
-			fd = ::open(clean_path.c_str(), O_RDONLY);
+			fd = ::open(clean_path.c_str(), O_RDONLY | O_CLOEXEC);
 			if (fd < 0)
 				return nullptr;
 			if (!parseMrcHeader(fd, meta))
@@ -604,7 +604,7 @@ inline bool readSortedStackRaw(
 		}
 		if (fd < 0)
 		{
-			fd = ::open(clean_path.c_str(), O_RDONLY);
+			fd = ::open(clean_path.c_str(), O_RDONLY | O_CLOEXEC);
 			if (fd < 0)
 				return false;
 			owned_guard.fd = fd;
