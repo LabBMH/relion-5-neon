@@ -37,18 +37,18 @@ module load mpi/openmpi-x86_64
 
 ---
 
-## 2. One-Command Install (Recommended)
+## 2. One-Command Install
 
 `scripts/install_relion_neon.sh` auto-detects your GPUs (`nvidia-smi` + `nvcc`), enables full optimization flags (`-O3 -march=native`, `Ninja` when available, all CPU cores), builds the Catch2 test suite, and runs post-build validation automatically.
 
-### Option A: Core RELION-5 Neon Only (Without Companion Tools)
+### Option 1: Core RELION-5 Neon Only (Without Companion Tools)
 Installs full SPA and Cryo-ET / STA GPU/CPU acceleration plus `relion_neon_diag`:
 
 ```bash
 git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh
 ```
 
-### Option B: Core RELION-5 Neon + All Companion Tools
+### Option 2: Core RELION-5 Neon + All Companion Tools
 Also fetches pinned upstream releases into `./build-tools/` (gitignored, strictly out-of-process) and builds/stages all companion tools (**Blush** `/dev/shm` daemon, **CTFFIND 5.0.2**, **Topaz v0.3.21** daemon, **pyem v0.69**, **SideSplitter v1.2** GPU, **spIsoNet** daemon, and the isolated **RECOVAR** Python 3.11 / JAX CUDA 12 conda env when `conda` is available) before configuring RELION so every wrapper is wired automatically:
 
 ```bash
