@@ -1,13 +1,13 @@
 # Benchmarks & Gold-Standard Validation
 
-All benchmarks in this document compare **RELION-5 Neon `v5.0.4`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior release **`v5.0.3`** (`64810c64`) using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, and all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell)**.
+All benchmarks in this document compare **RELION-5 Neon `v5.0.5`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior releases **`v5.0.4`** / **`v5.0.3`** using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, and all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell)**.
 
-- **Blush precision note**: Every Blush benchmark below runs at **stock-identical `FP32` precision** (`RELION_BLUSH_PRECISION` unset -> `precision="fp32"`, `use_amp=False`). Reduced precision (`bf16`/`fp16`/`auto`) is strictly opt-in and OFF by default; in `v5.0.4`, opt-in `RELION_BLUSH_PRECISION=auto` runs a startup UNet microbenchmark so `bf16` is selected only where faster (`Blackwell sm_120`, `1.27x-1.31x`) while staying on `fp32`/TF32 on `Ada`/`Ampere`/`Turing`.
-- **Open validation archive**: All final output maps (`half1`/`half2`, masks, `Class3D`, `InitialModel K=3`, Multi-Body, Focused 40S, `1083^3` `--pad 3` FP64 slab parity volumes, and `> 6.0 A` null controls), 2D class stacks, contact sheets, and raw sanitized CSV/JSON summaries are archived openly on **Zenodo**: [https://doi.org/10.5281/zenodo.25421024](https://doi.org/10.5281/zenodo.25421024) *(Concept DOI; always resolves to the latest version)*.
-- **Longitudinal version tracking**: Release-over-release canary timings (`Stock 5.1.1 -> v5.0.0 -> v5.0.3 -> v5.0.4`) are tracked in [`docs/benchmarks/version_history.json`](benchmarks/version_history.json).
-- **Slow-storage architecture & SLURM cache runbook**: See [`docs/STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md) for the `v5.0.4` source-mirrored persistent local NVMe cache, MPI lazy copy-on-first-pass, async 3D checkpoints, movie prefetch, and SLURM prolog/epilog design.
-- **Bugs found & future bottlenecks**: See [`docs/ISSUES_AND_BOTTLENECKS.md`](ISSUES_AND_BOTTLENECKS.md) for every real bug caught and fixed during this campaign plus `v5.1+` roadmap items.
-- **Provenance & reproducibility**: All 10 figures below are generated deterministically from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py). The combined public ledger spans **`1,579`** public runs (**`1,571 / 1,579`** PASS across the `v5.0.0/v5.0.1` baseline suite, **`239 / 239`** PASS in `v5.0.3`, and **`73 / 73`** PASS in the `v5.0.4` 5-workstation Group A + Group B verification campaign, including **`100 / 100`** edge-case checks + all `v5.0.4` live `=2` self-checks and **`18 / 18`** zero-warning Stock RELION 5.1.1 `job.star` compatibility tests, with **`0` Neon GPU OOMs**). All VRAM values are standardized to binary `GiB` (`MiB / 1024`).
+- **Blush precision note**: Every Blush benchmark below runs at **stock-identical `FP32` precision** (`RELION_BLUSH_PRECISION` unset -> `precision="fp32"`, `use_amp=False`). Reduced precision (`bf16`/`fp16`/`auto`) is strictly opt-in and OFF by default; in `v5.0.4+`, opt-in `RELION_BLUSH_PRECISION=auto` runs a startup UNet microbenchmark so `bf16` is selected only where faster (`Blackwell sm_120`, `1.27x-1.31x`) while staying on `fp32`/TF32 on `Ada`/`Ampere`/`Turing`.
+- **Open validation archive**: All final output maps (SPA + Cryo-ET / STA `half1`/`half2`/`merged`, masks, `Class3D`, `InitialModel K=3`, Multi-Body, Focused 40S, `1083^3` `--pad 3` FP64 slab parity volumes, **EMPIAR-10164** `3.99 A`/`3.32 A` & **EMPIAR-10045** `C1` reconstructions, and `> 6.0 A` null controls), 2D class stacks, contact sheets, and raw sanitized CSV/JSON summaries are archived openly on **Zenodo**: [https://doi.org/10.5281/zenodo.25421024](https://doi.org/10.5281/zenodo.25421024) *(Concept DOI; always resolves to the latest version)*.
+- **Longitudinal version tracking**: Release-over-release canary timings (`Stock 5.1.1 -> v5.0.0 -> v5.0.3 -> v5.0.4 -> v5.0.5`) are tracked in [`docs/benchmarks/version_history.json`](benchmarks/version_history.json).
+- **Slow-storage architecture & SLURM cache runbook**: See [`docs/STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md) for the `v5.0.4+` source-mirrored persistent local NVMe cache (including `.mrc` STA caching in `v5.0.5`), MPI lazy copy-on-first-pass, async 3D checkpoints, movie prefetch, and SLURM prolog/epilog design.
+- **Bugs found & future bottlenecks**: See [`docs/ISSUES_AND_BOTTLENECKS.md`](ISSUES_AND_BOTTLENECKS.md) for every real bug caught and fixed during this campaign plus `v5.1+` SPA and STA roadmap items.
+- **Provenance & reproducibility**: All 12 figures below are generated deterministically from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py). The combined public ledger spans all 5 workstations and all 4 NVIDIA generations with **`17,892,091` Catch2 unit assertions (`23` test cases)** PASS, **`35 / 35` (`19/19` SPA + `16/16` Tomo)** zero-warning Stock RELION 5.1.1 `job.star` compatibility checks PASS, and **`0` Neon GPU OOMs**. All VRAM values are standardized to binary `GiB` (`MiB / 1024`).
 
 ---
 
@@ -30,6 +30,8 @@ All benchmarks in this document compare **RELION-5 Neon `v5.0.4`** against untou
 | ***P. falciparum* 80S Ribosome** | **EMPIAR-10028** | `105,247` particles, `360^3` (`1.34 A/px`, `C1`); plus `30,000`-particle upsampled `448^3` and `512^3` stacks | Full Refine3D (Std & Blush), iso-iteration `it000`/`it021`, Class2D VDAM & EM, InitialModel `K=3`, Class3D sweeps (`K=2..8`, `T=1..8`, align/skip, Std/Blush), 2-Body Multi-Body, Focused 40S RAM-subtraction, `> 6.0 A` phase-randomized null controls, CtfRefine, Subtract, Reconstruct, MaskCreate, PostProcess, LocalRes, SIDESPLITTER, cold-cache NVMe vs NFS |
 | **Beta-Galactosidase Tutorial** | **EMPIAR-10204** | `24` K2 movies (`0.885 A/px`), `4,760` particles (`256^3`, `D2`) | MotionCorr (`--use_own` CPU/GPU), CTFFIND 5.0.2, AutoPick (LoG & Topaz daemon), Extract, Class2D VDAM, InitialModel `K=3`, Refine3D (Std & Blush), Class3D sweeps, CtfRefine, Bayesian Polishing (Training + Apply CPU/GPU + parameter invariance), LocalRes, MaskCreate, PostProcess, SIDESPLITTER |
 | **Pre-Catalytic Spliceosome** | **EMPIAR-10180** | `327,490` particles, 4-body Multi-Body metadata | `relion_flex_analyse` 4-body PCA / movie generation |
+| **Immature HIV-1 Gag VLPs (STA Tutorial)** | **EMPIAR-10164** | `5` tilt-series (`TS_01`, `TS_03`, `TS_43`, `TS_45`, `TS_54`), `1.35 A/px`, `C6`, `30,648` bin-6 / `9,060` bin-1 particles (`3.32 A` final), plus `41` super-res `7420x7676x8` raw `TS_03` movies | Full RELION-5 STA pipeline: `MotionCorr --even_odd_split`, `CTFFIND4/5` (205 tilts), `ReconstructTomogram` (WBP & `--fourier`), CryoCARE multi-GPU denoise, `Subtomo` (`--stack2d` & 3D), `Refine3D` / `Class3D` / `InitialModel` (Mode A & Mode B), `ReconstructParticle` Wave 6B (`job025` & `job078`), `CtfRefine`, `Align/Polish`, `MaskCreate`/`PostProcess`/`LocalRes`, dual-Stock bug parity & Half-2 corruption canary |
+| ***S. cerevisiae* 80S Ribosomes (Cryo-ET `C1`)** | **EMPIAR-10045** | `7` tilt-series, `3,120` particles, `C1` asymmetric | Asymmetric `C1` STA generalization: WBP 7 tomograms (including odd-`xdim` `w1=833` validation), `Subtomo --stack2d`, `ReconstructParticle C1` (`b=256`), `Refine3D C1` Mode A |
 
 Across all 5 workstations, **`1,571 / 1,579`** public benchmark jobs passed (`99.5%`, including **`73 / 73`** in `v5.0.4`, **`239 / 239`** in `v5.0.3`, **`100 / 100`** edge-case checks + all `v5.0.4` live `=2` self-checks, **`18 / 18`** Stock 5.1.1 `job.star` interop checks, and **`0` Neon GPU OOMs**).
 
@@ -71,7 +73,40 @@ Across all 5 workstations, **`1,571 / 1,579`** public benchmark jobs passed (`99
 
 ---
 
-## 2A. RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
+## 2A. RELION-5 Neon `v5.0.5` Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & Zero SPA Regression
+
+![v5.0.5 Full Cryo-ET STA Pipeline Speedups](benchmarks/fig11_v505_sta_pipeline.png)
+
+*Figure 11: End-to-end Cryo-ET / STA pipeline speedups on public **EMPIAR-10164** in workflow order on Workstation A (`2x RTX 4090`, with `MotionCorr` super-res `TS_03` on Workstation E `2x Blackwell`, Panel A), 5-workstation / 4-generation 2-GPU MPI STA scaling across all 5 workstations (Panel B), STA `relion_refine_mpi` comparison of Stock 5.1.1 vs `v5.0.4` vs `v5.0.5` across Mode A and Mode B workloads (Panel C), and asymmetric `C1` generalization on **EMPIAR-10045** yeast 80S ribosomes (`7` tilt-series, `3,120` particles, Panel D).*
+
+### 5-Workstation Cryo-ET / STA Matrix (Public **EMPIAR-10164**, Stock 5.1.1 vs Neon `v5.0.5` 2-GPU MPI)
+
+| Workstation (GPUs, Arch, VRAM, CPU) | `WBP` 5 Split Tomos | `Subtomo --stack2d` (30.6k) | `ReconParticle` Wave 6B (`b=512 C6`) | `CtfRefine` (`b=512`) | `Align / Polish` (5 tomos) | `Refine3D` Mode A (30.6k) |
+|---|---|---|---|---|---|---|
+| **Workstation A** (`2x RTX 4090`, `sm_89`, 24G, 24C) | `146.0 -> 39.0 s` (**`3.74x`**) | `1643.3 -> 36.4 s` (**`45.20x`**) | `439.7 -> 54.4 s` (**`8.08x`**) | `798.4 -> 99.0 s` (**`8.07x`**) | `9461.6 -> 221.6 s` (**`42.69x`**) | `1711.2 -> 341.6 s` (**`5.01x`**) |
+| **Workstation E** (`2x BlkW 4000`, `sm_120`, 24G, 12C) | `133.1 -> 37.9 s` (**`3.52x`**) | `1539.4 -> 62.0 s` (**`24.83x`**) | `509.2 -> 61.0 s` (**`8.34x`**) | `847.4 -> 116.2 s` (**`7.30x`**) | `9889.7 -> 275.0 s` (**`35.96x`**) | `2845.6 -> 654.2 s` (**`4.35x`**) |
+| **Workstation B** (`2x Ada 4000`, `sm_89`, 20G, 12C) | `127.3 -> 38.3 s` (**`3.32x`**) | `1367.0 -> 103.6 s` (**`13.19x`**) | `535.8 -> 81.2 s` (**`6.60x`**) | `873.7 -> 146.0 s` (**`5.98x`**) | `9561.3 -> 334.1 s` (**`28.61x`**) | `3451.2 -> 791.9 s` (**`4.36x`**) |
+| **Workstation C** (`3080 Ti 12G + 2080 Ti 11G`, `sm_86/75`, 14C) | `211.2 -> 52.8 s` (**`4.00x`**) | `2515.3 -> 75.7 s` (**`33.21x`**) | `930.2 -> 91.7 s` (**`10.15x`**) | `1527.7 -> 194.7 s` (**`7.85x`**) | `15106.4 -> 512.6 s` (**`29.47x`**) | `3881.0 -> 1693.5 s` (**`2.29x`**) |
+| **Workstation D** (`Q5000 16G + 2080 Ti 11G`, `sm_75`, 4C) | `378.4 -> 108.4 s` (**`3.49x`**) | `6009.7 -> 92.6 s` (**`64.92x`**) | `1903.7 -> 129.3 s` (**`14.73x`**) | `3445.0 -> 227.9 s` (**`15.11x`**) | `546.7 s` 2-GPU (4C CPU >10h) | `6848.1 -> 3057.0 s` (**`2.24x`**) |
+
+![v5.0.5 Wave 6B, PR #2 Host RAM, Issue #3 BP_COMPACT & Gold-Standard Parity](benchmarks/fig12_v505_memory_and_parity.png)
+
+*Figure 12: Wave 6B `O(b^2*N)` analytical plane-slab FP64 `reconstruct_particle` scaling across all 5 workstations down to 11 GiB VRAM with exact `3.98769 A` and `CC = 1.0000000` (Panel A), PR #2 `RELION_MULTIBODY_HOST_MEM=1` host RAM reduction (`-97.5%` mask RAM, `-39.0%` / `-10.8 GiB` total 3-rank HWM, Panel B), Issue #3 `RELION_BP_COMPACT=1` peak GPU VRAM reduction (`-2.01 / -2.10 GiB/GPU` on 3-body `360^3 --pad 2`, crossing below the `20 GiB` boundary) and wall-time/CC parity across all 4 NVIDIA architectures (Panel C), and untouched Stock 5.1.1 `relion_postprocess` Gold-Standard resolution parity across EMPIAR-10164 STA stages and converged EMPIAR-10028 80S SPA (Panel D).*
+
+### `v5.0.5` Memory Reductions (PR #2 & Issue #3) & Zero SPA Regression Summary
+
+| Verification Item (`v5.0.5` `HEAD`) | Workload / Hardware | Baseline (`mode=0` / `v5.0.3-4`) | `v5.0.5` (`mode=1`) | Parity / Live `=2` Self-Check |
+|---|---|---|---|---|
+| **PR #2 (`RELION_MULTIBODY_HOST_MEM`)** | EMPIAR-10028 3-Body `360^3` (2x BlkW) | Masks `3,204 MiB`; 3-rank HWM `27,652 MiB` | Masks **`79 MiB` (`-97.5%`)**; HWM **`16,873 MiB` (`-39.0%`)** | 7/7 subtests PASS (`=2`, `--continue`, overlap norm, `STOCK_PARITY=1`); `CC = 0.999991-0.9999998` |
+| **Issue #3 (`RELION_BP_COMPACT`)** | EMPIAR-10028 3-Body `360^3 --pad 2` (2x BlkW) | `[21867, 21214] MiB` (`321.3 s`) | **`[19811, 19068] MiB`** (`-2.01/-2.10 GiB/GPU`, `320.6 s`) | `=2` PASS on `sm_75`/`86`/`89`/`120`, `0` register spills, `CC = 0.9999929` (3-body) / `1.0000000` (`512^3`, `Class3D K=4/8`, `STA`) |
+| **SPA Zero Regression: `80S Refine3D`** | EMPIAR-10028 `it021 -> conv` (2x BlkW) | `v5.0.3`: `42.77 s` (`it021`), `3.25946 A` | **`39.39 s`** (`it021->it022`), **`3.25946 A`** | Untouched Stock 5.1.1 `relion_postprocess` bit-exact `3.25946 A` |
+| **SPA Zero Regression: `Class2D VDAM` 105k** | EMPIAR-10028 2-GPU (2x 4090 / 2x BlkW) | `v5.0.4`: `108.0 s` / `116.0 s` | **`113.3 s`** (`--j 12`) / **`120.1 s`** (`--j 12`) | Beats 1-GPU (`138.2 s` BlkW); zero regression |
+| **SPA Zero Regression: `Beta-Gal Polish`** | EMPIAR-10204 2-GPU FP64 (2x BlkW) | `v5.0.3`: `17.70 s` | **`13.52 s`** | Exact FP64 parity |
+| **Stock 5.1.1 Interop & Catch2** | All 35 GUI types + 4 GPU archs | `18/18` SPA `job.star` (`v5.0.4`) | **`35/35`** (`19` SPA + `16` Tomo, `0` warn) | `17,892,091` Catch2 assertions (`23` test cases) PASS under default & `RELION_STOCK_PARITY=1` |
+
+---
+
+## 2B. RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
 
 ![v5.0.4 Release Gains Over v5.0.3](benchmarks/fig10_v504_release_gains.png)
 
@@ -89,7 +124,7 @@ Across all 5 workstations, **`1,571 / 1,579`** public benchmark jobs passed (`99
 
 ---
 
-## 2B. RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
+## 2C. RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
 
 ![v5.0.3 Release Gains Over v5.0.0 and v5.0.2](benchmarks/fig9_v503_release_gains.png)
 
