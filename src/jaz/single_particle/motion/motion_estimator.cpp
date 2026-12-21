@@ -1396,6 +1396,14 @@ void MotionEstimator::processList(
 					bool oobChk = false;
 					if (pc > 1)
 					{
+						// Drain any overlapped background CPU optimize() thread before spawning full-width self-check
+						if (inflightJob)
+						{
+							if (!drainInflightAndRecover())
+							{
+								gpu_ok = false;
+							}
+						}
 						const double sv = normalizeSigVel(sig_vel, angpix[ogmg]);
 						const double sa = normalizeSigAcc(sig_acc, angpix[ogmg]);
 						const double sd = normalizeSigDiv(sig_div, angpix[ogmg]);

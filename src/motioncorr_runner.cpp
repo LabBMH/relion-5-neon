@@ -637,7 +637,9 @@ void MotioncorrRunner::initialise()
 		{
 			FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
 			const bool expect_even_odd = even_odd_split && (!do_own || !do_dose_weighting || save_noDW);
+			const bool expect_nodw = do_dose_weighting && save_noDW;
 			if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
+			    (!expect_nodw || exists(fn_avg.withoutExtension() + "_noDW.mrc")) &&
 			    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")) &&
 			    (!expect_even_odd || (exists(fn_avg.withoutExtension() + "_EVN.mrc") &&
 			                          exists(fn_avg.withoutExtension() + "_ODD.mrc"))))

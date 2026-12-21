@@ -3229,6 +3229,11 @@ void Preprocessing::extractAssignedMicrographs(
 						return;
 					}
 					// Clean fallback to CPU for this chunk if GPU returned false
+					static std::atomic<bool> warned_chunk_fallback{false};
+					if (!warned_chunk_fallback.exchange(true, std::memory_order_relaxed))
+					{
+						std::cerr << "WARNING: GPU particle extraction chunk failed; falling back to CPU for remaining chunks on this micrograph." << std::endl;
+					}
 					gpu_uploaded_this_mic = false;
 				}
 			}

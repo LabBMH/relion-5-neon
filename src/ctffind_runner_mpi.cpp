@@ -292,6 +292,7 @@ void CtffindRunnerMpi::run()
 			init_progress_bar(single_node_dynamic ? n_mics : XMIPP_MAX(1L, (n_mics + node->size - 1) / node->size));
 		}
 
+		std::exception_ptr rank_ex = nullptr;
 		if (is_ctffind4)
 		{
 			initStageDir();
@@ -384,6 +385,7 @@ void CtffindRunnerMpi::run()
 							{
 								caught_ex = std::current_exception();
 								has_error.store(true, std::memory_order_relaxed);
+								shm->abort_flag.store(2, std::memory_order_release);
 							}
 						}
 						break;
@@ -403,12 +405,14 @@ void CtffindRunnerMpi::run()
 
 			if (caught_ex)
 			{
-				std::rethrow_exception(caught_ex);
+				rank_ex = caught_ex;
 			}
-
-			for (int w = 0; w < n_workers; w++)
+			else
 			{
-				local_results.insert(local_results.end(), thread_results[w].begin(), thread_results[w].end());
+				for (int w = 0; w < n_workers; w++)
+				{
+					local_results.insert(local_results.end(), thread_results[w].begin(), thread_results[w].end());
+				}
 			}
 		}
 		else
@@ -433,9 +437,8 @@ void CtffindRunnerMpi::run()
 			}
 		}
 
-		const bool was_aborted = (shm->abort_flag.load(std::memory_order_relaxed) != 0);
-
 		MPI_Barrier(shm_comm);
+		const int abort_val = shm->abort_flag.load(std::memory_order_acquire);
 		if (local_rank == 0)
 		{
 			sem_destroy(&shm->io_sem);
@@ -443,7 +446,17 @@ void CtffindRunnerMpi::run()
 		MPI_Win_free(&shm_win);
 		MPI_Comm_free(&shm_comm);
 
-		if (was_aborted)
+		if (rank_ex)
+		{
+			cleanupStageDir();
+			std::rethrow_exception(rank_ex);
+		}
+		if (abort_val == 2)
+		{
+			cleanupStageDir();
+			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
+		}
+		if (abort_val == 1)
 		{
 			cleanupStageDir();
 			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);

@@ -33,6 +33,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits.h>
+#include <locale>
 #include <mutex>
 #include <spawn.h>
 #include <sstream>
@@ -1485,9 +1486,31 @@ void CtffindRunner::destroyBatchWorker(CtffindBatchWorker *worker) const
 	if (worker->pid > 0)
 	{
 		int status = 0;
-		while (waitpid(worker->pid, &status, 0) < 0)
+		bool reaped = false;
+		// Bounded wait for graceful EOF exit (~2s), then SIGTERM (~1s), then SIGKILL
+		for (int i = 0; i < 200; i++)
 		{
-			if (errno != EINTR) break;
+			pid_t r = waitpid(worker->pid, &status, WNOHANG);
+			if (r == worker->pid || (r < 0 && errno != EINTR)) { reaped = true; break; }
+			usleep(10000);
+		}
+		if (!reaped)
+		{
+			kill(worker->pid, SIGTERM);
+			for (int i = 0; i < 100; i++)
+			{
+				pid_t r = waitpid(worker->pid, &status, WNOHANG);
+				if (r == worker->pid || (r < 0 && errno != EINTR)) { reaped = true; break; }
+				usleep(10000);
+			}
+		}
+		if (!reaped)
+		{
+			kill(worker->pid, SIGKILL);
+			while (waitpid(worker->pid, &status, 0) < 0)
+			{
+				if (errno != EINTR) break;
+			}
 		}
 		unregisterChildPid(worker->pid_reg_slot);
 		worker->pid_reg_slot = -1;
@@ -2079,6 +2102,7 @@ bool CtffindRunner::executeCtffind4(long int imic,
 
 		// Build exact version-gated interactive prompt for CTFFIND 4.1+/5.0+ (Sites 3 & 4)
 		std::ostringstream prompt;
+		prompt.imbue(std::locale::classic());
 		prompt << std::setprecision(10);
 		if (do_movie_thon_rings)
 		{

@@ -105,8 +105,19 @@ struct D10HostScratch
 
 	void release()
 	{
-		if (h_min) { cudaFreeHost(h_min); h_min = nullptr; }
-		if (h_cnt) { cudaFreeHost(h_cnt); h_cnt = nullptr; }
+		if (h_min || h_cnt)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				if (h_min) cudaFreeHost(h_min);
+				if (h_cnt) cudaFreeHost(h_cnt);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			h_min = nullptr; h_cnt = nullptr;
+		}
 		dev = -1;
 	}
 

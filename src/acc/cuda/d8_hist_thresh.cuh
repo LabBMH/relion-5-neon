@@ -110,9 +110,20 @@ struct D8ThreadScratch
 
 	void release()
 	{
-		if (h_p1)  { cudaFreeHost(h_p1);  h_p1 = nullptr; }
-		if (h_sub) { cudaFreeHost(h_sub); h_sub = nullptr; }
-		if (h_min) { cudaFreeHost(h_min); h_min = nullptr; }
+		if (h_p1 || h_sub || h_min)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				if (h_p1)  cudaFreeHost(h_p1);
+				if (h_sub) cudaFreeHost(h_sub);
+				if (h_min) cudaFreeHost(h_min);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			h_p1 = nullptr; h_sub = nullptr; h_min = nullptr;
+		}
 		dev = -1;
 	}
 

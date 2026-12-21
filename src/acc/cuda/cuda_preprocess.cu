@@ -1602,19 +1602,27 @@ bool cudaPreprocess2DUploadMicrograph(
 	ctx->cur_nx_mic = nx_mic;
 	ctx->cur_ny_mic = ny_mic;
 
+	std::vector<double> scaled;
 	if (ctx->cfg.do_ctf && h_shared_Fctf != NULL)
 	{
 		const int ctf_size = ctx->cfg.ctf_extract_size;
 		const size_t fft_elems = static_cast<size_t>(ctf_size) * static_cast<size_t>(ctf_size / 2 + 1);
 		const double inv_n2 = 1.0 / (static_cast<double>(ctf_size) * static_cast<double>(ctf_size));
-		std::vector<double> scaled(fft_elems);
+		scaled.resize(fft_elems);
 		for (size_t k = 0; k < fft_elems; k++)
 			scaled[k] = h_shared_Fctf[k] * inv_n2;
-		if (cudaMemcpy(ctx->d_Fctf_shared, scaled.data(), fft_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+		if (cudaMemcpyAsync(ctx->d_Fctf_shared, scaled.data(), fft_elems * sizeof(double), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
 		{
 			cudaGetLastError();
 			return false;
 		}
+	}
+
+	// Ensure host staging buffers (h_mic and local scaled CTF) can be safely reused/destroyed on return
+	if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return false;
 	}
 
 	return true;

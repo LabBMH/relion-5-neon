@@ -953,7 +953,13 @@ __global__ void k_doseWeightInPlace(
 		for (int f = 0; f < n_frames; f++)
 		{
 			sum_w2 += w * w;
-			const float wf = static_cast<float>(w);
+			w *= r;
+		}
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
+		w = w0;
+		for (int f = 0; f < n_frames; f++)
+		{
+			const float wf = static_cast<float>(w * inv_sf);
 			cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
 			v.x *= wf;
 			v.y *= wf;
@@ -967,21 +973,16 @@ __global__ void k_doseWeightInPlace(
 		{
 			const double w = exp(-d_doses[f] / Ne);
 			sum_w2 += w * w;
-			const float wf = static_cast<float>(w);
+		}
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
+		for (int f = 0; f < n_frames; f++)
+		{
+			const float wf = static_cast<float>(exp(-d_doses[f] / Ne) * inv_sf);
 			cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
 			v.x *= wf;
 			v.y *= wf;
 			d_Fframes[static_cast<size_t>(f) * plane + idx] = v;
 		}
-	}
-
-	const float sf = static_cast<float>(sqrt(sum_w2));
-	for (int f = 0; f < n_frames; f++)
-	{
-		cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
-		v.x /= sf;
-		v.y /= sf;
-		d_Fframes[static_cast<size_t>(f) * plane + idx] = v;
 	}
 }
 
@@ -1041,14 +1042,14 @@ __global__ void k_doseWeightBatchAnalytical(
 			sum_w2 += w * w;
 			w *= r;
 		}
-		const float sf = static_cast<float>(sqrt(sum_w2));
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
 		double wb = exp(-d_doses[f0] / Ne);
 		for (int b = 0; b < B_cur; b++)
 		{
-			const float wf = static_cast<float>(wb);
+			const float wf = static_cast<float>(wb * inv_sf);
 			cufftComplex v = d_Fbuf[static_cast<size_t>(b) * plane + idx];
-			v.x = (v.x * wf) / sf;
-			v.y = (v.y * wf) / sf;
+			v.x *= wf;
+			v.y *= wf;
 			d_Fbuf[static_cast<size_t>(b) * plane + idx] = v;
 			wb *= r;
 		}
@@ -1060,13 +1061,13 @@ __global__ void k_doseWeightBatchAnalytical(
 			const double w = exp(-d_doses[f] / Ne);
 			sum_w2 += w * w;
 		}
-		const float sf = static_cast<float>(sqrt(sum_w2));
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
 		for (int b = 0; b < B_cur; b++)
 		{
-			const float wf = static_cast<float>(exp(-d_doses[f0 + b] / Ne));
+			const float wf = static_cast<float>(exp(-d_doses[f0 + b] / Ne) * inv_sf);
 			cufftComplex v = d_Fbuf[static_cast<size_t>(b) * plane + idx];
-			v.x = (v.x * wf) / sf;
-			v.y = (v.y * wf) / sf;
+			v.x *= wf;
+			v.y *= wf;
 			d_Fbuf[static_cast<size_t>(b) * plane + idx] = v;
 		}
 	}

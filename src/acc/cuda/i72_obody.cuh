@@ -297,22 +297,44 @@ static __global__ void dev_ctf_window_up(double *__restrict__ F, const double *_
 // was slower than the host tail at U1 and U7).
 struct MaskTab
 {
-	int N = 0, n = 0;
+	int N = 0, n = 0, dev = -1;
 	double radius = -1., width = -1., sum_rc = 0.;
 	int *idx = NULL;
 	double *rc = NULL, *part = NULL;
+	void release()
+	{
+		if (idx || rc || part)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				if (idx)  cudaFree(idx);
+				if (rc)   cudaFree(rc);
+				if (part) cudaFree(part);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			idx = NULL; rc = NULL; part = NULL;
+		}
+		N = 0; n = 0; dev = -1; radius = -1.; width = -1.; sum_rc = 0.;
+	}
+	~MaskTab() { release(); }
 };
 static const int MASK_NB = 64;   // blocks of the partial reduction (fixed: the summation order must not vary)
 inline MaskTab *maskTab(int N, double radius, double width)
 {
+	int cur_dev = -1;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return NULL;
 	thread_local MaskTab t[4];
 	thread_local int next = 0;
 	for (MaskTab &q : t)
-		if (q.N == N && q.radius == radius && q.width == width)
+		if (q.dev == cur_dev && q.N == N && q.radius == radius && q.width == width)
 			return &q;
 	MaskTab &q = t[next];
 	next = (next + 1) % 4;
-	if (q.idx) { cudaFree(q.idx); cudaFree(q.rc); cudaFree(q.part); q.idx = NULL; q.rc = q.part = NULL; }
+	q.release();
 	std::vector<int> idx;
 	std::vector<double> rc;
 	double sum = 0.;
@@ -333,11 +355,17 @@ inline MaskTab *maskTab(int N, double radius, double width)
 	}
 	q.n = (int)idx.size();
 	q.sum_rc = sum;
+	q.dev = cur_dev;
 	if (q.n > 0)
 	{
-		if (cudaMalloc(&q.idx, q.n * sizeof(int)) != cudaSuccess || cudaMalloc(&q.rc, q.n * sizeof(double)) != cudaSuccess ||
+		if (cudaMalloc(&q.idx, q.n * sizeof(int)) != cudaSuccess ||
+		    cudaMalloc(&q.rc, q.n * sizeof(double)) != cudaSuccess ||
 		    cudaMalloc(&q.part, MASK_NB * sizeof(double)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			q.release();
 			return NULL;
+		}
 		cudaMemcpy(q.idx, idx.data(), q.n * sizeof(int), cudaMemcpyHostToDevice);
 		cudaMemcpy(q.rc, rc.data(), q.n * sizeof(double), cudaMemcpyHostToDevice);
 	}
@@ -432,33 +460,51 @@ static __global__ void dev_window_down_subtract(const double *__restrict__ full,
 
 struct FftPair
 {
-	int n = 0;
+	int n = 0, dev = -1;
 	cufftHandle inv = 0, fwd = 0;
-	~FftPair()
+	void release()
 	{
-		if (n) { cufftDestroy(inv); cufftDestroy(fwd); }
+		if (n)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				cufftDestroy(inv);
+				cufftDestroy(fwd);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			inv = 0; fwd = 0; n = 0; dev = -1;
+		}
 	}
+	~FftPair() { release(); }
 };
 
 // cuFFT plans per worker thread and full size (a worker sees one or two sizes per E-step)
 inline FftPair *plans(int N)
 {
+	int cur_dev = -1;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return NULL;
 	thread_local FftPair p[2];
 	thread_local int next = 0;
 	for (FftPair &q : p)
-		if (q.n == N)
+		if (q.dev == cur_dev && q.n == N)
 			return &q;
 	FftPair &q = p[next];
 	next = (next + 1) % 2;
-	if (q.n) { cufftDestroy(q.inv); cufftDestroy(q.fwd); q.n = 0; }
+	q.release();
 	if (cufftPlan2d(&q.inv, N, N, CUFFT_Z2D) != CUFFT_SUCCESS)
 		return NULL;
 	if (cufftPlan2d(&q.fwd, N, N, CUFFT_D2Z) != CUFFT_SUCCESS)
 	{
 		cufftDestroy(q.inv);
+		q.inv = 0;
 		return NULL;
 	}
 	q.n = N;
+	q.dev = cur_dev;
 	return &q;
 }
 

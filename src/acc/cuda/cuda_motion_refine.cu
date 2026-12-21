@@ -1709,17 +1709,39 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 	cudaMemset(ctx->d_real_sq, 0, patch_elems * sizeof(double));
 	cudaMemset(ctx->d_cc_in, 0, cc_in_elems * sizeof(cufftDoubleComplex));
 
-	// Optionally allocate bounded resident VRAM movie cache if spare VRAM > min_free + 1.5 GiB
+	// Optionally allocate bounded resident VRAM movie cache if spare VRAM > min_free + 1.5 GiB.
+	// Divide available spare VRAM fairly when multiple local MPI ranks share the same GPU.
 	size_t free_after = 0;
 	if (cudaMemGetInfo(&free_after, &total_b) == cudaSuccess)
 	{
+		int est_ranks_per_gpu = 1;
+		{
+			int local_ranks = 1;
+			const char *e_loc = std::getenv("OMPI_COMM_WORLD_LOCAL_SIZE");
+			if (!e_loc || !*e_loc) e_loc = std::getenv("MPI_LOCALNRANKS");
+			if (!e_loc || !*e_loc) e_loc = std::getenv("PMI_LOCAL_SIZE");
+			if (!e_loc || !*e_loc) e_loc = std::getenv("SLURM_NTASKS_PER_NODE");
+			if (e_loc && *e_loc)
+			{
+				int lr = std::atoi(e_loc);
+				if (lr > 1) local_ranks = lr;
+			}
+			int n_vis_gpus = 1;
+			if (cudaGetDeviceCount(&n_vis_gpus) != cudaSuccess || n_vis_gpus < 1)
+				n_vis_gpus = 1;
+			if (local_ranks > n_vis_gpus)
+				est_ranks_per_gpu = (local_ranks + n_vis_gpus - 1) / n_vis_gpus;
+		}
 		const size_t reserve = cfg.min_free_bytes + (1024ULL << 20);
 		if (free_after > reserve + (512ULL << 20))
 		{
-			// Scale resident movie cache cap to total GPU VRAM (up to 64 GiB on 80-192 GB HBM GPUs)
-			const size_t vram_cap = std::max<size_t>(8ULL << 30, std::min<size_t>(64ULL << 30, total_b / 2ULL));
-			const size_t cache_bytes = std::min<size_t>(free_after - reserve, vram_cap);
-			if (cudaMalloc(&ctx->d_movie_cache, cache_bytes) == cudaSuccess)
+			const size_t spare = (free_after - reserve) / static_cast<size_t>(est_ranks_per_gpu);
+			// Scale resident movie cache cap to total GPU VRAM divided by sharing ranks (up to 64 GiB on HBM GPUs)
+			const size_t vram_cap = std::max<size_t>(
+				(8ULL << 30) / static_cast<size_t>(est_ranks_per_gpu),
+				std::min<size_t>(64ULL << 30, total_b / (2ULL * static_cast<size_t>(est_ranks_per_gpu))));
+			const size_t cache_bytes = std::min<size_t>(spare, vram_cap);
+			if (cache_bytes >= (64ULL << 20) && cudaMalloc(&ctx->d_movie_cache, cache_bytes) == cudaSuccess)
 			{
 				ctx->d_movie_cache_bytes = cache_bytes;
 			}

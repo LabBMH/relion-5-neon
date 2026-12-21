@@ -2846,8 +2846,9 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 				{
 					const double m = mtf_arr[idx2d];
 					const double am = d_avg_mtf[idx2d];
-					val.x = (val.x / m) * am;
-					val.y = (val.y / m) * am;
+					const double scale_mtf = (m > 0.0) ? (am / m) : 1.0;
+					val.x *= scale_mtf;
+					val.y *= scale_mtf;
 				}
 			}
 		}
