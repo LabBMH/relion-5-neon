@@ -5602,7 +5602,7 @@ void MlOptimiser::expectation()
                 if (bidx >= 0 && (size_t)bidx < cnt.size())
                 {
                     const unsigned max_sc = (mymodel.ref_dim == 2)
-                        ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1)
+                        ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1, (int)gpuDevices.size())
                         : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
                     if (cnt[bidx] < max_sc)
                     {
@@ -5680,7 +5680,7 @@ void MlOptimiser::expectation()
             {
                 const int bidx = gpuOptimiserDeviceMap[i];
                 const unsigned max_sc = (mymodel.ref_dim == 2)
-                    ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1)
+                    ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1, (int)gpuDevices.size())
                     : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
                 if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
                     continue;

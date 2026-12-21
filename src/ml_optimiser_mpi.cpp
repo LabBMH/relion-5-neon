@@ -1833,7 +1833,7 @@ void MlOptimiserMpi::expectation()
 			const int dev_id = gpuDevices[bidx];
 			const int sharing = (bidx >= 0 && bidx < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[bidx]) : 1;
 			const unsigned max_sc = (mymodel.ref_dim == 2)
-				? (unsigned)getMaxGpuScorers2D(dev_id, sharing)
+				? (unsigned)getMaxGpuScorers2D(dev_id, sharing, (int)gpuDevices.size())
 				: (unsigned)getMaxGpuScorers(dev_id, sharing);
 			if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
 				continue;

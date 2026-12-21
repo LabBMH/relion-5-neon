@@ -135,7 +135,9 @@ inline int getVdamMgpuOptMode()
 
 // Hardware-adaptive concurrent 2D E-step GPU scorer cap per GPU device (honors RELION_MAX_GPU_SCORERS override).
 // Keeps 2D A2_2D GEMM batches large (B=13..16) and avoids cuBLAS/allocator contention when --j >= 12.
-inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1)
+// On single-GPU jobs (nr_gpus <= 1, ranks_on_gpu <= 1), allows up to 8 scorers (6 on <= 9 GiB) so high-SM
+// cards (e.g. 80-SM RTX 3080 Ti 12 GiB) remain saturated; on multi-GPU (nr_gpus >= 2), uses 4/GPU (3 on <= 9 GiB).
+inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1, int nr_gpus = 1)
 {
 	static const int env_cap = []() -> int {
 		const char *env = std::getenv("RELION_MAX_GPU_SCORERS");
@@ -149,7 +151,8 @@ inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1)
 	if (env_cap > 0)
 		return env_cap;
 
-	int base = 4;
+	const bool single_gpu = (nr_gpus <= 1 && ranks_on_gpu <= 1);
+	int base = single_gpu ? 8 : 4;
 #ifdef _CUDA_ENABLED
 	if (dev_id >= 0)
 	{
@@ -171,7 +174,7 @@ inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1)
 				cb = 4;
 			}
 		}
-		base = cb;
+		base = single_gpu ? (cb * 2) : cb;
 		if (ranks_on_gpu >= 2)
 			base = std::max(2, base / ranks_on_gpu);
 	}
