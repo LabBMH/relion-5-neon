@@ -1,6 +1,6 @@
 # Technical Overview: Differences from Stock RELION 5.1.1
 
-This document describes the architectural and performance optimizations in **RELION-5 Neon `v5.0.5`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), designed to reproduce matching results across cryo-EM single-particle analysis (SPA) and cryo-electron tomography / subtomogram averaging (STA) subsystems. For practical job-by-job CLI/GUI flags and recipes, see [`SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md) and [`STA_USER_GUIDE.md`](STA_USER_GUIDE.md). For opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md). For slow-storage (NFS/NAS) local NVMe caching and SLURM scratch architecture, see [`STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md).
+This document describes the architectural and performance optimizations in **RELION-5 Neon `v5.0.6`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), designed to reproduce matching results across cryo-EM single-particle analysis (SPA) and cryo-electron tomography / subtomogram averaging (STA) subsystems. For practical job-by-job CLI/GUI flags and recipes, see [`SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md) and [`STA_USER_GUIDE.md`](STA_USER_GUIDE.md). For opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md). For slow-storage (NFS/NAS) local NVMe caching and SLURM scratch architecture, see [`STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md).
 
 ---
 
@@ -108,7 +108,7 @@ During the `v5.0.5` STA code audit, six upstream Stock RELION 5.1.1 Category B c
 ### 6.2 STA `relion_refine[_mpi]` GPU & I/O Engine (`RELION_TOMO_REFINE_OPT`, `RELION_TOMO_IO_OPT`)
 - **Mode A (2D Tilt-Series Stacks `--ios` / `--tomograms`)**: Fixes `T > 256` wide-shift OOMs/fallbacks via chunked `BP8` / `E3` / `BP8_GRAD` (`T > 512`), enables `D10` GPU sparse coarse-to-fine candidate extraction, extends `H7-S10` device residency to multi-image tilt stacks, adds GPU 2D CTF calculation for tilt-series particles, and accelerates `Refine3D`, `Class3D`, and `InitialModel --grad`.
 - **Mode B (Legacy 3D Pseudo-Subtomograms)**: Adds `I93-P1-3D` active-voxel packing for 3D particle scoring while preserving clean dense fallback where required.
-- **STA Pool & Storage I/O (`RELION_TOMO_IO_OPT`)**: Parallel `.mrcs` subtomogram stack prefetching, async depth-2 MPI pool pipeline, `.mrc` read-only cache interception in `RELION_LOCAL_CACHE`, and disposable cache-blob `fdatasync` elision (`RELION_LOCAL_CACHE_FSYNC`).
+- **STA Pool & Storage I/O (`RELION_TOMO_IO_OPT`)**: Parallel `.mrcs` subtomogram stack prefetching, async depth-2 MPI pool pipeline, `.mrc` read-only cache interception in `RELION_LOCAL_CACHE`, and disposable cache-blob `fdatasync` elision with automatic Linux `boot_id` post-reboot invalidation (`RELION_LOCAL_CACHE_FSYNC=0`; set `1` to `fdatasync` blobs and persist across reboots).
 
 ### 6.3 Opt-In `--gpu` CUDA Engines for the 5 Jaz STA Utilities
 All 5 Jaz tomography binaries preserve default Stock CPU execution when `--gpu` is omitted and activate CUDA engines (with automatic multi-GPU MPI rank sharding when launched via `mpirun --bind-to none ... --gpu 0:1`) when `--gpu` is explicitly passed:

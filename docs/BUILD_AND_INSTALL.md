@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.5`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.6`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
 
 ---
 
@@ -158,6 +158,7 @@ Add the following to `~/.bashrc` (or your cluster modulefile):
 
 ```bash
 export PATH="/path/to/relion-5-neon/build/bin:$PATH"
+unset LC_ALL
 export LC_NUMERIC=C                   # Prevents locale comma-decimal STAR parsing bugs
 export CUDA_DEVICE_ORDER=PCI_BUS_ID   # Matches --gpu IDs to nvidia-smi on mixed-GPU hosts
 # Optional: persistent local NVMe cache when project files live on remote NFS/NAS

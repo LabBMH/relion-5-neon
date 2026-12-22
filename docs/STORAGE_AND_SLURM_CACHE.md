@@ -25,6 +25,7 @@ RELION-5 Neon `v5.0.4` solves all three limitations with a **source-mirrored per
 - **Automatic remote-mount detection (`statfs()`)**: Only files residing on remote filesystems (NFS, SMB/CIFS, Lustre, GPFS, BeeGFS, FUSE/SSHFS, Ceph, Gluster) are cached. Files already on local NVMe/SSD/tmpfs bypass the cache completely with zero overhead (set `RELION_LOCAL_CACHE_FORCE_LOCAL=1` only for testing).
 - **Multi-process and multi-rank safe**: Uses per-entry POSIX `flock()` locks, temporary staging files (`*.tmp.<pid>.<tid>`), and atomic `rename()` publication so concurrent MPI ranks or simultaneous multi-user jobs on the same workstation never race or observe partial files.
 - **Automatic LRU eviction & free-space guard**: Enforces a hard cache size budget (`RELION_LOCAL_CACHE_GB`) and minimum free-space watermark (`RELION_LOCAL_CACHE_MIN_FREE_GB`) via LRU eviction based on sidecar access timestamps, gracefully falling back to direct source reads if a single stack exceeds the file cap or disk space runs low.
+- **Crash-safe persistence (`RELION_LOCAL_CACHE_FSYNC`, Linux `boot_id` in `v5.0.6`)**: When `RELION_LOCAL_CACHE_FSYNC=0` (default with `RELION_TOMO_IO_OPT=1`), `.meta` sidecars stamp `/proc/sys/kernel/random/boot_id` so un-fsynced disposable cache blobs invalidate automatically after a node reboot or power loss; set `RELION_LOCAL_CACHE_FSYNC=1` to `fdatasync` cached blobs (including same-FS moved stage-out files) and persist entries across reboots.
 - **Lazy copy-on-first-pass for BOTH non-MPI and MPI jobs**: Eliminates the blocking pre-Iteration-1 copy stall in `Refine3D`, `Class3D`, `MultiBody`, `Class2D`, and `InitialModel`. Each source `.mrcs` stack is copied once on its first access during Iteration 1 (streaming from NFS directly into local NVMe) and served at 100% local NVMe bandwidth from Iteration 2 onward and across all subsequent jobs.
 
 ### Cache Configuration Variables
@@ -36,6 +37,7 @@ RELION-5 Neon `v5.0.4` solves all three limitations with a **source-mirrored per
 | `RELION_LOCAL_CACHE_GB` | `50%` of filesystem up to `500 GiB` (min `10 GiB`, capped at `85%` of filesystem) | Maximum persistent cache size in GiB before LRU eviction |
 | `RELION_LOCAL_CACHE_MIN_FREE_GB` | `100` GiB (`10%` of filesystem on drives `< 300 GiB`) | Minimum free space (GiB) preserved on the local NVMe volume |
 | `RELION_LOCAL_CACHE_MAX_FILE_GB` | `0` (equal to `RELION_LOCAL_CACHE_GB` budget) | Skip caching any single file larger than this cap (graceful direct read) |
+| `RELION_LOCAL_CACHE_FSYNC` | `0` (with `RELION_TOMO_IO_OPT=1`) | `0` = skip per-file `fdatasync` and stamp Linux `boot_id` into `.meta` (auto-invalidates after reboot); `1` = `fdatasync` blobs and persist across reboots |
 | `RELION_LOCAL_CACHE_FORCE_LOCAL` | `0` | Set `1` only for synthetic local-disk testing (bypasses `statfs()` remote-mount check) |
 
 ---
@@ -95,6 +97,7 @@ Instead, configure nodes with:
    # Example: 70-80% of local NVMe capacity, leaving 50-100 GiB headroom for ephemeral job scratch
    export RELION_LOCAL_CACHE_GB=2000
    export RELION_LOCAL_CACHE_MIN_FREE_GB=100
+   unset LC_ALL
    export LC_NUMERIC=C
    export CUDA_DEVICE_ORDER=PCI_BUS_ID
    ```
