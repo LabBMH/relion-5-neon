@@ -3942,7 +3942,7 @@ void GuiMainWindow::cb_neon_preset_warp_boxnet2_import(Fl_Widget*, void* v)
 	T->loadNeonExternalPreset(
 		"Import Windows Warp 1.0.9 BoxNet2 Model", "warp_boxnet2_import", params,
 		"1. On the Params tab, specify one source: import_dir (existing Windows Warp boxnet2models/ folder), msi (local Warp_1.0.9.msi), or url (direct archive/ONNX URL).\n"
-		"2. Leave target_dir blank to install into RELION_WARP_MODEL_DIR/boxnet2 (or ~/.cache/relion_neon_warp/boxnet2).\n"
+		"2. Leave target_dir blank to install into RELION_WARP_MODEL_DIR/boxnet2 (or ~/.cache/relion_neon/warp_models/boxnet2).\n"
 		"3. Click Run! Converts TensorFlow FrozenGraph/SavedModel to ONNXRuntime-GPU format asynchronously.");
 }
 

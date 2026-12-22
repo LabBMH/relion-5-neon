@@ -613,6 +613,8 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
                     dose_per_frame=float(args.dose_per_frame),
                     pre_exposure=float(args.pre_exposure),
                     gain_path=args.gainref,
+                    gain_rot=int(args.gain_rot),
+                    gain_flip=int(args.gain_flip),
                     defect_path=args.defect_file,
                     eer_grouping=int(args.eer_grouping),
                     start_frame=int(args.skip_first) + 1,

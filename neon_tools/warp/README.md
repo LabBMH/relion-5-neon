@@ -36,8 +36,11 @@ Set `RELION_WARP_MODEL_DIR` (or `WARP_MODELS`) to the directory holding your Box
 - `relion_warp probe` : Inspect detected `WarpTools`/`WarpWorker2` capabilities, GPUs, VRAM, and BoxNet models.
 - `relion_warp preprocess` : Single-round all-in-one Motion + CTF + Dose-Weighting + Dual BoxNet2/BoxNet3 multi-setting sweep + optional movie-level extraction (reads raw movies from NAS **once**).
 - `relion_warp motion-ctf` : Warp Motion + CTF emitting RELION-5 `corrected_micrographs.star`, per-micrograph Bayesian Polishing `.star` metadata, `micrographs_ctf.star`, and `logfile.pdf`.
-- `relion_warp ctf` : Zero-recompute `--reuse-from-warp` import or standalone `WarpTools fs_ctf`.
+- `relion_warp ctf` : Zero-recompute `--reuse-from-warp` import, standalone `WarpTools fs_ctf`, or contaminant-masked CTF (`--mask_ctf`).
 - `relion_warp boxnet` : Dual BoxNet3 / BoxNet2 picking + simultaneous multi-setting sweeps on Warp or native RELION micrographs, emitting `autopick.star`, `pick_presets/`, `warp_masks.star`, and `logfile.pdf`.
+- `relion_warp boxnet2-import` : Import and convert classic Windows Warp 1.0.9 BoxNet2 models (from a local `boxnet2models/` folder, `.msi` archive, or URL) to ONNXRuntime-GPU format.
 - `relion_warp mask-filter` : Universal Euclidean distance-transform contaminant mask filter for any Topaz, LoG, Template, BoxNet `autopick.star`, `particles.star`, or `micrographs.star`.
+- `relion_warp mask-micrographs` : Soft-feathered cosine contaminant masking of micrographs for CTFFIND or external CTF tools, emitting `masked_micrographs.star` and `mask_map.json`.
+- `relion_warp ctf-restore` : Restore untouched original `_rlnMicrographName` paths in `micrographs_ctf.star` after masked CTFFIND while preserving `.ctf` power spectra and `_ctffind4.log` files.
 - `relion_warp extract` : Flexible `--source movie|micrograph` extraction emitting full RELION-5 `particles.star` ready for direct Bayesian Polishing.
 - `relion_warp import-polish` : Import an existing external Windows Warp 1.0.9 or standalone Linux WarpTools folder directly into RELION-5 `Refine3D` / `CtfRefine` / `Bayesian Polishing`.
