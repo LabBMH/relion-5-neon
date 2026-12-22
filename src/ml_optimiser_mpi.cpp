@@ -1765,6 +1765,8 @@ void MlOptimiserMpi::expectation()
 
 					// Remaining MlOptimiser::expectationSetup() steps (exact parity with src/ml_optimiser.cpp)
 					static const bool d2_bpref_skip_zero = []() {
+						const char *sp = std::getenv("RELION_STOCK_PARITY");
+						if (sp && *sp && std::atoi(sp) != 0) return false;
 						const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
 						return !(e && *e && std::atoi(e) == 0);
 					}();

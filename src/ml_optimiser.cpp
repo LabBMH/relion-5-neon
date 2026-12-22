@@ -7465,6 +7465,8 @@ void MlOptimiser::expectationSetup()
     // Wave 14B (D2): On pure GPU non-skip_align paths, GPU bundle 0 overwrites BPref on download,
     // so skip zeroing multi-GB host BPref arrays up front (guarded with bpref_needs_overwrite).
     static const bool d2_bpref_skip_zero = []() {
+        const char *sp = std::getenv("RELION_STOCK_PARITY");
+        if (sp && *sp && std::atoi(sp) != 0) return false;
         const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
         return !(e && *e && std::atoi(e) == 0);
     }();

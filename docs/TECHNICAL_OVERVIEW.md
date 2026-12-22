@@ -1,6 +1,6 @@
 # Technical Overview: Differences from Stock RELION 5.1.1
 
-This document describes the architectural and performance optimizations in **RELION-5 Neon `v5.0.6`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), designed to reproduce matching results across cryo-EM single-particle analysis (SPA) and cryo-electron tomography / subtomogram averaging (STA) subsystems. For practical job-by-job CLI/GUI flags and recipes, see [`SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md) and [`STA_USER_GUIDE.md`](STA_USER_GUIDE.md). For opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md). For slow-storage (NFS/NAS) local NVMe caching and SLURM scratch architecture, see [`STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md).
+This document describes the architectural and performance optimizations in **RELION-5 Neon `v5.0.7`** relative to upstream **Stock RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`), designed to reproduce matching results across cryo-EM single-particle analysis (SPA) and cryo-electron tomography / subtomogram averaging (STA) subsystems. For practical job-by-job CLI/GUI flags and recipes, see [`SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md) and [`STA_USER_GUIDE.md`](STA_USER_GUIDE.md). For opt-in algorithmic extensions (off by default), see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md). For slow-storage (NFS/NAS) local NVMe caching and SLURM scratch architecture, see [`STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md).
 
 ---
 
@@ -35,7 +35,7 @@ Different NVIDIA architectures have substantially different L2 cache sizes (`72 
 - **GPU O(N) Histogram Thresholding (`D8`, `src/acc/cuda/d8_hist_thresh.cuh`)**: Replaces slow CUB RadixSort + Scan with a 3-pass IEEE-754 histogram threshold + fused ArgMax (adapted from `moritztng/tt-cryo`).
 - **GPU Sparse Coarse-to-Fine Candidates (`D10`, `src/acc/cuda/d10_sparse_cand.cuh`)**: Extracts significant coarse orientations directly on GPU, eliminating dense `Mweight` scatter and D2H host syncs.
 - **Batched Fine Pipeline (`E1`, `B2-2`, `FD1`/`FD3`/`I82`, `src/acc/cuda/e1_batched_fine.cuh`)**: Precomputes fine shift tables, compacts fine `diff2` jobs, and batches fine tiles (`fineTile <= 4`) across multiple particles simultaneously.
-- **Register-Cached Inner-Sphere Backprojection, Z-Plane Compact 3D Back-Projectors & Grouped Weighted Average (`BP8` + `E3` + `BB7` + `I86-WGRP` + `RELION_BP_COMPACT`, `src/acc/cuda/e3_bp8_inner.cuh`, `src/acc/cuda/bp_compact.h`)**: Replicates hot low-frequency inner-sphere shells (`r <= R_inner`) to eliminate atomic contention, uses warp-aggregated column accumulation, and combines with separable Z-phase sums (`D9`, `src/acc/cuda/cuda_kernels/d9_sums_z.cuh`) for wide 2D Cartesian translation grids. In `v5.0.5`, **`RELION_BP_COMPACT=1`** replaces the full dense padded cube `mdlReal`/`mdlImag`/`mdlWeight` on GPU with Z-plane-compacted spherical slices (`r <= ceil(sqrt(max_r2_vol)) + 2`, 16-byte aligned `LDG.E.128` descriptor lookup, 20-bit `(z0, y0, x0)` cell key disjoint from `e3inner::kInnerBit`, zero register spills across `BP8`/`D9`/`I86`), cutting back-projector device memory by `~34%` (`-2.01 / -2.10 GiB` peak VRAM per GPU on 3-body `360^3 --pad 2` Multi-Body) while preserving exact `CC = 0.99999-1.0000000` parity (with clean dense fallback for VDAM GPU M-step, `--skip_align`, and 3D pseudo-subtomograms).
+- **Register-Cached Inner-Sphere Backprojection, Z-Plane Compact 3D Back-Projectors & Grouped Weighted Average (`BP8` + `E3` + `BB7` + `I86-WGRP` + `RELION_BP_COMPACT`, `src/acc/cuda/e3_bp8_inner.cuh`, `src/acc/cuda/bp_compact.h`)**: Replicates hot low-frequency inner-sphere shells (`r <= R_inner`) to eliminate atomic contention, uses warp-aggregated column accumulation, and combines with separable Z-phase sums (`D9`, `src/acc/cuda/cuda_kernels/d9_sums_z.cuh`) for wide 2D Cartesian translation grids. In `v5.0.5`, **`RELION_BP_COMPACT=1`** replaces the full dense padded cube `mdlReal`/`mdlImag`/`mdlWeight` on GPU with Z-plane-compacted spherical slices (`r <= ceil(sqrt(max_r2_vol)) + 2`, 16-byte aligned `LDG.E.128` descriptor lookup, 20-bit `(z0, y0, x0)` cell key disjoint from `e3inner::kInnerBit`, zero register spills across `BP8`/`D9`/`I86`), cutting back-projector device memory by `~34%` (`-2.01 / -2.10 GiB` peak VRAM per GPU on 3-body `360^3 --pad 2` Multi-Body) while preserving exact `CC = 0.99999-1.0000000` parity (extended in `v5.0.7` to GPU `--skip_align` and 3D VDAM, with clean dense fallback for 3D pseudo-subtomograms).
 - **Full-GPU `Class3D --skip_align` (`src/acc/cuda/cuda_kernels/skip_align.cuh`)**: Moves the entire alignment-free 3D classification E-step onto GPU with device-resident transforms (`H7-S10`) and FP64 GPU shell reduction (`H14-S2`).
 
 ### FP64 GPU M-Step, Symmetrization & Host/MPI Acceleration
@@ -75,7 +75,7 @@ Adapted from `genisvalentin/relion` (`feature/cpu-polishing`, PR #2) and hardene
 - **Verified Determinism**: Delivers **`14.61x`** CPU speedup (`225.6 s -> 15.4 s` at matched `--j 24`) with `0.0` max abs diff across repeat runs (deterministic) and mean particle CC `0.999994` vs Stock RELION 5.1.1, backed by `109` Catch2 unit assertions (`6` test cases) in `tests/cpu_polish_engine.cpp`.
 - **Upgraded Opt-In `--gpu` Polishing (`src/acc/cuda/cuda_motion_refine.{h,cu}`, `src/jaz/single_particle/motion/motion_estimator.cpp`)**
 - **Fused FP64 Cropped Cross-Correlation (`RELION_POLISH_GPU_CROP_CC`)**: Computes cropped FP64 cross-correlation maps directly on GPU with automatic out-of-bounds full-frame fallback.
-- **Dual-Slot VRAM-Resident Ping-Pong Pipeline (`RELION_POLISH_GPU_PIPE`, `RELION_POLISH_GPU_ASYNC`)**: Overlaps strip-parallel multi-handle CPU TIFF decode with asynchronous pinned H2D ring transfers and GPU FFT/CC compute using a dynamic up-to-8 GiB VRAM movie cache + in-order FCC reorder buffer, achieving **`14.58x`** FP64 speedup on 2-GPU MPI (`15.5 s` vs `225.6 s` Stock) and beating matched-core CPU on 4 of 5 hosts (including `52.8 s` vs `74.5 s` on 4C legacy workstations).
+- **Dual-Slot VRAM-Resident Ping-Pong Pipeline (`RELION_POLISH_GPU_PIPE`, `RELION_POLISH_GPU_ASYNC`)**: Overlaps strip-parallel multi-handle CPU TIFF decode with asynchronous pinned H2D ring transfers and GPU FFT/CC compute using a dynamic up-to-8 GiB VRAM movie cache + in-order FCC reorder buffer, achieving **`16.50x`** FP64 speedup on 2-GPU MPI (`13.67 s` vs `225.6 s` Stock in `v5.0.7`) and beating matched-core CPU across all 5 workstations (including `46.1 s` vs `74.5 s` on 4C legacy workstations).
 
 ---
 
@@ -187,17 +187,17 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_TOMO_RECON_PART_PLANE` | `1` | STA Reconstruct | `0` = gather kernel, `1` = auto plane-slab (`box >= 128`), `2` = always plane-slab (use `RELION_TOMO_RECON_PART_GPU=2` for live self-check). |
 | `RELION_TOMO_CTF_GPU` | `1` (with `--gpu`) | STA CtfRefine | FP64 `OwnHalf` CUDA tomogram defocus/scale/aberration refinement (`0`/`1`/`2`). |
 | `RELION_TOMO_ALIGN_GPU` | `1` (with `--gpu`) | STA Polish | FP64 CUDA Phase A CCs + Phase B cuBLAS/L-BFGS tilt/motion alignment (`0`/`1`/`2`). |
-| `RELION_TOMO_CTF2_GPU` | `1` | STA Mode A | FP64 GPU `tomo_sum_ctf2` when `rlnCtfPremultiplied=1` (`0`/`1`/`2`). |
-| `RELION_TOMO_EXTRACT_OPT` | `1` | STA Reconstruct | Coalesced 2D-LUT extraction, single-half Z-slab, Rank-0 cuFFT plan reuse (`0`/`1`/`2`). |
-| `RELION_TOMO_ASYNC_BACKUP` | `1` | STA Reconstruct | Asynchronous per-tomogram backup writes (`0`/`1`/`2`). |
+| `RELION_TOMO_RECON_PART_EXTRACT_OPT` | `1` | STA Reconstruct | Coalesced 2D-LUT extraction, single-half Z-slab, Rank-0 cuFFT plan reuse (`0`/`1`/`2`). |
+| `RELION_TOMO_ASYNC_BACKUP` | `1` | STA Reconstruct | Asynchronous per-tomogram backup writes (`0`/`1` boolean toggle). |
 | `RELION_TOMO_CTF_CACHE` | `1` | STA CtfRefine | Per-tomogram VRAM Fourier slice cache + reduced-reg kernels (`0`/`1`/`2`). |
 | `RELION_TOMO_MPI_BALANCE` | `1` | STA MPI | LPT sorting + intra-node SHM dynamic MPI work-stealing across all 5 Jaz STA binaries (`0`/`1`/`2`). |
-| `RELION_TOMO_ALIGN_OPT` | `1` | STA Polish | Zero-spill template-specialized Phase B kernel + deterministic OpenMP reduction (`0`/`1`/`2`). |
-| `RELION_TOMO_ASYNC_IO` | `1` | STA Tomo | GPU 2D tilt resampling, persistent cuFFT sessions & overlapped disk I/O (`0`/`1`/`2`). |
+| `RELION_TOMO_ALIGN_GPU_OPT` | `1` | STA Polish | Zero-spill template-specialized Phase B kernel + deterministic OpenMP reduction (`0`/`1`/`2`). |
+| `RELION_TOMO_RECON_TOMO_OPT` | `1` | STA Tomo | GPU 2D tilt resampling & persistent cuFFT sessions in `reconstruct_tomogram` (`0`/`1`/`2`). |
+| `RELION_TOMO_ASYNC_IO` | `1` | STA Tomo / Extract | Overlapped asynchronous tomogram disk I/O in `reconstruct_tomogram` & `subtomo` (`0`/`1` boolean toggle). |
 | `RELION_TOMO_SUBTOMO_OPT` | `1` | STA Extract | Persistent MPI GPU runner/writer, separable 1D FP64 phase-shift/mask LUTs, dynamic CPU extraction (`0`/`1`/`2`). |
 | `RELION_LOCRES_GPU_FAST` | `1` | LocalRes | Fused local-box `scatterPad`, pruned Y-IFFT & `M=16` multi-grid batching (`0`/`1`/`2`). |
 | `RELION_CTF_GPU_OPT` | `1` | CtfRefine | 56-reg folded FP64 kernel + zero-atomic Stage B accumulation (`0`/`1`/`2`). |
-| `RELION_CTF_GPU_1D_SOLVER` | `0` (opt-in) | CtfRefine | Opt-in GPU 1D defocus solver (`0`=default off, `1`/`2`). |
+| `RELION_CTF_GPU_1D_SOLVER` | `0` (opt-in) | CtfRefine | Opt-in GPU 1D defocus solver (`0`/`1` boolean toggle, default off). |
 | `RELION_MC_GPU_PIPE` | `1` | MotionCorr | Dual-stream pinned staging + depth-1 async movie decode/write overlap (`0`/`1`/`2`). |
 | `RELION_RECON_BP_SLAB` | `1` | Reconstruct | Z-slab 2D->3D FP64 GPU backprojection + `PinnedBouncePool` + GPU symmetry (`0`/`1`/`2`). |
 | `RELION_PREPROCESS_OPT` | `1` | SPA Extract | Compact 1-D2H dust transfer, dual-stream staging, bucketed cuFFT, CPU reader pool (`0`/`1`/`2`). |
@@ -206,8 +206,9 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_SUBTRACT_MPI_BALANCE` | `1` | Subtract MPI | Stack-aligned MPI load balancing for `relion_particle_subtract_mpi` (`0`/`1`/`2`). |
 | `RELION_SKIP_ALIGN_DBUF` | `1` | GPU SkipAlign | Double-buffered GPU `--skip_align` particle chunks (`0`/`1`/`2`). |
 | `RELION_BPREF_PIPE_D2H` | `1` | 3D M-Step | Pipelined pinned async `getDeviceMdlData()` D2H transfers (`0`/`1`/`2`). |
+| `RELION_BPREF_SKIP_ZERO` | `1` | 3D M-Step | Skip upfront host `BPref` zeroing when GPU bundle 0 overwrites on D2H (`0`/`1` boolean toggle). |
 | `RELION_D10_CHAIN` | `1` | 3D E-Step | Shared-memory `D10`/`D8` chaining (gated to `N >= 32768`, `0`/`1`/`2`). |
-| `RELION_E1_MAX_P_SCALE` | `1` | 3D E-Step | Adaptive `e2::e1MaxStandaloneP()` scaling (`0`/`1`/`2`). |
+| `RELION_E1_MAX_P_SCALE` / `RELION_E1_MAX_P` | `1.0` / auto | 3D E-Step | Float multiplier (`0.25..4.0`) or integer override for `e2::e1MaxStandaloneP()` batch cap. |
 | `RELION_A2_2D_P2P` | `1` | Class2D VDAM | ACS-probed 256-byte P2P/pinned broadcast of projected 2D references (`0`/`1`/`2`). |
 | `RELION_A2_2D_DESC_BATCH` | `1` | Class2D VDAM | Batched 2D descriptor staging (`0`/`1`/`2`). |
 | `RELION_INIT_PAR` | `1` | Class2D VDAM | Deterministic parallel startup noise estimation (`0`/`1`/`2`). |

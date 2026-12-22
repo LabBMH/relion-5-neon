@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.6`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.7`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
 
 ---
 
@@ -114,7 +114,7 @@ make -j$(nproc)
 ```bash
 ./build/bin/tests
 ```
-Expected result on CUDA builds: **`All tests passed (~17.8M assertions in 23 test cases)`** (covers SPA CPU polishing, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, and `38/38` Stock RELION 5.1.1 default `job.star` compatibility).
+Expected result on CUDA builds: **`All tests passed (~17.93M assertions in 36 test cases)`** (covers SPA CPU polishing, CPU-only `--skip_align` AVX-512/AVX2 kernels, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, and `38/38` Stock RELION 5.1.1 default `job.star` compatibility).
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

@@ -62,7 +62,7 @@
       {
         "label": "Class2D VDAM (80S K=100, 2-GPU 200 it)",
         "stock_s": 1497.55,
-        "neon_s": 108.02,
+        "neon_s": 109.65,
         "time_txt": "25.0m -> 1.8m"
       },
       {
@@ -80,8 +80,8 @@
       {
         "label": "Refine3D Std (80S 360^3, 105k full)",
         "stock_s": 8070.1,
-        "neon_s": 768.7,
-        "time_txt": "135m -> 12.8m"
+        "neon_s": 849.79,
+        "time_txt": "135m -> 14.2m"
       },
       {
         "label": "Refine3D + Blush (80S 360^3, 105k)",
@@ -592,7 +592,7 @@
       },
       {
         "stage": "MotionCorr --use_own (--gpu)",
-        "sp_4090": 6.55,
+        "sp_4090": 15.34,
         "sp_blkw": 5.89,
         "sp_3080": 8.2
       },
@@ -648,7 +648,7 @@
       },
       {
         "stage": "Class2D VDAM (2-GPU 200 it)",
-        "sp": 13.86,
+        "sp": 13.66,
         "time_txt": "25.0m -> 1.8m"
       },
       {
@@ -662,11 +662,6 @@
         "time_txt": "34.0m -> 2.7m"
       },
       {
-        "stage": "Refine3D Std (105k full)",
-        "sp": 10.5,
-        "time_txt": "2h15m -> 12.8m"
-      },
-      {
         "stage": "Multi-Body 2-Body (5 it)",
         "sp": 9.97,
         "time_txt": "28.3m -> 2.8m"
@@ -675,6 +670,11 @@
         "stage": "InitialModel K=3 (1-GPU 200 it)",
         "sp": 9.65,
         "time_txt": "59.3m -> 6.1m"
+      },
+      {
+        "stage": "Refine3D Std (105k full)",
+        "sp": 9.5,
+        "time_txt": "2h15m -> 14.2m"
       },
       {
         "stage": "Refine3D + Blush (512^3 30k)",

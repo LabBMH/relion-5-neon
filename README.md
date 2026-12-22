@@ -10,7 +10,7 @@
 
 | Workflow | Status (`v5.0.7`) | Validation Scope & User Notes |
 |---|---|---|
-| **Single-Particle Analysis (SPA)** | **Validated on public SPA benchmarks** (`v5.0.0-v5.0.7`) | `1,640 / 1,648` passing public runs across 3 EMPIAR datasets (`80S`, `Beta-Gal`, `Spliceosome`), 5 workstations, 10 GPUs, 4 NVIDIA generations, and AVX-512 + AVX2-only CPUs; `0` CUDA `compute-sanitizer` and Host ASan/UBSan Neon errors and exact untouched Stock 5.1.1 `PostProcess` resolution parity in `v5.0.7`. |
+| **Single-Particle Analysis (SPA)** | **Validated on public SPA benchmarks** (`v5.0.0-v5.0.7`) | `1,640 / 1,648` combined SPA + STA passing public runs (`1,575` rows in Zenodo `all_public_runs_sanitized.csv` + `73` `v5.0.4` runs in `version_history.json`) across 5 EMPIAR datasets (`80S`, `Beta-Gal`, `Spliceosome`, `HIV-1 Gag`, `Yeast 80S`), 5 workstations, 10 GPUs, 4 NVIDIA generations, and AVX-512 + AVX2-only CPUs; `0` CUDA `compute-sanitizer` and Host ASan/UBSan Neon errors and exact untouched Stock 5.1.1 `PostProcess` resolution parity in `v5.0.7`. |
 | **Cryo-ET / STA** | **Accelerated & hardened in `v5.0.7` (opt-in `--gpu` for Jaz utilities)** | Full STA audit, bug-fix, sanitizer hardening, and 2nd-generation GPU/CPU acceleration (`5.45x` faster WBP, `3.14x` faster `refine_ctf`, `1.40x-1.43x` faster `reconstruct_particle`, `2.09x` faster CPU Mode B `subtomo`, `2.19x` faster CPU-only Mode A `--skip_align`), benchmarked across 5 workstations on **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`). GPU execution on the 5 Jaz STA binaries requires passing `--gpu` explicitly, and every STA engine provides `RELION_TOMO_*=0\|1\|2` live self-checks plus `RELION_TOMO_STOCK_BUG_COMPAT=1`. |
 | **Helical Reconstruction** | **Not yet tested** | Not yet benchmarked or validated in RELION-5 Neon. |
 
@@ -42,9 +42,9 @@ Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush a
 | Core SPA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Parity / Memory Note |
 |---|---|---:|---:|---:|---|
 | **`MotionCorr --use_own --gpu`** | EMPIAR-10204 Beta-Gal (24 mov) | `93.9 s` | **`6.12 s`** (2-GPU) | **`15.34x`** | `2.34x` vs `v5.0.3`; dual-stream pinned pipeline (`6.39 s` 1-GPU) |
-| **`Class2D VDAM` (`K=100`, 200 it)** | EMPIAR-10028 80S (105k) | `25.0 m` | **`1.8 m`** (2-GPU) | **`13.86x`** | 1-GPU `119.3 s` / 2-GPU `109.7 s`; ACS-safe P2P broadcast |
+| **`Class2D VDAM` (`K=100`, 200 it)** | EMPIAR-10028 80S (105k) | `25.0 m` | **`1.8 m`** (`109.7 s`, 2-GPU) | **`13.66x`** | 1-GPU `119.3 s` / 2-GPU `109.7 s`; ACS-safe P2P broadcast |
 | **`InitialModel K=3` (1-GPU, 200 it)** | EMPIAR-10028 / 10204 | `59.3 m` | **`6.1 m`** | **`9.65x`**\* | Branch-matched: `5.4x-8.3x` 80S; `9.1x-16.3x` Beta-Gal |
-| **`Refine3D` Std / + Blush (FP32)** | EMPIAR-10028 80S (105k) | `134.5` / `329.3 m` | **`12.8`** / **`22.5 m`** | **`10.50x`** / **`14.64x`** | Exact `3.25946 A` Stock PP (`0 / 105,247` subset swaps) |
+| **`Refine3D` Std / + Blush (FP32)** | EMPIAR-10028 80S (105k) | `134.5` / `329.3 m` | **`14.2`** / **`22.5 m`** | **`9.50x`** / **`14.64x`** | 31 iters (`849.8 s`; `12.8 m` at 29 iters); exact `3.25946 A` Stock PP (`0 / 105,247` swaps) |
 | **`Multi-Body` (2-Body `360^3`, 5 it)** | EMPIAR-10028 80S | `28.3 m` | **`2.8 m`** (`170.4 s`) | **`9.97x`** | **`1.78x-2.36x`** vs `v5.0.4` across 4 hosts; exact `3.627 A` / `3.859 A` |
 | **`Class3D --skip_align` (CPU-Only)** | EMPIAR-10028 80S (`10k K=4`) | `39.4 s` | **`27.9 s`** (AVX-512) | **`1.41x`** | E-step **`2.7x`**; `28.2 s` AVX2; `CC = 1.000000000000` vs Stock |
 | **`Reconstruct --pad 3` (`1083^3` FP64)** | EMPIAR-10028 80S | `724.6 s` (`v5.0.2`) | **`36.0 s`** | **`20.13x`** | `11-16 GiB` 100% GPU Z-slab **`2.42x-4.26x`** vs `v5.0.4` (`25.4-28.5 s`) |
