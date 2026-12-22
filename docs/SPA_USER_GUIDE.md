@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Opt-In Algorithms](OPT_IN_ALGORITHMS.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
 
-This guide is a practical, job-by-job reference for running **single-particle cryo-EM (SPA)** with **RELION-5 Neon `v5.0.5`**. It covers every newly added `--gpu` and `--j` flag, exact GPU syntax (non-MPI vs MPI), GUI tabs and controls, user-relevant behavioral changes vs Stock RELION 5.1.1, opt-in algorithmic extensions, and `RELION_*=0|1|2` self-check toggles.
+This guide is a practical, job-by-job reference for running **single-particle cryo-EM (SPA)** with **RELION-5 Neon `v5.0.6`**. It covers every newly added `--gpu` and `--j` flag, exact GPU syntax (non-MPI vs MPI), GUI tabs and controls, user-relevant behavioral changes vs Stock RELION 5.1.1, opt-in algorithmic extensions, and `RELION_*=0|1|2` self-check toggles.
 
 ---
 

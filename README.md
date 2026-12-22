@@ -1,6 +1,6 @@
 # RELION-5 Neon
 
-**RELION-5 Neon (`v5.0.5`)** is a performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) for **single-particle analysis (SPA)** and **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** on NVIDIA workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell). It targets the same algorithms and Gold-Standard half-set separation as Stock RELION 5.1.1 and reproduces matching results across our public validation datasets (with TF32 used only for coarse pre-scoring followed by FP32 rescoring, FP64 precision in M-step and utility GPU engines, and 6 opt-out cryo-ET bug fixes).
+**RELION-5 Neon (`v5.0.6`)** is a performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) for **single-particle analysis (SPA)** and **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** on NVIDIA workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell). It targets the same algorithms and Gold-Standard half-set separation as Stock RELION 5.1.1 and reproduces matching results across our public validation datasets (with TF32 used only for coarse pre-scoring followed by FP32 rescoring, FP64 precision in M-step and utility GPU engines, and 6 opt-out cryo-ET bug fixes).
 
 **Quick Links:** [SPA User Guide](docs/SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](docs/STA_USER_GUIDE.md) | [Benchmarks (12 Figures)](docs/BENCHMARKS.md) | [Build & Install](docs/BUILD_AND_INSTALL.md) | [NFS / SLURM Cache](docs/STORAGE_AND_SLURM_CACHE.md) | [Zenodo Archive (`10.5281/zenodo.25421024`)](https://doi.org/10.5281/zenodo.25421024)
 
@@ -8,10 +8,10 @@
 
 ## Scope & Validation Status
 
-| Workflow | Status (`v5.0.5`) | Validation Scope & User Notes |
+| Workflow | Status (`v5.0.6`) | Validation Scope & User Notes |
 |---|---|---|
-| **Single-Particle Analysis (SPA)** | **Validated on public SPA benchmarks** (`v5.0.0-v5.0.5`) | `1,571 / 1,579` passing public runs across 3 EMPIAR datasets (`80S`, `Beta-Gal`, `Spliceosome`), 5 workstations, 10 GPUs, and 4 NVIDIA generations; no measured regression on SPA canaries in `v5.0.5`. |
-| **Cryo-ET / STA** | **New in `v5.0.5` (opt-in `--gpu` for Jaz utilities)** | First full STA audit, bug-fix, and GPU/CPU acceleration release, benchmarked across 5 workstations on 2 public datasets (**EMPIAR-10164** `C6` HIV-1 Gag VLPs & **EMPIAR-10045** `C1` yeast 80S). GPU execution on the 5 Jaz STA binaries requires passing `--gpu` explicitly, and every STA engine provides `RELION_TOMO_*=0\|1\|2` live self-checks plus `RELION_TOMO_STOCK_BUG_COMPAT=1`. Validate a first run with `=2` on new tomography datasets and report edge cases. |
+| **Single-Particle Analysis (SPA)** | **Validated on public SPA benchmarks** (`v5.0.0-v5.0.6`) | `1,571 / 1,579` passing public runs across 3 EMPIAR datasets (`80S`, `Beta-Gal`, `Spliceosome`), 5 workstations, 10 GPUs, and 4 NVIDIA generations; `0` CUDA `compute-sanitizer` and Host ASan/UBSan errors and zero measured regression on converged SPA canaries in `v5.0.6`. |
+| **Cryo-ET / STA** | **Hardened in `v5.0.6` (opt-in `--gpu` for Jaz utilities)** | Full STA audit, bug-fix, sanitizer hardening, and GPU/CPU acceleration, benchmarked across 5 workstations on 2 public datasets (**EMPIAR-10164** `C6` HIV-1 Gag VLPs & **EMPIAR-10045** `C1` yeast 80S). GPU execution on the 5 Jaz STA binaries requires passing `--gpu` explicitly, and every STA engine provides `RELION_TOMO_*=0\|1\|2` live self-checks plus `RELION_TOMO_STOCK_BUG_COMPAT=1`. Validate a first run with `=2` on new tomography datasets and report edge cases. |
 | **Helical Reconstruction** | **Not yet tested** | Not yet benchmarked or validated in RELION-5 Neon. |
 
 > **GUI & Stock Interop:** Audited FLTK GUI for both SPA and `relion --tomo` (`Neon` tabs, `LC_NUMERIC=C`, slow-storage NVMe cache controls) with **`38/38` (`22/22` SPA + `16/16` Tomo-mode)** tested default `job.star` files opening with 0 warnings in untouched Stock RELION 5.1.1, **`17.89M`** Catch2 unit assertions passing across all 4 NVIDIA architectures, and **`0`** Neon GPU OOMs across the test matrix.
@@ -126,7 +126,7 @@ make -j$(nproc)
 - [**Real-World Issues, Fixes & Roadmap**](docs/ISSUES_AND_BOTTLENECKS.md): Bugs fixed across 5 workstations and measured `v5.1+` bottlenecks.
 - [**Attribution & Licensing**](ATTRIBUTION.md) | [**Changelog**](CHANGELOG.md) | [**Contributing**](CONTRIBUTING.md)
 
-**Branches:** `main` (validated `v5.0.5` release) | `dev` (active integration) | `upstream-ver5.1` (untouched `3dem/relion` `e7823d26` baseline for `git diff upstream-ver5.1..main -- src/`).
+**Branches:** `main` (validated `v5.0.6` release) | `dev` (active integration) | `upstream-ver5.1` (untouched `3dem/relion` `e7823d26` baseline for `git diff upstream-ver5.1..main -- src/`).
 
 ---
 
