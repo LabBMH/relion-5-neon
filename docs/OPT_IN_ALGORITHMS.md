@@ -86,7 +86,8 @@ For each micrograph $m$ with $N_m \ge N_{\min}$ particles, independent ML estima
 Once 3D auto-refine passes `--dynamic_automask_min_res` (default `12.0 A`) and `--dynamic_automask_min_iter` (default `3`), Neon forms the symmetric half-map average, low-pass filters it (`--dynamic_automask_lowpass`, default `15.0 A`), thresholds positive density, dilates by `--dynamic_automask_extend` (`6.0 A`), and applies a raised-cosine soft edge (`--dynamic_automask_edge`, `12.0 A`) in physical Angstroms.
 
 - **Optional Outer Envelope (`--dynamic_automask_envelope <mask.mrc>`)**: Element-wise product with a loose outer mask prevents mask expansion into micelles, nanodiscs, or neighboring particles.
-- **Unbiased FSC**: Automatically enables phase-randomized solvent-corrected FSC (`--solvent_correct_fsc`) and writes `run_itNNN_dynamic_mask.mrc` for inspection.
+- **Unbiased FSC & Persistent Mask Output (`v5.0.8`)**: Automatically enables phase-randomized solvent-corrected FSC (`--solvent_correct_fsc`), writes per-iteration `run_itNNN_dynamic_mask.mrc` files, atomically maintains `run_dynamic_mask.mrc`, and registers `run_dynamic_mask.mrc` as a `Mask3D.mrc.relion` output node for direct use in `PostProcess`, `CtfRefine`, and `Display:`.
+- **Direct `PostProcess --auto_mask` (`v5.0.8`)**: `relion_postprocess` also exposes opt-in `--auto_mask` (`--automask_lowpass 15`, `--automask_extend 6`, `--automask_edge 12` A, optional `--automask_threshold`, available on both CPU and FP64 `--gpu` and on the `PostProcess` `Neon` tab), saving `postprocess_automask.mrc` as a `Mask3D.mrc.relion` output node and running standard Chen phase-randomized FSC.
 
 ---
 

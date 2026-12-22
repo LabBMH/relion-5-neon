@@ -115,7 +115,7 @@ make -j$(nproc)
 ```bash
 ./build/bin/tests
 ```
-Expected result on CUDA builds: **`All tests passed (~17.93M assertions in 36 test cases)`** (covers SPA CPU polishing, CPU-only `--skip_align` AVX-512/AVX2 kernels, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, and `38/38` Stock RELION 5.1.1 default `job.star` compatibility).
+Expected result on CUDA builds: **`All tests passed (~17.93M assertions in 41 test cases)`** (covers SPA CPU polishing, CPU-only `--skip_align` AVX-512/AVX2 kernels, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` Stock RELION 5.1.1 default `job.star` compatibility).
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

@@ -38,11 +38,11 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 
 | Job | Binary | GPU Flag (New vs Stock) | New `--j` / Core Flags | Key User-Relevant Changes vs Stock RELION 5.1.1 | GUI Location |
 |---|---|---|---|---|---|
-| **MotionCorr** | `relion_run_motioncorr[_mpi]` | **New opt-in** `--use_own --gpu` (UCSF MotionCor2 unchanged) | `--free_gpu_memory` | Dual-stream pinned GPU RELION-own motioncorr (`15.3x` 2-GPU on Beta-Gal); `--even_odd_split` + `--float16` supported; 1-movie NFS prefetch ON. | `Neon` tab (`do_own_motioncor_gpu`) |
-| **CtfFind** | `relion_run_ctffind[_mpi]` | CPU-only | **New `--j`**, `--is_ctffind5`, `--tilt_search`, `--do_thickness` + 6 thickness opts | Native CTFFIND 5.0.2 auto-discovery & persistent `--batch-stdin` pool (`9.2x-13.1x`); sample tilt & ice thickness parsing. | `Running` (`--j`), `CTFFIND-5.0` tab |
-| **AutoPick** | `relion_autopick[_mpi]` | Template & Topaz `--gpu` (LoG CPU-only) | **New `--j`**, `--topaz_workers`, `--free_gpu_memory` | Persistent AF_UNIX Topaz daemon (`8.5x-11.1x`, `5-8x` lower VRAM, multi-GPU sharding); OpenMP LoG (`3.8x-5.6x`). | `Running` (`--j` now forwarded) |
-| **Extract** | `relion_preprocess[_mpi]` | **New opt-in** `--gpu` (2D FFT-heavy paths only) | **New `--j`**, `--free_gpu_memory` | FP64 GPU extraction (`4.2x-4.8x`) for `--scale`/`--phase_flip`/`--premultiply_ctf`; local-staged NFS flush. | `Running` (`--j`), `Neon` tab |
-| **Select / JoinStar** | `relion_star_handler`, `relion_class_ranker` | CPU-only | `relion_class_ranker --j` | OpenMP parallel MRCS stats & feature extraction; `RELION_LOCAL_CACHE` / `RELION_IO_NFS_OPT` aware. | Standard tabs |
+| **MotionCorr** | `relion_run_motioncorr[_mpi]`, `relion_warp` | **New opt-in** `--use_own --gpu` (UCSF MotionCor2 unchanged); opt-in Warp GPU backend | `--free_gpu_memory`; `relion_warp motion-ctf\|preprocess` | Dual-stream pinned GPU RELION-own motioncorr (`15.3x` 2-GPU on Beta-Gal); `--even_odd_split` + `--float16` supported; opt-in Warp modular & Single-Pass preprocessing (`v5.0.8`). | `Neon` tab (`do_own_motioncor_gpu` / Warp) |
+| **CtfFind** | `relion_run_ctffind[_mpi]`, `relion_warp` | CPU-only (CTFFIND5); GPU opt-in for Warp `fs_ctf` | **New `--j`**, `--is_ctffind5`, `--tilt_search`, `--do_thickness`; Warp reuse & `--mask_ctf` | Native CTFFIND 5.0.2 auto-discovery & persistent `--batch-stdin` pool (`9.2x-13.1x`); Warp CTF reuse & soft-feathered contaminant-masked CTF (`v5.0.8`). | `Running` (`--j`), `CTFFIND-5.0` & `Neon` tabs |
+| **AutoPick** | `relion_autopick[_mpi]`, `relion_warp` | Template, Topaz & BoxNet `--gpu` (LoG CPU-only) | **New `--j`**, `--topaz_workers`, `--free_gpu_memory`; `relion_warp boxnet\|mask-filter` | Persistent AF_UNIX Topaz daemon (`8.5x-11.1x`, `5-8x` lower VRAM); OpenMP LoG (`3.8x-5.6x`); Dual BoxNet3/BoxNet2 sweeps & universal Warp contaminant mask filter (`v5.0.8`). | `Running` (`--j`), `Neon` tab |
+| **Extract** | `relion_preprocess[_mpi]`, `relion_warp` | **New opt-in** `--gpu` (FP64 or Warp movie-level) | **New `--j`**, `--free_gpu_memory`; `relion_warp extract --source movie\|micrograph` | FP64 GPU extraction (`4.2x-4.8x`) for `--scale`/`--phase_flip`/`--premultiply_ctf`; opt-in Warp movie-level or micrograph extraction (`v5.0.8`). | `Running` (`--j`), `Neon` tab |
+| **Select / JoinStar** | `relion_star_handler`, `relion_class_ranker`, `relion_warp` | CPU-only | `relion_class_ranker --j`; `relion_warp mask-filter` | OpenMP parallel MRCS stats & feature extraction; `RELION_LOCAL_CACHE` / `RELION_IO_NFS_OPT` aware; optional Warp contaminant mask filter (`v5.0.8`). | Standard & `Neon` tabs |
 | **Class2D (VDAM & EM)** | `relion_refine[_mpi]` | Standard `--gpu` (`0,1` for 2-GPU VDAM; `0:1` for EM MPI) | `--auto_scratch` | Default-ON batched 2D GPU engine (`A2-2D`/`D10-2D`/`E1-2D`/`BP8-2D`) + GPU-resident VDAM M-step (`13.9x` VDAM, `5.8x` EM); 2-GPU VDAM beats 1-GPU across all hosts. | `Compute` (`do_auto_scratch`) |
 | **InitialModel** | `relion_refine` + `relion_align_symmetry` | Standard `--gpu` (`align_symmetry` CPU) | `--auto_scratch`; `align_symmetry --j` | Resilient 3D VDAM batching + GPU M-step (`5.4x-16.3x`); fixes upstream `align_symmetry` psi-step bug. | `Compute` (`do_auto_scratch`); auto `--j` |
 | **Class3D** | `relion_refine[_mpi]` | Standard `--gpu` (incl. full-GPU `--skip_align`) or CPU-only AVX-512/AVX2 `--skip_align` | `--auto_scratch`, `--per_particle_scale*`, `--focused_mask`, `--class3d_early_stop_*` | Default-ON batched 3D E/M engine + compact back-projectors (incl. `--skip_align` & 3D VDAM) + CPU-only AVX-512/AVX2 `--skip_align` (`1.41x`, `CC=1.0`) + parallel Blush daemon (`8.3x-13.8x`). | `Compute` + `Neon` tab |
@@ -284,7 +284,7 @@ relion_motion_refine \
 All five utilities now accept opt-in **double-precision (FP64) `--gpu`** (plus newly exposed `--j` CPU threading on `Subtract`, `Reconstruct`, `PostProcess`, `LocalRes`, and `relion_external_reconstruct`):
 
 ```bash
-# Particle Subtraction on 2 GPUs (34.5x vs 8T CPU; local-staged NFS flush automatic)
+# Particle Subtraction on 2 GPUs (70.2x vs 8T CPU; local-staged NFS flush automatic)
 mpirun --bind-to none -np 2 relion_particle_subtract_mpi \
   --i Refine3D/job009/run_it025_optimiser.star --mask mask_keep.mrc \
   --o Subtract/job014/ --j 12 --gpu "0:1"
@@ -321,6 +321,7 @@ All companion tools are strictly out-of-process and configured into `bin/` by CM
 
 | Tool | Command / Binary | When to Use |
 |---|---|---|
+| **Warp / WarpTools (`v5.0.8`)** | `relion_warp <motion-ctf\|preprocess\|ctf\|boxnet\|mask-filter\|mask-micrographs\|extract\|import-polish>` | Out-of-process isolated GPL-3.0 Warp/WarpTools preprocessing, Dual BoxNet3/BoxNet2 sweeps, universal contaminant masking for picking and CTF, movie-level extraction, and direct Bayesian Polishing handoff. |
 | **Blush Daemon** | `relion_python_blush` (auto via `--blush`) | Automatic `/dev/shm` GPU daemon for `Refine3D`/`Class3D --blush` (`FP32` default; `RELION_BLUSH_PRECISION=auto` enables `bf16` on Blackwell). |
 | **CTFFIND 5.0.2** | `ctffind5_neon` | Persistent `--batch-stdin` CTF estimation with sample tilt & ice thickness. |
 | **Topaz v0.3.21** | `relion_python_topaz` | Fast persistent AF_UNIX daemon for `AutoPick --topaz_extract` (`5-8x` lower VRAM). |

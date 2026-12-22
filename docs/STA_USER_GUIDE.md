@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
 
-This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.7`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
+This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.8`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
 
 > **Maturity & Recommended Caution (`v5.0.5`)**:
 > Cryo-ET / STA acceleration and bug fixes are **new in `v5.0.5`** and have been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
