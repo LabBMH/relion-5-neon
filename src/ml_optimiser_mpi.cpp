@@ -22,6 +22,7 @@
 #include "src/ml_optimiser.h"
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/cpu_skip_align_kernels.h"
+#include "src/cpu_refine_kernels.h"
 #include "src/blush_daemon.h"
 #include "src/pool_prefetch.h"
 #include "src/local_cache.h"
@@ -5514,7 +5515,8 @@ void MlOptimiserMpi::maximization()
 					? (int)std::max<uint64_t>(1ULL, (uint64_t)((double)avail_ram * 0.70) / (ws_bytes * rank_div))
 					: 1;
 				const int cand_par = std::min<int>((int)owned_classes.size(), std::min<int>(nr_threads, max_by_ram));
-				if (par3d_mode == 2 || cand_par >= 6 || (cand_par >= 2 && cand_par == nr_threads))
+				const int min_par_cls = (cpu_refine::mstepOptMode() > 0) ? 2 : 6;
+				if (par3d_mode == 2 || cand_par >= min_par_cls || (cand_par >= 2 && cand_par == nr_threads))
 				{
 					n_cls_par = cand_par;
 					sub_thr = std::max<int>(1, nr_threads / n_cls_par);

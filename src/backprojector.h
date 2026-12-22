@@ -78,7 +78,26 @@ struct BPrefCoreBuffer
 	void mergeInto(BackProjector &bp) const;
 };
 
-// Hybrid CPU backprojection context: thread-local low-freq core + 64 padded Z-slab locks per class
+// Lock-free per-thread 2D accumulation buffer (Class2D EM & VDAM: zero locks during E-step!)
+struct BPref2DBuffer
+{
+	int dim_x = 0;
+	int dim_y = 0;
+	int start_y = 0;
+	bool touched = false;
+	std::vector<Complex> data;
+	std::vector<RFLOAT> weight;
+
+	void configure(int nx, int ny, int sy);
+	void ensureAllocated();
+	void resetIfTouched();
+	void mergeInto(BackProjector &bp) const;
+};
+
+// Hybrid CPU backprojection context:
+// - 3D references: thread-local low-freq core + 64 padded Z-slab locks per BackProjector
+// - 2D references: lock-free per-thread 2D grid per BackProjector (zero locks during E-step)
+// Sized by wsum_model.BPref.size() so VDAM (2*K) and MultiBody work identically.
 struct BPrefHybridContext
 {
 	static constexpr int DEFAULT_R_CORE = 12;
@@ -87,8 +106,10 @@ struct BPrefHybridContext
 	int n_threads = 0;
 	int n_classes = 0;
 	int r_core = 0;
+	bool has_2d_buffers = false;
 	std::unique_ptr<BPrefZSlabLock[]> slab_locks;
 	std::vector<std::vector<BPrefCoreBuffer> > thread_cores;
+	std::vector<std::vector<BPref2DBuffer> > thread_2d;
 
 	void prepare(int num_threads, int num_classes, const std::vector<BackProjector> &BPrefs, int requested_r_core = DEFAULT_R_CORE);
 	void mergeAllCores(std::vector<BackProjector> &BPrefs);
@@ -368,6 +389,18 @@ public:
 	        bool ctf_premultiplied,
 	        BPrefHybridContext *hybrid_ctx,
 	        int thread_id);
+
+	// Wave 3B: Universal single-slice hybrid CPU backprojection (2D lock-free thread-local,
+	// 3D 2D-slice or 3D-subtomo thread-local core + 64 Z-slab striped locks, VDAM signed Fimg).
+	// Returns false if unsupported (e.g. non-TRILINEAR or r_ewald_sphere > 0) so caller uses locked stock path.
+	bool set2DFourierTransformHybrid(
+	        int bpref_idx,
+	        const MultidimArray<Complex > &img_in,
+	        const Matrix2D<RFLOAT> &A,
+	        const MultidimArray<RFLOAT> *Mweight,
+	        BPrefHybridContext *hybrid_ctx,
+	        int thread_id,
+	        bool inv = false);
 
 	/*
 	 * Get only the lowest resolution components from the data and weight array

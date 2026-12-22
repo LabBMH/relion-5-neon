@@ -105,6 +105,7 @@ inline bool cpuSupportsAvx512()
 		return (__builtin_cpu_supports("avx512f") != 0) &&
 		       (__builtin_cpu_supports("avx512dq") != 0) &&
 		       (__builtin_cpu_supports("avx512vl") != 0) &&
+		       (__builtin_cpu_supports("avx2") != 0) &&
 		       (__builtin_cpu_supports("fma") != 0);
 	}();
 	return supported;

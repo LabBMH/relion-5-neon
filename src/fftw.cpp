@@ -45,6 +45,7 @@
 
 #include "src/macros.h"
 #include "src/fftw.h"
+#include "src/cpu_refine_kernels.h"
 #include "src/args.h"
 #include <algorithm>
 #include <cstring>
@@ -1208,6 +1209,33 @@ void shiftImageInFourierTransformWithTabSincos(MultidimArray<Complex > &in,
 			return;
 		}
 
+		const int wopt = cpu_refine::weightOptMode();
+		if (wopt > 0 && newdim > 0 && YSIZE(in) == newdim && XSIZE(in) == XSIZE(out))
+		{
+			const long int nx = XSIZE(out);
+			const long int ny = YSIZE(out);
+			std::vector<RFLOAT> cx((size_t)nx), sx((size_t)nx);
+			const RFLOAT tpx = twopi * xshift;
+			const RFLOAT tpy = twopi * yshift;
+			for (long int j = 0; j < nx; j++)
+			{
+				const RFLOAT p = tpx * (RFLOAT)j;
+				cx[(size_t)j] = cos(p);
+				sx[(size_t)j] = sin(p);
+			}
+			const cpu_sa::SimdTier tier = cpu_sa::selectSimdTier();
+			for (long int i = 0; i < ny; i++)
+			{
+				const long int ip = (i < nx) ? i : (i - ny);
+				const RFLOAT py = tpy * (RFLOAT)ip;
+				const RFLOAT cy = cos(py), sy = sin(py);
+				const Complex *src_row = &DIRECT_A2D_ELEM(in, i, 0);
+				Complex *dst_row = &DIRECT_A2D_ELEM(out, i, 0);
+				cpu_refine::phaseMulRowSimd(src_row, dst_row, cx.data(), sx.data(), cy, sy, nx, tier);
+			}
+			return;
+		}
+
 		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(out)
 		{
 			dotp = twopi * (jp * xshift + ip * yshift);
@@ -1230,6 +1258,42 @@ void shiftImageInFourierTransformWithTabSincos(MultidimArray<Complex > &in,
 		if ( (ABS(xshift) < XMIPP_EQUAL_ACCURACY) && (ABS(yshift) < XMIPP_EQUAL_ACCURACY) && (ABS(zshift) < XMIPP_EQUAL_ACCURACY) )
 		{
 			windowFourierTransform(in, out, newdim);
+			return;
+		}
+
+		const int wopt = cpu_refine::weightOptMode();
+		if (wopt > 0 && newdim > 0 && YSIZE(in) == newdim && ZSIZE(in) == newdim && XSIZE(in) == XSIZE(out))
+		{
+			const long int nx = XSIZE(out);
+			const long int ny = YSIZE(out);
+			const long int nz = ZSIZE(out);
+			std::vector<RFLOAT> cx((size_t)nx), sx((size_t)nx);
+			std::vector<RFLOAT> cy_arr((size_t)ny), sy_arr((size_t)ny);
+			const RFLOAT tpx = twopi * xshift;
+			const RFLOAT tpy = twopi * yshift;
+			const RFLOAT tpz = twopi * zshift;
+			for (long int j = 0; j < nx; j++) { const RFLOAT p = tpx * (RFLOAT)j; cx[(size_t)j] = cos(p); sx[(size_t)j] = sin(p); }
+			for (long int i = 0; i < ny; i++)
+			{
+				const long int ip = (i < nx) ? i : (i - ny);
+				const RFLOAT p = tpy * (RFLOAT)ip;
+				cy_arr[(size_t)i] = cos(p); sy_arr[(size_t)i] = sin(p);
+			}
+			const cpu_sa::SimdTier tier = cpu_sa::selectSimdTier();
+			for (long int k = 0; k < nz; k++)
+			{
+				const long int kp = (k < nx) ? k : (k - nz);
+				const RFLOAT pz = tpz * (RFLOAT)kp;
+				const RFLOAT cz = cos(pz), sz = sin(pz);
+				for (long int i = 0; i < ny; i++)
+				{
+					const RFLOAT cyz = cy_arr[(size_t)i] * cz - sy_arr[(size_t)i] * sz;
+					const RFLOAT syz = sy_arr[(size_t)i] * cz + cy_arr[(size_t)i] * sz;
+					const Complex *src_row = &DIRECT_A3D_ELEM(in, k, i, 0);
+					Complex *dst_row = &DIRECT_A3D_ELEM(out, k, i, 0);
+					cpu_refine::phaseMulRowSimd(src_row, dst_row, cx.data(), sx.data(), cyz, syz, nx, tier);
+				}
+			}
 			return;
 		}
 

@@ -7,6 +7,7 @@ add_executable(tests
 		cpu_skip_align.cpp
 		warp_pipeline.cpp
 		helix_regression.cpp
+		cpu_refine_kernels.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)

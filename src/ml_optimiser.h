@@ -777,6 +777,7 @@ public:
 	{
 		bool active = false;
 		bool has_stmulti = false;
+		bool has_pdf_dir = false;
 		std::vector<MultidimArray<RFLOAT> > sigma2_noise;
 		std::vector<MultidimArray<RFLOAT> > sumw_ctf2;
 		std::vector<MultidimArray<RFLOAT> > sumw_stMulti;
@@ -786,12 +787,13 @@ public:
 		std::vector<RFLOAT> pdf_class;
 		std::vector<RFLOAT> prior_offsetx_class;
 		std::vector<RFLOAT> prior_offsety_class;
+		std::vector<MultidimArray<RFLOAT> > pdf_direction;
 		RFLOAT sigma2_offset = 0.;
 		RFLOAT avg_norm_correction = 0.;
 		RFLOAT LL = 0.;
 		RFLOAT ave_Pmax = 0.;
 
-		void reset(const MlWsumModel &wsum_model);
+		void reset(const MlWsumModel &wsum_model, bool track_pdf_dir = false);
 		void mergeInto(MlWsumModel &wsum_model, bool do_scale_correction, bool do_norm_correction, int nr_bodies, int ref_dim) const;
 	};
 
@@ -832,6 +834,8 @@ public:
 	std::atomic<int> cpu_sa_fused_wsum_checks{0};
 	std::atomic<int> cpu_sa_prep_mnoise_checks{0};
 	std::atomic<int> cpu_sa_prep_shift_checks{0};
+	std::atomic<int> cpu_align_diff2_checks{0};
+	std::atomic<int> cpu_weight_opt_checks{0};
 	bool cpu_sa_par3d_max_checked = false;
 
 	// Persistent MRCS file-descriptor cache and async pool loader across iterations

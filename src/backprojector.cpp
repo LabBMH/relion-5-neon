@@ -25,6 +25,7 @@
  */
 
 #include "src/backprojector.h"
+#include "src/cpu_refine_kernels.h"
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/blush_daemon.h"
 #include "src/cpu_skip_align_kernels.h"
@@ -1134,6 +1135,68 @@ void BPrefCoreBuffer::mergeInto(BackProjector &bp) const
 	}
 }
 
+void BPref2DBuffer::configure(int nx, int ny, int sy)
+{
+	dim_x = nx;
+	dim_y = ny;
+	start_y = sy;
+	touched = false;
+	const size_t n_pix = (nx > 0 && ny > 0) ? ((size_t)nx * (size_t)ny) : 0;
+	if (data.size() != n_pix)
+	{
+		data.clear();
+		weight.clear();
+	}
+	else if (n_pix > 0)
+	{
+		std::memset(data.data(), 0, n_pix * sizeof(Complex));
+		std::memset(weight.data(), 0, n_pix * sizeof(RFLOAT));
+	}
+}
+
+void BPref2DBuffer::ensureAllocated()
+{
+	if (dim_x <= 0 || dim_y <= 0)
+		return;
+	const size_t n_pix = (size_t)dim_x * (size_t)dim_y;
+	if (data.size() != n_pix)
+	{
+		data.assign(n_pix, Complex(0., 0.));
+		weight.assign(n_pix, (RFLOAT)0.);
+	}
+	touched = true;
+}
+
+void BPref2DBuffer::resetIfTouched()
+{
+	if (!touched)
+		return;
+	if (!data.empty())
+		std::memset(data.data(), 0, data.size() * sizeof(Complex));
+	if (!weight.empty())
+		std::memset(weight.data(), 0, weight.size() * sizeof(RFLOAT));
+	touched = false;
+}
+
+void BPref2DBuffer::mergeInto(BackProjector &bp) const
+{
+	if (!touched || data.empty() || bp.data.data == NULL)
+		return;
+	if ((int)bp.data.xdim != dim_x || (int)bp.data.ydim != dim_y)
+		return;
+	const size_t n_pix = (size_t)dim_x * (size_t)dim_y;
+	Complex * __restrict__ dst_d = MULTIDIM_ARRAY(bp.data);
+	RFLOAT * __restrict__ dst_w = MULTIDIM_ARRAY(bp.weight);
+	const Complex * __restrict__ src_d = data.data();
+	const RFLOAT * __restrict__ src_w = weight.data();
+	for (size_t i = 0; i < n_pix; i++)
+	{
+		dst_d[i].real += src_d[i].real;
+		dst_d[i].imag += src_d[i].imag;
+		dst_w[i] += src_w[i];
+	}
+}
+
 void BPrefHybridContext::prepare(
 		int num_threads,
 		int num_classes,
@@ -1143,39 +1206,51 @@ void BPrefHybridContext::prepare(
 	const int nt = std::max(1, num_threads);
 	const int nc = std::max(0, num_classes);
 
-	if (nc != n_classes || !slab_locks)
-	{
-		n_classes = nc;
-		if (nc > 0)
-			slab_locks.reset(new BPrefZSlabLock[(size_t)nc * (size_t)N_Z_SLABS]);
-		else
-			slab_locks.reset();
-	}
-
+	bool any_3d = false;
+	bool any_2d = false;
 	int eff_r = requested_r_core;
+	size_t total_2d_per_thr_bytes = 0;
 	if (nc > 0 && !BPrefs.empty())
 	{
 		for (int c = 0; c < nc && c < (int)BPrefs.size(); c++)
 		{
 			if (BPrefs[c].ref_dim == 3 && BPrefs[c].data.data != NULL)
 			{
+				any_3d = true;
 				const int lim_x = (int)BPrefs[c].data.xdim - 1;
 				const int lim_y = std::min((int)(-STARTINGY(BPrefs[c].data)), (int)(BPrefs[c].data.ydim + STARTINGY(BPrefs[c].data) - 1));
 				const int lim_z = std::min((int)(-STARTINGZ(BPrefs[c].data)), (int)(BPrefs[c].data.zdim + STARTINGZ(BPrefs[c].data) - 1));
 				eff_r = std::min(eff_r, std::min(lim_x, std::min(lim_y, lim_z)));
 			}
+			else if (BPrefs[c].ref_dim == 2 && BPrefs[c].data.data != NULL)
+			{
+				any_2d = true;
+				total_2d_per_thr_bytes += (size_t)BPrefs[c].data.xdim * (size_t)BPrefs[c].data.ydim * (sizeof(Complex) + sizeof(RFLOAT));
+			}
 		}
 	}
-	if (eff_r < 2)
+
+	// Only allocate Z-slab locks when 3D references are present (2D Class2D uses lock-free buffers)
+	if (any_3d && nc > 0)
+	{
+		if (nc != n_classes || !slab_locks)
+			slab_locks.reset(new BPrefZSlabLock[(size_t)nc * (size_t)N_Z_SLABS]);
+	}
+	else
+	{
+		slab_locks.reset();
+	}
+	n_classes = nc;
+	if (!any_3d || eff_r < 2)
 		eff_r = 0;
 
-	// Cap aggregate core memory at 512 MiB for pathological T * K combinations
+	// Cap aggregate 3D core memory at 512 MiB for pathological T * K combinations
+	const size_t max_buf_bytes = 512ULL * 1024ULL * 1024ULL;
 	if (eff_r > 0 && nt > 0 && nc > 0)
 	{
 		const size_t vox = (size_t)(2 * eff_r + 1) * (size_t)(2 * eff_r + 1) * (size_t)(eff_r + 1);
 		const size_t bytes_per_core = vox * (sizeof(Complex) + sizeof(RFLOAT));
-		const size_t max_core_bytes = 512ULL * 1024ULL * 1024ULL;
-		if ((size_t)nt * (size_t)nc * bytes_per_core > max_core_bytes)
+		if ((size_t)nt * (size_t)nc * bytes_per_core > max_buf_bytes)
 			eff_r = 0;
 	}
 
@@ -1188,11 +1263,33 @@ void BPrefHybridContext::prepare(
 		for (int c = 0; c < nc; c++)
 			thread_cores[t][c].configure(eff_r);
 	}
+
+	// Lock-free 2D per-thread buffers when ref_dim == 2 and aggregate <= 512 MiB
+	has_2d_buffers = (any_2d && nt > 0 && nc > 0 && ((size_t)nt * total_2d_per_thr_bytes <= max_buf_bytes));
+	if (has_2d_buffers)
+	{
+		thread_2d.resize((size_t)nt);
+		for (int t = 0; t < nt; t++)
+		{
+			thread_2d[t].resize((size_t)nc);
+			for (int c = 0; c < nc; c++)
+			{
+				if (c < (int)BPrefs.size() && BPrefs[c].ref_dim == 2 && BPrefs[c].data.data != NULL)
+					thread_2d[t][c].configure((int)BPrefs[c].data.xdim, (int)BPrefs[c].data.ydim, (int)STARTINGY(BPrefs[c].data));
+				else
+					thread_2d[t][c].configure(0, 0, 0);
+			}
+		}
+	}
+	else
+	{
+		thread_2d.clear();
+	}
 }
 
 void BPrefHybridContext::mergeAllCores(std::vector<BackProjector> &BPrefs)
 {
-	if (r_core <= 0 || n_classes <= 0 || n_threads <= 0)
+	if (n_classes <= 0 || n_threads <= 0)
 		return;
 	const int nc = std::min(n_classes, (int)BPrefs.size());
 	const bool use_omp = (nc > 1 && n_threads > 1)
@@ -1200,16 +1297,34 @@ void BPrefHybridContext::mergeAllCores(std::vector<BackProjector> &BPrefs)
 		&& !omp_in_parallel()
 #endif
 		;
-	// Parallel across independent classes; deterministic thread order 0..T-1 within each class
-	#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nc, n_threads)) if(use_omp)
-	for (int c = 0; c < nc; c++)
+	if (r_core > 0)
 	{
-		for (int t = 0; t < n_threads; t++)
+		// Parallel across independent classes; deterministic thread order 0..T-1 within each class
+		#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nc, n_threads)) if(use_omp)
+		for (int c = 0; c < nc; c++)
 		{
-			if (thread_cores[t][c].touched)
+			for (int t = 0; t < n_threads; t++)
 			{
-				thread_cores[t][c].mergeInto(BPrefs[c]);
-				thread_cores[t][c].resetIfTouched();
+				if (thread_cores[t][c].touched)
+				{
+					thread_cores[t][c].mergeInto(BPrefs[c]);
+					thread_cores[t][c].resetIfTouched();
+				}
+			}
+		}
+	}
+	if (has_2d_buffers && (int)thread_2d.size() == n_threads)
+	{
+		#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nc, n_threads)) if(use_omp)
+		for (int c = 0; c < nc; c++)
+		{
+			for (int t = 0; t < n_threads; t++)
+			{
+				if (c < (int)thread_2d[t].size() && thread_2d[t][c].touched)
+				{
+					thread_2d[t][c].mergeInto(BPrefs[c]);
+					thread_2d[t][c].resetIfTouched();
+				}
 			}
 		}
 	}
@@ -1218,10 +1333,12 @@ void BPrefHybridContext::mergeAllCores(std::vector<BackProjector> &BPrefs)
 void BPrefHybridContext::clear()
 {
 	thread_cores.clear();
+	thread_2d.clear();
 	slab_locks.reset();
 	n_threads = 0;
 	n_classes = 0;
 	r_core = 0;
+	has_2d_buffers = false;
 }
 
 namespace
@@ -1359,6 +1476,334 @@ inline void flushShellTile(
 	}
 }
 } // anonymous namespace
+
+bool BackProjector::set2DFourierTransformHybrid(
+		int bpref_idx,
+		const MultidimArray<Complex > &img_in,
+		const Matrix2D<RFLOAT> &A,
+		const MultidimArray<RFLOAT> *Mweight,
+		BPrefHybridContext *hybrid_ctx,
+		int thread_id,
+		bool inv)
+{
+	if (hybrid_ctx == nullptr || interpolator != TRILINEAR || data.data == NULL || weight.data == NULL)
+		return false;
+	if (bpref_idx < 0 || bpref_idx >= hybrid_ctx->n_classes || thread_id < 0 || thread_id >= hybrid_ctx->n_threads)
+		return false;
+
+	const int img_dim = img_in.getDim();
+	if (img_dim != 2 && img_dim != 3)
+		return false;
+
+	// Case 1: 2D reference (Class2D EM & VDAM) -> 100% lock-free per-thread 2D grid
+	if (ref_dim == 2)
+	{
+		if (img_dim != 2)
+			return false;
+		if (!hybrid_ctx->has_2d_buffers || thread_id >= (int)hybrid_ctx->thread_2d.size() ||
+		    bpref_idx >= (int)hybrid_ctx->thread_2d[thread_id].size())
+			return false;
+		BPref2DBuffer &buf = hybrid_ctx->thread_2d[thread_id][bpref_idx];
+		if (buf.dim_x != (int)data.xdim || buf.dim_y != (int)data.ydim)
+			return false;
+		if (!buf.touched)
+			buf.ensureAllocated();
+
+		RFLOAT a[4];
+		if (inv)
+		{
+			a[0] = A(0, 0) * (RFLOAT)padding_factor; a[1] = A(0, 1) * (RFLOAT)padding_factor;
+			a[2] = A(1, 0) * (RFLOAT)padding_factor; a[3] = A(1, 1) * (RFLOAT)padding_factor;
+		}
+		else
+		{
+			Matrix2D<RFLOAT> Ainv = A.inv();
+			Ainv *= (RFLOAT)padding_factor;
+			a[0] = Ainv(0, 0); a[1] = Ainv(0, 1);
+			a[2] = Ainv(1, 0); a[3] = Ainv(1, 1);
+		}
+
+		const int r_max_ref = (int)(r_max * padding_factor);
+		const int r_max_ref_2 = r_max_ref * r_max_ref;
+		const RFLOAT AtA_xx = a[0] * a[0] + a[2] * a[2];
+		const RFLOAT AtA_xy = a[0] * a[1] + a[2] * a[3];
+		const RFLOAT AtA_yy = a[1] * a[1] + a[3] * a[3];
+		const RFLOAT AtA_xy2 = AtA_xy * AtA_xy;
+		if (AtA_xx <= (RFLOAT)0.)
+			return false;
+
+		const int s = (int)YSIZE(img_in);
+		const int sh = (int)XSIZE(img_in);
+		const int sy = buf.start_y;
+		const int dim_x = buf.dim_x;
+		const int dim_y = buf.dim_y;
+		const int64_t dx = (int64_t)dim_x;
+		Complex * __restrict__ d = buf.data.data();
+		RFLOAT * __restrict__ w = buf.weight.data();
+
+		for (int i = 0; i < s; i++)
+		{
+			const int y = (i < sh) ? i : (i - s);
+			const int first_allowed_x = (i < sh) ? 0 : 1;
+			const RFLOAT discr = AtA_xy2 * y * y - AtA_xx * (AtA_yy * y * y - r_max_ref_2);
+			if (discr < (RFLOAT)0.0) continue;
+
+			const RFLOAT dd = sqrt(discr) / AtA_xx;
+			const RFLOAT qq = -AtA_xy * y / AtA_xx;
+			int first_x = CEIL(qq - dd);
+			int last_x = FLOOR(qq + dd);
+			if (first_x < first_allowed_x) first_x = first_allowed_x;
+			if (last_x > sh - 1) last_x = sh - 1;
+
+			for (int x = first_x; x <= last_x; x++)
+			{
+				const RFLOAT my_weight = (Mweight != NULL) ? DIRECT_A2D_ELEM(*Mweight, i, x) : (RFLOAT)1.;
+				if (my_weight <= (RFLOAT)0.) continue;
+
+				Complex my_val = DIRECT_A2D_ELEM(img_in, i, x);
+				RFLOAT xp = a[0] * x + a[1] * y;
+				RFLOAT yp = a[2] * x + a[3] * y;
+
+				const bool is_neg_x = (xp < 0);
+				if (is_neg_x) { xp = -xp; yp = -yp; my_val.imag = -my_val.imag; }
+
+				const int x0 = FLOOR(xp);
+				const RFLOAT fx = xp - x0;
+				const int y0_l = FLOOR(yp);
+				const RFLOAT fy = yp - y0_l;
+				const int y0 = y0_l - sy;
+				if (x0 < 0 || x0 + 1 >= dim_x || y0 < 0 || y0 + 1 >= dim_y)
+					continue;
+
+				const RFLOAT mfx = (RFLOAT)1. - fx;
+				const RFLOAT mfy = (RFLOAT)1. - fy;
+				const RFLOAT dd00 = mfy * mfx, dd01 = mfy * fx, dd10 = fy * mfx, dd11 = fy * fx;
+
+				const int64_t b0 = (int64_t)y0 * dx + (int64_t)x0;
+				const int64_t b1 = b0 + dx;
+				d[b0    ].real += dd00 * my_val.real; d[b0    ].imag += dd00 * my_val.imag;
+				d[b0 + 1].real += dd01 * my_val.real; d[b0 + 1].imag += dd01 * my_val.imag;
+				d[b1    ].real += dd10 * my_val.real; d[b1    ].imag += dd10 * my_val.imag;
+				d[b1 + 1].real += dd11 * my_val.real; d[b1 + 1].imag += dd11 * my_val.imag;
+				w[b0    ] += dd00 * my_weight; w[b0 + 1] += dd01 * my_weight;
+				w[b1    ] += dd10 * my_weight; w[b1 + 1] += dd11 * my_weight;
+			}
+		}
+		return true;
+	}
+
+	// Case 2: 3D reference (2D slice or 3D subtomo) -> thread-local low-freq core + 64 Z-slab striped locks
+	if (ref_dim != 3)
+		return false;
+
+	RFLOAT a[9];
+	if (inv)
+	{
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				a[r * 3 + c] = A(r, c) * (RFLOAT)padding_factor;
+	}
+	else
+	{
+		// Match Stock backproject2Dto3D / backrotate3D A.inv() *= padding_factor bit-for-bit
+		// (prevents 1-ULP boundary flips at r2_3D == max_r2 under DoublePrec_CPU=OFF)
+		Matrix2D<RFLOAT> Ainv = A.inv();
+		Ainv *= (RFLOAT)padding_factor;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				a[r * 3 + c] = Ainv(r, c);
+	}
+
+	const int start_y = STARTINGY(data);
+	const int start_z = STARTINGZ(data);
+	const int mdlX = (int)data.xdim;
+	const int mdlY = (int)data.ydim;
+	const int mdlZ = (int)data.zdim;
+	const int64_t dx = (int64_t)mdlX;
+	const int64_t dyx = (int64_t)data.yxdim;
+	Complex * __restrict__ dst_d = MULTIDIM_ARRAY(data);
+	RFLOAT * __restrict__ dst_w = MULTIDIM_ARRAY(weight);
+
+	const int r_core = hybrid_ctx->r_core;
+	const int core_lim = r_core - 1;
+	BPrefCoreBuffer *core = (r_core > 0) ? &hybrid_ctx->thread_cores[thread_id][bpref_idx] : nullptr;
+	BPrefZSlabLock *locks = hybrid_ctx->slab_locks ? hybrid_ctx->classLocks(bpref_idx) : nullptr;
+
+	BpShellEntry tile[BP_SHELL_TILE];
+	int tile_cnt = 0;
+
+	auto flushSingleSliceTile = [&]()
+	{
+		if (tile_cnt <= 0) return;
+		int held_s0 = -1, held_s1 = -1;
+#ifdef _OPENMP
+		auto unlock_held = [&]() {
+			if (locks != nullptr && held_s0 >= 0)
+			{
+				if (held_s1 > held_s0)
+					omp_unset_lock(&locks[held_s1].lock);
+				omp_unset_lock(&locks[held_s0].lock);
+				held_s0 = held_s1 = -1;
+			}
+		};
+#endif
+		for (int t = 0; t < tile_cnt; t++)
+		{
+			const BpShellEntry &e = tile[t];
+#ifdef _OPENMP
+			if (locks != nullptr && (e.s0 != held_s0 || e.s1 != held_s1))
+			{
+				unlock_held();
+				omp_set_lock(&locks[e.s0].lock);
+				if (e.s1 > e.s0)
+					omp_set_lock(&locks[e.s1].lock);
+				held_s0 = e.s0;
+				held_s1 = e.s1;
+			}
+#endif
+			const int64_t b00 = e.base;
+			const int64_t b01 = b00 + dx;
+			const int64_t b10 = b00 + dyx;
+			const int64_t b11 = b10 + dx;
+			dst_d[b00    ].real += e.dd000 * e.val_r; dst_d[b00    ].imag += e.dd000 * e.val_i;
+			dst_d[b00 + 1].real += e.dd001 * e.val_r; dst_d[b00 + 1].imag += e.dd001 * e.val_i;
+			dst_d[b01    ].real += e.dd010 * e.val_r; dst_d[b01    ].imag += e.dd010 * e.val_i;
+			dst_d[b01 + 1].real += e.dd011 * e.val_r; dst_d[b01 + 1].imag += e.dd011 * e.val_i;
+			dst_d[b10    ].real += e.dd100 * e.val_r; dst_d[b10    ].imag += e.dd100 * e.val_i;
+			dst_d[b10 + 1].real += e.dd101 * e.val_r; dst_d[b10 + 1].imag += e.dd101 * e.val_i;
+			dst_d[b11    ].real += e.dd110 * e.val_r; dst_d[b11    ].imag += e.dd110 * e.val_i;
+			dst_d[b11 + 1].real += e.dd111 * e.val_r; dst_d[b11 + 1].imag += e.dd111 * e.val_i;
+			dst_w[b00    ] += e.dd000 * e.base_wt; dst_w[b00 + 1] += e.dd001 * e.base_wt;
+			dst_w[b01    ] += e.dd010 * e.base_wt; dst_w[b01 + 1] += e.dd011 * e.base_wt;
+			dst_w[b10    ] += e.dd100 * e.base_wt; dst_w[b10 + 1] += e.dd101 * e.base_wt;
+			dst_w[b11    ] += e.dd110 * e.base_wt; dst_w[b11 + 1] += e.dd111 * e.base_wt;
+		}
+#ifdef _OPENMP
+		unlock_held();
+#endif
+		tile_cnt = 0;
+	};
+
+	auto splatPoint = [&](RFLOAT xp, RFLOAT yp, RFLOAT zp, Complex my_val, RFLOAT my_weight)
+	{
+		if (xp < 0) { xp = -xp; yp = -yp; zp = -zp; my_val.imag = -my_val.imag; }
+
+		const int x0 = FLOOR(xp);
+		const RFLOAT fx = xp - x0;
+		const int y0_l = FLOOR(yp);
+		const RFLOAT fy = yp - y0_l;
+		const int z0_l = FLOOR(zp);
+		const RFLOAT fz = zp - z0_l;
+
+		const int y0 = y0_l - start_y;
+		const int z0 = z0_l - start_z;
+		if (x0 < 0 || x0 + 1 >= mdlX || y0 < 0 || y0 + 1 >= mdlY || z0 < 0 || z0 + 1 >= mdlZ)
+			return;
+
+		const RFLOAT mfx = (RFLOAT)1. - fx, mfy = (RFLOAT)1. - fy, mfz = (RFLOAT)1. - fz;
+		const RFLOAT dd000 = mfz * mfy * mfx, dd001 = mfz * mfy * fx;
+		const RFLOAT dd010 = mfz * fy  * mfx, dd011 = mfz * fy  * fx;
+		const RFLOAT dd100 = fz  * mfy * mfx, dd101 = fz  * mfy * fx;
+		const RFLOAT dd110 = fz  * fy  * mfx, dd111 = fz  * fy  * fx;
+
+		if (core != nullptr && x0 <= core_lim &&
+		    y0_l >= -r_core && y0_l <= core_lim &&
+		    z0_l >= -r_core && z0_l <= core_lim)
+		{
+			scatterCoreEntry(*core, x0, y0_l + r_core, z0_l + r_core,
+				dd000, dd001, dd010, dd011, dd100, dd101, dd110, dd111,
+				my_val.real, my_val.imag, my_weight);
+		}
+		else
+		{
+			BpShellEntry &e = tile[tile_cnt++];
+			e.base = (int64_t)z0 * dyx + (int64_t)y0 * dx + (int64_t)x0;
+			e.s0 = (int)(((int64_t)z0 * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+			e.s1 = (int)(((int64_t)(z0 + 1) * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+			if (e.s0 < 0) e.s0 = 0; else if (e.s0 >= BPrefHybridContext::N_Z_SLABS) e.s0 = BPrefHybridContext::N_Z_SLABS - 1;
+			if (e.s1 < 0) e.s1 = 0; else if (e.s1 >= BPrefHybridContext::N_Z_SLABS) e.s1 = BPrefHybridContext::N_Z_SLABS - 1;
+			if (e.s1 < e.s0) e.s1 = e.s0;
+			e.dd000 = dd000; e.dd001 = dd001; e.dd010 = dd010; e.dd011 = dd011;
+			e.dd100 = dd100; e.dd101 = dd101; e.dd110 = dd110; e.dd111 = dd111;
+			e.val_r = my_val.real; e.val_i = my_val.imag; e.base_wt = my_weight;
+			if (tile_cnt == BP_SHELL_TILE)
+				flushSingleSliceTile();
+		}
+	};
+
+	if (img_dim == 3)
+	{
+		const int r_max_src = (int)XSIZE(img_in) - 1;
+		const int r_max_src_2 = r_max_src * r_max_src;
+		const int r_max_ref = (int)(r_max * padding_factor);
+		const int r_max_ref_2 = r_max_ref * r_max_ref;
+		for (int k = 0; k < (int)ZSIZE(img_in); k++)
+		{
+			const int z = (k <= r_max_src) ? k : (k - (int)ZSIZE(img_in));
+			const int x_min = (k <= r_max_src) ? 0 : 1;
+			const int z2 = z * z;
+			for (int i = 0; i < (int)YSIZE(img_in); i++)
+			{
+				const int y = (i <= r_max_src) ? i : (i - (int)YSIZE(img_in));
+				const RFLOAT yz2 = (RFLOAT)(y * y + z2);
+				if (yz2 > r_max_src_2) continue;
+				const int x_max = FLOOR(sqrt((RFLOAT)r_max_src_2 - yz2));
+				for (int x = x_min; x <= x_max; x++)
+				{
+					const RFLOAT xp = a[0] * x + a[1] * y + a[2] * z;
+					const RFLOAT yp = a[3] * x + a[4] * y + a[5] * z;
+					const RFLOAT zp = a[6] * x + a[7] * y + a[8] * z;
+					const int r_ref_2 = (int)(xp * xp + yp * yp + zp * zp);
+					if (r_ref_2 > r_max_ref_2) continue;
+					const RFLOAT my_weight = (Mweight != NULL) ? DIRECT_A3D_ELEM(*Mweight, k, i, x) : (RFLOAT)1.;
+					if (my_weight <= (RFLOAT)0.) continue;
+					splatPoint(xp, yp, zp, DIRECT_A3D_ELEM(img_in, k, i, x), my_weight);
+				}
+			}
+		}
+	}
+	else
+	{
+		const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
+		const RFLOAT AtA_xx = a[0] * a[0] + a[3] * a[3] + a[6] * a[6];
+		const RFLOAT AtA_xy = a[0] * a[1] + a[3] * a[4] + a[6] * a[7];
+		const RFLOAT AtA_yy = a[1] * a[1] + a[4] * a[4] + a[7] * a[7];
+		const RFLOAT AtA_xy2 = AtA_xy * AtA_xy;
+		if (AtA_xx <= (RFLOAT)0.)
+			return false;
+
+		const int s = (int)YSIZE(img_in);
+		const int sh = (int)XSIZE(img_in);
+		for (int i = 0; i < s; i++)
+		{
+			const int y = (i < sh) ? i : (i - s);
+			const int first_allowed_x = (i < sh) ? 0 : 1;
+			const RFLOAT discr = AtA_xy2 * y * y - AtA_xx * (AtA_yy * y * y - max_r2);
+			if (discr < (RFLOAT)0.0) continue;
+
+			const RFLOAT dd = sqrt(discr) / AtA_xx;
+			const RFLOAT qq = -AtA_xy * y / AtA_xx;
+			int first_x = CEIL(qq - dd);
+			int last_x = FLOOR(qq + dd);
+			if (first_x < first_allowed_x) first_x = first_allowed_x;
+			if (last_x > sh - 1) last_x = sh - 1;
+
+			for (int x = first_x; x <= last_x; x++)
+			{
+				const RFLOAT my_weight = (Mweight != NULL) ? DIRECT_A2D_ELEM(*Mweight, i, x) : (RFLOAT)1.;
+				if (my_weight <= (RFLOAT)0.) continue;
+				const RFLOAT xp = a[0] * x + a[1] * y;
+				const RFLOAT yp = a[3] * x + a[4] * y;
+				const RFLOAT zp = a[6] * x + a[7] * y;
+				const double r2_3D = xp * xp + yp * yp + zp * zp;
+				if (r2_3D > max_r2) continue;
+				splatPoint(xp, yp, zp, DIRECT_A2D_ELEM(img_in, i, x), my_weight);
+			}
+		}
+	}
+	flushSingleSliceTile();
+	return true;
+}
 
 bool BackProjector::backprojectorsShareGeometry3D(
 		const std::vector<BackProjector> &BPrefs,
@@ -3662,6 +4107,16 @@ void BackProjector::reconstructGrad(
 		std::vector<std::vector<RFLOAT>> thr_prev(nthr, std::vector<RFLOAT>(spec_sz, 0.));
 		std::vector<std::vector<RFLOAT>> thr_cnt(nthr, std::vector<RFLOAT>(spec_sz, 0.));
 
+		// Wave 3C: Radial-shell LUT eliminates millions of sqrt() calls inside the 3D loop
+		std::vector<int> r2_lut;
+		if (cpu_refine::mstepOptMode() > 0 && max_r2 > 0 && max_r2 <= 2000000)
+		{
+			r2_lut.resize((size_t)max_r2);
+			for (int r2i = 0; r2i < max_r2; r2i++)
+				r2_lut[(size_t)r2i] = ROUND(sqrt((RFLOAT)r2i) / padding_factor);
+		}
+		const int *r2_lut_p = r2_lut.empty() ? nullptr : r2_lut.data();
+
 		// First get average Delta^2 from the accumulated gradient in data and weight
 		#pragma omp parallel num_threads(nthr) if(use_omp)
 		{
@@ -3688,7 +4143,7 @@ void BackProjector::reconstructGrad(
 						const long int r2 = ki2 + j * j;
 						if (r2 < max_r2)
 						{
-							const int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+							const int ires = r2_lut_p ? r2_lut_p[r2] : ROUND(sqrt((RFLOAT)r2) / padding_factor);
 							l_prev[ires] += sqrt(norm(A3D_ELEM(PPref.data, k, i, j)));
 							l_cnt[ires] += 1;
 						}
