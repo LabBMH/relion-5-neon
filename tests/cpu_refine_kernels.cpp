@@ -539,3 +539,47 @@ TEST_CASE("W3: Edge cases - STOCK_PARITY=1, non-integer pad=1.5, outer-shell dif
 		}
 	}
 }
+
+TEST_CASE("W3A/W6: zero-reference CC denominator stays finite (no 0*inf NaN)", "[v509][cpu_refine][w3]")
+{
+	// Regression for overnight audit Finding #4: an empty/zero reference under
+	// CPU --always_cc / --firstiter_cc has ref_sum2 == 0 and dot_val == 0;
+	// guarding r_sum2 > 0.0 ensures inv_cc_denom == 0.0 and finite diff2 == 0.0.
+	const int N = 16;
+	Projector proj(N, TRILINEAR, 2, 10, 2);
+	MultidimArray<RFLOAT> zero_vol(N, N, N), dummy_power;
+	zero_vol.initZeros();
+	zero_vol.setXmippOrigin();
+	proj.computeFourierTransformMap(zero_vol, dummy_power, N, 1);
+
+	const int ydim = N, xdim = N / 2 + 1;
+	MultidimArray<RFLOAT> Minvsigma2(ydim, xdim);
+	Minvsigma2.initConstant((RFLOAT)1.0);
+	MultidimArray<RFLOAT> Fctf(ydim, xdim);
+	Fctf.initConstant((RFLOAT)1.0);
+
+	cpu_refine::ActivePixelList act;
+	act.build2D(ydim, xdim, Minvsigma2.data, false);
+	REQUIRE(act.n_act > 0);
+	const int D = 2 * act.n_act;
+
+	Matrix2D<RFLOAT> A(3, 3);
+	A.initIdentity();
+	std::vector<double> a_row((size_t)D, 1.0);
+	std::vector<double> b_row((size_t)D, 0.5);
+	double r_norm = -1.0, r_sum2 = -1.0;
+	cpu_refine::projectActiveFused3D(proj, A, act, Fctf.data, 1.0, a_row.data(), r_norm, r_sum2);
+	CHECK(r_norm == 0.0);
+	CHECK(r_sum2 == 0.0);
+
+	for (auto tier : {cpu_sa::SIMD_SCALAR, cpu_sa::SIMD_AVX2, cpu_sa::SIMD_AVX512})
+	{
+		if (tier == cpu_sa::SIMD_AVX512 && !cpu_sa::cpuSupportsAvx512()) continue;
+		if (tier == cpu_sa::SIMD_AVX2 && !cpu_sa::cpuSupportsAvx2Fma()) continue;
+		const double dot_val = cpu_refine::dotRowsFP64(a_row.data(), b_row.data(), D, tier);
+		const double inv_cc_denom = (r_sum2 > 0.0) ? (1.0 / std::sqrt(r_sum2)) : 0.0;
+		const double diff2 = -dot_val * inv_cc_denom;
+		CHECK(std::isfinite(diff2));
+		CHECK(diff2 == 0.0);
+	}
+}

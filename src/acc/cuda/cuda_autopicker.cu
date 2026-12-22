@@ -1702,6 +1702,10 @@ bool cudaAutoPickLoGComputeBestFomSize(
 	                         c->n_diams != n_diams || !c->has_d2z || !c->has_z2d);
 	if (need_alloc)
 	{
+		// Serialize multi-rank VRAM preflight + allocation + cuFFT planning per GPU
+		// so concurrent MPI ranks sharing a 11-12 GB GPU cannot race cudaMemGetInfo/cudaMalloc.
+		CudaDeviceSemGuard sem_guard;
+		sem_guard.lock(gpu_dev_id, 0x4C4F4750u); // 'LOGP'
 		c->releaseLocked();
 		const size_t need_bytes =
 			mic_npix * sizeof(double) +

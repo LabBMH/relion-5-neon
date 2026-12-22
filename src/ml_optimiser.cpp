@@ -13018,7 +13018,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                         const double *a_row = A_mat.data() + (size_t)b * (size_t)D;
                         const double r_norm = ref_norm[(size_t)b];
                         const double r_sum2 = ref_sum2[(size_t)b];
-                        const double inv_cc_denom = is_cc ? (inv_sqrt_xi2 / std::sqrt(r_sum2)) : 0.0;
+                        const double inv_cc_denom = (is_cc && r_sum2 > 0.0) ? (inv_sqrt_xi2 / std::sqrt(r_sum2)) : 0.0;
 #ifdef RELION_PPS_EXP
                         const double pps_AA = 2.0 * r_norm;
 #endif
@@ -18496,10 +18496,11 @@ bool MlOptimiser::sortParticlesByPriorBucket(const E2HalfSortParams *h1_override
         const bool sig_ok = helix_sort_ok
             ? (p.sigma2_tilt > 0. && p.sigma2_psi > 0.)
             : (p.sigma2_rot > 0. && p.sigma2_tilt > 0. && p.sigma2_psi > 0.);
-        const int min_hp = helix_sort_ok ? 2 : 3;
+        const bool ext_e2 = (e2::extendedMode() > 0);
+        const int min_hp = ext_e2 ? 1 : (helix_sort_ok ? 2 : 3);
         return p.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
                sig_ok &&
-               p.is_relax == 0 && p.healpix_order >= min_hp &&
+               (ext_e2 || p.is_relax == 0) && p.healpix_order >= min_hp &&
                (e2::mode() == 2 || p.coarse_pixels_min <= e2::maxP());
     };
     const bool sort_h1 = halfEligible(p1);
