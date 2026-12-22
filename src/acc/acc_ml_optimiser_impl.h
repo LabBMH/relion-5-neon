@@ -250,12 +250,39 @@ static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisa
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) && baseMLO->do_map;
 }
 
+struct S10PerIterCache
+{
+	h7s10::MinvCache minv;
+	struct MresolEntry
+	{
+		int group = -1;
+		size_t size = 0;
+		int ydim = 0;
+		int xdim = 0;
+		std::unique_ptr<AccPtr<int> > d;
+	};
+	std::vector<MresolEntry> mresol;
+	int *findMresol(int group, size_t size, int ydim, int xdim)
+	{
+		for (MresolEntry &x : mresol)
+			if (x.group == group && x.size == size && x.ydim == ydim && x.xdim == xdim)
+				return ~(*x.d);
+		return NULL;
+	}
+};
+
+template <class MlClass>
+static inline S10PerIterCache *s10PerIterCache(MlClass *accMLO)
+{
+	if (!accMLO->s10minv)
+		accMLO->s10minv = std::shared_ptr<void>(new S10PerIterCache(), [](void *p) { delete static_cast<S10PerIterCache *>(p); });
+	return static_cast<S10PerIterCache *>(accMLO->s10minv.get());
+}
+
 template <class MlClass, class F>
 static inline XFLOAT *h7s10Minv(MlClass *accMLO, OptimisationParamters &op, int group, size_t n, int kind, F &f)
 {
-	if (!accMLO->s10minv)
-		accMLO->s10minv = std::shared_ptr<void>(new h7s10::MinvCache(), [](void *p) { delete (h7s10::MinvCache *) p; });
-	h7s10::MinvCache *c = (h7s10::MinvCache *) accMLO->s10minv.get();
+	h7s10::MinvCache *c = &s10PerIterCache(accMLO)->minv;
 	XFLOAT *d = c->find(group, n, kind);
 	if (d != NULL)
 		return d;
@@ -272,6 +299,40 @@ static inline XFLOAT *h7s10Minv(MlClass *accMLO, OptimisationParamters &op, int 
 	e.d->cpToDevice();
 	c->e.push_back(std::move(e));
 	return ~(*c->e.back().d);
+}
+
+template <class MlClass, class F>
+static inline int *tomoS10MresolFine(MlClass *accMLO, int group, const MultidimArray<int> &mresol, F &f)
+{
+	const size_t n = (size_t)mresol.nzyxdim;
+	const int ydim = (int)mresol.ydim;
+	const int xdim = (int)mresol.xdim;
+	if (n == 0 || mresol.data == NULL)
+		return NULL;
+	S10PerIterCache *cache = s10PerIterCache(accMLO);
+	int *d = cache->findMresol(group, n, ydim, xdim);
+	if (d != NULL)
+		return d;
+	S10PerIterCache::MresolEntry e;
+	e.group = group;
+	e.size = n;
+	e.ydim = ydim;
+	e.xdim = xdim;
+	e.d.reset(new AccPtr<int>(f.template make<int>(n)));
+	e.d->setStream(cudaStreamPerThread);
+	e.d->allAlloc();
+	std::memcpy(e.d->getHostPtr(), mresol.data, n * sizeof(int));
+	e.d->cpToDevice();
+	for (S10PerIterCache::MresolEntry &existing : cache->mresol)
+	{
+		if (existing.group == group)
+		{
+			existing = std::move(e);
+			return ~(*existing.d);
+		}
+	}
+	cache->mresol.push_back(std::move(e));
+	return ~(*cache->mresol.back().d);
 }
 
 static inline void h7s10EnsureHost(OptimisationParamters &op)
@@ -995,7 +1056,7 @@ void getFourierTransformsAndCtfs(long int part_id,
             ts10->nF = tomo_nF;
             const bool skip_h = h7s10::skipHost() && (tomoRefineOptMode() == 1);
             ts10->hostValid = !skip_h;
-            ts10->ctfHostValid = !skip_h || ctf_premultiplied;
+            ts10->ctfHostValid = !skip_h;
         }
     }
 #endif
@@ -2020,6 +2081,8 @@ void getFourierTransformsAndCtfs(long int part_id,
 					ts10->nF * sizeof(double),
 					cudaMemcpyHostToDevice,
 					ts10->fctf->getStream()));
+				if (img_id == (int)sp.nr_images - 1)
+					ts10->ctfHostValid = true;
 			}
 			else
 			{
@@ -6877,11 +6940,27 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 	TomoS10Data *ts10_sws_pre = tomoS10Get(op);
 	const int sws_s10np = baseMLO->image_current_size[optics_group];
 	const int sws_s10nph = sws_s10np / 2 + 1;
+	const size_t sws_s10_sz = (size_t)sws_s10np * (size_t)sws_s10nph;
 	const bool sws_ctf_premul = baseMLO->mydata.obsModel.getCtfPremultiplied(optics_group);
-	const bool skip_precalc_sws = (ts10_sws_pre != nullptr && ts10_sws_pre->ready() &&
-			baseMLO->do_map && !do_subtomo_correction && !sws_ctf_premul &&
-			!h7s10::checking() && tomoRefineOptMode() == 1 &&
-			sws_s10np <= ts10_sws_pre->cy && sws_s10nph <= ts10_sws_pre->cx);
+	const bool sws_mresol_match =
+			(sws_s10_sz > 0 && baseMLO->Mresol_fine[optics_group].data != NULL &&
+			 (size_t)baseMLO->Mresol_fine[optics_group].nzyxdim == sws_s10_sz &&
+			 baseMLO->Mresol_fine[optics_group].zdim == 1 &&
+			 baseMLO->Mresol_fine[optics_group].ydim == sws_s10np &&
+			 baseMLO->Mresol_fine[optics_group].xdim == sws_s10nph);
+	const bool tomo_gpu_ctf2_eligible =
+			(sws_ctf_premul && tomoRefineOptMode() >= 1 &&
+			 ts10_sws_pre != nullptr && ts10_sws_pre->ready() &&
+			 !accMLO->dataIs3D && !do_subtomo_correction && baseMLO->do_map &&
+			 sp.nr_images > 0 && baseMLO->image_full_size[optics_group] > 0 &&
+			 sws_mresol_match &&
+			 sws_s10np <= ts10_sws_pre->cy && sws_s10nph <= ts10_sws_pre->cx);
+	const bool skip_precalc_sws =
+			(ts10_sws_pre != nullptr && ts10_sws_pre->ready() &&
+			 baseMLO->do_map && !do_subtomo_correction &&
+			 (!sws_ctf_premul || tomo_gpu_ctf2_eligible) &&
+			 !h7s10::checking() && tomoRefineOptMode() == 1 &&
+			 sws_s10np <= ts10_sws_pre->cy && sws_s10nph <= ts10_sws_pre->cx);
 	if (skip_precalc_sws)
 	{
 		tomoFillLocalMinvsigma2(baseMLO, op, sp, optics_group, sws_s10np);
@@ -7521,6 +7600,52 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 			{
 				hoisted_all_eulers.setSize((size_t)sp.nr_images * (size_t)ProjectionData.orientationNumAllClasses * 9);
 				hoisted_all_eulers.allAlloc();
+			}
+		}
+
+		// STA-1a (Mode A --stack2d): Async FP64 GPU accumulation of thr_wsum_ctf2 for rlnCtfPremultiplied=1.
+		// Launched on cudaStreamPerThread before the img_id loop so its ~1-2 KB D2H finishes alongside wdiff2s sync.
+		AccPtr<double> tomo_gpu_ctf2_buf = ptrFactory.make<double>();
+		bool tomo_gpu_ctf2_launched = false;
+		if (tomo_gpu_ctf2_eligible && XSIZE(thr_wsum_ctf2) > 0)
+		{
+			int *d_mresol_fine = tomoS10MresolFine(accMLO, optics_group, baseMLO->Mresol_fine[optics_group], ptrFactory);
+			if (d_mresol_fine != NULL)
+			{
+				const int n_shells = (int)XSIZE(thr_wsum_ctf2);
+				const int max_s = (sws_s10nph < n_shells) ? sws_s10nph : n_shells;
+				const int smem_shells = (max_s <= 2048) ? max_s : 0;
+				const size_t smem_bytes = (size_t)smem_shells * sizeof(double);
+				const double ctf2_myscale = (double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[group_id]);
+				const bool identity = (sws_s10np == ts10_sws_pre->cy && sws_s10nph == ts10_sws_pre->cx);
+				const int threads = 256;
+				const int blocks_x = (int)((sws_s10_sz + (size_t)threads - 1) / (size_t)threads);
+				const int imgs_per_block = 16;
+				const int blocks_y = ((int)sp.nr_images + imgs_per_block - 1) / imgs_per_block;
+				const dim3 ctf2_grid((unsigned)blocks_x, (unsigned)blocks_y);
+
+				tomo_gpu_ctf2_buf.setSize((size_t)n_shells);
+				tomo_gpu_ctf2_buf.setStream(cudaStreamPerThread);
+				tomo_gpu_ctf2_buf.allAlloc();
+				tomo_gpu_ctf2_buf.accInit(0);
+				cuda_kernel_tomo_sum_ctf2<<<ctf2_grid, threads, smem_bytes, cudaStreamPerThread>>>(
+						~(*ts10_sws_pre->fctf),
+						d_mresol_fine,
+						~tomo_gpu_ctf2_buf,
+						(int)sp.nr_images,
+						sws_s10np,
+						sws_s10nph,
+						ts10_sws_pre->cy,
+						ts10_sws_pre->cx,
+						identity ? 1 : 0,
+						baseMLO->do_ctf_correction ? 1 : 0,
+						n_shells,
+						smem_shells,
+						imgs_per_block,
+						ctf2_myscale);
+				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+				tomo_gpu_ctf2_buf.cpToHost();
+				tomo_gpu_ctf2_launched = true;
 			}
 		}
 #endif
@@ -9041,15 +9166,79 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
         long int igroup = baseMLO->mydata.getGroupId(op.part_id);
         if (baseMLO->mydata.obsModel.getCtfPremultiplied(optics_group))
         {
-            RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]);
-            for (int img_id = 0; img_id < sp.nr_images; img_id++)
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+            if (tomo_gpu_ctf2_launched)
             {
-                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])
+                tomo_gpu_ctf2_buf.streamSync();
+                const int n_shells = (int)XSIZE(thr_wsum_ctf2);
+                if (tomoRefineOptMode() == 2)
                 {
-                    int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], n);
-                    if (ires > -1)
-                        DIRECT_MULTIDIM_ELEM(thr_wsum_ctf2, ires) +=
-                                myscale * DIRECT_MULTIDIM_ELEM(op.local_Fctf[img_id], n);
+                    RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]);
+                    std::vector<double> cpu_ctf2((size_t)n_shells, 0.0);
+                    for (int img_id = 0; img_id < sp.nr_images; img_id++)
+                    {
+                        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])
+                        {
+                            int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], n);
+                            if (ires > -1)
+                                cpu_ctf2[ires] += (double)(myscale * DIRECT_MULTIDIM_ELEM(op.local_Fctf[img_id], n));
+                        }
+                    }
+                    double max_rel_err = 0.0, max_abs_err = 0.0;
+                    int worst_shell = 0;
+                    for (int ires = 0; ires < n_shells; ires++)
+                    {
+                        const double gv = tomo_gpu_ctf2_buf[ires];
+                        const double cv = cpu_ctf2[ires];
+                        if (!std::isfinite(gv) || !std::isfinite(cv))
+                        {
+                            std::fprintf(stderr,
+                                "[TOMO_CTF2_CHECK] NON-FINITE part=%ld og=%d shell=%d gpu=%.17g cpu=%.17g\n",
+                                (long)op.part_id, optics_group, ires, gv, cv);
+                            REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 GPU thr_wsum_ctf2 self-check non-finite");
+                        }
+                        const double ae = std::fabs(gv - cv);
+                        const double re = (ae == 0.0) ? 0.0 : (ae / std::max(std::fabs(cv), 1e-30));
+                        if (ae > max_abs_err) max_abs_err = ae;
+                        if (re > max_rel_err)
+                        {
+                            max_rel_err = re;
+                            worst_shell = ires;
+                        }
+                    }
+                    if (max_rel_err > 1e-11)
+                    {
+                        std::fprintf(stderr,
+                            "[TOMO_CTF2_CHECK] MISMATCH part=%ld og=%d n_images=%lu n_shells=%d worst_shell=%d gpu=%.17g cpu=%.17g max_rel_err=%.3e max_abs_err=%.3e\n",
+                            (long)op.part_id, optics_group, (unsigned long)sp.nr_images, n_shells, worst_shell,
+                            tomo_gpu_ctf2_buf[worst_shell], cpu_ctf2[worst_shell], max_rel_err, max_abs_err);
+                        REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 GPU thr_wsum_ctf2 self-check mismatch: max_rel_err=" + std::to_string(max_rel_err));
+                    }
+                    static std::atomic<unsigned long long> tomo_ctf2_chk_ctr{0};
+                    const unsigned long long c = tomo_ctf2_chk_ctr.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+                    if ((c & (c - 1ULL)) == 0ULL)
+                    {
+                        std::fprintf(stderr,
+                            "[TOMO_CTF2_CHECK] PASS count=%llu part=%ld og=%d n_images=%lu n_shells=%d max_rel_err=%.3e max_abs_err=%.3e\n",
+                            c, (long)op.part_id, optics_group, (unsigned long)sp.nr_images, n_shells, max_rel_err, max_abs_err);
+                    }
+                }
+                for (int ires = 0; ires < n_shells; ires++)
+                    DIRECT_MULTIDIM_ELEM(thr_wsum_ctf2, ires) += (RFLOAT)tomo_gpu_ctf2_buf[ires];
+            }
+            else
+#endif
+            {
+                RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]);
+                for (int img_id = 0; img_id < sp.nr_images; img_id++)
+                {
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])
+                    {
+                        int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], n);
+                        if (ires > -1)
+                            DIRECT_MULTIDIM_ELEM(thr_wsum_ctf2, ires) +=
+                                    myscale * DIRECT_MULTIDIM_ELEM(op.local_Fctf[img_id], n);
+                    }
                 }
             }
         }

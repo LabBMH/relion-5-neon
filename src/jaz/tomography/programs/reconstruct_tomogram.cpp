@@ -8,6 +8,7 @@
 #include <src/jaz/gravis/t4Matrix.h>
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/jaz/tomography/tomo_mpi_balance.h>
 #include <src/jaz/cuda/tomo_gpu_common.h>
 #include <src/jaz/cuda/tomo_reconstruct_tomogram_gpu.h>
 #include <src/args.h>
@@ -588,17 +589,7 @@ void TomoBackprojectProgram::run(int rank, int size)
         configureGpuDevice(rank, size, rank == 0);
     }
 
-    long my_first_idx, my_last_idx;
-    divide_equally(tomoIndexTodo.size(), size, rank , my_first_idx, my_last_idx);
-
-    int barstep, nr_todo = my_last_idx-my_first_idx+1;
-    if (rank == 0)
-    {
-        std::cout << " + Reconstructing ... " << std::endl;
-        init_progress_bar(nr_todo);
-        barstep = XMIPP_MAX(1, nr_todo / 60);
-    }
-    for (long idx = my_first_idx; idx <= my_last_idx; idx++)
+    auto processOne = [&](int tomoIdx)
     {
         // Abort through the pipeline_control system
         if (pipeline_control_check_abort_job())
@@ -606,24 +597,152 @@ void TomoBackprojectProgram::run(int rank, int size)
 
         if (fourierInversion)
         {
-            reconstructOneTomogramFourier(tomoIndexTodo[idx]);
+            reconstructOneTomogramFourier(tomoIdx);
         }
         else if (do_even_odd_tomograms)
         {
-            reconstructOneTomogram(tomoIndexTodo[idx],true,false); // true/false indicates to reconstruct tomogram from even frames
-            reconstructOneTomogram(tomoIndexTodo[idx],false,true); // false/true indicates from odd frames
+            reconstructOneTomogram(tomoIdx,true,false); // true/false indicates to reconstruct tomogram from even frames
+            reconstructOneTomogram(tomoIdx,false,true); // false/true indicates from odd frames
         }
         else
         {
-            reconstructOneTomogram(tomoIndexTodo[idx],false,false);
+            reconstructOneTomogram(tomoIdx,false,false);
+        }
+    };
+
+    int mpi_inited = 0;
+    MPI_Initialized(&mpi_inited);
+    const int balance_mode = (size > 1 && mpi_inited) ? relion_tomo::tomoMpiBalanceMode() : 0;
+
+    if (balance_mode == 0)
+    {
+        long my_first_idx, my_last_idx;
+        divide_equally(tomoIndexTodo.size(), size, rank , my_first_idx, my_last_idx);
+
+        int barstep, nr_todo = my_last_idx-my_first_idx+1;
+        if (rank == 0)
+        {
+            std::cout << " + Reconstructing ... " << std::endl;
+            init_progress_bar(nr_todo);
+            barstep = XMIPP_MAX(1, nr_todo / 60);
+        }
+        for (long idx = my_first_idx; idx <= my_last_idx; idx++)
+        {
+            processOne(tomoIndexTodo[idx]);
+
+            if (rank == 0 && idx % barstep == 0)
+                progress_bar(idx);
         }
 
-        if (rank == 0 && idx % barstep == 0)
-            progress_bar(idx);
+        if (rank == 0) progress_bar(nr_todo);
+        return;
     }
 
-    if (rank == 0) progress_bar(nr_todo);
+    // Broadcast rank 0's tomoIndexTodo list so all MPI ranks share an identical worklist
+    // even if --only_do_unfinished encountered filesystem metadata lag across ranks.
+    int n_todo = (rank == 0) ? static_cast<int>(tomoIndexTodo.size()) : 0;
+    MPI_Bcast(&n_todo, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    std::vector<int> todoIds(static_cast<size_t>(n_todo), 0);
+    if (rank == 0)
+    {
+        for (int i = 0; i < n_todo; i++)
+        {
+            todoIds[static_cast<size_t>(i)] = static_cast<int>(tomoIndexTodo[static_cast<size_t>(i)]);
+        }
+    }
+    if (n_todo > 0)
+    {
+        MPI_Bcast(todoIds.data(), n_todo, MPI_INT, 0, MPI_COMM_WORLD);
+    }
 
+    std::vector<relion_tomo::WeightedWorkItem> workItems;
+    workItems.reserve(static_cast<size_t>(n_todo));
+    uint64_t totalWeight = 0ULL;
+    for (int t : todoIds)
+    {
+        const uint64_t w = static_cast<uint64_t>(std::max(1, tomogramSet.getFrameCount(t)));
+        workItems.push_back(relion_tomo::WeightedWorkItem{t, w});
+        totalWeight += w;
+    }
+
+    if (balance_mode == 2)
+    {
+        std::vector<uint64_t> bucketWeights;
+        std::vector<std::vector<int>> buckets =
+                relion_tomo::partitionWeightedLpt(workItems, size, &bucketWeights);
+
+        if (rank == 0)
+        {
+            relion_tomo::logMpiLptBalanceDiagnostic(
+                    "relion_tomo_reconstruct_tomogram_mpi",
+                    buckets, bucketWeights, workItems.size(), totalWeight);
+            std::cout << " + Reconstructing ... " << std::endl;
+        }
+
+        const std::vector<int>& myBucket = buckets[static_cast<size_t>(rank)];
+        const int nr_todo = static_cast<int>(myBucket.size());
+        int barstep = 1;
+        if (rank == 0 && nr_todo > 0)
+        {
+            init_progress_bar(nr_todo);
+            barstep = XMIPP_MAX(1, nr_todo / 60);
+        }
+
+        std::vector<int> localProcessed;
+        localProcessed.reserve(myBucket.size());
+        for (int idx = 0; idx < nr_todo; idx++)
+        {
+            const int t = myBucket[static_cast<size_t>(idx)];
+            processOne(t);
+            localProcessed.push_back(t);
+
+            if (rank == 0 && nr_todo > 0 && idx % barstep == 0)
+                progress_bar(idx);
+        }
+
+        if (rank == 0 && nr_todo > 0) progress_bar(nr_todo);
+
+        relion_tomo::verifyMpiTodoExactOnce(
+                todoIds, localProcessed, tomogramSet.size(),
+                "relion_tomo_reconstruct_tomogram_mpi", MPI_COMM_WORLD, rank == 0);
+    }
+    else
+    {
+        relion_tomo::TomoMpiWorkQueue queue(workItems, MPI_COMM_WORLD);
+        const int nodeTodo = static_cast<int>(queue.nodeItemCount());
+        int barstep = 1;
+
+        if (rank == 0)
+        {
+            std::cout << " + Using dynamic MPI work-stealing (Weighted LPT) across " << size
+                      << " ranks (" << workItems.size() << " todo tomograms, "
+                      << queue.numNodes() << " node(s))." << std::endl;
+            std::cout << " + Reconstructing ... " << std::endl;
+            if (nodeTodo > 0)
+            {
+                init_progress_bar(nodeTodo);
+                barstep = XMIPP_MAX(1, nodeTodo / 60);
+            }
+        }
+
+        int t = -1;
+        int q_idx = 0;
+        while (queue.next(t, &q_idx))
+        {
+            processOne(t);
+
+            if (rank == 0 && nodeTodo > 0)
+            {
+                const int prog = std::min(nodeTodo, q_idx + 1);
+                if (prog % barstep == 0 || prog == nodeTodo)
+                    progress_bar(prog);
+            }
+        }
+
+        if (rank == 0 && nodeTodo > 0) progress_bar(nodeTodo);
+
+        queue.close();
+    }
 }
 
 

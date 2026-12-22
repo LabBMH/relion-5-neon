@@ -57,7 +57,11 @@ class CtfRefinementProgram : public RefinementProgram
 		void processTomograms(
 				const std::vector<int>& tomoIndices,
 				const AberrationsCache& aberrationsCache,
-				bool per_tomogram_progress);
+				bool per_tomogram_progress,
+				relion_tomo::TomoCtfRefineGpuContext* externalGpuCtx = nullptr,
+				bool* externalSelfChecks = nullptr);
+
+		bool isTomogramFinished(int t);
 
 		void finalise();
 
@@ -129,7 +133,8 @@ class CtfRefinementProgram : public RefinementProgram
 				double initialDeltaZ,
 				double pixelSize,
 				double lambda_reg,
-				double k_min_px);
+				double k_min_px,
+				int num_threads = 1);
 
 
 		std::string getDefocusTempFilenameRoot(

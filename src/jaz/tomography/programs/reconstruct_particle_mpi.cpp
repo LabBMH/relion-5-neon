@@ -16,6 +16,10 @@
 #include <src/jaz/util/zio.h>
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/jaz/tomography/tomo_mpi_balance.h>
+#ifdef _CUDA_ENABLED
+#include <src/jaz/cuda/tomo_reconstruct_particle_gpu.h>
+#endif
 #include <src/time.h>
 #include <algorithm>
 #include <iostream>
@@ -152,12 +156,203 @@ void ReconstructParticleProgramMpi::run()
 		Log::endSection();
 	}
 
-	std::vector<std::vector<int>> tomoIndices = ParticleSet::splitEvenly(particles, nodeCount);
+	const int halfmax = (particleSet.hasHalfSets()) ? 2 : 1;
+	const int balance_mode = relion_tomo::tomoMpiBalanceMode();
+	int effective_mode = balance_mode;
+	if (only_do_unfinished && effective_mode != 0)
+	{
+		if (verb > 0)
+		{
+			Log::print("Note: --only_do_unfinished is active; using Stock static splitEvenly to preserve per-rank checkpoint compatibility.");
+		}
+		effective_mode = 0;
+	}
 
-	processTomograms(
-		tomoIndices[rank], tomoSet, particleSet, particles, aberrationsCache,
-		dataImgFS, ctfImgFS, binnedOutPixelSize,
-		s02D, do_ctf, flip_value, verb, false);
+	if (effective_mode == 0)
+	{
+		std::vector<std::vector<int>> tomoIndices = ParticleSet::splitEvenly(particles, nodeCount);
+
+		processTomograms(
+			tomoIndices[rank], tomoSet, particleSet, particles, aberrationsCache,
+			dataImgFS, ctfImgFS, binnedOutPixelSize,
+			s02D, do_ctf, flip_value, verb, false);
+	}
+	else
+	{
+		std::vector<relion_tomo::WeightedWorkItem> workItems;
+		std::vector<int> todoIds;
+		workItems.reserve(static_cast<size_t>(tc));
+		todoIds.reserve(static_cast<size_t>(tc));
+		uint64_t totalWeight = 0ULL;
+
+		for (int t = 0; t < tc; t++)
+		{
+			const size_t pc = particles[t].size();
+			if (pc == 0) continue;
+			const int fc = std::max(1, tomoSet.getFrameCount(t));
+			const uint64_t w = static_cast<uint64_t>(pc) * static_cast<uint64_t>(fc);
+			workItems.push_back(relion_tomo::WeightedWorkItem{t, w});
+			todoIds.push_back(t);
+			totalWeight += w;
+		}
+
+		if (effective_mode == 2)
+		{
+			std::vector<uint64_t> bucketWeights;
+			std::vector<std::vector<int>> tomoIndices =
+					relion_tomo::partitionWeightedLpt(workItems, nodeCount, &bucketWeights);
+
+			if (verb > 0)
+			{
+				relion_tomo::logMpiLptBalanceDiagnostic(
+						"relion_tomo_reconstruct_particle_mpi",
+						tomoIndices, bucketWeights, workItems.size(), totalWeight);
+			}
+
+			if (!tomoIndices[rank].empty())
+			{
+				processTomograms(
+					tomoIndices[rank], tomoSet, particleSet, particles, aberrationsCache,
+					dataImgFS, ctfImgFS, binnedOutPixelSize,
+					s02D, do_ctf, flip_value, verb, false);
+			}
+
+			relion_tomo::verifyMpiTodoExactOnce(
+					todoIds, tomoIndices[rank], tc,
+					"relion_tomo_reconstruct_particle_mpi", MPI_COMM_WORLD, verb > 0);
+		}
+		else
+		{
+			// effective_mode == 1: Weighted LPT + intra-node MPI_Win_allocate_shared dynamic work-stealing
+			// (only_do_unfinished is guaranteed false here).
+			relion_tomo::TomoMpiWorkQueue queue(workItems, MPI_COMM_WORLD);
+			const int nodeTodo = static_cast<int>(queue.nodeItemCount());
+
+			if (verb > 0)
+			{
+				Log::print("Using dynamic MPI work-stealing (Weighted LPT) across "
+						+ ZIO::itoa(nodeCount) + " ranks ("
+						+ ZIO::itoa(static_cast<int>(workItems.size())) + " non-empty tomograms, "
+						+ ZIO::itoa(queue.numNodes()) + " node(s)).");
+				if (nodeTodo > 0)
+				{
+					Log::beginProgress("Backprojecting", nodeTodo);
+				}
+			}
+
+			// Disable per-tomogram rank-indexed backup files during dynamic stealing (non-resumable by rank index)
+			// and ensure per-tomogram accumulation is exact across both GPU full-volume and CPU multi-slot paths.
+			const bool orig_no_backup = no_backup;
+			no_backup = true;
+
+			if (use_gpu)
+			{
+#ifdef _CUDA_ENABLED
+				relion_tomo::TomoReconPartGpuContext persistentGpuCtx;
+				bool didSelfCheck = false;
+				bool gpuAccumDirty = false;
+				const int gpu_mode = relion_tomo::reconPartGpuMode();
+				if (nodeTodo > 0 && do_gpu && gpu_device_id >= 0 && gpu_mode > 0)
+				{
+					persistentGpuCtx.init(s, halfmax, verb > 0);
+				}
+
+				int t = -1;
+				int q_idx = 0;
+				while (queue.next(t, &q_idx))
+				{
+					std::vector<int> singleTomo(1, t);
+					processTomograms(
+						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
+						dataImgFS, ctfImgFS, binnedOutPixelSize,
+						s02D, do_ctf, flip_value, 0, false,
+						&persistentGpuCtx, &didSelfCheck, &gpuAccumDirty);
+
+					for (int i = 2; i < outCount; i++)
+					{
+						dataImgFS[i].fill(dComplex(0.0, 0.0));
+						ctfImgFS[i].fill(0.0);
+					}
+
+					if (verb > 0 && nodeTodo > 0)
+					{
+						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
+					}
+				}
+
+				if (persistentGpuCtx.isInitialized())
+				{
+					if (persistentGpuCtx.isFullVolumeResident() && gpuAccumDirty)
+					{
+						if (!persistentGpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
+						{
+							REPORT_ERROR("relion_tomo_reconstruct_particle_mpi GPU: failed to download final GPU accumulators.");
+						}
+						gpuAccumDirty = false;
+					}
+					persistentGpuCtx.release();
+				}
+#else
+				int t = -1;
+				int q_idx = 0;
+				while (queue.next(t, &q_idx))
+				{
+					std::vector<int> singleTomo(1, t);
+					processTomograms(
+						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
+						dataImgFS, ctfImgFS, binnedOutPixelSize,
+						s02D, do_ctf, flip_value, 0, false);
+
+					for (int i = 2; i < outCount; i++)
+					{
+						dataImgFS[i].fill(dComplex(0.0, 0.0));
+						ctfImgFS[i].fill(0.0);
+					}
+
+					if (verb > 0 && nodeTodo > 0)
+					{
+						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
+					}
+				}
+#endif
+			}
+			else
+			{
+				int t = -1;
+				int q_idx = 0;
+				while (queue.next(t, &q_idx))
+				{
+					std::vector<int> singleTomo(1, t);
+					processTomograms(
+						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
+						dataImgFS, ctfImgFS, binnedOutPixelSize,
+						s02D, do_ctf, flip_value, 0, false);
+
+					// processTomograms with no_backup=true already reduced slots [2..outCount-1] into [0..1];
+					// zero auxiliary thread slots so the next tomogram does not double-count them.
+					for (int i = 2; i < outCount; i++)
+					{
+						dataImgFS[i].fill(dComplex(0.0, 0.0));
+						ctfImgFS[i].fill(0.0);
+					}
+
+					if (verb > 0 && nodeTodo > 0)
+					{
+						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
+					}
+				}
+			}
+
+			no_backup = orig_no_backup;
+
+			if (verb > 0 && nodeTodo > 0)
+			{
+				Log::endProgress();
+			}
+
+			queue.close();
+		}
+	}
 
 	std::vector<BufferedImage<double>> sumCtfImgFS(2);
 	std::vector<BufferedImage<dComplex>> sumDataImgFS(2);
@@ -175,7 +370,6 @@ void ReconstructParticleProgramMpi::run()
 		}
 	}
 
-    int halfmax = (particleSet.hasHalfSets()) ? 2 : 1;
 	// Keep each MPI_Reduce well below 2 GiB (1<<25 complex doubles = 512 MiB)
 	const size_t maxChunk = static_cast<size_t>(1ULL << 25);
 	for (int i = 0; i < halfmax; i++)

@@ -1444,6 +1444,106 @@ static __global__ void cuda_kernel_get_ctf_2d_tomo(
 	g_out[(size_t)tilt * (size_t)nF + (size_t)idx] = retval;
 }
 
+static __device__ __forceinline__ double tomoAtomicAddDouble(double *address, double val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+	return atomicAdd(address, val);
+#else
+	unsigned long long int *address_as_ull = (unsigned long long int *)address;
+	unsigned long long int old = *address_as_ull, assumed;
+	do
+	{
+		assumed = old;
+		old = atomicCAS(address_as_ull, assumed,
+		                __double_as_longlong(val + __longlong_as_double(assumed)));
+	}
+	while (assumed != old);
+	return __longlong_as_double(old);
+#endif
+}
+
+// ============================================================================
+// STA-1a (Mode A --stack2d): FP64 GPU accumulation of thr_wsum_ctf2 for
+// rlnCtfPremultiplied=1, matching the CPU Mresol_fine loop in storeWeightedSums.
+// ============================================================================
+static __global__ void cuda_kernel_tomo_sum_ctf2(
+		const double * __restrict__ g_fctf,
+		const int * __restrict__ g_mresol_fine,
+		double * __restrict__ g_ctf2,
+		int nr_images,
+		int np,
+		int nph,
+		int cy,
+		int cx,
+		int identity,
+		int do_ctf,
+		int n_shells,
+		int smem_shells,
+		int imgs_per_block,
+		double myscale)
+{
+	extern __shared__ double s_ctf2[];
+	if (smem_shells > 0)
+	{
+		for (int s = threadIdx.x; s < smem_shells; s += blockDim.x)
+			s_ctf2[s] = 0.0;
+		__syncthreads();
+	}
+
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	const int N = np * nph;
+	const int img_begin = blockIdx.y * imgs_per_block;
+	const int img_end = (img_begin + imgs_per_block < nr_images) ? (img_begin + imgs_per_block) : nr_images;
+
+	if (n < N && img_begin < img_end)
+	{
+		const int ires = g_mresol_fine[n];
+		if (ires > -1 && ires < n_shells)
+		{
+			double acc = 0.0;
+			if (do_ctf)
+			{
+				size_t src_idx;
+				if (identity)
+				{
+					src_idx = (size_t)n;
+				}
+				else
+				{
+					const int i = n / nph;
+					const int j = n - i * nph;
+					const int ip = (i < nph) ? i : (i - np);
+					const int r = (ip < 0) ? (ip + cy) : ip;
+					src_idx = (size_t)r * (size_t)cx + (size_t)j;
+				}
+				const size_t nF = (size_t)cy * (size_t)cx;
+				for (int img_id = img_begin; img_id < img_end; img_id++)
+					acc += myscale * g_fctf[(size_t)img_id * nF + src_idx];
+			}
+			else
+			{
+				acc = (double)(img_end - img_begin) * myscale;
+			}
+
+			if (smem_shells > 0 && ires < smem_shells)
+				tomoAtomicAddDouble(&s_ctf2[ires], acc);
+			else
+				tomoAtomicAddDouble(&g_ctf2[ires], acc);
+		}
+	}
+
+	if (smem_shells > 0)
+	{
+		__syncthreads();
+		for (int s = threadIdx.x; s < smem_shells; s += blockDim.x)
+		{
+			const double v = s_ctf2[s];
+			if (v != 0.0)
+				tomoAtomicAddDouble(&g_ctf2[s], v);
+		}
+	}
+}
+
 // ============================================================================
 // Wave 2B (STA Mode B): I93-P1-3D 3D active-voxel sphere compaction cache
 // ============================================================================

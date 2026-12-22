@@ -81,6 +81,30 @@ class TomoReconPartGpuContext
 		Impl* impl_;
 };
 
+// RAII GPU session for Rank-0 FP64 3D finalise reconstruction.
+// Reuses 3D cuFFT plans (Z2D, D2Z), shared cuFFT work area, volume buffers
+// (d_fs, d_ctf, d_rs), and heuristic radial-average buffers across half1,
+// half2, and merged reconstructions whenever (w, h, d) match.
+class TomoReconPartFinaliseGpuSession
+{
+	public:
+		TomoReconPartFinaliseGpuSession();
+		~TomoReconPartFinaliseGpuSession();
+
+		TomoReconPartFinaliseGpuSession(const TomoReconPartFinaliseGpuSession&) = delete;
+		TomoReconPartFinaliseGpuSession& operator=(const TomoReconPartFinaliseGpuSession&) = delete;
+
+		bool ensureAllocated(int w, int h, int d, bool needHeuristic, bool verbose);
+		void release();
+		bool isAllocatedFor(int w, int h, int d) const;
+
+		struct Impl;
+		Impl* impl() const { return impl_; }
+
+	private:
+		Impl* impl_;
+};
+
 // Rank-0 FP64 GPU point-group symmetrisation (exact match to Symmetry::symmetrise_FS_complex/real).
 // Returns false if live free VRAM headroom (< 75% free) is insufficient (caller falls back to CPU).
 bool gpuSymmetriseFS(
@@ -91,6 +115,7 @@ bool gpuSymmetriseFS(
 
 // Rank-0 FP64 GPU 3D gridding correction + Wiener/heuristic CTF correction.
 // Produces dataImgRS and dataImgDivRS without mutating host dataImgFS.
+// When session != nullptr, reuses cached 3D cuFFT plans and GPU buffers across calls.
 // Returns false if live free VRAM headroom (< 75% free) is insufficient (caller falls back to CPU).
 bool gpuReconstruct3D(
 		BufferedImage<double>& dataImgRS,
@@ -98,7 +123,8 @@ bool gpuReconstruct3D(
 		const BufferedImage<double>& ctfImgFS,
 		const BufferedImage<dComplex>& dataImgFS,
 		double SNR,
-		bool verbose);
+		bool verbose,
+		TomoReconPartFinaliseGpuSession* session = nullptr);
 
 // Rank-0 FP64 GPU 3D spherical taper (exact match to Reconstruction::taper).
 // Returns false if live free VRAM headroom (< 75% free) is insufficient (caller falls back to CPU).

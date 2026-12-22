@@ -12,6 +12,7 @@
 #include <src/jaz/tomography/tomo_ctf_helper.h>
 #include <src/jaz/tomography/tomogram.h>
 #include <src/jaz/tomography/particle_set.h>
+#include <src/jaz/tomography/tomo_mpi_balance.h>
 #include <src/jaz/optics/damage.h>
 #include <src/jaz/optics/aberrations_cache.h>
 #include <src/time.h>
@@ -99,29 +100,141 @@ void SubtomoProgramMpi::run()
 	AberrationsCache aberrationsCache(particleSet.optTable, s2D, binned_pixel_size);
 
 
-	std::vector<std::vector<int>> tomoIndices = ParticleSet::splitEvenly(particles, nodeCount);
-    if(verb>0)
-    {
-        Log::beginSection("Parallel tasks will be distributed as follows");
-        for (int i = 0; i < nodeCount; i++)
-        {
-            Log::print(" Rank " + ZIO::itoa(i) + " will process " + ZIO::itoa(tomoIndices[i].size()) + " tomograms");
-        }
-        Log::print(" Progress below is only given for the process on Rank 0 ...");
-        Log::endSection();
-    }
+	const int balance_mode = relion_tomo::tomoMpiBalanceMode();
 
-	processTomograms(
-			tomoIndices[rank],
-			tomogramSet,
-			particleSet,
-			particles,
-			aberrationsCache,
-			s02D,
-			s2D,
-			s3D,
-			relative_box_scale,
-			verb,
-			dummy,
-			dummy);
+	if (balance_mode == 0)
+	{
+		std::vector<std::vector<int>> tomoIndices = ParticleSet::splitEvenly(particles, nodeCount);
+		if (verb > 0)
+		{
+			Log::beginSection("Parallel tasks will be distributed as follows");
+			for (int i = 0; i < nodeCount; i++)
+			{
+				Log::print(" Rank " + ZIO::itoa(i) + " will process " + ZIO::itoa(tomoIndices[i].size()) + " tomograms");
+			}
+			Log::print(" Progress below is only given for the process on Rank 0 ...");
+			Log::endSection();
+		}
+
+		processTomograms(
+				tomoIndices[rank],
+				tomogramSet,
+				particleSet,
+				particles,
+				aberrationsCache,
+				s02D,
+				s2D,
+				s3D,
+				relative_box_scale,
+				verb,
+				dummy,
+				dummy);
+	}
+	else
+	{
+		const int tc = static_cast<int>(particles.size());
+		std::vector<relion_tomo::WeightedWorkItem> workItems;
+		std::vector<int> todoIds;
+		workItems.reserve(static_cast<size_t>(tc));
+		todoIds.reserve(static_cast<size_t>(tc));
+		uint64_t totalWeight = 0ULL;
+
+		for (int t = 0; t < tc; t++)
+		{
+			const size_t pc = particles[t].size();
+			if (pc == 0) continue;
+			const int fc = std::max(1, tomogramSet.getFrameCount(t));
+			const uint64_t w = static_cast<uint64_t>(pc) * static_cast<uint64_t>(fc);
+			workItems.push_back(relion_tomo::WeightedWorkItem{t, w});
+			todoIds.push_back(t);
+			totalWeight += w;
+		}
+
+		if (balance_mode == 2)
+		{
+			std::vector<uint64_t> bucketWeights;
+			std::vector<std::vector<int>> tomoIndices =
+					relion_tomo::partitionWeightedLpt(workItems, nodeCount, &bucketWeights);
+
+			if (verb > 0)
+			{
+				Log::beginSection("Parallel tasks will be distributed as follows");
+				relion_tomo::logMpiLptBalanceDiagnostic(
+						"relion_tomo_subtomo_mpi",
+						tomoIndices, bucketWeights, workItems.size(), totalWeight);
+				Log::print(" Progress below is only given for the process on Rank 0 ...");
+				Log::endSection();
+			}
+
+			if (!tomoIndices[rank].empty())
+			{
+				processTomograms(
+						tomoIndices[rank],
+						tomogramSet,
+						particleSet,
+						particles,
+						aberrationsCache,
+						s02D,
+						s2D,
+						s3D,
+						relative_box_scale,
+						verb,
+						dummy,
+						dummy);
+			}
+
+			relion_tomo::verifyMpiTodoExactOnce(
+					todoIds, tomoIndices[rank], tc,
+					"relion_tomo_subtomo_mpi", MPI_COMM_WORLD, verb > 0);
+		}
+		else
+		{
+			relion_tomo::TomoMpiWorkQueue queue(workItems, MPI_COMM_WORLD);
+			const int nodeTodo = static_cast<int>(queue.nodeItemCount());
+
+			if (verb > 0)
+			{
+				Log::print("Using dynamic MPI work-stealing (Weighted LPT) across "
+						+ ZIO::itoa(nodeCount) + " ranks ("
+						+ ZIO::itoa(static_cast<int>(workItems.size())) + " non-empty tomograms, "
+						+ ZIO::itoa(queue.numNodes()) + " node(s)).");
+				if (nodeTodo > 0)
+				{
+					Log::beginProgress("Processing tomograms", nodeTodo);
+				}
+			}
+
+			int t = -1;
+			int q_idx = 0;
+			while (queue.next(t, &q_idx))
+			{
+				std::vector<int> singleTomo(1, t);
+				processTomograms(
+						singleTomo,
+						tomogramSet,
+						particleSet,
+						particles,
+						aberrationsCache,
+						s02D,
+						s2D,
+						s3D,
+						relative_box_scale,
+						0,
+						dummy,
+						dummy);
+
+				if (verb > 0 && nodeTodo > 0)
+				{
+					Log::updateProgress(std::min(nodeTodo, q_idx + 1));
+				}
+			}
+
+			if (verb > 0 && nodeTodo > 0)
+			{
+				Log::endProgress();
+			}
+
+			queue.close();
+		}
+	}
 }

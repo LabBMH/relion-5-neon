@@ -11,11 +11,13 @@
 #include "src/jaz/image/power_spectrum.h"
 #include "src/jaz/image/stack_helper.h"
 #include "src/jaz/math/Gaussian_process.h"
+#include "src/jaz/math/Zernike_helper.h"
 #include "src/jaz/math/fft.h"
 #include "src/jaz/tomography/extraction.h"
 #include "src/jaz/tomography/motion/modular_alignment/GP_motion_model.h"
 #include "src/jaz/tomography/motion/modular_alignment/spline_2D_deformation_model.h"
 #include "src/jaz/tomography/particle_set.h"
+#include "src/jaz/tomography/tomo_mpi_balance.h"
 #include "src/jaz/tomography/tomogram.h"
 #include "src/pipeline_jobs.h"
 
@@ -985,5 +987,93 @@ TEST_CASE("STA GUI-to-CLI parity and GpKernel polymorphic delete", "[tomo][pipel
 		REQUIRE(k2->covariance(gravis::d3Vector(0, 0, 0), gravis::d3Vector(0, 0, 0)) > 0.0);
 		delete k1;
 		delete k2;
+	}
+}
+
+TEST_CASE("STA v5.0.7 Wave 1 LPT partitioner and MultiAnisoBasisOptimisation parity", "[tomo][v507]")
+{
+	SECTION("Weighted LPT handles uneven weights, n_tomos < nr_ranks, and 0-particle filtering")
+	{
+		std::vector<relion_tomo::WeightedWorkItem> items = {
+			{0, 100}, {1, 900}, {2, 500}, {3, 500}, {4, 100}
+		};
+		std::vector<uint64_t> bWeights;
+		auto buckets = relion_tomo::partitionWeightedLpt(items, 2, &bWeights);
+		REQUIRE(buckets.size() == 2);
+		REQUIRE(bWeights[0] == 1100);
+		REQUIRE(bWeights[1] == 1000);
+
+		std::set<int> seen;
+		for (const auto& b : buckets)
+			for (int id : b)
+				REQUIRE(seen.insert(id).second);
+		REQUIRE(seen.size() == 5);
+
+		// Fewer tomograms than ranks: idle ranks receive empty buckets cleanly
+		auto sparseBuckets = relion_tomo::partitionWeightedLpt({{7, 42}, {3, 84}}, 5, &bWeights);
+		REQUIRE(sparseBuckets.size() == 5);
+		REQUIRE(sparseBuckets[0] == std::vector<int>{3});
+		REQUIRE(sparseBuckets[1] == std::vector<int>{7});
+		REQUIRE(sparseBuckets[2].empty());
+		REQUIRE(sparseBuckets[3].empty());
+		REQUIRE(sparseBuckets[4].empty());
+
+		// Empty worklist
+		auto emptyBuckets = relion_tomo::partitionWeightedLpt({}, 3, &bWeights);
+		REQUIRE(emptyBuckets.size() == 3);
+		for (const auto& b : emptyBuckets) REQUIRE(b.empty());
+	}
+
+	SECTION("MultiAnisoBasisOptimisation compacted OpenMP matches Stock mode=0 to machine precision")
+	{
+		const int w = 17, h = 32, fc = 6;
+		BufferedImage<dComplex> xy(w, h, fc);
+		BufferedImage<Tensor2x2<double>> A(w, h, fc);
+		BufferedImage<double> basis(w, h, 3);
+		xy.fill(dComplex(0.0, 0.0));
+		A.fill(Tensor2x2<double>(0.0, 0.0, 0.0));
+
+		std::mt19937 rng(42);
+		std::uniform_real_distribution<double> udist(-1.0, 1.0);
+		for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+		{
+			basis(x, y, 0) = 0.01 * (x * x + y * y);
+			basis(x, y, 1) = 0.01 * (x * x - y * y);
+			basis(x, y, 2) = 0.02 * (x * y);
+		}
+		for (int f = 0; f < fc; f++)
+		for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+		{
+			// Leave ~75% pixels identically zero-weight (matching FSC resolution cutoff)
+			if ((x * x + (y - h/2) * (y - h/2)) > 49) continue;
+			xy(x, y, f) = dComplex(udist(rng), udist(rng));
+			A(x, y, f) = Tensor2x2<double>(std::abs(udist(rng)) + 0.1, 0.2 * udist(rng), std::abs(udist(rng)) + 0.1);
+		}
+
+		std::vector<double> xvec(3 * fc + 3);
+		for (size_t i = 0; i < xvec.size(); i++) xvec[i] = 0.1 * udist(rng);
+
+		// Reference Stock mode=0
+		setenv("RELION_TOMO_CTF_CACHE", "0", 1);
+		ZernikeHelper::MultiAnisoBasisOptimisation refProb(xy, A, basis, 0.15, false, 1);
+		std::vector<double> refGrad(xvec.size(), 0.0);
+		const double refVal = refProb.gradAndValue(xvec, refGrad);
+
+		// Compact OpenMP mode=2 (also triggers internal live self-check)
+		setenv("RELION_TOMO_CTF_CACHE", "2", 1);
+		ZernikeHelper::MultiAnisoBasisOptimisation fastProb(xy, A, basis, 0.15, false, 4);
+		std::vector<double> fastGrad(xvec.size(), 0.0);
+		const double fastVal = fastProb.gradAndValue(xvec, fastGrad);
+		unsetenv("RELION_TOMO_CTF_CACHE");
+
+		REQUIRE(std::isfinite(fastVal));
+		REQUIRE(std::abs(fastVal - refVal) / std::max(1.0, std::abs(refVal)) < 1e-14);
+		for (size_t i = 0; i < xvec.size(); i++)
+		{
+			REQUIRE(std::isfinite(fastGrad[i]));
+			REQUIRE(std::abs(fastGrad[i] - refGrad[i]) / std::max(1.0, std::abs(refGrad[i])) < 1e-14);
+		}
 	}
 }

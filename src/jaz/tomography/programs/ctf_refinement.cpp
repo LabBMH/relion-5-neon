@@ -392,28 +392,38 @@ void CtfRefinementProgram::initTempDirectories()
 	}
 }
 
+bool CtfRefinementProgram::isTomogramFinished(int t)
+{
+	if (!only_do_unfinished) return false;
+	const std::string tomogram_name = tomogramSet.getTomogramName(t);
+	const int gc = particleSet.numberOfOpticsGroups();
+	return defocusAlreadyDone(tomogram_name) &&
+	       scaleAlreadyDone(tomogram_name) &&
+	       aberrationsAlreadyDone(tomogram_name, gc);
+}
+
 void CtfRefinementProgram::processTomograms(
 		const std::vector<int>& tomoIndices,
 		const AberrationsCache& aberrationsCache,
-		bool per_tomogram_progress)
+		bool per_tomogram_progress,
+		relion_tomo::TomoCtfRefineGpuContext* externalGpuCtx,
+		bool* externalSelfChecks)
 {
 	const int ttc = tomoIndices.size();
 
 #ifdef _CUDA_ENABLED
-	relion_tomo::TomoCtfRefineGpuContext gpuCtx;
-	bool gpu_active = false;
-	if (ttc > 0 && use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
-	{
-		gpu_active = gpuCtx.init(
-				referenceMap.image_FS,
-				aberrationsCache,
-				boxSize,
-				particleSet.numberOfOpticsGroups(),
-				verbosity > 0);
-	}
-	bool self_check_defocus_done = false;
-	bool self_check_scale_done = false;
-	bool self_check_aberr_done = false;
+	relion_tomo::TomoCtfRefineGpuContext localGpuCtx;
+	relion_tomo::TomoCtfRefineGpuContext* activeGpuCtx = externalGpuCtx ? externalGpuCtx : &localGpuCtx;
+	bool gpu_init_attempted = (externalGpuCtx != nullptr);
+	bool gpu_active = (externalGpuCtx != nullptr) ? externalGpuCtx->isInitialized() : false;
+	bool local_self_checks[3] = {false, false, false};
+	bool* self_checks = externalSelfChecks ? externalSelfChecks : local_self_checks;
+	bool& self_check_defocus_done = self_checks[0];
+	bool& self_check_scale_done   = self_checks[1];
+	bool& self_check_aberr_done   = self_checks[2];
+#else
+	(void)externalGpuCtx;
+	(void)externalSelfChecks;
 #endif
 
 	if (verbosity > 0 && !per_tomogram_progress)
@@ -445,6 +455,19 @@ void CtfRefinementProgram::processTomograms(
 		{
 			continue;
 		}
+
+#ifdef _CUDA_ENABLED
+		if (!gpu_init_attempted && use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
+		{
+			gpu_init_attempted = true;
+			gpu_active = activeGpuCtx->init(
+					referenceMap.image_FS,
+					aberrationsCache,
+					boxSize,
+					particleSet.numberOfOpticsGroups(),
+					verbosity > 0);
+		}
+#endif
 
 		if (verbosity > 0 && per_tomogram_progress)
 		{
@@ -480,17 +503,24 @@ void CtfRefinementProgram::processTomograms(
 		relion_tomo::TomoCtfRefineGpuContext* tomoGpuPtr = nullptr;
 #ifdef _CUDA_ENABLED
 		TomoGpuScopeGuard tomoGpuGuard{nullptr};
-		if (gpu_active)
+		if (gpu_active && activeGpuCtx != nullptr)
 		{
 			const bool need_defocus = do_refine_defocus && !(only_do_unfinished && defocusAlreadyDone(tomogram.name));
 			const bool need_scale   = do_refine_scale   && !(only_do_unfinished && scaleAlreadyDone(tomogram.name));
 			const bool need_aberr   = do_refine_aberrations && !(only_do_unfinished && aberrationsAlreadyDone(tomogram.name, gc));
 			if (need_defocus || need_scale || need_aberr)
 			{
-				if (gpuCtx.beginTomogram(tomogram, freqWeights, doseWeights, xRanges, verbosity > 0))
+				const int f0 = std::max(0, min_frame);
+				const int f1 = (max_frame >= 0) ? std::min(max_frame, fc - 1) : (fc - 1);
+				if (activeGpuCtx->beginTomogram(
+						tomogram, particleSet, particles[t],
+						freqWeights, doseWeights, xRanges,
+						f0, f1, num_threads,
+						need_defocus, need_scale, need_aberr,
+						verbosity > 0))
 				{
-					tomoGpuPtr = &gpuCtx;
-					tomoGpuGuard.ctx = &gpuCtx;
+					tomoGpuPtr = activeGpuCtx;
+					tomoGpuGuard.ctx = activeGpuCtx;
 				}
 			}
 		}
@@ -988,7 +1018,7 @@ void CtfRefinementProgram::refineDefocus(
 
 		astigmatism = findMultiAstigmatism(
 			solution, tomogram.centralCTFs, bestDeltaZ, tomogram.optics.pixelSize,
-			lambda_reg, k_min_px);
+			lambda_reg, k_min_px, num_threads);
 	}
 	else
 	{
@@ -2245,7 +2275,8 @@ std::vector<d3Vector> CtfRefinementProgram::findMultiAstigmatism(
 		double initialDeltaZ,
 		double pixelSize,
 		double lambda_reg,
-		double k_min_px)
+		double k_min_px,
+		int num_threads)
 {
 	const int s  = solution.optimum.ydim;
 	const int sh = solution.optimum.xdim;
@@ -2281,7 +2312,7 @@ std::vector<d3Vector> CtfRefinementProgram::findMultiAstigmatism(
 	}
 
 	ZernikeHelper::MultiAnisoBasisOptimisation problem(
-			solution.optimum, solution.weight, astigBasis, lambda_reg, false);
+			solution.optimum, solution.weight, astigBasis, lambda_reg, false, num_threads);
 
 	std::vector<double> initial(3 * fc + 3, 0.0);
 

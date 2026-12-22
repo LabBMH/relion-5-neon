@@ -24,7 +24,11 @@
 #include <src/time.h>
 #include <mpi.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -106,6 +110,96 @@ void verifyRealParity(
 }
 #endif // _CUDA_ENABLED
 
+inline bool tomoAsyncBackupEnabled()
+{
+	static const bool enabled = (relion_tomo::parseToggleEnv("RELION_TOMO_ASYNC_BACKUP", 1) != 0);
+	return enabled;
+}
+
+size_t queryHostMemAvailableBytes()
+{
+	std::ifstream ifs("/proc/meminfo");
+	if (!ifs.is_open()) return 0;
+	std::string line;
+	while (std::getline(ifs, line))
+	{
+		if (line.rfind("MemAvailable:", 0) == 0)
+		{
+			std::istringstream iss(line.substr(13));
+			size_t kb = 0;
+			if (iss >> kb)
+			{
+				return kb * 1024ULL;
+			}
+			break;
+		}
+	}
+	return 0;
+}
+
+void writeBackupCheckpoint(
+		const std::string& tmpOutRoot,
+		int tt,
+		int ttPrev,
+		int halfmax,
+		int s,
+		int sh,
+		const std::vector<BufferedImage<dComplex>>& dataBuf,
+		const std::vector<BufferedImage<double>>& ctfBuf)
+{
+	const std::string tmpOutRootTT = tmpOutRoot + ZIO::itoa(tt);
+
+	auto writeAtomicMrc = [](const BufferedImage<double>& img, const std::string& finalPath)
+	{
+		// Keep .mrc extension on temp path so RELION Image::write writes MRC format,
+		// while ensuring the temp filename never matches *_data_half{halfmax-1}.mrc.
+		const size_t dot = finalPath.find_last_of('.');
+		const std::string tmpPath = (dot != std::string::npos)
+				? (finalPath.substr(0, dot) + ".tmp" + finalPath.substr(dot))
+				: (finalPath + ".tmp.mrc");
+		img.write(tmpPath);
+		if (std::rename(tmpPath.c_str(), finalPath.c_str()) != 0)
+		{
+			const int err = errno;
+			std::remove(tmpPath.c_str());
+			REPORT_ERROR_STR("reconstruct_particle: failed to atomically rename backup '"
+					<< tmpPath << "' to '" << finalPath << "' (errno=" << err << ")");
+		}
+	};
+
+	// Write all CTF weight files FIRST so _data_half{halfmax-1}.mrc commits LAST
+	// (matching --only_do_unfinished completion check).
+	for (int half = 0; half < halfmax; half++)
+	{
+		writeAtomicMrc(ctfBuf[half], tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc");
+	}
+
+	BufferedImage<double> tmpDataImg(sh, s, s * 2);
+	for (int half = 0; half < halfmax; half++)
+	{
+		for (int z = 0; z < s;  z++)
+		for (int y = 0; y < s;  y++)
+		for (int x = 0; x < sh; x++)
+		{
+			const fComplex pv = dataBuf[half](x, y, z);
+			tmpDataImg(x, y, z) = pv.real;
+			tmpDataImg(x, y, z + s) = pv.imag;
+		}
+		writeAtomicMrc(tmpDataImg, tmpOutRootTT + "_data_half" + ZIO::itoa(half) + ".mrc");
+	}
+
+	// Remove previous tomogram's checkpoint files using std::remove (no shell fork)
+	if (ttPrev > -1)
+	{
+		const std::string prevRoot = tmpOutRoot + ZIO::itoa(ttPrev);
+		for (int half = 0; half < halfmax; half++)
+		{
+			std::remove((prevRoot + "_ctf_half" + ZIO::itoa(half) + ".mrc").c_str());
+			std::remove((prevRoot + "_data_half" + ZIO::itoa(half) + ".mrc").c_str());
+		}
+	}
+}
+
 } // anonymous namespace
 
 
@@ -113,6 +207,28 @@ ReconstructParticleProgram::ReconstructParticleProgram()
 : run_from_MPI(false), do_gpu(false), gpu_device_id(-1)
 {
 
+}
+
+ReconstructParticleProgram::~ReconstructParticleProgram()
+{
+	joinPendingBackup(false);
+}
+
+void ReconstructParticleProgram::joinPendingBackup(bool rethrow)
+{
+	if (backup_thread_.joinable())
+	{
+		backup_thread_.join();
+	}
+	if (backup_exception_)
+	{
+		std::exception_ptr err = backup_exception_;
+		backup_exception_ = nullptr;
+		if (rethrow)
+		{
+			std::rethrow_exception(err);
+		}
+	}
 }
 
 void ReconstructParticleProgram::readParameters(int argc, char *argv[])
@@ -344,7 +460,13 @@ void ReconstructParticleProgram::processTomograms(
 	bool do_ctf,
 	bool flip_value,
 	int verbosity,
-	bool per_tomogram_progress)
+	bool per_tomogram_progress
+#ifdef _CUDA_ENABLED
+	, relion_tomo::TomoReconPartGpuContext* externalGpuCtx,
+	bool* externalDidSelfCheck,
+	bool* externalGpuAccumDirty
+#endif
+)
 {
 	const int s = dataImgFS[0].ydim;
 	const int sh = s/2 + 1;
@@ -410,10 +532,13 @@ void ReconstructParticleProgram::processTomograms(
 
 #ifdef _CUDA_ENABLED
 	const int gpu_mode = relion_tomo::reconPartGpuMode();
-	bool did_tomo_self_check = false;
-	bool gpu_accum_dirty = false;
-	relion_tomo::TomoReconPartGpuContext gpuCtx;
-	if (do_gpu && gpu_device_id >= 0 && gpu_mode > 0 && ttIni < tc)
+	bool local_did_tomo_self_check = false;
+	bool local_gpu_accum_dirty = false;
+	bool& did_tomo_self_check = externalDidSelfCheck ? *externalDidSelfCheck : local_did_tomo_self_check;
+	bool& gpu_accum_dirty = externalGpuAccumDirty ? *externalGpuAccumDirty : local_gpu_accum_dirty;
+	relion_tomo::TomoReconPartGpuContext localGpuCtx;
+	relion_tomo::TomoReconPartGpuContext& gpuCtx = externalGpuCtx ? *externalGpuCtx : localGpuCtx;
+	if (externalGpuCtx == nullptr && do_gpu && gpu_device_id >= 0 && gpu_mode > 0 && ttIni < tc)
 	{
 		if (gpuCtx.init(s, halfmax, verbosity > 0))
 		{
@@ -428,10 +553,17 @@ void ReconstructParticleProgram::processTomograms(
 	}
 #endif
 
+	struct BackupJoinGuard
+	{
+		ReconstructParticleProgram* self;
+		~BackupJoinGuard() { self->joinPendingBackup(false); }
+	} backupJoinGuard{this};
+
 	for (int tt = ttIni; tt < tc; tt++)
 	{
 		if (run_from_GUI && pipeline_control_check_abort_job())
 		{
+			joinPendingBackup(false);
 			if (run_from_MPI)
 			{
 				MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
@@ -786,32 +918,67 @@ void ReconstructParticleProgram::processTomograms(
 				ctfImgFS[i].fill(0.0);
 			}
 
-			//Save temporary files
-			for (int half = 0; half < halfmax; half++)
+			// Ensure any previous async backup finished and propagate errors before starting the next backup
+			joinPendingBackup(true);
+
+			const size_t half_voxels = static_cast<size_t>(sh) * static_cast<size_t>(s) * static_cast<size_t>(s);
+			const size_t accum_bytes = static_cast<size_t>(halfmax) * half_voxels * (sizeof(dComplex) + sizeof(double));
+			size_t held_backup_bytes = 0;
+			if (static_cast<int>(backup_data_buf_.size()) == halfmax &&
+			    static_cast<int>(backup_ctf_buf_.size()) == halfmax &&
+			    backup_data_buf_[0].xdim == static_cast<size_t>(sh) &&
+			    backup_data_buf_[0].ydim == static_cast<size_t>(s) &&
+			    backup_data_buf_[0].zdim == static_cast<size_t>(s))
 			{
-				BufferedImage<double> tmpDataImg(sh, s, s*2);
-
-				for (int z = 0; z < s;  z++)
-				for (int y = 0; y < s;  y++)
-				for (int x = 0; x < sh; x++)
-				{
-					fComplex pv = dataImgFS[half](x,y,z);
-					tmpDataImg(x,y,z) = pv.real;
-					tmpDataImg(x,y,z+s) = pv.imag;
-				}
-
-				std::string tmpOutRootTT = tmpOutRoot + ZIO::itoa(tt);
-				tmpDataImg.write(tmpOutRootTT + "_data_half" + ZIO::itoa(half) + ".mrc");
-				ctfImgFS[half].write(tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc");
+				held_backup_bytes = accum_bytes;
 			}
 
-			// Delete temporary files from previous tomogram
-			// Intentionally no error checking
-			if (ttPrevious > -1)
+			const bool use_async_backup =
+					tomoAsyncBackupEnabled() &&
+					(queryHostMemAvailableBytes() + held_backup_bytes > static_cast<size_t>(2.5 * static_cast<double>(accum_bytes)));
+
+			if (use_async_backup)
 			{
-				if (system(("rm -rf "+ tmpOutRoot  + ZIO::itoa(ttPrevious) + "*.mrc").c_str()))
-					std::cerr << "WARNING: deleting temporary files " <<
-					tmpOutRoot  + ZIO::itoa(ttPrevious) + "*.mrc failed." << std::endl;
+				if (held_backup_bytes == 0)
+				{
+					backup_data_buf_.resize(halfmax);
+					backup_ctf_buf_.resize(halfmax);
+					for (int half = 0; half < halfmax; half++)
+					{
+						backup_data_buf_[half] = BufferedImage<dComplex>(sh, s, s);
+						backup_ctf_buf_[half] = BufferedImage<double>(sh, s, s);
+					}
+				}
+				for (int half = 0; half < halfmax; half++)
+				{
+					std::memcpy(backup_data_buf_[half].data, dataImgFS[half].data, half_voxels * sizeof(dComplex));
+					std::memcpy(backup_ctf_buf_[half].data, ctfImgFS[half].data, half_voxels * sizeof(double));
+				}
+
+				const std::string rootCopy = tmpOutRoot;
+				const int ttCopy = tt;
+				const int ttPrevCopy = ttPrevious;
+				backup_exception_ = nullptr;
+				backup_thread_ = std::thread([this, rootCopy, ttCopy, ttPrevCopy, halfmax, s, sh]() {
+					try
+					{
+						writeBackupCheckpoint(rootCopy, ttCopy, ttPrevCopy, halfmax, s, sh,
+								backup_data_buf_, backup_ctf_buf_);
+					}
+					catch (...)
+					{
+						backup_exception_ = std::current_exception();
+					}
+				});
+			}
+			else
+			{
+				if (!backup_data_buf_.empty() || !backup_ctf_buf_.empty())
+				{
+					std::vector<BufferedImage<dComplex>>().swap(backup_data_buf_);
+					std::vector<BufferedImage<double>>().swap(backup_ctf_buf_);
+				}
+				writeBackupCheckpoint(tmpOutRoot, tt, ttPrevious, halfmax, s, sh, dataImgFS, ctfImgFS);
 			}
 
 			ttPrevious = tt;
@@ -829,7 +996,7 @@ void ReconstructParticleProgram::processTomograms(
 	} // tomograms
 
 #ifdef _CUDA_ENABLED
-	if (gpuCtx.isInitialized())
+	if (externalGpuCtx == nullptr && gpuCtx.isInitialized())
 	{
 		if (gpuCtx.isFullVolumeResident() && gpu_accum_dirty)
 		{
@@ -852,6 +1019,15 @@ void ReconstructParticleProgram::processTomograms(
 		}
 	}
 
+	// Always join any in-flight async backup before returning (prior to MPI_Reduce / finalise)
+	// and release dedicated backup buffers to minimize peak RAM during reduction/finalise.
+	joinPendingBackup(true);
+	if (!backup_data_buf_.empty() || !backup_ctf_buf_.empty())
+	{
+		std::vector<BufferedImage<dComplex>>().swap(backup_data_buf_);
+		std::vector<BufferedImage<double>>().swap(backup_ctf_buf_);
+	}
+
 	if (verbosity > 0 && !per_tomogram_progress)
 	{
 		Log::endProgress();
@@ -864,6 +1040,8 @@ void ReconstructParticleProgram::finalise(
     const ParticleSet& particleSet,
 	const double binnedOutPixelSize)
 {
+	joinPendingBackup(true);
+
 	const int s = dataImgFS[0].ydim;
 
 	symmetrise(dataImgFS, ctfImgFS, binnedOutPixelSize);
@@ -875,6 +1053,10 @@ void ReconstructParticleProgram::finalise(
 
 
 	Log::beginSection("Reconstructing");
+
+#ifdef _CUDA_ENABLED
+	relion_tomo::TomoReconPartFinaliseGpuSession gpuReconSession;
+#endif
 
     if (particleSet.hasHalfSets())
     {
@@ -890,7 +1072,11 @@ void ReconstructParticleProgram::finalise(
 
             reconstruct(
                     dataImgRS[half], dataImgDivRS[half], ctfImgFS[half],
-                    dataImgFS[half]);
+                    dataImgFS[half]
+#ifdef _CUDA_ENABLED
+                    , &gpuReconSession
+#endif
+                    );
 
             writeOutput(
                     dataImgDivRS[half], dataImgRS[half], ctfImgFS[half],
@@ -908,7 +1094,15 @@ void ReconstructParticleProgram::finalise(
 
 	reconstruct(
 		dataImgRS[0], dataImgDivRS[0], ctfImgFS_both,
-		dataImgFS_both);
+		dataImgFS_both
+#ifdef _CUDA_ENABLED
+		, &gpuReconSession
+#endif
+		);
+
+#ifdef _CUDA_ENABLED
+	gpuReconSession.release();
+#endif
 
 	writeOutput(
 		dataImgDivRS[0], dataImgRS[0], ctfImgFS_both,
@@ -995,7 +1189,11 @@ void ReconstructParticleProgram::reconstruct(
 		BufferedImage<double>& dataImgRS,
 		BufferedImage<double>& dataImgDivRS,
 		BufferedImage<double>& ctfImgFS,
-		BufferedImage<dComplex>& dataImgFS)
+		BufferedImage<dComplex>& dataImgFS
+#ifdef _CUDA_ENABLED
+		, relion_tomo::TomoReconPartFinaliseGpuSession* gpuSession
+#endif
+		)
 {
 #ifdef _CUDA_ENABLED
 	const int gpu_mode = relion_tomo::reconPartGpuMode();
@@ -1008,7 +1206,7 @@ void ReconstructParticleProgram::reconstruct(
 			BufferedImage<double> cpuRS(dataImgRS.xdim, dataImgRS.ydim, dataImgRS.zdim);
 			BufferedImage<double> cpuDivRS(dataImgDivRS.xdim, dataImgDivRS.ydim, dataImgDivRS.zdim);
 
-			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true))
+			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true, gpuSession))
 			{
 				Reconstruction::griddingCorrect3D_sinc2(cpuDataFS, cpuRS, true, num_threads);
 				if (SNR > 0.0)
@@ -1031,7 +1229,7 @@ void ReconstructParticleProgram::reconstruct(
 		}
 		else
 		{
-			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true))
+			if (relion_tomo::gpuReconstruct3D(dataImgRS, dataImgDivRS, ctfImgFS, dataImgFS, SNR, true, gpuSession))
 			{
 				return;
 			}
