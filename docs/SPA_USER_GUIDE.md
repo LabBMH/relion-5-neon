@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Opt-In Algorithms](OPT_IN_ALGORITHMS.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
 
-This guide is a practical, job-by-job reference for running **single-particle cryo-EM (SPA)** with **RELION-5 Neon `v5.0.7`**. It covers every newly added `--gpu` and `--j` flag, exact GPU syntax (non-MPI vs MPI), GUI tabs and controls, user-relevant behavioral changes vs Stock RELION 5.1.1, opt-in algorithmic extensions, and `RELION_*=0|1|2` self-check toggles.
+This guide is a practical, job-by-job reference for running **single-particle cryo-EM (SPA)** with **RELION-5 Neon `v5.0.8`**. It covers every newly added `--gpu` and `--j` flag, exact GPU syntax (non-MPI vs MPI), GUI tabs and controls, out-of-process Warp/WarpTools integration (`relion_warp`), user-relevant behavioral changes vs Stock RELION 5.1.1, opt-in algorithmic extensions, and `RELION_*=0|1|2` self-check toggles.
 
 ---
 
@@ -60,13 +60,23 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 
 ## 3. Job-by-Job Reference
 
-### 3.1 Motion Correction (`relion_run_motioncorr[_mpi]`)
+### 3.1 Motion Correction (`relion_run_motioncorr[_mpi]` & `relion_warp`)
 
 **What changed vs Stock 5.1.1:**
 - **Opt-in GPU acceleration for RELION's own implementation (`--use_own --gpu`)**: Runs patch alignment, dose weighting, and summing on NVIDIA GPUs (`6.6x-8.2x` vs CPU on EMPIAR-10204 K2 movies), supporting `--even_odd_split` + `--float16` and fixing an upstream `--no_early_binning --save_noDW` bug. Omitting `--gpu` stays strictly on CPU (zero CUDA calls). UCSF MotionCor2 (`--use_motioncor2`) continues using its own `--gpu` option unchanged.
 - **1-movie NFS prefetch (`RELION_MOVIE_PREFETCH=1`, default ON)**: Pre-reads the next `.eer`/`.tif` movie while processing the current one (`RELION_NO_MOVIE_PREFETCH=1` or `RELION_MOVIE_PREFETCH=0` disables; `=2` live self-checks).
+- **Out-of-process Warp backend (`v5.0.8`, `Neon` tab -> `Use Warp backend (out-of-process)?`)**: Runs either modular **Motion and CTF** (`relion_warp motion-ctf`) or **Single-Pass Motion CTF Pick Extract** (`relion_warp preprocess`, loading each raw movie once for motion correction, CTF fitting, Dual BoxNet3/BoxNet2 picking with simultaneous multi-setting sweeps, and optional movie-level extraction). Emits full RELION-5 `data_optics` `corrected_micrographs.star`, per-movie `Movies/<stem>.star` global shift tables ready directly for RELION Bayesian Polishing, and `micrographs_ctf.star`, with internal Warp XML metadata isolated inside `warp_meta/`.
 
-**GUI**: Open the **`Neon`** tab -> **`Accelerate own MotionCorr on GPU (Neon)?`** (`do_own_motioncor_gpu`) and **`GPU IDs for own MotionCorr`** (`own_motioncor_gpu_ids`).
+**GUI**: Open the **`Neon`** tab -> choose either **`Accelerate own MotionCorr on GPU (Neon)?`** (`do_own_motioncor_gpu`) or **`Use Warp backend (out-of-process)?`** (`do_neon_warp`).
+
+**CLI Example (Single-round Warp preprocess with simultaneous 6-preset BoxNet3 sweep + movie extraction):**
+```bash
+relion_warp preprocess \
+  --i Import/job001/movies.star --o MotionCorr/job002/ \
+  --dose_per_frame 1.277 --gainref Movies/gain.mrc --m_grid 5x5x24 --c_grid 2x2 \
+  --picker boxnet3 --diameter 180 --presets "t=0.3,0.5,0.7;d=180;m=0,20" \
+  --do_extract --extract_source movie --box_size 256 --angpix_out 1.244531 --gpu "0,1"
+```
 
 **CLI Example (2-GPU MPI with RELION's own GPU engine):**
 ```bash
@@ -85,7 +95,10 @@ mpirun --bind-to none -np 2 relion_run_motioncorr_mpi \
 - **Native CTFFIND 5.0.2 integration & `--j` parallel batch pool**: Automatically finds `ctffind5_neon` / `ctffind5`, probes version banners once (maintaining full CTFFIND 4.1.x compatibility), stages inputs in `/dev/shm`, and dispatches micrographs across a persistent `--batch-stdin` worker pool (`9.2x-13.1x` vs 1T Stock).
 - **New CLI flags**: `--j <N>` (parallel workers), `--is_ctffind5`, `--tilt_search` (sample tilt estimation; incompatible with `--use_given_ps` and `--do_phaseshift`), and `--do_thickness` (ice thickness in Angstroms; incompatible with `--use_given_ps`) with sub-options `--thickness_1d 1`, `--thickness_2d 1`, `--thickness_res_min 30`, `--thickness_res_max 3`, `--thickness_rounded_square`, `--thickness_downweight`.
 
-**GUI**: Set `Number of threads` in the **`Running`** tab (`--j`), and optionally enable sample tilt / ice thickness in the new **`CTFFIND-5.0`** tab.
+**GUI**: Set `Number of threads` in the **`Running`** tab (`--j`), optionally enable sample tilt / ice thickness in **`CTFFIND-5.0`**, or use the **`Neon`** tab (`v5.0.8`) to:
+- **Reuse CTF from Warp MotionCorr (<1 s)** (`do_neon_warp_reuse`),
+- **Run WarpTools `fs_ctf` on GPU** (`do_neon_warp_ctf`), or
+- **Mask contaminants before CTF** (`do_neon_warp_mask_ctf`): generates or reuses Warp BoxNet contaminant masks (gold foil, carbon edges, crystalline ice), applies a soft cosine-feathered fill (`40 A` default) before fitting in either **CTFFIND 5.0.2/4** or **Warp CTF**, and automatically restores the untouched original micrograph paths in `micrographs_ctf.star` while preserving `.ctf` power spectra and `_ctffind4.log` files. For standalone masked micrographs (e.g., external CTF tools), use **`Neon -> Warp Tools -> Standalone Contaminant-Masked Micrographs...`** (`relion_warp mask-micrographs`).
 
 **CLI Example (CTFFIND 5.0.2 with 12 batch workers + tilt & ice thickness):**
 ```bash
@@ -105,6 +118,8 @@ relion_run_ctffind \
 - **Persistent AF_UNIX Topaz v0.3.21 daemon (`--topaz_extract`)**: Eliminates Python/PyTorch cold starts (`8.5x-11.1x`), reduces VRAM by `5-8x` via `torch.inference_mode()`, supports single-rank multi-GPU sharding (`--gpu 0,1` or `0:1`), and runs strictly on CPU when `--gpu` is omitted. Opt out with `RELION_TOPAZ_NO_DAEMON=1`.
 - **OpenMP `--j` threading**: Newly added `--j <N>` accelerates LoG picking (`3.8x-5.6x`), Topaz preprocessing, and logfile generation (also forwarded from the GUI `Running` tab). New `--topaz_workers <N>` tunes parallel Topaz training workers.
 - **LoG note**: `--LoG` is strictly **CPU-only**; passing `--gpu` with `--LoG` exits with an error.
+- **Warp Dual BoxNet3/BoxNet2 & Universal Contaminant Mask Filter (`v5.0.8`, `AutoPick` -> `Neon` tab & `Select` -> `Neon` tab)**: Pick directly with BoxNet3 (WarpTools), converted Windows Warp 1.0.9 BoxNet2 (ONNXRuntime-GPU), or **Both simultaneously** with multi-setting sweeps (`--presets "t=0.3,0.5,0.7;d=180;m=0,20"`) on either Warp or native RELION micrographs, emitting standard `autopick.star` plus reusable `warp_masks.star`. Any Topaz, LoG, Template, or particle STAR file can also be filtered against Warp contaminant masks via `AutoPick -> Neon -> Filter picks with Warp masks?` or `Select -> Neon -> OR: filter by Warp contaminant masks?` (`relion_warp mask-filter`).
+- **Warp Movie-Level vs Micrograph Extraction & Direct Polishing (`v5.0.8`)**: In `Extract -> Neon`, choose `Movie (local motion + DW from raw movies)` (`relion_warp extract --source movie`) or `Micrograph (fast GPU from averages)` (`--source micrograph`). Leave `Pre-flip CTF phases in 2x box?` disabled (default `No`) for standard RELION `Refine3D`/`CtfRefine`/`Polish` workflows (`--flip_phases` applies `sign(CTF)` and requires `--ctf_phase_flipped` in `relion_refine`). Any Warp `MotionCorr` job feeds directly into RELION **Bayesian Polishing** (`relion_motion_refine`) with zero forced re-extraction; external Windows Warp 1.0.9 or standalone Linux WarpTools folders can be imported directly via **`Neon -> Warp Tools -> Import External Warp Folder for Polishing...`** (`relion_warp import-polish`).
 
 **CLI Example (Topaz daemon on 2 GPUs in a single process):**
 ```bash

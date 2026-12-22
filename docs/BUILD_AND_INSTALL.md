@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.7`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.8`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
 
 ---
 
@@ -60,8 +60,9 @@ git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./s
 | Flag | Default | Purpose |
 |---|---|---|
 | `--with-tools` | off | Fetch, patch, and build all companion tools before configuring RELION-5 Neon. |
-| `--tools CSV` | all 7 | Install a specific subset, e.g. `--tools blush,ctffind5,topaz,sidesplitter`. |
+| `--tools CSV` | all 8 | Install a specific subset, e.g. `--tools blush,ctffind5,topaz,sidesplitter,warp`. |
 | `--skip-recovar` | off | With `--with-tools`, skip creating the isolated `recovar-neon` conda environment. |
+| `--skip-warp` | off | With `--with-tools`, skip creating the isolated `warp-neon` conda environment. |
 | `--cuda-arch ARCHS` | `auto` | Override auto-detected GPU architectures (e.g. `--cuda-arch "75;86;89"` or `"75;86;89;120"` for shared multi-node builds). |
 | `--cpu-only` | off | Compile without CUDA (`-DCUDA=OFF`). |
 | `--no-gui` | off | Compile without FLTK GUI (`-DGUI=OFF`, useful on headless HPC clusters). |
@@ -148,7 +149,18 @@ If you prefer to build individual companion tools manually instead of using `./s
 | `neon_tools/sidesplitter/` | **SIDESPLITTER v1.2** OpenMP + CUDA GPU build (GPL-3.0) | `neon_tools/sidesplitter/build_sidesplitter.sh` |
 | `neon_tools/spisonet/` | **spIsoNet v1.0** fixed-AMP patch + `/dev/shm` daemon (MIT) | `neon_tools/spisonet/apply_spisonet_neon.sh` |
 | `neon_tools/recovar/` | **RECOVAR v1.0.0b1** isolated Python 3.11 / JAX CUDA 12 env (MIT) | `neon_tools/recovar/install_recovar_env.sh` |
+| `neon_tools/warp/` | **Warp / WarpTools** (`main` @ `8fb08e9b`, GPL-3.0) + ONNXRuntime-GPU BoxNet2 runtime | `neon_tools/warp/install_warp_env.sh --from-source` |
 | `neon_tools/neon_diag/` | **Neon Diagnostics CLI** (`relion_neon_diag`, GPL-2.0) | Configured automatically by CMake |
+
+### Optional Warp / WarpTools Model Provisioning
+Set `RELION_WARP_MODEL_DIR` (or `WARP_MODELS`) to the directory containing your BoxNet3 `.pt` weights (and optional `boxnet2/` subfolder for converted Windows Warp 1.0.9 BoxNet2 `.onnx` models). Verify your isolated Warp environment at any time with:
+```bash
+relion_warp probe --allow-missing
+```
+To import and convert local Windows Warp 1.0.9 BoxNet2 models (`BoxNet2Mask_20180918`), use either `Neon -> Warp Tools -> Import Windows Warp 1.0.9 BoxNet2 Model...` in the GUI or:
+```bash
+relion_warp boxnet2-import --import-dir /path/to/boxnet2models
+```
 
 ---
 

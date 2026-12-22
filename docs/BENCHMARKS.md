@@ -1,6 +1,6 @@
 # Benchmarks & Gold-Standard Validation
 
-All benchmarks in this document compare **RELION-5 Neon `v5.0.7`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior releases **`v5.0.5`** / **`v5.0.4`** / **`v5.0.3`** using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell), and both AVX-512 and AVX2-only CPUs**.
+All benchmarks in this document compare **RELION-5 Neon `v5.0.8`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior releases **`v5.0.7`** / **`v5.0.5`** / **`v5.0.4`** / **`v5.0.3`** using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell), and both AVX-512 and AVX2-only CPUs**.
 
 - **Blush precision note**: Every Blush benchmark below runs at **stock-identical `FP32` precision** (`RELION_BLUSH_PRECISION` unset -> `precision="fp32"`, `use_amp=False`). Reduced precision (`bf16`/`fp16`/`auto`) is strictly opt-in and OFF by default; in `v5.0.4+`, opt-in `RELION_BLUSH_PRECISION=auto` runs a startup UNet microbenchmark so `bf16` is selected only where faster (`Blackwell sm_120`, `1.27x-1.31x`) while staying on `fp32`/TF32 on `Ada`/`Ampere`/`Turing`.
 - **User Guides (Job-by-Job Flags & Recipes)**: See [`docs/SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md) and [`docs/STA_USER_GUIDE.md`](STA_USER_GUIDE.md) for practical `--gpu` / `--j` flags, GUI controls, and user-facing changes per job.
@@ -71,6 +71,51 @@ Across all 5 workstations, **`1,640 / 1,648`** public benchmark jobs passed (`99
 | **`MaskCreate --gpu`** | Full (`360^3`) | EMPIAR-10028 80S | RTX 4090 | `32.5 s` | **`0.47 s`** | **`69.04x`** | `1.5 GiB` VRAM |
 | **`PostProcess --gpu`** | Full (`360^3`) | EMPIAR-10028 80S | RTX 4090 | `9.72 s` | **`2.10 s`** | **`4.63x`** | `6.33x` on Beta-Gal `256^3` |
 | **`LocalRes --gpu`** | Full (`360^3`, 4-rank MPI base) | EMPIAR-10028 80S | 2x RTX 4090 | `54.0 min` | **`28.1 s`** | **`115.3x`** | **`1.76x`** vs `v5.0.3` (`49.6 s`); batched `M=16` pruned Y-IFFT |
+
+---
+
+## 2.0 RELION-5 Neon `v5.0.8` Out-of-Process Warp Integration, Masked CTF & Direct Polishing (EMPIAR-10204)
+
+![v5.0.8 Out-of-Process Warp Integration, Masked CTF and Direct Polishing](benchmarks/fig14_v508_warp_integration.png)
+
+*Figure 14: Controlled head-to-head validation of RELION-5 Neon `v5.0.8` out-of-process Warp/WarpTools integration (`warpem/warp` `main` @ `8fb08e9b`, strictly isolated GPL-3.0 environment) on the 24 raw K2 movies of public **EMPIAR-10204** (`0.885 A/px`, `200 kV`, `Cs=1.4 mm`, `1.277 e-/A^2/frame`, `D2`). All 3D reconstructions are evaluated by untouched Stock RELION 5.1.1 `relion_postprocess` using the canonical tutorial mask and MTF.*
+
+### Motion Correction, CTF Estimation & Single-Round Preprocessing (24 Raw K2 Movies)
+
+| Pipeline Mode | Wall Time | Peak RSS | Speedup vs Stock | Defocus RMSE / Trajectory Parity |
+|---|---:|---:|---:|---|
+| **M1: Stock RELION 5.1.1** (`MotionCorr --use_own` 4x4 CPU + CTFFIND4) | `53.91 s` (`51.21` + `2.70 s`) | `3.13 GiB` | `1.00x` | Reference baseline (RMSE vs CTFFIND5 = `23.1 A`, `r = 0.99988`) |
+| **M2: Neon GPU MotionCorr + CTFFIND 5.0.2** (2x RTX 4090) | **`12.75 s`** (`11.56` + `1.19 s`) | `2.62 GiB` | **`4.23x`** | Matches CTFFIND4 (`RMSE = 23.1 A`, `r = 0.99988`) |
+| **M3: Neon Warp `motion-ctf` + `ctf --reuse_from_warp`** (2x RTX 4090) | **`17.84 s`** (`17.20` + `0.64 s`) | **`2.08 GiB`** | **`3.02x`** | Defocus vs CTFFIND5: **`20.8 A` RMSE** (`r = 0.99991`); 576-frame shift parity vs RELION own: X `r = +0.9990` (`0.186 px`), Y `r = +0.9995` (`0.195 px`) |
+| **M4: Single-Round `relion_warp preprocess`** (MC + CTF + 6x BoxNet3 sweep + Movie Extract) | **`43.87 s`** (all 4 stages) | **`2.02 GiB`** | Single movie pass | **`0.0000 A`** defocus difference vs modular M3 across all 24 micrographs; extracts `4,957` particles |
+
+### Contaminant-Masked CTF Benchmark (8 EMPIAR-10204 Micrographs, 38.3% Synthetic Gold/Bragg Contamination)
+
+| CTF Pipeline | Unmasked Defocus RMSE (Mean Fit Res) | Warp Soft-Masked RMSE (40 A Cosine) | Error Reduction | Original Path & `.ctf` Preservation |
+|---|---:|---:|---:|---|
+| **CTFFIND 5.0.2** (`mask-micrographs` -> `ctffind5` -> `ctf-restore`) | `2,751.8 A` (`25.00 A`) | **`22.4 A`** (`3.80 A`) | **`123x`** | `0` temp paths remaining; `.ctf` & `_ctffind4.log` preserved intact |
+| **Warp CTF** (`relion_warp ctf --mask_ctf`) | `2,315.8 A` (`6.22 A`) | **`46.6 A`** (`3.58 A`) | **`50x`** | `0` temp paths remaining; full RELION-5 `data_optics` emitted |
+
+### Identical-Coordinate Extraction (`4,452` Canonical Particles, `360 -> 256 px`, `D2`) & Direct Warp to Bayesian Polishing
+
+| Extraction / Polishing Path | Extract Time | Stock 5.1.1 PostProcess Res | Sharpening B-Factor | Masked Map CC vs Native Polish | Notes |
+|---|---:|---:|---:|---:|---|
+| **E1: RELION Neon GPU Mic Extract** (`M2_neon`) | `2.04 s` | **`3.154 A`** | `-40.05 A^2` | `0.9434` | Matches official RELION 5.0 tutorial (`3.153 A`) |
+| **E2: Warp `--source micrograph`** (`M3_warp` avg) | `1.45 s` | `3.251 A` | `-55.90 A^2` | `0.8992` | Fast micrograph-average extraction |
+| **E3: Warp `--source movie`** (`main@8fb08e9b` true movie-level) | `4.81 s` | **`3.154 A`** | **`-20.76 A^2`** | `0.9093` | Gain-fixed local motion + `B = -4 * Dose`; `19.3 A^2` sharper than E1 and `0.10 A` / `35.1 A^2` better than E2 |
+| **E3-pf: Warp `--flip_phases` ablation** (without `--ctf_phase_flipped`) | `5.42 s` | `4.551 A` | `-31.87 A^2` | N/A | Confirms destructive sign(CTF) interference in standard `relion_refine --ctf`; kept OFF by default with explicit GUI/CLI warning |
+| **Polish E1: Native RELION Bayesian Polishing** | `45.3 s` apply | **`3.063 A`** | `-21.68 A^2` | `1.0000` | Trained params: `1.0605 / 8895 / 3.015` |
+| **Polish E3 Direct: Direct Warp -> RELION Bayesian Polishing** | `57.9 s` apply | **`3.124 A`** | **`-13.78 A^2`** | **`0.9441`** | Direct handoff from `MotionCorr/M3_warp/corrected_micrographs.star` with zero re-extraction (`1.341 / 9180 / 3.51`) |
+
+### Picking & Universal Warp Contaminant Masking (Uncleaned Raw Picks -> `Refine3D` -> Stock 5.1.1 `PostProcess`)
+
+| Picking & Masking Pipeline | Pick / Filter Time | Particles Kept (Rejected) | Stock 5.1.1 Res | B-Factor | Notes |
+|---|---:|---:|---:|---:|---|
+| **P1: LoG + Warp `mask-filter`** | `4.65 s` + `0.77 s` | `5,494 / 5,738` (`244`) | **`3.319 A`** | `-41.58 A^2` | `0` duplicates; works directly on native RELION micrographs |
+| **P2: Topaz (100 A NMS) + Warp `mask-filter`** | `100 A` NMS | `5,272 / 5,500` (`228`) | **`3.319 A`** | `-42.76 A^2` | `0` duplicates; Warp masks cleanly remove contaminant picks |
+| **P3: Warp BoxNet3** (on Warp M3 / native RELION M2 mics) | `7.22 s` / `18.58 s` (6-preset) | `4,982` / `4,954` | `3.620 A` | **`-26.12 A^2`** | `0` duplicates; native RELION micrographs supported directly; `relion_warp boxnet2-import` + ONNXRuntime-GPU `CUDAExecutionProvider` verified for classic Windows Warp 1.0.9 BoxNet2 models |
+
+Cross-workstation validation confirmed clean builds, `5,056` Catch2 `[jobstar],[warp]` assertions (`38/38` Stock 5.1.1 default `job.star` compatibility), `relion_warp probe` under `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `sv_SE.UTF-8` locales, and `14/14` Warp Python unit tests across all 5 workstations (`sm_75`, `sm_86`, `sm_89`, `sm_120`).
 
 ---
 
