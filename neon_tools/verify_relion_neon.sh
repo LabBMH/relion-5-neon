@@ -348,7 +348,7 @@ fi
 
 # Companion tools summary (informational; optional tools never fail core-only builds)
 FOUND_COMPANIONS=()
-for tool in ctffind5_neon sidesplitter_neon relion_neon_diag relion_csparc2star relion_spisonet_neon relion_recovar; do
+for tool in ctffind5_neon sidesplitter_neon relion_neon_diag relion_csparc2star relion_spisonet_neon relion_recovar relion_warp; do
     if [[ -x "${NEON_BIN}/${tool}" ]]; then
         FOUND_COMPANIONS+=("${tool}")
     fi

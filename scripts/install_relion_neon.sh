@@ -22,8 +22,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 WITH_TOOLS=0
-TOOLS_LIST="blush,ctffind5,topaz,pyem,sidesplitter,spisonet,recovar"
+TOOLS_LIST="blush,ctffind5,topaz,pyem,sidesplitter,spisonet,recovar,warp"
 SKIP_RECOVAR=0
+SKIP_WARP=0
 CUDA_ARCH="auto"
 CPU_ONLY=0
 BUILD_DIR="${REPO_DIR}/build"
@@ -52,8 +53,9 @@ Core options:
                            (requires git, curl, patch, and conda for RECOVAR)
   --tools CSV              Comma-separated subset of companion tools to install
                            (implies --with-tools). Available:
-                           blush,ctffind5,topaz,pyem,sidesplitter,spisonet,recovar
+                           blush,ctffind5,topaz,pyem,sidesplitter,spisonet,recovar,warp
   --skip-recovar           With --with-tools, skip creating the recovar-neon conda env
+  --skip-warp              With --with-tools, skip creating the warp-neon conda env
   --cuda-arch ARCHS        CUDA SM list, e.g. "75;86;89" or "75;86;89;120", or "auto"
                            (default: auto-detect visible GPUs via nvidia-smi)
   --cpu-only               Build without CUDA (-DCUDA=OFF)
@@ -77,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         --with-tools)      WITH_TOOLS=1; shift ;;
         --tools)           WITH_TOOLS=1; TOOLS_LIST="$2"; shift 2 ;;
         --skip-recovar)    SKIP_RECOVAR=1; shift ;;
+        --skip-warp)       SKIP_WARP=1; shift ;;
         --cuda-arch)       CUDA_ARCH="$2"; shift 2 ;;
         --cpu-only)        CPU_ONLY=1; shift ;;
         --build-dir)       BUILD_DIR="$2"; shift 2 ;;
@@ -115,6 +118,9 @@ tool_enabled() {
     local name="$1"
     [[ "${WITH_TOOLS}" -eq 1 ]] || return 1
     if [[ "${name}" == "recovar" && "${SKIP_RECOVAR}" -eq 1 ]]; then
+        return 1
+    fi
+    if [[ "${name}" == "warp" && "${SKIP_WARP}" -eq 1 ]]; then
         return 1
     fi
     case ",${TOOLS_LIST}," in
@@ -479,6 +485,24 @@ if [[ "${WITH_TOOLS}" -eq 1 ]]; then
         else
             echo "[tools] WARNING: conda not found; skipping isolated recovar-neon environment."
             echo "        Install conda/miniforge and run neon_tools/recovar/install_recovar_env.sh later if needed."
+        fi
+    fi
+
+    if tool_enabled warp; then
+        if [[ "${CPU_ONLY}" -eq 1 ]]; then
+            echo "[tools] Skipping Warp (--cpu-only requested; WarpTools requires CUDA)."
+        elif [[ -n "${CONDA_BIN}" && -n "${CONDA_BASE_DIR}" ]]; then
+            WARP_ARGS=(
+                --from-source
+                --env-prefix "${CONDA_BASE_DIR}/envs/warp-neon"
+                --source-cache "${UPSTREAM_CACHE}/warp"
+                --jobs "${JOBS}"
+            )
+            run_cmd "${REPO_DIR}/neon_tools/warp/install_warp_env.sh" "${WARP_ARGS[@]}"
+            COMPANION_CMAKE_ARGS+=("-DWARP_ENV_PREFIX=${CONDA_BASE_DIR}/envs/warp-neon")
+        else
+            echo "[tools] WARNING: conda not found; skipping isolated warp-neon environment."
+            echo "        Install conda/miniforge and run neon_tools/warp/install_warp_env.sh later if needed."
         fi
     fi
 fi
