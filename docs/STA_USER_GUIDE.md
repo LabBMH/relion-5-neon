@@ -16,6 +16,7 @@ This guide is a practical, job-by-job reference for running **cryo-electron tomo
 Export these three environment rules before running STA MPI or GPU jobs on Linux workstations:
 
 ```bash
+unset LC_ALL
 export LC_NUMERIC=C                   # Prevents locale comma-decimal STAR corruption (e.g. sv_SE, de_DE)
 export CUDA_DEVICE_ORDER=PCI_BUS_ID   # Matches --gpu IDs to nvidia-smi ordering on mixed-GPU hosts
 # Optional: persistent local NVMe cache for remote NFS/NAS projects (.mrcs and .mrc stacks)
@@ -265,7 +266,7 @@ mpirun --bind-to none -np 2 relion_tomo_reconstruct_particle_mpi \
   - Enables `I93-P1-3D` active-voxel sphere compaction (~47.6% fewer zero voxels in 3D scoring) and `D10` sparse candidates (`4.01x` vs Stock, `CC = 0.9999999`).
 - **STA Pool & Persistent NVMe Cache (`RELION_TOMO_IO_OPT=1`, default ON)**:
   - Parallel `.mrcs` whole-stack prefetching + RAM-budgeted depth-2 async MPI pool pipeline.
-  - When `RELION_LOCAL_CACHE_DIR` is set on NFS/NAS systems, Neon caches **both `.mrcs` (Mode A) and `.mrc` (Mode B)** read-only stacks on local NVMe and elides redundant per-file `fdatasync` on disposable cache blobs (override with `RELION_LOCAL_CACHE_FSYNC=1`). Passing `--scratch_dir` or `--preread_images` automatically disables `RELION_LOCAL_CACHE_DIR` to avoid double-copying.
+  - When `RELION_LOCAL_CACHE_DIR` is set on NFS/NAS systems, Neon caches **both `.mrcs` (Mode A) and `.mrc` (Mode B)** read-only stacks on local NVMe and elides redundant per-file `fdatasync` on disposable cache blobs while stamping the Linux kernel `boot_id` into cache metadata so un-fsynced entries invalidate automatically after a reboot or power loss (set `RELION_LOCAL_CACHE_FSYNC=1` to fsync cache blobs and persist entries across reboots). Passing `--scratch_dir` or `--preread_images` automatically disables `RELION_LOCAL_CACHE_DIR` to avoid double-copying.
 - **Blush Regularisation**: `--blush` (and `--blush_model v1.0|amy-v1.0`) works natively in STA `Class3D` and `Refine3D` via Neon's persistent `/dev/shm` Blush daemon (`FP32` default; opt-in `RELION_BLUSH_PRECISION=auto` uses `bf16` on Blackwell only).
 - **SPA-only opt-in flags**: `--dynamic_automask`, `--focused_mask`, `--auto_scratch`, and Class3D PPS/early-stopping are SPA-only and are not shown in `relion --tomo`.
 
@@ -293,7 +294,7 @@ mpirun --bind-to none -np 3 relion_refine_mpi \
 **What changed for you vs Stock 5.1.1:**
 - **Opt-in double-precision (FP64) GPU engine (`--gpu`)**: Runs `Prediction::OwnHalf`-isolated GPU patch extraction, batched 2D cuFFT, FP64 phase shift, 3D projection, and FP64 defocus / scale / even & odd aberration accumulation (`5.98x-15.11x` 2-GPU MPI across 5 workstations; matching `3.86866 A` downstream Stock `relion_postprocess` resolution on EMPIAR-10164).
 - **Upstream bug fixes (ON by default)**: Fixes Stock's swapped `x`/`y` loop bounds in `--do_scale` (`updateScale`) and `MultiLambertFit` ice-thickness gradient errors (Section 5).
-- **CLI flag note**: Use `--per_tomogram_scale` on the CLI if refining one scale factor per tomogram (with `--do_scale`; omit both `--per_frame_scale` and `--per_tomogram_scale` for the default global Lambert ice-thickness fit). *(Upstream `pipeline_jobs.cpp` emits `--per_tomo_scale` if the GUI checkbox "Refine scale per tomogram?" is ticked; CLI users should pass `--per_tomogram_scale`.)*
+- **CLI flag note**: Use `--per_tomogram_scale` on the CLI if refining one scale factor per tomogram (with `--do_scale`; omit both `--per_frame_scale` and `--per_tomogram_scale` for the default global Lambert ice-thickness fit). The Tomo GUI emits `--per_tomogram_scale`, and `relion_tomo_refine_ctf` also accepts `--per_tomo_scale` as a compatibility alias for legacy command strings.
 
 **FLTK Tomo GUI (`relion --tomo` -> `CTF refinement`):**
 - Open the **`Neon`** tab, enable **`Use GPU acceleration (Neon)?`** (`use_gpu`), and set **`Which GPUs to use`** (`gpu_ids`, e.g., `0:1`).
@@ -406,4 +407,4 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 | `RELION_TOMO_CTF_GPU` | `1` (with `--gpu`) | `relion_tomo_refine_ctf --gpu` FP64 `OwnHalf` CUDA (`2` = live GPU-vs-CPU self-check). |
 | `RELION_TOMO_ALIGN_GPU` | `1` (with `--gpu`) | `relion_tomo_align --gpu` FP64 Phase A + Phase B CUDA (`2` = live GPU-vs-CPU self-check). |
 | `RELION_TOMO_STOCK_BUG_COMPAT` | `0` | `0` = 6 upstream Stock 5.1.1 cryo-ET bug fixes ON; `1` = reproduce Stock bugs (forces CPU in `refine_ctf`/`align`). |
-| `RELION_LOCAL_CACHE_FSYNC` | `0` (with `TOMO_IO_OPT=1`) | Set `1` to force per-file `fdatasync` on disposable local NVMe cache blobs. |
+| `RELION_LOCAL_CACHE_FSYNC` | `0` (with `TOMO_IO_OPT=1`) | Set `1` to force per-file `fdatasync` and persist cached blobs across reboots (when `0`, `boot_id` invalidation automatically discards un-fsynced entries after reboot). |

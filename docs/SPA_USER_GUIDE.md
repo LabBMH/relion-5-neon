@@ -10,6 +10,7 @@ This guide is a practical, job-by-job reference for running **single-particle cr
 
 ### Recommended Shell Environment
 ```bash
+unset LC_ALL
 export LC_NUMERIC=C                   # Prevents locale comma-decimal STAR corruption (e.g. sv_SE, de_DE)
 export CUDA_DEVICE_ORDER=PCI_BUS_ID   # Matches --gpu IDs to nvidia-smi ordering on mixed-GPU hosts
 # Optional: persistent local NVMe cache for remote NFS/NAS projects (survives Select/Class2D/Class3D)
