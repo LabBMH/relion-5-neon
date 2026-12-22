@@ -194,6 +194,35 @@ static const std::vector<std::string> job_neon_reg_defocus_options{
         "Strict Tilt-Plane Fit"
 };
 
+// RELION-5 Neon v5.0.8 Warp/WarpTools GUI radio options (strictly ASCII, no '/' or '&')
+static const std::vector<std::string> job_neon_warp_mc_mode_options{
+        "Motion and CTF",
+        "Single-Pass Motion CTF Pick Extract"
+};
+
+static const std::vector<std::string> job_neon_warp_picker_options{
+        "BoxNet3 (WarpTools)",
+        "BoxNet2 (Warp 1.0.9)",
+        "Both BoxNet2 and BoxNet3",
+        "None"
+};
+
+static const std::vector<std::string> job_neon_warp_autopick_engine_options{
+        "BoxNet3 (WarpTools)",
+        "BoxNet2 (Warp 1.0.9)",
+        "Both BoxNet2 and BoxNet3"
+};
+
+static const std::vector<std::string> job_neon_warp_mask_fill_options{
+        "Clean-ice mean (Recommended)",
+        "Matched Gaussian noise"
+};
+
+static const std::vector<std::string> job_neon_warp_extract_src_options{
+        "Movie (Warp local motion and DW)",
+        "Micrograph (fast GPU from averages)"
+};
+
 // To have a line on the GUI to change the minimum number of dedicated in a job
 static bool do_allow_change_minimum_dedicated;
 

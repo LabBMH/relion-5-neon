@@ -702,12 +702,32 @@ void JobWindow::initialiseMotioncorrWindow()
 	grp_mc_gpu->end();
 	guientries["do_own_motioncor_gpu"].cb_menu_i();
 
+	if (!is_tomo)
+	{
+		current_y += STEPY / 4;
+		Fl_Group *grp_mc_warp = makeSubGroup();
+		grp_mc_warp->end();
+		place("do_neon_warp", TOGGLE_LEAVE_ACTIVE, grp_mc_warp);
+		grp_mc_warp->begin();
+		place("neon_warp_mode", TOGGLE_LEAVE_ACTIVE);
+		place2("neon_warp_m_grid", "neon_warp_c_grid", "Warp grids (Motion XxYxZ, CTF XxY):", TOGGLE_LEAVE_ACTIVE);
+		place2("neon_warp_c_defocus_min", "neon_warp_c_defocus_max", "Warp defocus min, max (um):", TOGGLE_LEAVE_ACTIVE);
+		place("do_neon_warp_mask_ctf", TOGGLE_LEAVE_ACTIVE);
+		place("do_neon_warp_halves", TOGGLE_LEAVE_ACTIVE);
+		place("neon_warp_picker", TOGGLE_LEAVE_ACTIVE);
+		place("neon_warp_pick_presets", TOGGLE_LEAVE_ACTIVE);
+		place2("neon_warp_extract_box", "neon_warp_diameter", "Single-pass box (px), diam (A):", TOGGLE_LEAVE_ACTIVE);
+		place("neon_warp_gpu_ids", TOGGLE_LEAVE_ACTIVE);
+		grp_mc_warp->end();
+		guientries["do_neon_warp"].cb_menu_i();
+	}
+
 	tab3->end();
 }
 
 void JobWindow::initialiseCtffindWindow()
 {
-	setupTabs(3);
+	setupTabs(is_tomo ? 3 : 4);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -789,6 +809,40 @@ void JobWindow::initialiseCtffindWindow()
 
 	tab3->end();
 
+	if (!is_tomo)
+	{
+		tab4->begin();
+		tab4->label("Neon");
+		resetHeight();
+
+		place("do_neon_warp_reuse", TOGGLE_LEAVE_ACTIVE);
+
+		current_y += STEPY / 2;
+		Fl_Group *grp_wctf = makeSubGroup();
+		grp_wctf->end();
+		place("do_neon_warp_ctf", TOGGLE_LEAVE_ACTIVE, grp_wctf);
+		grp_wctf->begin();
+		place("neon_warp_c_grid", TOGGLE_LEAVE_ACTIVE);
+		grp_wctf->end();
+		guientries["do_neon_warp_ctf"].cb_menu_i();
+
+		current_y += STEPY / 2;
+		Fl_Group *grp_wmask = makeSubGroup();
+		grp_wmask->end();
+		place("do_neon_warp_mask_ctf", TOGGLE_LEAVE_ACTIVE, grp_wmask);
+		grp_wmask->begin();
+		place("fn_neon_warp_masks", TOGGLE_LEAVE_ACTIVE);
+		place("neon_warp_feather_angst", TOGGLE_LEAVE_ACTIVE);
+		place("neon_warp_mask_fill", TOGGLE_LEAVE_ACTIVE);
+		grp_wmask->end();
+		guientries["do_neon_warp_mask_ctf"].cb_menu_i();
+
+		current_y += STEPY / 2;
+		place("neon_warp_gpu_ids", TOGGLE_LEAVE_ACTIVE);
+
+		tab4->end();
+	}
+
 }
 
 void JobWindow::initialiseManualpickWindow()
@@ -861,7 +915,7 @@ void JobWindow::initialiseManualpickWindow()
 
 void JobWindow::initialiseAutopickWindow()
 {
-	setupTabs(7);
+	setupTabs(8);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -1090,6 +1144,37 @@ void JobWindow::initialiseAutopickWindow()
 
 
 	tab7->end();
+
+	tab8->begin();
+	tab8->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_ap_bn = makeSubGroup();
+	grp_ap_bn->end();
+	place("do_neon_warp_boxnet", TOGGLE_LEAVE_ACTIVE, grp_ap_bn);
+	grp_ap_bn->begin();
+	place("neon_warp_picker", TOGGLE_LEAVE_ACTIVE);
+	place("fn_neon_warp_boxnet_model", TOGGLE_LEAVE_ACTIVE);
+	place("fn_neon_warp_boxnet2_model", TOGGLE_LEAVE_ACTIVE);
+	place3("neon_warp_diameter", "neon_warp_threshold", "neon_warp_mask_dist", "Diam (A), Thr, Mask dist (A):", TOGGLE_LEAVE_ACTIVE);
+	place("neon_warp_pick_presets", TOGGLE_LEAVE_ACTIVE);
+	grp_ap_bn->end();
+	guientries["do_neon_warp_boxnet"].cb_menu_i();
+
+	current_y += STEPY / 2;
+	Fl_Group *grp_ap_mf = makeSubGroup();
+	grp_ap_mf->end();
+	place("do_neon_warp_mask_filter", TOGGLE_LEAVE_ACTIVE, grp_ap_mf);
+	grp_ap_mf->begin();
+	place("fn_neon_warp_masks", TOGGLE_LEAVE_ACTIVE);
+	place2("neon_warp_filter_diam", "neon_warp_filter_dist", "Filter diam (A), Mask dist (A):", TOGGLE_LEAVE_ACTIVE);
+	grp_ap_mf->end();
+	guientries["do_neon_warp_mask_filter"].cb_menu_i();
+
+	current_y += STEPY / 2;
+	place("neon_warp_gpu_ids", TOGGLE_LEAVE_ACTIVE);
+
+	tab8->end();
 }
 
 void JobWindow::initialiseExtractWindow()
@@ -1220,12 +1305,26 @@ Pixels values higher than this many times the image stddev will be replaced with
 	grp_ext_gpu->end();
 	guientries["use_gpu"].cb_menu_i();
 
+	current_y += STEPY / 2;
+	Fl_Group *grp_ext_warp = makeSubGroup();
+	grp_ext_warp->end();
+	place("do_neon_warp_extract", TOGGLE_LEAVE_ACTIVE, grp_ext_warp);
+	grp_ext_warp->begin();
+	place("neon_warp_extract_source", TOGGLE_LEAVE_ACTIVE);
+	place("fn_neon_warp_meta", TOGGLE_LEAVE_ACTIVE);
+	place("do_neon_warp_flip_phases", TOGGLE_LEAVE_ACTIVE);
+	place2("neon_warp_skip_first", "neon_warp_skip_last", "Skip first, last frames:", TOGGLE_LEAVE_ACTIVE);
+	place("neon_warp_diameter", TOGGLE_LEAVE_ACTIVE);
+	place("neon_warp_gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	grp_ext_warp->end();
+	guientries["do_neon_warp_extract"].cb_menu_i();
+
 	tab4->end();
 }
 
 void JobWindow::initialiseSelectWindow()
 {
-	setupTabs(5);
+	setupTabs(6);
 
 	tab1->begin();
 	tab1->label("I/O");
@@ -1337,6 +1436,22 @@ void JobWindow::initialiseSelectWindow()
 	group3->end();
 	guientries["do_filaments"].cb_menu_i();
 	tab5->end();
+
+	tab6->begin();
+	tab6->label("Neon");
+	resetHeight();
+
+	Fl_Group *grp_sel_warp = makeSubGroup();
+	grp_sel_warp->end();
+	place("do_neon_warp_mask_filter", TOGGLE_LEAVE_ACTIVE, grp_sel_warp);
+	grp_sel_warp->begin();
+	place("fn_neon_warp_masks", TOGGLE_LEAVE_ACTIVE);
+	place2("neon_warp_diameter", "neon_warp_mask_dist", "Diam (A), Mask dist (A):", TOGGLE_LEAVE_ACTIVE);
+	place2("neon_warp_max_mask_pct", "neon_warp_max_ctf_res", "Max mask (%), Max CTF res (A):", TOGGLE_LEAVE_ACTIVE);
+	grp_sel_warp->end();
+	guientries["do_neon_warp_mask_filter"].cb_menu_i();
+
+	tab6->end();
 
 
 	// Always deactivate the queue option
