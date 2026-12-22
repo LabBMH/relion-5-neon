@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate all 12 unified, publication-grade benchmark figures for RELION-5 Neon.
+Generate all 13 unified, publication-grade benchmark figures for RELION-5 Neon.
 Reads canonical 100% public measurements from benchmark_data.json in the same directory.
 
 Design rules:
@@ -126,11 +126,11 @@ def make_fig1(data):
     ax1.set_yticks(y)
     ax1.set_yticklabels(labels, fontsize=8.5)
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 21.8)
+    ax1.set_xlim(0, 23.5)
     ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 (linear scale, higher is faster)")
-    ax1.set_title("End-to-End Public SPA Jobs in Workflow Order (2x RTX 4090 + 24C CPU)")
+    ax1.set_title("A. End-to-End Public SPA Jobs in Workflow Order (2x RTX 4090 + 24C CPU)")
     ax1.grid(axis="x", alpha=0.7)
-    ax1.legend(loc="upper right", fontsize=8.4)
+    ax1.legend(loc="center right", bbox_to_anchor=(0.99, 0.76), fontsize=8.4)
 
     utils = data["fig1_headline"]["gpu_utilities"]
     ulabs = [u["label"] for u in utils]
@@ -141,15 +141,15 @@ def make_fig1(data):
     ax_u.barh(yu, usp, 0.60, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85)
     ax_u.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.1)
     for yi, (sp, tstr) in enumerate(zip(usp, utxt)):
-        ax_u.text(sp + 1.0, yi, f"{sp:.1f}x  ({tstr})", va="center", ha="left",
+        ax_u.text(sp + 1.5, yi, f"{sp:.1f}x  ({tstr})", va="center", ha="left",
                   fontsize=8.0, fontweight="bold", color=C_NEON_D)
 
     ax_u.set_yticks(yu)
     ax_u.set_yticklabels(ulabs, fontsize=8.2)
     ax_u.invert_yaxis()
-    ax_u.set_xlim(0, 102)
+    ax_u.set_xlim(0, 168)
     ax_u.set_xlabel("Speedup vs Stock CPU Utility (linear scale)")
-    ax_u.set_title("Opt-In GPU SPA Utilities (Public 80S 360^3)")
+    ax_u.set_title("B. Opt-In GPU SPA Utilities (Public 80S 360^3)")
     ax_u.grid(axis="x", alpha=0.7)
 
     vram = data["fig1_headline"]["vram"]
@@ -178,7 +178,7 @@ def make_fig1(data):
 
     ax2.set_ylim(0, 30.5)
     ax2.set_ylabel("Peak GPU VRAM (GiB, linear)")
-    ax2.set_title("Dynamic Peak VRAM Across All 6 GPU Tiers (360^3, 0 OOMs)")
+    ax2.set_title("C. Dynamic Peak VRAM Across All 6 GPU Tiers (360^3, 0 OOMs)")
     ax2.set_xticks(xv)
     ax2.set_xticklabels(vlabels, fontsize=7.8)
     ax2.grid(axis="y", alpha=0.7)
@@ -285,9 +285,9 @@ def make_fig3(data):
     b_gp = ax1.bar(x1 + w1, pgpu, w1, color=C_ALT, edgecolor=C_ALT_D, linewidth=0.8, label="Neon GPU (--gpu / 2-GPU MPI)")
 
     annotate_vbars(ax1, b_st, "{:.0f}s", fontsize=7.0, color=C_MUTED)
-    annotate_vbars(ax1, b_cp, "{:.1f}s", fontsize=6.6, color=C_NEON_D, dx=-2, dy=3,
+    annotate_vbars(ax1, b_cp, "{:.1f}s", fontsize=6.5, color=C_NEON_D, dx=-4, dy=3,
                    extra=[f"{s/c:.1f}x" for s, c in zip(pst, pcpu)])
-    annotate_vbars(ax1, b_gp, "{:.1f}s", fontsize=6.6, color=C_ALT_D, dx=4, dy=3,
+    annotate_vbars(ax1, b_gp, "{:.1f}s", fontsize=6.5, color=C_ALT_D, dx=5, dy=3,
                    extra=[f"{s/g:.1f}x" for s, g in zip(pst, pgpu)])
 
     ax1.set_ylim(0, 620)
@@ -463,7 +463,7 @@ def make_fig5(data):
     ax1.set_yticklabels(bg_stages, fontsize=8.6)
     ax1.invert_yaxis()
     ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 [Log10 Scale]")
-    ax1.set_title("EMPIAR-10204 Beta-Galactosidase (256^3) [Log10 Scale]")
+    ax1.set_title("A. EMPIAR-10204 Beta-Galactosidase (256^3) [Log10 Scale]")
     ax1.grid(axis="x", which="both", alpha=0.6)
     ax1.legend(loc="lower right", fontsize=8.0)
 
@@ -481,7 +481,7 @@ def make_fig5(data):
                  fontsize=7.9, fontweight="bold", color=C_NEON_D)
 
     ax2.set_xscale("log")
-    ax2.set_xlim(1, 420)
+    ax2.set_xlim(1, 750)
     ax2.set_xticks([1, 2, 5, 10, 20, 50, 100, 200])
     ax2.get_xaxis().set_major_formatter(mticker.ScalarFormatter())
     ax2.set_xticklabels(["1x", "2x", "5x", "10x", "20x", "50x", "100x", "200x"])
@@ -489,7 +489,7 @@ def make_fig5(data):
     ax2.set_yticklabels(r_stages, fontsize=8.5)
     ax2.invert_yaxis()
     ax2.set_xlabel("Speedup vs Stock RELION 5.1.1 [Log10 Scale]")
-    ax2.set_title("EMPIAR-10028 80S (360-512^3) & EMPIAR-10180 [Log10 Scale]")
+    ax2.set_title("B. EMPIAR-10028 80S (360-512^3) & EMPIAR-10180 [Log10 Scale]")
     ax2.grid(axis="x", which="both", alpha=0.6)
     ax2.legend(loc="lower right", fontsize=8.2)
 
@@ -531,7 +531,7 @@ def make_fig6(data):
     ax1.legend(loc="upper left", fontsize=8.0)
     ver = data["metadata"].get("version", "v5.0.3")
     ax1.text(0.98, 0.96,
-             f"* {ver} adaptive GPU scorer cap eliminates -j 12..24 slowdown:\n"
+             "* v5.0.3+ adaptive GPU scorer cap eliminates -j 12..24 slowdown:\n"
              "  4090: 32.3s (-j 8) vs 33.6s (-j 12) vs 33.7s (-j 24)\n"
              "  1->2 GPU: 1.60-1.79x | -np 3 -j 8 --pool 64..128 optimal",
              transform=ax1.transAxes, ha="right", va="top", fontsize=7.6,
@@ -562,7 +562,7 @@ def make_fig6(data):
              f"_rlnRandomSubset mismatches: 0 / 105,247\n"
              f">6 A Null: Stock {nc['stock_res_A']:.2f} A | PPS {nc['pps_res_A']:.2f} A |\n"
              f"  DynMask {nc['dynmask_res_A']:.2f} A (no overfit in test)\n"
-             f"Half-2 Canary: 0.0000 | Edge: 100/100 + v5.0.4 =2\n"
+             f"Half-2 Canary: 0.0000 | Edge: 100/100 + v5.0.4-v5.0.7 =2\n"
              f"Stock 5.1.1 default job.star: {js_str} (0 warnings)",
              transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.0,
              bbox=dict(boxstyle="round,pad=0.30", facecolor="#E6F7F2", edgecolor=C_NEON))
@@ -1223,6 +1223,152 @@ def make_fig12(data):
     return out
 
 
+# ==============================================================================
+# FIGURE 13: RELION-5 Neon v5.0.7 Multi-Workstation Gains, CPU SIMD & Parity
+# ==============================================================================
+def make_fig13(data):
+    d13 = data["fig13_v507_perf_parity"]
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(18.8, 11.4))
+
+    # Panel A: STA Pipeline Gains over v5.0.5/v5.0.6 (EMPIAR-10164)
+    sta = d13["sta_gains"]
+    ya = np.arange(len(sta))
+    spa = [r["prev_s"] / r["v507_s"] for r in sta]
+    ax1.barh(ya, spa, 0.64, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85,
+             label="v5.0.7 speedup vs previous Neon")
+    ax1.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2,
+                label="Previous Neon baseline (1.0x)")
+    for yi, (sp, r) in enumerate(zip(spa, sta)):
+        vs_st = r["stock_s"] / r["v507_s"]
+        st_note = f" | {vs_st:.1f}x vs Stock" if vs_st > sp * 1.05 else ""
+        ax1.text(sp + 0.10, yi,
+                 f"{sp:.2f}x  ({r['prev_s']:.1f}s -> {r['v507_s']:.1f}s{st_note})",
+                 va="center", ha="left", fontsize=7.6, fontweight="bold", color=C_NEON_D)
+    ax1.set_yticks(ya)
+    ax1.set_yticklabels([r["label"] for r in sta], fontsize=8.1)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 8.9)
+    ax1.set_xlabel("Speedup vs Previous Neon Release (linear scale, higher is faster)")
+    ax1.set_title("A. Cryo-ET / STA Gains in v5.0.7 (EMPIAR-10164, Waves 1-2 & 5)")
+    ax1.grid(axis="x", alpha=0.7)
+    ax1.legend(loc="lower right", fontsize=8.0)
+
+    # Panel B: SPA Multi-Workstation Gains over v5.0.4/v5.0.6 (5 Workstations)
+    spab = d13["spa_multiws_gains"]
+    yb = np.arange(len(spab))
+    spb = [r["prev_s"] / r["v507_s"] for r in spab]
+    cols_b = [TIER_COL[r["tier"]][0] for r in spab]
+    edgs_b = [TIER_COL[r["tier"]][1] for r in spab]
+    ax2.barh(yb, spb, 0.66, color=cols_b, edgecolor=edgs_b, linewidth=0.85)
+    ax2.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2)
+    for yi, (sp, r, ec) in enumerate(zip(spb, spab, edgs_b)):
+        ax2.text(sp + 0.08, yi,
+                 f"{sp:.2f}x  ({r['prev_s']:.1f}s -> {r['v507_s']:.1f}s)",
+                 va="center", ha="left", fontsize=7.5, fontweight="bold", color=ec)
+    ax2.set_yticks(yb)
+    ax2.set_yticklabels([r["label"].replace("\n", " ") for r in spab], fontsize=8.0)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 6.25)
+    ax2.set_xlabel("Speedup vs Previous Neon Release (linear scale, higher is faster)")
+    ax2.set_title("B. SPA Multi-Workstation Gains: 1083^3 Z-Slab, Multi-Body & Utilities")
+    ax2.grid(axis="x", alpha=0.7)
+    tier_handles = [
+        mpatches.Patch(facecolor=C_NEON, edgecolor=C_NEON_D, label="2x RTX 4090 (24G)"),
+        mpatches.Patch(facecolor=C_BLKW, edgecolor=C_BLKW_D, label="2x PRO 4000 BlkW (24G)"),
+        mpatches.Patch(facecolor=C_ADA4K, edgecolor=C_ADA4K_D, label="2x RTX 4000 Ada (20G)"),
+        mpatches.Patch(facecolor=C_3080, edgecolor=C_3080_D, label="RTX 3080 Ti (12G)"),
+        mpatches.Patch(facecolor=C_Q5000, edgecolor=C_Q5000_D, label="Quadro RTX 5000 (16G)"),
+        mpatches.Patch(facecolor=C_2080, edgecolor=C_2080_D, label="RTX 2080 Ti (11G)"),
+    ]
+    ax2.legend(handles=tier_handles, loc="lower right", fontsize=7.2, ncol=2)
+
+    # Panel C: CPU-Only 3D Classification --skip_align (3-Tier AVX-512 / AVX2 Dispatch)
+    csa = d13["cpu_skip_align"]
+    xc = np.arange(len(csa))
+    wc = 0.26
+    sp_st = [1.0] * len(csa)
+    sp_a2 = [r["stock_s"] / r["avx2_s"] for r in csa]
+    sp_512 = [r["stock_s"] / r["avx512_s"] if r["avx512_s"] is not None else 0.0 for r in csa]
+
+    ax3.bar(xc - wc, sp_st, wc, color=C_STOCK, edgecolor="#424A53", linewidth=0.75,
+            label="Stock RELION 5.1.1 CPU (1.00x)")
+    ba2 = ax3.bar(xc, sp_a2, wc, color=C_BLKW, edgecolor=C_BLKW_D, linewidth=0.85,
+                  label="Neon v5.0.7 CPU (AVX2+FMA)")
+    b512 = ax3.bar(xc + wc, sp_512, wc, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85,
+                   label="Neon v5.0.7 CPU (AVX-512)")
+
+    for b, sp, r in zip(ba2, sp_a2, csa):
+        ax3.annotate(f"{sp:.2f}x\n{r['avx2_s']:.1f}s",
+                     xy=(b.get_x() + b.get_width() / 2.0, sp),
+                     xytext=(-2, 3), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=6.9, color=C_BLKW_D, fontweight="bold")
+    for i, (b, sp, r) in enumerate(zip(b512, sp_512, csa)):
+        if r["avx512_s"] is not None:
+            ax3.annotate(f"{sp:.2f}x\n{r['avx512_s']:.1f}s",
+                         xy=(b.get_x() + b.get_width() / 2.0, sp),
+                         xytext=(3, 3), textcoords="offset points",
+                         ha="center", va="bottom", fontsize=6.9, color=C_NEON_D, fontweight="bold")
+        else:
+            ax3.text(b.get_x() + b.get_width() / 2.0, 0.12, "N/A\n(AVX2\nonly)",
+                     ha="center", va="bottom", fontsize=6.6, color=C_MUTED, fontweight="bold")
+
+    ax3.axhline(1.0, color=C_STOCK, linestyle="--", linewidth=1.0)
+    ax3.set_ylim(0, 2.85)
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in csa], fontsize=8.0)
+    ax3.set_ylabel("Speedup vs Stock RELION 5.1.1 CPU (linear scale)")
+    ax3.set_title("C. CPU-Only 3D Classification --skip_align (SPA + STA, AVX-512 / AVX2)")
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper right", fontsize=7.8)
+    ax3.text(0.98, 0.72,
+             "All 5 workloads: min voxel CC = 1.000000000000\n"
+             "80S 360^3 E-step: 2.7x faster (total 1.41x)\n"
+             "Runtime dispatch: AVX-512 -> AVX2+FMA -> Scalar\n"
+             "Verified on AVX2-only i7-7700K (0 illegal instrs)",
+             transform=ax3.transAxes, ha="right", va="top", fontsize=7.3,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#E6F7F2", edgecolor=C_NEON))
+
+    # Panel D: Untouched Stock RELION 5.1.1 PostProcess Parity & Zero-Regression Audit
+    sp_par = d13["stock_parity"]
+    xd = np.arange(len(sp_par))
+    wd = 0.34
+    ax4.bar(xd - wd / 2, [r["stock_A"] for r in sp_par], wd,
+            color=C_STOCK, edgecolor="#424A53", linewidth=0.75,
+            label="Untouched Stock RELION 5.1.1")
+    bd = ax4.bar(xd + wd / 2, [r["v507_A"] for r in sp_par], wd,
+                 color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85,
+                 label="RELION-5 Neon v5.0.7 (all 5 waves ON)")
+    for b, r in zip(bd, sp_par):
+        ax4.annotate(f"{r['v507_A']:.3f} A\nCC={r['cc']}",
+                     xy=(b.get_x() + b.get_width() / 2.0, r["v507_A"]),
+                     xytext=(0, 3), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=7.1, color=C_NEON_D, fontweight="bold")
+    ax4.set_ylim(0, 6.2)
+    ax4.set_xticks(xd)
+    ax4.set_xticklabels([r["label"] for r in sp_par], fontsize=7.9)
+    ax4.set_ylabel("Untouched Stock 5.1.1 PostProcess Resolution (A)")
+    ax4.set_title("D. Stock RELION 5.1.1 Resolution Parity & Quality Audit (Zero Regressions)")
+    ax4.grid(axis="y", alpha=0.7)
+    ax4.legend(loc="upper right", fontsize=7.8)
+    ax4.text(0.02, 0.96,
+             "Gold-Standard & Sanitizer Verification:\n"
+             "  80S 105k subset swaps: 0 / 105,247 | Half-2 canary: 0 / 180\n"
+             "  Beta-Gal CtfRefine: 0.000000 A | Refine3D: 3.06215 A\n"
+             "  36/36 Catch2 (17.93M asserts) across 4 GPU archs + AVX2\n"
+             "  Host ASan/UBSan + CUDA compute-sanitizer: 0 Neon errors\n"
+             "  PCIe ACS P2P integrity probe verified on live ACS host",
+             transform=ax4.transAxes, ha="left", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF8E6", edgecolor=C_ALT))
+
+    fig.suptitle("RELION-5 Neon v5.0.7 Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig13_v507_perf_and_parity.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
 def main():
     data = load_data()
     outs = [
@@ -1243,6 +1389,8 @@ def main():
         outs.append(make_fig11(data))
     if "fig12_v505_memory_parity" in data:
         outs.append(make_fig12(data))
+    if "fig13_v507_perf_parity" in data:
+        outs.append(make_fig13(data))
     for p in outs:
         print(f"Generated {p.name} ({p.stat().st_size:,} B)")
 

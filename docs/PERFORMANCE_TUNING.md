@@ -35,9 +35,17 @@ RELION-5 Neon automatically adapts to GPU architecture, L2 cache size, free VRAM
 
 ## 4. Bayesian Polishing: CPU vs `--gpu` Guidance
 
-- **2-GPU MPI GPU Polishing (`v5.0.3` async pipelining)**: With `RELION_POLISH_GPU_ASYNC=1` (default ON), exact-FP64 **2-GPU MPI (`mpirun -np 2 ... --gpu 0:1`)** now beats matched-core CPU polishing on **4 of 5 workstations**: `12C Blackwell` (`17.7 s` vs `23.8 s` CPU), `12C Ada` (`20.8 s` vs `24.7 s` CPU), `14C Skylake-X` (`27.2 s` vs `34.3 s` CPU / `28.8 s` HT), and `4C Kaby Lake` (`52.8 s` vs `74.5 s` CPU), and ties `24C Zen 4` (`15.5 s` 2-GPU FP64 vs `15.4 s` 24C CPU; opt-in `RELION_POLISH_GPU_FP32=1` reaches `14.65 s` with `pearson_r = 1.0`).
+- **2-GPU MPI GPU Polishing (`v5.0.3+` async pipelining)**: With `RELION_POLISH_GPU_ASYNC=1` (default ON), exact-FP64 **2-GPU MPI (`mpirun -np 2 ... --gpu 0:1`)** beats matched-core CPU polishing across all **5 workstations** in `v5.0.7`: `24C Zen 4` (`13.7 s` vs `15.4 s` CPU), `12C Blackwell` (`14.0 s` vs `23.8 s` CPU), `12C Ada` (`16.5 s` vs `24.7 s` CPU), `14C Skylake-X` (`23.7 s` vs `34.3 s` CPU), and `4C Kaby Lake` (`46.1 s` vs `74.5 s` CPU).
 - **Default CPU engine (`RELION_POLISH_CPU_ENGINE=1`)** remains fastest on single-GPU workstations with >= 12 CPU cores (`15.4 s` on 24C Zen 4, `18.4-18.7 s` with HT on 12C Zen 4, `28.8 s` with HT on 14C Skylake-X, `0.999994` mean CC vs Stock) because compressed TIFF movie decoding is split across all host cores.
 - **Use `--sbs`** on 64 GiB RAM hosts when running CPU polishing to cap host RSS to `~4.6 GiB` while retaining strong speedups (`6.2x-11x`).
+
+---
+
+## 4A. CPU-Only `Class3D --skip_align` (SPA & STA, `v5.0.7`)
+
+- When running **CPU-only** `Class3D --skip_align` (omitting `--gpu`, e.g., on high-core CPU nodes or very large multi-class runs), `v5.0.7` automatically dispatches across **3 runtime SIMD tiers** (**AVX-512** -> graceful **AVX2+FMA** -> portable scalar/OpenMP) with `min voxel CC = 1.000000000000` vs Stock RELION 5.1.1.
+- A single compiled binary runs safely on both AVX-512 CPUs (Zen 4, Skylake-X, Sapphire Rapids) and AVX2-only CPUs (e.g., i7-7700K) with zero illegal-instruction traps; override with `RELION_CPU_SIMD=avx512|avx2|scalar` for testing.
+- For large `K` (`K >= 6`), `RELION_CPU_3D_CLASS_PAR=1` automatically parallelizes per-class 3D M-step/setup within available host RAM while keeping small `K <= 4` on full multi-threaded `fftw3_omp`.
 
 ---
 

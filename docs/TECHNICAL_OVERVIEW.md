@@ -187,4 +187,34 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_TOMO_RECON_PART_PLANE` | `1` | STA Reconstruct | `0` = gather kernel, `1` = auto plane-slab (`box >= 128`), `2` = always plane-slab (use `RELION_TOMO_RECON_PART_GPU=2` for live self-check). |
 | `RELION_TOMO_CTF_GPU` | `1` (with `--gpu`) | STA CtfRefine | FP64 `OwnHalf` CUDA tomogram defocus/scale/aberration refinement (`0`/`1`/`2`). |
 | `RELION_TOMO_ALIGN_GPU` | `1` (with `--gpu`) | STA Polish | FP64 CUDA Phase A CCs + Phase B cuBLAS/L-BFGS tilt/motion alignment (`0`/`1`/`2`). |
+| `RELION_TOMO_CTF2_GPU` | `1` | STA Mode A | FP64 GPU `tomo_sum_ctf2` when `rlnCtfPremultiplied=1` (`0`/`1`/`2`). |
+| `RELION_TOMO_EXTRACT_OPT` | `1` | STA Reconstruct | Coalesced 2D-LUT extraction, single-half Z-slab, Rank-0 cuFFT plan reuse (`0`/`1`/`2`). |
+| `RELION_TOMO_ASYNC_BACKUP` | `1` | STA Reconstruct | Asynchronous per-tomogram backup writes (`0`/`1`/`2`). |
+| `RELION_TOMO_CTF_CACHE` | `1` | STA CtfRefine | Per-tomogram VRAM Fourier slice cache + reduced-reg kernels (`0`/`1`/`2`). |
+| `RELION_TOMO_MPI_BALANCE` | `1` | STA MPI | LPT sorting + intra-node SHM dynamic MPI work-stealing across all 5 Jaz STA binaries (`0`/`1`/`2`). |
+| `RELION_TOMO_ALIGN_OPT` | `1` | STA Polish | Zero-spill template-specialized Phase B kernel + deterministic OpenMP reduction (`0`/`1`/`2`). |
+| `RELION_TOMO_ASYNC_IO` | `1` | STA Tomo | GPU 2D tilt resampling, persistent cuFFT sessions & overlapped disk I/O (`0`/`1`/`2`). |
+| `RELION_TOMO_SUBTOMO_OPT` | `1` | STA Extract | Persistent MPI GPU runner/writer, separable 1D FP64 phase-shift/mask LUTs, dynamic CPU extraction (`0`/`1`/`2`). |
+| `RELION_LOCRES_GPU_FAST` | `1` | LocalRes | Fused local-box `scatterPad`, pruned Y-IFFT & `M=16` multi-grid batching (`0`/`1`/`2`). |
+| `RELION_CTF_GPU_OPT` | `1` | CtfRefine | 56-reg folded FP64 kernel + zero-atomic Stage B accumulation (`0`/`1`/`2`). |
+| `RELION_CTF_GPU_1D_SOLVER` | `0` (opt-in) | CtfRefine | Opt-in GPU 1D defocus solver (`0`=default off, `1`/`2`). |
+| `RELION_MC_GPU_PIPE` | `1` | MotionCorr | Dual-stream pinned staging + depth-1 async movie decode/write overlap (`0`/`1`/`2`). |
+| `RELION_RECON_BP_SLAB` | `1` | Reconstruct | Z-slab 2D->3D FP64 GPU backprojection + `PinnedBouncePool` + GPU symmetry (`0`/`1`/`2`). |
+| `RELION_PREPROCESS_OPT` | `1` | SPA Extract | Compact 1-D2H dust transfer, dual-stream staging, bucketed cuFFT, CPU reader pool (`0`/`1`/`2`). |
+| `RELION_PREPROCESS_MPI_BALANCE` | `1` | SPA Extract MPI | Intra-node MPI SHM work-stealing for `relion_preprocess_mpi` (`0`/`1`/`2`). |
+| `RELION_SUBTRACT_OPT` | `1` | Subtract | 3-stream GPU pipeline, double-buffered I/O, tiled projector, CPU 2D/3D STA pipeline (`0`/`1`/`2`). |
+| `RELION_SUBTRACT_MPI_BALANCE` | `1` | Subtract MPI | Stack-aligned MPI load balancing for `relion_particle_subtract_mpi` (`0`/`1`/`2`). |
+| `RELION_SKIP_ALIGN_DBUF` | `1` | GPU SkipAlign | Double-buffered GPU `--skip_align` particle chunks (`0`/`1`/`2`). |
+| `RELION_BPREF_PIPE_D2H` | `1` | 3D M-Step | Pipelined pinned async `getDeviceMdlData()` D2H transfers (`0`/`1`/`2`). |
+| `RELION_D10_CHAIN` | `1` | 3D E-Step | Shared-memory `D10`/`D8` chaining (gated to `N >= 32768`, `0`/`1`/`2`). |
+| `RELION_E1_MAX_P_SCALE` | `1` | 3D E-Step | Adaptive `e2::e1MaxStandaloneP()` scaling (`0`/`1`/`2`). |
+| `RELION_A2_2D_P2P` | `1` | Class2D VDAM | ACS-probed 256-byte P2P/pinned broadcast of projected 2D references (`0`/`1`/`2`). |
+| `RELION_A2_2D_DESC_BATCH` | `1` | Class2D VDAM | Batched 2D descriptor staging (`0`/`1`/`2`). |
+| `RELION_INIT_PAR` | `1` | Class2D VDAM | Deterministic parallel startup noise estimation (`0`/`1`/`2`). |
+| `RELION_MULTIBODY_MSTEP_PIPE` | `1` | Multi-Body | 2-slot ping-pong CPU-GPU-MPI Multi-Body M-step & projector setup pipelining (`0`/`1`/`2`). |
+| `RELION_CPU_SKIP_ALIGN_FUSED` | `1` | CPU SkipAlign | 3-tier SIMD (AVX-512/AVX2/scalar) fused multi-class `project+diff2` / `rotate3D+diff2` (`0`/`1`/`2`). |
+| `RELION_CPU_SKIP_ALIGN_BP` | `1` | CPU SkipAlign | Thread-local core (`R_core=12`) + 64-slab striped lock-free CPU backprojection (`0`/`1`/`2`). |
+| `RELION_CPU_SKIP_ALIGN_PREP` | `1` | CPU SkipAlign | Bit-exact STA Mode A `Mnoise` reuse, dose-CTF LUT, soft-mask LUT & paired shift (`0`/`1`/`2`). |
+| `RELION_CPU_3D_CLASS_PAR` | `1` | CPU 3D M-Step | RAM-aware multi-class 3D M-step/setup parallelism (`cand_par >= 6 \|\| cand_par == nr_threads`, `0`/`1`/`2`). |
+| `RELION_CPU_SIMD` | `auto` | CPU SkipAlign | Force CPU SIMD tier (`auto` = runtime AVX-512 -> AVX2+FMA -> scalar; or `avx512`, `avx2`, `scalar`). |
 | `RELION_STOCK_PARITY` | `0` | Debug | Set `1` to disable Neon fast paths for stock-parity debugging. |
