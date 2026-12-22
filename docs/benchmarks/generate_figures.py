@@ -1369,6 +1369,404 @@ def make_fig13(data):
     return out
 
 
+# ==============================================================================
+# FIGURE 15: RELION-5 Neon v5.0.9 Complete Helical Pipeline (GPU + CPU) & Parity
+# ==============================================================================
+def make_fig15(data):
+    d15 = data["fig15_v509_helical"]
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(18.8, 11.4))
+
+    # Panel A: End-to-End Public Helical Pipeline Speedups (Workstation A)
+    wls = d15["pipeline_ws_a"]
+    ya = np.arange(len(wls))
+    spa = [r["stock_s"] / r["neon_s"] for r in wls]
+    cols_a = [C_BLKW if "(CPU)" in r["label"] or ", CPU)" in r["label"] else C_NEON for r in wls]
+    edgs_a = [C_BLKW_D if "(CPU)" in r["label"] or ", CPU)" in r["label"] else C_NEON_D for r in wls]
+    ax1.barh(ya, spa, 0.66, color=cols_a, edgecolor=edgs_a, linewidth=0.85)
+    ax1.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2)
+    for yi, (sp, r, ec) in enumerate(zip(spa, wls, edgs_a)):
+        ax1.text(sp + 0.25, yi, f"{sp:.2f}x  ({r['time_txt']})",
+                 va="center", ha="left", fontsize=7.5, fontweight="bold", color=ec)
+    ax1.set_yticks(ya)
+    ax1.set_yticklabels([r["label"] for r in wls], fontsize=8.0)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 24.8)
+    ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 (linear scale, higher is faster)")
+    ax1.set_title("A. Public Helical Pipeline Speedups (TMV, Tau AD, VipA/VipB on WS A)")
+    ax1.grid(axis="x", alpha=0.7)
+    ax1.legend(handles=[
+        mpatches.Patch(facecolor=C_NEON, edgecolor=C_NEON_D, label="Neon v5.0.9 GPU"),
+        mpatches.Patch(facecolor=C_BLKW, edgecolor=C_BLKW_D, label="Neon v5.0.9 CPU-Only"),
+        plt.Line2D([0], [0], color=C_STOCK, linestyle="--", linewidth=1.2, label="Stock 5.1.1 (1.0x)"),
+    ], loc="lower right", fontsize=7.8)
+
+    # Panel B: Cross-Architecture Helical Speedups Across 4 GPU Tiers
+    ca = d15["cross_arch_tmv"]
+    xb = np.arange(len(ca))
+    tiers_b = [
+        ("4090", "2x RTX 4090 (Ada 24G)"),
+        ("blackwell", "2x PRO 4000 BlkW (24G)"),
+        ("ada4k", "2x RTX 4000 Ada (20G, sv_SE)"),
+        ("3080ti", "3080 Ti + 2080 Ti (12G+11G)"),
+    ]
+    wb = 0.19
+    offs = np.linspace(-1.5 * wb, 1.5 * wb, 4)
+    for idx, (tk, tlab) in enumerate(tiers_b):
+        vals = [r[tk] if r[tk] is not None else 0.0 for r in ca]
+        col, edg = TIER_COL[tk]
+        bars = ax2.bar(xb + offs[idx], vals, wb * 0.92, color=col, edgecolor=edg, linewidth=0.8, label=tlab)
+        for b, r in zip(bars, ca):
+            v = r[tk]
+            if v is not None:
+                ax2.annotate(f"{v:.1f}x", xy=(b.get_x() + b.get_width() / 2.0, v),
+                             xytext=(0, 3), textcoords="offset points",
+                             ha="center", va="bottom", fontsize=7.1, color=edg, fontweight="bold")
+    ax2.axhline(1.0, color=C_STOCK, linestyle="--", linewidth=1.1)
+    ax2.set_ylim(0, 14.0)
+    ax2.set_xticks(xb)
+    ax2.set_xticklabels([r["label"] for r in ca], fontsize=8.3)
+    ax2.set_ylabel("Speedup vs Stock RELION 5.1.1 (linear scale)")
+    ax2.set_title("B. Cross-Architecture EMPIAR-10020 TMV Helical Speedups")
+    ax2.grid(axis="y", alpha=0.7)
+    ax2.legend(loc="upper right", fontsize=7.6)
+    ax2.text(0.02, 0.96,
+             "Turing 2-GPU (Q5000 + 2080 Ti, sv_SE):\n"
+             "  TMV Class2D EM: 3.22x vs v5.0.8 (33.0 -> 10.2s)\n"
+             "  TMV Refine3D: 3.53x vs v5.0.8 (395 -> 112s)\n"
+             "  All 4 GPU archs: compute-sanitizer 0 errors",
+             transform=ax2.transAxes, ha="left", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#EEF6FC", edgecolor=C_BLKW))
+
+    # Panel C: Dynamic Peak GPU VRAM Reduction on Helical Workloads
+    vr = d15["vram_gib"]
+    xc = np.arange(len(vr))
+    wc = 0.34
+    bst = ax3.bar(xc - wc / 2, [r["stock_gib"] for r in vr], wc, color=C_STOCK, edgecolor="#424A53",
+                  linewidth=0.8, label="Stock RELION 5.1.1")
+    bne = ax3.bar(xc + wc / 2, [r["neon_gib"] for r in vr], wc, color=C_NEON, edgecolor=C_NEON_D,
+                  linewidth=0.85, label="RELION-5 Neon v5.0.9")
+    annotate_vbars(ax3, bst, "{:.1f}G", fontsize=7.8, color=C_MUTED, dy=3)
+    for b, r in zip(bne, vr):
+        red = r["stock_gib"] / r["neon_gib"]
+        ax3.annotate(f"{r['neon_gib']:.2f}G\n({red:.1f}x less)",
+                     xy=(b.get_x() + b.get_width() / 2.0, r["neon_gib"]),
+                     xytext=(0, 3), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=7.6, color=C_NEON_D, fontweight="bold")
+    ax3.set_ylim(0, 26.8)
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in vr], fontsize=8.5)
+    ax3.set_ylabel("Peak GPU VRAM (GiB, lower is better)")
+    ax3.set_title("C. Helical Peak VRAM Reduction (Fits 11-12 GiB GPUs with 0 OOMs)")
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper right", fontsize=8.0)
+
+    # Panel D: Seeded Fixed-Half-Set TMV Dual-Stock Parity (2x Blackwell)
+    sp = d15["seeded_tmv_parity"]
+    xd = np.arange(len(sp))
+    wd = 0.44
+    cols_d = [C_STOCK, C_BLKW, C_NEON]
+    edgs_d = ["#424A53", C_BLKW_D, C_NEON_D]
+    bars_d = ax4.bar(xd, [r["res_A"] for r in sp], wd, color=cols_d, edgecolor=edgs_d, linewidth=0.9)
+    for b, r, ec in zip(bars_d, sp, edgs_d):
+        spd = sp[0]["wall_s"] / r["wall_s"]
+        lbl = (f"{r['res_A']:.2f} A  (B={r['bfac']:.0f})\n"
+               f"{r['wall_s']:.1f}s ({spd:.2f}x) | CC={r['cc'][:7]}")
+        ax4.annotate(lbl, xy=(b.get_x() + b.get_width() / 2.0, r["res_A"]),
+                     xytext=(0, 4), textcoords="offset points",
+                     ha="center", va="bottom", fontsize=7.3, color=ec, fontweight="bold")
+    ax4.set_ylim(0, 6.8)
+    ax4.set_xticks(xd)
+    ax4.set_xticklabels([r["label"] for r in sp], fontsize=8.5)
+    ax4.set_ylabel("Untouched Stock 5.1.1 PostProcess Resolution (A)")
+    ax4.set_title("D. Seeded Fixed-Half-Set TMV Refine3D Parity (2x PRO 4000 Blackwell)")
+    ax4.grid(axis="y", alpha=0.7)
+    ax4.text(0.02, 0.96,
+             "Dual-Stock Helical Bug Verification:\n"
+             "  5 upstream helical bugs fixed ON by default (COMPAT=0)\n"
+             "  COMPAT=1 matches Stock exactly: 4.65 A (CC=0.999583)\n"
+             "  COMPAT=0 default reaches 4.57 A (CC=0.999530 vs Stock;\n"
+             "    CC=0.999761 vs COMPAT=1) at 6.37x speedup\n"
+             "  All 4 RELION_HELIX_*=2 live self-checks: PASS",
+             transform=ax4.transAxes, ha="left", va="top", fontsize=7.3,
+             bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF8E6", edgecolor=C_ALT))
+
+    fig.suptitle("RELION-5 Neon v5.0.9: Complete Helical Reconstruction Pipeline (GPU + CPU) & Stock 5.1.1 Parity",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig15_v509_helical_pipeline.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
+# ==============================================================================
+# FIGURE 16: Across-the-Board CPU-Only (-DCUDA=OFF), 3-Tier SIMD & 24C Scaling
+# ==============================================================================
+def make_fig16(data):
+    d16 = data["fig16_v509_cpu_only"]
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(18.8, 11.4))
+
+    # Panel A: 24C Zen 4 CPU-Only Speedups (-DCUDA=OFF)
+    wls = d16["ws_a_24c"]
+    ya = np.arange(len(wls))
+    spa = [r["stock_s"] / r["neon_s"] for r in wls]
+    cols_a = [C_BLKW if "STA " in r["label"] else C_NEON for r in wls]
+    edgs_a = [C_BLKW_D if "STA " in r["label"] else C_NEON_D for r in wls]
+    ax1.barh(ya, spa, 0.66, color=cols_a, edgecolor=edgs_a, linewidth=0.85)
+    ax1.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2)
+    for yi, (sp, r, ec) in enumerate(zip(spa, wls, edgs_a)):
+        ax1.text(sp + 0.18, yi, f"{sp:.2f}x  ({r['time_txt']})",
+                 va="center", ha="left", fontsize=7.5, fontweight="bold", color=ec)
+    ax1.set_yticks(ya)
+    ax1.set_yticklabels([r["label"] for r in wls], fontsize=7.9)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 16.5)
+    ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 CPU (linear scale, -DCUDA=OFF)")
+    ax1.set_title("A. Across-the-Board CPU-Only Speedups (24C Zen 4, Local NVMe)")
+    ax1.grid(axis="x", alpha=0.7)
+    ax1.legend(handles=[
+        mpatches.Patch(facecolor=C_NEON, edgecolor=C_NEON_D, label="SPA CPU-Only (-DCUDA=OFF)"),
+        mpatches.Patch(facecolor=C_BLKW, edgecolor=C_BLKW_D, label="Cryo-ET / STA CPU-Only"),
+        plt.Line2D([0], [0], color=C_STOCK, linestyle="--", linewidth=1.2, label="Stock 5.1.1 CPU (1.0x)"),
+    ], loc="lower right", fontsize=7.8)
+
+    # Panel B: Cross-CPU Architecture Speedups (4 CPU Generations)
+    ccpu = d16["cross_cpu"]
+    xb = np.arange(len(ccpu))
+    cpus = [
+        ("zen4_24c", "24C Zen 4 (AVX-512)", C_NEON, C_NEON_D),
+        ("zen4_12c", "12C Zen 4 (AVX-512, sv_SE)", C_BLKW, C_BLKW_D),
+        ("skx_14c", "14C Intel Skylake-X", C_3080, C_3080_D),
+        ("kbl_4c", "4C Intel i7-7700K (AVX2-only)", C_Q5000, C_Q5000_D),
+    ]
+    wb = 0.19
+    offs = np.linspace(-1.5 * wb, 1.5 * wb, 4)
+    for idx, (ck, clab, col, edg) in enumerate(cpus):
+        vals = [r[ck] if r[ck] is not None else 0.0 for r in ccpu]
+        bars = ax2.bar(xb + offs[idx], vals, wb * 0.92, color=col, edgecolor=edg, linewidth=0.8, label=clab)
+        for b, r in zip(bars, ccpu):
+            v = r[ck]
+            if v is not None:
+                ax2.annotate(f"{v:.1f}x", xy=(b.get_x() + b.get_width() / 2.0, v),
+                             xytext=(0, 3), textcoords="offset points",
+                             ha="center", va="bottom", fontsize=6.4, color=edg, fontweight="bold")
+    ax2.axhline(1.0, color=C_STOCK, linestyle="--", linewidth=1.1)
+    ax2.set_ylim(0, 15.2)
+    ax2.set_xticks(xb)
+    ax2.set_xticklabels([r["label"] for r in ccpu], fontsize=8.0)
+    ax2.set_ylabel("Speedup vs Stock RELION 5.1.1 CPU (linear scale)")
+    ax2.set_title("B. CPU-Only Speedups Across 4 x86-64 CPU Generations (0 SIGILL)")
+    ax2.grid(axis="y", alpha=0.7)
+    ax2.legend(loc="upper right", fontsize=7.6)
+    ax2.text(0.98, 0.72,
+             "Binary Portability Audit:\n"
+             "  0 leaked %zmm / %ymm outside target kernels\n"
+             "  Zen-4-built -DCUDA=OFF binary verified live\n"
+             "    on AVX2-only i7-7700K (0 SIGILL)",
+             transform=ax2.transAxes, ha="right", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#E6F7F2", edgecolor=C_NEON))
+
+    # Panel C: 3-Tier Runtime SIMD Staircase (Stock vs Scalar vs AVX2 vs AVX-512)
+    st = d16["simd_staircase"]
+    xc = np.arange(len(st))
+    wc = 0.19
+    oc = np.linspace(-1.5 * wc, 1.5 * wc, 4)
+    tiers_c = [
+        ("stock_s", "Stock 5.1.1 (1.0x)", C_STOCK, "#424A53"),
+        ("scalar_s", "v5.0.9 Scalar", C_ADA4K, C_ADA4K_D),
+        ("avx2_s", "v5.0.9 AVX2+FMA", C_BLKW, C_BLKW_D),
+        ("avx512_s", "v5.0.9 AVX-512", C_NEON, C_NEON_D),
+    ]
+    for idx, (sk, slab, col, edg) in enumerate(tiers_c):
+        vals = [r["stock_s"] / r[sk] if r[sk] is not None else 0.0 for r in st]
+        bars = ax3.bar(xc + oc[idx], vals, wc * 0.92, color=col, edgecolor=edg, linewidth=0.8, label=slab)
+        for b, r in zip(bars, st):
+            if r[sk] is not None and sk != "stock_s":
+                sp = r["stock_s"] / r[sk]
+                ax3.annotate(f"{sp:.2f}x\n{r[sk]:.1f}s", xy=(b.get_x() + b.get_width() / 2.0, sp),
+                             xytext=(0, 3), textcoords="offset points",
+                             ha="center", va="bottom", fontsize=6.8, color=edg, fontweight="bold")
+            elif r[sk] is None and sk == "avx512_s":
+                ax3.text(b.get_x() + b.get_width() / 2.0, 0.15, "N/A\n(AVX2\nonly)",
+                         ha="center", va="bottom", fontsize=6.4, color=C_MUTED, fontweight="bold")
+    ax3.axhline(1.0, color=C_STOCK, linestyle="--", linewidth=1.0)
+    ax3.set_ylim(0, 4.4)
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in st], fontsize=8.0)
+    ax3.set_ylabel("Speedup vs Stock 5.1.1 CPU (linear scale)")
+    ax3.set_title("C. 3-Tier Runtime SIMD Staircase (RELION_CPU_SIMD=scalar|avx2|avx512)")
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper left", fontsize=7.6, ncol=2)
+    ax3.text(0.98, 0.96,
+             "Note: On Intel Skylake-X, AVX-512 turbo\n"
+             "downclocking makes RELION_CPU_SIMD=avx2\n"
+             "faster on heavy 2D FMA (13.5s vs 16.3s).",
+             transform=ax3.transAxes, ha="right", va="top", fontsize=7.1,
+             bbox=dict(boxstyle="round,pad=0.26", facecolor="#FFF8E6", edgecolor=C_ALT))
+
+    # Panel D: 24-Core Zen 4 Thread Scaling & MPI x OpenMP Split Comparison
+    ts = d16["thread_scaling_24c"]
+    thr = np.array(ts["threads"], dtype=float)
+    sp_c2d = ts["class2d_s"][0] / np.array(ts["class2d_s"], dtype=float)
+    sp_skip = ts["skip_align_s"][0] / np.array(ts["skip_align_s"], dtype=float)
+    sp_rec = ts["reconstruct_s"][0] / np.array(ts["reconstruct_s"], dtype=float)
+
+    ax4.plot(thr, sp_c2d, "o-", color=C_NEON, linewidth=2.2, markersize=6.5, label="Class2D EM (2k 80S): 116.7s -> 6.68s (17.5x)")
+    ax4.plot(thr, sp_skip, "s-", color=C_BLKW, linewidth=2.2, markersize=6.0, label="Class3D --skip_align (10k 80S): 51.9s -> 12.1s (4.3x)")
+    ax4.plot(thr, sp_rec, "^-", color=C_3080, linewidth=2.0, markersize=6.0, label="relion_reconstruct (10k 80S): 31.1s -> 13.3s (8T opt)")
+    ax4.plot([1, 24], [1, 24], ":", color=C_STOCK, linewidth=1.2, label="Ideal linear scaling")
+    for x0, y0 in [(12, sp_c2d[4]), (16, sp_c2d[5]), (24, sp_c2d[6])]:
+        ax4.annotate(f"{y0:.1f}x", xy=(x0, y0), xytext=(-4, 7), textcoords="offset points",
+                     ha="center", fontsize=7.6, color=C_NEON_D, fontweight="bold")
+    ax4.set_xlim(0.5, 25.5)
+    ax4.set_ylim(0, 22.5)
+    ax4.set_xticks(ts["threads"])
+    ax4.set_xlabel("OpenMP Threads (--j) on 24-Core Zen 4 CPU (-DCUDA=OFF)")
+    ax4.set_ylabel("Self-Speedup vs 1 Thread (linear scale)")
+    ax4.set_title("D. 24-Core Thread Scaling & OpenMP vs MPI-Split Comparison")
+    ax4.grid(True, alpha=0.7)
+    ax4.legend(loc="upper left", fontsize=7.6)
+    ax4.text(0.98, 0.42,
+             "24-Core Class2D EM: Single-Process vs MPI Splits:\n"
+             "  1x24T OpenMP:   6.68s (fastest, 73% eff.)\n"
+             "  np3 x j12 MPI: 11.73s | np5 x j6: 14.66s\n"
+             "  np7 x j4  MPI: 16.93s | np9 x j3: 17.94s\n"
+             "4C i7-7700K: 67.3 -> 18.3s (3.68x, 92% eff.)",
+             transform=ax4.transAxes, ha="right", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#EEF6FC", edgecolor=C_BLKW))
+
+    fig.suptitle("RELION-5 Neon v5.0.9: Across-the-Board CPU-Only Engine (-DCUDA=OFF), 3-Tier SIMD & Core Scaling",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig16_v509_cpu_only_simd_scaling.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
+# ==============================================================================
+# FIGURE 17: Wave 5 GPU Coverage Unlocks & Full v5.0.9 Verification Scorecard
+# ==============================================================================
+def make_fig17(data):
+    d17 = data["fig17_v509_wave5_gpu"]
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(18.8, 11.4))
+
+    # Panel A: AutoPick --LoG --gpu Across All 5 Workstations
+    ap = d17["autopick_log_5ws"]
+    xa = np.arange(len(ap))
+    wa = 0.34
+    sp1 = [r["stock_s"] / r["gpu1_s"] for r in ap]
+    sp2 = [r["stock_s"] / r["gpu2_s"] for r in ap]
+    cols_a = [TIER_COL[r["tier"]][0] for r in ap]
+    edgs_a = [TIER_COL[r["tier"]][1] for r in ap]
+    b1 = ax1.bar(xa - wa / 2, sp1, wa, color=cols_a, edgecolor=edgs_a, linewidth=0.85, alpha=0.72, label="1-GPU (--LoG --gpu)")
+    b2 = ax1.bar(xa + wa / 2, sp2, wa, color=cols_a, edgecolor=edgs_a, linewidth=1.05, label="2-GPU MPI (--LoG --gpu 0:1)")
+    for b, sp, r, ec in zip(b1, sp1, ap, edgs_a):
+        ax1.annotate(f"{sp:.1f}x\n{r['gpu1_s']:.1f}s", xy=(b.get_x() + b.get_width() / 2.0, sp),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.0, color=ec, fontweight="bold")
+    for b, sp, r, ec in zip(b2, sp2, ap, edgs_a):
+        ax1.annotate(f"{sp:.1f}x\n{r['gpu2_s']:.1f}s", xy=(b.get_x() + b.get_width() / 2.0, sp),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.2, color=ec, fontweight="bold")
+    ax1.axhline(1.0, color=C_STOCK, linestyle="--", linewidth=1.1)
+    ax1.set_ylim(0, 33.0)
+    ax1.set_xticks(xa)
+    ax1.set_xticklabels([r["label"] for r in ap], fontsize=7.9)
+    ax1.set_ylabel("Speedup vs Stock 5.1.1 CPU (linear scale)")
+    ax1.set_title("A. New GPU AutoPick --LoG Across All 4 NVIDIA Archs (4 Workstations)")
+    ax1.grid(axis="y", alpha=0.7)
+    ax1.legend(loc="upper right", fontsize=7.8)
+    ax1.text(0.02, 0.96,
+             "Matching coords (59/60 byte-exact 60-mic; 12/12 2G WS B/C);\n"
+             "odd (1023^2) & non-square (1536x1024) =2 PASS;\n"
+             "4-rank MPI SemGuard verified on 11 GiB 2080 Ti (WS D)",
+             transform=ax1.transAxes, ha="left", va="top", fontsize=7.2,
+             bbox=dict(boxstyle="round,pad=0.28", facecolor="#E6F7F2", edgecolor=C_NEON))
+
+    # Panel B: Wave 5 GPU Coverage Unlocks on Workstation A (vs Stock 5.1.1 & v5.0.8)
+    w5 = d17["wave5_ws_a"]
+    yb = np.arange(len(w5))
+    sp_st = [r["stock_s"] / r["v509_s"] for r in w5]
+    ax2.barh(yb, sp_st, 0.62, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label="v5.0.9 vs Stock RELION 5.1.1")
+    ax2.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2)
+    for yi, (sp, r) in enumerate(zip(sp_st, w5)):
+        vs8 = r["v508_s"] / r["v509_s"]
+        note8 = f" | {vs8:.2f}x vs v5.0.8" if vs8 > 1.05 else ""
+        ax2.text(sp + 0.30, yi, f"{sp:.2f}x  ({r['stock_s']:.1f}s -> {r['v509_s']:.1f}s{note8})",
+                 va="center", ha="left", fontsize=7.5, fontweight="bold", color=C_NEON_D)
+    ax2.set_yticks(yb)
+    ax2.set_yticklabels([r["label"] for r in w5], fontsize=7.9)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 35.5)
+    ax2.set_xlabel("Speedup vs Stock RELION 5.1.1 (linear scale, higher is faster)")
+    ax2.set_title("B. Wave 5 GPU Coverage Unlocks on Workstation A (2x RTX 4090)")
+    ax2.grid(axis="x", alpha=0.7)
+    ax2.legend(loc="lower right", fontsize=8.0)
+
+    # Panel C: GPU --skip_align --strict_highres_exp 10 (v5.0.8 CPU Fallback vs v5.0.9 GPU)
+    ss = d17["skip_strict_multiws"]
+    xc = np.arange(len(ss))
+    wc = 0.36
+    b_v8 = ax3.bar(xc - wc / 2, [r["v508_s"] for r in ss], wc, color=C_STOCK, edgecolor="#424A53",
+                   linewidth=0.8, label="v5.0.8 (CPU --skip_align fallback)")
+    cols_c = [TIER_COL[r["tier"]][0] for r in ss]
+    edgs_c = [TIER_COL[r["tier"]][1] for r in ss]
+    b_v9 = ax3.bar(xc + wc / 2, [r["v509_s"] for r in ss], wc, color=cols_c, edgecolor=edgs_c,
+                   linewidth=0.9, label="v5.0.9 (Full GPU --strict_highres_exp)")
+    annotate_vbars(ax3, b_v8, "{:.1f}s", fontsize=7.2, color=C_MUTED, dy=2)
+    for b, r, ec in zip(b_v9, ss, edgs_c):
+        sp = r["v508_s"] / r["v509_s"]
+        ax3.annotate(f"{r['v509_s']:.1f}s\n({sp:.2f}x)", xy=(b.get_x() + b.get_width() / 2.0, r["v509_s"]),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.3, color=ec, fontweight="bold")
+    ax3.set_ylim(0, 118)
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in ss], fontsize=7.8)
+    ax3.set_ylabel("Wall Time (seconds, lower is faster)")
+    ax3.set_title("C. GPU --skip_align --strict_highres_exp Across 4 GPU Archs (vs v5.0.8)")
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper left", fontsize=7.8)
+
+    # Panel D: v5.0.9 Multi-Node Verification & Correctness Gate Summary
+    ax4.axis("off")
+    ax4.set_title("D. RELION-5 Neon v5.0.9 Verification & Quality Gate Scorecard", loc="left", pad=10)
+    rows_d = [
+        ("Live '=2' Numerical Self-Checks (Waves 1-5)", "16 / 16 PASS", "Helical, CPU SIMD, LoG GPU, H7 Odd-Z, VDAM Sym, E2, CtfRefine"),
+        ("Stock RELION 5.1.1 default job.star Interop", "42 / 42 PASS", "22 SPA + 20 Tomo-mode, 0 stderr warnings (GPU & CPU builds)"),
+        ("CUDA compute-sanitizer (4 NVIDIA Archs)", "0 Errors / 0 Hazards", "memcheck, racecheck, synccheck on sm_75, sm_86, sm_89, sm_120"),
+        ("Host ASan + UBSan & 6-Config Build Matrix", "6 / 6 Builds PASS", "CUDA ON/OFF, DP/SP CPU, DP ACC, 0 Neon ASan+UBSan errors"),
+        ("x86-64 Binary SIMD Portability Audit", "0 Leaked %zmm/%ymm", "Zen-4 -DCUDA=OFF binary verified live on AVX2-only i7-7700K"),
+        ("Comma-Decimal Locale (LC_ALL=sv_SE.UTF-8)", "0 Corrupt STARs", "Live helical, CPU-only, LoG GPU, CtfRefine & Continue parity"),
+        ("Seeded TMV Helical Stock PostProcess Parity", "4.65 A / 4.57 A", "COMPAT=1 exact 4.65 A (CC=0.99958); COMPAT=0 4.57 A (CC=0.99953)"),
+        ("High-Symmetry & Edge-Case Coverage", "All T/O/I1-I4 PASS", "CtfRefine bfac, STA CPU (CC=1.0), odd/non-sq LoG, empty classes"),
+    ]
+    y_top = 0.93
+    dy = 0.112
+    for i, (gate, status, detail) in enumerate(rows_d):
+        yc = y_top - i * dy
+        bg = "#F6F8FA" if i % 2 == 0 else "#FFFFFF"
+        rect = mpatches.FancyBboxPatch((0.0, yc - 0.045), 1.0, 0.095,
+                                       boxstyle="round,pad=0.008", facecolor=bg,
+                                       edgecolor="#D0D7DE", linewidth=0.7, transform=ax4.transAxes)
+        ax4.add_patch(rect)
+        ax4.text(0.02, yc + 0.015, gate, transform=ax4.transAxes, fontsize=8.4,
+                 fontweight="bold", color=C_TEXT, va="center")
+        ax4.text(0.02, yc - 0.020, detail, transform=ax4.transAxes, fontsize=7.3,
+                 color=C_MUTED, va="center")
+        ax4.text(0.98, yc + 0.002, status, transform=ax4.transAxes, fontsize=8.4,
+                 fontweight="bold", color=C_NEON_D, ha="right", va="center",
+                 bbox=dict(boxstyle="round,pad=0.22", facecolor="#E6F7F2", edgecolor=C_NEON, linewidth=0.7))
+
+    fig.suptitle("RELION-5 Neon v5.0.9: Wave 5 GPU Coverage Unlocks Across 5 Workstations & Verification Gate",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig17_v509_wave5_gpu_coverage.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
 def main():
     data = load_data()
     outs = [
@@ -1391,6 +1789,12 @@ def main():
         outs.append(make_fig12(data))
     if "fig13_v507_perf_parity" in data:
         outs.append(make_fig13(data))
+    if "fig15_v509_helical" in data:
+        outs.append(make_fig15(data))
+    if "fig16_v509_cpu_only" in data:
+        outs.append(make_fig16(data))
+    if "fig17_v509_wave5_gpu" in data:
+        outs.append(make_fig17(data))
     for p in outs:
         print(f"Generated {p.name} ({p.stat().st_size:,} B)")
 

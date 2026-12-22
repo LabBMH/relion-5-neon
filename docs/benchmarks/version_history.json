@@ -46,6 +46,16 @@
       "version": "v5.0.7",
       "date": "2026-12-22",
       "git_ref": "branch feat/v5.0.7-perf (5-wave SPA+STA perf, 11-16 GiB Z-slab Reconstruct, CPU-only AVX-512/AVX2 --skip_align)"
+    },
+    {
+      "version": "v5.0.8",
+      "date": "2026-12-22",
+      "git_ref": "tag v5.0.8 @ 61f14ab7 (Out-of-process Warp/WarpTools, PostProcess --auto_mask, GUI live progression/abort)"
+    },
+    {
+      "version": "v5.0.9",
+      "date": "2026-12-23",
+      "git_ref": "branch feat/v5.0.9-helical-cpu-complete (Helical GPU+CPU, Across-the-board CPU-only SIMD, Wave 5 GPU gaps, GitHub #4)"
     }
   ],
   "canaries": [
@@ -658,6 +668,89 @@
       "v5.0.6": 15.14,
       "v5.0.7": 7.26,
       "parity": "TOMO_SUBTOMO_OPT=2 PASS"
+    },
+    {
+      "id": "tmv_helical_refine3d_converged_2x4090",
+      "dataset": "EMPIAR-10020 (TMV helical, 3,177 segs, --helical_symmetry_search, COMPAT=1)",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 542.07,
+      "v5.0.9": 63.27,
+      "parity": "VRAM 22.04 -> 4.24 GiB (5.2x); Stock PP 6.81 A vs 6.97 A Stock"
+    },
+    {
+      "id": "tmv_helical_refine3d_seeded_2xblackwell",
+      "dataset": "EMPIAR-10020 (TMV seeded fixed-half-set, --helical_symmetry_search)",
+      "hardware": "2x RTX PRO 4000 Blackwell / 12C",
+      "metric": "wall_s",
+      "stock_5.1.1": 679.88,
+      "v5.0.9": 105.68,
+      "parity": "Stock PP 4.65 A (Stock), 4.65 A (COMPAT=1, CC=0.999583), 4.57 A (COMPAT=0, CC=0.999530)"
+    },
+    {
+      "id": "tau60_helical_class2d_vdam_1x4090",
+      "dataset": "EMPIAR-10230 (Tau AD 60 mics, K=25, 100 it)",
+      "hardware": "1x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 248.4,
+      "v5.0.9": 47.84,
+      "parity": "VRAM 22.03 -> 1.21 GiB (18.2x reduction)"
+    },
+    {
+      "id": "tau60_autopick_log_gpu_2x4090",
+      "dataset": "EMPIAR-10230 (Tau AD 60 mics, --LoG --gpu)",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 447.25,
+      "v5.0.8": 236.78,
+      "v5.0.9": 18.51,
+      "parity": "1-GPU 34.28s (13.05x), 2-GPU MPI 18.51s (24.16x); matching coords (59/60 byte-exact STARs)"
+    },
+    {
+      "id": "80s_1k_cpu_class3d_align_24c_avx512",
+      "dataset": "EMPIAR-10028 (1k 80S, K=2, hp=1, -DCUDA=OFF)",
+      "hardware": "24C Zen 4 CPU (AVX-512, NO GPU)",
+      "metric": "wall_s",
+      "stock_5.1.1": 62.47,
+      "v5.0.9": 8.51,
+      "parity": "7.34x CPU-only speedup; RELION_CPU_ALIGN_DIFF2=2 & HYBRID_BP=2 PASS"
+    },
+    {
+      "id": "80s_1k_cpu_init3d_vdam_24c_avx512",
+      "dataset": "EMPIAR-10028 (1k 80S, 10 it 3D VDAM, -DCUDA=OFF)",
+      "hardware": "24C Zen 4 CPU (AVX-512, NO GPU)",
+      "metric": "wall_s",
+      "stock_5.1.1": 233.49,
+      "v5.0.9": 30.17,
+      "parity": "7.74x CPU-only speedup; 8.39x on 14C Skylake-X, 6.85x on 12C Zen 4"
+    },
+    {
+      "id": "sta_10164_cpu_ctfrefine_job027_24c",
+      "dataset": "EMPIAR-10164 (job027 b=512, -DCUDA=OFF)",
+      "hardware": "24C Zen 4 CPU (NO GPU)",
+      "metric": "wall_s",
+      "stock_5.1.1": 798.38,
+      "v5.0.9": 259.02,
+      "parity": "3.08x CPU-only Cryo-ET CTF refinement speedup"
+    },
+    {
+      "id": "sta_10164_cpu_reconpart_job025_24c",
+      "dataset": "EMPIAR-10164 (job025 b=512 C6, -DCUDA=OFF)",
+      "hardware": "24C Zen 4 CPU (NO GPU)",
+      "metric": "wall_s",
+      "stock_5.1.1": 439.72,
+      "v5.0.9": 241.22,
+      "parity": "1.82x CPU-only Cryo-ET particle reconstruction speedup"
+    },
+    {
+      "id": "betagal_ctfrefine_bfac_gpu_4090",
+      "dataset": "EMPIAR-10204 (--fit_bfacs --gpu)",
+      "hardware": "1x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 11.79,
+      "v5.0.8": 4.17,
+      "v5.0.9": 2.49,
+      "parity": "4.74x vs Stock, 1.67x vs v5.0.8; RELION_CTF_GPU_OPT=2 PASS"
     }
   ]
 }

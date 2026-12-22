@@ -1,8 +1,8 @@
 # Cryo-ET & Subtomogram Averaging (STA) User Guide
 
-> **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
+> **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Helical User Guide](HELICAL_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
 
-This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.8`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
+This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.9`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), across-the-board CPU-only STA acceleration (`-DCUDA=OFF` or omitting `--gpu`), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
 
 > **Maturity & Recommended Caution (`v5.0.5`)**:
 > Cryo-ET / STA acceleration and bug fixes are **new in `v5.0.5`** and have been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
@@ -318,8 +318,9 @@ mpirun --bind-to none -np 2 relion_tomo_refine_ctf_mpi \
 **What changed for you vs Stock 5.1.1:**
 - **Opt-in double-precision (FP64) GPU Phase A + Phase B engine (`--gpu`)**:
   - **Phase A**: `OwnHalf`-isolated GPU cropped cross-correlation volume computation (`computeCroppedCCs`).
-  - **Phase B**: GPU-resident FP64 `ModularAlignment` L-BFGS objective & gradient evaluation (`No2D`, `Linear2D`, `Spline2D` deformation models) plus FP64 cuBLAS `DGEMM` Gaussian-process motion solver.
-  - Measured **`28.6x-42.7x`** 2-GPU MPI speedup across 4 workstations (`157.7 min -> 3.7 min` on `2x RTX 4090`, plus `9.1 min` on a 4-core legacy workstation where CPU exceeds `10 h`), with matching `3.6507 A` downstream Stock `relion_postprocess` resolution on EMPIAR-10164.
+  - **Phase B**: GPU-resident FP64 `ModularAlignment` L-BFGS objective & gradient evaluation (`No2D`, `Linear2D`, `Spline2D`, and **`Fourier2D` `--def_model Fourier` static + `--per_frame_deformation` added in `v5.0.9`**, `3.13x-3.18x` vs 24C CPU) plus FP64 cuBLAS `DGEMM` Gaussian-process motion solver.
+  - Measured **`28.6x-51.5x`** 2-GPU MPI speedup across 4 workstations (`157.7 min -> 3.1 min` on `2x RTX 4090`, plus `9.1 min` on a 4-core legacy workstation where CPU exceeds `10 h`), with matching `3.6507 A` downstream Stock `relion_postprocess` resolution on EMPIAR-10164.
+- **CPU-only STA acceleration (`v5.0.9`, default ON when `--gpu` is omitted)**: Vectorized CPU Fourier backprojection (`src/cpu_tomo_kernels.h`), real-space backprojection, prediction, `reconstruct_particle`, and `refine_ctf` accelerate CPU-only Cryo-ET jobs (`RELION_TOMO_CPU_OPT=0|1|2`, runtime AVX-512 / AVX2+FMA / scalar dispatch).
 - **Upstream bug fixes (ON by default)**: Fixes `--pad > 1` CC objective scaling, swapped `Spline2D` deformation twist derivatives, and wrong slice index when clearing invisible particles under partial frame ranges (Section 5).
 
 **FLTK Tomo GUI (`relion --tomo` -> `Bayesian polishing`):**
@@ -367,7 +368,7 @@ Launch the Tomo GUI with `relion --tomo` (`LC_NUMERIC=C` is enforced automatical
 
 - **New GPU controls in `relion --tomo`**: Dedicated **`Neon`** tabs on all 5 Jaz STA jobs (**Reconstruct tomograms**, **Extract subtomos**, **Reconstruct particle**, **CTF refinement**, **Bayesian polishing**) plus **Mask creation**, **Post-processing**, and **Motion correction** (`own MotionCorr GPU`); GPU checkbox in the **`Relion`** tab for **Local resolution**; and multi-GPU `0:1` / `0,1` support in **Denoise tomograms** for prediction.
 - **Global Storage & Cache menu (`Neon -> Storage and Cache`)**: Configures and propagates `RELION_LOCAL_CACHE_DIR`, `RELION_MOVIE_PREFETCH`, and `RELION_LOCAL_STAGE_OUT` automatically into submitted Tomo and SPA jobs.
-- **`38/38` Stock RELION 5.1.1 `job.star` compatibility**: Neon automatically omits Neon-only options from `job.star` whenever they remain at their Stock-equivalent default values (e.g., `use_gpu = No`). All `16/16` Tomo-mode (`10` dedicated `PROC_TOMO_*` + `6` shared `is_tomo=true`) and `22/22` SPA tested default `job.star` files open in untouched Stock RELION 5.1.1 with **0 warnings**.
+- **`42/42` Stock RELION 5.1.1 `job.star` compatibility**: Neon automatically omits Neon-only options from `job.star` whenever they remain at their Stock-equivalent default values (e.g., `use_gpu = No`). All `20/20` Tomo-mode and `22/22` SPA tested default `job.star` files open in untouched Stock RELION 5.1.1 with **0 warnings**.
 
 ---
 

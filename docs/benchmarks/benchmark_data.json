@@ -7,7 +7,10 @@
       "EMPIAR-10204 (RELION 5.0 Beta-Galactosidase Tutorial, 24 K2 movies, 4,760 pts, 256^3)",
       "EMPIAR-10180 (Pre-catalytic Spliceosome 4-body flex_analyse, 327,490 pts)",
       "EMPIAR-10164 (RELION-5 STA Tutorial HIV-1 Gag VLPs, 5 tilt-series, 1.35 A/px, C6, 30,648 bin-6 / 9,060 bin-1 pts, 3.32 A)",
-      "EMPIAR-10045 (S. cerevisiae 80S Ribosomes Cryo-ET, 7 tilt-series, 3,120 pts, C1)"
+      "EMPIAR-10045 (S. cerevisiae 80S Ribosomes Cryo-ET, 7 tilt-series, 3,120 pts, C1)",
+      "EMPIAR-10020 (Tobacco Mosaic Virus helical reconstruction, 14 movies, 3,177 segments, 260^3, 1.126 A/px)",
+      "EMPIAR-10230 (Alzheimer's Tau AD paired helical filaments, 60 micrographs, 200^2, 2.3 A/px)",
+      "EMPIAR-10019 (VipA/VipB contractile sheath helical benchmark, 12 micrographs)"
     ],
     "workstations": {
       "workstation_a": "2x RTX 4090 (24 GiB, sm_89) + Threadripper PRO 7965WX (24C/48T), 503 GiB RAM",
@@ -23,9 +26,11 @@
     "v503_delta_runs_pass": 239,
     "v504_delta_runs_total": 73,
     "v504_delta_runs_pass": 73,
-    "stock51_jobstar_compat": "38/38 (22/22 SPA + 16/16 Tomo-mode, 0 stderr warnings)",
+    "stock51_jobstar_compat": "42/42 (22/22 SPA + 20/20 Tomo-mode, 0 stderr warnings)",
     "v507_delta_runs_total": 69,
-    "v507_delta_runs_pass": 69
+    "v507_delta_runs_pass": 69,
+    "v509_delta_runs_total": 400,
+    "v509_delta_runs_pass": 400
   },
   "fig1_headline": {
     "workloads": [
@@ -1813,6 +1818,105 @@
         "v507_A": 3.32308,
         "cc": "1.0000"
       }
+    ]
+  },
+  "fig15_v509_helical": {
+    "pipeline_ws_a": [
+      {"label": "TMV Extract (14 mics, GPU)", "stock_s": 14.13, "neon_s": 1.39, "time_txt": "14.1s -> 1.39s"},
+      {"label": "TMV Extract (14 mics, CPU)", "stock_s": 14.13, "neon_s": 1.76, "time_txt": "14.1s -> 1.76s"},
+      {"label": "TMV Refine3D Converged (2G, COMPAT=1)", "stock_s": 542.07, "neon_s": 63.27, "time_txt": "9.0m -> 63.3s | 5.2x less VRAM"},
+      {"label": "TMV helix_toolbox --impose (260^3, CPU)", "stock_s": 3.57, "neon_s": 0.30, "time_txt": "3.57s -> 0.30s"},
+      {"label": "TMV helix_toolbox --search (260^3, CPU)", "stock_s": 3.62, "neon_s": 0.21, "time_txt": "3.62s -> 0.21s"},
+      {"label": "Tau AD Extract (60 mics, GPU)", "stock_s": 181.36, "neon_s": 13.82, "time_txt": "181s -> 13.8s"},
+      {"label": "Tau AD Extract (60 mics, CPU)", "stock_s": 181.36, "neon_s": 38.95, "time_txt": "181s -> 39.0s"},
+      {"label": "Tau AD Class2D EM (K=25, 10it, 1G)", "stock_s": 624.76, "neon_s": 140.33, "time_txt": "10.4m -> 2.3m | 18.5x less VRAM"},
+      {"label": "Tau AD Class2D VDAM (K=25, 100it, 1G)", "stock_s": 248.40, "neon_s": 47.84, "time_txt": "4.1m -> 47.8s | 18.2x less VRAM"},
+      {"label": "Tau AD helix_inimodel2d (K=25, CPU)", "stock_s": 0.75, "neon_s": 0.25, "time_txt": "0.75s -> 0.25s"},
+      {"label": "VipA/VipB LoG AutoPick (12 mics, GPU)", "stock_s": 97.17, "neon_s": 8.85, "time_txt": "97.2s -> 8.85s"}
+    ],
+    "cross_arch_tmv": [
+      {"label": "TMV Extract\n(14 mics GPU)", "4090": 10.18, "blackwell": 8.13, "ada4k": 9.14, "3080ti": 7.26},
+      {"label": "TMV Class2D\nEM 5it (1G)", "4090": null, "blackwell": 5.39, "ada4k": 4.96, "3080ti": 4.34},
+      {"label": "TMV Class2D\nEM 5it (2G)", "4090": null, "blackwell": 6.72, "ada4k": 6.26, "3080ti": 5.29},
+      {"label": "TMV Refine3D\n(2G MPI)", "4090": 8.57, "blackwell": 6.84, "ada4k": 7.02, "3080ti": null}
+    ],
+    "vram_gib": [
+      {"label": "Tau Class2D\nEM (K=25)", "stock_gib": 22.03, "neon_gib": 1.19},
+      {"label": "Tau Class2D\nVDAM (K=25)", "stock_gib": 22.03, "neon_gib": 1.21},
+      {"label": "TMV Refine3D\n(260^3, 2G)", "stock_gib": 22.04, "neon_gib": 4.24}
+    ],
+    "seeded_tmv_parity": [
+      {"label": "Untouched Stock\nRELION 5.1.1", "wall_s": 679.88, "res_A": 4.647, "bfac": -156.7, "cc": "1.000000", "color": "stock"},
+      {"label": "v5.0.9 COMPAT=1\n(Stock bug compat)", "wall_s": 105.68, "res_A": 4.647, "bfac": -159.4, "cc": "0.999583", "color": "blkw"},
+      {"label": "v5.0.9 Default\n(All fixes ON)", "wall_s": 106.65, "res_A": 4.574, "bfac": -160.4, "cc": "0.999530", "color": "neon"}
+    ]
+  },
+  "fig16_v509_cpu_only": {
+    "ws_a_24c": [
+      {"label": "Class3D --skip_align (10k 80S K=4)", "stock_s": 173.35, "neon_s": 13.92, "time_txt": "173.4s -> 13.9s"},
+      {"label": "InitialModel 3D VDAM (1k 80S 10it)", "stock_s": 233.49, "neon_s": 30.17, "time_txt": "233.5s -> 30.2s"},
+      {"label": "Class3D Aligned (1k 80S K=2)", "stock_s": 62.47, "neon_s": 8.51, "time_txt": "62.5s -> 8.5s"},
+      {"label": "Refine3D Local (1k 80S hp=2)", "stock_s": 33.79, "neon_s": 6.20, "time_txt": "33.8s -> 6.2s"},
+      {"label": "Refine3D Global (1k 80S hp=2)", "stock_s": 51.15, "neon_s": 10.19, "time_txt": "51.2s -> 10.2s"},
+      {"label": "InitialModel 3D VDAM --sym D2 (2k BG)", "stock_s": 20.75, "neon_s": 4.75, "time_txt": "20.8s -> 4.8s"},
+      {"label": "relion_reconstruct (10k 80S, CC=1.0)", "stock_s": 56.36, "neon_s": 14.11, "time_txt": "56.4s -> 14.1s"},
+      {"label": "STA CtfRefine b=512 (HIV-Gag job027)", "stock_s": 798.38, "neon_s": 259.02, "time_txt": "13.3m -> 4.3m"},
+      {"label": "Class2D VDAM (2k Beta-Gal 25it)", "stock_s": 5.48, "neon_s": 2.10, "time_txt": "5.48s -> 2.10s"},
+      {"label": "Class2D EM (2k Beta-Gal)", "stock_s": 4.30, "neon_s": 1.69, "time_txt": "4.30s -> 1.69s"},
+      {"label": "STA ReconParticle b=512 C6 (job025)", "stock_s": 439.72, "neon_s": 241.22, "time_txt": "7.3m -> 4.0m"},
+      {"label": "PostProcess --auto_bfac (80S 360^3)", "stock_s": 6.41, "neon_s": 4.35, "time_txt": "6.41s -> 4.35s"}
+    ],
+    "cross_cpu": [
+      {"label": "Class3D\n--skip_align", "zen4_24c": 12.45, "zen4_12c": 11.96, "skx_14c": 12.51, "kbl_4c": 4.97},
+      {"label": "InitialModel\n3D VDAM", "zen4_24c": 7.74, "zen4_12c": 6.85, "skx_14c": 8.39, "kbl_4c": null},
+      {"label": "Class3D\nAligned", "zen4_24c": 7.34, "zen4_12c": 6.97, "skx_14c": 6.94, "kbl_4c": null},
+      {"label": "Refine3D\nLocal hp=2", "zen4_24c": 5.45, "zen4_12c": 6.05, "skx_14c": 6.34, "kbl_4c": null},
+      {"label": "Refine3D\nGlobal hp=2", "zen4_24c": 5.02, "zen4_12c": 4.28, "skx_14c": 4.33, "kbl_4c": null},
+      {"label": "Class2D\nVDAM", "zen4_24c": 2.61, "zen4_12c": 3.39, "skx_14c": 2.46, "kbl_4c": 3.47}
+    ],
+    "simd_staircase": [
+      {"label": "24C Zen 4\nClass2D EM 1k", "stock_s": 6.48, "scalar_s": 3.70, "avx2_s": 3.05, "avx512_s": 2.68},
+      {"label": "12C Zen 4\nClass2D EM 2k", "stock_s": 18.22, "scalar_s": 14.19, "avx2_s": 10.29, "avx512_s": 9.47},
+      {"label": "14C Skylake-X\nClass2D VDAM", "stock_s": 33.31, "scalar_s": null, "avx2_s": 13.52, "avx512_s": 16.33},
+      {"label": "4C AVX2-Only\nClass2D VDAM", "stock_s": 99.92, "scalar_s": 42.60, "avx2_s": 28.80, "avx512_s": null}
+    ],
+    "thread_scaling_24c": {
+      "threads": [1, 2, 4, 8, 12, 16, 24],
+      "class2d_s": [116.72, 55.73, 34.09, 20.29, 12.27, 8.69, 6.68],
+      "skip_align_s": [51.94, 37.97, 27.10, 21.22, 18.09, 17.57, 12.12],
+      "reconstruct_s": [31.13, 18.42, 14.07, 13.27, 13.46, 13.44, 22.34],
+      "mpi_splits_class2d": [
+        {"label": "1x24T\n(OpenMP)", "wall_s": 6.68},
+        {"label": "np3 x j12", "wall_s": 11.73},
+        {"label": "np5 x j6", "wall_s": 14.66},
+        {"label": "np7 x j4", "wall_s": 16.93},
+        {"label": "np9 x j3", "wall_s": 17.94}
+      ]
+    }
+  },
+  "fig17_v509_wave5_gpu": {
+    "autopick_log_5ws": [
+      {"label": "2x RTX 4090\n(60 Tau mics)", "tier": "4090", "stock_s": 447.25, "gpu1_s": 34.28, "gpu2_s": 18.51},
+      {"label": "2x PRO 4000 BlkW\n(12 Tau mics)", "tier": "blackwell", "stock_s": 72.67, "gpu1_s": 8.12, "gpu2_s": 5.53},
+      {"label": "2x RTX 4000 Ada\n(12 Tau, sv_SE)", "tier": "ada4k", "stock_s": 71.59, "gpu1_s": 8.26, "gpu2_s": 5.33},
+      {"label": "3080Ti + 2080Ti\n(12 Tau hetero)", "tier": "3080ti", "stock_s": 171.15, "gpu1_s": 11.50, "gpu2_s": 7.22}
+    ],
+    "wave5_ws_a": [
+      {"label": "AutoPick --LoG --gpu (60 mics, 2G)", "stock_s": 447.25, "v508_s": 236.78, "v509_s": 18.51},
+      {"label": "E2 --sym D2 --relax_sym C2 (2G)", "stock_s": 408.06, "v508_s": 38.38, "v509_s": 37.34},
+      {"label": "InitialModel --sym D2 (50it, 1G)", "stock_s": 42.52, "v508_s": 5.45, "v509_s": 4.48},
+      {"label": "Class3D --skip_align --strict (10k 1G)", "stock_s": 401.34, "v508_s": 46.28, "v509_s": 45.23},
+      {"label": "CtfRefine --gpu --fit_bfacs (1G)", "stock_s": 11.79, "v508_s": 4.17, "v509_s": 2.49},
+      {"label": "STA tomo_align --def_model Fourier (1G)", "stock_s": 96.89, "v508_s": 96.89, "v509_s": 31.00},
+      {"label": "STA tomo_align Fourier --per_frame (1G)", "stock_s": 96.89, "v508_s": 96.89, "v509_s": 30.46}
+    ],
+    "skip_strict_multiws": [
+      {"label": "RTX 4090\n(24G, 10k)", "tier": "4090", "v508_s": 46.28, "v509_s": 45.23},
+      {"label": "PRO 4000 BlkW\n(1G, 10it)", "tier": "blackwell", "v508_s": 66.82, "v509_s": 41.37},
+      {"label": "2x BlkW MPI\n(2G, 10it)", "tier": "blackwell", "v508_s": 66.82, "v509_s": 34.42},
+      {"label": "RTX 3080 Ti\n(12G, 10k)", "tier": "3080ti", "v508_s": 62.83, "v509_s": 29.28},
+      {"label": "RTX 2080 Ti\n(11G, 10k)", "tier": "2080ti", "v508_s": 62.83, "v509_s": 29.34},
+      {"label": "Quadro RTX 5000\n(16G, 2k)", "tier": "q5000", "v508_s": 101.95, "v509_s": 24.38}
     ]
   }
 }
