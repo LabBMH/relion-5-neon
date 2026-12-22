@@ -36,6 +36,9 @@ struct SubtomoGpuConfig
 	int num_optics_groups = 0;
 	bool has_sym_aberr = false;
 	bool has_antisym_aberr = false;
+
+	int opt_mode = 1;
+	int max_particles_hint = 0;
 };
 
 struct SubtomoSliceParams
@@ -102,12 +105,25 @@ public:
 	int maxBatchParticles() const;
 	int maxBatchSlices() const;
 
-	// Execute one particle batch on GPU and copy results to pinned host buffer `slot` (0 or 1).
+	// Pinned host input slice descriptor buffer for slot (0 or 1), sized for maxBatchSlices().
+	SubtomoSliceParams* hostSlicesPtr(int slot);
+
+	// Execute one particle batch synchronously and copy results to pinned host buffer `slot` (0 or 1).
 	void runBatch(
 		int slot,
 		int batch_particles,
 		const SubtomoSliceParams* h_slices,
 		int num_slices);
+
+	// Enqueue H2D, GPU kernels, and D2H asynchronously for `slot` (0 or 1).
+	// Assumes caller has already populated hostSlicesPtr(slot) with `num_slices` entries.
+	void submitBatchAsync(
+		int slot,
+		int batch_particles,
+		int num_slices);
+
+	// Block until D2H for `slot` (0 or 1) has completed.
+	void waitBatch(int slot);
 
 	const float* hostStack2dPtr(int slot) const;
 	const float* hostVolDataPtr(int slot) const;

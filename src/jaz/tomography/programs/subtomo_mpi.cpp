@@ -190,7 +190,6 @@ void SubtomoProgramMpi::run()
 		else
 		{
 			relion_tomo::TomoMpiWorkQueue queue(workItems, MPI_COMM_WORLD);
-			const int nodeTodo = static_cast<int>(queue.nodeItemCount());
 
 			if (verb > 0)
 			{
@@ -198,41 +197,23 @@ void SubtomoProgramMpi::run()
 						+ ZIO::itoa(nodeCount) + " ranks ("
 						+ ZIO::itoa(static_cast<int>(workItems.size())) + " non-empty tomograms, "
 						+ ZIO::itoa(queue.numNodes()) + " node(s)).");
-				if (nodeTodo > 0)
-				{
-					Log::beginProgress("Processing tomograms", nodeTodo);
-				}
 			}
 
-			int t = -1;
-			int q_idx = 0;
-			while (queue.next(t, &q_idx))
-			{
-				std::vector<int> singleTomo(1, t);
-				processTomograms(
-						singleTomo,
-						tomogramSet,
-						particleSet,
-						particles,
-						aberrationsCache,
-						s02D,
-						s2D,
-						s3D,
-						relative_box_scale,
-						0,
-						dummy,
-						dummy);
-
-				if (verb > 0 && nodeTodo > 0)
-				{
-					Log::updateProgress(std::min(nodeTodo, q_idx + 1));
-				}
-			}
-
-			if (verb > 0 && nodeTodo > 0)
-			{
-				Log::endProgress();
-			}
+			std::vector<int> emptyTomos;
+			processTomograms(
+					emptyTomos,
+					tomogramSet,
+					particleSet,
+					particles,
+					aberrationsCache,
+					s02D,
+					s2D,
+					s3D,
+					relative_box_scale,
+					verb,
+					dummy,
+					dummy,
+					&queue);
 
 			queue.close();
 		}

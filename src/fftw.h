@@ -1089,6 +1089,12 @@ void shiftImageInFourierTransformWithTabSincos(MultidimArray<Complex> &in, Multi
 void shiftImageInFourierTransform(MultidimArray<Complex> &in, MultidimArray<Complex> &out,
                                   RFLOAT oridim, RFLOAT shift_x, RFLOAT shift_y, RFLOAT shift_z = 0.);
 
+// CPU-SA3: Shift a pair of identically shaped Fourier transforms (e.g., masked + unmasked)
+// computing 1D sincos tables once without heap vector churn.
+void shiftImagePairInFourierTransform(const MultidimArray<Complex> &in1, MultidimArray<Complex> &out1,
+                                      const MultidimArray<Complex> &in2, MultidimArray<Complex> &out2,
+                                      RFLOAT oridim, RFLOAT shift_x, RFLOAT shift_y, RFLOAT shift_z = 0.);
+
 // As shiftImageInFourierTransform, but performs shifts on continues Fourier transforms,
 // which is not the format that FFTW outputs but rather that which is outputted by e.g. backprojection.
 void shiftImageInContinuousFourierTransform(MultidimArray<Complex > &in, MultidimArray<Complex > &out,

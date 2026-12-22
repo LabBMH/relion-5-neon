@@ -484,6 +484,106 @@ inline std::shared_ptr<const CropCircleMask> getCropCircleMask(
 	return result;
 }
 
+struct GriddingPreCorrectMask
+{
+	std::vector<double> weights;
+};
+
+struct GriddingPreCorrectKey
+{
+	int w;
+	int h;
+	uint64_t crop_rad_bits;
+
+	bool operator==(const GriddingPreCorrectKey& o) const
+	{
+		return w == o.w && h == o.h && crop_rad_bits == o.crop_rad_bits;
+	}
+
+	bool operator<(const GriddingPreCorrectKey& o) const
+	{
+		if (w != o.w) return w < o.w;
+		if (h != o.h) return h < o.h;
+		return crop_rad_bits < o.crop_rad_bits;
+	}
+};
+
+inline std::shared_ptr<const GriddingPreCorrectMask> getGriddingPreCorrectMask(
+		int w, int h, double crop_rad)
+{
+	const GriddingPreCorrectKey key{
+		w, h,
+		doubleToCanonicalBits(crop_rad)
+	};
+
+	struct ThreadLocalSlot
+	{
+		bool valid = false;
+		GriddingPreCorrectKey key{};
+		std::shared_ptr<const GriddingPreCorrectMask> mask;
+	};
+	thread_local ThreadLocalSlot tl_slot;
+	if (tl_slot.valid && tl_slot.key == key)
+	{
+		return tl_slot.mask;
+	}
+
+	static std::mutex cache_mu;
+	static std::map<GriddingPreCorrectKey, std::shared_ptr<const GriddingPreCorrectMask>> cache;
+
+	{
+		std::lock_guard<std::mutex> lk(cache_mu);
+		auto it = cache.find(key);
+		if (it != cache.end())
+		{
+			tl_slot.valid = true;
+			tl_slot.key = key;
+			tl_slot.mask = it->second;
+			return it->second;
+		}
+	}
+
+	std::shared_ptr<GriddingPreCorrectMask> mask(new GriddingPreCorrectMask());
+	const double mx = w / 2;
+	const double my = h / 2;
+	const double eps = 1.0;
+	const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+	mask->weights.resize(n);
+
+	for (int y = 0; y < h; y++)
+	{
+		const double yy = y - my;
+		const double yy2 = yy * yy;
+		const int row_off = y * w;
+		for (int x = 0; x < w; x++)
+		{
+			const double xx = x - mx;
+			const double r = sqrt(xx * xx + yy2);
+			double c;
+			if (r < eps) c = 1.0;
+			else if (r < crop_rad - eps) c = r / sin(PI * r / crop_rad);
+			else c = 0.0;
+			mask->weights[row_off + x] = c;
+		}
+	}
+
+	std::shared_ptr<const GriddingPreCorrectMask> result = mask;
+	{
+		std::lock_guard<std::mutex> lk(cache_mu);
+		if (cache.size() >= 64)
+		{
+			cache.clear();
+		}
+		auto inserted = cache.emplace(key, result);
+		result = inserted.first->second;
+	}
+
+	tl_slot.valid = true;
+	tl_slot.key = key;
+	tl_slot.mask = result;
+	return result;
+}
+
 } // namespace tomo_extraction_detail
 
 template <typename T>
@@ -647,6 +747,81 @@ void TomoExtraction::griddingPreCorrect(
 
 	const double crop_rad = mx - boundary;
 	const double eps = 1.0;
+
+	static const int subtomo_opt = relion_tomo::parseToggleEnv("RELION_TOMO_SUBTOMO_OPT", 1);
+	const int cpu_opt = relion_tomo::cpuOptMode();
+	const int opt_mode = (cpu_opt == 0 || subtomo_opt == 0) ? 0 : std::max(cpu_opt, subtomo_opt);
+
+	if (opt_mode > 0 && w > 0 && h > 0 && fc > 0)
+	{
+		BufferedImage<T> frame0_orig;
+		if (opt_mode == 2)
+		{
+			frame0_orig.resize(w, h);
+			for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++)
+			{
+				frame0_orig(x, y) = stack(x, y, 0);
+			}
+		}
+
+		const std::shared_ptr<const tomo_extraction_detail::GriddingPreCorrectMask> mask =
+				tomo_extraction_detail::getGriddingPreCorrectMask(w, h, crop_rad);
+		const double* w_ptr = mask->weights.data();
+		const size_t slice_elems = static_cast<size_t>(w) * static_cast<size_t>(h);
+
+		const bool use_omp = (num_threads > 1 && fc > 1 && !omp_in_parallel());
+		#pragma omp parallel for num_threads(num_threads) if(use_omp)
+		for (int f = 0; f < fc; f++)
+		{
+			T* slice = stack.getData() + static_cast<size_t>(f) * slice_elems;
+			for (size_t i = 0; i < slice_elems; i++)
+			{
+				slice[i] *= w_ptr[i];
+			}
+		}
+
+		if (opt_mode == 2)
+		{
+			bool all_finite = true;
+			double max_diff = 0.0;
+			double max_ref = 0.0;
+			for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++)
+			{
+				const double xx = x - mx;
+				const double yy = y - my;
+				const double r = sqrt(xx * xx + yy * yy);
+				double c;
+				if (r < eps) c = 1.0;
+				else if (r < crop_rad - eps) c = r / sin(PI * r / crop_rad);
+				else c = 0.0;
+
+				const T ref_val = static_cast<T>(frame0_orig(x, y) * c);
+				const T got_val = stack(x, y, 0);
+				const double gd = static_cast<double>(got_val);
+				const double rd = static_cast<double>(ref_val);
+				if (!std::isfinite(gd) || !std::isfinite(rd))
+				{
+					all_finite = false;
+					break;
+				}
+				const double d = std::abs(gd - rd);
+				const double rv = std::abs(rd);
+				if (d > max_diff) max_diff = d;
+				if (rv > max_ref) max_ref = rv;
+			}
+			const double lim = 1e-5 * std::max(1.0, max_ref);
+			if (!all_finite || !(max_diff <= lim))
+			{
+				std::ostringstream oss;
+				oss << "TomoExtraction::griddingPreCorrect: cached radial LUT self-check failed (all_finite="
+				    << (all_finite ? 1 : 0) << ", max_diff=" << max_diff << ", limit=" << lim << ")";
+				relion_tomo::reportSelfCheckFailure(oss.str());
+			}
+		}
+		return;
+	}
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (int f = 0; f < fc; f++)

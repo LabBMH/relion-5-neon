@@ -17,6 +17,11 @@ class TomogramSet;
 class Tomogram;
 class AberrationsCache;
 
+namespace relion_tomo
+{
+class TomoMpiWorkQueue;
+}
+
 
 class SubtomoProgram
 {
@@ -111,7 +116,8 @@ class SubtomoProgram
 				double relative_box_scale,
 				int verbose,
 				BufferedImage<float>& sum_data,
-				BufferedImage<float>& sum_weights );
+				BufferedImage<float>& sum_weights,
+				relion_tomo::TomoMpiWorkQueue* mpi_queue = nullptr );
 
 private:
 

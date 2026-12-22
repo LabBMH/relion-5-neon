@@ -19,6 +19,8 @@
  ***************************************************************************/
 
 #include "src/ml_model.h"
+#include "src/cpu_skip_align_kernels.h"
+#include "src/pool_prefetch.h"
 #include <cmath>
 #include <cstdlib>
 #include "src/i49_writer.h"
@@ -2195,6 +2197,198 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, 
 	                              (dst_tex_arrays_3d == NULL || dst_tex_arrays_3d->empty() || dst_tex_arrays_3d->size() == (size_t)n_ppref) &&
 	                              !in_parallel);
 
+	// CPU-SA4: RAM-aware class-parallel 3D CPU setFourierTransformMaps
+	const int par3d_m = cpu_sa::par3dMode();
+	const bool do_cpu_par_3d = (!do_omp_2d && !do_multi_gpu_3d && !do_gpu && ref_dim == 3 &&
+	                            n_ppref > 1 && nr_bodies == 1 && nr_threads > 1 && !in_parallel &&
+	                            par3d_m > 0);
+	if (do_cpu_par_3d)
+	{
+		int n_heavy = 0;
+		for (int ic = 0; ic < n_ppref; ic++)
+		{
+			if (PPrefRank.size() <= 1 || PPrefRank[ic])
+				n_heavy++;
+		}
+		if (n_heavy > 1)
+		{
+			int padoridim = ROUND(padding_factor * (RFLOAT)ori_size);
+			padoridim += (padoridim % 2);
+			const uint64_t pd = (uint64_t)std::max(1, padoridim);
+			const uint64_t ws_bytes = std::max<uint64_t>(1ULL << 20, 4ULL * pd * pd * pd * (uint64_t)sizeof(RFLOAT));
+			const uint64_t avail_ram = PoolPrefetch::queryAvailableRamBytes();
+			uint64_t rank_div = (PPrefRank.size() > 1 && n_heavy > 0)
+				? (uint64_t)std::max(1, (n_ppref + n_heavy - 1) / n_heavy)
+				: 1ULL;
+			const char *lsize_env = std::getenv("OMPI_COMM_WORLD_LOCAL_SIZE");
+			if (lsize_env == NULL || lsize_env[0] == '\0') lsize_env = std::getenv("PMI_LOCAL_SIZE");
+			if (lsize_env != NULL && lsize_env[0] != '\0')
+				rank_div = std::max<uint64_t>(rank_div, (uint64_t)std::max(1, std::atoi(lsize_env) - 1));
+			int max_by_ram = (avail_ram > 0)
+				? (int)std::max<uint64_t>(1ULL, (uint64_t)((double)avail_ram * 0.70) / (ws_bytes * rank_div))
+				: 1;
+			const int cand_par = std::min<int>(n_heavy, std::min<int>(nr_threads, max_by_ram));
+			const int n_cls_par = (par3d_m == 2 || cand_par >= 6 || (cand_par >= 2 && cand_par == nr_threads)) ? cand_par : 1;
+			if (n_cls_par > 1)
+			{
+				const int sub_thr = std::max(1, nr_threads / n_cls_par);
+
+				auto runOneClassCpu = [&](int iclass, int c_threads, FourierTransformer *ltrans)
+				{
+					const bool do_heavy = (PPrefRank.size() > 1) ? PPrefRank[iclass] : true;
+					MultidimArray<RFLOAT> Irefp_storage;
+					MultidimArray<RFLOAT> *Irefp_ptr = &Irefp_storage;
+					if (!do_heavy)
+					{
+						Irefp_storage.reshape(2, 2, 2);
+					}
+					else if (focused_mask != NULL && NZYXSIZE(*focused_mask) > 0)
+					{
+						const bool com_nonzero = (focused_com != NULL && focused_com->size() >= 3 &&
+							(XX(*focused_com) != (RFLOAT)0. || YY(*focused_com) != (RFLOAT)0. || ZZ(*focused_com) != (RFLOAT)0.));
+						if (com_nonzero)
+						{
+							MultidimArray<RFLOAT> tmp_masked;
+							if (Iref[iclass].sameShape(*focused_mask))
+							{
+								tmp_masked.reshape(Iref[iclass]);
+								const long int nsz = (long int)MULTIDIM_SIZE(Iref[iclass]);
+								const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[iclass]);
+								const RFLOAT *msk_p = MULTIDIM_ARRAY(*focused_mask);
+								RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
+								for (long int n = 0; n < nsz; n++)
+									dst_p[n] = ref_p[n] * msk_p[n];
+							}
+							else
+							{
+								tmp_masked = Iref[iclass] * (*focused_mask);
+							}
+							tmp_masked.setXmippOrigin();
+							Irefp_storage.reshape(tmp_masked);
+							Irefp_storage.setXmippOrigin();
+							translate(tmp_masked, Irefp_storage, -(*focused_com), DONT_WRAP);
+						}
+						else
+						{
+							if (Iref[iclass].sameShape(*focused_mask))
+							{
+								Irefp_storage.reshape(Iref[iclass]);
+								const long int nsz = (long int)MULTIDIM_SIZE(Iref[iclass]);
+								const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[iclass]);
+								const RFLOAT *msk_p = MULTIDIM_ARRAY(*focused_mask);
+								RFLOAT *dst_p = MULTIDIM_ARRAY(Irefp_storage);
+								for (long int n = 0; n < nsz; n++)
+									dst_p[n] = ref_p[n] * msk_p[n];
+							}
+							else
+							{
+								Irefp_storage = Iref[iclass] * (*focused_mask);
+							}
+							Irefp_storage.setXmippOrigin();
+						}
+					}
+					else
+					{
+						Irefp_ptr = &Iref[iclass];
+					}
+
+					if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+					{
+						PPref[iclass].computeFourierTransformMap(
+							*Irefp_ptr, tau2_class[iclass], current_size, c_threads, true, do_heavy,
+							min_ires, fourier_mask, false, 0, -1, ltrans, NULL, NULL);
+					}
+					else
+					{
+						MultidimArray<RFLOAT> dummy;
+						PPref[iclass].computeFourierTransformMap(
+							*Irefp_ptr, dummy, current_size, c_threads, true, do_heavy,
+							min_ires, fourier_mask, false, 0, -1, ltrans, NULL, NULL);
+					}
+				};
+
+				{
+					ScopedFftwPlanThreads fftw_guard(sub_thr);
+					std::exception_ptr eptr = nullptr;
+					#pragma omp parallel num_threads(n_cls_par)
+					{
+						FourierTransformer ltransformer;
+						#pragma omp for schedule(dynamic, 1)
+						for (int iclass = 0; iclass < n_ppref; iclass++)
+						{
+							if (eptr)
+								continue;
+							try
+							{
+								runOneClassCpu(iclass, sub_thr, &ltransformer);
+							}
+							catch (...)
+							{
+								#pragma omp critical(MlModel_setFT_cpu3d_exc)
+								{
+									if (!eptr)
+										eptr = std::current_exception();
+								}
+							}
+						}
+					}
+					if (eptr)
+						std::rethrow_exception(eptr);
+				}
+
+				static std::atomic<bool> cpu3d_setft_checked{false};
+				if (par3d_m == 2 && !cpu3d_setft_checked.exchange(true))
+				{
+					std::vector<MultidimArray<Complex> > par_data((size_t)n_ppref);
+					std::vector<MultidimArray<RFLOAT> > par_tau((size_t)n_ppref);
+					for (int ic = 0; ic < n_ppref; ic++)
+					{
+						par_data[ic] = PPref[ic].data;
+						if (update_tau2_spectra && ic < nr_classes * nr_bodies)
+							par_tau[ic] = tau2_class[ic];
+					}
+					for (int ic = 0; ic < n_ppref; ic++)
+						runOneClassCpu(ic, nr_threads, NULL);
+
+					double max_rel = 0.0;
+					for (int ic = 0; ic < n_ppref; ic++)
+					{
+						const long int nsz = (long int)MULTIDIM_SIZE(PPref[ic].data);
+						if (nsz != (long int)MULTIDIM_SIZE(par_data[ic]))
+							REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 setFourierTransformMaps shape mismatch");
+						const Complex *a = MULTIDIM_ARRAY(par_data[ic]);
+						const Complex *b = MULTIDIM_ARRAY(PPref[ic].data);
+						double num = 0.0, den = 0.0;
+						for (long int n = 0; n < nsz; n++)
+						{
+							const double dr = (double)a[n].real - (double)b[n].real;
+							const double di = (double)a[n].imag - (double)b[n].imag;
+							if (!std::isfinite(dr) || !std::isfinite(di))
+								REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 setFourierTransformMaps non-finite value");
+							num += dr * dr + di * di;
+							den += (double)b[n].real * (double)b[n].real + (double)b[n].imag * (double)b[n].imag;
+						}
+						const double rel = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+						if (rel > max_rel) max_rel = rel;
+						PPref[ic].data = par_data[ic];
+						if (update_tau2_spectra && ic < nr_classes * nr_bodies)
+							tau2_class[ic] = par_tau[ic];
+					}
+#ifdef RELION_SINGLE_PRECISION
+					const double tol = 1e-5;
+#else
+					const double tol = 1e-11;
+#endif
+					if (max_rel > tol)
+						REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 setFourierTransformMaps self-check FAILED: rel=" + std::to_string(max_rel));
+					std::cout << " [RELION_CPU_3D_CLASS_PAR=2] setFourierTransformMaps PASS (n_cls_par=" << n_cls_par
+					          << ", sub_thr=" << sub_thr << ", max_rel=" << max_rel << ")" << std::endl;
+				}
+				return;
+			}
+		}
+	}
+
 	if (do_omp_2d)
 	{
 		const int n_omp = std::min(nr_threads, n_ppref);
@@ -2951,24 +3145,82 @@ void MlWsumModel::initZeros(bool skip_bpref_zero)
 	sigma2_psi = 0.;
 
 	// Set all weighted sums to zero
+	const int n_cb = nr_classes * nr_bodies;
+	const bool par_zero = (!skip_bpref_zero && cpu_sa::par3dMode() > 0)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 
-	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+	if (par_zero && n_cb > 0)
 	{
-		if (skip_bpref_zero)
+		std::vector<int> bp_indices;
+		bp_indices.reserve(pseudo_halfsets ? (size_t)(2 * n_cb) : (size_t)n_cb);
+		for (int iclass = 0; iclass < n_cb; iclass++)
 		{
 			BPref[iclass].initialiseDataAndWeight(current_size);
+			bp_indices.push_back(iclass);
 			if (pseudo_halfsets)
+			{
 				BPref[iclass + nr_classes].initialiseDataAndWeight(current_size);
-		}
-		else
-		{
-			BPref[iclass].initZeros(current_size);
-			if (pseudo_halfsets)
-				BPref[iclass + nr_classes].initZeros(current_size);
+				bp_indices.push_back(iclass + nr_classes);
+			}
+			pdf_direction[iclass].initZeros();
 		}
 
-		// Assume pdf_direction is already of the right size...
-		pdf_direction[iclass].initZeros();
+		if (bp_indices.size() > 1)
+		{
+			#pragma omp parallel for schedule(static)
+			for (size_t bi = 0; bi < bp_indices.size(); bi++)
+			{
+				BackProjector &bp = BPref[bp_indices[bi]];
+				bp.data.initZeros();
+				bp.weight.initZeros();
+			}
+		}
+		else if (bp_indices.size() == 1)
+		{
+			BackProjector &bp = BPref[bp_indices[0]];
+			const long int zdim = ZSIZE(bp.data);
+			const long int yxdim = bp.data.yxdim;
+			if (zdim > 1 && NZYXSIZE(bp.data) > 262144)
+			{
+				Complex *dp = MULTIDIM_ARRAY(bp.data);
+				RFLOAT *wp = MULTIDIM_ARRAY(bp.weight);
+				#pragma omp parallel for schedule(static)
+				for (long int z = 0; z < zdim; z++)
+				{
+					std::memset(dp + (size_t)z * (size_t)yxdim, 0, (size_t)yxdim * sizeof(Complex));
+					std::memset(wp + (size_t)z * (size_t)yxdim, 0, (size_t)yxdim * sizeof(RFLOAT));
+				}
+			}
+			else
+			{
+				bp.data.initZeros();
+				bp.weight.initZeros();
+			}
+		}
+	}
+	else
+	{
+		for (int iclass = 0; iclass < n_cb; iclass++)
+		{
+			if (skip_bpref_zero)
+			{
+				BPref[iclass].initialiseDataAndWeight(current_size);
+				if (pseudo_halfsets)
+					BPref[iclass + nr_classes].initialiseDataAndWeight(current_size);
+			}
+			else
+			{
+				BPref[iclass].initZeros(current_size);
+				if (pseudo_halfsets)
+					BPref[iclass + nr_classes].initZeros(current_size);
+			}
+
+			// Assume pdf_direction is already of the right size...
+			pdf_direction[iclass].initZeros();
+		}
 	}
 
 	for (int iclass = 0; iclass < nr_classes; iclass++)

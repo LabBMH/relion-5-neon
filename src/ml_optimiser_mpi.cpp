@@ -20,6 +20,7 @@
 #include "src/ml_optimiser_mpi.h"
 #include "src/peer_memory.h"
 #include "src/ml_optimiser.h"
+#include "src/cpu_skip_align_kernels.h"
 #include "src/blush_daemon.h"
 #include "src/pool_prefetch.h"
 #include "src/local_cache.h"
@@ -4328,6 +4329,81 @@ void MlOptimiserMpi::symmetriseReconstructions()
 		return;
 	}
 
+	// CPU-SA4: Class-parallel 3D C1 symmetriseReconstructions on CPU
+	if (!canParalleliseClasses2D() && cpu_sa::par3dMode() > 0 && !do_gpu &&
+	    mymodel.ref_dim == 3 && mymodel.nr_classes > 1 && mymodel.nr_bodies == 1 &&
+	    !do_helical_refine && nr_threads > 1)
+	{
+		bool all_c1 = true;
+		std::vector<int> owned_sym_classes;
+		owned_sym_classes.reserve(mymodel.nr_classes);
+		for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+		{
+			if (mymodel.pdf_class[iclass] <= 0.)
+				continue;
+			bool need_sym = do_grad;
+			if (!need_sym)
+			{
+				if (do_split_random_halves)
+				{
+					int reconstruct_rank1 = 2 * (iclass % ((node->size - 1) / 2)) + 1;
+					int reconstruct_rank2 = 2 * (iclass % ((node->size - 1) / 2)) + 2;
+					need_sym = (node->rank == 1 || node->rank == 2 ||
+					            node->rank == reconstruct_rank1 || node->rank == reconstruct_rank2);
+				}
+				else
+				{
+					int reconstruct_rank = iclass % (node->size - 1) + 1;
+					need_sym = (node->rank == reconstruct_rank);
+					if (do_keep_debug_reconstruct_files && node->rank == 1)
+						need_sym = true;
+#ifdef DEBUG_RECONSTRUCTION
+					if (node->rank == 1)
+						need_sym = true;
+#endif
+				}
+			}
+			if (!need_sym)
+				continue;
+			if (wsum_model.BPref[iclass].SL.SymsNo() != 0 ||
+			    (grad_pseudo_halfsets && wsum_model.BPref[iclass + mymodel.nr_classes].SL.SymsNo() != 0))
+			{
+				all_c1 = false;
+				break;
+			}
+			owned_sym_classes.push_back(iclass);
+		}
+		if (all_c1 && owned_sym_classes.size() > 1)
+		{
+			std::exception_ptr eptr = nullptr;
+			const int n_omp = std::min<int>(nr_threads, (int)owned_sym_classes.size());
+			#pragma omp parallel for schedule(dynamic, 1) num_threads(n_omp)
+			for (size_t idx = 0; idx < owned_sym_classes.size(); idx++)
+			{
+				if (eptr)
+					continue;
+				const int iclass = owned_sym_classes[idx];
+				try
+				{
+					wsum_model.BPref[iclass].enforceHermitianSymmetry(1);
+					if (grad_pseudo_halfsets)
+						wsum_model.BPref[iclass + mymodel.nr_classes].enforceHermitianSymmetry(1);
+				}
+				catch (...)
+				{
+					#pragma omp critical(MlOptMpi_sym3d_exc)
+					{
+						if (!eptr)
+							eptr = std::current_exception();
+					}
+				}
+			}
+			if (eptr)
+				std::rethrow_exception(eptr);
+			return;
+		}
+	}
+
 	const bool use_gpu_sym = (do_gpu && !gpuDevices.empty());
 	for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
 	{
@@ -5245,6 +5321,227 @@ void MlOptimiserMpi::maximization()
 					i49w::flush();
 					i49_flush_guard.active = false;
 				}
+			}
+		}
+		RCTOC(timer, RCT_1);
+	}
+	else if (cpu_sa::par3dMode() > 0 && !do_gpu && mymodel.ref_dim == 3 &&
+	         !do_blush && !do_external_reconstruct && mymodel.nr_bodies == 1 &&
+	         mymodel.nr_classes > 1 && !do_split_random_halves &&
+	         !do_sequential_halves_recons && !do_auto_refine &&
+	         fn_local_symmetry_masks.empty() && !do_helical_refine &&
+	         nr_threads > 1 && node->size > 1)
+	{
+		// CPU-SA4: RAM-aware multi-class 3D CPU maximization() per MPI follower
+		RCTIC(timer, RCT_1);
+		const int par3d_mode = cpu_sa::par3dMode();
+		std::vector<int> owned_classes;
+		owned_classes.reserve(mymodel.nr_classes);
+		for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+		{
+			if (wsum_model.pdf_class[iclass] > 0.)
+			{
+				const int reconstruct_rank1 = iclass % (node->size - 1) + 1;
+				if (node->rank == reconstruct_rank1 &&
+				    (wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+				{
+					owned_classes.push_back(iclass);
+				}
+			}
+			else if (!do_grad)
+			{
+				mymodel.Iref[iclass].initZeros();
+			}
+		}
+
+		if (!node->isLeader() && !owned_classes.empty())
+		{
+			auto reconstructOwnedClass = [&](int iclass, int sub_threads, FourierTransformer *ltrans)
+			{
+				(wsum_model.BPref[iclass]).updateSSNRarrays(
+					mymodel.tau2_fudge_factor,
+					mymodel.tau2_class[iclass],
+					mymodel.sigma2_class[iclass],
+					mymodel.data_vs_prior_class[iclass],
+					mymodel.fourier_coverage_class[iclass],
+					mymodel.fsc_halves_class[0],
+					avgctf2,
+					false,
+					(do_join_random_halves || do_always_join_random_halves),
+					do_correct_tau2_by_avgctf2);
+
+				if (do_grad)
+				{
+					(wsum_model.BPref[iclass]).reconstructGrad(
+						mymodel.Iref[iclass],
+						mymodel.fsc_halves_class[iclass],
+						grad_current_stepsize,
+						mymodel.tau2_fudge_factor,
+						mymodel.getPixelFromResolution(1./grad_min_resol),
+						false,
+						false,
+						sub_threads,
+						false,
+						0,
+						0,
+						ltrans);
+				}
+				else
+				{
+					(wsum_model.BPref[iclass]).reconstruct(
+						mymodel.Iref[iclass],
+						gradient_refine ? 0 : gridding_nr_iter,
+						do_map,
+						mymodel.tau2_class[iclass],
+						mymodel.tau2_fudge_factor,
+						wsum_model.pdf_class[iclass],
+						minres_map,
+						false,
+						0,
+						false,
+						0,
+						0,
+						ltrans);
+				}
+				if (do_focused_center_pivot && focusedComIsNonZero())
+				{
+					mymodel.Iref[iclass].setXmippOrigin();
+					selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+				}
+			};
+
+			int n_cls_par = 1;
+			int sub_thr = nr_threads;
+			if (owned_classes.size() > 1)
+			{
+				const uint64_t pad_sz = (uint64_t)std::max(1, wsum_model.BPref[owned_classes[0]].pad_size);
+				const uint64_t ws_bytes = std::max<uint64_t>(1ULL << 20, 5ULL * pad_sz * pad_sz * pad_sz * (uint64_t)sizeof(RFLOAT));
+				const uint64_t avail_ram = PoolPrefetch::queryAvailableRamBytes();
+				const uint64_t rank_div = (uint64_t)std::max(1, node->size - 1);
+				const int max_by_ram = (avail_ram > 0)
+					? (int)std::max<uint64_t>(1ULL, (uint64_t)((double)avail_ram * 0.70) / (ws_bytes * rank_div))
+					: 1;
+				const int cand_par = std::min<int>((int)owned_classes.size(), std::min<int>(nr_threads, max_by_ram));
+				if (par3d_mode == 2 || cand_par >= 6 || (cand_par >= 2 && cand_par == nr_threads))
+				{
+					n_cls_par = cand_par;
+					sub_thr = std::max<int>(1, nr_threads / n_cls_par);
+				}
+			}
+
+			if (n_cls_par > 1)
+			{
+				const bool do_self_check = (par3d_mode == 2 && !cpu_sa_par3d_max_checked);
+				std::vector<MultidimArray<Complex> > snap_bp_data;
+				std::vector<MultidimArray<RFLOAT> > snap_bp_weight, snap_tau2, snap_sig2, snap_dvp, snap_fc, snap_iref;
+				if (do_self_check)
+				{
+					const size_t na = owned_classes.size();
+					snap_bp_data.resize(na);
+					snap_bp_weight.resize(na);
+					snap_tau2.resize(na);
+					snap_sig2.resize(na);
+					snap_dvp.resize(na);
+					snap_fc.resize(na);
+					snap_iref.resize(na);
+					for (size_t idx = 0; idx < na; idx++)
+					{
+						const int ic = owned_classes[idx];
+						snap_bp_data[idx] = wsum_model.BPref[ic].data;
+						snap_bp_weight[idx] = wsum_model.BPref[ic].weight;
+						snap_tau2[idx] = mymodel.tau2_class[ic];
+						snap_sig2[idx] = mymodel.sigma2_class[ic];
+						snap_dvp[idx] = mymodel.data_vs_prior_class[ic];
+						snap_fc[idx] = mymodel.fourier_coverage_class[ic];
+						snap_iref[idx] = mymodel.Iref[ic];
+					}
+				}
+
+				{
+					ScopedFftwPlanThreads fftw_guard(sub_thr);
+					std::exception_ptr eptr = nullptr;
+					#pragma omp parallel num_threads(n_cls_par)
+					{
+						FourierTransformer ltransformer;
+						#pragma omp for schedule(dynamic, 1)
+						for (size_t idx = 0; idx < owned_classes.size(); idx++)
+						{
+							if (eptr)
+								continue;
+							try
+							{
+								reconstructOwnedClass(owned_classes[idx], sub_thr, &ltransformer);
+							}
+							catch (...)
+							{
+								#pragma omp critical(MlOptMpi_max3d_cpu_exc)
+								{
+									if (!eptr)
+										eptr = std::current_exception();
+								}
+							}
+						}
+					}
+					if (eptr)
+						std::rethrow_exception(eptr);
+				}
+
+				if (do_self_check)
+				{
+					const size_t na = owned_classes.size();
+					std::vector<MultidimArray<RFLOAT> > par_iref(na);
+					for (size_t idx = 0; idx < na; idx++)
+					{
+						const int ic = owned_classes[idx];
+						par_iref[idx] = mymodel.Iref[ic];
+						wsum_model.BPref[ic].data = snap_bp_data[idx];
+						wsum_model.BPref[ic].weight = snap_bp_weight[idx];
+						mymodel.tau2_class[ic] = snap_tau2[idx];
+						mymodel.sigma2_class[ic] = snap_sig2[idx];
+						mymodel.data_vs_prior_class[ic] = snap_dvp[idx];
+						mymodel.fourier_coverage_class[ic] = snap_fc[idx];
+						mymodel.Iref[ic] = snap_iref[idx];
+					}
+					double max_rel = 0.0;
+					for (size_t idx = 0; idx < na; idx++)
+					{
+						const int ic = owned_classes[idx];
+						reconstructOwnedClass(ic, nr_threads, NULL);
+						const long int nsz = (long int)MULTIDIM_SIZE(mymodel.Iref[ic]);
+						if (nsz != (long int)MULTIDIM_SIZE(par_iref[idx]))
+							REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 MPI maximization shape mismatch");
+						const RFLOAT *a = MULTIDIM_ARRAY(par_iref[idx]);
+						const RFLOAT *b = MULTIDIM_ARRAY(mymodel.Iref[ic]);
+						double num = 0.0, den = 0.0;
+						for (long int n = 0; n < nsz; n++)
+						{
+							const double d = (double)a[n] - (double)b[n];
+							if (!std::isfinite(d))
+								REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 MPI maximization non-finite voxel");
+							num += d * d;
+							den += (double)b[n] * (double)b[n];
+						}
+						const double rel = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+						if (rel > max_rel) max_rel = rel;
+						mymodel.Iref[ic] = par_iref[idx];
+					}
+#ifdef RELION_SINGLE_PRECISION
+					const double tol = 1e-4;
+#else
+					const double tol = 1e-10;
+#endif
+					if (max_rel > tol)
+						REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 MPI maximization self-check FAILED: max_rel=" + std::to_string(max_rel));
+					std::cout << " [RELION_CPU_3D_CLASS_PAR=2] MPI maximization PASS (rank=" << node->rank
+					          << ", n_cls_par=" << n_cls_par << ", sub_thr=" << sub_thr
+					          << ", max_rel=" << max_rel << ")" << std::endl;
+					cpu_sa_par3d_max_checked = true;
+				}
+			}
+			else
+			{
+				for (size_t idx = 0; idx < owned_classes.size(); idx++)
+					reconstructOwnedClass(owned_classes[idx], nr_threads, NULL);
 			}
 		}
 		RCTOC(timer, RCT_1);

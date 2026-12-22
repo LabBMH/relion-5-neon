@@ -772,6 +772,68 @@ public:
 	// Per-class/body BPref locks (sized dynamically to wsum_model.BPref.size())
 	std::vector<omp_lock_t> class_bpref_locks;
 
+	// CPU-SA2: Lock-free per-thread weighted-sum accumulator (merged deterministically after pool loop)
+	struct ThreadWsumAccum
+	{
+		bool active = false;
+		bool has_stmulti = false;
+		std::vector<MultidimArray<RFLOAT> > sigma2_noise;
+		std::vector<MultidimArray<RFLOAT> > sumw_ctf2;
+		std::vector<MultidimArray<RFLOAT> > sumw_stMulti;
+		std::vector<RFLOAT> sumw_group;
+		std::vector<RFLOAT> wsum_signal_product;
+		std::vector<RFLOAT> wsum_reference_power;
+		std::vector<RFLOAT> pdf_class;
+		std::vector<RFLOAT> prior_offsetx_class;
+		std::vector<RFLOAT> prior_offsety_class;
+		RFLOAT sigma2_offset = 0.;
+		RFLOAT avg_norm_correction = 0.;
+		RFLOAT LL = 0.;
+		RFLOAT ave_Pmax = 0.;
+
+		void reset(const MlWsumModel &wsum_model);
+		void mergeInto(MlWsumModel &wsum_model, bool do_scale_correction, bool do_norm_correction, int nr_bodies, int ref_dim) const;
+	};
+
+	// CPU-SA3: Persistent per-thread workspace across particles in expectationSomeParticles
+	struct ThreadExpWorkspace
+	{
+		std::vector<MultidimArray<Complex > > exp_Fimg;
+		std::vector<MultidimArray<Complex > > exp_Fimg_nomask;
+		std::vector<std::vector<MultidimArray<Complex > > > exp_local_Fimgs_shifted;
+		std::vector<std::vector<MultidimArray<Complex > > > exp_local_Fimgs_shifted_nomask;
+		std::vector<MultidimArray<RFLOAT> > exp_Fctf;
+		std::vector<MultidimArray<RFLOAT> > exp_local_Fctf;
+		std::vector<MultidimArray<RFLOAT> > exp_power_imgs;
+		std::vector<int> exp_pointer_dir_nonzeroprior;
+		std::vector<int> exp_pointer_psi_nonzeroprior;
+		std::vector<RFLOAT> exp_directions_prior;
+		std::vector<RFLOAT> exp_psi_prior;
+		std::vector<RFLOAT> exp_local_sqrtXi2;
+		std::vector<RFLOAT> exp_highres_Xi2_img;
+		MultidimArray<RFLOAT> exp_Mweight;
+		MultidimArray<RFLOAT> exp_STMulti;
+		MultidimArray<RFLOAT> exp_local_Minvsigma2;
+		MultidimArray<bool> exp_Mcoarse_significant;
+		bool local_cache_valid = false;
+		bool nomask_shifted_valid = false;
+
+		void clear();
+	};
+
+	// CPU-SA1/SA2/SA3/SA4 runtime state
+	BPrefHybridContext cpu_sa_bpref_ctx;
+	std::vector<ThreadWsumAccum> cpu_sa_wsum_accum;
+	std::vector<ThreadExpWorkspace> cpu_sa_exp_workspaces;
+	bool cpu_sa_hybrid_bp_active = false;
+	bool cpu_sa_bp_force_stock = false;
+	bool cpu_sa_bp_checked_this_iter = false;
+	std::atomic<int> cpu_sa_fused_diff_checks{0};
+	std::atomic<int> cpu_sa_fused_wsum_checks{0};
+	std::atomic<int> cpu_sa_prep_mnoise_checks{0};
+	std::atomic<int> cpu_sa_prep_shift_checks{0};
+	bool cpu_sa_par3d_max_checked = false;
+
 	// Persistent MRCS file-descriptor cache and async pool loader across iterations
 	MrcsFastReader::MrcsFdCache mrcs_fd_cache;
 	PoolPrefetch::AsyncPoolLoader persistent_async_loader;
@@ -1339,7 +1401,9 @@ public:
 			std::vector<RFLOAT> &exp_local_sqrtXi2,
 			MultidimArray<RFLOAT> &exp_local_Minvsigma2,
 			MultidimArray<RFLOAT> &exp_STweight,
-			MultidimArray<RFLOAT> &exp_local_STMulti);
+			MultidimArray<RFLOAT> &exp_local_STMulti,
+			bool force_refresh_ctf_invsig = false,
+			bool skip_nomask_shift = false);
 
 	// Given exp_Mcoarse_significant, check for iorient whether any of the particles has any significant (coarsely sampled) translation
 	bool isSignificantAnyImageAnyTranslation(long int iorient,
@@ -1367,7 +1431,11 @@ public:
 			std::vector<MultidimArray<Complex > > *cached_Fref = NULL,
 			Matrix2D<RFLOAT> *cached_A = NULL,
 			std::vector<double> *pps_xa_out = NULL,
-			std::vector<double> *pps_aa_out = NULL);
+			std::vector<double> *pps_aa_out = NULL,
+			bool force_refresh_ctf_invsig = false,
+			std::vector<MultidimArray<Complex > > *exp_Fimg_nomask_pair = NULL,
+			std::vector<std::vector<MultidimArray<Complex > > > *exp_local_Fimgs_shifted_nomask_pair = NULL,
+			bool *nomask_shifted_out = NULL);
 
 	// Convert all squared difference terms to weights.
 	// Also calculates exp_sum_weight and, for adaptive approach, also exp_significant_weight
@@ -1408,7 +1476,9 @@ public:
 			std::vector<RFLOAT> &exp_local_sqrtXi2,
 			MultidimArray<RFLOAT> &exp_STweight,
 			const std::vector<MultidimArray<Complex > > *cached_Fref = NULL,
-			const Matrix2D<RFLOAT> *cached_A = NULL);
+			const Matrix2D<RFLOAT> *cached_A = NULL,
+			int thread_id = -1,
+			bool skip_nomask_shift = false);
 
 	/** Monitor the changes in the optimal translations, orientations and class assignments for some particles */
 	void monitorHiddenVariableChanges(long int my_first_part_id, long int my_last_part_id);

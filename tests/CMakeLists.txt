@@ -4,6 +4,7 @@ add_executable(tests
 		multibody_host_mem.cpp
 		bp_compact.cpp
 		io_cache_hygiene.cpp
+		cpu_skip_align.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
