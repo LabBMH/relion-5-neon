@@ -11,6 +11,8 @@
  */
 #include "src/acc/cuda/a2_batch.cuh"
 #include "src/acc/cuda/e2_local_batch.cuh"
+#include "src/acc/cuda/cuda_helix.h"
+#include "src/helix.h"
 #include <unordered_map>
 
 #if A2_COMPILED
@@ -869,6 +871,15 @@ void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
 			RFLOAT yshift = oversampled_translations_y[0];
 			RFLOAT zshift = accMLO->shiftsIs3D ? oversampled_translations_z[0] : 0.;
 
+			if (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
+			{
+				const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+				const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+				const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+				transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift,
+						rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, HELICAL_TO_CART_COORDS);
+			}
+
 			m.trans_xyz[trans_x_offset + itrans] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
 			m.trans_xyz[trans_y_offset + itrans] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
 			m.trans_xyz[trans_z_offset + itrans] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
@@ -1492,7 +1503,8 @@ inline bool globalBlockEligible(MlClass *inst)
 			 b->mymodel.sigma2_rot <= 0. && b->mymodel.sigma2_tilt <= 0. && b->mymodel.sigma2_psi <= 0. &&
 			 !b->sampling.isRelax);
 	return batchSize() > 1 && (!ccIteration(b) || a9CcBatch()) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
-			effective_global_prior && !b->mydata.is_tomo && !b->do_helical_refine &&
+			effective_global_prior && !b->mydata.is_tomo &&
+			(!b->do_helical_refine || relion_helix::gpuOptMode() > 0) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 #ifdef RELION_PPS_EXP
 			!b->shouldUseDeepJointPPS() &&
@@ -1538,15 +1550,20 @@ template <class MlClass>
 inline bool e2LocalEligible(MlClass *inst)
 {
 	MlOptimiser *b = inst->baseMLO;
+	const bool helix_e2 = b->do_helical_refine && relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat();
+	const bool prior_sig_ok = helix_e2
+		? (b->mymodel.sigma2_tilt > 0. && b->mymodel.sigma2_psi > 0.)
+		: (b->mymodel.sigma2_rot > 0. && b->mymodel.sigma2_tilt > 0. && b->mymodel.sigma2_psi > 0.);
+	const int min_hp_order = helix_e2 ? 2 : 3;
 	return e2::mode() > 0 &&
 			(e2::mode() == 2 || (coarsePixelsMin(b) <= e2::maxP() &&
 			                     (relion_cuda::allowsTf32(inst->bundle->compute_capability_major) || e2::allowFp32() ||
 			                      (e2::gradResilient() > 0 && b->do_grad)))) &&
 			!ccIteration(b) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
 			b->mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
-			b->mymodel.sigma2_rot > 0. && b->mymodel.sigma2_tilt > 0. && b->mymodel.sigma2_psi > 0. &&
-			!b->sampling.isRelax && b->sampling.healpix_order >= 3 &&
-			!b->mydata.is_tomo && !b->do_helical_refine &&
+			prior_sig_ok &&
+			!b->sampling.isRelax && b->sampling.healpix_order >= min_hp_order &&
+			!b->mydata.is_tomo && (!b->do_helical_refine || helix_e2) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 #ifdef RELION_PPS_EXP
 			!b->shouldUseDeepJointPPS() &&
@@ -1895,8 +1912,20 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 									const double ps = (double)baseMLO->mydata.getImagePixelSize(m.op.part_id);
 									const double ox = (double)XX(m.op.old_offset);
 									const double oy = (double)YY(m.op.old_offset);
-									const double px_pr = (double)XX(m.op.prior);
-									const double py_pr = (double)YY(m.op.prior);
+									RFLOAT px_pr_r = XX(m.op.prior);
+									RFLOAT py_pr_r = YY(m.op.prior);
+									RFLOAT pz_pr_r = 0.;
+									const bool do_hel_off = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
+									if (do_hel_off && (px_pr_r * px_pr_r + py_pr_r * py_pr_r) > (RFLOAT)0.00001)
+									{
+										const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_ROT);
+										const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_TILT);
+										const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_PSI);
+										transformCartesianAndHelicalCoords(px_pr_r, py_pr_r, pz_pr_r, px_pr_r, py_pr_r, pz_pr_r,
+												rot_deg, tilt_deg, psi_deg, 2, CART_TO_HELICAL_COORDS);
+									}
+									const double px_pr = (double)px_pr_r;
+									const double py_pr = (double)py_pr_r;
 									if (sx2 >= 0.0001 && sy2 > 1e-12)
 									{
 										const double inv_2sx2 = 0.5 / sx2;
@@ -1906,7 +1935,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 										{
 											const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
 											const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
-											const double nl = (dx * dx * inv_2sx2 + dy * dy * inv_2sy2) * ps2;
+											const double nl = ((do_hel_off ? 0.0 : (dx * dx * inv_2sx2)) + dy * dy * inv_2sy2) * ps2;
 											h_nl_off[(size_t)b * (size_t)T + (size_t)it] = std::isfinite(nl) ? (float)nl : INFINITY;
 										}
 									}
@@ -2377,8 +2406,20 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 						const double ps = (double)baseMLO->mydata.getImagePixelSize(m.op.part_id);
 						const double ox = (double)XX(m.op.old_offset);
 						const double oy = (double)YY(m.op.old_offset);
-						const double px_pr = (double)XX(m.op.prior);
-						const double py_pr = (double)YY(m.op.prior);
+						RFLOAT px_pr_r = XX(m.op.prior);
+						RFLOAT py_pr_r = YY(m.op.prior);
+						RFLOAT pz_pr_r = 0.;
+						const bool do_hel_off = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
+						if (do_hel_off && (px_pr_r * px_pr_r + py_pr_r * py_pr_r) > (RFLOAT)0.00001)
+						{
+							const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_ROT);
+							const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_TILT);
+							const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_PSI);
+							transformCartesianAndHelicalCoords(px_pr_r, py_pr_r, pz_pr_r, px_pr_r, py_pr_r, pz_pr_r,
+									rot_deg, tilt_deg, psi_deg, 2, CART_TO_HELICAL_COORDS);
+						}
+						const double px_pr = (double)px_pr_r;
+						const double py_pr = (double)py_pr_r;
 						if (sx2 >= 0.0001 && sy2 > 1e-12)
 						{
 							const double inv_2sx2 = 0.5 / sx2;
@@ -2388,7 +2429,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 							{
 								const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
 								const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
-								const double nl = (dx * dx * inv_2sx2 + dy * dy * inv_2sy2) * ps2;
+								const double nl = ((do_hel_off ? 0.0 : (dx * dx * inv_2sx2)) + dy * dy * inv_2sy2) * ps2;
 								h_nl_off[(size_t)b * (size_t)T + (size_t)it] = std::isfinite(nl) ? (float)nl : INFINITY;
 							}
 						}
@@ -2623,7 +2664,7 @@ inline bool e1BatchEligible(MlClass *inst)
 	return e1::enabled() && d10cand::mode() == 1 && d8hist::mode() == 1 &&
 			b->adaptive_oversampling > 0 && b->adaptive_fraction < 1.0 &&
 			!ccIteration(b) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
-			!b->mydata.is_tomo && !b->do_helical_refine &&
+			!b->mydata.is_tomo && (!b->do_helical_refine || relion_helix::gpuOptMode() > 0) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 			!b->is_som_iter &&
 #ifdef RELION_PPS_EXP

@@ -25,6 +25,7 @@
  */
 
 #include "src/backprojector.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include "src/blush_daemon.h"
 #include "src/cpu_skip_align_kernels.h"
 #include <algorithm>
@@ -3822,7 +3823,7 @@ void BackProjector::symmetrise(int nr_helical_asu, RFLOAT helical_twist, RFLOAT 
 	enforceHermitianSymmetry(threads);
 
 	// Then apply helical and point group symmetry (order irrelevant?)
-	applyHelicalSymmetry(nr_helical_asu, helical_twist, helical_rise, threads);
+	applyHelicalSymmetry(nr_helical_asu, helical_twist, helical_rise, threads, use_gpu, gpu_dev_id);
 
 	applyPointGroupSymmetry(threads, use_gpu, gpu_dev_id, min_free_gpu_bytes);
 }
@@ -3857,12 +3858,49 @@ void BackProjector::enforceHermitianSymmetry(int nr_threads)
 	}
 }
 
-void BackProjector::applyHelicalSymmetry(int nr_helical_asu, RFLOAT helical_twist, RFLOAT helical_rise, int threads)
+void BackProjector::applyHelicalSymmetry(int nr_helical_asu, RFLOAT helical_twist, RFLOAT helical_rise, int threads,
+		bool use_gpu, int gpu_dev_id)
 {
 	if ( (nr_helical_asu < 2) || (ref_dim != 3) )
 		return;
 
 	int rmax2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
+
+#ifdef _CUDA_ENABLED
+	const int hsym_gpu_mode = relion_helix::symGpuMode();
+	MultidimArray<Complex> gpu_sum_data;
+	MultidimArray<RFLOAT> gpu_sum_weight;
+	bool gpu_sym_chk = false;
+	if (use_gpu && hsym_gpu_mode > 0 && STARTINGX(data) == 0 && STARTINGX(weight) == 0 &&
+	    ZSIZE(data) == ZSIZE(weight) && YSIZE(data) == YSIZE(weight) && XSIZE(data) == XSIZE(weight) &&
+	    STARTINGY(data) == STARTINGY(weight) && STARTINGZ(data) == STARTINGZ(weight) &&
+	    NSIZE(data) == 1 && NSIZE(weight) == 1)
+	{
+		gpu_sum_data.reshape(data);
+		gpu_sum_weight.reshape(weight);
+		const bool gpu_ok = relion_helix::cudaApplyHelicalSymmetry3D(
+			MULTIDIM_ARRAY(data), MULTIDIM_ARRAY(weight),
+			MULTIDIM_ARRAY(gpu_sum_data), MULTIDIM_ARRAY(gpu_sum_weight),
+			(int)XSIZE(data), (int)YSIZE(data), (int)ZSIZE(data),
+			STARTINGX(data), STARTINGY(data), STARTINGZ(data),
+			rmax2, ori_size, (double)padding_factor,
+			nr_helical_asu, (double)helical_twist, (double)helical_rise,
+			gpu_dev_id);
+		if (gpu_ok)
+		{
+			if (hsym_gpu_mode == 1)
+			{
+				data.moveFrom(gpu_sum_data);
+				weight.moveFrom(gpu_sum_weight);
+				return;
+			}
+			gpu_sym_chk = true;
+		}
+	}
+#else
+	(void)use_gpu;
+	(void)gpu_dev_id;
+#endif
 
 	Matrix2D<RFLOAT> R(4, 4); // A matrix from the list
 	MultidimArray<RFLOAT> sum_weight(weight);
@@ -3871,6 +3909,117 @@ void BackProjector::applyHelicalSymmetry(int nr_helical_asu, RFLOAT helical_twis
 	// First symmetry operator (not stored in SL) is the identity matrix
 	int h_min = -nr_helical_asu/2;
 	int h_max = -h_min + nr_helical_asu%2;
+	const bool do_zshift = (ABS(helical_rise) > 0.);
+
+	if (relion_helix::cpuOptMode() > 0)
+	{
+		struct HelOpCpu { RFLOAT r00, r01, r10, r11, twopi_zshift; };
+		std::vector<HelOpCpu> ops;
+		ops.reserve((size_t)nr_helical_asu);
+		for (int hh = h_min; hh < h_max; hh++)
+		{
+			if (hh == 0) continue;
+			RFLOAT rot_ang = hh * (-helical_twist);
+			rotation3DMatrix(rot_ang, 'Z', R);
+			R.setSmallValuesToZero();
+			HelOpCpu o;
+			o.r00 = R(0, 0); o.r01 = R(0, 1);
+			o.r10 = R(1, 0); o.r11 = R(1, 1);
+			o.twopi_zshift = do_zshift ? (2.0 * PI * (hh * helical_rise) / (-ori_size * (RFLOAT)padding_factor)) : 0.;
+			ops.push_back(o);
+		}
+		const size_t n_ops = ops.size();
+		const long int z0_s = STARTINGZ(sum_weight), z1_s = FINISHINGZ(sum_weight);
+		const long int y0_s = STARTINGY(sum_weight), y1_s = FINISHINGY(sum_weight);
+		const long int x0_s = STARTINGX(sum_weight), x1_s = FINISHINGX(sum_weight);
+		const long int sy_d = STARTINGY(data), sz_d = STARTINGZ(data);
+		const bool use_omp = (threads > 1)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		// Fuse all hh ops inside each (k, i, j) voxel: single volume sweep instead of nr_helical_asu sweeps!
+		#pragma omp parallel for schedule(dynamic, 2) num_threads(threads) if(use_omp)
+		for (long int k = z0_s; k <= z1_s; k++)
+		{
+			const RFLOAT z = (RFLOAT)k;
+			const RFLOAT z2 = z * z;
+			if (z2 > rmax2) continue;
+
+			std::vector<RFLOAT> ps_tab(n_ops, 0.), pc_tab(n_ops, 1.);
+			if (do_zshift)
+			{
+				for (size_t op = 0; op < n_ops; op++)
+				{
+					const RFLOAT dotp = ops[op].twopi_zshift * z;
+#ifdef RELION_SINGLE_PRECISION
+					SINCOSF(dotp, &ps_tab[op], &pc_tab[op]);
+#else
+					SINCOS(dotp, &ps_tab[op], &pc_tab[op]);
+#endif
+				}
+			}
+
+			for (long int i = y0_s; i <= y1_s; i++)
+			{
+				const RFLOAT y = (RFLOAT)i;
+				const RFLOAT yz2 = z2 + y * y;
+				if (yz2 > rmax2) continue;
+				for (long int j = x0_s; j <= x1_s; j++)
+				{
+					const RFLOAT x = (RFLOAT)j;
+					if (yz2 + x * x > rmax2) continue;
+					Complex acc_d = A3D_ELEM(sum_data, k, i, j);
+					RFLOAT acc_w = A3D_ELEM(sum_weight, k, i, j);
+					for (size_t op = 0; op < n_ops; op++)
+					{
+						const HelOpCpu &o = ops[op];
+						RFLOAT xp = x * o.r00 + y * o.r01;
+						RFLOAT yp = x * o.r10 + y * o.r11;
+						RFLOAT zp = z;
+						const bool is_neg_x = (xp < 0);
+						if (is_neg_x) { xp = -xp; yp = -yp; zp = -zp; }
+
+						const int x0 = FLOOR(xp);
+						const RFLOAT fx = xp - x0;
+						const int x1 = x0 + 1;
+						int y0 = FLOOR(yp);
+						const RFLOAT fy = yp - y0;
+						y0 -= sy_d;
+						const int y1 = y0 + 1;
+						const int z0 = FLOOR(zp) - sz_d;
+
+						const Complex d00 = DIRECT_A3D_ELEM(data, z0, y0, x0);
+						const Complex d01 = DIRECT_A3D_ELEM(data, z0, y0, x1);
+						const Complex d10 = DIRECT_A3D_ELEM(data, z0, y1, x0);
+						const Complex d11 = DIRECT_A3D_ELEM(data, z0, y1, x1);
+						const Complex dx00 = LIN_INTERP(fx, d00, d01);
+						const Complex dx10 = LIN_INTERP(fx, d10, d11);
+						Complex ddd = LIN_INTERP(fy, dx00, dx10);
+						if (is_neg_x) ddd = conj(ddd);
+						if (do_zshift)
+						{
+							const RFLOAT c = ddd.real, d = ddd.imag;
+							const RFLOAT pc = pc_tab[op], ps = ps_tab[op];
+							ddd = Complex(pc * c - ps * d, pc * d + ps * c);
+						}
+						acc_d += ddd;
+
+						const RFLOAT dd00 = DIRECT_A3D_ELEM(weight, z0, y0, x0);
+						const RFLOAT dd01 = DIRECT_A3D_ELEM(weight, z0, y0, x1);
+						const RFLOAT dd10 = DIRECT_A3D_ELEM(weight, z0, y1, x0);
+						const RFLOAT dd11 = DIRECT_A3D_ELEM(weight, z0, y1, x1);
+						const RFLOAT ddx00 = LIN_INTERP(fx, dd00, dd01);
+						const RFLOAT ddx10 = LIN_INTERP(fx, dd10, dd11);
+						acc_w += LIN_INTERP(fy, ddx00, ddx10);
+					}
+					A3D_ELEM(sum_data, k, i, j) = acc_d;
+					A3D_ELEM(sum_weight, k, i, j) = acc_w;
+				}
+			}
+		}
+	}
+	else
 	for (int hh = h_min; hh < h_max; hh++)
 	{
 		if (hh == 0) continue; // h==0 is done before the for loop (where sum_data = data)
@@ -3968,6 +4117,33 @@ void BackProjector::applyHelicalSymmetry(int nr_helical_asu, RFLOAT helical_twis
 			}
 		}
 	}
+
+#ifdef _CUDA_ENABLED
+	if (gpu_sym_chk)
+	{
+		double max_d = 0.0, ref_d = 1.0, max_w = 0.0, ref_w = 1.0;
+		const size_t ntot = (size_t)MULTIDIM_SIZE(sum_weight);
+		for (size_t n = 0; n < ntot; n++)
+		{
+			const Complex &cd = MULTIDIM_ARRAY(sum_data)[n];
+			const Complex &gd = MULTIDIM_ARRAY(gpu_sum_data)[n];
+			const double dd = std::hypot((double)cd.real - (double)gd.real, (double)cd.imag - (double)gd.imag);
+			const double rd = std::hypot((double)cd.real, (double)cd.imag);
+			if (dd > max_d) max_d = dd;
+			if (rd > ref_d) ref_d = rd;
+			const double dw = std::fabs((double)MULTIDIM_ARRAY(sum_weight)[n] - (double)MULTIDIM_ARRAY(gpu_sum_weight)[n]);
+			const double rw = std::fabs((double)MULTIDIM_ARRAY(sum_weight)[n]);
+			if (dw > max_w) max_w = dw;
+			if (rw > ref_w) ref_w = rw;
+		}
+		const double tol = (sizeof(RFLOAT) == sizeof(float)) ? 1e-4 : 1e-10;
+		if (max_d / ref_d > tol || max_w / ref_w > tol)
+			REPORT_ERROR("RELION_HELIX_SYM_GPU=2: GPU applyHelicalSymmetry mismatch vs CPU!");
+		data.moveFrom(gpu_sum_data);
+		weight.moveFrom(gpu_sum_weight);
+		return;
+	}
+#endif
 
 	data.moveFrom(sum_data);
 	weight.moveFrom(sum_weight);

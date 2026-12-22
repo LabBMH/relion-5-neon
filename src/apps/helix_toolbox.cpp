@@ -29,6 +29,11 @@
 #include <src/euler.h>
 #include <src/healpix_sampling.h>
 #include <src/transformations.h>
+#include <src/acc/cuda/cuda_helix.h>
+#include <cctype>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define CART_TO_HELICAL_COORDS true
 #define HELICAL_TO_CART_COORDS false
@@ -179,6 +184,10 @@ public:
 
 	// Random seed
 	int random_seed;
+
+	// Number of OpenMP threads and optional GPU device ID for --impose / --search
+	int nr_threads;
+	std::string fn_gpu;
 
 	// Verbosity?
 	bool verb;
@@ -345,6 +354,8 @@ public:
 		Xdim = textToInteger(parser.getOption("--xdim", "Dimension X (in pixels) of the micrographs", "4096"));
 		Ydim = textToInteger(parser.getOption("--ydim", "Dimension Y (in pixels) of the micrographs", "4096"));
 		z_percentage = textToFloat(parser.getOption("--z_percentage", "Percentage of cropped length (along Z axis, 0.1~0.9)", "0.3"));
+		nr_threads = textToInteger(parser.getOption("--j", "Number of OpenMP threads (used by --impose and --search)", "1"));
+		fn_gpu = parser.getOption("--gpu", "Use CUDA GPU device ID for --impose and --search (optional, e.g. --gpu 0)", "");
 
 		RFLOAT tmp_RFLOAT = 0.;
 		if (rise_min_A > rise_max_A)
@@ -698,6 +709,14 @@ public:
 			sphere_diameter_A = pixel_size_A * sphere_percentage * RFLOAT(box_size);
 
 			img().setXmippOrigin();
+#ifdef _OPENMP
+			if (nr_threads > 0)
+				omp_set_num_threads(nr_threads);
+#endif
+			const bool use_gpu_hlx = (!fn_gpu.empty() && fn_gpu != "false" && fn_gpu != "False");
+			int gpu_dev_hlx = 0;
+			if (use_gpu_hlx && std::isdigit(static_cast<unsigned char>(fn_gpu[0])))
+				gpu_dev_hlx = std::atoi(fn_gpu.c_str());
 			imposeHelicalSymmetryInRealSpace(
 					img(),
 					pixel_size_A,
@@ -707,7 +726,9 @@ public:
 					z_percentage,
 					rise_A,
 					twist_deg,
-					width_edge_pix);
+					width_edge_pix,
+					use_gpu_hlx,
+					gpu_dev_hlx);
 			img.MDMainHeader.setValue(EMDL_IMAGE_SAMPLINGRATE_X, pixel_size_A);
 			img.MDMainHeader.setValue(EMDL_IMAGE_SAMPLINGRATE_Y, pixel_size_A);
 			img.MDMainHeader.setValue(EMDL_IMAGE_SAMPLINGRATE_Z, pixel_size_A);
@@ -741,6 +762,14 @@ public:
 			sphere_diameter_A = pixel_size_A * sphere_percentage * RFLOAT(box_size);
 
 			img().setXmippOrigin();
+#ifdef _OPENMP
+			if (nr_threads > 0)
+				omp_set_num_threads(nr_threads);
+#endif
+			const bool use_gpu_hlx = (!fn_gpu.empty() && fn_gpu != "false" && fn_gpu != "False");
+			int gpu_dev_hlx = 0;
+			if (use_gpu_hlx && std::isdigit(static_cast<unsigned char>(fn_gpu[0])))
+				gpu_dev_hlx = std::atoi(fn_gpu.c_str());
 			localSearchHelicalSymmetry(
 					img(),
 					pixel_size_A,
@@ -756,7 +785,9 @@ public:
 					twist_max_deg,
 					twist_inistep_deg,
 					twist_refined_deg,
-					((verb == true) ? (&std::cout) : (NULL)) );
+					((verb == true) ? (&std::cout) : (NULL)),
+					use_gpu_hlx,
+					gpu_dev_hlx);
 			std::cout << " Done! Refined helical rise = " << rise_refined_A << " Angstroms, twist = " << twist_refined_deg << " degrees." << std::endl;
 		}
 		else if (do_PDB_helix)

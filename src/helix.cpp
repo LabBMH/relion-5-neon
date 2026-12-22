@@ -20,6 +20,12 @@
 
 #include "src/macros.h"
 #include "src/helix.h"
+#include "src/acc/cuda/cuda_helix.h"
+#include <atomic>
+#include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Wider search ranges for helical twist and rise
 #define WIDE_HELICAL_TWIST_AND_RISE_SEARCHES
@@ -164,109 +170,82 @@ bool calcCCofHelicalSymmetry(
 		SINCOS(DEG2RAD(((RFLOAT)(id)) * twist_deg), &sin_rec[id], &cos_rec[id]);
 #endif
 
-	// Test a chunk of Z length = rise
-	//dev_chunk.clear();
-	// Iterate through all coordinates on Z, Y and then X axes
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	// Iterate ONLY over Z chunk [startZ, min(finishZ, startZ + FLOOR(rise_pix))] with OpenMP reduction
+	const long int k_lo = startZ;
+	const long int k_hi = std::min((long int)finishZ, (long int)(startZ + FLOOR(rise_pix)));
+	const long int y_lo = STARTINGY(v), y_hi = FINISHINGY(v);
+	const long int x_lo = STARTINGX(v), x_hi = FINISHINGX(v);
+	const bool use_omp_cc = (relion_helix::cpuOptMode() > 0 && k_hi >= k_lo)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	double sum_chunk_d = 0.0;
+	double sum_chunk_n_d = 0.0;
+
+	#pragma omp parallel for collapse(2) schedule(dynamic, 4) reduction(+:sum_chunk_d, sum_chunk_n_d) if(use_omp_cc)
+	for (long int k = k_lo; k <= k_hi; k++)
 	{
-		RFLOAT xp, yp, zp, fx, fy, fz;
-
-		// Test a chunk of Z length = rise
-		// for(idz = startZ; (idz <= (startZ + ((int)(floor(rise_pix))))) && (idz <= finishZ); idz++)
-		if ( (k < startZ) || (k > (startZ + (FLOOR(rise_pix)))) || (k > finishZ) )
-			continue;
-
-		dist_r_pix = sqrt(i * i + j * j);
-		if ( (dist_r_pix < r_min_pix) || (dist_r_pix > r_max_pix) )
-			continue;
-
-		// Pick a voxel in the chunk
-		//dev_voxel.clear();
-		//dev_voxel.push_back(A3D_ELEM(v, k, i, j));
-
-		// Pick other voxels according to this voxel and helical symmetry
-		zp = k;
-		int rot_id = 0;
-		sum_pw1 = A3D_ELEM(v, k, i, j);
-		sum_pw2 = A3D_ELEM(v, k, i, j)*A3D_ELEM(v, k, i, j);
-		sum_n = 1.;
-		while (1)
+		for (long int i = y_lo; i <= y_hi; i++)
 		{
-			// Rise
-			zp += rise_pix;
-			if (zp > finishZ) // avoid segmentation fault - finishZ is always strictly smaller than FINISHINGZ(v)!
-				break;
-
-			// Twist
-			rot_id++;
-			xp = ((RFLOAT)(j)) * cos_rec[rot_id] - ((RFLOAT)(i)) * sin_rec[rot_id];
-			yp = ((RFLOAT)(j)) * sin_rec[rot_id] + ((RFLOAT)(i)) * cos_rec[rot_id];
-
-			// Trilinear interpolation (with physical coords)
-			// Subtract STARTINGX,Y,Z to accelerate access to data
-			// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
-			int x0, y0, z0, x1, y1, z1;
-			x0 = FLOOR(xp); fx = xp - x0; x0 -= STARTINGX(v); x1 = x0 + 1;
-			y0 = FLOOR(yp); fy = yp - y0; y0 -= STARTINGY(v); y1 = y0 + 1;
-			z0 = FLOOR(zp); fz = zp - z0; z0 -= STARTINGZ(v); z1 = z0 + 1;
-			if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
-				continue;
-
-			RFLOAT d000, d001, d010, d011, d100, d101, d110, d111;
-			d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
-			d001 = DIRECT_A3D_ELEM(v, z0, y0, x1);
-			d010 = DIRECT_A3D_ELEM(v, z0, y1, x0);
-			d011 = DIRECT_A3D_ELEM(v, z0, y1, x1);
-			d100 = DIRECT_A3D_ELEM(v, z1, y0, x0);
-			d101 = DIRECT_A3D_ELEM(v, z1, y0, x1);
-			d110 = DIRECT_A3D_ELEM(v, z1, y1, x0);
-			d111 = DIRECT_A3D_ELEM(v, z1, y1, x1);
-
-			RFLOAT dx00, dx01, dx10, dx11;
-			dx00 = LIN_INTERP(fx, d000, d001);
-			dx01 = LIN_INTERP(fx, d100, d101);
-			dx10 = LIN_INTERP(fx, d010, d011);
-			dx11 = LIN_INTERP(fx, d110, d111);
-
-			RFLOAT dxy0, dxy1, ddd;
-			dxy0 = LIN_INTERP(fy, dx00, dx10);
-			dxy1 = LIN_INTERP(fy, dx01, dx11);
-
-			ddd = LIN_INTERP(fz, dxy0, dxy1);
-
-			// Record this voxel
-			sum_pw1 += ddd;
-			sum_pw2 += ddd * ddd;
-			sum_n += 1.;
-
-			// dev_voxel.push_back(ddd);
-		}
-
-		sum_pw1 /= sum_n;
-		sum_pw2 /= sum_n;
-		//dev_chunk.push_back(sum_pw2 - sum_pw1 * sum_pw1);
-		// Sum_chunk
-		sum_chunk += sum_pw2 - sum_pw1 * sum_pw1;
-		sum_chunk_n += 1.;
-
-		/*
-		// Calc dev of this voxel in the chunk
-		if (dev_voxel.size() > 1)
-		{
-			sum_pw1 = sum_pw2 = 0.;
-			for (int id = 0; id < dev_voxel.size(); id++)
+			for (long int j = x_lo; j <= x_hi; j++)
 			{
-				sum_pw1 += dev_voxel[id];
-				sum_pw2 += dev_voxel[id] * dev_voxel[id];
+				const RFLOAT dr = sqrt((RFLOAT)(i * i + j * j));
+				if ( (dr < r_min_pix) || (dr > r_max_pix) )
+					continue;
+
+				RFLOAT zp = (RFLOAT)k;
+				int rot_id = 0;
+				const double v0 = (double)A3D_ELEM(v, k, i, j);
+				double sd1 = 0.0, sd2 = 0.0, sn = 1.0;
+				while (1)
+				{
+					zp += rise_pix;
+					if (zp > finishZ)
+						break;
+
+					rot_id++;
+					const RFLOAT xp = ((RFLOAT)(j)) * cos_rec[rot_id] - ((RFLOAT)(i)) * sin_rec[rot_id];
+					const RFLOAT yp = ((RFLOAT)(j)) * sin_rec[rot_id] + ((RFLOAT)(i)) * cos_rec[rot_id];
+
+					int x0 = FLOOR(xp); const RFLOAT fx = xp - x0; x0 -= STARTINGX(v); const int x1 = x0 + 1;
+					int y0 = FLOOR(yp); const RFLOAT fy = yp - y0; y0 -= STARTINGY(v); const int y1 = y0 + 1;
+					int z0 = FLOOR(zp); const RFLOAT fz = zp - z0; z0 -= STARTINGZ(v); const int z1 = z0 + 1;
+					if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
+						continue;
+
+					const RFLOAT d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
+					const RFLOAT d001 = DIRECT_A3D_ELEM(v, z0, y0, x1);
+					const RFLOAT d010 = DIRECT_A3D_ELEM(v, z0, y1, x0);
+					const RFLOAT d011 = DIRECT_A3D_ELEM(v, z0, y1, x1);
+					const RFLOAT d100 = DIRECT_A3D_ELEM(v, z1, y0, x0);
+					const RFLOAT d101 = DIRECT_A3D_ELEM(v, z1, y0, x1);
+					const RFLOAT d110 = DIRECT_A3D_ELEM(v, z1, y1, x0);
+					const RFLOAT d111 = DIRECT_A3D_ELEM(v, z1, y1, x1);
+
+					const RFLOAT dx00 = LIN_INTERP(fx, d000, d001);
+					const RFLOAT dx01 = LIN_INTERP(fx, d100, d101);
+					const RFLOAT dx10 = LIN_INTERP(fx, d010, d011);
+					const RFLOAT dx11 = LIN_INTERP(fx, d110, d111);
+					const RFLOAT dxy0 = LIN_INTERP(fy, dx00, dx10);
+					const RFLOAT dxy1 = LIN_INTERP(fy, dx01, dx11);
+					const double ddd = (double)LIN_INTERP(fz, dxy0, dxy1);
+
+					const double dv = ddd - v0;
+					sd1 += dv;
+					sd2 += dv * dv;
+					sn += 1.0;
+				}
+				const double md = sd1 / sn;
+				double var = sd2 / sn - md * md;
+				if (var < 0.0) var = 0.0;
+				sum_chunk_d += var;
+				sum_chunk_n_d += 1.0;
 			}
-			sum_pw1 /= dev_voxel.size();
-			sum_pw2 /= dev_voxel.size();
-			// TODO: record stddev or dev???
-			dev_chunk.push_back(sum_pw2 - sum_pw1 * sum_pw1);
 		}
-		dev_voxel.clear();
-		*/
 	}
+	sum_chunk = (RFLOAT)sum_chunk_d;
+	sum_chunk_n = (RFLOAT)sum_chunk_n_d;
 
 	// Calc avg of all voxels' devs in this chunk (for a specific helical symmetry)
 	if (sum_chunk_n < 1)
@@ -300,7 +279,9 @@ bool localSearchHelicalSymmetry(
 		RFLOAT twist_max_deg,
 		RFLOAT twist_inistep_deg,
 		RFLOAT& twist_refined_deg,
-		std::ostream* o_ptr)
+		std::ostream* o_ptr,
+		bool use_gpu,
+		int gpu_dev_id)
 {
 	// TODO: whether iterations can exit & this function works for negative twist
 	int iter, box_len, nr_asym_voxels, nr_rise_samplings, nr_twist_samplings, nr_min_samplings, nr_max_samplings, best_id, iter_not_converged;
@@ -436,14 +417,83 @@ bool localSearchHelicalSymmetry(
 		if (helical_symmetry_list.size() < 1)
 			REPORT_ERROR("helix.cpp::localSearchHelicalSymmetry(): BUG No helical symmetries are found in the search list!");
 
-		best_dev = (1e30);
-		best_id = -1;
-		for (int ii = 0; ii < helical_symmetry_list.size(); ii++)
+		// Collect uncomputed candidates for this iteration
+		std::vector<int> new_ids;
+		new_ids.reserve(helical_symmetry_list.size());
+		for (int ii = 0; ii < (int)helical_symmetry_list.size(); ii++)
 		{
-			// If this symmetry is not calculated before
 			if (helical_symmetry_list[ii].dev > (1e30))
+				new_ids.push_back(ii);
+		}
+		std::vector<bool> was_new(helical_symmetry_list.size(), false);
+		for (int ii : new_ids) was_new[ii] = true;
+
+		bool batch_gpu_done = false;
+#ifdef _CUDA_ENABLED
+		const int hsym_gpu = relion_helix::symGpuMode();
+		if (use_gpu && hsym_gpu > 0 && !new_ids.empty())
+		{
+			long int r_max_XY = (XSIZE(v) < YSIZE(v)) ? XSIZE(v) : YSIZE(v);
+			r_max_XY = (r_max_XY + 1) / 2 - 1;
+			double r_max_eff = (double)r_max_pix;
+			if (r_max_eff > ((double)r_max_XY - 0.01)) r_max_eff = (double)r_max_XY - 0.01;
+			int startZ_g = FLOOR((-1.) * ((RFLOAT)ZSIZE(v) * z_percentage * 0.5));
+			int finishZ_g = CEIL(((RFLOAT)ZSIZE(v)) * z_percentage * 0.5);
+			if (startZ_g <= STARTINGZ(v)) startZ_g = STARTINGZ(v) + 1;
+			if (finishZ_g >= FINISHINGZ(v)) finishZ_g = FINISHINGZ(v) - 1;
+
+			std::vector<double> c_rise(new_ids.size()), c_twist(new_ids.size()), c_dev(new_ids.size());
+			std::vector<int> c_nvox(new_ids.size(), 0);
+			for (size_t idx = 0; idx < new_ids.size(); idx++)
 			{
-				// TODO: please check this!!!
+				c_rise[idx] = (double)helical_symmetry_list[new_ids[idx]].rise_pix;
+				c_twist[idx] = (double)helical_symmetry_list[new_ids[idx]].twist_deg;
+			}
+			if (relion_helix::cudaCalcCCofHelicalSymmetryBatchFP64(
+					MULTIDIM_ARRAY(v), (int)XSIZE(v), (int)YSIZE(v), (int)ZSIZE(v),
+					STARTINGX(v), STARTINGY(v), STARTINGZ(v),
+					(double)r_min_pix, r_max_eff, startZ_g, finishZ_g,
+					c_rise.data(), c_twist.data(), (int)new_ids.size(),
+					c_dev.data(), c_nvox.data(), gpu_dev_id))
+			{
+				if (hsym_gpu == 2)
+				{
+					double max_rel = 0.0;
+					for (size_t idx = 0; idx < new_ids.size(); idx++)
+					{
+						RFLOAT cpu_dev = 0.;
+						int cpu_nv = 0;
+						calcCCofHelicalSymmetry(v, r_min_pix, r_max_pix, z_percentage,
+								helical_symmetry_list[new_ids[idx]].rise_pix,
+								helical_symmetry_list[new_ids[idx]].twist_deg, cpu_dev, cpu_nv);
+						const double d = std::fabs(c_dev[idx] - (double)cpu_dev) / std::max(1.0, std::fabs((double)cpu_dev));
+						if (d > max_rel) max_rel = d;
+					}
+					const double tol = (sizeof(RFLOAT) == sizeof(float)) ? 1e-4 : 1e-9;
+					if (max_rel > tol)
+						REPORT_ERROR("RELION_HELIX_SYM_GPU=2: GPU localSearchHelicalSymmetry mismatch vs CPU!");
+				}
+				for (size_t idx = 0; idx < new_ids.size(); idx++)
+					helical_symmetry_list[new_ids[idx]].dev = (RFLOAT)c_dev[idx];
+				batch_gpu_done = true;
+			}
+		}
+#else
+		(void)use_gpu;
+		(void)gpu_dev_id;
+#endif
+		if (!batch_gpu_done && !new_ids.empty())
+		{
+			const bool par_cand = (relion_helix::cpuOptMode() > 0 && new_ids.size() >= 4)
+#ifdef _OPENMP
+				&& !omp_in_parallel()
+#endif
+				;
+			#pragma omp parallel for schedule(dynamic, 1) if(par_cand)
+			for (size_t idx = 0; idx < new_ids.size(); idx++)
+			{
+				const int ii = new_ids[idx];
+				int local_nv = 0;
 				calcCCofHelicalSymmetry(
 						v,
 						r_min_pix,
@@ -452,15 +502,16 @@ bool localSearchHelicalSymmetry(
 						helical_symmetry_list[ii].rise_pix,
 						helical_symmetry_list[ii].twist_deg,
 						helical_symmetry_list[ii].dev,
-						nr_asym_voxels);
-				if (o_ptr != NULL)
-					(*o_ptr) << " NEW" << std::flush;
+						local_nv);
 			}
-			else
-			{
-				if (o_ptr != NULL)
-					(*o_ptr) << " OLD" << std::flush;
-			}
+		}
+
+		best_dev = (1e30);
+		best_id = -1;
+		for (int ii = 0; ii < (int)helical_symmetry_list.size(); ii++)
+		{
+			if (o_ptr != NULL)
+				(*o_ptr) << (was_new[ii] ? " NEW" : " OLD") << std::flush;
 
 			if (helical_symmetry_list[ii].dev < best_dev)
 			{
@@ -906,7 +957,9 @@ void imposeHelicalSymmetryInRealSpace(
 		RFLOAT z_percentage,
 		RFLOAT rise_A,
 		RFLOAT twist_deg,
-		RFLOAT cosine_width_pix)
+		RFLOAT cosine_width_pix,
+		bool use_gpu,
+		int gpu_dev_id)
 {
 	bool ignore_helical_symmetry = false;
 	long int Xdim, Ydim, Zdim, Ndim, box_len;
@@ -969,6 +1022,38 @@ void imposeHelicalSymmetryInRealSpace(
 	vout.resize(v);
 	vout.setXmippOrigin();
 
+#ifdef _CUDA_ENABLED
+	const int hsym_gpu = relion_helix::symGpuMode();
+	MultidimArray<RFLOAT> gpu_vout;
+	bool gpu_imp_chk = false;
+	if (use_gpu && hsym_gpu > 0)
+	{
+		gpu_vout.reshape(vout);
+		const bool gpu_ok = relion_helix::cudaImposeHelicalSymmetryInRealSpaceFP64(
+			MULTIDIM_ARRAY(v), MULTIDIM_ARRAY(gpu_vout),
+			(int)XSIZE(v), (int)YSIZE(v), (int)ZSIZE(v),
+			STARTINGX(v), STARTINGY(v), STARTINGZ(v),
+			(double)r_min, (double)r_max,
+			(double)d_min, (double)d_max,
+			(double)D_min, (double)D_max,
+			(double)z_min, (double)z_max,
+			(double)rise_pix, (double)twist_deg,
+			(double)cosine_width_pix, gpu_dev_id);
+		if (gpu_ok)
+		{
+			if (hsym_gpu == 1)
+			{
+				v.moveFrom(gpu_vout);
+				return;
+			}
+			gpu_imp_chk = true;
+		}
+	}
+#else
+	(void)use_gpu;
+	(void)gpu_dev_id;
+#endif
+
 	// Calculate tabulated sine and cosine values
 	rec_len = 2 + (CEIL((RFLOAT(Zdim) + 2.) / rise_pix));
 	sin_rec.clear();
@@ -982,113 +1067,139 @@ void imposeHelicalSymmetryInRealSpace(
 		SINCOS(DEG2RAD(((RFLOAT)(id)) * twist_deg), &sin_rec[id], &cos_rec[id]);
 #endif
 
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	const long int z_lo = STARTINGZ(v), z_hi = FINISHINGZ(v);
+	const long int y_lo = STARTINGY(v), y_hi = FINISHINGY(v);
+	const long int x_lo = STARTINGX(v), x_hi = FINISHINGX(v);
+	const bool use_omp_imp = (relion_helix::cpuOptMode() > 0 && Zdim >= 8)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	std::atomic<bool> imp_err(false);
+
+	#pragma omp parallel for schedule(dynamic, 2) if(use_omp_imp)
+	for (long int k = z_lo; k <= z_hi; k++)
 	{
-		// Out of the mask
-		RFLOAT dd = (RFLOAT)(i * i + j * j);
-		RFLOAT rr = dd + (RFLOAT)(k * k);
-		RFLOAT d = sqrt(dd);
-		RFLOAT r = sqrt(rr);
-		if ( (r > r_max) || (d < d_min) || (d > D_max) )
+		if (imp_err.load(std::memory_order_relaxed)) continue;
+		const RFLOAT zi = (RFLOAT)(k);
+		const int rot_max = -(CEIL((zi - z_max) / rise_pix));
+		const int rot_min = -(FLOOR((zi - z_min) / rise_pix));
+		for (long int i = y_lo; i <= y_hi; i++)
 		{
-			A3D_ELEM(vout, k, i, j) = 0.;
-			continue;
-		}
-
-		// How many voxels should be used to calculate the average?
-		RFLOAT zi = (RFLOAT)(k);
-		RFLOAT yi = (RFLOAT)(i);
-		RFLOAT xi = (RFLOAT)(j);
-		int rot_max = -(CEIL((zi - z_max) / rise_pix));
-		int rot_min = -(FLOOR((zi - z_min) / rise_pix));
-		if (rot_max < rot_min)
-			REPORT_ERROR("helix.cpp::makeHelicalReferenceInRealSpace(): ERROR in imposing symmetry!");
-
-		// Do the average
-		RFLOAT pix_sum, pix_weight;
-		pix_sum = pix_weight = 0.;
-		for (int id = rot_min; id <= rot_max; id++)
-		{
-			// Get the sine and cosine value
-			RFLOAT sin_val, cos_val;
-			if (id >= 0)
+			for (long int j = x_lo; j <= x_hi; j++)
 			{
-				sin_val = sin_rec[id];
-				cos_val = cos_rec[id];
-			}
-			else
-			{
-				sin_val = (-1.) * sin_rec[-id];
-				cos_val = cos_rec[-id];
-			}
-
-			// Get the voxel coordinates
-			RFLOAT zp = zi + ((RFLOAT)(id)) * rise_pix;
-			RFLOAT yp = xi * sin_val + yi * cos_val;
-			RFLOAT xp = xi * cos_val - yi * sin_val;
-
-			// Trilinear interpolation (with physical coords)
-			// Subtract STARTINGY and STARTINGZ to accelerate access to data (STARTINGX=0)
-			// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
-			int x0, y0, z0, x1, y1, z1;
-			RFLOAT fx, fy, fz;
-			x0 = FLOOR(xp); fx = xp - x0; x0 -= STARTINGX(v); x1 = x0 + 1;
-			y0 = FLOOR(yp); fy = yp - y0; y0 -= STARTINGY(v); y1 = y0 + 1;
-			z0 = FLOOR(zp); fz = zp - z0; z0 -= STARTINGZ(v); z1 = z0 + 1;
-			if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
-				continue;
-
-			RFLOAT d000, d001, d010, d011, d100, d101, d110, d111;
-			d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
-			d001 = DIRECT_A3D_ELEM(v, z0, y0, x1);
-			d010 = DIRECT_A3D_ELEM(v, z0, y1, x0);
-			d011 = DIRECT_A3D_ELEM(v, z0, y1, x1);
-			d100 = DIRECT_A3D_ELEM(v, z1, y0, x0);
-			d101 = DIRECT_A3D_ELEM(v, z1, y0, x1);
-			d110 = DIRECT_A3D_ELEM(v, z1, y1, x0);
-			d111 = DIRECT_A3D_ELEM(v, z1, y1, x1);
-
-			RFLOAT dx00, dx01, dx10, dx11;
-			dx00 = LIN_INTERP(fx, d000, d001);
-			dx01 = LIN_INTERP(fx, d100, d101);
-			dx10 = LIN_INTERP(fx, d010, d011);
-			dx11 = LIN_INTERP(fx, d110, d111);
-
-			RFLOAT dxy0, dxy1;
-			dxy0 = LIN_INTERP(fy, dx00, dx10);
-			dxy1 = LIN_INTERP(fy, dx01, dx11);
-
-			pix_sum += LIN_INTERP(fz, dxy0, dxy1);
-			pix_weight += 1.;
-		}
-
-		if (pix_weight > 0.9)
-		{
-			A3D_ELEM(vout, k, i, j) = pix_sum / pix_weight;
-
-			if ( (d > d_max) && (d < D_min) && (r < r_min) )
-			{}
-			else // The pixel is within cosine edge(s)
-			{
-				pix_weight = 1.;
-				if (d < d_max)  // d_min < d < d_max : w=(0~1)
-					pix_weight = 0.5 + (0.5 * cos(PI * ((d_max - d) / cosine_width_pix)));
-				else if (d > D_min) // D_min < d < D_max : w=(1~0)
-					pix_weight = 0.5 + (0.5 * cos(PI * ((d - D_min) / cosine_width_pix)));
-				if (r > r_min) // r_min < r < r_max
+				// Out of the mask
+				const RFLOAT dd = (RFLOAT)(i * i + j * j);
+				const RFLOAT rr = dd + (RFLOAT)(k * k);
+				const RFLOAT d = sqrt(dd);
+				const RFLOAT r = sqrt(rr);
+				if ( (r > r_max) || (d < d_min) || (d > D_max) )
 				{
-					pix_sum = 0.5 + (0.5 * cos(PI * ((r - r_min) / cosine_width_pix)));
-					pix_weight = (pix_sum < pix_weight) ? (pix_sum) : (pix_weight);
+					A3D_ELEM(vout, k, i, j) = 0.;
+					continue;
 				}
-				A3D_ELEM(vout, k, i, j) *= pix_weight;
+				if (rot_max < rot_min)
+				{
+					imp_err.store(true, std::memory_order_relaxed);
+					continue;
+				}
+
+				const RFLOAT yi = (RFLOAT)(i);
+				const RFLOAT xi = (RFLOAT)(j);
+				RFLOAT pix_sum = 0., pix_weight = 0.;
+				for (int id = rot_min; id <= rot_max; id++)
+				{
+					RFLOAT sin_val, cos_val;
+					if (id >= 0)
+					{
+						sin_val = sin_rec[id];
+						cos_val = cos_rec[id];
+					}
+					else
+					{
+						sin_val = (-1.) * sin_rec[-id];
+						cos_val = cos_rec[-id];
+					}
+
+					const RFLOAT zp = zi + ((RFLOAT)(id)) * rise_pix;
+					const RFLOAT yp = xi * sin_val + yi * cos_val;
+					const RFLOAT xp = xi * cos_val - yi * sin_val;
+
+					int x0 = FLOOR(xp); const RFLOAT fx = xp - x0; x0 -= STARTINGX(v); const int x1 = x0 + 1;
+					int y0 = FLOOR(yp); const RFLOAT fy = yp - y0; y0 -= STARTINGY(v); const int y1 = y0 + 1;
+					int z0 = FLOOR(zp); const RFLOAT fz = zp - z0; z0 -= STARTINGZ(v); const int z1 = z0 + 1;
+					if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
+						continue;
+
+					const RFLOAT d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
+					const RFLOAT d001 = DIRECT_A3D_ELEM(v, z0, y0, x1);
+					const RFLOAT d010 = DIRECT_A3D_ELEM(v, z0, y1, x0);
+					const RFLOAT d011 = DIRECT_A3D_ELEM(v, z0, y1, x1);
+					const RFLOAT d100 = DIRECT_A3D_ELEM(v, z1, y0, x0);
+					const RFLOAT d101 = DIRECT_A3D_ELEM(v, z1, y0, x1);
+					const RFLOAT d110 = DIRECT_A3D_ELEM(v, z1, y1, x0);
+					const RFLOAT d111 = DIRECT_A3D_ELEM(v, z1, y1, x1);
+
+					const RFLOAT dx00 = LIN_INTERP(fx, d000, d001);
+					const RFLOAT dx01 = LIN_INTERP(fx, d100, d101);
+					const RFLOAT dx10 = LIN_INTERP(fx, d010, d011);
+					const RFLOAT dx11 = LIN_INTERP(fx, d110, d111);
+					const RFLOAT dxy0 = LIN_INTERP(fy, dx00, dx10);
+					const RFLOAT dxy1 = LIN_INTERP(fy, dx01, dx11);
+
+					pix_sum += LIN_INTERP(fz, dxy0, dxy1);
+					pix_weight += 1.;
+				}
+
+				if (pix_weight > 0.9)
+				{
+					A3D_ELEM(vout, k, i, j) = pix_sum / pix_weight;
+					if ( !((d > d_max) && (d < D_min) && (r < r_min)) )
+					{
+						pix_weight = 1.;
+						if (d < d_max)
+							pix_weight = 0.5 + (0.5 * cos(PI * ((d_max - d) / cosine_width_pix)));
+						else if (d > D_min)
+							pix_weight = 0.5 + (0.5 * cos(PI * ((d - D_min) / cosine_width_pix)));
+						if (r > r_min)
+						{
+							pix_sum = 0.5 + (0.5 * cos(PI * ((r - r_min) / cosine_width_pix)));
+							pix_weight = (pix_sum < pix_weight) ? (pix_sum) : (pix_weight);
+						}
+						A3D_ELEM(vout, k, i, j) *= pix_weight;
+					}
+				}
+				else
+					A3D_ELEM(vout, k, i, j) = 0.;
 			}
 		}
-		else
-			A3D_ELEM(vout, k, i, j) = 0.;
-    }
+	}
+	if (imp_err.load(std::memory_order_relaxed))
+		REPORT_ERROR("helix.cpp::makeHelicalReferenceInRealSpace(): ERROR in imposing symmetry!");
+
+#ifdef _CUDA_ENABLED
+	if (gpu_imp_chk)
+	{
+		double max_diff = 0.0, max_ref = 1.0;
+		const size_t ntot = (size_t)MULTIDIM_SIZE(vout);
+		for (size_t n = 0; n < ntot; n++)
+		{
+			const double rc = (double)MULTIDIM_ARRAY(vout)[n];
+			const double rg = (double)MULTIDIM_ARRAY(gpu_vout)[n];
+			const double d = std::fabs(rg - rc);
+			if (d > max_diff) max_diff = d;
+			if (std::fabs(rc) > max_ref) max_ref = std::fabs(rc);
+		}
+		const double tol = (sizeof(RFLOAT) == sizeof(float)) ? 1e-4 : 1e-10;
+		if (max_diff / max_ref > tol)
+			REPORT_ERROR("RELION_HELIX_SYM_GPU=2: GPU imposeHelicalSymmetryInRealSpace mismatch vs CPU!");
+		v.moveFrom(gpu_vout);
+		return;
+	}
+#endif
 
 	// Copy and exit
-	v = vout;
+	v.moveFrom(vout);
 	sin_rec.clear();
 	cos_rec.clear();
 	vout.clear();
@@ -1425,26 +1536,36 @@ void createCylindricalReference(
 	v.clear();
 	v.resize(box_size, box_size, box_size);
 	v.setXmippOrigin();
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	const size_t slice_elems = (size_t)box_size * (size_t)box_size;
+	RFLOAT *base_slice = MULTIDIM_ARRAY(v);
+	const long int y0_c = STARTINGY(v), y1_c = FINISHINGY(v);
+	const long int x0_c = STARTINGX(v), x1_c = FINISHINGX(v);
+	for (long int i = y0_c; i <= y1_c; i++)
 	{
-		r = sqrt(i * i + j * j);
-		if ( (r > inner_radius_pix) && (r < outer_radius_pix) )
+		RFLOAT *row = base_slice + (size_t)(i - y0_c) * (size_t)box_size;
+		for (long int j = x0_c; j <= x1_c; j++)
 		{
-			A3D_ELEM(v, k, i, j) = 1.;
-			continue;
+			r = sqrt((RFLOAT)(i * i + j * j));
+			if ( (r > inner_radius_pix) && (r < outer_radius_pix) )
+			{
+				row[j - x0_c] = 1.;
+				continue;
+			}
+			dist = -9999.;
+			if ( (r > outer_radius_pix) && (r < (outer_radius_pix + cosine_width)) )
+				dist = r - outer_radius_pix;
+			else if ( (r < inner_radius_pix) && (r > (inner_radius_pix - cosine_width)) )
+				dist = inner_radius_pix - r;
+			if (dist > 0.)
+			{
+				row[j - x0_c] = 0.5 + 0.5 * cos(PI * dist / cosine_width);
+				continue;
+			}
+			row[j - x0_c] = 0.;
 		}
-		dist = -9999.;
-		if ( (r > outer_radius_pix) && (r < (outer_radius_pix + cosine_width)) )
-			dist = r - outer_radius_pix;
-		else if ( (r < inner_radius_pix) && (r > (inner_radius_pix - cosine_width)) )
-			dist = inner_radius_pix - r;
-		if (dist > 0.)
-		{
-			A3D_ELEM(v, k, i, j) = 0.5 + 0.5 * cos(PI * dist / cosine_width);
-			continue;
-		}
-		A3D_ELEM(v, k, i, j) = 0.;
 	}
+	for (long int z = 1; z < box_size; z++)
+		std::memcpy(base_slice + (size_t)z * slice_elems, base_slice, slice_elems * sizeof(RFLOAT));
 	return;
 }
 

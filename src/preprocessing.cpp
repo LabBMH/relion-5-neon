@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include "src/preprocessing.h"
 #include "src/helix.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include "src/ml_model.h"        // Defines ScopedFftwPlanThreads (must precede fftw_plan_cache.h)
 #include "src/fftw_plan_cache.h"
 #include "src/mrcs_reader.h"
@@ -1825,7 +1826,8 @@ void Preprocessing::initialise()
 		else
 		{
 			const int opt_mode = getPreprocessOptMode();
-			const bool eligible_extract = do_extract && (dimensionality == 2) && !do_extract_helix
+			const bool helix_gpu_ok = (!do_extract_helix || relion_helix::gpuOptMode() > 0);
+			const bool eligible_extract = do_extract && (dimensionality == 2) && helix_gpu_ok
 			                            && ((opt_mode >= 1) || do_rescale || do_phase_flip || do_premultiply_ctf);
 			const bool eligible_operate = (!do_extract && fn_operate_in != "") && do_rescale;
 			if (!eligible_extract && !eligible_operate)
@@ -2468,7 +2470,7 @@ void Preprocessing::extractAssignedMicrographs(
 	};
 
 	std::vector<CudaPreprocess2DOpticsHost> optics_host;
-	if (do_gpu && !do_extract_helix && do_ctf)
+	if (do_gpu && do_ctf)
 	{
 		ObservationModel *ctf_obs = (fn_data != "" && data_star_has_ctf && !keep_ctf_from_micrographs)
 			? &obsModelPart : &obsModelMic;
@@ -2520,6 +2522,7 @@ void Preprocessing::extractAssignedMicrographs(
 		gcfg.do_normalise = do_normalise ? 1 : 0;
 		gcfg.do_ramp = do_ramp ? 1 : 0;
 		gcfg.do_invert_contrast = do_invert_contrast ? 1 : 0;
+		gcfg.do_extract_helix = do_extract_helix ? 1 : 0;
 		gcfg.bg_radius = bg_radius;
 		gcfg.white_dust_stddev = white_dust_stddev;
 		gcfg.black_dust_stddev = black_dust_stddev;
@@ -3296,6 +3299,9 @@ void Preprocessing::extractAssignedMicrographs(
 						const ParticleExtractPOD &pd = pods[p_begin + k];
 						gparts[k].xpos = pd.xpos;
 						gparts[k].ypos = pd.ypos;
+						gparts[k].hel_a10 = pd.hel_a10;
+						gparts[k].hel_a11 = pd.hel_a11;
+						gparts[k].hel_bg_radius = static_cast<double>(bg_helical_radius);
 						if (do_ctf && !ctf_all_same)
 						{
 							const double K1 = static_cast<double>(pd.ctf.getK1());
@@ -3486,7 +3492,7 @@ void Preprocessing::extractAssignedMicrographs(
 	// Keep has_dust on single-GPU path to guarantee exact serial host-RNG draw order across micrographs.
 	// =========================================================================
 #ifdef _CUDA_ENABLED
-	if (!is_mpi && do_gpu && gpu_dev_ids.size() > 1 && !do_extract_helix && !has_dust &&
+	if (!is_mpi && do_gpu && gpu_dev_ids.size() > 1 && (!do_extract_helix || relion_helix::gpuOptMode() > 0) && !has_dust &&
 		opt_mode >= 1 && nr_todo > 1 && dyn_src == NULL)
 	{
 		const int n_gpus = static_cast<int>(std::min<size_t>(gpu_dev_ids.size(), nr_todo));
@@ -3594,7 +3600,7 @@ void Preprocessing::extractAssignedMicrographs(
 	// =========================================================================
 #ifdef _CUDA_ENABLED
 	GpuCtxGuard gpu_guard;
-	if (do_gpu && !do_extract_helix && ((opt_mode >= 1) || do_rescale || do_ctf))
+	if (do_gpu && (!do_extract_helix || relion_helix::gpuOptMode() > 0) && ((opt_mode >= 1) || do_rescale || do_ctf))
 	{
 		CudaPreprocess2DConfig gcfg = makeGpuConfig(gpu_dev_id);
 		std::string fail_reason;
@@ -5251,6 +5257,7 @@ void Preprocessing::runOperateOnInputFile()
 		gcfg.do_normalise = do_normalise ? 1 : 0;
 		gcfg.do_ramp = do_ramp ? 1 : 0;
 		gcfg.do_invert_contrast = do_invert_contrast ? 1 : 0;
+		gcfg.do_extract_helix = do_extract_helix ? 1 : 0;
 		gcfg.bg_radius = bg_radius;
 		gcfg.white_dust_stddev = white_dust_stddev;
 		gcfg.black_dust_stddev = black_dust_stddev;

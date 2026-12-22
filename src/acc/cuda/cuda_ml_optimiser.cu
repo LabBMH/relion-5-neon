@@ -1088,6 +1088,7 @@ struct SkipAlignPreparedPart
 	RFLOAT my_pixel_size;
 	RFLOAT rot, tilt, psi;
 	RFLOAT xshift, yshift;
+	RFLOAT hel_tx, hel_ty;
 	RFLOAT old_offset_x, old_offset_y;
 	RFLOAT prior_x, prior_y;
 	RFLOAT highres_Xi2;
@@ -1567,8 +1568,22 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					dummy_dir, dummy_dprior, dummy_psi, dummy_pprior);
 
 			std::vector<RFLOAT> tx_vec, ty_vec, tz_vec;
+			const bool do_hel_trans = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
 			baseMLO->sampling.getTranslationsInPixel(
-					p, 0, my_pixel_size, tx_vec, ty_vec, tz_vec, false);
+					p, 0, my_pixel_size, tx_vec, ty_vec, tz_vec, do_hel_trans);
+
+			RFLOAT xshift_cart = tx_vec[0];
+			RFLOAT yshift_cart = ty_vec[0];
+			RFLOAT zshift_cart = 0.;
+			if (do_hel_trans)
+			{
+				const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, p, METADATA_ROT);
+				const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, p, METADATA_TILT);
+				const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, p, METADATA_PSI);
+				transformCartesianAndHelicalCoords(xshift_cart, yshift_cart, zshift_cart,
+						xshift_cart, yshift_cart, zshift_cart,
+						rot_deg, tilt_deg, psi_deg, 2, HELICAL_TO_CART_COORDS);
+			}
 
 			Matrix2D<RFLOAT> A;
 			Euler_angles2matrix(oversampled_rot[0], oversampled_tilt[0], oversampled_psi[0], A, false);
@@ -1587,8 +1602,10 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 			dst.rot = oversampled_rot[0];
 			dst.tilt = oversampled_tilt[0];
 			dst.psi = oversampled_psi[0];
-			dst.xshift = tx_vec[0];
-			dst.yshift = ty_vec[0];
+			dst.xshift = xshift_cart;
+			dst.yshift = yshift_cart;
+			dst.hel_tx = tx_vec[0];
+			dst.hel_ty = ty_vec[0];
 			dst.raw_scale = 1.;
 			dst.clamped_scale = 1.;
 			dst.eulers_inv[0] = (XFLOAT)Ainv(0, 0);
@@ -2440,15 +2457,29 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						if (pdf_orientation_count > 0)
 							pdf_orientation_mean /= (double)pdf_orientation_count;
 
-						// Offset prior (exact CPU formula: class-invariant for 3D, per-class prior_offset_class[c] for 2D)
+						// Offset prior (exact CPU formula: class-invariant for 3D or helical, per-class prior_offset_class[c] for non-helical 2D)
+						const bool do_hel_trans = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
+						const bool use_class_offset_prior = (!ref_is_3d && !baseMLO->do_helical_refine);
 						const double offset_x = (double)part.old_offset_x + (double)baseMLO->sampling.translations_x[part.metadata_offset];
 						const double offset_y = (double)part.old_offset_y + (double)baseMLO->sampling.translations_y[part.metadata_offset];
 						const double pix2 = (double)part.my_pixel_size * (double)part.my_pixel_size;
-						double pdf_offset_3d = 1.0;
-						if (ref_is_3d)
+						RFLOAT eff_prior_x = part.prior_x;
+						RFLOAT eff_prior_y = part.prior_y;
+						RFLOAT eff_prior_z = 0.;
+						if (do_hel_trans && (eff_prior_x * eff_prior_x + eff_prior_y * eff_prior_y) > (RFLOAT)0.00001)
 						{
-							double tdiff2 = (offset_x - (double)part.prior_x) * (offset_x - (double)part.prior_x) / (-2. * (double)my_sigma2_offset_x)
-							              + (offset_y - (double)part.prior_y) * (offset_y - (double)part.prior_y) / (-2. * (double)my_sigma2_offset_y);
+							const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT);
+							const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT);
+							const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI);
+							transformCartesianAndHelicalCoords(eff_prior_x, eff_prior_y, eff_prior_z,
+									eff_prior_x, eff_prior_y, eff_prior_z,
+									rot_deg, tilt_deg, psi_deg, 2, CART_TO_HELICAL_COORDS);
+						}
+						double pdf_offset_3d = 1.0;
+						if (!use_class_offset_prior)
+						{
+							double tdiff2 = (do_hel_trans ? 0.0 : ((offset_x - (double)eff_prior_x) * (offset_x - (double)eff_prior_x) / (-2. * (double)my_sigma2_offset_x)))
+							              + (offset_y - (double)eff_prior_y) * (offset_y - (double)eff_prior_y) / (-2. * (double)my_sigma2_offset_y);
 							tdiff2 *= pix2;
 							if (my_sigma2_offset_x < 0.0001)
 								pdf_offset_3d = (tdiff2 > 0.) ? 0. : 1.;
@@ -2500,7 +2531,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								pdf_ori /= pdf_orientation_mean;
 
 							const double d = (diff2_row[c] + half_highres) - min_diff2;
-							double w = pdf_ori * (ref_is_3d ? pdf_offset_3d : pdf_offset_buf[c]);
+							double w = pdf_ori * (!use_class_offset_prior ? pdf_offset_3d : pdf_offset_buf[c]);
 #ifdef RELION_SINGLE_PRECISION
 							if (d > 88.)
 								w = 0.;
@@ -2551,11 +2582,11 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 
 						double max_weight = -1.;
 						int best_class = part.iclass_min;
-						const double shifted_off_x = (double)part.old_offset_x + (double)part.xshift;
-						const double shifted_off_y = (double)part.old_offset_y + (double)part.yshift;
-						const double diffx_3d = (double)part.prior_x - shifted_off_x;
-						const double diffy_3d = (double)part.prior_y - shifted_off_y;
-						const double offset_sq_A2_3d = pix2 * (diffx_3d * diffx_3d + diffy_3d * diffy_3d);
+						const double shifted_off_x = (double)part.old_offset_x + (double)(do_hel_trans ? part.hel_tx : part.xshift);
+						const double shifted_off_y = (double)part.old_offset_y + (double)(do_hel_trans ? part.hel_ty : part.yshift);
+						const double diffx_3d = (double)eff_prior_x - shifted_off_x;
+						const double diffy_3d = (double)eff_prior_y - shifted_off_y;
+						const double offset_sq_A2_3d = pix2 * ((do_hel_trans ? 0.0 : (diffx_3d * diffx_3d)) + diffy_3d * diffy_3d);
 
 						for (int c = part.iclass_min; c <= part.iclass_max; c++)
 						{
@@ -2567,7 +2598,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								{
 									thr_sumw_group += nw;
 									thr_wsum_pdf_class[c] += nw;
-									if (ref_is_3d)
+									if (!use_class_offset_prior)
 									{
 										thr_wsum_sigma2_offset += nw * offset_sq_A2_3d;
 									}
@@ -2576,6 +2607,9 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 										const double diffx_c = (double)XX(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_x;
 										const double diffy_c = (double)YY(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_y;
 										thr_wsum_sigma2_offset += nw * pix2 * (diffx_c * diffx_c + diffy_c * diffy_c);
+									}
+									if (!ref_is_3d)
+									{
 										thr_wsum_prior_offsetx_class[c] += nw * (double)part.my_pixel_size * shifted_off_x;
 										thr_wsum_prior_offsety_class[c] += nw * (double)part.my_pixel_size * shifted_off_y;
 									}
@@ -2594,8 +2628,15 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT) = part.rot;
 							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT) = part.tilt;
 							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI) = part.psi;
-							RFLOAT out_xoff = part.old_offset_x + part.xshift;
-							RFLOAT out_yoff = part.old_offset_y + part.yshift;
+							RFLOAT out_xoff = (RFLOAT)shifted_off_x;
+							RFLOAT out_yoff = (RFLOAT)shifted_off_y;
+							if (do_hel_trans)
+							{
+								RFLOAT out_zoff = 0.;
+								transformCartesianAndHelicalCoords(out_xoff, out_yoff, out_zoff,
+										out_xoff, out_yoff, out_zoff,
+										part.rot, part.tilt, part.psi, 2, HELICAL_TO_CART_COORDS);
+							}
 							if (baseMLO->do_focused_center_pivot)
 							{
 								RFLOAT pcom_x = 0., pcom_y = 0.;

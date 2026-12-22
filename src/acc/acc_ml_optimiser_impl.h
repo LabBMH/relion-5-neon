@@ -4,6 +4,7 @@ static omp_lock_t global_mutex;
 #include <atomic>
 #include <cstring>
 #include "src/acc/acc_ctf_cache_job.h"
+#include "src/acc/cuda/cuda_helix.h"
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 #include "src/acc/cuda/cuda_kernels/diff2_coarse_tiled.cuh"
@@ -258,7 +259,7 @@ static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisa
 #endif
 	return !accMLO->dataIs3D && sp.nr_images == 1 && !op.is_tomo &&
 		(baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
-		!baseMLO->do_helical_refine && !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
+		(!baseMLO->do_helical_refine || relion_helix::optMode() > 0) && !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 		!baseMLO->mydata.obsModel.hasOddZernike && !baseMLO->mydata.obsModel.hasMultipleMtfs &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) && baseMLO->do_map;
 }
@@ -1592,29 +1593,14 @@ void getFourierTransformsAndCtfs(long int part_id,
         if (is_helical_segment)
         {
             CTIC(accMLO->timer,"applyHelicalMask");
-            
-            // download into scratch buffer so mb_cache->raw_img is never mutated
-            MultidimArray<RFLOAT> helical_img;
-            if (use_tomo_direct_stack)
-            {
-                helical_img.resize(1, slice_zdim, slice_ydim, slice_xdim);
-                STARTINGX(helical_img) = STARTINGX(*tomo_stack_ptr);
-                STARTINGY(helical_img) = STARTINGY(*tomo_stack_ptr);
-                STARTINGZ(helical_img) = STARTINGZ(*tomo_stack_ptr);
-            }
-            else
-                helical_img.reshape(img_src);
-            d_img.cpToHost();
-            d_img.streamSync();
-            d_img.getHost(helical_img);
 
             RFLOAT myrot_deg, mytilt_deg, mypsi_deg;
             if (op.is_tomo)
             {
-                Matrix2D<RFLOAT> A;
-                Euler_angles2matrix(0, tilt_deg, psi_deg, A, false);
-                A = baseMLO->mydata.getRotationMatrix(part_id, img_id) * A;
-                Euler_matrix2angles(A, myrot_deg, mytilt_deg, mypsi_deg);
+                Matrix2D<RFLOAT> A_tomo;
+                Euler_angles2matrix(0, tilt_deg, psi_deg, A_tomo, false);
+                A_tomo = baseMLO->mydata.getRotationMatrix(part_id, img_id) * A_tomo;
+                Euler_matrix2angles(A_tomo, myrot_deg, mytilt_deg, mypsi_deg);
             }
             else
             {
@@ -1622,30 +1608,130 @@ void getFourierTransformsAndCtfs(long int part_id,
                 mytilt_deg = tilt_deg;
             }
 
-            // ...modify helical_img...
-            if(baseMLO->do_zero_mask)
+            const RFLOAT cyl_rad = baseMLO->helical_tube_outer_diameter / (2. * my_pixel_size);
+            const RFLOAT cw = baseMLO->width_mask_edge;
+            const int h_dim = (slice_zdim > 1) ? 3 : 2;
+            int h_box = (slice_xdim < slice_ydim) ? (int)slice_xdim : (int)slice_ydim;
+            if (h_dim == 3 && (int)slice_zdim < h_box) h_box = (int)slice_zdim;
+            h_box = h_box / 2 - ((h_box + 1) % 2);
+            const bool helix_params_ok = (cw >= 0. && my_mask_radius >= 1. && my_mask_radius <= h_box &&
+                                          cyl_rad >= 1. && cyl_rad <= h_box && my_mask_radius >= cyl_rad);
+            bool gpu_helix_mask_done = false;
+#ifdef _CUDA_ENABLED
+            const int helix_opt = relion_helix::optMode();
+            if (helix_opt > 0 && helix_params_ok)
             {
-                softMaskOutsideMapForHelix(helical_img, mypsi_deg, mytilt_deg, my_mask_radius,
-                                           (baseMLO->helical_tube_outer_diameter / (2. * my_pixel_size)),
-                                           baseMLO->width_mask_edge);
-            }
-            else
-            {
-                MultidimArray<RFLOAT> Mnoise;
-                RandomImage.hostAlloc();
-                RandomImage.cpToHost();
-                RandomImage.streamSync();
-                Mnoise.resize(helical_img);
-                RandomImage.getHost(Mnoise);
-                softMaskOutsideMapForHelix(helical_img, mypsi_deg, mytilt_deg, my_mask_radius,
-                                           (baseMLO->helical_tube_outer_diameter / (2. * my_pixel_size)),
-                                           baseMLO->width_mask_edge,
-                                           &Mnoise);
-            }
+                Matrix2D<RFLOAT> A_hm;
+                Euler_angles2matrix(0., (h_dim == 2) ? (RFLOAT)0. : mytilt_deg, mypsi_deg, A_hm, false);
+                A_hm = A_hm.transpose();
+                double a9[9] = {
+                    (double)MAT_ELEM(A_hm, 0, 0), (double)MAT_ELEM(A_hm, 0, 1), (double)MAT_ELEM(A_hm, 0, 2),
+                    (double)MAT_ELEM(A_hm, 1, 0), (double)MAT_ELEM(A_hm, 1, 1), (double)MAT_ELEM(A_hm, 1, 2),
+                    (double)MAT_ELEM(A_hm, 2, 0), (double)MAT_ELEM(A_hm, 2, 1), (double)MAT_ELEM(A_hm, 2, 2)
+                };
+                const int stx = -(int)(slice_xdim / 2);
+                const int sty = -(int)(slice_ydim / 2);
+                const int stz = (h_dim == 3) ? -(int)(slice_zdim / 2) : 0;
+                const XFLOAT *d_rand_ptr = baseMLO->do_zero_mask ? NULL : ~RandomImage;
 
-            // ... and re-upload img
-            d_img.setHost(helical_img);
-            d_img.cpToDevice();
+                MultidimArray<RFLOAT> chk_ref;
+                if (helix_opt == 2)
+                {
+                    if (use_tomo_direct_stack)
+                    {
+                        chk_ref.resize(1, slice_zdim, slice_ydim, slice_xdim);
+                        chk_ref.setXmippOrigin();
+                    }
+                    else
+                        chk_ref.reshape(img_src);
+                    d_img.cpToHost();
+                    d_img.streamSync();
+                    d_img.getHost(chk_ref);
+                    if (baseMLO->do_zero_mask)
+                    {
+                        softMaskOutsideMapForHelix(chk_ref, mypsi_deg, mytilt_deg, my_mask_radius, cyl_rad, cw);
+                    }
+                    else
+                    {
+                        MultidimArray<RFLOAT> Mnoise_chk;
+                        RandomImage.hostAlloc();
+                        RandomImage.cpToHost();
+                        RandomImage.streamSync();
+                        Mnoise_chk.resize(chk_ref);
+                        RandomImage.getHost(Mnoise_chk);
+                        softMaskOutsideMapForHelix(chk_ref, mypsi_deg, mytilt_deg, my_mask_radius, cyl_rad, cw, &Mnoise_chk);
+                    }
+                }
+
+                cudaStream_t st_hm = d_img.getStream();
+                gpu_helix_mask_done = relion_helix::cudaSoftMaskOutsideMapForHelix(
+                    ~d_img, d_rand_ptr,
+                    (int)slice_xdim, (int)slice_ydim, (int)slice_zdim,
+                    stx, sty, stz, a9,
+                    (double)my_mask_radius, (double)(my_mask_radius + cw),
+                    (double)cyl_rad, (double)(cyl_rad + cw), (double)cw,
+                    &st_hm);
+
+                if (gpu_helix_mask_done && helix_opt == 2)
+                {
+                    MultidimArray<RFLOAT> chk_gpu;
+                    chk_gpu.reshape(chk_ref);
+                    d_img.cpToHost();
+                    d_img.streamSync();
+                    d_img.getHost(chk_gpu);
+                    double max_diff = 0.0, max_ref = 1.0;
+                    const size_t ntot = (size_t)MULTIDIM_SIZE(chk_ref);
+                    for (size_t n = 0; n < ntot; n++)
+                    {
+                        const double vref = (double)MULTIDIM_ARRAY(chk_ref)[n];
+                        const double vgpu = (double)MULTIDIM_ARRAY(chk_gpu)[n];
+                        const double d = std::fabs(vgpu - vref);
+                        if (d > max_diff) max_diff = d;
+                        if (std::fabs(vref) > max_ref) max_ref = std::fabs(vref);
+                    }
+                    const double tol = (sizeof(XFLOAT) == sizeof(float)) ? 1e-4 : 1e-10;
+                    if (max_diff / max_ref > tol)
+                        REPORT_ERROR("RELION_HELIX_OPT=2: GPU softMaskOutsideMapForHelix mismatch vs CPU!");
+                }
+            }
+#endif
+
+            if (!gpu_helix_mask_done)
+            {
+                // Fallback: download into scratch buffer so mb_cache->raw_img is never mutated
+                MultidimArray<RFLOAT> helical_img;
+                if (use_tomo_direct_stack)
+                {
+                    helical_img.resize(1, slice_zdim, slice_ydim, slice_xdim);
+                    STARTINGX(helical_img) = STARTINGX(*tomo_stack_ptr);
+                    STARTINGY(helical_img) = STARTINGY(*tomo_stack_ptr);
+                    STARTINGZ(helical_img) = STARTINGZ(*tomo_stack_ptr);
+                }
+                else
+                    helical_img.reshape(img_src);
+                d_img.cpToHost();
+                d_img.streamSync();
+                d_img.getHost(helical_img);
+
+                if(baseMLO->do_zero_mask)
+                {
+                    softMaskOutsideMapForHelix(helical_img, mypsi_deg, mytilt_deg, my_mask_radius, cyl_rad, cw);
+                }
+                else
+                {
+                    MultidimArray<RFLOAT> Mnoise;
+                    RandomImage.hostAlloc();
+                    RandomImage.cpToHost();
+                    RandomImage.streamSync();
+                    Mnoise.resize(helical_img);
+                    RandomImage.getHost(Mnoise);
+                    softMaskOutsideMapForHelix(helical_img, mypsi_deg, mytilt_deg, my_mask_radius, cyl_rad, cw, &Mnoise);
+                }
+
+                // ... and re-upload img
+                d_img.setHost(helical_img);
+                d_img.cpToDevice();
+            }
             CTOC(accMLO->timer,"applyHelicalMask");
         }
         else // this is not a helical segment

@@ -25,6 +25,7 @@
 #include <vector>
 #include <omp.h>
 #include "src/mask.h"
+#include "src/acc/cuda/cuda_helix.h"
 
 namespace
 {
@@ -335,7 +336,168 @@ void softMaskOutsideMapForHelix(
 	// Don't put negative signs before tilt and psi values, use 'transpose' instead
 	A = A.transpose();
 
-	// Calculate noise weights for all voxels
+	if (relion_helix::optMode() > 0)
+	{
+		const double a00 = (double)MAT_ELEM(A, 0, 0), a01 = (double)MAT_ELEM(A, 0, 1), a02 = (double)MAT_ELEM(A, 0, 2);
+		const double a10 = (double)MAT_ELEM(A, 1, 0), a11 = (double)MAT_ELEM(A, 1, 1), a12 = (double)MAT_ELEM(A, 1, 2);
+		const double d_R1 = (double)R1, d_R2 = (double)R2, d_D1 = (double)D1, d_D2 = (double)D2;
+		const double inv_cw = (cosine_width > 0.) ? (PI / (double)cosine_width) : 0.0;
+		const long int z0 = STARTINGZ(vol), z1 = FINISHINGZ(vol);
+		const long int y0 = STARTINGY(vol), y1 = FINISHINGY(vol);
+		const long int x0 = STARTINGX(vol), x1 = FINISHINGX(vol);
+		const long int xdim = XSIZE(vol), ydim = YSIZE(vol);
+		const size_t xy = (size_t)xdim * (size_t)ydim;
+		RFLOAT *vdata = MULTIDIM_ARRAY(vol);
+		const RFLOAT *ndata = (Mnoise != NULL) ? MULTIDIM_ARRAY(*Mnoise) : NULL;
+		const bool use_omp3d = (dim == 3 && ZSIZE(vol) >= 8)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+
+		double d_sum_bg = 0.0, d_sum = 0.0;
+		if (Mnoise == NULL)
+		{
+			if (dim == 2)
+			{
+				for (long int i = y0; i <= y1; i++)
+				{
+					const double di = (double)i;
+					const double base_y = a11 * di;
+					const RFLOAT *row = vdata + (size_t)(i - y0) * (size_t)xdim;
+					for (long int j = x0; j <= x1; j++)
+					{
+						const double d = std::fabs(a10 * (double)j + base_y);
+						if (d > d_D2)
+						{
+							d_sum_bg += (double)row[j - x0];
+							d_sum += 1.0;
+						}
+						else if (d > d_D1)
+						{
+							const double nw = 0.5 + 0.5 * std::cos((d_D2 - d) * inv_cw);
+							d_sum_bg += nw * (double)row[j - x0];
+							d_sum += nw;
+						}
+					}
+				}
+			}
+			else
+			{
+				#pragma omp parallel for schedule(static) reduction(+:d_sum_bg, d_sum) if(use_omp3d)
+				for (long int k = z0; k <= z1; k++)
+				{
+					const double dk = (double)k;
+					const size_t zoff = (size_t)(k - z0) * xy;
+					for (long int i = y0; i <= y1; i++)
+					{
+						const double di = (double)i;
+						const double bx = a01 * di + a02 * dk;
+						const double by = a11 * di + a12 * dk;
+						const RFLOAT *row = vdata + zoff + (size_t)(i - y0) * (size_t)xdim;
+						for (long int j = x0; j <= x1; j++)
+						{
+							const double dj = (double)j;
+							const double xp = a00 * dj + bx;
+							const double yp = a10 * dj + by;
+							const double d = std::sqrt(xp * xp + yp * yp);
+							if (d > d_D2)
+							{
+								d_sum_bg += (double)row[j - x0];
+								d_sum += 1.0;
+							}
+							else if (d > d_D1)
+							{
+								const double nw = 0.5 + 0.5 * std::cos((d_D2 - d) * inv_cw);
+								d_sum_bg += nw * (double)row[j - x0];
+								d_sum += nw;
+							}
+						}
+					}
+				}
+			}
+			if (d_sum < 0.00001)
+				REPORT_ERROR("mask.cpp::softMaskOutsideMapForHelix(): No background (noise) areas found in this particle!");
+			d_sum_bg /= d_sum;
+		}
+
+		const double bg_val = d_sum_bg;
+		if (dim == 2)
+		{
+			for (long int i = y0; i <= y1; i++)
+			{
+				const double di = (double)i;
+				const double di2 = di * di;
+				const double base_y = a11 * di;
+				const size_t roff = (size_t)(i - y0) * (size_t)xdim;
+				RFLOAT *row = vdata + roff;
+				const RFLOAT *nrow = (ndata != NULL) ? (ndata + roff) : NULL;
+				for (long int j = x0; j <= x1; j++)
+				{
+					const double dj = (double)j;
+					const double d = std::fabs(a10 * dj + base_y);
+					const double r = std::sqrt(di2 + dj * dj);
+					if (r < d_R1 && d < d_D1)
+						continue;
+					const double nv = (nrow != NULL) ? (double)nrow[j - x0] : bg_val;
+					if (r > d_R2 || d > d_D2)
+						row[j - x0] = (RFLOAT)nv;
+					else
+					{
+						double nw1 = 0.0, nw2 = 0.0;
+						if (r > d_R1) nw1 = 0.5 + 0.5 * std::cos((d_R2 - r) * inv_cw);
+						if (d > d_D1) nw2 = 0.5 + 0.5 * std::cos((d_D2 - d) * inv_cw);
+						const double nw = (nw1 > nw2) ? nw1 : nw2;
+						row[j - x0] = (RFLOAT)((1.0 - nw) * (double)row[j - x0] + nw * nv);
+					}
+				}
+			}
+		}
+		else
+		{
+			#pragma omp parallel for schedule(static) if(use_omp3d)
+			for (long int k = z0; k <= z1; k++)
+			{
+				const double dk = (double)k;
+				const double dk2 = dk * dk;
+				const size_t zoff = (size_t)(k - z0) * xy;
+				for (long int i = y0; i <= y1; i++)
+				{
+					const double di = (double)i;
+					const double dk2_di2 = dk2 + di * di;
+					const double bx = a01 * di + a02 * dk;
+					const double by = a11 * di + a12 * dk;
+					const size_t roff = zoff + (size_t)(i - y0) * (size_t)xdim;
+					RFLOAT *row = vdata + roff;
+					const RFLOAT *nrow = (ndata != NULL) ? (ndata + roff) : NULL;
+					for (long int j = x0; j <= x1; j++)
+					{
+						const double dj = (double)j;
+						const double xp = a00 * dj + bx;
+						const double yp = a10 * dj + by;
+						const double d = std::sqrt(xp * xp + yp * yp);
+						const double r = std::sqrt(dk2_di2 + dj * dj);
+						if (r < d_R1 && d < d_D1)
+							continue;
+						const double nv = (nrow != NULL) ? (double)nrow[j - x0] : bg_val;
+						if (r > d_R2 || d > d_D2)
+							row[j - x0] = (RFLOAT)nv;
+						else
+						{
+							double nw1 = 0.0, nw2 = 0.0;
+							if (r > d_R1) nw1 = 0.5 + 0.5 * std::cos((d_R2 - r) * inv_cw);
+							if (d > d_D1) nw2 = 0.5 + 0.5 * std::cos((d_D2 - d) * inv_cw);
+							const double nw = (nw1 > nw2) ? nw1 : nw2;
+							row[j - x0] = (RFLOAT)((1.0 - nw) * (double)row[j - x0] + nw * nv);
+						}
+					}
+				}
+			}
+		}
+		return;
+	}
+
+	// Calculate noise weights for all voxels (legacy Stock reference path when RELION_HELIX_OPT=0)
 	sum_bg = sum = 0.;
 	if (Mnoise == NULL)
 	{

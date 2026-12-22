@@ -20,7 +20,11 @@
 
 
 #include "helix_inimodel2d.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include <atomic>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 //#define DEBUG
 
 
@@ -929,16 +933,311 @@ void HelixAligner::expectation()
 		init_progress_bar(Xrects.size());
 	}
 
-	std::atomic<long int> done_parts(0);
-	#pragma omp parallel for num_threads(nr_threads)
-	for (long int ipart = 0; ipart < Xrects.size(); ipart++)
+	const int helix_opt = relion_helix::cpuOptMode();
+	bool uniform_xrects = (helix_opt > 0 && !Xrects.empty() && !Xrects[0].empty());
+	if (uniform_xrects)
 	{
+		const long int y0 = YSIZE(Xrects[0][0]);
+		const long int x0 = XSIZE(Xrects[0][0]);
+		const long int sy0 = STARTINGY(Xrects[0][0]);
+		const long int sx0 = STARTINGX(Xrects[0][0]);
+		for (size_t ip = 0; ip < Xrects.size() && uniform_xrects; ip++)
+		{
+			for (size_t kr = 0; kr < Xrects[ip].size(); kr++)
+			{
+				if (YSIZE(Xrects[ip][kr]) != y0 || XSIZE(Xrects[ip][kr]) != x0 ||
+				    STARTINGY(Xrects[ip][kr]) != sy0 || STARTINGX(Xrects[ip][kr]) != sx0)
+				{
+					uniform_xrects = false;
+					break;
+				}
+			}
+		}
+	}
+	if (!uniform_xrects)
+	{
+		std::atomic<long int> done_parts(0);
+		#pragma omp parallel for num_threads(nr_threads)
+		for (long int ipart = 0; ipart < Xrects.size(); ipart++)
+		{
 
-		expectationOneParticleNoFFT(ipart);
+			expectationOneParticleNoFFT(ipart);
 
-		const long int done = done_parts.fetch_add(1, std::memory_order_relaxed) + 1;
-		if (verb > 0 && (done % nr_threads == 0))
-			progress_bar(done);
+			const long int done = done_parts.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (verb > 0 && (done % nr_threads == 0))
+				progress_bar(done);
+		}
+	}
+	else
+	{
+		// Precompute padded/periodic A_sum and A_sq_prefix per class once per iteration:
+		// For every valid row ip in [startY_ref, finY_ref] where -ip is also in Xrect Y-bounds:
+		//   A_sum[c](ip_idx, j_wrap) = Aref[c](ip, j) + Aref[c](-ip, (j + xrect/2) mod xrect)
+		//   A_sq_pair[c](ip_idx, j_wrap) = Aref[c](ip, j)^2 + Aref[c](-ip, (j + xrect/2) mod xrect)^2
+		// Storing 2*xrect columns contiguously makes every inner j-dot-product linear with O(1) ccf_a2!
+		const long int sy_ref = STARTINGY(model.Aref[0]);
+		const long int sx_ref = STARTINGX(model.Aref[0]);
+		const long int sy_x   = STARTINGY(Xrects[0][0]);
+		const long int fy_x   = FINISHINGY(Xrects[0][0]);
+		const long int sx_x   = STARTINGX(Xrects[0][0]);
+		const long int fx_x   = FINISHINGX(Xrects[0][0]);
+		const int xlen_x = (int)(fx_x - sx_x + 1);
+		const int ylen_x = (int)(fy_x - sy_x + 1);
+		const int xhalf = xrect / 2;
+		// Ensure padded width covers any j_offset in [0, xrect-1] plus full xlen_x
+		const int xpad = xrect + xlen_x + xrect;
+		auto wrapCol = [&](long int j) -> int {
+			long int r = (j - sx_ref) % xrect;
+			if (r < 0) r += xrect;
+			return (int)r;
+		};
+		const int j0_base = wrapCol(sx_x);
+
+		std::vector<std::vector<double> > A_sum_pad((size_t)nr_classes);
+		std::vector<std::vector<double> > A_sq_pref((size_t)nr_classes);
+		for (int ic = 0; ic < nr_classes; ic++)
+		{
+			A_sum_pad[(size_t)ic].assign((size_t)yrect * (size_t)xpad, 0.0);
+			A_sq_pref[(size_t)ic].assign((size_t)yrect * (size_t)(xpad + 1), 0.0);
+			for (int iy = 0; iy < yrect; iy++)
+			{
+				const long int ip = sy_ref + iy;
+				const long int ipp = -ip;
+				const bool flip_ok = (ipp >= sy_x && ipp <= fy_x && ipp >= sy_ref && ipp < sy_ref + yrect);
+				double *sum_row = A_sum_pad[(size_t)ic].data() + (size_t)iy * (size_t)xpad;
+				double *pref_row = A_sq_pref[(size_t)ic].data() + (size_t)iy * (size_t)(xpad + 1);
+				pref_row[0] = 0.0;
+				for (int jj = 0; jj < xpad; jj++)
+				{
+					const int j1 = jj % xrect;
+					const double a1 = (double)DIRECT_A2D_ELEM(model.Aref[ic], iy, j1);
+					double a2 = 0.0;
+					if (flip_ok)
+					{
+						const int iy2 = (int)(ipp - sy_ref);
+						const int j2 = (j1 + xhalf) % xrect;
+						a2 = (double)DIRECT_A2D_ELEM(model.Aref[ic], iy2, j2);
+					}
+					sum_row[jj] = a1 + a2;
+					pref_row[jj + 1] = pref_row[jj] + (a1 * a1 + a2 * a2);
+				}
+			}
+		}
+
+		// Precompute smear weights once
+		std::vector<double> smear_w((size_t)(2 * max_smear + 1), 1.0);
+		if (max_smear >= XMIPP_EQUAL_ACCURACY)
+		{
+			for (int js = -max_smear; js <= max_smear; js++)
+				smear_w[(size_t)(js + max_smear)] = gaussian1D((double)js, (double)max_smear / 3.0);
+		}
+
+		const long int nparts = (long int)Xrects.size();
+		std::vector<RFLOAT> out_yoff((size_t)nparts, 0.);
+		std::vector<RFLOAT> out_psi((size_t)nparts, 0.);
+
+		const int nthr = std::max(1, nr_threads);
+		std::vector<std::vector<MultidimArray<RFLOAT> > > t_Asum((size_t)nthr);
+		std::vector<std::vector<MultidimArray<RFLOAT> > > t_Asumw((size_t)nthr);
+		std::vector<std::vector<RFLOAT> > t_pdf((size_t)nthr, std::vector<RFLOAT>((size_t)nr_classes, 0.));
+		for (int t = 0; t < nthr; t++)
+		{
+			t_Asum[(size_t)t].resize((size_t)nr_classes);
+			t_Asumw[(size_t)t].resize((size_t)nr_classes);
+			for (int ic = 0; ic < nr_classes; ic++)
+			{
+				t_Asum[(size_t)t][(size_t)ic].initZeros(model.Asum[ic]);
+				t_Asumw[(size_t)t][(size_t)ic].initZeros(model.Asumw[ic]);
+			}
+		}
+
+		std::atomic<long int> done_parts(0);
+		#pragma omp parallel num_threads(nthr)
+		{
+			int tid = 0;
+#ifdef _OPENMP
+			tid = omp_get_thread_num();
+#endif
+			std::vector<double> row_x2((size_t)ylen_x, 0.0);
+
+			#pragma omp for schedule(dynamic, 1)
+			for (long int ipart = 0; ipart < nparts; ipart++)
+			{
+				double maxccf = -100.;
+				int best_class = -1;
+				int best_k_rot = -1;
+				int best_i_offset = -1;
+				int best_j_offset = -1;
+
+				const int nrot = (int)Xrects[(size_t)ipart].size();
+				for (int k_rot = 0; k_rot < nrot; k_rot++)
+				{
+					const MultidimArray<RFLOAT> &Xr = Xrects[(size_t)ipart][(size_t)k_rot];
+					// Precompute per-row sum(x^2) for this rotated particle once across all classes/offsets
+					for (int ry = 0; ry < ylen_x; ry++)
+					{
+						const RFLOAT *xp = &DIRECT_A2D_ELEM(Xr, ry, 0);
+						double s2 = 0.0;
+						for (int rx = 0; rx < xlen_x; rx++)
+						{
+							const double v = (double)xp[rx];
+							s2 += v * v;
+						}
+						row_x2[(size_t)ry] = 2.0 * s2;
+					}
+
+					for (int i_offset = -max_shift; i_offset <= max_shift; i_offset++)
+					{
+						// Collect active rows for this i_offset
+						int act_ry[512];
+						int act_iy[512];
+						std::vector<int> act_ry_dyn, act_iy_dyn;
+						const bool use_stack = (ylen_x <= 512);
+						int n_act = 0;
+						double ccf_x2 = 0.0;
+						for (int ry = 0; ry < ylen_x; ry++)
+						{
+							const long int ip = (sy_x + ry) + i_offset;
+							if (ip < -mask_radius_pix || ip > mask_radius_pix)
+								continue;
+							const long int ipp = -ip;
+							if (ipp < sy_x || ipp > fy_x)
+								continue;
+							const int iy = (int)(ip - sy_ref);
+							if (iy < 0 || iy >= yrect)
+								continue;
+							if (use_stack) { act_ry[n_act] = ry; act_iy[n_act] = iy; }
+							else { act_ry_dyn.push_back(ry); act_iy_dyn.push_back(iy); }
+							n_act++;
+							ccf_x2 += row_x2[(size_t)ry];
+						}
+						const int *p_ry = use_stack ? act_ry : act_ry_dyn.data();
+						const int *p_iy = use_stack ? act_iy : act_iy_dyn.data();
+						const double inv_sqrt_x2 = (ccf_x2 > 0.0) ? (1.0 / sqrt(ccf_x2)) : 0.0;
+
+						for (int iclass = 0; iclass < nr_classes; iclass++)
+						{
+							const double *As = A_sum_pad[(size_t)iclass].data();
+							const double *Ap = A_sq_pref[(size_t)iclass].data();
+							for (int j_offset = 0; j_offset < xrect; j_offset++)
+							{
+								const int col0 = (j0_base + j_offset) % xrect;
+								double ccf_xa = 0.0;
+								double ccf_a2 = 0.0;
+								for (int a = 0; a < n_act; a++)
+								{
+									const RFLOAT *xp = &DIRECT_A2D_ELEM(Xr, p_ry[a], 0);
+									const int iy = p_iy[a];
+									const double *arow = As + (size_t)iy * (size_t)xpad + col0;
+									const double *prow = Ap + (size_t)iy * (size_t)(xpad + 1);
+									ccf_a2 += prow[col0 + xlen_x] - prow[col0];
+									double dot = 0.0;
+									for (int rx = 0; rx < xlen_x; rx++)
+										dot += arow[rx] * (double)xp[rx];
+									ccf_xa += dot;
+								}
+								const double ccf = (ccf_x2 > 0.0 && ccf_a2 > 0.0) ? (ccf_xa * inv_sqrt_x2 / sqrt(ccf_a2)) : 0.0;
+								if (ccf > maxccf)
+								{
+									maxccf = ccf;
+									best_class = iclass;
+									best_k_rot = k_rot;
+									best_i_offset = i_offset;
+									best_j_offset = j_offset;
+								}
+							}
+						}
+					}
+				}
+
+				if (maxccf < -1.)
+					REPORT_ERROR("BUG: not found maxccf!");
+
+				out_psi[(size_t)ipart] = ori_psis[(size_t)ipart] + psis[(size_t)best_k_rot];
+				out_yoff[(size_t)ipart] = ori_yoffs[(size_t)ipart] + best_i_offset * down_angpix;
+
+				MultidimArray<RFLOAT> &lsum = t_Asum[(size_t)tid][(size_t)best_class];
+				MultidimArray<RFLOAT> &lsumw = t_Asumw[(size_t)tid][(size_t)best_class];
+				const MultidimArray<RFLOAT> &Xbest = Xrects[(size_t)ipart][(size_t)best_k_rot];
+				for (int j_smear = -max_smear; j_smear <= max_smear; j_smear++)
+				{
+					const double smearw = smear_w[(size_t)(j_smear + max_smear)];
+					for (long int i = sy_x; i <= fy_x; i++)
+					{
+						int ip = (int)(i + best_i_offset);
+						while (ip < sy_ref) ip += yrect;
+						while (ip >= sy_ref + yrect) ip -= yrect;
+						const int iy = (int)(ip - sy_ref);
+						const int ipp = -ip;
+						const bool flip_ok = (ipp >= sy_x && ipp <= fy_x);
+						const int iyy = flip_ok ? (int)(ipp - sy_ref) : 0;
+						const RFLOAT *xrow = &DIRECT_A2D_ELEM(Xbest, i - sy_x, 0);
+						for (int rx = 0; rx < xlen_x; rx++)
+						{
+							const double xv = smearw * (double)xrow[rx];
+							int j1 = (j0_base + rx + best_j_offset + j_smear) % xrect;
+							if (j1 < 0) j1 += xrect;
+							DIRECT_A2D_ELEM(lsum, iy, j1) += (RFLOAT)xv;
+							DIRECT_A2D_ELEM(lsumw, iy, j1) += (RFLOAT)smearw;
+							if (flip_ok)
+							{
+								const int j2 = (j1 + xhalf) % xrect;
+								DIRECT_A2D_ELEM(lsum, iyy, j2) += (RFLOAT)xv;
+								DIRECT_A2D_ELEM(lsumw, iyy, j2) += (RFLOAT)smearw;
+							}
+						}
+					}
+				}
+				t_pdf[(size_t)tid][(size_t)best_class] += 1.;
+
+				const long int done = done_parts.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (verb > 0 && (done % nthr == 0))
+					progress_bar(done);
+			}
+		}
+
+		// Deterministic merge of thread-local accumulators & serial MD writes
+		for (long int ipart = 0; ipart < nparts; ipart++)
+		{
+			MD.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, out_yoff[(size_t)ipart], ipart);
+			MD.setValue(EMDL_ORIENT_PSI, out_psi[(size_t)ipart], ipart);
+		}
+		for (int t = 0; t < nthr; t++)
+		{
+			for (int ic = 0; ic < nr_classes; ic++)
+			{
+				model.Asum[ic] += t_Asum[(size_t)t][(size_t)ic];
+				model.Asumw[ic] += t_Asumw[(size_t)t][(size_t)ic];
+				model.pdf[ic] += t_pdf[(size_t)t][(size_t)ic];
+			}
+		}
+
+		if (helix_opt == 2)
+		{
+			// Verify particle 0 optimal (yoff, psi) against exact Stock path
+			const RFLOAT fast_yoff = out_yoff[0];
+			const RFLOAT fast_psi = out_psi[0];
+			std::vector<MultidimArray<RFLOAT> > sav_Asum = model.Asum;
+			std::vector<MultidimArray<RFLOAT> > sav_Asumw = model.Asumw;
+			std::vector<RFLOAT> sav_pdf = model.pdf;
+			model.initZeroSums();
+			expectationOneParticleNoFFT(0);
+			RFLOAT ref_yoff = 0., ref_psi = 0.;
+			MD.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, ref_yoff, 0);
+			MD.getValue(EMDL_ORIENT_PSI, ref_psi, 0);
+			model.Asum = sav_Asum;
+			model.Asumw = sav_Asumw;
+			model.pdf = sav_pdf;
+			MD.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, fast_yoff, 0);
+			MD.setValue(EMDL_ORIENT_PSI, fast_psi, 0);
+			if (fabs(fast_yoff - ref_yoff) > 1e-6 || fabs(fast_psi - ref_psi) > 1e-6)
+			{
+				std::ostringstream oss;
+				oss << "RELION_HELIX_CPU_OPT=2 self-check mismatch in HelixAligner::expectation: fast=("
+				    << fast_yoff << "," << fast_psi << ") vs stock=(" << ref_yoff << "," << ref_psi << ")";
+				REPORT_ERROR(oss.str());
+			}
+		}
 	}
 
 	if (verb > 0)
@@ -974,8 +1273,17 @@ void HelixAligner::maximisation()
 			}
 		}
 		allsum += model.pdf[iclass];
-
-		reconstruct2D(iclass);
+	}
+	if (relion_helix::cpuOptMode() > 0 && nr_classes > 1 && nr_threads > 1)
+	{
+		#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nr_classes, nr_threads))
+		for (int iclass = 0; iclass < nr_classes; iclass++)
+			reconstruct2D(iclass);
+	}
+	else
+	{
+		for (int iclass = 0; iclass < nr_classes; iclass++)
+			reconstruct2D(iclass);
 	}
 	for (int iclass = 0; iclass < nr_classes; iclass++)
 		model.pdf[iclass]/=allsum;
@@ -994,31 +1302,32 @@ void HelixAligner::reconstruct2D(int iclass)
 #endif
 
 	// Loop over the length of the helix to get the transforms of all 1D images
-	std::vector<MultidimArray<Complex> > myFlines;
-	for (int j = 0; j < XSIZE(model.Aref[iclass]); j++)
+	const int ysz = (int)YSIZE(model.Aref[iclass]);
+	const int xsz = (int)XSIZE(model.Aref[iclass]);
+	std::vector<MultidimArray<Complex> > myFlines((size_t)xsz);
 	{
-		MultidimArray<RFLOAT> myline(YSIZE(model.Aref[iclass]));
-		MultidimArray<Complex> myFline;
+		MultidimArray<RFLOAT> myline(ysz);
 		FourierTransformer transformer;
+		for (int j = 0; j < xsz; j++)
+		{
+			for (int i = 0; i < ysz; i++)
+				DIRECT_A1D_ELEM(myline, i) = DIRECT_A2D_ELEM(model.Aref[iclass], i, j);
 
-		for (int i = 0; i < YSIZE(model.Aref[iclass]); i++)
-			DIRECT_A1D_ELEM(myline, i) = DIRECT_A2D_ELEM(model.Aref[iclass], i, j);
-
-		CenterFFT(myline, true);
-		transformer.FourierTransform(myline, myFline, false);
-		myFlines.push_back(myFline);
+			CenterFFT(myline, true);
+			transformer.FourierTransform(myline, myFlines[(size_t)j], false);
+		}
 	}
 
 	// Then reconstruct
-    BackProjector BP(YSIZE(model.Aref[iclass]), 2, "C1", TRILINEAR, 2, 1, 0, 1.9, 15, 1, false);
-	BP.initialiseDataAndWeight(YSIZE(model.Aref[iclass]));
+    BackProjector BP(ysz, 2, "C1", TRILINEAR, 2, 1, 0, 1.9, 15, 1, false);
+	BP.initialiseDataAndWeight(ysz);
 
-    for (int j = 0; j < myFlines.size(); j++)
+    for (int j = 0; j < (int)myFlines.size(); j++)
     {
     	Matrix2D<RFLOAT> A2D;
-    	RFLOAT rot = (RFLOAT)j*360./(XSIZE(model.Aref[iclass]));
+    	RFLOAT rot = (RFLOAT)j*360./(RFLOAT)xsz;
     	rotation2DMatrix(rot, A2D);
-    	BP.set2DFourierTransform(myFlines[j], A2D);
+    	BP.set2DFourierTransform(myFlines[(size_t)j], A2D);
     }
     MultidimArray<RFLOAT> dummy;
     model.Arec[iclass].initZeros();
@@ -1060,28 +1369,28 @@ void HelixAligner::reconstruct2D(int iclass)
 #endif
 
     // Now project the reconstruction back out into the model.Aref[iclass]
-    Projector PP(YSIZE(model.Aref[iclass]), TRILINEAR, 2, 1, 1);
+    Projector PP(ysz, TRILINEAR, 2, 1, 1);
     // Set the FT of img inside the Projector
-    PP.computeFourierTransformMap(model.Arec[iclass], dummy, YSIZE(model.Aref[iclass]), 1);
+    PP.computeFourierTransformMap(model.Arec[iclass], dummy, ysz, 1);
 
-    // Calculate all projected lines
-    for (int j = 0; j < myFlines.size(); j++)
+    // Calculate all projected lines (reuse single FourierTransformer & buffer)
     {
-    	Matrix2D<RFLOAT> A2D;
-		MultidimArray<RFLOAT> myline(YSIZE(model.Aref[iclass]));
-		FourierTransformer transformer;
+    	MultidimArray<RFLOAT> myline(ysz);
+    	FourierTransformer transformer;
+    	for (int j = 0; j < (int)myFlines.size(); j++)
+    	{
+    		Matrix2D<RFLOAT> A2D;
+    		RFLOAT rot = (RFLOAT)j*360./(RFLOAT)xsz;
+    		rotation2DMatrix(rot, A2D);
+    		myFlines[(size_t)j].initZeros();
+    		PP.get2DFourierTransform(myFlines[(size_t)j], A2D);
+    		transformer.inverseFourierTransform(myFlines[(size_t)j], myline);
+    		// Shift the image back to the center...
+    		CenterFFT(myline, false);
 
-		RFLOAT rot = (RFLOAT)j*360./(XSIZE(model.Aref[iclass]));
-    	rotation2DMatrix(rot, A2D);
-    	myFlines[j].initZeros();
-    	PP.get2DFourierTransform(myFlines[j], A2D);
-    	transformer.inverseFourierTransform(myFlines[j],myline);
-    	// Shift the image back to the center...
-    	CenterFFT(myline, false);
-
-		for (int i = 0; i < YSIZE(model.Aref[iclass]); i++)
-    		 DIRECT_A2D_ELEM(model.Aref[iclass], i, j) = DIRECT_A1D_ELEM(myline, i);
-
+    		for (int i = 0; i < ysz; i++)
+    			DIRECT_A2D_ELEM(model.Aref[iclass], i, j) = DIRECT_A1D_ELEM(myline, i);
+    	}
     }
 #ifdef DEBUGREC2D
 	It()=model.Aref[iclass];

@@ -108,7 +108,9 @@ bool localSearchHelicalSymmetry(
 		RFLOAT twist_max_deg,
 		RFLOAT twist_inistep_deg,
 		RFLOAT& twist_refined_deg,
-		std::ostream* o_ptr = NULL);
+		std::ostream* o_ptr = NULL,
+		bool use_gpu = false,
+		int gpu_dev_id = -1);
 
 RFLOAT getHelicalSigma2Rot(
 		RFLOAT helical_rise_Angst,
@@ -144,7 +146,9 @@ void imposeHelicalSymmetryInRealSpace(
 		RFLOAT z_percentage,
 		RFLOAT rise_A,
 		RFLOAT twist_deg,
-		RFLOAT cosine_width_pix);
+		RFLOAT cosine_width_pix,
+		bool use_gpu = false,
+		int gpu_dev_id = -1);
 
 // Some functions only for specific testing
 void calcRadialAverage(

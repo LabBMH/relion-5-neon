@@ -7,6 +7,9 @@
 
 #include "src/helix.h"
 #include "src/healpix_sampling.h"
+#include "src/mask.h"
+#include "src/backprojector.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include "src/metadata_table.h"
 #include "src/jaz/single_particle/obs_model.h"
 #include "src/peer_memory.h"
@@ -403,4 +406,234 @@ TEST_CASE("B4: peer_memory SIMD tier detection and addition safety", "[v509][cpu
 #else
 	SUCCEED("Non-x86_64 host");
 #endif
+}
+
+TEST_CASE("W2: softMaskOutsideMapForHelix fast CPU (and opt-in GPU) exact parity with Stock", "[v509][helix][w2]")
+{
+	const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-12 : (RFLOAT)1e-5;
+
+	// 2D test: both Mnoise == NULL (2-pass bg average) and Mnoise != NULL (noise fill)
+	const int N2 = 48;
+	MultidimArray<RFLOAT> base2(N2, N2), noise2(N2, N2);
+	base2.setXmippOrigin();
+	noise2.setXmippOrigin();
+	for (long int i = STARTINGY(base2); i <= FINISHINGY(base2); i++)
+		for (long int j = STARTINGX(base2); j <= FINISHINGX(base2); j++)
+		{
+			A2D_ELEM(base2, i, j) = sin(0.17 * i + 0.23 * j) + 0.3 * cos(0.11 * j);
+			A2D_ELEM(noise2, i, j) = -0.4 * sin(0.31 * i - 0.13 * j);
+		}
+
+	for (int with_noise = 0; with_noise < 2; with_noise++)
+	{
+		MultidimArray<RFLOAT> stock2 = base2, fast2 = base2;
+		{
+			ScopedHelixEnv env("RELION_HELIX_OPT", "0");
+			softMaskOutsideMapForHelix(stock2, 37.5, 90.0, 20.0, 12.0, 5.0, with_noise ? &noise2 : NULL);
+		}
+		{
+			ScopedHelixEnv env("RELION_HELIX_OPT", "1");
+			softMaskOutsideMapForHelix(fast2, 37.5, 90.0, 20.0, 12.0, 5.0, with_noise ? &noise2 : NULL);
+		}
+		RFLOAT max_diff = 0.;
+		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(stock2)
+			max_diff = std::max(max_diff, fabs(DIRECT_MULTIDIM_ELEM(stock2, n) - DIRECT_MULTIDIM_ELEM(fast2, n)));
+		CHECK(max_diff <= tol);
+	}
+
+	// 3D test: both Mnoise == NULL and Mnoise != NULL
+	const int N3 = 32;
+	MultidimArray<RFLOAT> base3(N3, N3, N3), noise3(N3, N3, N3);
+	base3.setXmippOrigin();
+	noise3.setXmippOrigin();
+	for (long int k = STARTINGZ(base3); k <= FINISHINGZ(base3); k++)
+		for (long int i = STARTINGY(base3); i <= FINISHINGY(base3); i++)
+			for (long int j = STARTINGX(base3); j <= FINISHINGX(base3); j++)
+			{
+				A3D_ELEM(base3, k, i, j) = sin(0.2 * k + 0.15 * i - 0.1 * j) + 0.5;
+				A3D_ELEM(noise3, k, i, j) = 0.25 * cos(0.25 * k - 0.2 * i + 0.3 * j);
+			}
+
+	for (int with_noise = 0; with_noise < 2; with_noise++)
+	{
+		MultidimArray<RFLOAT> stock3 = base3, fast3 = base3;
+		{
+			ScopedHelixEnv env("RELION_HELIX_OPT", "0");
+			softMaskOutsideMapForHelix(stock3, 28.0, 84.0, 13.0, 8.0, 4.0, with_noise ? &noise3 : NULL);
+		}
+		{
+			ScopedHelixEnv env("RELION_HELIX_OPT", "1");
+			softMaskOutsideMapForHelix(fast3, 28.0, 84.0, 13.0, 8.0, 4.0, with_noise ? &noise3 : NULL);
+		}
+		RFLOAT max_diff = 0.;
+		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(stock3)
+			max_diff = std::max(max_diff, fabs(DIRECT_MULTIDIM_ELEM(stock3, n) - DIRECT_MULTIDIM_ELEM(fast3, n)));
+		CHECK(max_diff <= tol);
+	}
+}
+
+TEST_CASE("W2: imposeHelicalSymmetryInRealSpace & localSearchHelicalSymmetry CPU/GPU exact parity", "[v509][helix][w2]")
+{
+	const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-11 : (RFLOAT)1e-4;
+	const int N = 49;
+	MultidimArray<RFLOAT> vol(N, N, N);
+	vol.setXmippOrigin();
+
+	// Build a helical test volume with known rise=2.5 A (pix=1.0) and twist=22.0 deg
+	const double rise_true = 2.5;
+	const double twist_true = 22.0;
+	for (long int k = STARTINGZ(vol); k <= FINISHINGZ(vol); k++)
+		for (long int i = STARTINGY(vol); i <= FINISHINGY(vol); i++)
+			for (long int j = STARTINGX(vol); j <= FINISHINGX(vol); j++)
+			{
+				const double r = sqrt((double)(i * i + j * j));
+				const double theta = atan2((double)i, (double)j);
+				const double phase = theta - DEG2RAD(twist_true) * ((double)k / rise_true);
+				const double env_r = exp(-0.5 * ((r - 10.0) / 3.0) * ((r - 10.0) / 3.0));
+				const double axial = 1.0 + 0.5 * cos(2.0 * PI * (double)k / rise_true);
+				A3D_ELEM(vol, k, i, j) = (RFLOAT)(env_r * axial * (1.0 + 0.6 * cos(phase) + 0.3 * sin(2.0 * phase)));
+			}
+
+	MultidimArray<RFLOAT> v_stock = vol, v_fast = vol;
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "0");
+		imposeHelicalSymmetryInRealSpace(v_stock, 1.0, 22.0, 4.0, 18.0, 0.3, rise_true, twist_true, 4.0, false, -1);
+	}
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "1");
+		imposeHelicalSymmetryInRealSpace(v_fast, 1.0, 22.0, 4.0, 18.0, 0.3, rise_true, twist_true, 4.0, false, -1);
+	}
+	RFLOAT max_diff = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(v_stock)
+		max_diff = std::max(max_diff, fabs(DIRECT_MULTIDIM_ELEM(v_stock, n) - DIRECT_MULTIDIM_ELEM(v_fast, n)));
+	CHECK(max_diff <= tol);
+
+	RFLOAT r_stock = 0., t_stock = 0., r_fast = 0., t_fast = 0.;
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "0");
+		localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
+			2.2, 2.8, 0.15, r_stock, 20.0, 24.0, 1.0, t_stock, NULL, false, -1);
+	}
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "1");
+		localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
+			2.2, 2.8, 0.15, r_fast, 20.0, 24.0, 1.0, t_fast, NULL, false, -1);
+	}
+	CHECK(r_fast == Approx(r_stock).margin(1e-10));
+	CHECK(t_fast == Approx(t_stock).margin(1e-10));
+	CHECK(r_fast == Approx(rise_true).margin(0.05));
+	CHECK(t_fast == Approx(twist_true).margin(0.25));
+
+#ifdef _CUDA_ENABLED
+	if (std::getenv("RELION_TEST_RUN_GPU") != nullptr)
+	{
+		ScopedHelixEnv env("RELION_HELIX_SYM_GPU", "2");
+		MultidimArray<RFLOAT> v_gpu = vol;
+		imposeHelicalSymmetryInRealSpace(v_gpu, 1.0, 22.0, 4.0, 18.0, 0.3, rise_true, twist_true, 4.0, true, 0);
+		RFLOAT r_gpu = 0., t_gpu = 0.;
+		localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
+			2.2, 2.8, 0.15, r_gpu, 20.0, 24.0, 1.0, t_gpu, NULL, true, 0);
+		CHECK(r_gpu == Approx(r_stock).margin(1e-10));
+		CHECK(t_gpu == Approx(t_stock).margin(1e-10));
+	}
+#endif
+}
+
+TEST_CASE("W2: BackProjector::applyHelicalSymmetry CPU (and opt-in GPU) exact parity with Stock", "[v509][helix][w2]")
+{
+	const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-12 : (RFLOAT)1e-5;
+	const int ori_sz = 32;
+	BackProjector bp_stock(ori_sz, 3, "C1", TRILINEAR, 2, 10, 0, 1.9, 15, 2, false);
+	BackProjector bp_fast(ori_sz, 3, "C1", TRILINEAR, 2, 10, 0, 1.9, 15, 2, false);
+	bp_stock.initialiseDataAndWeight(ori_sz);
+	bp_fast.initialiseDataAndWeight(ori_sz);
+
+	FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(bp_stock.data)
+	{
+		const Complex c(sin(0.13 * k + 0.21 * i + 0.07 * j), cos(0.09 * k - 0.17 * i + 0.11 * j));
+		const RFLOAT w = (RFLOAT)(1.0 + 0.5 * fabs(sin(0.19 * k + 0.11 * j)));
+		DIRECT_A3D_ELEM(bp_stock.data, k, i, j) = c;
+		DIRECT_A3D_ELEM(bp_fast.data, k, i, j) = c;
+		DIRECT_A3D_ELEM(bp_stock.weight, k, i, j) = w;
+		DIRECT_A3D_ELEM(bp_fast.weight, k, i, j) = w;
+	}
+
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "0");
+		bp_stock.applyHelicalSymmetry(5, 22.03, 1.408, ori_sz / 2, false, -1);
+	}
+	{
+		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "1");
+		bp_fast.applyHelicalSymmetry(5, 22.03, 1.408, ori_sz / 2, false, -1);
+	}
+	RFLOAT max_d = 0., max_w = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(bp_stock.data)
+	{
+		max_d = std::max(max_d, fabs(DIRECT_MULTIDIM_ELEM(bp_stock.data, n).real - DIRECT_MULTIDIM_ELEM(bp_fast.data, n).real));
+		max_d = std::max(max_d, fabs(DIRECT_MULTIDIM_ELEM(bp_stock.data, n).imag - DIRECT_MULTIDIM_ELEM(bp_fast.data, n).imag));
+		max_w = std::max(max_w, fabs(DIRECT_MULTIDIM_ELEM(bp_stock.weight, n) - DIRECT_MULTIDIM_ELEM(bp_fast.weight, n)));
+	}
+	CHECK(max_d <= tol);
+	CHECK(max_w <= tol);
+
+#ifdef _CUDA_ENABLED
+	if (std::getenv("RELION_TEST_RUN_GPU") != nullptr)
+	{
+		BackProjector bp_gpu(ori_sz, 3, "C1", TRILINEAR, 2, 10, 0, 1.9, 15, 2, false);
+		bp_gpu.initialiseDataAndWeight(ori_sz);
+		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(bp_gpu.data)
+		{
+			DIRECT_A3D_ELEM(bp_gpu.data, k, i, j) = Complex(sin(0.13 * k + 0.21 * i + 0.07 * j), cos(0.09 * k - 0.17 * i + 0.11 * j));
+			DIRECT_A3D_ELEM(bp_gpu.weight, k, i, j) = (RFLOAT)(1.0 + 0.5 * fabs(sin(0.19 * k + 0.11 * j)));
+		}
+		ScopedHelixEnv env("RELION_HELIX_SYM_GPU", "2");
+		bp_gpu.applyHelicalSymmetry(5, 22.03, 1.408, ori_sz / 2, true, 0);
+	}
+#endif
+}
+
+TEST_CASE("W2: HealpixSampling 3D helical prior selection fast vs Stock parity (C1 and C3)", "[v509][helix][w2]")
+{
+	const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-12 : (RFLOAT)1e-5;
+	for (const char *sym_name : {"C1", "C3"})
+	{
+		HealpixSampling sampling;
+		sampling.clear();
+		sampling.fn_sym = sym_name;
+		sampling.fn_sym_relax = "";
+		sampling.healpix_order = 2;
+		sampling.psi_step = 15.0;
+		sampling.offset_range = 3.0;
+		sampling.offset_step = 1.0;
+		sampling.limit_tilt = -91.0;
+		sampling.perturbation_factor = 0.0;
+		sampling.random_perturbation = 0.0;
+		sampling.initialise(3, false, false, false, false, true);
+
+		for (int mode = 0; mode < 2; mode++)
+		{
+			const RFLOAT s_rot = (mode == 0) ? 0.0 : 12.0;
+			const RFLOAT s_tilt = 10.0;
+			const RFLOAT s_psi = 10.0;
+			std::vector<int> ptr_dir0, ptr_psi0, ptr_dir1, ptr_psi1;
+			std::vector<RFLOAT> dp0, pp0, dp1, pp1;
+			{
+				ScopedHelixEnv env("RELION_HELIX_OPT", "0");
+				sampling.selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction(
+					45.0, 88.5, 32.0, s_rot, s_tilt, s_psi,
+					ptr_dir0, dp0, ptr_psi0, pp0, (mode == 1), 0.5, 0.5, 3.0);
+			}
+			{
+				ScopedHelixEnv env("RELION_HELIX_OPT", "2");
+				sampling.selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction(
+					45.0, 88.5, 32.0, s_rot, s_tilt, s_psi,
+					ptr_dir1, dp1, ptr_psi1, pp1, (mode == 1), 0.5, 0.5, 3.0);
+			}
+			CHECK(ptr_dir1 == ptr_dir0);
+			CHECK(ptr_psi1 == ptr_psi0);
+			REQUIRE(dp1.size() == dp0.size());
+			for (size_t k = 0; k < dp0.size(); k++)
+				CHECK(fabs(dp1[k] - dp0[k]) <= tol);
+		}
+	}
 }

@@ -20,6 +20,7 @@
 #include "src/ml_optimiser_mpi.h"
 #include "src/peer_memory.h"
 #include "src/ml_optimiser.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include "src/cpu_skip_align_kernels.h"
 #include "src/blush_daemon.h"
 #include "src/pool_prefetch.h"
@@ -4450,7 +4451,7 @@ void MlOptimiserMpi::symmetriseReconstructions()
 				wsum_model.BPref[ith_recons].applyHelicalSymmetry(
 					mymodel.helical_nr_asu,
 					mymodel.helical_twist[ith_recons],
-					mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
+					mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads, use_gpu_sym, sym_dev);
 			wsum_model.BPref[ith_recons].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
 
 			if (grad_pseudo_halfsets)
@@ -4461,7 +4462,7 @@ void MlOptimiserMpi::symmetriseReconstructions()
 					wsum_model.BPref[iclass_half].applyHelicalSymmetry(
 						mymodel.helical_nr_asu,
 						mymodel.helical_twist[ith_recons],
-						mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
+						mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads, use_gpu_sym, sym_dev);
 				wsum_model.BPref[iclass_half].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
 			}
 		}
@@ -4641,7 +4642,7 @@ void MlOptimiserMpi::maximization()
 	         !do_grad && do_blush && !do_external_reconstruct &&
 	         BlushDaemonClient::instance().isActive() &&
 	         mymodel.nr_bodies == 1 && mymodel.nr_classes > 1 &&
-	         !do_helical_refine && fn_local_symmetry_masks.empty() &&
+	         (!do_helical_refine || relion_helix::optMode() > 0) && fn_local_symmetry_masks.empty() &&
 	         node->size > 1)
 	{
 		// Wave 5B: Parallelize each follower's owned Class3D Blush classes via OpenMP so the
@@ -4725,6 +4726,44 @@ void MlOptimiserMpi::maximization()
 						mymodel.Iref[iclass].setXmippOrigin();
 						selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
 					}
+					if (do_helical_refine && !ignore_helical_symmetry && mymodel.ref_dim != 2)
+					{
+						const bool use_gpu_hb = (do_gpu && !gpuDevices.empty());
+						const int hb_dev = use_gpu_hb ? gpuDevices[(size_t)iclass % gpuDevices.size()] : -1;
+						if (iter > 1 && do_helical_symmetry_local_refinement)
+						{
+							localSearchHelicalSymmetry(
+									mymodel.Iref[iclass],
+									mymodel.pixel_size,
+									(particle_diameter / 2.),
+									(helical_tube_inner_diameter / 2.),
+									(helical_tube_outer_diameter / 2.),
+									helical_z_percentage,
+									mymodel.helical_rise_min,
+									mymodel.helical_rise_max,
+									mymodel.helical_rise_inistep,
+									mymodel.helical_rise[iclass],
+									mymodel.helical_twist_min,
+									mymodel.helical_twist_max,
+									mymodel.helical_twist_inistep,
+									mymodel.helical_twist[iclass],
+									NULL, use_gpu_hb, hb_dev);
+						}
+						if (!skip_realspace_helical_sym && !has_converged)
+						{
+							imposeHelicalSymmetryInRealSpace(
+									mymodel.Iref[iclass],
+									mymodel.pixel_size,
+									(particle_diameter / 2.),
+									(helical_tube_inner_diameter / 2.),
+									(helical_tube_outer_diameter / 2.),
+									helical_z_percentage,
+									mymodel.helical_rise[iclass],
+									mymodel.helical_twist[iclass],
+									width_mask_edge,
+									use_gpu_hb, hb_dev);
+						}
+					}
 				}
 				catch (...)
 				{
@@ -4787,6 +4826,21 @@ void MlOptimiserMpi::maximization()
 					{
 						ref_vol.setXmippOrigin();
 						selfTranslate(ref_vol, focused_com, DONT_WRAP);
+					}
+					if (do_helical_refine && !ignore_helical_symmetry && mymodel.ref_dim != 2 &&
+					    !skip_realspace_helical_sym && !has_converged)
+					{
+						imposeHelicalSymmetryInRealSpace(
+								ref_vol,
+								mymodel.pixel_size,
+								(particle_diameter / 2.),
+								(helical_tube_inner_diameter / 2.),
+								(helical_tube_outer_diameter / 2.),
+								helical_z_percentage,
+								mymodel.helical_rise[iclass],
+								mymodel.helical_twist[iclass],
+								width_mask_edge,
+								false, -1);
 					}
 					const size_t nv = (size_t)MULTIDIM_SIZE(mymodel.Iref[iclass]);
 					if ((size_t)MULTIDIM_SIZE(ref_vol) != nv || nv == 0)
@@ -5331,7 +5385,7 @@ void MlOptimiserMpi::maximization()
 	         !do_blush && !do_external_reconstruct && mymodel.nr_bodies == 1 &&
 	         mymodel.nr_classes > 1 && !do_split_random_halves &&
 	         !do_sequential_halves_recons && !do_auto_refine &&
-	         fn_local_symmetry_masks.empty() && !do_helical_refine &&
+	         fn_local_symmetry_masks.empty() && (!do_helical_refine || relion_helix::cpuOptMode() > 0) &&
 	         nr_threads > 1 && node->size > 1)
 	{
 		// CPU-SA4: RAM-aware multi-class 3D CPU maximization() per MPI follower
@@ -5409,6 +5463,42 @@ void MlOptimiserMpi::maximization()
 				{
 					mymodel.Iref[iclass].setXmippOrigin();
 					selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+				}
+				if (do_helical_refine && !ignore_helical_symmetry)
+				{
+					if (iter > 1 && do_helical_symmetry_local_refinement)
+					{
+						localSearchHelicalSymmetry(
+								mymodel.Iref[iclass],
+								mymodel.pixel_size,
+								(particle_diameter / 2.),
+								(helical_tube_inner_diameter / 2.),
+								(helical_tube_outer_diameter / 2.),
+								helical_z_percentage,
+								mymodel.helical_rise_min,
+								mymodel.helical_rise_max,
+								mymodel.helical_rise_inistep,
+								mymodel.helical_rise[iclass],
+								mymodel.helical_twist_min,
+								mymodel.helical_twist_max,
+								mymodel.helical_twist_inistep,
+								mymodel.helical_twist[iclass],
+								NULL, false, -1);
+					}
+					if (!skip_realspace_helical_sym && !has_converged)
+					{
+						imposeHelicalSymmetryInRealSpace(
+								mymodel.Iref[iclass],
+								mymodel.pixel_size,
+								(particle_diameter / 2.),
+								(helical_tube_inner_diameter / 2.),
+								(helical_tube_outer_diameter / 2.),
+								helical_z_percentage,
+								mymodel.helical_rise[iclass],
+								mymodel.helical_twist[iclass],
+								width_mask_edge,
+								false, -1);
+					}
 				}
 			};
 
@@ -5680,6 +5770,8 @@ void MlOptimiserMpi::maximization()
 						applyLocalSymmetry(mymodel.Iref[ith_recons], fn_local_symmetry_masks, fn_local_symmetry_operators, local_symmetry_weights);
 
 					// Shaoda Jul26,2015 - Helical symmetry local refinement
+					const bool use_gpu_h1 = (do_gpu && !gpuDevices.empty());
+					const int h1_dev = use_gpu_h1 ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : -1;
 					if ( (iter > 1) && (do_helical_refine) && (!ignore_helical_symmetry) && (do_helical_symmetry_local_refinement) && mymodel.ref_dim != 2)
 					{
 						localSearchHelicalSymmetry(
@@ -5696,7 +5788,8 @@ void MlOptimiserMpi::maximization()
 								mymodel.helical_twist_min,
 								mymodel.helical_twist_max,
 								mymodel.helical_twist_inistep,
-								mymodel.helical_twist[iclass]);
+								mymodel.helical_twist[iclass],
+								NULL, use_gpu_h1, h1_dev);
 					}
 					// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
 					if ( (do_helical_refine) && (!ignore_helical_symmetry) && (!skip_realspace_helical_sym) && (!has_converged) && mymodel.ref_dim != 2)
@@ -5710,7 +5803,8 @@ void MlOptimiserMpi::maximization()
 								helical_z_percentage,
 								mymodel.helical_rise[iclass],
 								mymodel.helical_twist[iclass],
-								width_mask_edge);
+								width_mask_edge,
+								use_gpu_h1, h1_dev);
 					}
 					if (do_helical_refine && iclass >= 0 && iclass < (int)mymodel.helical_rise.size() && iclass < (int)mymodel.helical_twist.size())
 					{
@@ -5836,6 +5930,8 @@ void MlOptimiserMpi::maximization()
 								applyLocalSymmetry(mymodel.Iref[ith_recons], fn_local_symmetry_masks, fn_local_symmetry_operators, local_symmetry_weights);
 
 							// Shaoda Jul26,2015 - Helical symmetry local refinement
+							const bool use_gpu_h2 = (do_gpu && !gpuDevices.empty());
+							const int h2_dev = use_gpu_h2 ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : -1;
 							if ( (iter > 1) && (do_helical_refine) && (!ignore_helical_symmetry) && (do_helical_symmetry_local_refinement) && mymodel.ref_dim != 2 )
 							{
 								localSearchHelicalSymmetry(
@@ -5852,7 +5948,8 @@ void MlOptimiserMpi::maximization()
 										mymodel.helical_twist_min,
 										mymodel.helical_twist_max,
 										mymodel.helical_twist_inistep,
-										mymodel.helical_twist[iclass]);
+										mymodel.helical_twist[iclass],
+										NULL, use_gpu_h2, h2_dev);
 							}
 							// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
 							if( (do_helical_refine) && (!ignore_helical_symmetry) && (!skip_realspace_helical_sym) && (!has_converged) && mymodel.ref_dim != 2 )
@@ -5866,7 +5963,8 @@ void MlOptimiserMpi::maximization()
 										helical_z_percentage,
 										mymodel.helical_rise[iclass],
 										mymodel.helical_twist[iclass],
-										width_mask_edge);
+										width_mask_edge,
+										use_gpu_h2, h2_dev);
 							}
 						} // end if !do_join_random_halves
 

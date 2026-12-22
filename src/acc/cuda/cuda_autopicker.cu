@@ -41,8 +41,32 @@
 #include "src/acc/acc_helper_functions.h"
 
 #include "src/acc/cuda/cuda_autopicker.h"
+#include "src/acc/cuda/cuda_helix.h"
 
 namespace {
+
+__global__ void k_combineHelicalFomMaps(
+	const XFLOAT * __restrict__ d_ccf,
+	const XFLOAT * __restrict__ d_psi,
+	XFLOAT * __restrict__ d_ccf_comb,
+	XFLOAT * __restrict__ d_psi_comb,
+	int * __restrict__ d_class_comb,
+	size_t n,
+	int iref,
+	int do_amyloid)
+{
+	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx >= n) return;
+	const XFLOAT nc = d_ccf[idx];
+	if (nc > d_ccf_comb[idx])
+	{
+		d_ccf_comb[idx] = nc;
+		if (do_amyloid)
+			d_psi_comb[idx] = d_psi[idx];
+		else
+			d_class_comb[idx] = iref;
+	}
+}
 
 // Intra-node dynamic shared-memory work counter for GPU template matching MPI runs.
 class CudaPickWorkCounter
@@ -1001,8 +1025,36 @@ void AutoPickerCuda::autoPickOneMicrograph(FileName &fn_mic, long int imic, Imag
 	}
 
 	// Pre-allocate host staging for Mccf_best and Mpsi_best once outside the iref loop
-	d_Mccf_best.hostAlloc();
-	d_Mpsi_best.hostAlloc();
+	const int helix_gpu_mode = relion_helix::gpuOptMode();
+	const bool use_gpu_helical_combine = (basePckr->autopick_helical_segments && !basePckr->do_read_fom_maps && helix_gpu_mode > 0);
+	const bool need_per_ref_d2h = (!use_gpu_helical_combine || helix_gpu_mode == 2);
+	if (need_per_ref_d2h)
+	{
+		d_Mccf_best.hostAlloc();
+		d_Mpsi_best.hostAlloc();
+	}
+
+	AccPtr<XFLOAT> d_Mccf_best_combined(allocator);
+	AccPtr<XFLOAT> d_Mpsi_best_combined(allocator);
+	AccPtr<int> d_Mclass_best_combined(allocator);
+	if (use_gpu_helical_combine)
+	{
+		d_Mccf_best_combined.setSize(work_pixels);
+		d_Mccf_best_combined.allAlloc();
+		deviceInitValue(d_Mccf_best_combined, (XFLOAT)-LARGE_NUMBER);
+		if (basePckr->do_amyloid)
+		{
+			d_Mpsi_best_combined.setSize(work_pixels);
+			d_Mpsi_best_combined.allAlloc();
+			deviceInitValue(d_Mpsi_best_combined, (XFLOAT)-LARGE_NUMBER);
+		}
+		else
+		{
+			d_Mclass_best_combined.setSize(work_pixels);
+			d_Mclass_best_combined.allAlloc();
+			deviceInitValue(d_Mclass_best_combined, -1);
+		}
+	}
 
 	const int ps = basePckr->particle_size;
 	const int crop_blocks = (int)ceilf((float)(ps * ps) / (float)BLOCK_SIZE);
@@ -1219,13 +1271,30 @@ void AutoPickerCuda::autoPickOneMicrograph(FileName &fn_mic, long int imic, Imag
 			basePckr->timer.tic(basePckr->TIMING_B7);
 #endif
 			CTIC(timer,"output");
-			d_Mccf_best.cpToHost();
-			d_Mpsi_best.cpToHost();
-			d_Mpsi_best.streamSync();
-			for (long int i = 0; i < Mccf_best.nzyxdim; i++)
+			if (use_gpu_helical_combine)
 			{
-				Mccf_best.data[i] = d_Mccf_best[i];
-				Mpsi_best.data[i] = d_Mpsi_best[i];
+				const unsigned int grid_comb = static_cast<unsigned int>((work_pixels + BLOCK_SIZE - 1) / BLOCK_SIZE);
+				k_combineHelicalFomMaps<<<grid_comb, BLOCK_SIZE, 0, d_Mccf_best.getStream()>>>(
+					~d_Mccf_best,
+					~d_Mpsi_best,
+					~d_Mccf_best_combined,
+					basePckr->do_amyloid ? ~d_Mpsi_best_combined : NULL,
+					basePckr->do_amyloid ? NULL : ~d_Mclass_best_combined,
+					work_pixels,
+					(int)iref,
+					basePckr->do_amyloid ? 1 : 0);
+				LAUNCH_HANDLE_ERROR(cudaGetLastError());
+			}
+			if (need_per_ref_d2h)
+			{
+				d_Mccf_best.cpToHost();
+				d_Mpsi_best.cpToHost();
+				d_Mpsi_best.streamSync();
+				for (long int i = 0; i < Mccf_best.nzyxdim; i++)
+				{
+					Mccf_best.data[i] = d_Mccf_best[i];
+					Mpsi_best.data[i] = d_Mpsi_best[i];
+				}
 			}
 			CTOC(timer,"output");
 
@@ -1252,7 +1321,7 @@ void AutoPickerCuda::autoPickOneMicrograph(FileName &fn_mic, long int imic, Imag
 
 		if (basePckr->autopick_helical_segments)
 		{
-			if (!basePckr->do_read_fom_maps)
+			if (!basePckr->do_read_fom_maps && need_per_ref_d2h)
 			{
 				FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mccf_best)
 				{
@@ -1302,6 +1371,37 @@ void AutoPickerCuda::autoPickOneMicrograph(FileName &fn_mic, long int imic, Imag
 
 	if (basePckr->autopick_helical_segments)
 	{
+		if (use_gpu_helical_combine)
+		{
+			d_Mccf_best_combined.cpToHost();
+			if (basePckr->do_amyloid)
+				d_Mpsi_best_combined.cpToHost();
+			else
+				d_Mclass_best_combined.cpToHost();
+			d_Mccf_best_combined.streamSync();
+
+			if (helix_gpu_mode == 2)
+			{
+				for (long int i = 0; i < Mccf_best_combined.nzyxdim; i++)
+				{
+					const RFLOAT ref_c = Mccf_best_combined.data[i];
+					const RFLOAT gpu_c = (RFLOAT)d_Mccf_best_combined[i];
+					const bool both_neg = (ref_c < (RFLOAT)(-1e20) && gpu_c < (RFLOAT)(-1e20));
+					if (!both_neg && fabs(ref_c - gpu_c) > (RFLOAT)1e-5 * std::max((RFLOAT)1., fabs(ref_c)))
+						REPORT_ERROR("RELION_HELIX_GPU_OPT=2 self-check mismatch in GPU helical combined FOM map");
+					if (!both_neg && !basePckr->do_amyloid && Mclass_best_combined.data[i] != d_Mclass_best_combined[i])
+						REPORT_ERROR("RELION_HELIX_GPU_OPT=2 self-check mismatch in GPU helical combined class map");
+				}
+			}
+			for (long int i = 0; i < Mccf_best_combined.nzyxdim; i++)
+			{
+				Mccf_best_combined.data[i] = d_Mccf_best_combined[i];
+				if (basePckr->do_amyloid)
+					Mpsi_best_combined.data[i] = d_Mpsi_best_combined[i];
+				else
+					Mclass_best_combined.data[i] = d_Mclass_best_combined[i];
+			}
+		}
 		if (basePckr->do_write_fom_maps)
 		{
 			FileName fn_tmp;

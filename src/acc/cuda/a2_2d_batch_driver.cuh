@@ -1940,10 +1940,12 @@ inline bool isBlockEligible2D(MlClass *inst)
 		return false;
 	if (!enabled() && !e1Enabled())
 		return false;
-	if (b->mymodel.nr_bodies != 1 || b->mydata.is_tomo || b->do_helical_refine ||
+	const bool helix_2d_ok = b->do_helical_refine && relion_helix::gpuOptMode() > 0;
+	if (b->mymodel.nr_bodies != 1 || b->mydata.is_tomo || (b->do_helical_refine && !helix_2d_ok) ||
 	    b->do_skip_align || b->do_skip_rotate || b->do_only_sample_tilt)
 		return false;
-	if (b->mymodel.orientational_prior_mode != NOPRIOR)
+	if (b->mymodel.orientational_prior_mode != NOPRIOR &&
+	    !(helix_2d_ok && b->mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI))
 		return false;
 #ifdef RELION_PPS_EXP
 	if (b->shouldUseDeepJointPPS())
@@ -2097,7 +2099,8 @@ void stageAPrepare2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory 
 	m.trans_xyz.setSize((size_t)m.translation_num * 3);
 	m.corr_img.setSize((size_t)m.image_size);
 
-	if (getVdamPipeOptMode() > 0)
+	const bool do_hel_trans_2d = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
+	if (!do_hel_trans_2d && getVdamPipeOptMode() > 0)
 	{
 		struct TransXyzCache
 		{
@@ -2148,11 +2151,17 @@ void stageAPrepare2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory 
 	{
 		std::vector<XFLOAT> h_trans_xyz((size_t)m.translation_num * 3);
 		std::vector<RFLOAT> txv, tyv, tzv;
+		const RFLOAT rot_deg  = do_hel_trans_2d ? DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT)  : (RFLOAT)0.;
+		const RFLOAT tilt_deg = do_hel_trans_2d ? DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT) : (RFLOAT)0.;
+		const RFLOAT psi_deg  = do_hel_trans_2d ? DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI)  : (RFLOAT)0.;
 		for (long int it = 0; it < (long int)m.translation_num; it++)
 		{
-			baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
-			h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)baseMLO->image_full_size[optics_group]);
-			h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)baseMLO->image_full_size[optics_group]);
+			baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, do_hel_trans_2d);
+			RFLOAT xs = txv[0], ys = tyv[0], zs = (RFLOAT)0.;
+			if (do_hel_trans_2d)
+				transformCartesianAndHelicalCoords(xs, ys, zs, xs, ys, zs, rot_deg, tilt_deg, psi_deg, 2, HELICAL_TO_CART_COORDS);
+			h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * xs / (double)baseMLO->image_full_size[optics_group]);
+			h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * ys / (double)baseMLO->image_full_size[optics_group]);
 			h_trans_xyz[2 * m.translation_num + it] = (XFLOAT)0.0;
 		}
 		fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);

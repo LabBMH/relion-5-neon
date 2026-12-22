@@ -60,6 +60,9 @@ struct CudaPreprocess2DParticle
 {
 	long int xpos;
 	long int ypos;
+	double hel_a10;
+	double hel_a11;
+	double hel_bg_radius;
 	CudaPreprocess2DCtfParam ctf;
 };
 
@@ -80,6 +83,7 @@ struct CudaPreprocess2DConfig
 	int do_normalise;
 	int do_ramp;
 	int do_invert_contrast;
+	int do_extract_helix;  // 1 for 2D helical segment extraction (--helix)
 	int bg_radius;
 	double white_dust_stddev;
 	double black_dust_stddev;

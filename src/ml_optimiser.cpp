@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include "src/pool_prefetch.h"
 #include "src/local_cache.h"
+#include "src/acc/cuda/cuda_helix.h"
 #include <time.h>
 #include <math.h>
 #include <cmath>
@@ -293,7 +294,7 @@ bool MlOptimiser::mayUseVdamGpuMstep() const
 		return false;
 	if (do_skip_maximization || mydata.is_tomo || asymmetric_padding)
 		return false;
-	if (mymodel.nr_bodies != 1 || do_som || do_helical_refine || !fn_local_symmetry_masks.empty())
+	if (mymodel.nr_bodies != 1 || do_som || (do_helical_refine && (mymodel.ref_dim == 3 || relion_helix::gpuOptMode() == 0)) || !fn_local_symmetry_masks.empty())
 		return false;
 	if (do_focused_mask || do_focused_center_pivot || do_split_random_halves || !fn_multi_sym.empty())
 		return false;
@@ -3658,11 +3659,12 @@ void MlOptimiser::initialiseGeneral(int rank)
     {
         // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
         const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
+        const bool helical_skip_ok = (!is_helical_seg || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat()));
         const bool gpu_skip_align_eligible =
             do_skip_align && !do_skip_rotate &&
             (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
             !mydata.is_tomo && mymodel.nr_bodies == 1 &&
-            !is_helical_seg && !gradient_refine && !do_som &&
+            helical_skip_ok && !gradient_refine && !do_som &&
             do_map && !do_skip_maximization &&
             mymodel.interpolator == TRILINEAR &&
             !do_always_cc && strict_highres_exp <= 0.;
@@ -4371,7 +4373,9 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
 
     const int init_par_mode = getInitParMode();
     const bool is_helical_segment_global = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
-    bool use_fast_spa = (init_par_mode >= 1 && !mydata.is_tomo && !mydata.is_3D && mymodel.data_dim == 2 && !is_helical_segment_global && mydata.numberOfParticles() > 0);
+    bool use_fast_spa = (init_par_mode >= 1 && !mydata.is_tomo && !mydata.is_3D && mymodel.data_dim == 2 &&
+                         (!is_helical_segment_global || relion_helix::cpuOptMode() > 0) &&
+                         mydata.numberOfParticles() > 0);
     bool verify_init_par_noise = false;
     MultidimArray<RFLOAT> par_Mavg_chk;
     std::vector<MultidimArray<RFLOAT> > par_sigma2_chk;
@@ -4462,6 +4466,8 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
         std::vector<FileName> chunk_fns;
         std::vector<MultidimArray<RFLOAT> > chunk_imgs;
         std::vector<RFLOAT> chunk_ind_spec;
+        std::vector<RFLOAT> chunk_psi_prior;
+        std::vector<RFLOAT> chunk_tilt_prior;
         std::vector<CTF> chunk_ctfs;
         std::vector<MultidimArray<Complex> > chunk_Fimg;
         std::vector<MultidimArray<RFLOAT> > chunk_Fctf;
@@ -4476,6 +4482,28 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
 
             chunk_fns.resize(c_len);
             chunk_ind_spec.assign(c_len * (size_t)spectral_size, (RFLOAT)0.);
+            if (is_helical_segment_global)
+            {
+                chunk_psi_prior.assign(c_len, (RFLOAT)0.);
+                chunk_tilt_prior.assign(c_len, (RFLOAT)0.);
+                for (size_t ci = 0; ci < c_len; ci++)
+                {
+                    const long int pid = fast_part_ids[c0 + ci];
+                    RFLOAT pp = 0., tp = 0.;
+                    if (!mydata.MDimg.getValue(EMDL_ORIENT_PSI_PRIOR, pp, pid))
+                    {
+                        if (!mydata.MDimg.getValue(EMDL_ORIENT_PSI, pp, pid))
+                            REPORT_ERROR("ml_optimiser.cpp::calculateSumOfPowerSpectraAndAverageImage: Psi priors of helical segments are missing!");
+                    }
+                    if (!mydata.MDimg.getValue(EMDL_ORIENT_TILT_PRIOR, tp, pid))
+                    {
+                        if (!mydata.MDimg.getValue(EMDL_ORIENT_TILT, tp, pid))
+                            REPORT_ERROR("ml_optimiser.cpp::calculateSumOfPowerSpectraAndAverageImage: Tilt priors of helical segments are missing!");
+                    }
+                    chunk_psi_prior[ci] = pp;
+                    chunk_tilt_prior[ci] = tp;
+                }
+            }
             if (!(do_preread_images && do_parallel_disc_io))
             {
                 for (size_t ci = 0; ci < c_len; ci++)
@@ -4554,11 +4582,15 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     }
                     img().setXmippOrigin();
 
+                    const RFLOAT hel_psi_prior = is_helical_segment_global ? chunk_psi_prior[ci] : (RFLOAT)0.;
+                    const RFLOAT hel_tilt_prior = is_helical_segment_global ? chunk_tilt_prior[ci] : (RFLOAT)0.;
                     if (!norm_warned.load(std::memory_order_relaxed) && verb > 0)
                     {
                         RFLOAT sum, sum2;
                         RFLOAT sphere_radius_pix = particle_diameter / (2. * my_pixel_size);
-                        calculateBackgroundAvgStddev(img, sum, sum2, (int)(ROUND(sphere_radius_pix)), false, 0., 0., 0.);
+                        RFLOAT cyl_radius_pix = is_helical_segment_global ? (helical_tube_outer_diameter / (2. * my_pixel_size)) : (RFLOAT)0.;
+                        calculateBackgroundAvgStddev(img, sum, sum2, (int)(ROUND(sphere_radius_pix)),
+                                                     is_helical_segment_global, cyl_radius_pix, hel_tilt_prior, hel_psi_prior);
                         if (ABS(sum/sum2) > 0.5 || sum2 < 0.5 || sum2 > 2.0)
                         {
                             if (!norm_warned.exchange(true))
@@ -4567,7 +4599,10 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                                 {
                                     const FileName &wfn = (do_preread_images && do_parallel_disc_io) ? mydata.particles[part_id].name : chunk_fns[ci];
                                     std::cerr << " fn_img= " << wfn << " bg_avg= " << sum << " bg_stddev= " << sum2 << std::flush;
-                                    std::cerr << " bg_radius= " << sphere_radius_pix << std::flush;
+                                    if (is_helical_segment_global)
+                                        std::cerr << " tube_bg_radius= " << cyl_radius_pix << " psi_deg= " << hel_psi_prior << " tilt_deg= " << hel_tilt_prior << " (this is a particle from a helix)" << std::flush;
+                                    else
+                                        std::cerr << " bg_radius= " << sphere_radius_pix << std::flush;
                                     std::cerr << std::endl;
                                     std::cerr << "WARNING: It appears that these images have not been normalised to an average background value of 0 and a stddev value of 1. \n \
                             Note that the average and stddev values for the background are calculated: \n \
@@ -4581,7 +4616,19 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     }
 
                     if (do_zero_mask)
-                        softMaskOutsideMap(img(), particle_diameter / (2. * my_pixel_size), width_mask_edge);
+                    {
+                        if (is_helical_segment_global)
+                        {
+                            softMaskOutsideMapForHelix(img(), hel_psi_prior, hel_tilt_prior,
+                                                       (particle_diameter / (2. * my_pixel_size)),
+                                                       (helical_tube_outer_diameter / (2. * my_pixel_size)),
+                                                       width_mask_edge);
+                        }
+                        else
+                        {
+                            softMaskOutsideMap(img(), particle_diameter / (2. * my_pixel_size), width_mask_edge);
+                        }
+                    }
 
                     if (fabs(my_pixel_size - mymodel.pixel_size) > 0.0001)
                     {
@@ -7642,7 +7689,7 @@ void MlOptimiser::i85PrepareNoiseGrids()
     if (cpu_sa::isStockParityEnabled())
         return;
     if (i85NoiseGridMode() <= 0 || (!do_gpu && cpu_sa::prepMode() == 0) ||
-        mymodel.nr_bodies != 1 || do_helical_refine || do_always_cc || (iter == 1 && do_firstiter_cc))
+        mymodel.nr_bodies != 1 || (do_helical_refine && relion_helix::optMode() == 0) || do_always_cc || (iter == 1 && do_firstiter_cc))
         return;
     // On GPU path keep existing 2D non-tomo scope; on CPU enable SPA, STA Mode A, and STA Mode B
     if (do_gpu && (mymodel.data_dim != 2 || mydata.is_tomo))
@@ -8040,7 +8087,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 #if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
         else if (do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
                  mymodel.ref_dim == 3 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
-                 !mydata.is_tomo && !do_helical_refine &&
+                 !mydata.is_tomo && (!do_helical_refine || relion_helix::gpuOptMode() > 0) &&
 #ifdef RELION_PPS_EXP
                  !shouldUseDeepJointPPS() &&
 #endif
@@ -8049,6 +8096,11 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             const long coarse_pixels_min = getCoarsePixelsMin();
             int target_batch = 1;
             bool is_local_or_e1 = false;
+            const bool helix_e2_chunk = do_helical_refine && relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat();
+            const bool e2_sig_chunk = helix_e2_chunk
+                ? (mymodel.sigma2_tilt > 0. && mymodel.sigma2_psi > 0.)
+                : (mymodel.sigma2_rot > 0. && mymodel.sigma2_tilt > 0. && mymodel.sigma2_psi > 0.);
+            const int e2_min_hp_chunk = helix_e2_chunk ? 2 : 3;
             if (mymodel.orientational_prior_mode == NOPRIOR)
             {
                 static const int a2_batch_env = [] {
@@ -8061,8 +8113,9 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             else if (e2::mode() > 0 &&
                      (e2::mode() == 2 || coarse_pixels_min <= e2::maxP()) &&
                      mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
-                     mymodel.sigma2_rot > 0. && mymodel.sigma2_tilt > 0. && mymodel.sigma2_psi > 0. &&
-                     !sampling.isRelax && sampling.healpix_order >= 3 &&
+                     e2_sig_chunk &&
+                     !sampling.isRelax && sampling.healpix_order >= e2_min_hp_chunk &&
+                     (!do_helical_refine || helix_e2_chunk) &&
                      !((iter == 1 && do_firstiter_cc) || do_always_cc))
             {
                 target_batch = e2::batchSize();
@@ -8129,7 +8182,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
         }
         else if (getVdamPipeOptMode() > 0 && do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
                  mymodel.ref_dim == 2 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
-                 !mydata.is_tomo && !do_helical_refine && exp_omp_thr > 0)
+                 !mydata.is_tomo && (!do_helical_refine || relion_helix::gpuOptMode() > 0) && exp_omp_thr > 0)
         {
             static const int a2_2d_mode_env = [] {
                 const char *e = std::getenv("RELION_A2_2D");
@@ -9081,7 +9134,7 @@ void MlOptimiser::symmetriseReconstructions()
                     wsum_model.BPref[ith_recons].applyHelicalSymmetry(
                             mymodel.helical_nr_asu,
                             mymodel.helical_twist[ith_recons],
-                            mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
+                            mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads, use_gpu_sym, sym_dev);
 
                 wsum_model.BPref[ith_recons].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
 
@@ -9095,7 +9148,7 @@ void MlOptimiser::symmetriseReconstructions()
                         wsum_model.BPref[iclass_half].applyHelicalSymmetry(
                                 mymodel.helical_nr_asu,
                                 mymodel.helical_twist[ith_recons],
-                                mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads);
+                                mymodel.helical_rise[ith_recons] / mymodel.pixel_size, nr_threads, use_gpu_sym, sym_dev);
 
                     wsum_model.BPref[iclass_half].applyPointGroupSymmetry(nr_threads, use_gpu_sym, sym_dev, requested_free_gpu_memory);
                 }
@@ -9143,6 +9196,8 @@ void MlOptimiser::makeGoodHelixForEachRef()
         {
             // either ibody or iclass can be larger than 0, never 2 at the same time!
             int ith_recons = (mymodel.nr_bodies > 1) ? ibody : iclass;
+            const bool use_gpu_helix = (do_gpu && !gpuDevices.empty());
+            const int helix_dev = use_gpu_helix ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : -1;
             if (mymodel.pdf_class[iclass] > 0.)
             {
                 if ( (iter > 1) && (do_helical_symmetry_local_refinement) )
@@ -9161,7 +9216,8 @@ void MlOptimiser::makeGoodHelixForEachRef()
                             mymodel.helical_twist_min,
                             mymodel.helical_twist_max,
                             mymodel.helical_twist_inistep,
-                            mymodel.helical_twist[iclass]);
+                            mymodel.helical_twist[iclass],
+                            NULL, use_gpu_helix, helix_dev);
                 }
                 imposeHelicalSymmetryInRealSpace(
                         mymodel.Iref[ith_recons],
@@ -9172,7 +9228,8 @@ void MlOptimiser::makeGoodHelixForEachRef()
                         helical_z_percentage,
                         mymodel.helical_rise[iclass],
                         mymodel.helical_twist[iclass],
-                        width_mask_edge);
+                        width_mask_edge,
+                        use_gpu_helix, helix_dev);
             }
         }
     }
@@ -17765,8 +17822,9 @@ bool MlOptimiser::sortParticlesByPriorBucket(const E2HalfSortParams *h1_override
     if (!do_gpu || e2::mode() == 0)
         return false;
     const int grad_bucket = e2::gradBucketMode();
+    const bool helix_sort_ok = do_helical_refine && relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat();
     if (mymodel.ref_dim != 3 || mymodel.data_dim != 2 || mymodel.nr_bodies != 1 ||
-        mydata.is_tomo || do_helical_refine || do_skip_align || do_skip_rotate ||
+        mydata.is_tomo || (do_helical_refine && !helix_sort_ok) || do_skip_align || do_skip_rotate ||
         do_only_sample_tilt ||
         (grad_bucket == 0 && (do_grad || subset_size > 0)) ||
         ((iter == 1 && do_firstiter_cc) || do_always_cc))
@@ -17788,10 +17846,14 @@ bool MlOptimiser::sortParticlesByPriorBucket(const E2HalfSortParams *h1_override
     const E2HalfSortParams &p1 = h1_override ? *h1_override : local_p;
     const E2HalfSortParams &p2 = h2_override ? *h2_override : p1;
 
-    auto halfEligible = [](const E2HalfSortParams &p) -> bool {
+    auto halfEligible = [helix_sort_ok](const E2HalfSortParams &p) -> bool {
+        const bool sig_ok = helix_sort_ok
+            ? (p.sigma2_tilt > 0. && p.sigma2_psi > 0.)
+            : (p.sigma2_rot > 0. && p.sigma2_tilt > 0. && p.sigma2_psi > 0.);
+        const int min_hp = helix_sort_ok ? 2 : 3;
         return p.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
-               p.sigma2_rot > 0. && p.sigma2_tilt > 0. && p.sigma2_psi > 0. &&
-               p.is_relax == 0 && p.healpix_order >= 3 &&
+               sig_ok &&
+               p.is_relax == 0 && p.healpix_order >= min_hp &&
                (e2::mode() == 2 || p.coarse_pixels_min <= e2::maxP());
     };
     const bool sort_h1 = halfEligible(p1);
@@ -17902,8 +17964,9 @@ bool MlOptimiser::sortParticlesByPriorBucket(const E2HalfSortParams *h1_override
             else
                 psi = p_psi;
 
+            const double sort_rot = (do_helical_refine && hp.sigma2_rot <= 0.) ? 0.0 : (double)rot;
             const uint64_t patch_key = e2bucket::computeCanonicalPatchAndPsiKey(
-                (double)rot, (double)tilt, (double)psi, syms, patch_order, psi_bin_deg);
+                sort_rot, (double)tilt, (double)psi, syms, patch_order, psi_bin_deg);
             if (do_grad)
             {
                 int iclass_prev = 0;

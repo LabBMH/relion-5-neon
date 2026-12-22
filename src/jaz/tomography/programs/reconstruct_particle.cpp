@@ -17,6 +17,7 @@
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/jaz/cuda/tomo_gpu_common.h>
+#include <src/acc/cuda/cuda_helix.h>
 #ifdef _CUDA_ENABLED
 #include <src/jaz/cuda/tomo_reconstruct_particle_gpu.h>
 #endif
@@ -1140,7 +1141,8 @@ void ReconstructParticleProgram::symmetrise(
 
 #ifdef _CUDA_ENABLED
 		const int gpu_mode = relion_tomo::reconPartGpuMode();
-		const bool try_gpu_sym = (do_gpu && gpu_device_id >= 0 && gpu_mode > 0 && nr_helical_asu <= 1);
+		const bool try_gpu_sym = (do_gpu && gpu_device_id >= 0 && gpu_mode > 0 &&
+		                          (nr_helical_asu <= 1 || relion_helix::gpuOptMode() > 0));
 #endif
 
 		for (int half = 0; half < 2; half++)

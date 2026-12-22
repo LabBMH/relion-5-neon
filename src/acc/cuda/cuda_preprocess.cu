@@ -510,8 +510,10 @@ __global__ void k_rewindow2D_FP64(
 // contiguous DustTransferBuf so the host performs ONE single async D2H copy.
 __global__ void k_computeBgStatsAndFindDust(
 	const double * __restrict__ d_img,
+	const CudaPreprocess2DParticle * __restrict__ d_parts,
 	int n_batch,
 	int out_size,
+	int do_extract_helix,
 	int bg_r2,
 	double bg_count,
 	double white_dust_stddev,
@@ -525,29 +527,38 @@ __global__ void k_computeBgStatsAndFindDust(
 	const int half = out_size / 2;
 	const int pix = out_size * out_size;
 	const double *img = d_img + static_cast<size_t>(p) * static_cast<size_t>(pix);
+	const double hel_a10 = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_a10 : 0.0;
+	const double hel_a11 = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_a11 : 0.0;
+	const double hel_hr  = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_bg_radius : 0.0;
 
-	double l_sum = 0.0, l_sum2 = 0.0;
+	double l_sum = 0.0, l_sum2 = 0.0, l_cnt = 0.0;
 	for (int idx = tid; idx < pix; idx += 256)
 	{
 		const int y = idx / out_size;
 		const int x = idx - y * out_size;
 		const int i = y - half;
 		const int j = x - half;
-		if (i * i + j * j > bg_r2)
+		const bool in_bg = do_extract_helix
+			? (fabs(hel_a10 * static_cast<double>(j) + hel_a11 * static_cast<double>(i)) > hel_hr)
+			: (i * i + j * j > bg_r2);
+		if (in_bg)
 		{
 			const double v = img[idx];
 			l_sum += v;
 			l_sum2 += v * v;
+			l_cnt += 1.0;
 		}
 	}
 
 	__shared__ double s_sum[256];
 	__shared__ double s_sum2[256];
+	__shared__ double s_cnt[256];
 	__shared__ double s_avg;
 	__shared__ double s_std;
 
 	s_sum[tid] = l_sum;
 	s_sum2[tid] = l_sum2;
+	s_cnt[tid] = l_cnt;
 	__syncthreads();
 
 	for (int s = 128; s > 0; s >>= 1)
@@ -556,14 +567,16 @@ __global__ void k_computeBgStatsAndFindDust(
 		{
 			s_sum[tid] += s_sum[tid + s];
 			s_sum2[tid] += s_sum2[tid + s];
+			s_cnt[tid] += s_cnt[tid + s];
 		}
 		__syncthreads();
 	}
 
 	if (tid == 0)
 	{
-		const double avg = s_sum[0] / bg_count;
-		const double var = s_sum2[0] / bg_count - avg * avg;
+		const double cnt_eff = do_extract_helix ? s_cnt[0] : bg_count;
+		const double avg = (cnt_eff > 0.0) ? (s_sum[0] / cnt_eff) : 0.0;
+		const double var = (cnt_eff > 0.0) ? (s_sum2[0] / cnt_eff - avg * avg) : 0.0;
 		const double sd = (var > 0.0) ? sqrt(var) : 0.0;
 		s_avg = avg;
 		s_std = sd;
@@ -619,6 +632,7 @@ __global__ void k_applyDustPatches(
 // 1 block (256 threads) per particle. Static shared memory = 4 * 256 * 8 = 8 KiB (<= 48 KiB).
 __global__ void k_fusedRampNormInvertStatsCast(
 	const double * __restrict__ d_img,
+	const CudaPreprocess2DParticle * __restrict__ d_parts,
 	unsigned char * __restrict__ d_out_packed,
 	CudaPreprocess2DSliceStats * __restrict__ d_stats_out,
 	int * __restrict__ d_skip_norm_out,
@@ -628,6 +642,7 @@ __global__ void k_fusedRampNormInvertStatsCast(
 	int do_ramp,
 	int do_invert_contrast,
 	int write_float16,
+	int do_extract_helix,
 	int bg_r2,
 	double bg_D,
 	double bg_E,
@@ -644,6 +659,9 @@ __global__ void k_fusedRampNormInvertStatsCast(
 	const int half = out_size / 2;
 	const int pix = out_size * out_size;
 	const double *img = d_img + static_cast<size_t>(p) * static_cast<size_t>(pix);
+	const double hel_a10 = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_a10 : 0.0;
+	const double hel_a11 = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_a11 : 0.0;
+	const double hel_hr  = (do_extract_helix && d_parts != NULL) ? d_parts[p].hel_bg_radius : 0.0;
 
 	__shared__ double s_b0[256];
 	__shared__ double s_b1[256];
@@ -665,71 +683,147 @@ __global__ void k_fusedRampNormInvertStatsCast(
 	{
 		if (do_ramp)
 		{
-			double lJ = 0.0, lK = 0.0, lL = 0.0;
-			for (int idx = tid; idx < pix; idx += 256)
+			if (do_extract_helix)
 			{
-				const int y = idx / out_size;
-				const int x = idx - y * out_size;
-				const int i = y - half;
-				const int j = x - half;
-				if (i * i + j * j > bg_r2)
+				double lD = 0.0, lE = 0.0, lF = 0.0, lG = 0.0;
+				double lH = 0.0, lI = 0.0, lJ = 0.0, lK = 0.0, lL = 0.0;
+				for (int idx = tid; idx < pix; idx += 256)
 				{
-					const double z = img[idx];
-					lJ += static_cast<double>(j) * z;
-					lK += static_cast<double>(i) * z;
-					lL += z;
+					const int y = idx / out_size;
+					const int x = idx - y * out_size;
+					const double xd = static_cast<double>(x - half);
+					const double yd = static_cast<double>(y - half);
+					if (fabs(hel_a10 * xd + hel_a11 * yd) > hel_hr)
+					{
+						const double z = img[idx];
+						lD += xd * xd; lE += xd * yd; lF += xd;
+						lG += yd * yd; lH += yd; lI += 1.0;
+						lJ += xd * z;  lK += yd * z;  lL += z;
+					}
 				}
-			}
-			s_b0[tid] = lJ;
-			s_b1[tid] = lK;
-			s_b2[tid] = lL;
-			__syncthreads();
-
-			for (int s = 128; s > 0; s >>= 1)
-			{
-				if (tid < s)
+				double rD = 0.0, rE = 0.0, rF = 0.0, rG = 0.0;
+				double rH = 0.0, rI = 0.0, rJ = 0.0, rK = 0.0, rL = 0.0;
+				s_b0[tid] = lD; s_b1[tid] = lE; s_b2[tid] = lF; s_b3[tid] = lG;
+				__syncthreads();
+				for (int s = 128; s > 0; s >>= 1)
 				{
-					s_b0[tid] += s_b0[tid + s];
-					s_b1[tid] += s_b1[tid + s];
-					s_b2[tid] += s_b2[tid + s];
+					if (tid < s)
+					{
+						s_b0[tid] += s_b0[tid + s]; s_b1[tid] += s_b1[tid + s];
+						s_b2[tid] += s_b2[tid + s]; s_b3[tid] += s_b3[tid + s];
+					}
+					__syncthreads();
+				}
+				if (tid == 0) { rD = s_b0[0]; rE = s_b1[0]; rF = s_b2[0]; rG = s_b3[0]; }
+				__syncthreads();
+
+				s_b0[tid] = lH; s_b1[tid] = lI; s_b2[tid] = lJ; s_b3[tid] = lK;
+				__syncthreads();
+				for (int s = 128; s > 0; s >>= 1)
+				{
+					if (tid < s)
+					{
+						s_b0[tid] += s_b0[tid + s]; s_b1[tid] += s_b1[tid + s];
+						s_b2[tid] += s_b2[tid + s]; s_b3[tid] += s_b3[tid + s];
+					}
+					__syncthreads();
+				}
+				if (tid == 0) { rH = s_b0[0]; rI = s_b1[0]; rJ = s_b2[0]; rK = s_b3[0]; }
+				__syncthreads();
+
+				s_b0[tid] = lL;
+				__syncthreads();
+				for (int s = 128; s > 0; s >>= 1)
+				{
+					if (tid < s) s_b0[tid] += s_b0[tid + s];
+					__syncthreads();
+				}
+				if (tid == 0)
+				{
+					rL = s_b0[0];
+					const double denom = rF * rF * rG - 2.0 * rE * rF * rH + rD * rH * rH + rE * rE * rI - rD * rG * rI;
+					if (rI >= 5.0 && fabs(denom) > 1e-30)
+					{
+						s_pA = (rH * rH * rJ - rG * rI * rJ + rE * rI * rK + rF * rG * rL - rH * (rF * rK + rE * rL)) / denom;
+						s_pB = (rE * rI * rJ + rF * rF * rK - rD * rI * rK + rD * rH * rL - rF * (rH * rJ + rE * rL)) / denom;
+						s_pC = (rF * rG * rJ - rE * rH * rJ - rE * rF * rK + rD * rH * rK + rE * rE * rL - rD * rG * rL) / denom;
+					}
 				}
 				__syncthreads();
 			}
-
-			if (tid == 0)
+			else
 			{
-				const double J = s_b0[0];
-				const double K = s_b1[0];
-				const double L = s_b2[0];
-				s_pA = (bg_H * bg_H * J - bg_G * bg_I * J + bg_E * bg_I * K + bg_F * bg_G * L - bg_H * (bg_F * K + bg_E * L)) / bg_denom;
-				s_pB = (bg_E * bg_I * J + bg_F * bg_F * K - bg_D * bg_I * K + bg_D * bg_H * L - bg_F * (bg_H * J + bg_E * L)) / bg_denom;
-				s_pC = (bg_F * bg_G * J - bg_E * bg_H * J - bg_E * bg_F * K + bg_D * bg_H * K + bg_E * bg_E * L - bg_D * bg_G * L) / bg_denom;
+				double lJ = 0.0, lK = 0.0, lL = 0.0;
+				for (int idx = tid; idx < pix; idx += 256)
+				{
+					const int y = idx / out_size;
+					const int x = idx - y * out_size;
+					const int i = y - half;
+					const int j = x - half;
+					if (i * i + j * j > bg_r2)
+					{
+						const double z = img[idx];
+						lJ += static_cast<double>(j) * z;
+						lK += static_cast<double>(i) * z;
+						lL += z;
+					}
+				}
+				s_b0[tid] = lJ;
+				s_b1[tid] = lK;
+				s_b2[tid] = lL;
+				__syncthreads();
+
+				for (int s = 128; s > 0; s >>= 1)
+				{
+					if (tid < s)
+					{
+						s_b0[tid] += s_b0[tid + s];
+						s_b1[tid] += s_b1[tid + s];
+						s_b2[tid] += s_b2[tid + s];
+					}
+					__syncthreads();
+				}
+
+				if (tid == 0)
+				{
+					const double J = s_b0[0];
+					const double K = s_b1[0];
+					const double L = s_b2[0];
+					s_pA = (bg_H * bg_H * J - bg_G * bg_I * J + bg_E * bg_I * K + bg_F * bg_G * L - bg_H * (bg_F * K + bg_E * L)) / bg_denom;
+					s_pB = (bg_E * bg_I * J + bg_F * bg_F * K - bg_D * bg_I * K + bg_D * bg_H * L - bg_F * (bg_H * J + bg_E * L)) / bg_denom;
+					s_pC = (bg_F * bg_G * J - bg_E * bg_H * J - bg_E * bg_F * K + bg_D * bg_H * K + bg_E * bg_E * L - bg_D * bg_G * L) / bg_denom;
+				}
+				__syncthreads();
 			}
-			__syncthreads();
 		}
 
 		const double pA = s_pA;
 		const double pB = s_pB;
 		const double pC = s_pC;
 
-		double l_sum = 0.0, l_sum2 = 0.0;
+		double l_sum = 0.0, l_sum2 = 0.0, l_cnt = 0.0;
 		for (int idx = tid; idx < pix; idx += 256)
 		{
 			const int y = idx / out_size;
 			const int x = idx - y * out_size;
 			const int i = y - half;
 			const int j = x - half;
-			if (i * i + j * j > bg_r2)
+			const bool in_bg = do_extract_helix
+				? (fabs(hel_a10 * static_cast<double>(j) + hel_a11 * static_cast<double>(i)) > hel_hr)
+				: (i * i + j * j > bg_r2);
+			if (in_bg)
 			{
 				double v = img[idx];
 				if (do_ramp)
 					v -= (pA * static_cast<double>(j) + pB * static_cast<double>(i) + pC);
 				l_sum += v;
 				l_sum2 += v * v;
+				l_cnt += 1.0;
 			}
 		}
 		s_b0[tid] = l_sum;
 		s_b1[tid] = l_sum2;
+		s_b2[tid] = l_cnt;
 		__syncthreads();
 
 		for (int s = 128; s > 0; s >>= 1)
@@ -738,14 +832,16 @@ __global__ void k_fusedRampNormInvertStatsCast(
 			{
 				s_b0[tid] += s_b0[tid + s];
 				s_b1[tid] += s_b1[tid + s];
+				s_b2[tid] += s_b2[tid + s];
 			}
 			__syncthreads();
 		}
 
 		if (tid == 0)
 		{
-			const double avg = s_b0[0] / bg_I;
-			const double var = s_b1[0] / bg_I - avg * avg;
+			const double cnt_eff = do_extract_helix ? s_b2[0] : bg_I;
+			const double avg = (cnt_eff > 0.0) ? (s_b0[0] / cnt_eff) : 0.0;
+			const double var = (cnt_eff > 0.0) ? (s_b1[0] / cnt_eff - avg * avg) : 0.0;
 			const double sd = (var > 0.0) ? sqrt(var) : 0.0;
 			s_avg = avg;
 			s_std = sd;
@@ -967,8 +1063,10 @@ static bool runPostPipelineBatchCompute(
 
 		k_computeBgStatsAndFindDust<<<static_cast<unsigned int>(n_batch), 256, 0, ctx->stream_compute>>>(
 			d_real_final,
+			ctx->cfg.is_operate_mode ? NULL : ctx->d_parts[slot],
 			n_batch,
 			out_size,
+			ctx->cfg.do_extract_helix,
 			ctx->bg_r2,
 			ctx->bg_I,
 			ctx->cfg.white_dust_stddev,
@@ -1129,6 +1227,7 @@ static bool runPostPipelineBatchCompute(
 	// Fused ramp subtraction + background norm + contrast invert + FP64 stats + exact Float16/Float32 cast
 	k_fusedRampNormInvertStatsCast<<<static_cast<unsigned int>(n_batch), 256, 0, ctx->stream_compute>>>(
 		d_real_final,
+		ctx->cfg.is_operate_mode ? NULL : ctx->d_parts[slot],
 		ctx->d_out_packed[slot],
 		ctx->d_stats[slot],
 		ctx->d_skip_norm[slot],
@@ -1138,6 +1237,7 @@ static bool runPostPipelineBatchCompute(
 		ctx->cfg.do_ramp,
 		ctx->cfg.do_invert_contrast,
 		ctx->cfg.write_float16,
+		ctx->cfg.do_extract_helix,
 		ctx->bg_r2,
 		ctx->bg_D,
 		ctx->bg_E,
@@ -1280,18 +1380,18 @@ CudaPreprocess2DContext *cudaPreprocess2DCreate(
 		fail_reason = "box dimensions must be positive even integers";
 		return NULL;
 	}
-	if (cfg.do_normalise && 2 * cfg.bg_radius > cfg.out_size)
+	if (cfg.do_normalise && !cfg.do_extract_helix && 2 * cfg.bg_radius > cfg.out_size)
 	{
 		fail_reason = "2*bg_radius exceeds output image size";
 		return NULL;
 	}
 
-	// Precompute exact background geometry on host before touching GPU
+	// Precompute exact background geometry on host before touching GPU (circular mode only)
 	const int out_size = cfg.out_size;
 	const int out_half = out_size / 2;
 	const int bg_r2 = cfg.bg_radius * cfg.bg_radius;
 	double bg_D = 0.0, bg_E = 0.0, bg_F = 0.0, bg_G = 0.0, bg_H = 0.0, bg_I = 0.0, bg_denom = 1.0;
-	if (cfg.do_normalise)
+	if (cfg.do_normalise && !cfg.do_extract_helix)
 	{
 		for (int y = 0; y < out_size; y++)
 		{

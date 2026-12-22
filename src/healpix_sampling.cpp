@@ -20,6 +20,7 @@
 #include <algorithm>
 #include "src/healpix_sampling.h"
 #include "src/helix.h"
+#include "src/acc/cuda/cuda_helix.h"
 //#define DEBUG_SAMPLING
 //#define DEBUG_CHECKSIZES
 //#define DEBUG_HELICAL_ORIENTATIONAL_SEARCH
@@ -1563,232 +1564,411 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalR
 
 	if (is_3D)
 	{
-		// If tilt prior is less than 20 or larger than 160 degrees, print a warning message
-		//if (fabs(((prior_tilt / 180.) - ROUND(prior_tilt / 180.)) * 180.) < 20.)
-		//{
-		//	std::cerr << " WARNING: A helical segment is found with tilt prior= " << prior_tilt
-		//			<< " degrees. It will probably impact searches of orientations in 3D helical reconstruction."<< std::endl;
-		//}
+		const int helix_opt = relion_helix::optMode();
+		const bool helix_bug_compat = relionHelixStockBugCompat();
+		const long int nr_dirs = (long int)rot_angles.size();
+		const int nr_sym = (int)R_repository.size();
+		RFLOAT sumprior_dbg = 0.;
 
-		// Loop over all directions
-		RFLOAT sumprior = 0.;
-		// Keep track of the closest distance to prevent 0 orientations
-		RFLOAT best_ang = 9999.;
-		long int best_idir = -999;
-		for (long int idir = 0; idir < rot_angles.size(); idir++)
+		auto runStock3DHelicalDirLoop = [&](std::vector<int> &out_ptr, std::vector<RFLOAT> &out_prior)
 		{
-			// Any prior involving BOTH rot and tilt.
-			if ( (sigma_rot > 0.) && (sigma_tilt > 0.) )
+			out_ptr.clear();
+			out_prior.clear();
+			RFLOAT sumprior = 0.;
+			RFLOAT best_ang = 9999.;
+			long int best_idir = -999;
+			for (long int idir = 0; idir < nr_dirs; idir++)
 			{
-				Matrix1D<RFLOAT> prior_direction, my_direction, sym_direction, best_direction;
-
-				// Get the direction of the prior
-				Euler_angles2direction(prior_rot, prior_tilt, prior_direction);
-
-				// Get the current direction in the loop
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-
-				// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
-				RFLOAT best_dotProduct = dotProduct(prior_direction, my_direction);
-				best_direction = my_direction;
-				for (int j = 0; j < R_repository.size(); j++)
+				if ( (sigma_rot > 0.) && (sigma_tilt > 0.) )
 				{
-					sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-					RFLOAT my_dotProduct = dotProduct(prior_direction, sym_direction);
-					if (my_dotProduct > best_dotProduct)
+					Matrix1D<RFLOAT> prior_direction, my_direction, sym_direction, best_direction;
+					Euler_angles2direction(prior_rot, prior_tilt, prior_direction);
+					Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
+
+					RFLOAT best_dotProduct = dotProduct(prior_direction, my_direction);
+					best_direction = my_direction;
+					for (int j = 0; j < nr_sym; j++)
 					{
-						best_direction = sym_direction;
-						best_dotProduct = my_dotProduct;
-					}
-				}
-
-				if (!do_auto_refine_local_searches)
-				{
-					// Assume tilt = (0, +180)
-					// TODO: Check if "(tilt_angles[idir] > 0.01) && (tilt_angles[idir] < 179.99)" is needed
-					//if (prior_psi_flip_ratio > prior_psi_flip_ratio_thres_min)
-					if (prior_psi_flip_ratio > -1.)		// KThurber above line changed to primarily dummy if
-					{
-						Matrix1D<RFLOAT> my_direction2, sym_direction2, best_direction2;
-
-						// Get the current direction in the loop
-						Euler_angles2direction(rot_angles[idir], (180. - tilt_angles[idir]), my_direction2);
-
-						// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
-						RFLOAT best_dotProduct2 = dotProduct(prior_direction, my_direction2);
-						best_direction2 = my_direction2;
-						for (int j = 0; j < R_repository.size(); j++)
+						sym_direction = L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
+						RFLOAT my_dotProduct = dotProduct(prior_direction, sym_direction);
+						if (my_dotProduct > best_dotProduct)
 						{
-							sym_direction2 =  L_repository[j] * (my_direction2.transpose() * R_repository[j]).transpose();
-							RFLOAT my_dotProduct2 = dotProduct(prior_direction, sym_direction2);
-							if (my_dotProduct2 > best_dotProduct2)
-							{
-								best_direction2 = sym_direction2;
-								best_dotProduct2 = my_dotProduct2;
-							}
-						}
-
-						if (best_dotProduct2 > best_dotProduct)
-						{
-							best_dotProduct = best_dotProduct2;
-							best_direction = best_direction2;
+							best_direction = sym_direction;
+							best_dotProduct = my_dotProduct;
 						}
 					}
-				}
 
-				// Calculate the differences from sym_rot, sym_tilt to prior_rot, prior_tilt
-				RFLOAT sym_rot, sym_tilt, diff_rot, diff_tilt, diffang;
-				Euler_direction2angles(best_direction, sym_rot, sym_tilt);
-				diff_rot = ABS(sym_rot - prior_rot);
-				if (diff_rot > 180.)
-					diff_rot = ABS(diff_rot - 360.);
-
-				// KThurber begin add
-				bool is_rot_flipped = false;
-				if (!do_auto_refine_local_searches)
-				{
-					if (diff_rot > 90.)
-					{
-						diff_rot = ABS(diff_rot - 180.);
-						is_rot_flipped = true;
-					}
-				}
-				// KThurber end add
-
-				diff_tilt = ABS(sym_tilt - prior_tilt);
-				if (diff_tilt > 180.)
-					diff_tilt = ABS(diff_tilt - 360.);
-				diffang = sqrt((diff_rot * diff_rot) + (diff_tilt * diff_tilt));
-				if ( (diff_rot < sigma_cutoff * sigma_rot) && (diff_tilt < sigma_cutoff * sigma_tilt) )
-				{
-					// TODO!!! If tilt is zero then any rot will be OK!!!!!
-					RFLOAT prior = gaussian2D(diff_rot, diff_tilt, sigma_rot, sigma_tilt, 0.);
-					// KThurber begin add
 					if (!do_auto_refine_local_searches)
 					{
-						if (is_rot_flipped)
-							prior *= prior_rot_flip_ratio;
-						else
-							prior *= (1. - prior_rot_flip_ratio);
+						if (prior_psi_flip_ratio > -1.)
+						{
+							Matrix1D<RFLOAT> my_direction2, sym_direction2, best_direction2;
+							Euler_angles2direction(rot_angles[idir], (180. - tilt_angles[idir]), my_direction2);
+
+							RFLOAT best_dotProduct2 = dotProduct(prior_direction, my_direction2);
+							best_direction2 = my_direction2;
+							for (int j = 0; j < nr_sym; j++)
+							{
+								sym_direction2 = L_repository[j] * (my_direction2.transpose() * R_repository[j]).transpose();
+								RFLOAT my_dotProduct2 = dotProduct(prior_direction, sym_direction2);
+								if (my_dotProduct2 > best_dotProduct2)
+								{
+									best_direction2 = sym_direction2;
+									best_dotProduct2 = my_dotProduct2;
+								}
+							}
+
+							if (best_dotProduct2 > best_dotProduct)
+							{
+								best_dotProduct = best_dotProduct2;
+								best_direction = best_direction2;
+							}
+						}
 					}
-					// KThurber end add
-					pointer_dir_nonzeroprior.push_back(idir);
-					directions_prior.push_back(prior);
-					sumprior += prior;
-#ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
-					std::cout << "rot & tilt OK, diffang = " << diffang << std::endl;
-					std::cout << " rot, tilt = " << rot_angles[idir] << ", " << tilt_angles[idir] << std::endl;
-#endif
+
+					RFLOAT sym_rot, sym_tilt, diff_rot, diff_tilt, diffang;
+					Euler_direction2angles(best_direction, sym_rot, sym_tilt);
+					diff_rot = ABS(sym_rot - prior_rot);
+					if (diff_rot > 180.)
+						diff_rot = ABS(diff_rot - 360.);
+
+					bool is_rot_flipped = false;
+					if (!do_auto_refine_local_searches)
+					{
+						if (diff_rot > 90.)
+						{
+							diff_rot = ABS(diff_rot - 180.);
+							is_rot_flipped = true;
+						}
+					}
+
+					diff_tilt = ABS(sym_tilt - prior_tilt);
+					if (diff_tilt > 180.)
+						diff_tilt = ABS(diff_tilt - 360.);
+					diffang = sqrt((diff_rot * diff_rot) + (diff_tilt * diff_tilt));
+					if ( (diff_rot < sigma_cutoff * sigma_rot) && (diff_tilt < sigma_cutoff * sigma_tilt) )
+					{
+						RFLOAT prior = gaussian2D(diff_rot, diff_tilt, sigma_rot, sigma_tilt, 0.);
+						if (!do_auto_refine_local_searches)
+						{
+							if (is_rot_flipped)
+								prior *= prior_rot_flip_ratio;
+							else
+								prior *= (1. - prior_rot_flip_ratio);
+						}
+						out_ptr.push_back(idir);
+						out_prior.push_back(prior);
+						sumprior += prior;
+					}
+
+					if (diffang < best_ang)
+					{
+						best_idir = idir;
+						best_ang = diffang;
+					}
 				}
-				else
+				else if (sigma_tilt > 0.)
 				{
-#ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
-					std::cout << "rot & tilt FAILED, diffang = " << diffang << std::endl;
-					std::cout << " rot, tilt = " << rot_angles[idir] << ", " << tilt_angles[idir] << std::endl;
-#endif
-				}
+					Matrix1D<RFLOAT> my_direction, sym_direction;
+					RFLOAT sym_rot, sym_tilt;
+					Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
 
-				// Keep track of the nearest direction
-				if (diffang < best_ang)
-				{
-					best_idir = idir;
-					best_ang = diffang;
-				}
-
-			}
-			else if (sigma_tilt > 0.)
-			{
-				Matrix1D<RFLOAT> my_direction, sym_direction;
-				RFLOAT sym_rot, sym_tilt;
-
-				// Get the current direction in the loop
-				Euler_angles2direction(rot_angles[idir], tilt_angles[idir], my_direction);
-
-				// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
-				RFLOAT diffang = ABS(tilt_angles[idir] - prior_tilt);
-				if (diffang > 180.)
-					diffang = ABS(diffang - 360.);
-				RFLOAT best_tilt = tilt_angles[idir];
-				RFLOAT best_diffang = diffang;
-				for (int j = 0; j < R_repository.size(); j++)
-				{
-					sym_direction =  L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
-					Euler_direction2angles(sym_direction, sym_rot, sym_tilt);
-					diffang = ABS(sym_tilt - prior_tilt);
+					RFLOAT diffang = ABS(tilt_angles[idir] - prior_tilt);
 					if (diffang > 180.)
 						diffang = ABS(diffang - 360.);
-					if (diffang < best_diffang)
+					RFLOAT best_diffang = diffang;
+					for (int j = 0; j < nr_sym; j++)
 					{
-						best_diffang = diffang;
-						best_tilt = sym_tilt;
-					}
-				}
-
-				if (!do_auto_refine_local_searches)
-				{
-					// Assume tilt = (0, +180)
-					// TODO: Check if "(tilt_angles[idir] > 0.01) && (tilt_angles[idir] < 179.99)" is needed
-					//if (prior_psi_flip_ratio > prior_psi_flip_ratio_thres_min)
-					if (prior_psi_flip_ratio > -1.)		// KThurber above line changed to primarily dummy if
-					{
-						Matrix1D<RFLOAT> my_direction2, sym_direction2;
-
-						// Get the current direction in the loop
-						sym_tilt = 180. - tilt_angles[idir]; // Shaoda want the prior on tilt, centered around 90 degrees, so P(87) == P(93)
-						Euler_angles2direction(rot_angles[idir], sym_tilt, my_direction2);
-
-						// Loop over all symmetry operators to find the operator that brings this direction nearest to the prior
+						sym_direction = L_repository[j] * (my_direction.transpose() * R_repository[j]).transpose();
+						Euler_direction2angles(sym_direction, sym_rot, sym_tilt);
 						diffang = ABS(sym_tilt - prior_tilt);
 						if (diffang > 180.)
 							diffang = ABS(diffang - 360.);
 						if (diffang < best_diffang)
-						{
 							best_diffang = diffang;
-							best_tilt = sym_tilt;
-						}
-						for (int j = 0; j < R_repository.size(); j++)
+					}
+
+					if (!do_auto_refine_local_searches)
+					{
+						if (prior_psi_flip_ratio > -1.)
 						{
-							sym_direction2 =  L_repository[j] * (my_direction2.transpose() * R_repository[j]).transpose();
-							Euler_direction2angles(sym_direction2, sym_rot, sym_tilt);
+							Matrix1D<RFLOAT> my_direction2, sym_direction2;
+							sym_tilt = 180. - tilt_angles[idir];
+							Euler_angles2direction(rot_angles[idir], sym_tilt, my_direction2);
+
 							diffang = ABS(sym_tilt - prior_tilt);
 							if (diffang > 180.)
 								diffang = ABS(diffang - 360.);
 							if (diffang < best_diffang)
-							{
 								best_diffang = diffang;
-								best_tilt = sym_tilt;
+							for (int j = 0; j < nr_sym; j++)
+							{
+								sym_direction2 = L_repository[j] * (my_direction2.transpose() * R_repository[j]).transpose();
+								Euler_direction2angles(sym_direction2, sym_rot, sym_tilt);
+								diffang = ABS(sym_tilt - prior_tilt);
+								if (diffang > 180.)
+									diffang = ABS(diffang - 360.);
+								if (diffang < best_diffang)
+									best_diffang = diffang;
 							}
 						}
 					}
-				}
 
-				// Only consider differences within sigma_cutoff * sigma_tilt
-				if (best_diffang < sigma_cutoff * sigma_tilt)
+					if (best_diffang < sigma_cutoff * sigma_tilt)
+					{
+						RFLOAT prior = gaussian1D(best_diffang, sigma_tilt, 0.);
+						out_ptr.push_back(idir);
+						out_prior.push_back(prior);
+						sumprior += prior;
+					}
+
+					if (best_diffang < best_ang)
+					{
+						best_idir = idir;
+						best_ang = helix_bug_compat ? diffang : best_diffang;
+					}
+				}
+				else if (sigma_rot > 0.)
 				{
-					RFLOAT prior = gaussian1D(best_diffang, sigma_tilt, 0.);
-					pointer_dir_nonzeroprior.push_back(idir);
-					directions_prior.push_back(prior);
-					sumprior += prior;
-#ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
-					std::cout << "rot & tilt OK, diffang = " << diffang << std::endl;
-					std::cout << " rot, tilt = " << rot_angles[idir] << ", " << tilt_angles[idir] << std::endl;
-#endif
+					REPORT_ERROR("healpix_sampling.cpp::selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction() BUG: Rot but not tilt prior exists! It is not reasonable for 3D helical reconstruction!");
 				}
 				else
 				{
-#ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
-					std::cout << "rot & tilt FAILED, diffang = " << diffang << std::endl;
-					std::cout << " rot, tilt = " << rot_angles[idir] << ", " << tilt_angles[idir] << std::endl;
-#endif
+					out_ptr.push_back(idir);
+					out_prior.push_back(1.);
+					sumprior += 1.;
 				}
+			}
+			for (long int idir = 0; idir < (long int)out_prior.size(); idir++)
+				out_prior[idir] /= sumprior;
+			if (out_prior.size() == 0)
+			{
+				if (best_idir < 0)
+					REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbability BUG: best_idir < 0");
+				out_ptr.push_back(best_idir);
+				out_prior.push_back(1.);
+			}
+		};
 
-				// Keep track of the nearest direction
-				if (best_diffang < best_ang)
+		if (helix_opt <= 0)
+		{
+			runStock3DHelicalDirLoop(pointer_dir_nonzeroprior, directions_prior);
+		}
+		else
+		{
+			// Fast hoisted zero-allocation 3D helical prior selection (RELION_HELIX_OPT=1|2)
+			struct FlatMat3 { RFLOAT m[9]; };
+			std::vector<FlatMat3> sym_mats;
+			if (nr_sym > 0)
+			{
+				sym_mats.resize((size_t)nr_sym);
+				for (int j = 0; j < nr_sym; j++)
 				{
-					best_idir = idir;
-					best_ang = relionHelixStockBugCompat() ? diffang : best_diffang;
+					const Matrix2D<RFLOAT> &L = L_repository[j];
+					const Matrix2D<RFLOAT> &R = R_repository[j];
+					for (int r = 0; r < 3; r++)
+						for (int c = 0; c < 3; c++)
+							sym_mats[(size_t)j].m[r * 3 + c] =
+								L(r, 0) * R(c, 0) + L(r, 1) * R(c, 1) + L(r, 2) * R(c, 2);
 				}
+			}
 
+			auto dir2angles = [](RFLOAT vx, RFLOAT vy, RFLOAT vz, RFLOAT &alpha, RFLOAT &beta)
+			{
+				const RFLOAT len = sqrt(vx * vx + vy * vy + vz * vz);
+				if (len > (RFLOAT)0.)
+				{
+					const RFLOAT inv = (RFLOAT)1. / len;
+					vx *= inv; vy *= inv; vz *= inv;
+				}
+				if (vz > (RFLOAT)1.) vz = (RFLOAT)1.;
+				else if (vz < (RFLOAT)-1.) vz = (RFLOAT)-1.;
+				alpha = RAD2DEG(atan2(vy, vx));
+				beta = RAD2DEG(acos(vz));
+				if ((fabs(beta) < (RFLOAT)0.001) || (fabs(beta - (RFLOAT)180.) < (RFLOAT)0.001))
+					alpha = (RFLOAT)0.;
+			};
+
+			auto dir2tilt = [](RFLOAT vx, RFLOAT vy, RFLOAT vz) -> RFLOAT
+			{
+				const RFLOAT len = sqrt(vx * vx + vy * vy + vz * vz);
+				if (len > (RFLOAT)0.)
+					vz /= len;
+				if (vz > (RFLOAT)1.) vz = (RFLOAT)1.;
+				else if (vz < (RFLOAT)-1.) vz = (RFLOAT)-1.;
+				return RAD2DEG(acos(vz));
+			};
+
+			const bool do_flip_tilt = (!do_auto_refine_local_searches && prior_psi_flip_ratio > -1.);
+			RFLOAT sumprior = 0.;
+			RFLOAT best_ang = 9999.;
+			long int best_idir = -999;
+
+			if ((sigma_rot > 0.) && (sigma_tilt > 0.))
+			{
+				const RFLOAT pr_a = DEG2RAD(prior_rot);
+				const RFLOAT pr_b = DEG2RAD(prior_tilt);
+				const RFLOAT pr_sb = sin(pr_b);
+				const RFLOAT px = pr_sb * cos(pr_a);
+				const RFLOAT py = pr_sb * sin(pr_a);
+				const RFLOAT pz = cos(pr_b);
+				const RFLOAT cut_rot = sigma_cutoff * sigma_rot;
+				const RFLOAT cut_tilt = sigma_cutoff * sigma_tilt;
+
+				for (long int idir = 0; idir < nr_dirs; idir++)
+				{
+					const RFLOAT ra = DEG2RAD(rot_angles[idir]);
+					const RFLOAT rb = DEG2RAD(tilt_angles[idir]);
+					const RFLOAT sb = sin(rb);
+					const RFLOAT mx = sb * cos(ra);
+					const RFLOAT my = sb * sin(ra);
+					const RFLOAT mz = cos(rb);
+
+					RFLOAT best_dot = px * mx + py * my + pz * mz;
+					RFLOAT bx = mx, by = my, bz = mz;
+					for (int j = 0; j < nr_sym; j++)
+					{
+						const RFLOAT *M = sym_mats[(size_t)j].m;
+						const RFLOAT sx = M[0] * mx + M[1] * my + M[2] * mz;
+						const RFLOAT sy = M[3] * mx + M[4] * my + M[5] * mz;
+						const RFLOAT sz = M[6] * mx + M[7] * my + M[8] * mz;
+						const RFLOAT d = px * sx + py * sy + pz * sz;
+						if (d > best_dot) { best_dot = d; bx = sx; by = sy; bz = sz; }
+					}
+
+					if (do_flip_tilt)
+					{
+						// Euler_angles2direction(rot, 180 - tilt) == (sin(tilt)*cos(rot), sin(tilt)*sin(rot), -cos(tilt))
+						const RFLOAT mz2 = -mz;
+						RFLOAT best_dot2 = px * mx + py * my + pz * mz2;
+						RFLOAT bx2 = mx, by2 = my, bz2 = mz2;
+						for (int j = 0; j < nr_sym; j++)
+						{
+							const RFLOAT *M = sym_mats[(size_t)j].m;
+							const RFLOAT sx = M[0] * mx + M[1] * my + M[2] * mz2;
+							const RFLOAT sy = M[3] * mx + M[4] * my + M[5] * mz2;
+							const RFLOAT sz = M[6] * mx + M[7] * my + M[8] * mz2;
+							const RFLOAT d = px * sx + py * sy + pz * sz;
+							if (d > best_dot2) { best_dot2 = d; bx2 = sx; by2 = sy; bz2 = sz; }
+						}
+						if (best_dot2 > best_dot) { best_dot = best_dot2; bx = bx2; by = by2; bz = bz2; }
+					}
+
+					RFLOAT sym_rot, sym_tilt;
+					dir2angles(bx, by, bz, sym_rot, sym_tilt);
+					RFLOAT diff_rot = ABS(sym_rot - prior_rot);
+					if (diff_rot > 180.)
+						diff_rot = ABS(diff_rot - 360.);
+
+					bool is_rot_flipped = false;
+					if (!do_auto_refine_local_searches && diff_rot > 90.)
+					{
+						diff_rot = ABS(diff_rot - 180.);
+						is_rot_flipped = true;
+					}
+
+					RFLOAT diff_tilt = ABS(sym_tilt - prior_tilt);
+					if (diff_tilt > 180.)
+						diff_tilt = ABS(diff_tilt - 360.);
+					const RFLOAT diffang = sqrt((diff_rot * diff_rot) + (diff_tilt * diff_tilt));
+					if ((diff_rot < cut_rot) && (diff_tilt < cut_tilt))
+					{
+						RFLOAT prior = gaussian2D(diff_rot, diff_tilt, sigma_rot, sigma_tilt, 0.);
+						if (!do_auto_refine_local_searches)
+							prior *= is_rot_flipped ? prior_rot_flip_ratio : ((RFLOAT)1. - prior_rot_flip_ratio);
+						pointer_dir_nonzeroprior.push_back((int)idir);
+						directions_prior.push_back(prior);
+						sumprior += prior;
+					}
+					if (diffang < best_ang)
+					{
+						best_idir = idir;
+						best_ang = diffang;
+					}
+				}
+			}
+			else if (sigma_tilt > 0.)
+			{
+				const RFLOAT cut_tilt = sigma_cutoff * sigma_tilt;
+				for (long int idir = 0; idir < nr_dirs; idir++)
+				{
+					const RFLOAT t_deg = tilt_angles[idir];
+					RFLOAT diffang = ABS(t_deg - prior_tilt);
+					if (diffang > 180.)
+						diffang = ABS(diffang - 360.);
+					RFLOAT best_diffang = diffang;
+
+					if (nr_sym == 0)
+					{
+						if (do_flip_tilt)
+						{
+							const RFLOAT sym_tilt = (RFLOAT)180. - t_deg;
+							diffang = ABS(sym_tilt - prior_tilt);
+							if (diffang > 180.)
+								diffang = ABS(diffang - 360.);
+							if (diffang < best_diffang)
+								best_diffang = diffang;
+						}
+					}
+					else
+					{
+						const RFLOAT ra = DEG2RAD(rot_angles[idir]);
+						const RFLOAT rb = DEG2RAD(t_deg);
+						const RFLOAT sb = sin(rb);
+						const RFLOAT mx = sb * cos(ra);
+						const RFLOAT my = sb * sin(ra);
+						const RFLOAT mz = cos(rb);
+						for (int j = 0; j < nr_sym; j++)
+						{
+							const RFLOAT *M = sym_mats[(size_t)j].m;
+							const RFLOAT sx = M[0] * mx + M[1] * my + M[2] * mz;
+							const RFLOAT sy = M[3] * mx + M[4] * my + M[5] * mz;
+							const RFLOAT sz = M[6] * mx + M[7] * my + M[8] * mz;
+							const RFLOAT sym_tilt = dir2tilt(sx, sy, sz);
+							diffang = ABS(sym_tilt - prior_tilt);
+							if (diffang > 180.)
+								diffang = ABS(diffang - 360.);
+							if (diffang < best_diffang)
+								best_diffang = diffang;
+						}
+						if (do_flip_tilt)
+						{
+							const RFLOAT sym_tilt0 = (RFLOAT)180. - t_deg;
+							diffang = ABS(sym_tilt0 - prior_tilt);
+							if (diffang > 180.)
+								diffang = ABS(diffang - 360.);
+							if (diffang < best_diffang)
+								best_diffang = diffang;
+							const RFLOAT mz2 = -mz;
+							for (int j = 0; j < nr_sym; j++)
+							{
+								const RFLOAT *M = sym_mats[(size_t)j].m;
+								const RFLOAT sx = M[0] * mx + M[1] * my + M[2] * mz2;
+								const RFLOAT sy = M[3] * mx + M[4] * my + M[5] * mz2;
+								const RFLOAT sz = M[6] * mx + M[7] * my + M[8] * mz2;
+								const RFLOAT sym_tilt = dir2tilt(sx, sy, sz);
+								diffang = ABS(sym_tilt - prior_tilt);
+								if (diffang > 180.)
+									diffang = ABS(diffang - 360.);
+								if (diffang < best_diffang)
+									best_diffang = diffang;
+							}
+						}
+					}
+
+					if (best_diffang < cut_tilt)
+					{
+						const RFLOAT prior = gaussian1D(best_diffang, sigma_tilt, 0.);
+						pointer_dir_nonzeroprior.push_back((int)idir);
+						directions_prior.push_back(prior);
+						sumprior += prior;
+					}
+					if (best_diffang < best_ang)
+					{
+						best_idir = idir;
+						best_ang = helix_bug_compat ? diffang : best_diffang;
+					}
+				}
 			}
 			else if (sigma_rot > 0.)
 			{
@@ -1796,31 +1976,55 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalR
 			}
 			else
 			{
-				// If no prior on the directions: just add all of them
-				pointer_dir_nonzeroprior.push_back(idir);
-				directions_prior.push_back(1.);
-				sumprior += 1.;
+				pointer_dir_nonzeroprior.reserve((size_t)nr_dirs);
+				directions_prior.reserve((size_t)nr_dirs);
+				for (long int idir = 0; idir < nr_dirs; idir++)
+				{
+					pointer_dir_nonzeroprior.push_back((int)idir);
+					directions_prior.push_back(1.);
+				}
+				sumprior = (RFLOAT)nr_dirs;
 			}
 
-		} // end for idir
+			for (long int idir = 0; idir < (long int)directions_prior.size(); idir++)
+				directions_prior[idir] /= sumprior;
+			sumprior_dbg = sumprior;
 
-		//Normalise the prior probability distribution to have sum 1 over all psi-angles
-		for (long int idir = 0; idir < directions_prior.size(); idir++)
-			directions_prior[idir] /= sumprior;
+			if (directions_prior.size() == 0)
+			{
+				if (best_idir < 0)
+					REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbability BUG: best_idir < 0");
+				pointer_dir_nonzeroprior.push_back((int)best_idir);
+				directions_prior.push_back(1.);
+			}
 
-		// If there were no directions at all, just select the single nearest one:
-		if (directions_prior.size() == 0)
-		{
-			if (best_idir < 0)
-				REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbability BUG: best_idir < 0");
-			pointer_dir_nonzeroprior.push_back(best_idir);
-			directions_prior.push_back(1.);
+			if (helix_opt == 2)
+			{
+				std::vector<int> ref_ptr;
+				std::vector<RFLOAT> ref_prior;
+				runStock3DHelicalDirLoop(ref_ptr, ref_prior);
+				if (ref_ptr != pointer_dir_nonzeroprior)
+					REPORT_ERROR("RELION_HELIX_OPT=2 self-check mismatch: selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction index set differs from Stock");
+				RFLOAT max_diff = 0.;
+				for (size_t k = 0; k < ref_prior.size(); k++)
+				{
+					const RFLOAT d = fabs(ref_prior[k] - directions_prior[k]);
+					if (d > max_diff) max_diff = d;
+				}
+				const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-12 : (RFLOAT)1e-5;
+				if (max_diff > tol)
+				{
+					std::ostringstream oss;
+					oss << "RELION_HELIX_OPT=2 self-check mismatch: selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalReconstruction prior max_diff=" << max_diff;
+					REPORT_ERROR(oss.str());
+				}
+			}
 		}
 
 #ifdef  DEBUG_SAMPLING
 		writeNonZeroPriorOrientationsToBild("orients_local.bild", prior_rot, prior_tilt, pointer_dir_nonzeroprior, "0 0 1", 0.023);
 		std::cerr << " directions_prior.size()= " << directions_prior.size() << " pointer_dir_nonzeroprior.size()= " << pointer_dir_nonzeroprior.size() << std::endl;
-		std::cerr << " sumprior= " << sumprior << std::endl;
+		std::cerr << " sumprior= " << sumprior_dbg << std::endl;
 		char c;
 		std::cerr << "Written orients_local.bild for prior on angles ("<<prior_rot<<","<<prior_tilt<<") Press any key to continue.." << std::endl;
 		std::cin >> c;
