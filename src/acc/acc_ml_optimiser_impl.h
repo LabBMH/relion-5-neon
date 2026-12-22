@@ -184,9 +184,22 @@ static inline void d10BuildCoarsePriors(
 			myprior_y = YY(op.prior);
 			if (accMLO->shiftsIs3D) myprior_z = ZZ(op.prior);
 		}
+		const bool helix_bug_compat = relionHelixStockBugCompat();
+		if (!helix_bug_compat && baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
+		{
+			RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y + (accMLO->shiftsIs3D ? myprior_z * myprior_z : 0.);
+			if (mypriors_len2 > 0.00001)
+			{
+				RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+				RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+				RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+				transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z,
+						rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, CART_TO_HELICAL_COORDS);
+			}
+		}
 		for (unsigned long itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++)
 		{
-			if (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
+			if (helix_bug_compat && baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
 			{
 				RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y + (accMLO->shiftsIs3D ? myprior_z * myprior_z : 0.);
 				if (mypriors_len2 > 0.00001)
@@ -6254,11 +6267,27 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                     myprior_z = ZZ(op.prior);
             }
 
+            const bool helix_bug_compat = relionHelixStockBugCompat();
+            if (!helix_bug_compat && (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry))
+            {
+                RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                if (accMLO->shiftsIs3D)
+                    mypriors_len2 += myprior_z * myprior_z;
+                if (mypriors_len2 > 0.00001)
+                {
+                    RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+                    RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+                    RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+                    transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
+                                                       (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
+                }
+            }
+
             for (unsigned long itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++)
             {
 
                 // If it is doing helical refinement AND Cartesian vector myprior has a length > 0, transform the vector to its helical coordinates
-                if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry))
+                if ( helix_bug_compat && (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry))
                 {
                     RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
                     if (accMLO->shiftsIs3D)
@@ -7484,9 +7513,10 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 
         sumBlockNum+=block_nums[fake_class];
 
+        const bool helix_bug_compat = relionHelixStockBugCompat();
         RFLOAT myprior_x(0.), myprior_y(0.), myprior_z(0.);
 
-        if (baseMLO->mymodel.ref_dim == 2 && baseMLO->mymodel.nr_bodies == 1)
+        if (baseMLO->mymodel.ref_dim == 2 && baseMLO->mymodel.nr_bodies == 1 && (helix_bug_compat || !baseMLO->do_helical_refine))
         {
             myprior_x = XX(baseMLO->mymodel.prior_offset_class[exp_iclass]);
             myprior_y = YY(baseMLO->mymodel.prior_offset_class[exp_iclass]);
@@ -7528,16 +7558,12 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
         }
         else
         {
-            // Preserve exact helical coordinate transformation semantics
-            for (unsigned long iitrans = 0; iitrans < nr_transes; iitrans++)
+            // Transform Cartesian prior once into helical frame unless RELION_HELIX_STOCK_BUG_COMPAT=1
+            if (!helix_bug_compat)
             {
-                const double yshift = h_otrans_y[iitrans];
-                const double zshift = accMLO->shiftsIs3D ? h_otrans_z[iitrans] : 0.;
-
                 RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
                 if (accMLO->shiftsIs3D)
                     mypriors_len2 += myprior_z * myprior_z;
-
                 if (mypriors_len2 > 0.00001)
                 {
                     RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
@@ -7546,10 +7572,31 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
                     transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
                                                        (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
                 }
+            }
+            for (unsigned long iitrans = 0; iitrans < nr_transes; iitrans++)
+            {
+                const double yshift = h_otrans_y[iitrans];
+                const double zshift = accMLO->shiftsIs3D ? h_otrans_z[iitrans] : 0.;
+
+                if (helix_bug_compat)
+                {
+                    RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                    if (accMLO->shiftsIs3D)
+                        mypriors_len2 += myprior_z * myprior_z;
+
+                    if (mypriors_len2 > 0.00001)
+                    {
+                        RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+                        RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+                        RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+                        transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
+                                                           (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
+                    }
+                }
 
                 RFLOAT diffy = myprior_y - yshift;
                 RFLOAT diffz = 0;
-                if (accMLO->shiftsIs3D)
+                if (helix_bug_compat && accMLO->shiftsIs3D)
                     diffz = myprior_z - zshift;
 
                 dst_x2y2z2[iitrans] = diffy*diffy + diffz*diffz;

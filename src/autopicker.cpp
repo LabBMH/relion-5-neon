@@ -19,6 +19,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/autopicker.h"
+#include "src/helix.h"
 #include "src/topaz_daemon.h"
 #include "src/fftw_plan_cache.h"
 #include <src/jaz/single_particle/new_ft.h>
@@ -3079,7 +3080,7 @@ void AutoPicker::extractHelicalTubes(
 		RFLOAT local_psi, local_dev, best_local_psi, best_local_dev, dev0, dev1, dev_weights;
 		RFLOAT local_psi_sampling = 0.1;
 		std::vector<ccfPeak> selected_peaks_dir1, selected_peaks_dir2, helical_track_dir1, helical_track_dir2, helical_track, helical_segments;
-		RFLOAT psi_dir1, psi_dir2, len_dir1, len_dir2;
+		RFLOAT psi_dir1 = 0., psi_dir2 = 0., len_dir1 = 0., len_dir2 = 0.;
 
 		selected_peaks_dir1.clear();
 		selected_peaks_dir2.clear();
@@ -3575,10 +3576,10 @@ void AutoPicker::exportHelicalTubes(
 				x_int = ROUND(x1);
 				y_int = ROUND(y1);
 
-				if ( (x_int < (FIRST_XMIPP_INDEX(micrograph_xsize) + 1))
-						|| (x_int > (LAST_XMIPP_INDEX(micrograph_xsize) - 1))
-						|| (y_int < (FIRST_XMIPP_INDEX(micrograph_ysize) + 1))
-						|| (y_int > (LAST_XMIPP_INDEX(micrograph_ysize) - 1)) )
+				if ( (x_int < (STARTINGX(Mccfplot) + 1))
+						|| (x_int > (FINISHINGX(Mccfplot) - 1))
+						|| (y_int < (STARTINGY(Mccfplot) + 1))
+						|| (y_int > (FINISHINGY(Mccfplot) - 1)) )
 					continue;
 
 				A2D_ELEM(Mccfplot, y_int, x_int) = 1.;
@@ -3702,11 +3703,13 @@ void AutoPicker::exportHelicalTubes(
 			x_int = ROUND(tube_coord_list[itube][icoord].x);
 			y_int = ROUND(tube_coord_list[itube][icoord].y);
 
-			// Out of range
-			if ( (x_int < (FIRST_XMIPP_INDEX(micrograph_xsize) + skip_side + 1))
-					|| (x_int > (LAST_XMIPP_INDEX(micrograph_xsize) - skip_side - 1))
-					|| (y_int < (FIRST_XMIPP_INDEX(micrograph_ysize) + skip_side + 1))
-					|| (y_int > (LAST_XMIPP_INDEX(micrograph_ysize) - skip_side - 1)) )
+			// Out of range (check against scaled Mccf/Mclass bounds to prevent heap OOB when scale < 1)
+			const int max_skip_x = std::max(0, std::min(skip_side, (int)XSIZE(Mccf) / 2));
+			const int max_skip_y = std::max(0, std::min(skip_side, (int)YSIZE(Mccf) / 2));
+			if ( (x_int < (STARTINGX(Mccf) + max_skip_x + 1))
+					|| (x_int > (FINISHINGX(Mccf) - max_skip_x - 1))
+					|| (y_int < (STARTINGY(Mccf) + max_skip_y + 1))
+					|| (y_int > (FINISHINGY(Mccf) - max_skip_y - 1)) )
 				continue;
 
 			iref = A2D_ELEM(Mclass, y_int, x_int);
@@ -3722,7 +3725,10 @@ void AutoPicker::exportHelicalTubes(
 			MDout.setValue(EMDL_PARTICLE_HELICAL_TUBE_ID, helical_tube_id);
 			MDout.setValue(EMDL_ORIENT_TILT_PRIOR, 90.);
 			MDout.setValue(EMDL_ORIENT_PSI_PRIOR, (-1.) * (tube_coord_list[itube][icoord].psi)); // Beware! Multiplied by -1!
-			MDout.setValue(EMDL_PARTICLE_HELICAL_TRACK_LENGTH_ANGSTROM, angpix * helical_tube_len);
+			const RFLOAT track_len_A = relionHelixStockBugCompat()
+				? (angpix * helical_tube_len)
+				: (angpix * helical_tube_len / scale);
+			MDout.setValue(EMDL_PARTICLE_HELICAL_TRACK_LENGTH_ANGSTROM, track_len_A);
 			MDout.setValue(EMDL_ORIENT_PSI_PRIOR_FLIP_RATIO, BIMODAL_PSI_PRIOR_FLIP_RATIO);
 			MDout.setValue(EMDL_ORIENT_ROT_PRIOR_FLIP_RATIO, BIMODAL_PSI_PRIOR_FLIP_RATIO);	// KThurber
 		}

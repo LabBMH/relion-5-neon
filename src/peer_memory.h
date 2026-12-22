@@ -119,9 +119,9 @@ inline bool peerReadable(long pid, const void *remote)
 	return peerMove(pid, &byte, remote, 1);
 }
 
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("avx512f")))
-inline void peerAddF64Avx512(double *__restrict__ dst, const double *__restrict__ src, size_t m)
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+static __attribute__((noinline, unused, target("avx512f")))
+void peerAddF64Avx512(double *__restrict__ dst, const double *__restrict__ src, size_t m)
 {
 	size_t i = 0;
 	for (; i + 32 <= m; i += 32)
@@ -148,6 +148,46 @@ inline void peerAddF64Avx512(double *__restrict__ dst, const double *__restrict_
 	for (; i < m; i++)
 		dst[i] += src[i];
 }
+
+static __attribute__((noinline, unused, target("avx2")))
+void peerAddF64Avx2(double *__restrict__ dst, const double *__restrict__ src, size_t m)
+{
+	size_t i = 0;
+	for (; i + 16 <= m; i += 16)
+	{
+		__m256d d0 = _mm256_loadu_pd(dst + i);
+		__m256d d1 = _mm256_loadu_pd(dst + i + 4);
+		__m256d d2 = _mm256_loadu_pd(dst + i + 8);
+		__m256d d3 = _mm256_loadu_pd(dst + i + 12);
+		d0 = _mm256_add_pd(d0, _mm256_loadu_pd(src + i));
+		d1 = _mm256_add_pd(d1, _mm256_loadu_pd(src + i + 4));
+		d2 = _mm256_add_pd(d2, _mm256_loadu_pd(src + i + 8));
+		d3 = _mm256_add_pd(d3, _mm256_loadu_pd(src + i + 12));
+		_mm256_storeu_pd(dst + i, d0);
+		_mm256_storeu_pd(dst + i + 4, d1);
+		_mm256_storeu_pd(dst + i + 8, d2);
+		_mm256_storeu_pd(dst + i + 12, d3);
+	}
+	for (; i + 4 <= m; i += 4)
+	{
+		__m256d d0 = _mm256_loadu_pd(dst + i);
+		d0 = _mm256_add_pd(d0, _mm256_loadu_pd(src + i));
+		_mm256_storeu_pd(dst + i, d0);
+	}
+	for (; i < m; i++)
+		dst[i] += src[i];
+}
+
+inline int peerSimdTier()
+{
+	static const int tier = []() -> int {
+		__builtin_cpu_init();
+		if (__builtin_cpu_supports("avx512f")) return 2;
+		if (__builtin_cpu_supports("avx2"))    return 1;
+		return 0;
+	}();
+	return tier;
+}
 #endif
 
 // local[i] += sum_p remote[p][i] in L2-resident chunks (one pass over local per thread)
@@ -161,8 +201,8 @@ inline bool peerAddMulti(const std::vector<long> &pids, T *local, const std::vec
 	const long nr_chunks = (long)((n + chunk - 1) / chunk);
 	const int nthr = (n >= ((size_t)1 << 17)) ? peerThreads(max_thr) : 1;
 	long failed = 0;
-#if defined(__x86_64__) && defined(__GNUC__)
-	static const bool use_avx512 = std::is_same<T, double>::value && __builtin_cpu_supports("avx512f");
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+	const int simd_tier = std::is_same<T, double>::value ? peerSimdTier() : 0;
 #endif
 	#pragma omp parallel num_threads(nthr) reduction(+:failed) if(nthr > 1)
 	{
@@ -180,9 +220,11 @@ inline bool peerAddMulti(const std::vector<long> &pids, T *local, const std::vec
 					failed++;
 					continue;
 				}
-#if defined(__x86_64__) && defined(__GNUC__)
-				if (use_avx512 && std::is_same<T, double>::value)
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+				if (simd_tier == 2 && std::is_same<T, double>::value)
 					peerAddF64Avx512(reinterpret_cast<double *>(dst), reinterpret_cast<const double *>(buf.data()), m);
+				else if (simd_tier == 1 && std::is_same<T, double>::value)
+					peerAddF64Avx2(reinterpret_cast<double *>(dst), reinterpret_cast<const double *>(buf.data()), m);
 				else
 #endif
 				for (size_t i = 0; i < m; i++)

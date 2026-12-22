@@ -5166,12 +5166,22 @@ void ParticleSubtractor::combineStarFile(int myrank)
 	for (int i = 1; i < size; i++)
 	{
 		FileName fn_star = fn_out + "Particles/subtracted_rank" + integerToString(i) + "star";
+		MD.clear();
 		MD.read(fn_star, "particles");
-		MDimg_out.append(MD);
+		if (MD.numberOfObjects() > 0)
+		{
+			if (MDimg_out.numberOfObjects() == 0)
+				MDimg_out = MD;
+			else
+				MDimg_out.append(MD);
+		}
 	}
 
-	MDimg_out.sort(EMDL_IMAGE_ID);
-	MDimg_out.deactivateLabel(EMDL_IMAGE_ID);
+	if (MDimg_out.numberOfObjects() > 0)
+	{
+		MDimg_out.sort(EMDL_IMAGE_ID);
+		MDimg_out.deactivateLabel(EMDL_IMAGE_ID);
+	}
 	opt.mydata.obsModel.save(MDimg_out, fn_out + "particles_subtracted.star");
 
 	std::cout << " + Saved STAR file with " << MDimg_out.numberOfObjects()

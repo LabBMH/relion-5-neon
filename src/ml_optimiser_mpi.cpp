@@ -4516,8 +4516,8 @@ void MlOptimiserMpi::maximization()
 	}
 
 	RFLOAT helical_twist_half1, helical_rise_half1, helical_twist_half2, helical_rise_half2;
-	helical_twist_half1 = helical_twist_half2 = helical_twist_initial;
-	helical_rise_half1 = helical_rise_half2 = helical_rise_initial;
+	helical_twist_half1 = helical_twist_half2 = (!mymodel.helical_twist.empty()) ? mymodel.helical_twist[0] : helical_twist_initial;
+	helical_rise_half1 = helical_rise_half2 = (!mymodel.helical_rise.empty()) ? mymodel.helical_rise[0] : helical_rise_initial;
 
 	if (do_grad)
 	{
@@ -5692,14 +5692,14 @@ void MlOptimiserMpi::maximization()
 								mymodel.helical_rise_min,
 								mymodel.helical_rise_max,
 								mymodel.helical_rise_inistep,
-								mymodel.helical_rise[ith_recons],
+								mymodel.helical_rise[iclass],
 								mymodel.helical_twist_min,
 								mymodel.helical_twist_max,
 								mymodel.helical_twist_inistep,
-								mymodel.helical_twist[ith_recons]);
+								mymodel.helical_twist[iclass]);
 					}
 					// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
-					if ( (do_helical_refine) && (!ignore_helical_symmetry) && (!has_converged) && mymodel.ref_dim != 2)
+					if ( (do_helical_refine) && (!ignore_helical_symmetry) && (!skip_realspace_helical_sym) && (!has_converged) && mymodel.ref_dim != 2)
 					{
 						imposeHelicalSymmetryInRealSpace(
 								mymodel.Iref[ith_recons],
@@ -5708,12 +5708,15 @@ void MlOptimiserMpi::maximization()
 								(helical_tube_inner_diameter / 2.),
 								(helical_tube_outer_diameter / 2.),
 								helical_z_percentage,
-								mymodel.helical_rise[ith_recons],
-								mymodel.helical_twist[ith_recons],
+								mymodel.helical_rise[iclass],
+								mymodel.helical_twist[iclass],
 								width_mask_edge);
 					}
-					helical_rise_half1 = mymodel.helical_rise[ith_recons];
-					helical_twist_half1 = mymodel.helical_twist[ith_recons];
+					if (do_helical_refine && iclass >= 0 && iclass < (int)mymodel.helical_rise.size() && iclass < (int)mymodel.helical_twist.size())
+					{
+						helical_rise_half1 = mymodel.helical_rise[iclass];
+						helical_twist_half1 = mymodel.helical_twist[iclass];
+					}
 
 					// Also perform the unregularized reconstruction
 					if (do_auto_refine && has_converged)
@@ -5845,14 +5848,14 @@ void MlOptimiserMpi::maximization()
 										mymodel.helical_rise_min,
 										mymodel.helical_rise_max,
 										mymodel.helical_rise_inistep,
-										mymodel.helical_rise[ith_recons],
+										mymodel.helical_rise[iclass],
 										mymodel.helical_twist_min,
 										mymodel.helical_twist_max,
 										mymodel.helical_twist_inistep,
-										mymodel.helical_twist[ith_recons]);
+										mymodel.helical_twist[iclass]);
 							}
 							// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
-							if( (do_helical_refine) && (!ignore_helical_symmetry) && (!has_converged) && mymodel.ref_dim != 2 )
+							if( (do_helical_refine) && (!ignore_helical_symmetry) && (!skip_realspace_helical_sym) && (!has_converged) && mymodel.ref_dim != 2 )
 							{
 								imposeHelicalSymmetryInRealSpace(
 										mymodel.Iref[ith_recons],
@@ -5861,15 +5864,18 @@ void MlOptimiserMpi::maximization()
 										(helical_tube_inner_diameter / 2.),
 										(helical_tube_outer_diameter / 2.),
 										helical_z_percentage,
-										mymodel.helical_rise[ith_recons],
-										mymodel.helical_twist[ith_recons],
+										mymodel.helical_rise[iclass],
+										mymodel.helical_twist[iclass],
 										width_mask_edge);
 							}
 						} // end if !do_join_random_halves
 
                         // Rank 2 still updates the estimated twist and rise
-                        helical_rise_half2 = mymodel.helical_rise[ith_recons];
-                        helical_twist_half2 = mymodel.helical_twist[ith_recons];
+                        if (do_helical_refine && iclass >= 0 && iclass < (int)mymodel.helical_rise.size() && iclass < (int)mymodel.helical_twist.size())
+                        {
+                            helical_rise_half2 = mymodel.helical_rise[iclass];
+                            helical_twist_half2 = mymodel.helical_twist[iclass];
+                        }
 
 						// But rank 2 always does the unfiltered reconstruction
 						if (do_auto_refine && has_converged)
@@ -8386,7 +8392,7 @@ void MlOptimiserMpi::iterate()
 							mymodel.helical_rise,
 							mymodel.helical_twist,
 							helical_nstart,
-							(mymodel.data_dim == 3),
+							(mymodel.data_dim == 3 || mydata.is_tomo),
 							(do_auto_refine || do_auto_sampling),
 							mymodel.sigma2_rot,
 							mymodel.sigma2_tilt,

@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include <algorithm>
 #include "src/healpix_sampling.h"
+#include "src/helix.h"
 //#define DEBUG_SAMPLING
 //#define DEBUG_CHECKSIZES
 //#define DEBUG_HELICAL_ORIENTATIONAL_SEARCH
@@ -1785,7 +1786,7 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalR
 				if (best_diffang < best_ang)
 				{
 					best_idir = idir;
-					best_ang = diffang;
+					best_ang = relionHelixStockBugCompat() ? diffang : best_diffang;
 				}
 
 			}
@@ -1839,9 +1840,12 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbabilityFor3DHelicalR
 	RFLOAT sumprior = 0.;
 	RFLOAT best_diff = 9999.;
 	long int best_ipsi = -999;
+	const bool helix_bug_compat_psi = relionHelixStockBugCompat();
 	bool is_psi_flipped = false;
 	for (long int ipsi = 0; ipsi < psi_angles.size(); ipsi++)
 	{
+		if (!helix_bug_compat_psi)
+			is_psi_flipped = false;
 		if (sigma_psi > 0.)
 		{
 			RFLOAT diffpsi = ABS(psi_angles[ipsi] - prior_psi);
@@ -2171,10 +2175,11 @@ void HealpixSampling::getTranslationsInPixel(long int itrans, int oversampling_o
 			REPORT_ERROR("HealpixSampling::getTranslations BUG %% 'helical_offset_step (h_step)' should be positive!");
 		}
 
+		const bool helix_bug_compat_3d = relionHelixStockBugCompat();
 		RFLOAT over_xoff = 0., over_yoff = 0., over_zoff = 0.;
 		for (int itrans_overx = 0; itrans_overx < nr_oversamples; itrans_overx++)
 		{
-			if ( do_helical_refine ) // Helical reconstruction with 2D segments
+			if ( do_helical_refine && (!is_3d_trans || helix_bug_compat_3d) ) // Helical reconstruction with 2D segments
 				over_xoff = translations_x[itrans] - 0.5 * h_step + (0.5 + itrans_overx) * h_step / nr_oversamples;
 			else
 				over_xoff = translations_x[itrans] - 0.5 * offset_step + (0.5 + itrans_overx) * offset_step / nr_oversamples;
@@ -2185,7 +2190,10 @@ void HealpixSampling::getTranslationsInPixel(long int itrans, int oversampling_o
 				{
 					for (int itrans_overz = 0; itrans_overz < nr_oversamples; itrans_overz++)
 					{
-                        over_zoff = translations_z[itrans] - 0.5 * offset_step + (0.5 + itrans_overz) * offset_step / nr_oversamples;
+						if (do_helical_refine && !helix_bug_compat_3d)
+							over_zoff = translations_z[itrans] - 0.5 * h_step + (0.5 + itrans_overz) * h_step / nr_oversamples;
+						else
+							over_zoff = translations_z[itrans] - 0.5 * offset_step + (0.5 + itrans_overz) * offset_step / nr_oversamples;
 
 						my_translations_x.push_back(over_xoff / my_pixel_size);
 						my_translations_y.push_back(over_yoff / my_pixel_size);

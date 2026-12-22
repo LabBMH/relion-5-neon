@@ -1510,10 +1510,12 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 	const int n_gpus = (int)baseMLO->accDataBundles.size();
 
 	// Fast GPU batched 2D FFT + softMask + CTF prep path when zero-masked, non-padded CTF, and no rec_img
+	const bool is_helical_seg = baseMLO->do_helical_refine ||
+	                            (baseMLO->mymodel.ref_dim == 2 && baseMLO->helical_tube_outer_diameter > 0.);
 	const bool use_gpu_2d_prep = (baseMLO->do_zero_mask
 	                           && !baseMLO->do_ctf_padding
 	                           && !(baseMLO->has_converged && baseMLO->do_use_reconstruct_images)
-	                           && !baseMLO->do_helical_refine
+	                           && !is_helical_seg
 	                           && baseMLO->mymodel.nr_bodies == 1
 	                           && !baseMLO->mydata.is_tomo
 	                           && baseMLO->mymodel.data_dim == 2

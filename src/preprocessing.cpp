@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/preprocessing.h"
+#include "src/helix.h"
 #include "src/ml_model.h"        // Defines ScopedFftwPlanThreads (must precede fftw_plan_cache.h)
 #include "src/fftw_plan_cache.h"
 #include "src/mrcs_reader.h"
@@ -2756,10 +2757,12 @@ void Preprocessing::extractAssignedMicrographs(
 		const bool MDin_has_mic_tilt_axis = MD.containsLabel(EMDL_MICROGRAPH_TILT_AXIS_DIRECTION);
 		const bool MDin_has_mic_ice_thickness = MD.containsLabel(EMDL_MICROGRAPH_ICE_THICKNESS);
 
-		// Helical background radius (preserving exact stock integer division scale / extract_size for parity!)
+		// Helical background radius (fix upstream int-division scale/extract_size unless RELION_HELIX_STOCK_BUG_COMPAT=1)
 		RFLOAT bg_helical_radius = (helical_tube_outer_diameter * 0.5) / m.angpix;
 		if (do_rescale)
-			bg_helical_radius *= scale / extract_size;
+			bg_helical_radius *= relionHelixStockBugCompat()
+				? static_cast<RFLOAT>(scale / extract_size)
+				: (static_cast<RFLOAT>(scale) / static_cast<RFLOAT>(extract_size));
 		if (do_normalise && do_extract_helix && (2.0 * (bg_helical_radius + 1.0)) > out_size)
 			REPORT_ERROR("normalise ERROR: Diameter of helical tube is larger than image size!");
 
@@ -4515,7 +4518,9 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 
 		RFLOAT bg_helical_radius = (helical_tube_outer_diameter * 0.5) / angpix;
 		if (do_rescale)
-			bg_helical_radius *= scale / extract_size;
+			bg_helical_radius *= relionHelixStockBugCompat()
+				? static_cast<RFLOAT>(scale / extract_size)
+				: (static_cast<RFLOAT>(scale) / static_cast<RFLOAT>(extract_size));
 		const bool has_dust = do_normalise && (white_dust_stddev > 0.0 || black_dust_stddev > 0.0);
 		const int nt = std::min(nr_threads, npos_total);
 
@@ -4996,7 +5001,9 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 			{
 				RFLOAT bg_helical_radius = (helical_tube_outer_diameter * 0.5) / angpix;
 				if (do_rescale)
-					bg_helical_radius *= scale / extract_size;
+					bg_helical_radius *= relionHelixStockBugCompat()
+						? static_cast<RFLOAT>(scale / extract_size)
+						: (static_cast<RFLOAT>(scale) / static_cast<RFLOAT>(extract_size));
 				normalise(Ipart, bg_radius, white_dust_stddev, black_dust_stddev, do_ramp,
 				          do_extract_helix, bg_helical_radius, tilt_deg, psi_deg);
 			}
@@ -5892,7 +5899,9 @@ void Preprocessing::performPerImageOperations(
 	{
 		RFLOAT bg_helical_radius = (helical_tube_outer_diameter * 0.5) / angpix;
 		if (do_rescale)
-			bg_helical_radius *= scale / extract_size;
+			bg_helical_radius *= relionHelixStockBugCompat()
+				? static_cast<RFLOAT>(scale / extract_size)
+				: (static_cast<RFLOAT>(scale) / static_cast<RFLOAT>(extract_size));
 		normalise(Ipart, bg_radius, white_dust_stddev, black_dust_stddev, do_ramp,
 		          do_extract_helix, bg_helical_radius, tilt_deg, psi_deg);
 	}

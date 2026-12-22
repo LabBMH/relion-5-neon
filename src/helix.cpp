@@ -147,6 +147,10 @@ bool calcCCofHelicalSymmetry(
 	startZ = (startZ <= (STARTINGZ(v))) ? (STARTINGZ(v) + 1) : (startZ);
 	finishZ = (finishZ >= (FINISHINGZ(v))) ? (FINISHINGZ(v) - 1) : (finishZ);
 
+	rise_pix = fabs(rise_pix);
+	if (!std::isfinite(static_cast<double>(rise_pix)) || rise_pix < 1e-6)
+		REPORT_ERROR("helix.cpp::calcCCofHelicalSymmetry(): rise_pix must be finite and positive!");
+
 	// Calculate tabulated sine and cosine values
 	rec_len = 2 + (CEIL((RFLOAT(ZSIZE(v)) + 2.) / rise_pix));
 	sin_rec.clear();
@@ -159,8 +163,6 @@ bool calcCCofHelicalSymmetry(
 #else
 		SINCOS(DEG2RAD(((RFLOAT)(id)) * twist_deg), &sin_rec[id], &cos_rec[id]);
 #endif
-
-	rise_pix = fabs(rise_pix);
 
 	// Test a chunk of Z length = rise
 	//dev_chunk.clear();
@@ -207,9 +209,8 @@ bool calcCCofHelicalSymmetry(
 			x0 = FLOOR(xp); fx = xp - x0; x0 -= STARTINGX(v); x1 = x0 + 1;
 			y0 = FLOOR(yp); fy = yp - y0; y0 -= STARTINGY(v); y1 = y0 + 1;
 			z0 = FLOOR(zp); fz = zp - z0; z0 -= STARTINGZ(v); z1 = z0 + 1;
-			// DEBUG
-			if ( (x0 < 0) || (y0 < 0) || (z0 < 0) || (x1 >= XSIZE(v)) || (y1 >= YSIZE(v)) || (z1 >= ZSIZE(v)) )
-				std::cout << " idzidyidx= " << k << ", " << i << ", " << j << ", x0x1y0y1z0z1= " << x0 << ", " << x1 << ", " << y0 << ", " << y1 << ", " << z0 << ", " << z1 << std::endl;
+			if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
+				continue;
 
 			RFLOAT d000, d001, d010, d011, d100, d101, d110, d111;
 			d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
@@ -475,6 +476,8 @@ bool localSearchHelicalSymmetry(
 		}
 
 		// Update refined symmetry
+		if (best_id < 0 || best_id >= (int)helical_symmetry_list.size())
+			REPORT_ERROR("helix.cpp::localSearchHelicalSymmetry(): No valid helical symmetry candidate found (non-finite objective values).");
 		rise_refined_pix = helical_symmetry_list[best_id].rise_pix;
 		rise_refined_A = rise_refined_pix * pixel_size_A;
 		twist_refined_deg = helical_symmetry_list[best_id].twist_deg;
@@ -578,7 +581,7 @@ bool localSearchHelicalSymmetry(
 			rise_local_min_pix = rise_local_max_pix = rise_refined_pix;
 			search_rise = false;
 		}
-		if ( (search_twist) && ((twist_step_deg / fabs(twist_refined_deg)) < err_max) )
+		if ( (search_twist) && (twist_step_deg < err_max * XMIPP_MAX((RFLOAT)1., fabs(twist_refined_deg))) )
 		{
 			twist_local_min_deg = twist_local_max_deg = twist_refined_deg;
 			search_twist = false;
@@ -988,7 +991,7 @@ void imposeHelicalSymmetryInRealSpace(
 		RFLOAT r = sqrt(rr);
 		if ( (r > r_max) || (d < d_min) || (d > D_max) )
 		{
-			A3D_ELEM(v, k, i, j) = 0.;
+			A3D_ELEM(vout, k, i, j) = 0.;
 			continue;
 		}
 
@@ -1032,6 +1035,8 @@ void imposeHelicalSymmetryInRealSpace(
 			x0 = FLOOR(xp); fx = xp - x0; x0 -= STARTINGX(v); x1 = x0 + 1;
 			y0 = FLOOR(yp); fy = yp - y0; y0 -= STARTINGY(v); y1 = y0 + 1;
 			z0 = FLOOR(zp); fz = zp - z0; z0 -= STARTINGZ(v); z1 = z0 + 1;
+			if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
+				continue;
 
 			RFLOAT d000, d001, d010, d011, d100, d101, d110, d111;
 			d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
@@ -2094,15 +2099,30 @@ void combineParticlePriorsWithKaiLocalCTF(
 		MD_local_ctf.getValue(EMDL_CTF_Q0, _Q0); Q0.push_back(_Q0);
 		MD_local_ctf.getValue(EMDL_CTF_VOLTAGE, _volt); volt.push_back(_volt);
 		if (MD_local_ctf.containsLabel(EMDL_CTF_FOM))
-			MD_local_ctf.getValue(EMDL_CTF_FOM, _fom); fom.push_back(_fom);
+		{
+			MD_local_ctf.getValue(EMDL_CTF_FOM, _fom);
+			fom.push_back(_fom);
+		}
 		if (MD_local_ctf.containsLabel(EMDL_CTF_MAXRES))
-			MD_local_ctf.getValue(EMDL_CTF_MAXRES, _maxres); maxres.push_back(_maxres);
+		{
+			MD_local_ctf.getValue(EMDL_CTF_MAXRES, _maxres);
+			maxres.push_back(_maxres);
+		}
 		if (MD_local_ctf.containsLabel(EMDL_CTF_BFACTOR))
-			MD_local_ctf.getValue(EMDL_CTF_BFACTOR, _bfac); bfac.push_back(_bfac);
+		{
+			MD_local_ctf.getValue(EMDL_CTF_BFACTOR, _bfac);
+			bfac.push_back(_bfac);
+		}
 		if (MD_local_ctf.containsLabel(EMDL_CTF_SCALEFACTOR))
-			MD_local_ctf.getValue(EMDL_CTF_SCALEFACTOR, _sfac); sfac.push_back(_sfac);
+		{
+			MD_local_ctf.getValue(EMDL_CTF_SCALEFACTOR, _sfac);
+			sfac.push_back(_sfac);
+		}
 		if (MD_local_ctf.containsLabel(EMDL_CTF_PHASESHIFT))
-			MD_local_ctf.getValue(EMDL_CTF_PHASESHIFT, _phase); phase.push_back(_phase);
+		{
+			MD_local_ctf.getValue(EMDL_CTF_PHASESHIFT, _phase);
+			phase.push_back(_phase);
+		}
 	}
 
 	if (!MD_priors.containsLabel(EMDL_CTF_DEFOCUSU))
@@ -4049,6 +4069,7 @@ void HelicalSegmentPriorInfoEntry::clear()
 	subset = classID = 0;
 
 	rot_prior_deg = psi_prior_deg = tilt_prior_deg = 0.;  // KThurber
+	rot_prior_deg_ori = psi_prior_deg_ori = tilt_prior_deg_ori = 0.;
 	dx_prior_A = dy_prior_A = dz_prior_A = 0.;
 	psi_flip_ratio = 0.;
 	psi_prior_flip = false; // KThurber
@@ -4402,20 +4423,26 @@ void updatePriorsForOneHelicalTube(
 	//std::cout << " Delta prior straight= " << delta_prior_straight << " opposite= " << delta_prior_opposite << std::endl;
 
 	// Change the direction of the distances in the tube if the total angular difference is smaller for the opposite direction
-
-	if (delta_prior_opposite < delta_prior_straight)
+	if (do_avg)
 	{
-		reverse_direction = true;
+		if (delta_prior_opposite < delta_prior_straight)
+		{
+			reverse_direction = true;
+		}
+		else
+		{
+			reverse_direction = false;
+			for (int id = sid; id <= eid; id++)
+			{
+				list[id].rot_prior_deg = list[id].rot_prior_deg_ori;
+				list[id].psi_prior_deg = list[id].psi_prior_deg_ori;
+				list[id].tilt_prior_deg = list[id].tilt_prior_deg_ori;
+			}
+		}
 	}
 	else
 	{
 		reverse_direction = false;
-		for (int id = sid; id <= eid; id++)
-		{
-			list[id].rot_prior_deg = list[id].rot_prior_deg_ori;
-			list[id].psi_prior_deg = list[id].psi_prior_deg_ori;
-			list[id].tilt_prior_deg = list[id].tilt_prior_deg_ori;
-		}
 	}
 
 	// for debugging
@@ -4503,7 +4530,7 @@ void updatePriorsForHelicalReconstruction(
 
 		MD.getValue(EMDL_MICROGRAPH_NAME, str_mic);
 		MD.getValue(EMDL_PARTICLE_HELICAL_TUBE_ID, tube_id);
-		segment.helical_tube_name = str_mic + integerToString(tube_id);
+		segment.helical_tube_name = str_mic + "_TUBEID_" + integerToString(tube_id);
 		MD.getValue(EMDL_PARTICLE_HELICAL_TRACK_LENGTH_ANGSTROM, segment.track_pos_A);
 		if (MD.containsLabel(EMDL_ORIENT_ROT)) MD.getValue(EMDL_ORIENT_ROT, segment.rot_deg);  		// KThurber
 		else segment.rot_deg = 0.;

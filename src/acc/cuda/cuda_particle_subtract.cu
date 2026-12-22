@@ -40,6 +40,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <cufft.h>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -975,64 +976,63 @@ __global__ void k_reduceSliceStatsFP64(
 	d_stats[b].sum2_val = s2;
 }
 
+struct HostCpx64
+{
+	double x;
+	double y;
+};
+static_assert(sizeof(HostCpx64) == sizeof(cufftDoubleComplex), "HostCpx64 size mismatch");
+static_assert(alignof(HostCpx64) <= alignof(cufftDoubleComplex), "HostCpx64 align mismatch");
+
 bool uploadComplexHostToDevice(
 	cufftDoubleComplex *d_dst, const Complex *h_src, size_t n, cudaStream_t stream)
 {
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpyAsync(
+		d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+#else
+	if (cudaStreamSynchronize(stream) != cudaSuccess)
+		return false;
+	std::unique_ptr<HostCpx64[]> tmp(new HostCpx64[n]);
+	for (size_t i = 0; i < n; i++)
 	{
-		return cudaMemcpyAsync(
-			d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+		tmp[i].x = static_cast<double>(h_src[i].real);
+		tmp[i].y = static_cast<double>(h_src[i].imag);
 	}
-	else
-	{
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
-			return false;
-		std::vector<cufftDoubleComplex> tmp(n);
-		for (size_t i = 0; i < n; i++)
-		{
-			tmp[i].x = static_cast<double>(h_src[i].real);
-			tmp[i].y = static_cast<double>(h_src[i].imag);
-		}
-		return cudaMemcpy(
-			d_dst, tmp.data(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
+	return cudaMemcpy(
+		d_dst, tmp.get(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
 }
 
 bool uploadRealLutSync(const RFLOAT *h_src, size_t n, double **d_dst)
 {
 	if (cudaMalloc(d_dst, n * sizeof(double)) != cudaSuccess)
 		return false;
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
-	{
-		return cudaMemcpy(*d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
-	else
-	{
-		std::vector<double> tmp(n);
-		for (size_t i = 0; i < n; i++)
-			tmp[i] = static_cast<double>(h_src[i]);
-		return cudaMemcpy(*d_dst, tmp.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpy(*d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
+#else
+	std::unique_ptr<double[]> tmp(new double[n]);
+	for (size_t i = 0; i < n; i++)
+		tmp[i] = static_cast<double>(h_src[i]);
+	return cudaMemcpy(*d_dst, tmp.get(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
 }
 
 bool uploadComplexLutUnconjSync(const Complex *h_src, size_t n, cufftDoubleComplex **d_dst)
 {
 	if (cudaMalloc(d_dst, n * sizeof(cufftDoubleComplex)) != cudaSuccess)
 		return false;
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpy(*d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
+#else
+	std::unique_ptr<HostCpx64[]> tmp(new HostCpx64[n]);
+	for (size_t i = 0; i < n; i++)
 	{
-		return cudaMemcpy(*d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
+		tmp[i].x = static_cast<double>(h_src[i].real);
+		tmp[i].y = static_cast<double>(h_src[i].imag);
 	}
-	else
-	{
-		std::vector<cufftDoubleComplex> tmp(n);
-		for (size_t i = 0; i < n; i++)
-		{
-			tmp[i].x = static_cast<double>(h_src[i].real);
-			tmp[i].y = static_cast<double>(h_src[i].imag);
-		}
-		return cudaMemcpy(*d_dst, tmp.data(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
+	return cudaMemcpy(*d_dst, tmp.get(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
 }
 
 bool queryCufftWorkSize(int s, int sh, int batch, bool do_ssnr, size_t &max_ws_out)
@@ -2280,12 +2280,12 @@ static bool runOptMode2KernelSelfCheck(
 			ctx->cfg.do_ctf, ctx->cfg.ctf_phase_flipped, ctx->cfg.intact_ctf_first_peak,
 			ctx->cfg.do_scale_correction, 0);
 
-		std::vector<cufftDoubleComplex> h_opt(total_cpx);
-		std::vector<cufftDoubleComplex> h_ref(total_cpx);
+		std::unique_ptr<HostCpx64[]> h_opt(new HostCpx64[total_cpx]);
+		std::unique_ptr<HostCpx64[]> h_ref(new HostCpx64[total_cpx]);
 		bool copy_ok =
 			cudaStreamSynchronize(ctx->stream_compute) == cudaSuccess &&
-			cudaMemcpy(h_opt.data(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(h_ref.data(), d_fft_ref, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+			cudaMemcpy(h_opt.get(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+			cudaMemcpy(h_ref.get(), d_fft_ref, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
 		cudaFree(d_fft_ref);
 		if (!copy_ok)
 		{

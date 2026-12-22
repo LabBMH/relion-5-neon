@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <iostream>
+#include <memory>
 #include <vector>
 
 namespace
@@ -2285,77 +2286,77 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 	}
 }
 
-// Host copy helpers handling both FP64 and FP32 RFLOAT builds cleanly
+struct CtfHostCpx64
+{
+	double x;
+	double y;
+};
+static_assert(sizeof(CtfHostCpx64) == sizeof(cufftDoubleComplex), "CtfHostCpx64 size mismatch");
+static_assert(alignof(CtfHostCpx64) <= alignof(cufftDoubleComplex), "CtfHostCpx64 align mismatch");
+
+// Host copy helpers handling both FP64 and FP32 RFLOAT builds cleanly (CUDA 11.x safe)
 bool uploadRfloatToDouble(double *d_dst, const RFLOAT *h_src, size_t n, cudaStream_t stream)
 {
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
-	{
-		return cudaMemcpyAsync(d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess;
-	}
-	else
-	{
-		std::vector<double> tmp(n);
-		for (size_t i = 0; i < n; i++) tmp[i] = static_cast<double>(h_src[i]);
-		return cudaMemcpy(d_dst, tmp.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpyAsync(d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+#else
+	if (cudaStreamSynchronize(stream) != cudaSuccess)
+		return false;
+	std::unique_ptr<double[]> tmp(new double[n]);
+	for (size_t i = 0; i < n; i++) tmp[i] = static_cast<double>(h_src[i]);
+	return cudaMemcpy(d_dst, tmp.get(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
 }
 
 bool uploadComplexToDouble(cufftDoubleComplex *d_dst, const Complex *h_src, size_t n, cudaStream_t stream)
 {
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpyAsync(d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+#else
+	if (cudaStreamSynchronize(stream) != cudaSuccess)
+		return false;
+	std::unique_ptr<CtfHostCpx64[]> tmp(new CtfHostCpx64[n]);
+	for (size_t i = 0; i < n; i++)
 	{
-		return cudaMemcpyAsync(d_dst, h_src, n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+		tmp[i].x = static_cast<double>(h_src[i].real);
+		tmp[i].y = static_cast<double>(h_src[i].imag);
 	}
-	else
-	{
-		std::vector<cufftDoubleComplex> tmp(n);
-		for (size_t i = 0; i < n; i++)
-		{
-			tmp[i].x = static_cast<double>(h_src[i].real);
-			tmp[i].y = static_cast<double>(h_src[i].imag);
-		}
-		return cudaMemcpy(d_dst, tmp.data(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
-	}
+	return cudaMemcpy(d_dst, tmp.get(), n * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
 }
 
 bool downloadDoubleToRfloat(RFLOAT *h_dst, const double *d_src, size_t n, cudaStream_t stream)
 {
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
-	{
-		return cudaMemcpyAsync(h_dst, d_src, n * sizeof(double), cudaMemcpyDeviceToHost, stream) == cudaSuccess
-		    && cudaStreamSynchronize(stream) == cudaSuccess;
-	}
-	else
-	{
-		std::vector<double> tmp(n);
-		if (cudaMemcpyAsync(tmp.data(), d_src, n * sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess
-		 || cudaStreamSynchronize(stream) != cudaSuccess)
-			return false;
-		for (size_t i = 0; i < n; i++) h_dst[i] = static_cast<RFLOAT>(tmp[i]);
-		return true;
-	}
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpyAsync(h_dst, d_src, n * sizeof(double), cudaMemcpyDeviceToHost, stream) == cudaSuccess
+	    && cudaStreamSynchronize(stream) == cudaSuccess;
+#else
+	std::unique_ptr<double[]> tmp(new double[n]);
+	if (cudaMemcpyAsync(tmp.get(), d_src, n * sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+	 || cudaStreamSynchronize(stream) != cudaSuccess)
+		return false;
+	for (size_t i = 0; i < n; i++) h_dst[i] = static_cast<RFLOAT>(tmp[i]);
+	return true;
+#endif
 }
 
 bool downloadDoubleToComplex(Complex *h_dst, const cufftDoubleComplex *d_src, size_t n, cudaStream_t stream)
 {
-	if constexpr (sizeof(RFLOAT) == sizeof(double))
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpyAsync(h_dst, d_src, n * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, stream) == cudaSuccess
+	    && cudaStreamSynchronize(stream) == cudaSuccess;
+#else
+	std::unique_ptr<CtfHostCpx64[]> tmp(new CtfHostCpx64[n]);
+	if (cudaMemcpyAsync(tmp.get(), d_src, n * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+	 || cudaStreamSynchronize(stream) != cudaSuccess)
+		return false;
+	for (size_t i = 0; i < n; i++)
 	{
-		return cudaMemcpyAsync(h_dst, d_src, n * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, stream) == cudaSuccess
-		    && cudaStreamSynchronize(stream) == cudaSuccess;
+		h_dst[i].real = static_cast<RFLOAT>(tmp[i].x);
+		h_dst[i].imag = static_cast<RFLOAT>(tmp[i].y);
 	}
-	else
-	{
-		std::vector<cufftDoubleComplex> tmp(n);
-		if (cudaMemcpyAsync(tmp.data(), d_src, n * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, stream) != cudaSuccess
-		 || cudaStreamSynchronize(stream) != cudaSuccess)
-			return false;
-		for (size_t i = 0; i < n; i++)
-		{
-			h_dst[i].real = static_cast<RFLOAT>(tmp[i].x);
-			h_dst[i].imag = static_cast<RFLOAT>(tmp[i].y);
-		}
-		return true;
-	}
+	return true;
+#endif
 }
 
 } // anonymous namespace

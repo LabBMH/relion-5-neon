@@ -3657,11 +3657,12 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (do_gpu_skip_align)
     {
         // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
+        const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
         const bool gpu_skip_align_eligible =
             do_skip_align && !do_skip_rotate &&
             (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
             !mydata.is_tomo && mymodel.nr_bodies == 1 &&
-            !do_helical_refine && !gradient_refine && !do_som &&
+            !is_helical_seg && !gradient_refine && !do_som &&
             do_map && !do_skip_maximization &&
             mymodel.interpolator == TRILINEAR &&
             !do_always_cc && strict_highres_exp <= 0.;
@@ -13510,12 +13511,13 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
         {
 
             // Make PdfOffset calculation much faster...
-            RFLOAT myprior_x, myprior_y, myprior_z;
+            const bool helix_bug_compat = relionHelixStockBugCompat();
+            RFLOAT myprior_x = 0., myprior_y = 0., myprior_z = 0.;
             if (mymodel.nr_bodies > 1)
             {
                 myprior_x = myprior_y = myprior_z = 0.;
             }
-            else if (mymodel.ref_dim == 2)
+            else if (mymodel.ref_dim == 2 && (helix_bug_compat || !do_helical_refine))
             {
                 myprior_x = XX(mymodel.prior_offset_class[exp_iclass]);
                 myprior_y = YY(mymodel.prior_offset_class[exp_iclass]);
@@ -13526,6 +13528,23 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 myprior_y = YY(exp_prior);
                 if (mymodel.data_dim == 3 || mydata.is_tomo)
                     myprior_z = ZZ(exp_prior);
+            }
+            // Transform Cartesian prior once into helical frame unless compat reproduces Stock in-place mutation
+            if (!helix_bug_compat && do_helical_refine && !ignore_helical_symmetry)
+            {
+                RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    mypriors_len2 += myprior_z * myprior_z;
+                if (mypriors_len2 > 0.00001)
+                {
+                    RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                    RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                    RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                    transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z,
+                                                       rot_deg, tilt_deg, psi_deg,
+                                                       (mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2,
+                                                       CART_TO_HELICAL_COORDS);
+                }
             }
 
             for (long int idir = exp_idir_min, iorient = 0; idir <= exp_idir_max; idir++)
@@ -13560,18 +13579,18 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                     long int ihidden = iorientclass * exp_nr_trans;
                     for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++, ihidden++)
                     {
-                        // May18,2015 - Shaoda & Sjors - Helical refinement (translational searches)
-                        // Calculate the vector length of myprior
-                        RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
-                        if (mymodel.data_dim == 3 || mydata.is_tomo)
-                            mypriors_len2 += myprior_z * myprior_z;
-                        // If it is doing helical refinement AND Cartesian vector myprior has a length > 0, transform the vector to its helical coordinates
-                        if ( (do_helical_refine) && (!ignore_helical_symmetry) && (mypriors_len2 > 0.00001) )
+                        if (helix_bug_compat && (do_helical_refine) && (!ignore_helical_symmetry))
                         {
-                            RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
-                            RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
-                            RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
-                            transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg, mymodel.data_dim, CART_TO_HELICAL_COORDS);
+                            RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                            if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                mypriors_len2 += myprior_z * myprior_z;
+                            if (mypriors_len2 > 0.00001)
+                            {
+                                RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                                RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                                RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                                transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg, mymodel.data_dim, CART_TO_HELICAL_COORDS);
+                            }
                         }
                         // (For helical refinement) Now offset, old_offset, sampling.translations and myprior are all in helical coordinates
 
@@ -14500,10 +14519,13 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
 
                             // This is an attempt to speed up illogically slow updates of wsum_sigma2_offset....
                             // It seems to make a big difference!
-                            RFLOAT myprior_x, myprior_y, myprior_z, old_offset_z;
+                            const bool helix_bug_compat = relionHelixStockBugCompat();
+                            RFLOAT myprior_x = 0., myprior_y = 0., myprior_z = 0., old_offset_z = 0.;
                             RFLOAT old_offset_x = XX(exp_old_offset);
                             RFLOAT old_offset_y = YY(exp_old_offset);
-                            if (mymodel.ref_dim == 2 && mymodel.nr_bodies == 1)
+                            if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                old_offset_z = ZZ(exp_old_offset);
+                            if (mymodel.ref_dim == 2 && mymodel.nr_bodies == 1 && (helix_bug_compat || !do_helical_refine))
                             {
                                 myprior_x = XX(mymodel.prior_offset_class[exp_iclass]);
                                 myprior_y = YY(mymodel.prior_offset_class[exp_iclass]);
@@ -14513,9 +14535,22 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                 myprior_x = XX(exp_prior);
                                 myprior_y = YY(exp_prior);
                                 if (mymodel.data_dim == 3 || mydata.is_tomo)
-                                {
                                     myprior_z = ZZ(exp_prior);
-                                    old_offset_z = ZZ(exp_old_offset);
+                            }
+                            if (!helix_bug_compat && do_helical_refine && !ignore_helical_symmetry)
+                            {
+                                RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                                if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                    mypriors_len2 += myprior_z * myprior_z;
+                                if (mypriors_len2 > 0.00001)
+                                {
+                                    RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                                    RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                                    RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                                    transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z,
+                                                                       rot_deg, tilt_deg, psi_deg,
+                                                                       (mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2,
+                                                                       CART_TO_HELICAL_COORDS);
                                 }
                             }
 
@@ -14739,17 +14774,19 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                                 thr_wsum_prior_offsety_class[exp_iclass] += weight * my_pixel_size * (old_offset_y + oversampled_translations_y[iover_trans]);
                                             }
                                             // May18,2015 - Shaoda & Sjors, Helical refinement (translational searches)
-                                            // Calculate the vector length of myprior
-                                            RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
-                                            if (mymodel.data_dim == 3 || mydata.is_tomo)
-                                                mypriors_len2 += myprior_z * myprior_z;
-                                            // If it is doing helical refinement AND Cartesian vector myprior has a length > 0, transform the vector to its helical coordinates
-                                            if ( (do_helical_refine) && (!ignore_helical_symmetry) && (mypriors_len2 > 0.00001) )
+                                            // When !helix_bug_compat, myprior was already transformed once into helical coordinates above.
+                                            if (helix_bug_compat && (do_helical_refine) && (!ignore_helical_symmetry))
                                             {
-                                                RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
-                                                RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
-                                                RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
-                                                transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg, mymodel.data_dim, CART_TO_HELICAL_COORDS);
+                                                RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+                                                if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                                    mypriors_len2 += myprior_z * myprior_z;
+                                                if (mypriors_len2 > 0.00001)
+                                                {
+                                                    RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                                                    RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                                                    RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                                                    transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg, mymodel.data_dim, CART_TO_HELICAL_COORDS);
+                                                }
                                             }
 
                                             if ( (!do_helical_refine) || (ignore_helical_symmetry) )
