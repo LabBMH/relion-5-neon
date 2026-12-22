@@ -226,6 +226,10 @@ class TestWarpCore(unittest.TestCase):
             write_job_exit_marker(td, False)
             self.assertTrue((Path(td) / "RELION_JOB_EXIT_FAILURE").is_file())
             self.assertFalse((Path(td) / "RELION_JOB_EXIT_SUCCESS").is_file())
+            write_job_exit_marker(td, False, aborted=True)
+            self.assertTrue((Path(td) / "RELION_JOB_EXIT_ABORTED").is_file())
+            self.assertFalse((Path(td) / "RELION_JOB_EXIT_FAILURE").is_file())
+            self.assertFalse((Path(td) / "RELION_JOB_EXIT_SUCCESS").is_file())
 
             # Test MRCS integrity check catches truncation
             mrcs = Path(td) / "test.mrcs"
@@ -238,6 +242,72 @@ class TestWarpCore(unittest.TestCase):
             self.assertTrue(ok, reason)
             ok_bad, _ = verify_mrcs_integrity(mrcs, expected_particles=4, expected_box=64)
             self.assertFalse(ok_bad)
+
+    def test_abort_checked_subprocess_kills_process_group_and_progress_aborts(self) -> None:
+        import os
+        import sys
+        import threading
+        import time
+        from warp.perf_io import JobAbortedError, ProgressReporter, run_subprocess_checked, set_abort_check_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            pid_file = tdir / "grandchild.pid"
+            # Spawn a child shell that spawns a background grandchild sleep and records its PID
+            child_cmd = [
+                "bash",
+                "-c",
+                f"sleep 30 & echo $! > {pid_file}; wait",
+            ]
+
+            def _trigger_abort() -> None:
+                deadline = time.monotonic() + 3.0
+                while not pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                (tdir / "RELION_JOB_ABORT_NOW").write_text("abort\n")
+
+            th = threading.Thread(target=_trigger_abort, daemon=True)
+            th.start()
+            set_abort_check_dir(tdir)
+            try:
+                with self.assertRaises(JobAbortedError):
+                    run_subprocess_checked(child_cmd, poll_interval_s=0.1)
+                # Confirm grandchild process was terminated cleanly with the process group!
+                if pid_file.is_file():
+                    gpid = int(pid_file.read_text().strip())
+                    time.sleep(0.2)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(gpid, 0)
+                # ProgressReporter also raises JobAbortedError immediately
+                prog = ProgressReporter("test", 10)
+                with self.assertRaises(JobAbortedError):
+                    prog.update(1)
+            finally:
+                set_abort_check_dir(None)
+                th.join(timeout=2.0)
+
+    def test_autopick_manual_continue_symlinks(self) -> None:
+        from warp.boxnet_mask import _write_autopick_outputs
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "AutoPick" / "job004"
+            mic_rows = [{"_rlnMicrographName": "MotionCorr/job002/Movies/mic01.mrc"}]
+            coords = {"mic01": [(100.0, 200.0, 0.95)]}
+            ap_star, counts = _write_autopick_outputs(
+                out_dir,
+                mic_rows,
+                coords,
+                coords_subdir="coords",
+                autopick_star_name="autopick.star",
+                project_root=Path(td),
+                create_manual_links=True,
+            )
+            self.assertEqual(counts, [1])
+            self.assertTrue(ap_star.is_file())
+            self.assertTrue((out_dir / "coords" / "mic01_autopick.star").is_file())
+            manual_path = out_dir / "Movies" / "mic01_autopick.star"
+            self.assertTrue(manual_path.is_symlink())
+            self.assertEqual(manual_path.resolve(), (out_dir / "coords" / "mic01_autopick.star").resolve())
 
     def test_probe_command_json_cpu_safe(self) -> None:
         caps = probe_warp_environment(explicit_bin="/nonexistent/WarpTools")

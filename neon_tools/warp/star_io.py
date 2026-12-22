@@ -386,27 +386,31 @@ def write_output_nodes_star(out_dir: str | Path, nodes: Sequence[tuple[str, str]
     return write_star_blocks(Path(out_dir) / "RELION_OUTPUT_NODES.star", [blk])
 
 
-def write_job_exit_marker(pipeline_control_dir: str | Path | None, success: bool) -> None:
-    """Write RELION_JOB_EXIT_SUCCESS or RELION_JOB_EXIT_FAILURE into --pipeline_control dir."""
+def write_job_exit_marker(
+    pipeline_control_dir: str | Path | None,
+    success: bool,
+    *,
+    aborted: bool = False,
+) -> None:
+    """Write RELION_JOB_EXIT_{SUCCESS,FAILURE,ABORTED} into --pipeline_control dir."""
     if not pipeline_control_dir:
         return
     d = Path(pipeline_control_dir)
     d.mkdir(parents=True, exist_ok=True)
     ok_file = d / "RELION_JOB_EXIT_SUCCESS"
     fail_file = d / "RELION_JOB_EXIT_FAILURE"
-    if success:
-        if fail_file.exists():
+    abort_file = d / "RELION_JOB_EXIT_ABORTED"
+    for f in (ok_file, fail_file, abort_file):
+        if f.exists():
             try:
-                fail_file.unlink()
+                f.unlink()
             except OSError:
                 pass
+    if aborted:
+        abort_file.touch()
+    elif success:
         ok_file.touch()
     else:
-        if ok_file.exists():
-            try:
-                ok_file.unlink()
-            except OSError:
-                pass
         fail_file.touch()
 
 

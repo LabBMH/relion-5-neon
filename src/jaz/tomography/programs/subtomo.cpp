@@ -2830,6 +2830,12 @@ void SubtomoProgram::processTomograms(
 
 							while (idx < n_active)
 							{
+								if (shared_abort_flag.load(std::memory_order_relaxed) ||
+								    (run_from_GUI && pipeline_control_check_abort_job()))
+								{
+									shared_abort_flag.store(true, std::memory_order_relaxed);
+									break;
+								}
 								const int slot = batch_id & 1;
 								gpu_writer->waitSlot(slot);
 
@@ -3746,6 +3752,28 @@ void SubtomoProgram::processTomograms(
 						Log::endProgress();
 						Log::endSection();
 					}
+				}
+			}
+
+			if (shared_abort_flag.load(std::memory_order_relaxed))
+			{
+				prefetcher.cancelAndJoinNoThrow();
+#ifdef _CUDA_ENABLED
+				if (gpu_writer) gpu_writer->waitAllNoThrow();
+				gpu_runner.release();
+#endif
+				if (ram_worker_mult > 1)
+				{
+					return;
+				}
+				if (run_from_MPI)
+				{
+					MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
+					exit(RELION_EXIT_ABORTED);
+				}
+				else
+				{
+					exit(RELION_EXIT_ABORTED);
 				}
 			}
 

@@ -16,7 +16,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
-from .perf_io import TelemetryTracker, local_task_dir
+from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, local_task_dir, run_subprocess_checked
 from .reporting import write_motion_ctf_pdf
 from .star_io import (
     StarBlock,
@@ -135,7 +135,9 @@ def _prepare_warp_movie_links(
     raw_links_dir.mkdir(parents=True, exist_ok=True)
     exts: set[str] = set()
     stem_to_orig: dict[str, Path] = {}
-    for row in movie_rows:
+    prog = ProgressReporter("motion-ctf/link", len(movie_rows))
+    for idx_m, row in enumerate(movie_rows, start=1):
+        prog.update(idx_m)
         mrel = row.get("_rlnMicrographMovieName", "")
         if not mrel:
             continue
@@ -230,7 +232,9 @@ def emit_relion_motion_and_ctf_stars(
     ctf_res: list[float] = []
     mask_pcts: list[float] = []
 
-    for row in movie_rows:
+    prog = ProgressReporter("motion-ctf/star", len(movie_rows))
+    for idx_m, row in enumerate(movie_rows, start=1):
+        prog.update(idx_m)
         mrel = row.get("_rlnMicrographMovieName", "")
         stem = movie_stem(mrel)
         og = row.get("_rlnOpticsGroup", "1")
@@ -491,7 +495,8 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
     perdevice = choose_safe_perdevice(caps.gpus, len(mov_blk.rows), "motion_ctf", args.perdevice)
 
     with TelemetryTracker("motion_ctf", task_dir_local=caps.has_task_dir) as tel:
-        p_cs = subprocess.run(cs_cmd, env=_sanitized_env(), check=False)
+        print(f"[relion_warp motion-ctf] [Stage 1/3] Writing Warp settings for {len(mov_blk.rows)} movie(s)...", flush=True)
+        p_cs = run_subprocess_checked(cs_cmd, env=_sanitized_env())
         if p_cs.returncode != 0:
             raise RuntimeError(f"WarpTools create_settings failed (rc={p_cs.returncode})")
 
@@ -543,15 +548,22 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
             if caps.has_task_dir:
                 mc_cmd.extend(["--task_dir", str(qdir)])
 
-            p_mc = subprocess.run(mc_cmd, env=_sanitized_env(), check=False)
+            print(
+                f"[relion_warp motion-ctf] [Stage 2/3] Running WarpTools fs_motion_and_ctf "
+                f"({len(mov_blk.rows)} movie(s), perdevice={perdevice})...",
+                flush=True,
+            )
+            p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
             if p_mc.returncode != 0 and perdevice > 1:
                 # Safe OOM fallback to --perdevice 1
+                print("[relion_warp motion-ctf] Retrying fs_motion_and_ctf with --perdevice 1...", flush=True)
                 idx_pd = mc_cmd.index("--perdevice") + 1
                 mc_cmd[idx_pd] = "1"
-                p_mc = subprocess.run(mc_cmd, env=_sanitized_env(), check=False)
+                p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
             if p_mc.returncode != 0:
                 raise RuntimeError(f"WarpTools fs_motion_and_ctf failed (rc={p_mc.returncode})")
 
+        print(f"[relion_warp motion-ctf] [Stage 3/3] Translating Warp XMLs to RELION-5 STARs & Polishing metadata...", flush=True)
         corr_star, ctf_star, pdf_path, _ = emit_relion_motion_and_ctf_stars(
             movie_rows=mov_blk.rows,
             in_optics=opt_blk,
@@ -621,13 +633,13 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
                     write_ctf_star=True,
                 )
 
-    write_output_nodes_star(
-        out_dir,
-        [
-            (relion_project_relpath(corr_star), "MicrographGroupMetadata.star.relion.motioncorr"),
-            (relion_project_relpath(pdf_path), "LogFile.pdf.relion.motioncorr"),
-        ],
-    )
+    mc_nodes = [
+        (relion_project_relpath(corr_star), "MicrographGroupMetadata.star.relion.motioncorr"),
+        (relion_project_relpath(pdf_path), "LogFile.pdf.relion.motioncorr"),
+    ]
+    if ctf_star and ctf_star.is_file():
+        mc_nodes.insert(1, (relion_project_relpath(ctf_star), "MicrographGroupMetadata.star.relion.ctf"))
+    write_output_nodes_star(out_dir, mc_nodes)
     if args.telemetry_json:
         Path(args.telemetry_json).write_text(json.dumps(tel.to_dict(), indent=2), encoding="utf-8")
     print(f"[relion_warp motion-ctf] Done: {corr_star} + {ctf_star} ({tel.wall_seconds:.1f}s)")
@@ -798,7 +810,8 @@ def run_ctf(args: argparse.Namespace) -> int:
             ]
             if args.c_fit_phase:
                 cmd.append("--do_phaseshift")
-            p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+            print(f"[relion_warp ctf] Running relion_run_ctffind on contaminant-masked micrographs...", flush=True)
+            p = run_subprocess_checked(cmd, env=_sanitized_env())
             if p.returncode != 0:
                 shutil.rmtree(mask_stage_dir / "masked_mics", ignore_errors=True)
                 raise RuntimeError(f"relion_run_ctffind on masked micrographs failed (rc={p.returncode})")
@@ -880,7 +893,11 @@ def run_ctf(args: argparse.Namespace) -> int:
                     cmd.extend(str(g) for g in gpu_ids)
                 if caps.has_task_dir:
                     cmd.extend(["--task_dir", str(qdir)])
-                p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+                print(
+                    f"[relion_warp ctf] Running WarpTools fs_ctf on {len(mic_blk.rows)} contaminant-masked micrograph(s)...",
+                    flush=True,
+                )
+                p = run_subprocess_checked(cmd, env=_sanitized_env())
                 if p.returncode != 0:
                     raise RuntimeError(f"WarpTools fs_ctf (masked) failed (rc={p.returncode})")
         finally:
@@ -1022,7 +1039,8 @@ def run_ctf(args: argparse.Namespace) -> int:
             cmd.extend(str(g) for g in gpu_ids)
         if caps.has_task_dir:
             cmd.extend(["--task_dir", str(qdir)])
-        p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+        print(f"[relion_warp ctf] Running WarpTools fs_ctf on {len(mic_blk.rows)} micrograph(s)...", flush=True)
+        p = run_subprocess_checked(cmd, env=_sanitized_env())
         if p.returncode != 0:
             raise RuntimeError(f"WarpTools fs_ctf failed (rc={p.returncode})")
 

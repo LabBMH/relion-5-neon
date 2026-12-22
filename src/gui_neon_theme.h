@@ -536,10 +536,38 @@ struct LogFileCacheEntry
 	}
 };
 
-// Strips carriage returns within a single line (emulates awk -F"\r" '{print $NF}'),
-// preserving the last non-empty segment on lines with progress-bar overwrites.
-inline std::string stripCarriageReturnsLine(const std::string &line)
+// Strips ANSI CSI escape sequences (e.g. \x1b[32m, \x1b[2K) so progress/colored logs
+// render cleanly in FLTK Fl_Text_Display.
+inline std::string stripAnsiEscapes(const std::string &s)
 {
+	if (s.find('\x1b') == std::string::npos)
+		return s;
+	std::string out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size(); )
+	{
+		if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[')
+		{
+			size_t j = i + 2;
+			while (j < s.size() && ((s[j] >= '0' && s[j] <= '?') || (s[j] >= ' ' && s[j] <= '/')))
+				j++;
+			if (j < s.size() && s[j] >= '@' && s[j] <= '~')
+				j++;
+			i = j;
+		}
+		else
+		{
+			out.push_back(s[i++]);
+		}
+	}
+	return out;
+}
+
+// Strips ANSI CSI escapes and carriage returns within a single line (emulates awk -F"\r" '{print $NF}'),
+// preserving the last non-empty segment on lines with progress-bar overwrites.
+inline std::string stripCarriageReturnsLine(const std::string &raw_line)
+{
+	const std::string line = stripAnsiEscapes(raw_line);
 	size_t cr = line.find('\r');
 	if (cr == std::string::npos)
 		return line;

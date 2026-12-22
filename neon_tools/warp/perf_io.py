@@ -10,15 +10,128 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import numpy as np
+
+
+class JobAbortedError(RuntimeError):
+    """Raised when RELION_JOB_ABORT_NOW is detected in the active pipeline control directory."""
+
+
+_ACTIVE_ABORT_DIR: Path | None = None
+
+
+def set_abort_check_dir(path: str | Path | None) -> None:
+    """Register the active RELION job directory watched for RELION_JOB_ABORT_NOW."""
+    global _ACTIVE_ABORT_DIR
+    _ACTIVE_ABORT_DIR = Path(path) if path else None
+
+
+def get_abort_check_dir() -> Path | None:
+    """Return the active RELION abort-check directory (explicit or RELION_ABORT_CHECK_DIR)."""
+    if _ACTIVE_ABORT_DIR is not None:
+        return _ACTIVE_ABORT_DIR
+    env_dir = os.environ.get("RELION_ABORT_CHECK_DIR", "").strip()
+    return Path(env_dir) if env_dir else None
+
+
+def is_job_aborted(abort_dir: str | Path | None = None) -> bool:
+    """Return True if RELION_JOB_ABORT_NOW exists in the active job directory."""
+    d = Path(abort_dir) if abort_dir else get_abort_check_dir()
+    return bool(d and (d / "RELION_JOB_ABORT_NOW").exists())
+
+
+def check_job_aborted(abort_dir: str | Path | None = None) -> None:
+    """Raise JobAbortedError immediately if RELION_JOB_ABORT_NOW is present."""
+    if is_job_aborted(abort_dir):
+        raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
+
+
+def run_subprocess_checked(
+    cmd: Sequence[str | Path],
+    *,
+    env: dict[str, str] | None = None,
+    abort_dir: str | Path | None = None,
+    poll_interval_s: float = 0.5,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a child command in its own process group, polling RELION_JOB_ABORT_NOW for clean termination.
+
+    Using start_new_session=True ensures that killing the child process group terminates
+    grandchild GPU workers (e.g. WarpWorker2 spawned by WarpTools) with zero orphaned VRAM.
+    """
+    check_job_aborted(abort_dir)
+    argv = [str(c) for c in cmd]
+    proc = subprocess.Popen(argv, env=env, start_new_session=True)
+    poll_s = max(0.05, float(poll_interval_s))
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return subprocess.CompletedProcess(argv, rc)
+            if is_job_aborted(abort_dir):
+                print(
+                    "[relion_warp] Abort requested (RELION_JOB_ABORT_NOW); terminating child process group...",
+                    flush=True,
+                )
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 5.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.15)
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
+            time.sleep(poll_s)
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        raise
+
+
+class ProgressReporter:
+    """Throttled, flushed, abort-aware live progress emitter for GUI run.out visibility."""
+
+    def __init__(self, stage: str, total: int, *, interval_s: float = 1.5, min_pct_step: float = 5.0) -> None:
+        self.stage = stage
+        self.total = max(0, int(total))
+        self.interval_s = max(0.2, float(interval_s))
+        self.min_pct_step = max(1.0, float(min_pct_step))
+        self._last_t = 0.0
+        self._last_pct = -100.0
+        self._done = 0
+
+    def update(self, done: int, detail: str = "") -> None:
+        check_job_aborted()
+        self._done = int(done)
+        if self.total <= 0:
+            return
+        pct = min(100.0, 100.0 * self._done / self.total)
+        now = time.monotonic()
+        is_edge = (self._done <= 1) or (self._done >= self.total)
+        if is_edge or (now - self._last_t >= self.interval_s) or (pct - self._last_pct >= self.min_pct_step):
+            self._last_t = now
+            self._last_pct = pct
+            extra = f" ({detail})" if detail else ""
+            print(f"[relion_warp {self.stage}] {self._done}/{self.total} ({pct:.0f}%){extra}", flush=True)
 
 
 @dataclass

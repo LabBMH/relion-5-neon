@@ -2900,6 +2900,7 @@ void ParticleSubtractor::run()
 			// Single persistent OpenMP parallel region: ONE FourierTransformer per thread
 			// across ALL subtomograms (eliminates repeated global-locked 3D FFTW plan creation).
 			std::atomic<long int> done_cnt{0};
+			long int last_bar_reported = 0;
 			std::atomic<bool> abort_flag{false};
 			std::exception_ptr eptr = nullptr;
 
@@ -2939,8 +2940,19 @@ void ParticleSubtractor::run()
 						}
 
 						const long int cur_done = done_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
-						if (verb > 0 && tid == 0 && (cur_done % barstep == 0 || cur_done == nr_parts))
-							progress_bar(cur_done);
+						if (verb > 0)
+						{
+							const long int disp = (nr_parts > 1) ? XMIPP_MIN(cur_done, nr_parts - 1) : cur_done;
+							#pragma omp critical(ParticleSubtractor_3d_bar)
+							{
+								if (disp > last_bar_reported &&
+								    (disp - last_bar_reported >= barstep || last_bar_reported == 0))
+								{
+									last_bar_reported = disp;
+									progress_bar(disp);
+								}
+							}
+						}
 					}
 					catch (...)
 					{

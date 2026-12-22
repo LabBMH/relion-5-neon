@@ -3,9 +3,14 @@
 
 #include <catch2/catch.hpp>
 #include <src/pipeline_jobs.h>
+#include <src/pipeline_control.h>
+#include <src/time.h>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <vector>
 #include <unistd.h>
 
 namespace {
@@ -277,7 +282,7 @@ TEST_CASE("Warp AutoPick dual BoxNet, Topaz+MaskFilter chaining, Extract movie/m
 		CHECK(cmds[0].find("mask-filter") != std::string::npos);
 		CHECK(cmds[0].find("--masks_star AutoPick/job004/warp_masks.star") != std::string::npos);
 
-		int warp_types[] = {PROC_MOTIONCORR, PROC_CTFFIND, PROC_AUTOPICK, PROC_EXTRACT, PROC_CLASSSELECT};
+		int warp_types[] = {PROC_MOTIONCORR, PROC_CTFFIND, PROC_AUTOPICK, PROC_EXTRACT, PROC_CLASSSELECT, PROC_POST};
 		for (int pt : warp_types)
 		{
 			RelionJob defJob;
@@ -289,4 +294,119 @@ TEST_CASE("Warp AutoPick dual BoxNet, Topaz+MaskFilter chaining, Extract movie/m
 			std::remove(fn.c_str());
 		}
 	}
+}
+
+TEST_CASE("PostProcess Neon auto-masking command generation, chaining, and Stock job.star compat", "[neon][postprocess]")
+{
+	// 1. Auto-mask enabled without manual mask
+	{
+		RelionJob job;
+		job.setTomo(false);
+		job.initialise(PROC_POST);
+		job.joboptions["fn_in"].setString("Refine3D/job010/run_half1_class001_unfil.mrc");
+		job.joboptions["fn_mask"].setString("");
+		job.joboptions["do_neon_auto_mask"].setString("Yes");
+		job.joboptions["neon_automask_lowpass"].setString("15");
+		job.joboptions["neon_automask_extend"].setString("6");
+		job.joboptions["neon_automask_edge"].setString("12");
+		std::string outname = "PostProcess/job011/";
+		std::vector<std::string> cmds;
+		std::string final_cmd, err;
+		REQUIRE(job.getCommands(outname, cmds, final_cmd, false, 11, err));
+		REQUIRE(cmds.size() == 1);
+		CHECK(cmds[0].find("--auto_mask") != std::string::npos);
+		CHECK(cmds[0].find("--automask_lowpass 15") != std::string::npos);
+		CHECK(cmds[0].find("--automask_extend 6") != std::string::npos);
+		CHECK(cmds[0].find("--automask_edge 12") != std::string::npos);
+		CHECK(cmds[0].find("--mask ") == std::string::npos);
+		bool has_mask_node = false;
+		for (size_t i = 0; i < job.outputNodes.size(); i++)
+		{
+			if (job.outputNodes[i].name == "PostProcess/job011/postprocess_automask.mrc" &&
+			    job.outputNodes[i].type == LABEL_MASK3D_MASK)
+				has_mask_node = true;
+		}
+		CHECK(has_mask_node);
+	}
+
+	// 2. Reject specifying both manual fn_mask and do_neon_auto_mask
+	{
+		RelionJob job;
+		job.setTomo(false);
+		job.initialise(PROC_POST);
+		job.joboptions["fn_in"].setString("Refine3D/job010/run_half1_class001_unfil.mrc");
+		job.joboptions["fn_mask"].setString("MaskCreate/job009/mask.mrc");
+		job.joboptions["do_neon_auto_mask"].setString("Yes");
+		std::string outname = "PostProcess/job012/";
+		std::vector<std::string> cmds;
+		std::string final_cmd, err;
+		CHECK_FALSE(job.getCommands(outname, cmds, final_cmd, false, 12, err));
+		CHECK(err.find("not both") != std::string::npos);
+	}
+
+	// 3. Auto-mask chained with 3DFSC diag_orient runs relion_postprocess FIRST and passes postprocess_automask.mrc
+	{
+		RelionJob job;
+		job.setTomo(false);
+		job.initialise(PROC_POST);
+		job.joboptions["fn_in"].setString("Refine3D/job010/run_half1_class001_unfil.mrc");
+		job.joboptions["fn_mask"].setString("");
+		job.joboptions["do_neon_auto_mask"].setString("Yes");
+		job.joboptions["do_neon_diag_orient"].setString("Yes");
+		std::string outname = "PostProcess/job013/";
+		std::vector<std::string> cmds;
+		std::string final_cmd, err;
+		REQUIRE(job.getCommands(outname, cmds, final_cmd, false, 13, err));
+		REQUIRE(cmds.size() == 2);
+		CHECK(cmds[0].find("relion_postprocess") != std::string::npos);
+		CHECK(cmds[0].find("--pipeline_control") == std::string::npos);
+		CHECK(cmds[1].find("relion_neon_gui_tool") != std::string::npos);
+		CHECK(cmds[1].find("--in_mask PostProcess/job013/postprocess_automask.mrc") != std::string::npos);
+		CHECK(cmds[1].find("--pipeline_control PostProcess/job013/") != std::string::npos);
+		CHECK(final_cmd.find("RELION_ABORT_CHECK_DIR=\"PostProcess/job013/\"") != std::string::npos);
+		CHECK(final_cmd.find("RELION_JOB_EXIT_ABORTED") != std::string::npos);
+	}
+}
+
+TEST_CASE("progress_bar thread-safety & clamping and RELION_ABORT_CHECK_DIR fallback", "[neon][progress][abort]")
+{
+	// 1. Concurrent progress_bar updates including over-range values must not crash
+	init_progress_bar(100);
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 4; t++)
+	{
+		threads.emplace_back([t]() {
+			for (int k = 1; k <= 30; k++)
+			{
+				progress_bar(t * 25 + k);
+			}
+		});
+	}
+	for (size_t i = 0; i < threads.size(); i++)
+		threads[i].join();
+	progress_bar(100);
+	SUCCEED();
+
+	// 2. RELION_ABORT_CHECK_DIR fallback when pipeline_control_outputname is empty (multi-step intermediate step)
+	const std::string saved_pc = pipeline_control_outputname;
+	pipeline_control_outputname = "";
+	const std::string tmp_dir = "/tmp/relion_abort_test_" + std::to_string(getpid()) + "/";
+	REQUIRE(system(("mkdir -p " + tmp_dir).c_str()) == 0);
+	setenv("RELION_ABORT_CHECK_DIR", tmp_dir.c_str(), 1);
+
+	CHECK_FALSE(pipeline_control_check_abort_job());
+	{
+		std::ofstream ofs((tmp_dir + RELION_JOB_ABORT_NOW).c_str());
+		ofs << "abort\n";
+	}
+	CHECK(pipeline_control_check_abort_job());
+	CHECK(pipeline_control_relion_exit(2) == 2);
+	CHECK(exists(tmp_dir + RELION_JOB_EXIT_ABORTED));
+	// Intermediate step success (mode 0) must NOT write RELION_JOB_EXIT_SUCCESS when pipeline_control_outputname is empty
+	CHECK(pipeline_control_relion_exit(0) == 0);
+	CHECK_FALSE(exists(tmp_dir + RELION_JOB_EXIT_SUCCESS));
+
+	unsetenv("RELION_ABORT_CHECK_DIR");
+	pipeline_control_outputname = saved_pc;
+	REQUIRE(system(("rm -rf " + tmp_dir).c_str()) == 0);
 }

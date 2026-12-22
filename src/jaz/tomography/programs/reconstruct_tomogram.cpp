@@ -994,12 +994,19 @@ void TomoBackprojectProgram::run(int rank, int size)
 
         const size_t n_tasks = tasks.size();
         int completed_tomos = 0;
+        int last_reported = 0;
         for (size_t ti = 0; ti < n_tasks; ti++)
         {
-            // Abort through the pipeline_control system
+            // Abort through the pipeline_control system (use MPI_Abort under MPI so sibling ranks never hang!)
             if (pipeline_control_check_abort_job())
             {
                 asyncCtx.abortCleanup();
+                int mpi_on = 0;
+                MPI_Initialized(&mpi_on);
+                if (size > 1 && mpi_on)
+                {
+                    MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
+                }
                 exit(RELION_EXIT_ABORTED);
             }
 
@@ -1018,9 +1025,16 @@ void TomoBackprojectProgram::run(int rank, int size)
             const bool finished_tomo = fourierInversion || !do_even_odd_tomograms || cur.doOdd;
             if (finished_tomo)
             {
-                if (show_progress && nr_todo > 0 && completed_tomos % barstep == 0)
-                    progress_bar(completed_tomos);
                 completed_tomos++;
+                if (show_progress && nr_todo > 0)
+                {
+                    const int disp = (nr_todo > 1) ? std::min(completed_tomos, nr_todo - 1) : completed_tomos;
+                    if (disp > last_reported && (disp - last_reported >= barstep || last_reported == 0))
+                    {
+                        last_reported = disp;
+                        progress_bar(disp);
+                    }
+                }
             }
         }
 
@@ -1136,11 +1150,16 @@ void TomoBackprojectProgram::run(int rank, int size)
 
         int t = -1;
         int q_idx = 0;
+        int last_reported = 0;
         while (queue.next(t, &q_idx))
         {
             if (pipeline_control_check_abort_job())
             {
                 asyncCtx.abortCleanup();
+                if (size > 1 && mpi_inited)
+                {
+                    MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
+                }
                 exit(RELION_EXIT_ABORTED);
             }
 
@@ -1156,6 +1175,10 @@ void TomoBackprojectProgram::run(int rank, int size)
                 if (pipeline_control_check_abort_job())
                 {
                     asyncCtx.abortCleanup();
+                    if (size > 1 && mpi_inited)
+                    {
+                        MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
+                    }
                     exit(RELION_EXIT_ABORTED);
                 }
                 reconstructOneTomogramImpl(t, false, true, &asyncCtx, nullptr);
@@ -1167,9 +1190,13 @@ void TomoBackprojectProgram::run(int rank, int size)
 
             if (rank == 0 && nodeTodo > 0)
             {
-                const int prog = std::min(nodeTodo, q_idx + 1);
-                if (prog % barstep == 0 || prog == nodeTodo)
+                const int cap = (nodeTodo > 1) ? (nodeTodo - 1) : nodeTodo;
+                const int prog = std::min(cap, q_idx + 1);
+                if (prog > last_reported && (prog - last_reported >= barstep || last_reported == 0))
+                {
+                    last_reported = prog;
                     progress_bar(prog);
+                }
             }
         }
 

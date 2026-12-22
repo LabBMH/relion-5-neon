@@ -2543,6 +2543,18 @@ void JobWindow::initialisePostprocessWindow()
 	tab3->label("Neon");
 	resetHeight();
 
+	Fl_Group *grp_pp_am = makeSubGroup();
+	grp_pp_am->end();
+	place("do_neon_auto_mask", TOGGLE_LEAVE_ACTIVE, grp_pp_am);
+	grp_pp_am->begin();
+	place3("neon_automask_lowpass", "neon_automask_extend", "neon_automask_edge",
+	       "Low-pass, extend, soft edge (A):", TOGGLE_LEAVE_ACTIVE);
+	place("neon_automask_thresh", TOGGLE_LEAVE_ACTIVE);
+	grp_pp_am->end();
+	guientries["do_neon_auto_mask"].cb_menu_i();
+
+	current_y += STEPY / 2;
+
 	Fl_Group *grp_pp_sp = makeSubGroup();
 	grp_pp_sp->end();
 	place("do_neon_posthoc_spisonet", TOGGLE_LEAVE_ACTIVE, grp_pp_sp);

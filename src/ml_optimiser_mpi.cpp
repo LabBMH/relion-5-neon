@@ -8692,6 +8692,17 @@ void MlOptimiserMpi::iterate()
 					Imask_out.setStatisticsInHeader();
 					Imask_out.setSamplingRateInHeader(mymodel.pixel_size);
 					Imask_out.write(fn_dyn_mask);
+
+					// Also keep a stable final-mask path (<fn_out>_dynamic_mask.mrc) updated atomically
+					// so downstream PostProcess/CtfRefine/Display can pick it directly.
+					const FileName fn_final_dyn = fn_out + "_dynamic_mask.mrc";
+					const FileName fn_tmp_dyn = fn_out + "_dynamic_mask_tmp.mrc";
+					Imask_out.write(fn_tmp_dyn);
+					if (std::rename(fn_tmp_dyn.c_str(), fn_final_dyn.c_str()) != 0)
+					{
+						Imask_out.write(fn_final_dyn);
+						std::remove(fn_tmp_dyn.c_str());
+					}
 				}
 
 				MPI_Bcast(mask_dims, 3, MPI_LONG, 1, MPI_COMM_WORLD);
@@ -8818,6 +8829,8 @@ void MlOptimiserMpi::iterate()
 
 				std::cout << " Auto-refine: + Final model parameters are stored in: " << fn_out << "_model.star" << std::endl;
 				std::cout << " Auto-refine: + Final data parameters are stored in: " << fn_out << "_data.star" << std::endl;
+				if (do_dynamic_automask && exists(fn_out + "_dynamic_mask.mrc"))
+					std::cout << " Auto-refine: + Final dynamic solvent mask is saved as: " << fn_out << "_dynamic_mask.mrc" << std::endl;
 
 				if (mymodel.tau2_fudge_factor > 1.)
 				{
@@ -8898,6 +8911,39 @@ void MlOptimiserMpi::iterate()
 	i49w::flush();
 	// Hopefully this barrier will prevent some bus errors
 	MPI_Barrier(MPI_COMM_WORLD);
+
+	// Register <fn_out>_dynamic_mask.mrc as a Mask3D pipeline output node when generated
+	if (node->isLeader() && do_dynamic_automask && pipeline_control_outputname != "")
+	{
+		const FileName fn_final_dyn = fn_out + "_dynamic_mask.mrc";
+		if (exists(fn_final_dyn))
+		{
+			const FileName fn_outnodes = pipeline_control_outputname + "RELION_OUTPUT_NODES.star";
+			MetaDataTable MDnodes;
+			bool already_present = false;
+			if (exists(fn_outnodes))
+			{
+				MDnodes.read(fn_outnodes, "output_nodes");
+				FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDnodes)
+				{
+					FileName existing_name;
+					if (MDnodes.getValue(EMDL_PIPELINE_NODE_NAME, existing_name) && existing_name == fn_final_dyn)
+					{
+						already_present = true;
+						break;
+					}
+				}
+			}
+			if (!already_present)
+			{
+				MDnodes.setName("output_nodes");
+				MDnodes.addObject();
+				MDnodes.setValue(EMDL_PIPELINE_NODE_NAME, fn_final_dyn);
+				MDnodes.setValue(EMDL_PIPELINE_NODE_TYPE_LABEL, std::string("Mask3D.mrc.relion"));
+				MDnodes.write(fn_outnodes);
+			}
+		}
+	}
 
 	// Cleanly shut down per-host persistent Blush daemon(s) before wrap-up
 	mpi_blush_guard.closeCollective();

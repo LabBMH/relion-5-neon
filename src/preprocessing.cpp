@@ -4013,8 +4013,9 @@ void Preprocessing::extractAssignedMicrographs(
 
 			if (show_progress)
 			{
+				const long int cap = (nr_todo > 1) ? (nr_todo - 1) : nr_todo;
 				const long int g_pos = static_cast<long int>(std::min<uint64_t>(
-					nr_todo, __atomic_load_n(dyn_src->shm_counter, __ATOMIC_RELAXED)));
+					static_cast<uint64_t>(cap), __atomic_load_n(dyn_src->shm_counter, __ATOMIC_RELAXED)));
 				if (g_pos >= next_dyn_bar)
 				{
 					progress_bar(g_pos);
@@ -5743,6 +5744,11 @@ void Preprocessing::runOperateOnInputFile()
 		// Stage 2: Main GPU/CPU compute loop
 		while (true)
 		{
+			if (pipeline_control_check_abort_job())
+			{
+				op_pipe.shutdownAndJoin();
+				abortJob(RELION_EXIT_ABORTED);
+			}
 			op_pipe.checkWriterError();
 			OpReadSlot rs;
 			{
@@ -5804,7 +5810,8 @@ void Preprocessing::runOperateOnInputFile()
 
 			if (done_after >= next_bar)
 			{
-				progress_bar(done_after);
+				const long int disp = (Nimg > 1) ? XMIPP_MIN(done_after, Nimg - 1) : done_after;
+				progress_bar(disp);
 				while (next_bar <= done_after) next_bar += barstep;
 			}
 		}
@@ -5831,6 +5838,10 @@ void Preprocessing::runOperateOnInputFile()
 
 		for (long int i0 = 0; i0 < Nimg; i0 += batch_cap)
 		{
+			if (pipeline_control_check_abort_job())
+			{
+				abortJob(RELION_EXIT_ABORTED);
+			}
 			const int nb = static_cast<int>(std::min<long int>(batch_cap, Nimg - i0));
 			readBatchSlices(i0, nb, use_fast_mrcs_in, hFileFallback, fallback_opened, raw_scratch, in_batch_f32.data());
 			computeBatch(in_batch_f32.data(), nb, out_batch.data(), batch_stats.data(), batch_skip_norm.data());
@@ -5844,7 +5855,8 @@ void Preprocessing::runOperateOnInputFile()
 
 			if (i0 + nb >= next_bar)
 			{
-				progress_bar(i0 + nb);
+				const long int disp = (Nimg > 1) ? XMIPP_MIN(i0 + nb, Nimg - 1) : (i0 + nb);
+				progress_bar(disp);
 				while (next_bar <= i0 + nb) next_bar += barstep;
 			}
 		}

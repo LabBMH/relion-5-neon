@@ -28,7 +28,7 @@ from .boxnet2_runner import (
     infer_micrograph_boxnet2,
 )
 from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
-from .perf_io import TelemetryTracker, local_task_dir
+from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, local_task_dir, run_subprocess_checked
 from .reporting import write_picking_sweep_pdf
 from .star_io import (
     StarBlock,
@@ -339,6 +339,7 @@ def _write_autopick_outputs(
     coords_subdir: str = "coords",
     autopick_star_name: str = "autopick.star",
     project_root: Path | None = None,
+    create_manual_links: bool = False,
 ) -> tuple[Path, list[int]]:
     """Write standard RELION-5 autopick.star + per-micrograph *_autopick.star files."""
     coords_dir = out_dir / coords_subdir
@@ -365,6 +366,24 @@ def _write_autopick_outputs(
             rows=c_rows,
         )
         write_star_blocks(coord_file, [c_blk])
+        # Also create stock AutoPicker/relion_manualpick path symlink (<out_dir>/<strip_job_prefix(mic)>_autopick.star)
+        # so "Continue! -> Continue manually" in the RELION GUI loads Warp picks cleanly.
+        if create_manual_links and mic_name:
+            rel_no_job = strip_job_prefix(mic_name)
+            if not Path(rel_no_job).is_absolute():
+                rel_root = str(Path(rel_no_job).with_suffix("")).lstrip("/")
+                manual_link = out_dir / f"{rel_root}_autopick.star"
+                if manual_link.resolve() != coord_file.resolve():
+                    manual_link.parent.mkdir(parents=True, exist_ok=True)
+                    if manual_link.is_symlink() or manual_link.exists():
+                        try:
+                            manual_link.unlink()
+                        except OSError:
+                            pass
+                    try:
+                        os.symlink(os.path.relpath(coord_file, manual_link.parent), manual_link)
+                    except OSError:
+                        pass
         pair_rows.append(
             {
                 "_rlnMicrographName": mic_name,
@@ -492,9 +511,16 @@ def _run_boxnet3_on_micrographs(
     all_coords: dict[str, dict[str, list[tuple[float, float, float]]]] = {p.preset_id: {} for p in presets}
 
     with local_task_dir(scratch_dir, prefix="warp_bn3_q_") as qdir:
-        for (thr, diam), grp in td_groups.items():
+        n_groups = len(td_groups)
+        for g_idx, ((thr, diam), grp) in enumerate(td_groups.items(), start=1):
+            check_job_aborted()
             min_md = min(p.mask_distance_angst for p in grp)
             suffix = f"bn3_t{thr:.2f}_d{int(round(diam))}_m{int(round(min_md))}"
+            print(
+                f"[relion_warp boxnet3] Preset group {g_idx}/{n_groups}: "
+                f"thr={thr:.2f}, diam={diam:.0f} A, min_mask_dist={min_md:.0f} A ({len(mic_rows)} mic(s))...",
+                flush=True,
+            )
             cmd = [
                 str(warp_tools),
                 "fs_boxnet_infer",
@@ -526,11 +552,12 @@ def _run_boxnet3_on_micrographs(
                 sub_q.mkdir(parents=True, exist_ok=True)
                 cmd.extend(["--task_dir", str(sub_q)])
 
-            proc = subprocess.run(cmd, env=_sanitized_env(), check=False)
+            proc = run_subprocess_checked(cmd, env=_sanitized_env())
             if proc.returncode != 0 and perdevice > 1:
+                print(f"[relion_warp boxnet3] Retrying {suffix} with --perdevice 1...", flush=True)
                 idx_pd = cmd.index("--perdevice") + 1
                 cmd[idx_pd] = "1"
-                proc = subprocess.run(cmd, env=_sanitized_env(), check=False)
+                proc = run_subprocess_checked(cmd, env=_sanitized_env())
             if proc.returncode != 0:
                 raise RuntimeError(f"WarpTools fs_boxnet_infer failed (rc={proc.returncode}) for preset {suffix}")
 
@@ -613,8 +640,9 @@ def _run_boxnet2_on_micrographs(
     mask_pcts: dict[str, float] = {}
 
     sess = BoxNet2Session(model_path, gpu_id=gpu_id)
+    prog = ProgressReporter("boxnet2", len(mic_rows))
     try:
-        for row in mic_rows:
+        for idx_m, row in enumerate(mic_rows, start=1):
             mic_rel = row.get("_rlnMicrographName", "")
             mic_path = Path(mic_rel).resolve()
             stem = movie_stem(mic_rel)
@@ -633,6 +661,7 @@ def _run_boxnet2_on_micrographs(
             mask_pcts[stem] = mpct
             for pid, pts in picks_map.items():
                 all_coords[pid][stem] = pts
+            prog.update(idx_m, stem)
     finally:
         sess.close()
 
@@ -804,10 +833,15 @@ def run_boxnet(args: argparse.Namespace) -> int:
             }
         )
 
-    # Write primary preset to standard RELION autopick.star + coords/
+    # Write primary preset to standard RELION autopick.star + coords/ (plus manual-continue symlinks)
     primary_id = presets[0].preset_id
     ap_path, primary_counts = _write_autopick_outputs(
-        out_dir, mic_rows, all_coords[primary_id], coords_subdir="coords", autopick_star_name="autopick.star"
+        out_dir,
+        mic_rows,
+        all_coords[primary_id],
+        coords_subdir="coords",
+        autopick_star_name="autopick.star",
+        create_manual_links=True,
     )
 
     # Write every tested preset cleanly under pick_presets/<preset_id>/
@@ -1061,12 +1095,14 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                 )
 
             max_w = max(1, min(8, int(args.workers), len(cf_blk.rows)))
+            prog_cf = ProgressReporter("mask-filter", len(cf_blk.rows))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
-                for new_row, n_in, n_kept in ex.map(_filter_one_cf, cf_blk.rows):
+                for idx_cf, (new_row, n_in, n_kept) in enumerate(ex.map(_filter_one_cf, cf_blk.rows), start=1):
                     new_cf_rows.append(new_row)
                     total_in += n_in
                     total_kept += n_kept
                     per_mic_counts.append(n_kept)
+                    prog_cf.update(idx_cf)
 
             out_star = in_star if args.in_place else (out_dir / "autopick.star")
             write_star_blocks(out_star, [StarBlock(name="coordinate_files", columns=cf_blk.columns, rows=new_cf_rows)])
@@ -1102,7 +1138,9 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                 by_stem.setdefault(st, []).append(idx)
 
             keep_flags = [True] * len(p_blk.rows)
-            for st, idxs in by_stem.items():
+            prog_p = ProgressReporter("mask-filter/particles", len(by_stem))
+            for idx_st, (st, idxs) in enumerate(by_stem.items(), start=1):
+                prog_p.update(idx_st)
                 mask_arr, mpct = _get_combined_mask(st)
                 if mask_arr is None:
                     continue
@@ -1301,8 +1339,11 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
             return new_row, new_rel, orig_rel, 0.0, False
 
         max_w = max(1, min(8, int(args.workers), len(mic_rows)))
+        prog_mm = ProgressReporter("mask-micrographs", len(mic_rows))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
-            for new_row, new_rel, orig_rel, mpct, applied in ex.map(_mask_one, enumerate(mic_rows)):
+            for idx_mm, (new_row, new_rel, orig_rel, mpct, applied) in enumerate(
+                ex.map(_mask_one, enumerate(mic_rows)), start=1
+            ):
                 out_rows.append(new_row)
                 restore_map[new_rel] = orig_rel
                 restore_map[movie_stem(new_rel)] = orig_rel
@@ -1310,6 +1351,7 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
                 mask_pcts.append(mpct)
                 if applied:
                     n_masked += 1
+                prog_mm.update(idx_mm)
 
     out_star = out_dir / "masked_micrographs.star"
     out_blocks = ([opt_blk] if opt_blk else []) + [StarBlock(name="micrographs", columns=in_tbl.columns, rows=out_rows)]

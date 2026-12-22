@@ -316,6 +316,7 @@ void MotioncorrRunnerMpi::run()
 	bool has_preclaimed = false;
 	int64_t preclaimed_imic = -1;
 	int64_t local_done_count = 0;
+	int64_t last_bar_reported = 0;
 
 	while (true)
 	{
@@ -336,14 +337,25 @@ void MotioncorrRunnerMpi::run()
 		{
 			if (use_shm_stealing)
 			{
-				const int64_t done_est = std::min(total_mics, shared_counter->load(std::memory_order_relaxed));
-				if (local_done_count % barstep == 0 || done_est >= total_mics)
+				const int64_t cap = (total_mics > 1) ? (total_mics - 1) : total_mics;
+				const int64_t done_est = std::min(cap, shared_counter->load(std::memory_order_relaxed));
+				if (done_est > last_bar_reported &&
+				    (done_est - last_bar_reported >= barstep || last_bar_reported == 0))
+				{
+					last_bar_reported = done_est;
 					progress_bar(done_est);
+				}
 			}
 			else
 			{
-				if (local_done_count % barstep == 0)
-					progress_bar(local_done_count);
+				const int64_t cap = (progress_total > 1) ? (progress_total - 1) : progress_total;
+				const int64_t disp = std::min(cap, local_done_count);
+				if (disp > last_bar_reported &&
+				    (disp - last_bar_reported >= barstep || last_bar_reported == 0))
+				{
+					last_bar_reported = disp;
+					progress_bar(disp);
+				}
 			}
 		}
 

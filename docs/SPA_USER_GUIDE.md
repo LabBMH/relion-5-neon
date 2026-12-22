@@ -53,7 +53,7 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 | **Subtract** | `relion_particle_subtract[_mpi]` | **New opt-in** `--gpu` (FP64, multi-GPU standalone & MPI) | **New `--j`**, `--free_gpu_memory` | 3-stream FP64 GPU projection/subtraction (`70.2x` 2-GPU vs 8T CPU); local-staged NFS flush; stack-aligned MPI balancing. | `Running` (`--j`), `Neon` tab |
 | **Reconstruct (CLI)** | `relion_reconstruct[_mpi]`, `relion_external_reconstruct` | **New opt-in** `--gpu` (FP64) | **New `--j`**, `--free_gpu_memory` | FP64 GPU backprojection + 3D cuFFT (`33.4x` at `360^3`) + 100% GPU Z-slab 2D->3D backprojection (`1083^3 --pad 3` down to 11 GiB, `r=1.0`). | CLI only |
 | **MaskCreate** | `relion_mask_create` | **New opt-in** `--gpu` (FP64) | `--free_gpu_memory` | FP64 GPU low-pass + 3D morphology/distance transform (`69.0x` on `360^3`). | `Neon` tab |
-| **PostProcess** | `relion_postprocess` | **New opt-in** `--gpu` (FP64) | **New `--j`**, `--free_gpu_memory` | FP64 GPU FSC/sharpening (`4.6x-6.3x`); optional GUI post-hoc spIsoNet & 3DFSC/SCF\* diagnostics. | `Running` (`--j`), `Neon` tab |
+| **PostProcess** | `relion_postprocess` | **New opt-in** `--gpu` (FP64) | **New `--j`**, `--free_gpu_memory`, **`--auto_mask`** | FP64 GPU FSC/sharpening (`4.6x-6.3x`); opt-in automated solvent masking (`postprocess_automask.mrc`), post-hoc spIsoNet, and 3DFSC/SCF\* diagnostics. | `Running` (`--j`), `Neon` tab |
 | **LocalRes** | `relion_postprocess[_mpi] --locres` | **New opt-in** `--gpu` (FP64; non-MPI supports multi-GPU) | **New `--j`**, `--free_gpu_memory` | Batched `M=16` FP64 pruned-pencil GPU local resolution (`115.3x` on `360^3`, `0` OOMs across 11-24 GiB GPUs). | `Running` (`--j`), `Relion` tab |
 
 ---
@@ -192,7 +192,7 @@ relion_refine \
 
 **Opt-In Algorithmic Flags (OFF by default; full details in [`docs/OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md)):**
 - **Per-Particle Intensity Scaling**: `--per_particle_scale` (or `--per_particle_scale_consensus_init` recommended for `Class3D`), `--per_particle_scale_prior 4.0`, `--per_particle_scale_start_iter 2`, `--per_particle_scale_freeze_after_iter -1`, `--per_particle_scale_min 0.1`, `--per_particle_scale_max 4.0`, `--reset_per_particle_scale`. Experimental Deep Joint Pose+Scale uses binary `relion_refine_pps_exp[_mpi]` with `--pps_exp_coarse` / `--pps_exp_laplace`.
-- **Conservative Dynamic Auto-Masking (`Refine3D`)**: `--dynamic_automask` (optional `--dynamic_automask_envelope <mask.mrc>`, `--dynamic_automask_min_res 12.0`, `--dynamic_automask_min_iter 3`, `--dynamic_automask_lowpass 15.0`, `--dynamic_automask_extend 6.0`, `--dynamic_automask_edge 12.0`).
+- **Conservative Dynamic Auto-Masking (`Refine3D`)**: `--dynamic_automask` (optional `--dynamic_automask_envelope <mask.mrc>`, `--dynamic_automask_min_res 12.0`, `--dynamic_automask_min_iter 3`, `--dynamic_automask_lowpass 15.0`, `--dynamic_automask_extend 6.0`, `--dynamic_automask_edge 12.0`). Per-iteration masks are written as `run_itNNN_dynamic_mask.mrc` and the final accepted mask is atomically updated to `run_dynamic_mask.mrc` and registered as a `Mask3D.mrc.relion` output node for direct downstream use in `PostProcess`, `CtfRefine`, and `Display:`.
 - **True Focused Local Refinement & Classification (0 GB disk subtraction + COM pivot)**: `--focused_mask <mask.mrc>`, plus `--focused_subtract_ref_half1 <h1.mrc> --focused_subtract_ref_half2 <h2.mrc>` (Gold-Standard-pure in `Refine3D`) or `--focused_subtract_ref <ref.mrc>` (`Class3D`), optional `--no_focused_center_pivot`.
 - **Class3D Early-Stopping**: `--class3d_early_stop_pct 2.0 --class3d_early_stop_min_iter 10 --class3d_early_stop_patience 3`.
 - **GUI**: All opt-in controls live in the dedicated **`Neon`** tab of `Class3D` and `Refine3D` (SPA mode), with mutual-exclusion guards; `--auto_scratch` lives in the **`Compute`** tab.
@@ -297,10 +297,10 @@ relion_reconstruct --i Refine3D/job009/run_data.star --o recon.mrc \
 relion_mask_create --i Refine3D/job009/run_class001.mrc --o MaskCreate/job015/mask.mrc \
   --lowpass 15 --ini_threshold 0.01 --extend_inimask 3 --width_soft_edge 6 --gpu 0
 
-# PostProcess on GPU (FP64; 4.6x-6.3x; matching Stock FSC on tested maps)
+# PostProcess on GPU with automated solvent masking (FP64; saves postprocess_automask.mrc)
 relion_postprocess --i Refine3D/job009/run_half1_class001_unfil.mrc \
-  --mask MaskCreate/job015/mask.mrc --o PostProcess/job016/postprocess \
-  --angpix 1.34 --auto_bfac --j 12 --gpu 0
+  --auto_mask --automask_lowpass 15 --automask_extend 6 --automask_edge 12 \
+  --o PostProcess/job016/postprocess --angpix 1.34 --auto_bfac --j 12 --gpu 0
 
 # LocalRes on 2 GPUs (FP64; 65.4x-84.1x; non-MPI supports multi-GPU directly)
 relion_postprocess --locres --i Refine3D/job009/run_half1_class001_unfil.mrc \
@@ -309,7 +309,7 @@ relion_postprocess --locres --i Refine3D/job009/run_half1_class001_unfil.mrc \
 ```
 
 **GUI Notes**:
-- **Subtract**, **MaskCreate**, and **PostProcess** each expose a **`Neon`** tab (`use_gpu`, `gpu_ids`). PostProcess's `Neon` tab also provides GUI controls for **post-hoc spIsoNet anisotropy restoration** (faster than in-loop execution; see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md)) and **3DFSC / Sphericity / SCF\* diagnostics** (`relion_neon_diag`).
+- **Subtract**, **MaskCreate**, and **PostProcess** each expose a **`Neon`** tab (`use_gpu`, `gpu_ids`). PostProcess's `Neon` tab also provides GUI controls for **automated solvent masking** (`--auto_mask`, writing `postprocess_automask.mrc` as a `Mask3D.mrc.relion` output node and forwarding it automatically when combined with post-hoc spIsoNet or 3DFSC), **post-hoc spIsoNet anisotropy restoration** (faster than in-loop execution; see [`OPT_IN_ALGORITHMS.md`](OPT_IN_ALGORITHMS.md)), and **3DFSC / Sphericity / SCF\* diagnostics** (`relion_neon_diag`).
 - **LocalRes** exposes `Use GPU acceleration (Neon)?` directly inside its **`Relion`** tab (and `--j` in **`Running`**).
 - Bonus CLI utilities newly parallelized with `--j <N>`: `relion_image_handler`, `relion_project`, `relion_stack_create`.
 

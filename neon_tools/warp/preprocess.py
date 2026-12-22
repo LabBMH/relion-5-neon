@@ -31,7 +31,7 @@ from .motion_ctf import (
     emit_relion_motion_and_ctf_stars,
     run_ctf,
 )
-from .perf_io import TelemetryTracker, atomic_copy_file, local_task_dir
+from .perf_io import ProgressReporter, TelemetryTracker, atomic_copy_file, local_task_dir, run_subprocess_checked
 from .reporting import write_picking_sweep_pdf
 from .star_io import (
     StarBlock,
@@ -157,7 +157,8 @@ def run_preprocess(args: argparse.Namespace) -> int:
         if ext_pat.lower().endswith(".eer"):
             cs_cmd.extend(["--eer_ngroups", str(-abs(int(args.eer_grouping)))])
 
-        p_cs = subprocess.run(cs_cmd, env=_sanitized_env(), check=False)
+        print(f"[relion_warp preprocess] [Stage 1] Writing Warp settings for {len(mov_blk.rows)} movie(s)...", flush=True)
+        p_cs = run_subprocess_checked(cs_cmd, env=_sanitized_env())
         if p_cs.returncode != 0:
             raise RuntimeError(f"WarpTools create_settings failed (rc={p_cs.returncode})")
 
@@ -178,9 +179,12 @@ def run_preprocess(args: argparse.Namespace) -> int:
             try:
                 if use_local_stage:
                     # Stage raw movies sequentially ONCE to fast local NVMe for single-round Motion+CTF+Extract
+                    print(f"[relion_warp preprocess] Staging {len(all_rows)} movie(s) to local NVMe scratch...", flush=True)
                     b_cache = qdir / "raw_cache"
                     b_cache.mkdir(parents=True, exist_ok=True)
-                    for r in all_rows:
+                    stg_prog = ProgressReporter("preprocess/stage", len(all_rows))
+                    for idx_s, r in enumerate(all_rows, start=1):
+                        stg_prog.update(idx_s)
                         src = Path(r["_rlnMicrographMovieName"]).resolve()
                         dst = b_cache / src.name
                         atomic_copy_file(src, dst)
@@ -235,15 +239,22 @@ def run_preprocess(args: argparse.Namespace) -> int:
                 if caps.has_task_dir:
                     mc_cmd.extend(["--task_dir", str(sub_q)])
 
-                p_mc = subprocess.run(mc_cmd, env=_sanitized_env(), check=False)
+                print(
+                    f"[relion_warp preprocess] [Stage 2] Running WarpTools fs_motion_and_ctf "
+                    f"({len(all_rows)} movie(s), perdevice={perdevice})...",
+                    flush=True,
+                )
+                p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
                 if p_mc.returncode != 0 and perdevice > 1:
+                    print("[relion_warp preprocess] Retrying fs_motion_and_ctf with --perdevice 1...", flush=True)
                     idx_pd = mc_cmd.index("--perdevice") + 1
                     mc_cmd[idx_pd] = "1"
-                    p_mc = subprocess.run(mc_cmd, env=_sanitized_env(), check=False)
+                    p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
                 if p_mc.returncode != 0:
                     raise RuntimeError(f"WarpTools fs_motion_and_ctf failed (rc={p_mc.returncode})")
 
                 # 3. Emit full RELION-5 MotionCorr + Polishing + CTF STARs across all movies
+                print("[relion_warp preprocess] [Stage 3] Emitting RELION-5 MotionCorr, CTF & Polishing STARs...", flush=True)
                 corr_star, ctf_star, mc_pdf, _ = emit_relion_motion_and_ctf_stars(
                     movie_rows=all_rows,
                     in_optics=opt_blk,
@@ -305,6 +316,11 @@ def run_preprocess(args: argparse.Namespace) -> int:
                         shutil.copy2(pick_dir / "pick_sweep_summary.json", out_dir / "pick_sweep_summary.json")
                     ap_star = out_dir / "autopick.star"
                     output_nodes.append((relion_project_relpath(ap_star), "MicrographCoordsGroup.star.relion.autopick"))
+                    pick_pdf = pick_dir / "logfile.pdf"
+                    if pick_pdf.is_file():
+                        root_pick_pdf = out_dir / "picking_logfile.pdf"
+                        shutil.copy2(pick_pdf, root_pick_pdf)
+                        output_nodes.append((relion_project_relpath(root_pick_pdf), "LogFile.pdf.relion.autopick"))
 
                 # 5. Optional Contaminant-Masked CTF re-fit using the freshly generated BoxNet masks!
                 if args.mask_ctf:

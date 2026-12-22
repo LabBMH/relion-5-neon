@@ -300,8 +300,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     _enforce_runtime_env()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(line_buffering=True)
+            except Exception:
+                pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     pipeline_ctrl = _extract_pipeline_control(raw_argv)
+
+    from .perf_io import set_abort_check_dir
+
+    set_abort_check_dir(pipeline_ctrl or os.environ.get("RELION_ABORT_CHECK_DIR"))
 
     parser = build_parser()
     try:
@@ -315,6 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args.subcommand
     rc = 2
     completed_cleanly = False
+    aborted = False
     try:
         if cmd == "probe":
             rc = _cmd_probe(args)
@@ -359,20 +370,30 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             rc = run_import_polish(args)
         else:
-            print(f"[relion_warp] Unknown subcommand: {cmd}", file=sys.stderr)
+            print(f"[relion_warp] Unknown subcommand: {cmd}", file=sys.stderr, flush=True)
             rc = 2
         completed_cleanly = True
     except BaseException as exc:
-        if isinstance(exc, SystemExit):
+        from .perf_io import JobAbortedError
+
+        if isinstance(exc, JobAbortedError):
+            print(f"[relion_warp] '{cmd}' aborted by user: {exc}", flush=True)
+            aborted = True
+            rc = 2
+        elif isinstance(exc, SystemExit):
             rc = int(exc.code) if isinstance(exc.code, int) else 1
             if rc == 0:
                 completed_cleanly = True
         else:
-            print(f"[relion_warp] ERROR in '{cmd}': {exc}", file=sys.stderr)
+            print(f"[relion_warp] ERROR in '{cmd}': {exc}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
             rc = 2
     finally:
-        if pipeline_ctrl:
+        if aborted:
+            abort_target = pipeline_ctrl or os.environ.get("RELION_ABORT_CHECK_DIR")
+            if abort_target:
+                write_job_exit_marker(abort_target, False, aborted=True)
+        elif pipeline_ctrl:
             write_job_exit_marker(pipeline_ctrl, completed_cleanly and rc == 0)
     return rc
 

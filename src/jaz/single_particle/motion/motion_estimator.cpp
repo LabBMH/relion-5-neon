@@ -1538,8 +1538,7 @@ void MotionEstimator::processList(
 			prefetcher.stop();
 			if (verb > 0)
 			{
-				if (!debug) progress_bar(my_nr_micrographs);
-				std::cout << " + GPU Pass 1 unavailable; the CPU engine processes the remaining "
+				std::cout << "\n + GPU Pass 1 unavailable; the CPU engine processes the remaining "
 				          << (my_nr_micrographs - idx) << " micrograph(s)." << std::endl;
 			}
 			releaseGpu();

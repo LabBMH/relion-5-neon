@@ -36,16 +36,31 @@ fi
 script_dir="$(cd "$(dirname "$script_path")" && pwd)"
 export PATH="${script_dir}${PATH:+:$PATH}"
 export MPLBACKEND=Agg
+export PYTHONUNBUFFERED=1
 
-exec "$python_executable" - "$script_dir" "$@" <<'PYEOF'
+exec "$python_executable" -u - "$script_dir" "$@" <<'PYEOF'
 import argparse
 import math
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+
+class JobAbortedError(RuntimeError):
+    pass
+
+
+_ABORT_CHECK_DIR = None
+
+
+def check_aborted():
+    if _ABORT_CHECK_DIR and (_ABORT_CHECK_DIR / "RELION_JOB_ABORT_NOW").exists():
+        raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
 
 
 def parse_positive_float(raw, field_name):
@@ -72,10 +87,35 @@ def parse_int_or_default(raw, default_val, field_name):
 
 
 def run_cmd(cmd, env=None):
+    check_aborted()
     print("+", " ".join(str(c) for c in cmd), flush=True)
-    res = subprocess.run([str(c) for c in cmd], env=env)
-    if res.returncode != 0:
-        raise RuntimeError(f"Command failed with exit code {res.returncode}: {' '.join(str(c) for c in cmd)}")
+    proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        if _ABORT_CHECK_DIR and (_ABORT_CHECK_DIR / "RELION_JOB_ABORT_NOW").exists():
+            print("[relion_neon_gui_tool] Abort requested (RELION_JOB_ABORT_NOW); terminating child process group...", flush=True)
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 5.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
+        time.sleep(0.5)
+    if rc != 0:
+        raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(str(c) for c in cmd)}")
 
 
 def write_output_nodes(out_dir: Path, nodes):
@@ -218,6 +258,11 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     is_external = args.external_job or (len(out_dir.parts) >= 2 and out_dir.parts[-2] == "External")
+    global _ABORT_CHECK_DIR
+    abort_src = args.pipeline_control or os.environ.get("RELION_ABORT_CHECK_DIR", "") or (str(out_dir) if is_external else "")
+    _ABORT_CHECK_DIR = Path(abort_src) if abort_src else None
+    if _ABORT_CHECK_DIR:
+        os.environ["RELION_ABORT_CHECK_DIR"] = str(_ABORT_CHECK_DIR)
     extra = shlex.split(args.extra_args) if (args.extra_args and args.extra_args.strip()) else []
     extra.extend(unknown)
 
@@ -415,6 +460,7 @@ def main():
                 "--feather_angst", str(args.feather_angst or "40"),
                 "--fill_mode", str(args.fill_mode or "mean"),
                 "--max_mask_pct", str(args.max_mask_pct or "95"),
+                "--workers", str(max(1, int(args.threads or 4))),
             ]
             if args.masks_star:
                 if str(args.masks_star).endswith(".star"):
@@ -484,7 +530,23 @@ def main():
         if is_external:
             write_output_nodes(out_dir, out_nodes)
             (out_dir / "RELION_JOB_EXIT_SUCCESS").write_text("SUCCESS\n")
+        elif args.pipeline_control:
+            pc_dir = Path(args.pipeline_control)
+            pc_dir.mkdir(parents=True, exist_ok=True)
+            (pc_dir / "RELION_JOB_EXIT_SUCCESS").write_text("SUCCESS\n")
         print(f"relion_neon_gui_tool ({args.tool}) completed cleanly -> {out_dir}", flush=True)
+    except JobAbortedError as exc:
+        print(f"[relion_neon_gui_tool] ({args.tool}) aborted: {exc}", flush=True)
+        abort_dir = Path(args.pipeline_control) if args.pipeline_control else (_ABORT_CHECK_DIR or out_dir)
+        if is_external or args.pipeline_control or _ABORT_CHECK_DIR:
+            abort_dir.mkdir(parents=True, exist_ok=True)
+            for stale in ("RELION_JOB_EXIT_SUCCESS", "RELION_JOB_EXIT_FAILURE"):
+                try:
+                    (abort_dir / stale).unlink()
+                except OSError:
+                    pass
+            (abort_dir / "RELION_JOB_EXIT_ABORTED").write_text("ABORTED\n")
+        sys.exit(2)
     except Exception as exc:
         print(f"ERROR in relion_neon_gui_tool ({args.tool}): {exc}", file=sys.stderr, flush=True)
         fail_dir = Path(args.pipeline_control) if args.pipeline_control else out_dir

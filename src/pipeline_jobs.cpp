@@ -829,10 +829,10 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 				for (int icom = 0; icom < commands.size(); icom++)
 				{
 					// Fail-fast suffix on non-final commands in multi-step jobs so a failed pre-step
-					// writes RELION_JOB_EXIT_FAILURE and never falls through to a later SUCCESS step.
+					// writes RELION_JOB_EXIT_FAILURE (unless already aborted) and never falls through to a later SUCCESS step.
 					const bool need_fail_fast = (commands.size() > 1 && icom + 1 < (int)commands.size());
 					const std::string fail_fast = (need_fail_fast && !is_csh)
-					                              ? (" || { touch " + outputname + RELION_JOB_EXIT_FAILURE + "; exit 1; }")
+					                              ? (" || { [ -f \"" + outputname + RELION_JOB_EXIT_ABORTED + "\" ] || touch \"" + outputname + RELION_JOB_EXIT_FAILURE + "\"; exit 1; }")
 					                              : "";
 					// For multiple relion mpi commands: add multiple lines from the XXXcommandXXX template
 					if ((commands[icom]).find("relion_") != std::string::npos &&
@@ -852,7 +852,7 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 					if (need_fail_fast && is_csh)
 					{
 						fo << "if ($status != 0) then" << std::endl;
-						fo << "  touch " << outputname << RELION_JOB_EXIT_FAILURE << std::endl;
+						fo << "  if (! -e \"" << outputname << RELION_JOB_EXIT_ABORTED << "\") touch \"" << outputname << RELION_JOB_EXIT_FAILURE << "\"" << std::endl;
 						fo << "  exit 1" << std::endl;
 						fo << "endif" << std::endl;
 					}
@@ -906,27 +906,33 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 		}
 	}
 
-	// Detect multi-step Warp chains so non-final steps never touch RELION_JOB_EXIT_SUCCESS early
-	bool is_warp_multistep = false;
+	// Detect multi-step Neon/Warp chains so non-final steps never touch RELION_JOB_EXIT_SUCCESS early,
+	// while propagating RELION_ABORT_CHECK_DIR so every step still honours RELION_JOB_ABORT_NOW.
+	bool is_neon_multistep = false;
 	if (commands.size() > 1)
 	{
 		for (size_t icom = 0; icom < commands.size(); icom++)
 		{
-			if (commands[icom].find("relion_warp") != std::string::npos)
+			if (commands[icom].find("relion_warp") != std::string::npos ||
+			    commands[icom].find("relion_neon_gui_tool") != std::string::npos)
 			{
-				is_warp_multistep = true;
+				is_neon_multistep = true;
 				break;
 			}
 		}
 	}
+	if (is_neon_multistep)
+	{
+		job_env_vars["RELION_ABORT_CHECK_DIR"] = outputname;
+	}
 
 	// Add the --pipeline_control argument to all relion_ programs
 	// (Skip standalone Neon Python CLIs that do not accept --pipeline_control; relion_neon_gui_tool DOES accept it.)
-	// For multi-step Warp chains, attach --pipeline_control ONLY to the final command so intermediate steps
+	// For multi-step Neon/Warp chains, attach --pipeline_control ONLY to the final command so intermediate steps
 	// cannot prematurely write RELION_JOB_EXIT_SUCCESS before post-processing/restoration completes.
 	for (int icom = 0; icom < commands.size(); icom++)
 	{
-		if (is_warp_multistep && icom + 1 < (int)commands.size())
+		if (is_neon_multistep && icom + 1 < (int)commands.size())
 			continue;
 		if ((commands[icom]).find("relion_") != std::string::npos &&
 		    (commands[icom]).find("relion_spisonet_neon") == std::string::npos &&
@@ -1015,8 +1021,8 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 			final_command += one_command;
 			if (icom == commands.size() - 1)
 			{
-				if (is_warp_multistep)
-					final_command = "( " + final_command + " ) || touch " + outputname + RELION_JOB_EXIT_FAILURE + " & ";
+				if (is_neon_multistep)
+					final_command = "( " + final_command + " ) || { [ -f \"" + outputname + RELION_JOB_EXIT_ABORTED + "\" ] || touch \"" + outputname + RELION_JOB_EXIT_FAILURE + "\"; } & ";
 				else
 					final_command += " & "; // end by putting composite job in the background
 			}
@@ -1830,6 +1836,8 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 		outputName = outputname;
 		Node node_mc(outputname + "corrected_micrographs.star", LABEL_MOCORR_MICS);
 		outputNodes.push_back(node_mc);
+		Node node_ctf(outputname + "micrographs_ctf.star", LABEL_CTFFIND_MICS);
+		outputNodes.push_back(node_ctf);
 		Node node_log(outputname + "logfile.pdf", LABEL_MOCORR_LOG);
 		outputNodes.push_back(node_log);
 
@@ -1839,9 +1847,11 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 		if (is_single_pass)
 		{
 			bool has_picker = (joboptions["neon_warp_picker"].getString().find("None") == std::string::npos);
-			outputNodes.push_back(Node(outputname + "micrographs_ctf.star", LABEL_CTFFIND_MICS));
 			if (has_picker)
+			{
 				outputNodes.push_back(Node(outputname + "autopick.star", LABEL_AUTOPICK_COORDS));
+				outputNodes.push_back(Node(outputname + "picking_logfile.pdf", LABEL_AUTOPICK_LOG));
+			}
 			int ext_box_chk = (int)joboptions["neon_warp_extract_box"].getNumber(error_message);
 			if (error_message != "") return false;
 			if (has_picker && ext_box_chk > 0)
@@ -6665,7 +6675,13 @@ Sometimes, it is also useful to provide an ad-hoc low-pass filter (option below)
 In such cases, set this option to Yes and provide an ad-hoc filter as described below.");
 	joboptions["low_pass"] = JobOption("Ad-hoc low-pass filter (A):",5,1,40,1,"This option allows one to low-pass filter the map at a user-provided frequency (in Angstroms). When using a resolution that is higher than the gold-standard FSC-reported resolution, take care not to interpret noise in the map for signal...");
 
-	// RELION-5 Neon: Post-hoc spIsoNet, 3DFSC/orientation diagnostics, and opt-in GPU PostProcess
+	// RELION-5 Neon: Automated solvent masking, Post-hoc spIsoNet, 3DFSC/orientation diagnostics, and opt-in GPU PostProcess
+	joboptions["do_neon_auto_mask"] = JobOption("Auto-generate solvent mask (Neon)?", false, "Automatically generate a soft solvent mask directly from the two unfiltered half-maps (15 A low-pass + background-sigma/v999 threshold + soft raised-cosine edge, saving PostProcess/jobXXX/postprocess_automask.mrc as a Mask3D output node). Leave Solvent mask blank on the I/O tab when enabled.");
+	joboptions["neon_automask_lowpass"] = JobOption("Auto-mask low-pass (A):", std::string("15"), "Low-pass filter resolution in Angstroms used to build the automated solvent mask (default 15 A).");
+	joboptions["neon_automask_extend"] = JobOption("Auto-mask extend (A):", std::string("6"), "Extend the binary auto-mask by this many Angstroms before adding the soft edge (default 6 A).");
+	joboptions["neon_automask_edge"] = JobOption("Auto-mask soft edge (A):", std::string("12"), "Auto-mask parameters (all in Angstroms): Field 1 = Low-pass filter (default 15 A); Field 2 = Extend binary mask (default 6 A); Field 3 = Raised-cosine soft edge width (default 12 A).");
+	joboptions["neon_automask_thresh"] = JobOption("Auto-mask threshold (-1 = auto):", std::string("-1"), "Optional density threshold on the low-pass filtered average map. Leave at -1 for automatic max(mu_bg + 5*sigma_bg, 0.15*v999) thresholding.");
+
 	joboptions["do_neon_posthoc_spisonet"] = JobOption("Run post-hoc spIsoNet anisotropy restore?", false, "Run RELION-5 Neon post-hoc spIsoNet fixed-AMP anisotropy restoration on the two half-maps (30-100x faster and sharper than in-loop spIsoNet!) and post-process the restored half-maps (standardized --auto_bfac --autob_lowres 10) alongside standard PostProcess.");
 	joboptions["neon_spisonet_epochs"] = JobOption("spIsoNet epochs:", std::string("5"), "Number of spIsoNet AMP self-supervised training epochs (default 5).");
 	joboptions["neon_spisonet_nsub"] = JobOption("spIsoNet subvolumes:", std::string("200"), "Number of 3D training subvolumes per epoch (default 200).");
@@ -6687,15 +6703,50 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 
 	command="`which relion_postprocess`";
 
-	// Input mask
-	if (joboptions["fn_mask"].getString() == "")
+	// Input mask (manual mask on I/O tab OR Neon automated solvent masking)
+	const bool do_neon_automask = (joboptions.find("do_neon_auto_mask") != joboptions.end() &&
+	                               joboptions["do_neon_auto_mask"].getBoolean());
+	std::string effective_mask = joboptions["fn_mask"].getString();
+	if (do_neon_automask)
 	{
-		error_message = "ERROR: empty field for input mask...";
-		return false;
+		if (effective_mask != "")
+		{
+			error_message = "ERROR: Provide either a Solvent mask on the I/O tab OR enable Auto-generate solvent mask (Neon), not both.";
+			return false;
+		}
+		float am_lp = joboptions["neon_automask_lowpass"].getNumber(error_message);
+		if (error_message != "") return false;
+		float am_ext = joboptions["neon_automask_extend"].getNumber(error_message);
+		if (error_message != "") return false;
+		float am_edge = joboptions["neon_automask_edge"].getNumber(error_message);
+		if (error_message != "") return false;
+		float am_thr = joboptions["neon_automask_thresh"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (am_lp <= 0.f || am_ext < 0.f || am_edge < 0.f)
+		{
+			error_message = "ERROR: Auto-mask parameters require low-pass > 0, extend >= 0, and soft edge >= 0 (in Angstroms).";
+			return false;
+		}
+		command += " --auto_mask";
+		command += " --automask_lowpass " + joboptions["neon_automask_lowpass"].getString();
+		command += " --automask_extend " + joboptions["neon_automask_extend"].getString();
+		command += " --automask_edge " + joboptions["neon_automask_edge"].getString();
+		if (am_thr >= 0.f)
+			command += " --automask_threshold " + joboptions["neon_automask_thresh"].getString();
+		effective_mask = outputname + "postprocess_automask.mrc";
+		outputNodes.push_back(Node(effective_mask, LABEL_MASK3D_MASK));
 	}
-	command += " --mask " + joboptions["fn_mask"].getString();
-	Node node3(joboptions["fn_mask"].getString(), joboptions["fn_mask"].node_type);
-	inputNodes.push_back(node3);
+	else
+	{
+		if (effective_mask == "")
+		{
+			error_message = "ERROR: empty field for input mask... (or enable Auto-generate solvent mask on the Neon tab)";
+			return false;
+		}
+		command += " --mask " + effective_mask;
+		Node node3(effective_mask, joboptions["fn_mask"].node_type);
+		inputNodes.push_back(node3);
+	}
 
 	// Input half map (one of them)
 	FileName fn_half1 = joboptions["fn_in"].getString();
@@ -6774,8 +6825,10 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 	// Other arguments for postprocessing
 	command += " " + joboptions["other_args"].getString();
 
-	// Optional RELION-5 Neon Version B pre-steps (run BEFORE relion_postprocess so
-	// RELION_JOB_EXIT_SUCCESS is written ONLY after all steps complete!)
+	// Optional RELION-5 Neon Version B companion steps.
+	// When Auto-mask is enabled, run relion_postprocess FIRST so postprocess_automask.mrc exists
+	// for spIsoNet / diag_orient; otherwise preserve original ordering (pre-steps then relion_postprocess).
+	std::vector<std::string> neon_extra_cmds;
 	if (joboptions.find("do_neon_posthoc_spisonet") != joboptions.end() &&
 	    joboptions["do_neon_posthoc_spisonet"].getBoolean())
 	{
@@ -6792,12 +6845,12 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 		sp_cmd += " --o " + outputname;
 		sp_cmd += " --in_3dref " + fn_half1;
 		sp_cmd += " --half2 " + fn_half2;
-		sp_cmd += " --in_mask " + joboptions["fn_mask"].getString();
+		sp_cmd += " --in_mask " + effective_mask;
 		sp_cmd += " --angpix " + joboptions["angpix"].getString();
 		sp_cmd += " --epochs " + integerToString(sp_ep);
 		sp_cmd += " --n_subvolume " + integerToString(sp_ns);
 		sp_cmd += " --gpu \"" + joboptions["neon_spisonet_gpu"].getString() + "\"";
-		commands.push_back(sp_cmd);
+		neon_extra_cmds.push_back(sp_cmd);
 
 		outputNodes.push_back(Node(outputname + "spisonet_half1_class001_unfil.mrc", LABEL_REFINE3D_HALFMAP));
 		outputNodes.push_back(Node(outputname + "spisonet_postprocess_masked.mrc", LABEL_POST_MASKED));
@@ -6811,7 +6864,7 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 		diag_cmd += " --o " + outputname;
 		diag_cmd += " --in_3dref " + fn_half1;
 		diag_cmd += " --half2 " + fn_half2;
-		diag_cmd += " --in_mask " + joboptions["fn_mask"].getString();
+		diag_cmd += " --in_mask " + effective_mask;
 		diag_cmd += " --angpix " + joboptions["angpix"].getString();
 		diag_cmd += " --j " + integerToString(pp_nr_threads);
 		const std::string fn_dp = joboptions["fn_neon_diag_parts"].getString();
@@ -6820,10 +6873,21 @@ bool RelionJob::getCommandsPostprocessJob(std::string &outputname, std::vector<s
 			diag_cmd += " --in_parts " + fn_dp;
 			inputNodes.push_back(Node(fn_dp, joboptions["fn_neon_diag_parts"].node_type));
 		}
-		commands.push_back(diag_cmd);
+		neon_extra_cmds.push_back(diag_cmd);
 	}
 
-	commands.push_back(command);
+	if (do_neon_automask)
+	{
+		commands.push_back(command);
+		for (size_t i = 0; i < neon_extra_cmds.size(); i++)
+			commands.push_back(neon_extra_cmds[i]);
+	}
+	else
+	{
+		for (size_t i = 0; i < neon_extra_cmds.size(); i++)
+			commands.push_back(neon_extra_cmds[i]);
+		commands.push_back(command);
+	}
 	return prepareFinalCommand(outputname, commands, final_command, do_makedir, error_message);
 }
 

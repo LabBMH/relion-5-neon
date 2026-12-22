@@ -40,9 +40,9 @@ int StdOutDisplay::handle(int ev)
 			int w = relion_neon::scaled(860);
 			int h = relion_neon::scaled(480);
 			relion_neon::clampWindowToWorkArea(w, h);
-			if (fn_file == "run.out")
+			if (fn_file == "run.out" || fn_file == "run.err")
 			{
-				// Strip '\r' in memory (zero shell spawns, zero .gui_tmpstd on NAS)
+				// Strip '\r' and ANSI CSI escapes in memory (zero shell spawns, zero .gui_tmpstd on NAS)
 				NoteEditorWindow* win = new NoteEditorWindow(w, h, fn.c_str(), fn.c_str(), false, true);
 				win->show();
 				return 1;
@@ -1309,10 +1309,20 @@ static void Gui_Timer_CB(void *userdata)
 	    pipeline.processList[current_job].status == PROC_RUNNING)
 		o->fillStdOutAndErr();
 
-	// Check for job completion if the pipeline has been changed
-
+	// Check for job completion whenever the pipeline changed OR any job is currently running.
+	// checkProcessCompletion() only stat()s PROC_RUNNING jobs and performs zero pipeline I/O
+	// or redraws unless a job actually finished/failed/aborted or PIPELINE_HAS_CHANGED exists.
 	if (exists(PIPELINE_HAS_CHANGED))
+	{
 		o->updateJobLists();
+		o->fillStdOutAndErr();
+	}
+	else if (!running_processes.empty() && pipeline.checkProcessCompletion())
+	{
+		o->fillRunningJobLists();
+		o->fillToAndFromJobLists();
+		o->fillStdOutAndErr();
+	}
 
 	// Refresh every so many seconds (if not paused)
 	if (o->update_every_sec > 0)
@@ -1585,7 +1595,7 @@ void GuiMainWindow::fillStdOutAndErr()
 
 	std::string err_text;
 	bool err_exists = false;
-	if (relion_neon::readTailIfChanged(fn_err, 10, false, stderr_cache, err_text, err_exists))
+	if (relion_neon::readTailIfChanged(fn_err, 10, true, stderr_cache, err_text, err_exists))
 	{
 		if (err_exists)
 		{

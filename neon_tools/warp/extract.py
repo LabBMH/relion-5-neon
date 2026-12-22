@@ -18,9 +18,12 @@ from typing import Any
 from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
 from .motion_ctf import discover_warp_meta_dir
 from .perf_io import (
+    ProgressReporter,
     TelemetryTracker,
     atomic_copy_file,
+    check_job_aborted,
     local_task_dir,
+    run_subprocess_checked,
     stage_gain_corrected_movie_streaming,
     wait_for_mrcs_ready,
 )
@@ -244,7 +247,8 @@ def run_extract(args: argparse.Namespace) -> int:
                 cmd.append(args.gpu)
 
         with TelemetryTracker("extract_micrograph", task_dir_local=True) as tel:
-            p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+            print(f"[relion_warp extract] Extracting particles from aligned micrographs via relion_preprocess...", flush=True)
+            p = run_subprocess_checked(cmd, env=_sanitized_env())
             if p.returncode != 0:
                 raise RuntimeError(f"relion_preprocess micrograph extraction failed (rc={p.returncode})")
 
@@ -339,7 +343,9 @@ def run_extract(args: argparse.Namespace) -> int:
                 dose_pf = float(manifest.get("dose_per_frame", 1.0))
                 bin_f = float(manifest.get("bin_factor", 1.0))
 
-                for st in rows_by_stem.keys():
+                gain_prog = ProgressReporter("extract/gain-stage", len(rows_by_stem))
+                for idx_g, st in enumerate(rows_by_stem.keys(), start=1):
+                    gain_prog.update(idx_g, st)
                     xml_src = warp_meta / f"{st}.xml"
                     if not xml_src.is_file():
                         continue
@@ -424,17 +430,25 @@ def run_extract(args: argparse.Namespace) -> int:
                 sub_q.mkdir(parents=True, exist_ok=True)
                 cmd.extend(["--task_dir", str(sub_q)])
 
-            p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+            print(
+                f"[relion_warp extract] Running WarpTools fs_export_particles "
+                f"({n_total_coords} particles across {len(rows_by_stem)} movie(s), box={box_out})...",
+                flush=True,
+            )
+            p = run_subprocess_checked(cmd, env=_sanitized_env())
             if p.returncode != 0 and perdevice > 1:
+                print("[relion_warp extract] Retrying fs_export_particles with --perdevice 1...", flush=True)
                 idx_pd = cmd.index("--perdevice") + 1
                 cmd[idx_pd] = "1"
-                p = subprocess.run(cmd, env=_sanitized_env(), check=False)
+                p = run_subprocess_checked(cmd, env=_sanitized_env())
             if p.returncode != 0:
                 raise RuntimeError(f"WarpTools fs_export_particles failed (rc={p.returncode})")
 
             # Verify every .mrcs stack is completely flushed and move cleanly into Extract/jobXXX/Particles/
             src_parts_dir = active_proc_dir / "particles"
-            for st, rows in rows_by_stem.items():
+            mrcs_prog = ProgressReporter("extract/verify-mrcs", len(rows_by_stem))
+            for idx_r, (st, rows) in enumerate(rows_by_stem.items(), start=1):
+                mrcs_prog.update(idx_r, st)
                 if not rows:
                     continue
                 src_mrcs = src_parts_dir / f"{st}.mrcs"

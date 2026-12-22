@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from .motion_ctf import _probe_movie_dims
+from .perf_io import ProgressReporter
 from .reporting import write_motion_ctf_pdf
 from .star_io import (
     StarBlock,
@@ -78,7 +79,9 @@ def run_import_polish(args: argparse.Namespace) -> int:
     mic_rel_by_stem: dict[str, str] = {}
     tot_motions, early_motions, defocus_ums, astigs, ctf_res, mask_pcts = [], [], [], [], [], []
 
-    for xml_p in xml_files:
+    prog_ip = ProgressReporter("import-polish", len(xml_files))
+    for idx_x, xml_p in enumerate(xml_files, start=1):
+        prog_ip.update(idx_x, xml_p.stem)
         stem = xml_p.stem
         raw_movie = movie_by_stem.get(stem)
         if raw_movie is None:

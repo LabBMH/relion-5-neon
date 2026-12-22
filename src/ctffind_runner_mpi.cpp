@@ -313,6 +313,7 @@ void CtffindRunnerMpi::run()
 
 			// Multi-node strided index counter (used only when local_size < node->size)
 			std::atomic<long int> strided_step(0);
+			long int last_bar_reported = 0;
 			std::vector<std::vector<CtffindMicrographResult> > thread_results((size_t)n_workers);
 			std::atomic<bool> has_error(false);
 			std::exception_ptr caught_ex;
@@ -360,11 +361,17 @@ void CtffindRunnerMpi::run()
 						if (single_node_dynamic)
 						{
 							long int finished = shm->completed_mics.fetch_add(1, std::memory_order_relaxed) + 1;
-							if (verb > 0 && (finished % barstep == 0 || finished == n_mics))
+							if (verb > 0)
 							{
+								const long int disp = (n_mics > 1) ? XMIPP_MIN(finished, n_mics - 1) : finished;
 #pragma omp critical(ctffind_mpi_progress_bar)
 								{
-									progress_bar(finished);
+									if (disp > last_bar_reported &&
+									    (disp - last_bar_reported >= barstep || last_bar_reported == 0))
+									{
+										last_bar_reported = disp;
+										progress_bar(disp);
+									}
 								}
 							}
 						}
@@ -373,8 +380,18 @@ void CtffindRunnerMpi::run()
 							long int done_rank = (long int)thread_results[tid].size();
 							long int est_total = XMIPP_MAX(1L, (n_mics + node->size - 1) / node->size);
 							long int rstep = XMIPP_MAX(1L, est_total / 60);
-							if (tid == 0 && (done_rank % rstep == 0))
-								progress_bar(XMIPP_MIN(done_rank * n_workers, est_total));
+							if (tid == 0)
+							{
+								const long int disp = (est_total > 1)
+									? XMIPP_MIN(done_rank * n_workers, est_total - 1)
+									: est_total;
+								if (disp > last_bar_reported &&
+								    (disp - last_bar_reported >= rstep || last_bar_reported == 0))
+								{
+									last_bar_reported = disp;
+									progress_bar(disp);
+								}
+							}
 						}
 					}
 					catch (...)
