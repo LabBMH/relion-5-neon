@@ -3105,11 +3105,18 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
 		}
         else if (joboptions["do_log"].getBoolean())
 		{
+#if defined(_CUDA_ENABLED)
 			if (joboptions["use_gpu"].getBoolean())
 			{
-				error_message ="ERROR: The Laplacian-of-Gaussian picker does not support GPU.";
+				command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+			}
+#else
+			if (joboptions["use_gpu"].getBoolean())
+			{
+				error_message ="ERROR: The Laplacian-of-Gaussian picker does not support GPU (compiled without CUDA).";
 				return false;
 			}
+#endif
 
 			label += ".log";
 

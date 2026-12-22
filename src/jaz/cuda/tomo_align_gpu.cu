@@ -1110,7 +1110,9 @@ __global__ __launch_bounds__(128, 4) void alignLbfgsDataTermKernelOpt(
 		int gridWidth,
 		int gridHeight,
 		double gridSpacingX,
-		double gridSpacingY)
+		double gridSpacingY,
+		const double* __restrict__ d_spatialFreqs,
+		int numSpatialFreqs)
 {
 	const int tid = threadIdx.x;
 	const int warpId = tid >> 5;
@@ -1296,6 +1298,31 @@ __global__ __launch_bounds__(128, 4) void alignLbfgsDataTermKernelOpt(
 					}
 				}
 			}
+			else if (DEF_TYPE == 3)
+			{
+				const double* dp_params = d_x + defBlock + def_rel_f;
+				const int K = numSpatialFreqs;
+				for (int i = 0; i < K; i++)
+				{
+					const double fx = __ldg(d_spatialFreqs + 2 * i    );
+					const double fy = __ldg(d_spatialFreqs + 2 * i + 1);
+					const double t = fx * plx + fy * ply;
+					double st, ct;
+					sincos(t, &st, &ct);
+					const double r0 = __ldg(dp_params + 2 * i    );
+					const double i0 = __ldg(dp_params + 2 * i + 1);
+					def_x_val += r0 * ct + i0 * st;
+					const double dt0 = -r0 * st + i0 * ct;
+					mx_x += dt0 * fx;
+					my_x += dt0 * fy;
+					const double r1 = __ldg(dp_params + 2 * (K + i)    );
+					const double i1 = __ldg(dp_params + 2 * (K + i) + 1);
+					def_y_val += r1 * ct + i1 * st;
+					const double dt1 = -r1 * st + i1 * ct;
+					mx_y += dt1 * fx;
+					my_y += dt1 * fy;
+				}
+			}
 
 			const size_t orig2d_idx = (static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f)) * 2ULL;
 			const double dp_x = (plx + def_x_val) - __ldg(d_original2DPos + orig2d_idx    );
@@ -1411,6 +1438,34 @@ __global__ __launch_bounds__(128, 4) void alignLbfgsDataTermKernelOpt(
 						atomicAddDouble(g11 + 1, vx3 * vy1 * g0d);
 						atomicAddDouble(g11 + 2, vx1 * vy3 * g0d);
 						atomicAddDouble(g11 + 3, vx3 * vy3 * g0d);
+					}
+				}
+			}
+			else if (DEF_TYPE == 3)
+			{
+				gx = (mx_x + 1.0) * g0x + mx_y * g0y;
+				gy = my_x * g0x + (my_y + 1.0) * g0y;
+				if (g0x != 0.0 || g0y != 0.0)
+				{
+					double* dst_def = d_gradAndCost + defBlock + def_rel_f;
+					const int K = numSpatialFreqs;
+					for (int i = 0; i < K; i++)
+					{
+						const double fx = __ldg(d_spatialFreqs + 2 * i    );
+						const double fy = __ldg(d_spatialFreqs + 2 * i + 1);
+						const double t = fx * plx + fy * ply;
+						double st, ct;
+						sincos(t, &st, &ct);
+						if (g0x != 0.0)
+						{
+							atomicAddDouble(dst_def + 2 * i    , ct * g0x);
+							atomicAddDouble(dst_def + 2 * i + 1, st * g0x);
+						}
+						if (g0y != 0.0)
+						{
+							atomicAddDouble(dst_def + 2 * (K + i)    , ct * g0y);
+							atomicAddDouble(dst_def + 2 * (K + i) + 1, st * g0y);
+						}
 					}
 				}
 			}
@@ -1657,7 +1712,9 @@ __global__ void alignLbfgsDataTermKernel(
 		int gridWidth,
 		int gridHeight,
 		double gridSpacingX,
-		double gridSpacingY)
+		double gridSpacingY,
+		const double* __restrict__ d_spatialFreqs,
+		int numSpatialFreqs)
 {
 	const int p = blockIdx.x * blockDim.x + threadIdx.x;
 	const int lane = threadIdx.x & 31;
@@ -1833,6 +1890,31 @@ __global__ void alignLbfgsDataTermKernel(
 					}
 				}
 			}
+			else if (defType == 3)
+			{
+				const double* dp_params = d_x + defBlock + def_rel_f;
+				const int K = numSpatialFreqs;
+				for (int i = 0; i < K; i++)
+				{
+					const double fx = d_spatialFreqs[2 * i    ];
+					const double fy = d_spatialFreqs[2 * i + 1];
+					const double t = fx * plx + fy * ply;
+					double st, ct;
+					sincos(t, &st, &ct);
+					const double r0 = dp_params[2 * i    ];
+					const double i0 = dp_params[2 * i + 1];
+					def_x_val += r0 * ct + i0 * st;
+					const double dt0 = -r0 * st + i0 * ct;
+					mx_x += dt0 * fx;
+					my_x += dt0 * fy;
+					const double r1 = dp_params[2 * (K + i)    ];
+					const double i1 = dp_params[2 * (K + i) + 1];
+					def_y_val += r1 * ct + i1 * st;
+					const double dt1 = -r1 * st + i1 * ct;
+					mx_y += dt1 * fx;
+					my_y += dt1 * fy;
+				}
+			}
 
 			const double dp_x = (plx + def_x_val) - p0x;
 			const double dp_y = (ply + def_y_val) - p0y;
@@ -1917,6 +1999,30 @@ __global__ void alignLbfgsDataTermKernel(
 					atomicAddDouble(g11 + 1, vx3 * vy1 * g0d);
 					atomicAddDouble(g11 + 2, vx1 * vy3 * g0d);
 					atomicAddDouble(g11 + 3, vx3 * vy3 * g0d);
+				}
+			}
+			else if (defType == 3)
+			{
+				if (g0x != 0.0 || g0y != 0.0)
+				{
+					double* dst_def = d_gradAndCost + defBlock + def_rel_f;
+					const int K = numSpatialFreqs;
+					for (int i = 0; i < K; i++)
+					{
+						const double t = d_spatialFreqs[2 * i] * plx + d_spatialFreqs[2 * i + 1] * ply;
+						double st, ct;
+						sincos(t, &st, &ct);
+						if (g0x != 0.0)
+						{
+							atomicAddDouble(dst_def + 2 * i    , ct * g0x);
+							atomicAddDouble(dst_def + 2 * i + 1, st * g0x);
+						}
+						if (g0y != 0.0)
+						{
+							atomicAddDouble(dst_def + 2 * (K + i)    , ct * g0y);
+							atomicAddDouble(dst_def + 2 * (K + i) + 1, st * g0y);
+						}
+					}
 				}
 			}
 
@@ -2640,6 +2746,7 @@ struct TomoAlignLbfgsGpuContext::Impl
 	double* d_original2DPos = nullptr;
 	double* d_basis = nullptr;
 	double* d_centProj = nullptr;
+	double* d_spatialFreqs = nullptr;
 
 	AlignGpuFrameMats* d_frameMats = nullptr;
 	double* d_x = nullptr;
@@ -2692,7 +2799,9 @@ struct TomoAlignLbfgsGpuContext::Impl
 				cfg.deform.gridWidth,
 				cfg.deform.gridHeight,
 				cfg.deform.gridSpacingX,
-				cfg.deform.gridSpacingY);
+				cfg.deform.gridSpacingY,
+				d_spatialFreqs,
+				cfg.deform.numSpatialFreqs);
 	}
 
 	bool enqueueFastSequence(cudaStream_t targetStream, bool throwOnError) const
@@ -2782,13 +2891,15 @@ struct TomoAlignLbfgsGpuContext::Impl
 			{
 				if (defTypeInt == 0)      launchSpecializedDataTerm<0, true>(targetStream, partialsPtr);
 				else if (defTypeInt == 1) launchSpecializedDataTerm<1, true>(targetStream, partialsPtr);
-				else                      launchSpecializedDataTerm<2, true>(targetStream, partialsPtr);
+				else if (defTypeInt == 2) launchSpecializedDataTerm<2, true>(targetStream, partialsPtr);
+				else                      launchSpecializedDataTerm<3, true>(targetStream, partialsPtr);
 			}
 			else
 			{
 				if (defTypeInt == 0)      launchSpecializedDataTerm<0, false>(targetStream, partialsPtr);
 				else if (defTypeInt == 1) launchSpecializedDataTerm<1, false>(targetStream, partialsPtr);
-				else                      launchSpecializedDataTerm<2, false>(targetStream, partialsPtr);
+				else if (defTypeInt == 2) launchSpecializedDataTerm<2, false>(targetStream, partialsPtr);
+				else                      launchSpecializedDataTerm<3, false>(targetStream, partialsPtr);
 			}
 			if (!checkCuda(cudaGetLastError(), "alignLbfgsDataTermKernelOpt"))
 				return false;
@@ -2920,6 +3031,7 @@ void TomoAlignLbfgsGpuContext::release()
 	safeCudaFree(impl_->d_gradAndCost);
 	safeCudaFree(impl_->d_x);
 	safeCudaFree(impl_->d_frameMats);
+	safeCudaFree(impl_->d_spatialFreqs);
 	safeCudaFree(impl_->d_centProj);
 	safeCudaFree(impl_->d_basis);
 	safeCudaFree(impl_->d_original2DPos);
@@ -2975,6 +3087,15 @@ bool TomoAlignLbfgsGpuContext::init(
 	{
 		if (cfg.deform.gridWidth < 2 || cfg.deform.gridHeight < 2 ||
 		    cfg.dc != 8 * cfg.deform.gridWidth * cfg.deform.gridHeight)
+		{
+			return false;
+		}
+	}
+	else if (cfg.deform.type == AlignGpuDeformType::Fourier)
+	{
+		if (cfg.deform.numSpatialFreqs <= 0 ||
+		    static_cast<int>(cfg.deform.spatialFreqs.size()) != 2 * cfg.deform.numSpatialFreqs ||
+		    cfg.dc != 4 * cfg.deform.numSpatialFreqs)
 		{
 			return false;
 		}
@@ -3072,6 +3193,17 @@ bool TomoAlignLbfgsGpuContext::init(
 	{
 		release();
 		return false;
+	}
+
+	if (cfg.deform.type == AlignGpuDeformType::Fourier)
+	{
+		const size_t sf_bytes = static_cast<size_t>(cfg.deform.numSpatialFreqs) * 2ULL * sizeof(double);
+		if (!checkCudaPreFlight(cudaMalloc(&impl_->d_spatialFreqs, sf_bytes), "cudaMalloc(d_spatialFreqs)", verbose) ||
+		    !checkCudaPreFlight(cudaMemcpy(impl_->d_spatialFreqs, cfg.deform.spatialFreqs.data(), sf_bytes, cudaMemcpyHostToDevice), "cudaMemcpy(d_spatialFreqs)", verbose))
+		{
+			release();
+			return false;
+		}
 	}
 
 	if (useBlockPartials)
@@ -3391,7 +3523,9 @@ double TomoAlignLbfgsGpuContext::evalDataTerm(
 				cfg.deform.gridWidth,
 				cfg.deform.gridHeight,
 				cfg.deform.gridSpacingX,
-				cfg.deform.gridSpacingY);
+				cfg.deform.gridSpacingY,
+				impl_->d_spatialFreqs,
+				cfg.deform.numSpatialFreqs);
 		requireCudaRuntime(cudaGetLastError(), "alignLbfgsDataTermKernel");
 	}
 

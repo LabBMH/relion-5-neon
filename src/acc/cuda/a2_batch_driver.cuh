@@ -1551,10 +1551,12 @@ inline bool e2LocalEligible(MlClass *inst)
 {
 	MlOptimiser *b = inst->baseMLO;
 	const bool helix_e2 = b->do_helical_refine && relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat();
+	const int e2_ext = e2::extendedMode();
 	const bool prior_sig_ok = helix_e2
 		? (b->mymodel.sigma2_tilt > 0. && b->mymodel.sigma2_psi > 0.)
 		: (b->mymodel.sigma2_rot > 0. && b->mymodel.sigma2_tilt > 0. && b->mymodel.sigma2_psi > 0.);
-	const int min_hp_order = helix_e2 ? 2 : 3;
+	const int min_hp_order = (e2_ext > 0) ? 1 : (helix_e2 ? 2 : 3);
+	const bool relax_ok = !b->sampling.isRelax || (e2_ext > 0);
 	return e2::mode() > 0 &&
 			(e2::mode() == 2 || (coarsePixelsMin(b) <= e2::maxP() &&
 			                     (relion_cuda::allowsTf32(inst->bundle->compute_capability_major) || e2::allowFp32() ||
@@ -1562,7 +1564,7 @@ inline bool e2LocalEligible(MlClass *inst)
 			!ccIteration(b) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
 			b->mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
 			prior_sig_ok &&
-			!b->sampling.isRelax && b->sampling.healpix_order >= min_hp_order &&
+			relax_ok && b->sampling.healpix_order >= min_hp_order &&
 			!b->mydata.is_tomo && (!b->do_helical_refine || helix_e2) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 #ifdef RELION_PPS_EXP
@@ -2007,7 +2009,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 								}
 								LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
-								if (e2::mode() == 2 || grad_resilient_mode == 2)
+								if (e2::mode() == 2 || grad_resilient_mode == 2 || e2::extendedMode() == 2)
 								{
 									static std::atomic<unsigned long long> e2_gchk_ctr{0};
 									if ((e2_gchk_ctr.fetch_add(1, std::memory_order_relaxed) & 15ULL) == 0ULL)
@@ -2564,8 +2566,8 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 					}
 					LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
-					// Optional E2=2 / RELION_E2_GRAD_RESILIENT=2 live self-check against production d2c_tiled on sampled subblocks (both 1-band and 2-band)
-					if (e2::mode() == 2 || grad_resilient_mode == 2)
+					// Optional E2=2 / RELION_E2_GRAD_RESILIENT=2 / RELION_E2_EXTENDED=2 live self-check against production d2c_tiled on sampled subblocks (both 1-band and 2-band)
+					if (e2::mode() == 2 || grad_resilient_mode == 2 || e2::extendedMode() == 2)
 					{
 						static std::atomic<unsigned long long> e2_chk_ctr{0};
 						if ((e2_chk_ctr.fetch_add(1, std::memory_order_relaxed) & 15ULL) == 0ULL)

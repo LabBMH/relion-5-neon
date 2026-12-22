@@ -14,6 +14,8 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <map>
+#include <mutex>
 #include <new>
 
 #include "src/ml_optimiser.h"
@@ -1497,4 +1499,350 @@ void AutoPickerCuda::autoPickOneMicrograph(FileName &fn_mic, long int imic, Imag
 		basePckr->timer.toc(basePckr->TIMING_B9);
 #endif
 	}
+}
+
+namespace {
+
+__global__ void k_logWindowScaleCtf(
+	const cufftDoubleComplex *__restrict__ src_f,
+	cufftDoubleComplex *__restrict__ dst_f,
+	const double *__restrict__ d_fctf,
+	int mic_size,
+	int mic_fx,
+	int work_size,
+	int work_fx,
+	double inv_mic_npix)
+{
+	const size_t n = (size_t)work_size * (size_t)work_fx;
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n) return;
+	const int i = (int)(idx / (size_t)work_fx);
+	const int j = (int)(idx - (size_t)i * (size_t)work_fx);
+	const int ip = (i < work_fx) ? i : (i - work_size);
+	const int ii = (ip < 0) ? (ip + mic_size) : ip;
+	const cufftDoubleComplex s = src_f[(size_t)ii * (size_t)mic_fx + (size_t)j];
+	double re = s.x * inv_mic_npix;
+	double im = s.y * inv_mic_npix;
+	if (d_fctf != NULL)
+	{
+		const double c = d_fctf[idx];
+		re /= c;
+		im /= c;
+	}
+	dst_f[idx] = make_cuDoubleComplex(re, im);
+}
+
+__global__ void k_logMulWeight(
+	const cufftDoubleComplex *__restrict__ fmic,
+	const double *__restrict__ w,
+	cufftDoubleComplex *__restrict__ out_f,
+	size_t n)
+{
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n) return;
+	const cufftDoubleComplex v = fmic[idx];
+	const double wt = w[idx];
+	out_f[idx] = make_cuDoubleComplex(v.x * wt, v.y * wt);
+}
+
+__global__ void k_logInitBest(float *__restrict__ best_fom, float *__restrict__ best_size, size_t n)
+{
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n) return;
+	best_fom[idx] = -999.f;
+	best_size[idx] = -999.f;
+}
+
+__global__ void k_logAccumBest(
+	const double *__restrict__ maux,
+	float *__restrict__ best_fom,
+	float *__restrict__ best_size,
+	float diam_f,
+	size_t n)
+{
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n) return;
+	const double v = maux[idx];
+	if (v > (double)best_fom[idx])
+	{
+		best_fom[idx] = (float)v;
+		best_size[idx] = diam_f;
+	}
+}
+
+struct LoGGpuDeviceCache
+{
+	std::mutex mu;
+	int dev_id = -1;
+	cudaStream_t st = NULL;
+	int mic_size = 0;
+	int work_size = 0;
+	int n_diams = 0;
+	uint64_t weights_hash = 0;
+	cufftHandle plan_d2z = 0;
+	cufftHandle plan_z2d = 0;
+	bool has_d2z = false;
+	bool has_z2d = false;
+	double *d_mic_real = NULL;
+	cufftDoubleComplex *d_mic_fft = NULL;
+	cufftDoubleComplex *d_work_fmic = NULL;
+	cufftDoubleComplex *d_work_fft = NULL;
+	double *d_work_real = NULL;
+	double *d_fctf = NULL;
+	double *d_weights = NULL;
+	float *d_best_fom = NULL;
+	float *d_best_size = NULL;
+
+	void releaseLocked()
+	{
+		if (dev_id >= 0)
+			cudaSetDevice(dev_id);
+		if (st) cudaStreamSynchronize(st);
+		if (has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
+		if (has_d2z) { cufftDestroy(plan_d2z); has_d2z = false; }
+		if (d_best_size) { cudaFree(d_best_size); d_best_size = NULL; }
+		if (d_best_fom)  { cudaFree(d_best_fom);  d_best_fom = NULL; }
+		if (d_weights)   { cudaFree(d_weights);   d_weights = NULL; }
+		if (d_fctf)      { cudaFree(d_fctf);      d_fctf = NULL; }
+		if (d_work_real) { cudaFree(d_work_real); d_work_real = NULL; }
+		if (d_work_fft)  { cudaFree(d_work_fft);  d_work_fft = NULL; }
+		if (d_work_fmic) { cudaFree(d_work_fmic); d_work_fmic = NULL; }
+		if (d_mic_fft)   { cudaFree(d_mic_fft);   d_mic_fft = NULL; }
+		if (d_mic_real)  { cudaFree(d_mic_real);  d_mic_real = NULL; }
+		mic_size = work_size = n_diams = 0;
+		weights_hash = 0;
+		cudaGetLastError();
+	}
+
+	~LoGGpuDeviceCache()
+	{
+		// Avoid CUDA calls at static destruction time when CUDA runtime may already be torn down
+	}
+};
+
+static LoGGpuDeviceCache *getLoGGpuCache(int dev_id)
+{
+	static std::mutex reg_mu;
+	static std::map<int, LoGGpuDeviceCache*> reg;
+	std::lock_guard<std::mutex> lk(reg_mu);
+	auto it = reg.find(dev_id);
+	if (it != reg.end())
+		return it->second;
+	LoGGpuDeviceCache *c = new LoGGpuDeviceCache();
+	c->dev_id = dev_id;
+	reg[dev_id] = c;
+	return c;
+}
+
+} // anonymous namespace
+
+bool cudaAutoPickLoGComputeBestFomSize(
+	const RFLOAT *h_mic_real,
+	int mic_size,
+	int work_size,
+	const RFLOAT *h_fctf,
+	const std::vector<RFLOAT> &diams,
+	const std::vector<std::vector<RFLOAT> > &weights,
+	float *h_best_fom,
+	float *h_best_size,
+	int gpu_dev_id)
+{
+	if (gpu_dev_id < 0 || !h_mic_real || !h_best_fom || !h_best_size ||
+	    mic_size <= 0 || work_size <= 0 || work_size > mic_size ||
+	    diams.empty() || weights.size() != diams.size())
+		return false;
+
+	const int mic_fx = mic_size / 2 + 1;
+	const int work_fx = work_size / 2 + 1;
+	const size_t mic_npix = (size_t)mic_size * (size_t)mic_size;
+	const size_t mic_fsize = (size_t)mic_size * (size_t)mic_fx;
+	const size_t work_npix = (size_t)work_size * (size_t)work_size;
+	const size_t work_fsize = (size_t)work_size * (size_t)work_fx;
+	const int n_diams = (int)diams.size();
+	for (int d = 0; d < n_diams; d++)
+		if (weights[(size_t)d].size() != work_fsize)
+			return false;
+
+	// Full FNV-1a hash of all diams and Fourier weights to guarantee zero cache collisions
+	uint64_t whash = 1469598103934665603ULL;
+	whash ^= (uint64_t)n_diams; whash *= 1099511628211ULL;
+	whash ^= (uint64_t)work_fsize; whash *= 1099511628211ULL;
+	for (int d = 0; d < n_diams; d++)
+	{
+		const double dm = (double)diams[(size_t)d];
+		uint64_t db = 0;
+		std::memcpy(&db, &dm, sizeof(double));
+		whash ^= db; whash *= 1099511628211ULL;
+		const RFLOAT *wp = weights[(size_t)d].data();
+		for (size_t i = 0; i < work_fsize; i++)
+		{
+			const double wv = (double)wp[i];
+			uint64_t wb = 0;
+			std::memcpy(&wb, &wv, sizeof(double));
+			whash ^= wb; whash *= 1099511628211ULL;
+		}
+	}
+
+	LoGGpuDeviceCache *c = getLoGGpuCache(gpu_dev_id);
+	std::lock_guard<std::mutex> lk(c->mu);
+	ScopedCudaDeviceGuard dev_guard(true, gpu_dev_id);
+	if (!dev_guard.ok())
+		return false;
+
+	if (!c->st)
+	{
+		if (cudaStreamCreateWithFlags(&c->st, cudaStreamNonBlocking) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+
+	const bool need_alloc = (c->mic_size != mic_size || c->work_size != work_size ||
+	                         c->n_diams != n_diams || !c->has_d2z || !c->has_z2d);
+	if (need_alloc)
+	{
+		c->releaseLocked();
+		const size_t need_bytes =
+			mic_npix * sizeof(double) +
+			mic_fsize * sizeof(cufftDoubleComplex) +
+			2ULL * work_fsize * sizeof(cufftDoubleComplex) +
+			work_npix * sizeof(double) +
+			work_fsize * sizeof(double) +
+			(size_t)n_diams * work_fsize * sizeof(double) +
+			2ULL * work_npix * sizeof(float);
+		size_t mfree = 0, mtot = 0;
+		if (cudaMemGetInfo(&mfree, &mtot) != cudaSuccess || mfree < need_bytes * 2ULL + (256ULL << 20))
+		{
+			cudaGetLastError();
+			return false;
+		}
+		if (cudaMalloc(&c->d_mic_real,  mic_npix * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&c->d_mic_fft,   mic_fsize * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+		    cudaMalloc(&c->d_work_fmic, work_fsize * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+		    cudaMalloc(&c->d_work_fft,  work_fsize * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+		    cudaMalloc(&c->d_work_real, work_npix * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&c->d_fctf,      work_fsize * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&c->d_weights,   (size_t)n_diams * work_fsize * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&c->d_best_fom,  work_npix * sizeof(float)) != cudaSuccess ||
+		    cudaMalloc(&c->d_best_size, work_npix * sizeof(float)) != cudaSuccess)
+		{
+			c->releaseLocked();
+			return false;
+		}
+		if (cufftPlan2d(&c->plan_d2z, mic_size, mic_size, CUFFT_D2Z) != CUFFT_SUCCESS)
+		{
+			c->releaseLocked();
+			return false;
+		}
+		c->has_d2z = true;
+		if (cufftPlan2d(&c->plan_z2d, work_size, work_size, CUFFT_Z2D) != CUFFT_SUCCESS)
+		{
+			c->releaseLocked();
+			return false;
+		}
+		c->has_z2d = true;
+		if (cufftSetStream(c->plan_d2z, c->st) != CUFFT_SUCCESS ||
+		    cufftSetStream(c->plan_z2d, c->st) != CUFFT_SUCCESS)
+		{
+			c->releaseLocked();
+			return false;
+		}
+		c->mic_size = mic_size;
+		c->work_size = work_size;
+		c->n_diams = n_diams;
+		c->weights_hash = 0;
+	}
+
+	if (c->weights_hash != whash)
+	{
+		std::vector<double> flat_w((size_t)n_diams * work_fsize);
+		for (int d = 0; d < n_diams; d++)
+		{
+			const RFLOAT *src = weights[(size_t)d].data();
+			double *dst = flat_w.data() + (size_t)d * work_fsize;
+			for (size_t i = 0; i < work_fsize; i++)
+				dst[i] = (double)src[i];
+		}
+		if (cudaMemcpyAsync(c->d_weights, flat_w.data(), flat_w.size() * sizeof(double), cudaMemcpyHostToDevice, c->st) != cudaSuccess ||
+		    cudaStreamSynchronize(c->st) != cudaSuccess)
+		{
+			c->releaseLocked();
+			return false;
+		}
+		c->weights_hash = whash;
+	}
+
+	auto failSync = [&]() -> bool {
+		if (c->st) cudaStreamSynchronize(c->st);
+		cudaGetLastError();
+		return false;
+	};
+
+	// Upload micrograph real image (convert if RFLOAT is float)
+	if (sizeof(RFLOAT) == sizeof(double))
+	{
+		if (cudaMemcpyAsync(c->d_mic_real, h_mic_real, mic_npix * sizeof(double), cudaMemcpyHostToDevice, c->st) != cudaSuccess)
+			return failSync();
+	}
+	else
+	{
+		std::vector<double> tmp_mic(mic_npix);
+		for (size_t i = 0; i < mic_npix; i++) tmp_mic[i] = (double)h_mic_real[i];
+		if (cudaMemcpyAsync(c->d_mic_real, tmp_mic.data(), mic_npix * sizeof(double), cudaMemcpyHostToDevice, c->st) != cudaSuccess ||
+		    cudaStreamSynchronize(c->st) != cudaSuccess)
+			return failSync();
+	}
+
+	if (h_fctf != NULL)
+	{
+		if (sizeof(RFLOAT) == sizeof(double))
+		{
+			if (cudaMemcpyAsync(c->d_fctf, h_fctf, work_fsize * sizeof(double), cudaMemcpyHostToDevice, c->st) != cudaSuccess)
+				return failSync();
+		}
+		else
+		{
+			std::vector<double> tmp_ctf(work_fsize);
+			for (size_t i = 0; i < work_fsize; i++) tmp_ctf[i] = (double)h_fctf[i];
+			if (cudaMemcpyAsync(c->d_fctf, tmp_ctf.data(), work_fsize * sizeof(double), cudaMemcpyHostToDevice, c->st) != cudaSuccess ||
+			    cudaStreamSynchronize(c->st) != cudaSuccess)
+				return failSync();
+		}
+	}
+
+	if (cufftExecD2Z(c->plan_d2z, c->d_mic_real, c->d_mic_fft) != CUFFT_SUCCESS)
+		return failSync();
+
+	const int nthr = 256;
+	const int nblk_f = (int)((work_fsize + nthr - 1) / nthr);
+	const int nblk_r = (int)((work_npix + nthr - 1) / nthr);
+	k_logWindowScaleCtf<<<nblk_f, nthr, 0, c->st>>>(
+		c->d_mic_fft, c->d_work_fmic, h_fctf ? c->d_fctf : NULL,
+		mic_size, mic_fx, work_size, work_fx, 1.0 / (double)mic_npix);
+	if (cudaGetLastError() != cudaSuccess)
+		return failSync();
+	k_logInitBest<<<nblk_r, nthr, 0, c->st>>>(c->d_best_fom, c->d_best_size, work_npix);
+	if (cudaGetLastError() != cudaSuccess)
+		return failSync();
+
+	for (int d = 0; d < n_diams; d++)
+	{
+		k_logMulWeight<<<nblk_f, nthr, 0, c->st>>>(
+			c->d_work_fmic, c->d_weights + (size_t)d * work_fsize, c->d_work_fft, work_fsize);
+		if (cudaGetLastError() != cudaSuccess)
+			return failSync();
+		if (cufftExecZ2D(c->plan_z2d, c->d_work_fft, c->d_work_real) != CUFFT_SUCCESS)
+			return failSync();
+		k_logAccumBest<<<nblk_r, nthr, 0, c->st>>>(
+			c->d_work_real, c->d_best_fom, c->d_best_size, (float)diams[(size_t)d], work_npix);
+		if (cudaGetLastError() != cudaSuccess)
+			return failSync();
+	}
+
+	if (cudaMemcpyAsync(h_best_fom,  c->d_best_fom,  work_npix * sizeof(float), cudaMemcpyDeviceToHost, c->st) != cudaSuccess ||
+	    cudaMemcpyAsync(h_best_size, c->d_best_size, work_npix * sizeof(float), cudaMemcpyDeviceToHost, c->st) != cudaSuccess ||
+	    cudaStreamSynchronize(c->st) != cudaSuccess)
+		return failSync();
+	return true;
 }

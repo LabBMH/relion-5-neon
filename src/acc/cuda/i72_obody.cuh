@@ -682,11 +682,28 @@ inline MbSubWorkspace *mbSubWorkspace(int device, size_t nyx, int softmask_block
 	return h.get(device, nyx, softmask_blocks);
 }
 
-// Multiply d_Fsum by d_Fctf in place (FP64, when d_Fctf != NULL), apply even-Y CenterFFTbySign,
+// Apply odd-Zernike phase demodulation (multiply by conj(corr)) in-place on FP32 complex Fourier array.
+static __global__ void k_applyOddZernikeDemodF32(
+		float2 *__restrict__ arr,
+		const float2 *__restrict__ corr,
+		size_t n)
+{
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n)
+		return;
+	const float2 a = arr[idx];
+	const float2 c = corr[idx];
+	// a * conj(c) = (a.x*c.x + a.y*c.y, a.y*c.x - a.x*c.y)
+	arr[idx] = make_float2(a.x * c.x + a.y * c.y, a.y * c.x - a.x * c.y);
+}
+
+// Multiply d_Fsum by d_Fctf in place (FP64, when d_Fctf != NULL), optionally modulate by odd-Zernike
+// phase correction (FP64, when d_phase_corr != NULL), apply even-Y CenterFFTbySign,
 // and window up into FP32 transformer1.fouriers (d_full must be zeroed when Xf > X).
 static __global__ void k_mbCtfSignWindowUp(
 		double *__restrict__ d_Fsum,
 		const double *__restrict__ d_Fctf,
+		const double2 *__restrict__ d_phase_corr,
 		float2 *__restrict__ d_full,
 		int Y, int X, int Yf, int Xf)
 {
@@ -697,11 +714,25 @@ static __global__ void k_mbCtfSignWindowUp(
 	const int j = n - i * X;
 	double vr = d_Fsum[2 * (size_t)n];
 	double vi = d_Fsum[2 * (size_t)n + 1];
+	bool modified = false;
 	if (d_Fctf != NULL)
 	{
 		const double c = d_Fctf[n];
 		vr *= c;
 		vi *= c;
+		modified = true;
+	}
+	if (d_phase_corr != NULL)
+	{
+		const double2 pc = d_phase_corr[n];
+		const double nr = vr * pc.x - vi * pc.y;
+		const double ni = vr * pc.y + vi * pc.x;
+		vr = nr;
+		vi = ni;
+		modified = true;
+	}
+	if (modified)
+	{
 		d_Fsum[2 * (size_t)n] = vr;
 		d_Fsum[2 * (size_t)n + 1] = vi;
 	}

@@ -310,7 +310,7 @@ bool MlOptimiser::mayUseVdamGpuMstep() const
 	if (wsum_model.BPref.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Iref.size() < (size_t)mymodel.nr_classes ||
 	    mymodel.Igrad1.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Igrad2.size() < (size_t)mymodel.nr_classes)
 		return false;
-	if (wsum_model.BPref[0].SL.SymsNo() != 0)
+	if (wsum_model.BPref[0].SL.SymsNo() != 0 && !(mymodel.ref_dim == 3 && vdam_mstep::vdamGpuSymMode() > 0))
 		return false;
 	int padoridim_chk = ROUND(mymodel.padding_factor * mymodel.ori_size);
 	padoridim_chk += padoridim_chk % 2;
@@ -502,9 +502,27 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 	cfg.avgctf2 = avgctf2_ptr;
 	cfg.h_ext_solvent_mask = ext_mask_ptr;
 	cfg.ext_mask_hash = ext_mask_hash;
+	std::vector<double> sym_Rs;
+	if (mymodel.ref_dim == 3 && wsum_model.BPref[0].SL.SymsNo() > 0)
+	{
+		const int nsym = wsum_model.BPref[0].SL.SymsNo();
+		sym_Rs.resize((size_t)nsym * 9ULL);
+		Matrix2D<RFLOAT> L_sym(4, 4), R_sym(4, 4);
+		for (int isym = 0; isym < nsym; isym++)
+		{
+			wsum_model.BPref[0].SL.get_matrices(isym, L_sym, R_sym);
+			sym_Rs[9 * isym + 0] = (double)R_sym(0, 0); sym_Rs[9 * isym + 1] = (double)R_sym(0, 1); sym_Rs[9 * isym + 2] = (double)R_sym(0, 2);
+			sym_Rs[9 * isym + 3] = (double)R_sym(1, 0); sym_Rs[9 * isym + 4] = (double)R_sym(1, 1); sym_Rs[9 * isym + 5] = (double)R_sym(1, 2);
+			sym_Rs[9 * isym + 6] = (double)R_sym(2, 0); sym_Rs[9 * isym + 7] = (double)R_sym(2, 1); sym_Rs[9 * isym + 8] = (double)R_sym(2, 2);
+		}
+		cfg.sym_nops = nsym;
+		cfg.sym_Rs = sym_Rs.data();
+		cfg.sym_rmax2 = cfg.max_r2;
+	}
 	cfg.min_free_bytes = requested_free_gpu_memory;
 
-	const bool do_verify = (vdam_mstep::vdamGpuMstepMode() == 2 && vdam_gpu_mstep_verify_count < 3);
+	const bool do_verify = ((vdam_mstep::vdamGpuMstepMode() == 2 || (cfg.sym_nops > 0 && vdam_mstep::vdamGpuSymMode() == 2))
+	                        && vdam_gpu_mstep_verify_count < 3);
 
 	vdam_mstep::VdamStepHostOutputs out;
 	if (!st->runMstep(cfg, out, &out_gpu_mutated))
@@ -3661,6 +3679,17 @@ void MlOptimiser::initialiseGeneral(int rank)
         // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
         const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
         const bool helical_skip_ok = (!is_helical_seg || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat()));
+        static const int skip_align_ext_mode = []() {
+            const char *sp = std::getenv("RELION_STOCK_PARITY");
+            if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+                return 0;
+            const char *e = std::getenv("RELION_SKIP_ALIGN_EXT");
+            if (e == NULL || e[0] == '\0')
+                return 1;
+            int m = std::atoi(e);
+            return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+        }();
+        const bool strict_highres_ok = (strict_highres_exp <= 0. || skip_align_ext_mode > 0);
         const bool gpu_skip_align_eligible =
             do_skip_align && !do_skip_rotate &&
             (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
@@ -3668,7 +3697,7 @@ void MlOptimiser::initialiseGeneral(int rank)
             helical_skip_ok && !gradient_refine && !do_som &&
             do_map && !do_skip_maximization &&
             mymodel.interpolator == TRILINEAR &&
-            !do_always_cc && strict_highres_exp <= 0.;
+            !do_always_cc && strict_highres_ok;
         if (!gpu_skip_align_eligible)
         {
             do_gpu_skip_align = false;
@@ -6759,7 +6788,9 @@ void MlOptimiser::expectation()
                             (int)STARTINGZ(bp0.data), (int)STARTINGY(bp0.data)))
                     {
                         vdam_gpu_mstep_ingested_this_iter = true;
-                        const bool need_verify = (vdam_mstep::vdamGpuMstepMode() == 2 && vdam_gpu_mstep_verify_count < 3);
+                        const bool need_verify = ((vdam_mstep::vdamGpuMstepMode() == 2 ||
+                                                   (wsum_model.BPref[0].SL.SymsNo() > 0 && vdam_mstep::vdamGpuSymMode() == 2)) &&
+                                                  vdam_gpu_mstep_verify_count < 3);
                         need_host_bpref_download = need_verify;
                     }
                 }
@@ -8135,7 +8166,8 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
                      (e2::mode() == 2 || coarse_pixels_min <= e2::maxP()) &&
                      mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
                      e2_sig_chunk &&
-                     !sampling.isRelax && sampling.healpix_order >= e2_min_hp_chunk &&
+                     (!sampling.isRelax || e2::extendedMode() > 0) &&
+                     sampling.healpix_order >= ((e2::extendedMode() > 0) ? 1 : e2_min_hp_chunk) &&
                      (!do_helical_refine || helix_e2_chunk) &&
                      !((iter == 1 && do_firstiter_cc) || do_always_cc))
             {

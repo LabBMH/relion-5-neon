@@ -57,6 +57,18 @@ inline int mode()
 	return v;
 }
 
+// Wave 5A: RELION_E2_EXTENDED: unlock --relax_sym & healpix_order >= 1 (0=off, 1=on default, 2=live self-check)
+inline int extendedMode()
+{
+	static const int v = []() {
+		if (envInt("RELION_STOCK_PARITY", 0) != 0)
+			return 0;
+		int m = envInt("RELION_E2_EXTENDED", 1);
+		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+	}();
+	return v;
+}
+
 // RELION_E2_BATCH: target local coarse batch size (default 16, clamped to [4, 32])
 inline int batchSize()
 {

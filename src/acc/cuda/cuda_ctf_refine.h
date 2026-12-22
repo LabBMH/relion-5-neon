@@ -99,6 +99,12 @@ struct CudaCtfOpticsHost
 	const double *active_u4;       // [n_active]
 	const double *active_gamma_off;// [n_active] or NULL if !hasEvenZernike
 	const double *active_f_freq;   // [n_active] raw freqWgh (for Stage 1 diagnostics V)
+
+	// Wave 5B: GPU B-factor radial accumulation tables (when do_bfac != 0)
+	const RFLOAT *bfac_fw;         // [s * sh] freqWeights[og] or NULL
+	const int *bfac_ri;            // [s * sh] ri_lut[og] or NULL
+	const double *bfac_r;          // [s * sh] r_lut[og] or NULL
+	double bfac_as;                // s * angpix[og]
 };
 
 struct CudaCtfParticleParams
@@ -198,6 +204,21 @@ bool cudaCtfRefineDownloadObsPred(
 	int n_particles,
 	Complex *h_obs_dst,
 	Complex *h_predT_dst);
+
+/**
+ * Wave 5B: Exact FP64 GPU radial accumulation for BFactorRefiner (--fit_bfacs --gpu).
+ * Accumulates per-particle [n_particles * sh] (t_rad, s_rad) arrays directly from
+ * resident d_obs and d_predT without downloading full 2D Fourier images to host.
+ * When per_micrograph != 0, maps radial bins onto reference scale as_ref identically
+ * to BFactorRefiner::processMicrograph.
+ */
+bool cudaCtfRefineAccumulateBfactor(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	bool per_micrograph,
+	double as_ref,
+	double *h_t_rad_out,
+	double *h_s_rad_out);
 
 /**
  * Extract compact (P2, OP, O2_sum) for the current batch from resident

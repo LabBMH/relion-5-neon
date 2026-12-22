@@ -264,6 +264,8 @@ void AutoPickerMpi::deviceInitialise()
 
 	// Safe modulo assignment (fixes OOB segfault on --gpu "0,1" or -np > nr_gpus!)
 	device_id = resolved_gpu_devices[(size_t)node->rank % resolved_gpu_devices.size()];
+	// Pin this MPI rank strictly to its assigned GPU (prevents shared LoG helpers from creating contexts on sibling ranks' GPUs)
+	resolved_gpu_devices.assign(1, device_id);
 
 	// Compute exact ranks_on_gpu and local_gpu_rank across intra-node ranks sharing this physical GPU
 	MPI_Comm shm_comm = MPI_COMM_NULL;

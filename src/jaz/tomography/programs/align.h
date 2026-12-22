@@ -236,9 +236,20 @@ inline bool fillDeformDesc(const Spline2DDeformationModel& m, relion_tomo::Align
 	return true;
 }
 
-inline bool fillDeformDesc(const Fourier2DDeformationModel&, relion_tomo::AlignGpuDeformDesc&)
+inline bool fillDeformDesc(const Fourier2DDeformationModel& m, relion_tomo::AlignGpuDeformDesc& d)
 {
-	return false;
+	const int K = static_cast<int>(m.spatialFrequencies.size());
+	if (K <= 0)
+		return false;
+	d.type = relion_tomo::AlignGpuDeformType::Fourier;
+	d.numSpatialFreqs = K;
+	d.spatialFreqs.resize(static_cast<size_t>(K) * 2ULL);
+	for (int i = 0; i < K; i++)
+	{
+		d.spatialFreqs[2 * i    ] = m.spatialFrequencies[i].x;
+		d.spatialFreqs[2 * i + 1] = m.spatialFrequencies[i].y;
+	}
+	return true;
 }
 
 } // namespace align_program_gpu_detail

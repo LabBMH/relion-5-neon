@@ -31,6 +31,9 @@ int directPPrefMgpuMode();
 // GPU-resident VDAM M-step & persistent cudaReconstructGrad3D scratch: 0=off, 1=on (default), 2=on+verify
 int vdamGpuMstepMode();
 
+// GPU-resident point-group symmetry inside 3D VDAM M-step (InitialModel --sym != C1): 0=off, 1=on (default), 2=on+verify
+int vdamGpuSymMode();
+
 // Skip redundant trimIdleSlabs() on non-resize VDAM iterations when >30% VRAM free: 0=off, 1=on (default)
 int vdamSkipTrimMode();
 
@@ -231,6 +234,10 @@ struct VdamStepConfig {
     // Optional external solvent mask (length ori_size^ref_dim, NULL when fn_mask == "None"):
     const double *h_ext_solvent_mask = nullptr;
     uint64_t ext_mask_hash = 0;
+    // Optional 3D point-group symmetry matrices (nops * 9 doubles, row-major 3x3 R_mats from SymList):
+    int sym_nops = 0;
+    const double *sym_Rs = nullptr;
+    int sym_rmax2 = 0;
     // Reserved free GPU memory from --free_gpu_memory:
     size_t min_free_bytes = 0;
 };

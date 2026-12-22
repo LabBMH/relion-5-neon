@@ -22,7 +22,8 @@ enum class AlignGpuDeformType : int
 {
 	None = 0,
 	Linear = 1,
-	Spline = 2
+	Spline = 2,
+	Fourier = 3
 };
 
 struct AlignGpuMotionDesc
@@ -41,6 +42,8 @@ struct AlignGpuDeformDesc
 	int gridHeight = 0;
 	double gridSpacingX = 1.0;
 	double gridSpacingY = 1.0;
+	int numSpatialFreqs = 0;
+	std::vector<double> spatialFreqs; // [2 * numSpatialFreqs]: (fx, fy) pairs for Fourier 2D deformation
 };
 
 struct AlignGpuLbfgsConfig

@@ -1004,18 +1004,68 @@ void Postprocessing::correctRadialAmplitudeDistribution(MultidimArray<RFLOAT > &
 	transformer.FourierTransform(I, FT, false);
 
 	// First calculate radial average, to normalize the power spectrum
-	int myradius = XSIZE(FT);
+	const int myradius = XSIZE(FT);
+	const long int zdim = ZSIZE(FT), ydim = YSIZE(FT), xdim = XSIZE(FT);
 	MultidimArray< int > radial_count(myradius);
-	MultidimArray<RFLOAT> num, ravg;
-	num.initZeros(myradius);
+	MultidimArray<RFLOAT> ravg;
 	ravg.initZeros(myradius);
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+	radial_count.initZeros(myradius);
+	static const bool stock_parity = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+	}();
+	const bool use_omp = (!stock_parity) && (zdim * ydim * xdim > 65536)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
 	{
-		int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
-		if (idx >= myradius)
-	    		continue;
-		ravg(idx)+= norm(DIRECT_A3D_ELEM(FT, k, i, j));
-		radial_count(idx)++;
+		const int nthr = use_omp ?
+#ifdef _OPENMP
+			std::max(1, omp_get_max_threads())
+#else
+			1
+#endif
+			: 1;
+		std::vector<std::vector<RFLOAT> > tl_ravg((size_t)nthr, std::vector<RFLOAT>((size_t)myradius, 0.));
+		std::vector<std::vector<int> > tl_cnt((size_t)nthr, std::vector<int>((size_t)myradius, 0));
+		#pragma omp parallel num_threads(nthr) if(use_omp)
+		{
+#ifdef _OPENMP
+			const int tid = omp_get_thread_num();
+#else
+			const int tid = 0;
+#endif
+			RFLOAT *la = tl_ravg[(size_t)tid].data();
+			int *lc = tl_cnt[(size_t)tid].data();
+			#pragma omp for schedule(static)
+			for (long int k = 0; k < zdim; k++)
+			{
+				const long int kp = (k < xdim) ? k : (k - zdim);
+				const long int kp2 = kp * kp;
+				for (long int i = 0; i < ydim; i++)
+				{
+					const long int ip = (i < xdim) ? i : (i - ydim);
+					const long int kip2 = kp2 + ip * ip;
+					for (long int j = 0; j < xdim; j++)
+					{
+						const int idx = ROUND(sqrt((RFLOAT)(kip2 + j * j)));
+						if (idx >= myradius)
+							continue;
+						la[idx] += norm(DIRECT_A3D_ELEM(FT, k, i, j));
+						lc[idx]++;
+					}
+				}
+			}
+		}
+		for (int t = 0; t < nthr; t++)
+		{
+			for (int i = 0; i < myradius; i++)
+			{
+				ravg(i) += tl_ravg[(size_t)t][(size_t)i];
+				radial_count(i) += tl_cnt[(size_t)t][(size_t)i];
+			}
+		}
 	}
 	FOR_ALL_ELEMENTS_IN_ARRAY1D(ravg)
 	{
@@ -1026,30 +1076,78 @@ void Postprocessing::correctRadialAmplitudeDistribution(MultidimArray<RFLOAT > &
 	}
 
 	// Apply correction only beyond low-res fitting of B-factors
-	int minr = FLOOR(XSIZE(FT) * angpix / fit_minres);
-	int myradius_count = minr;
+	const int minr = FLOOR(XSIZE(FT) * angpix / fit_minres);
+	const int myradius_count = minr;
 	MultidimArray<RFLOAT> sum3d;
 	MultidimArray<int> count3d;
 	sum3d.resize(2*myradius_count+4, 2*myradius_count+4, 2*myradius_count+4);
 	sum3d.setXmippOrigin();
 	count3d.resize(sum3d);
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+	sum3d.initZeros();
+	count3d.initZeros();
 	{
-		int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
-		// only correct from fit_minres to Nyquist
-		if (idx < minr || idx >= myradius)
-	     		continue;
-
-		int best_kpp, best_ipp, best_jpp;
-		if (!findSurfacePixel(idx, kp, ip, jp, best_kpp, best_ipp, best_jpp, myradius_count, 2))
+		const size_t s3_n = (size_t)NZYXSIZE(sum3d);
+		const size_t per_thr_bytes = std::max<size_t>(1, s3_n * (sizeof(RFLOAT) + sizeof(int)));
+		const int max_mem_thr = std::max(1, (int)((256ULL * 1024ULL * 1024ULL) / per_thr_bytes));
+		const int nthr = use_omp ?
+#ifdef _OPENMP
+			std::min(max_mem_thr, std::max(1, omp_get_max_threads()))
+#else
+			1
+#endif
+			: 1;
+		std::vector<std::vector<RFLOAT> > tl_sum((size_t)nthr, std::vector<RFLOAT>(s3_n, 0.));
+		std::vector<std::vector<int> > tl_cnt((size_t)nthr, std::vector<int>(s3_n, 0));
+		const long int sz0 = STARTINGZ(sum3d), sy0 = STARTINGY(sum3d), sx0 = STARTINGX(sum3d);
+		const long int s3_y = YSIZE(sum3d), s3_x = XSIZE(sum3d);
+		#pragma omp parallel num_threads(nthr) if(use_omp)
 		{
-			std::cerr << "Postprocessing::correctRadialAmplitudeDistribution ERROR! kp= " << kp << " ip= " << ip << " jp= " << jp << std::endl;
+#ifdef _OPENMP
+			const int tid = omp_get_thread_num();
+#else
+			const int tid = 0;
+#endif
+			RFLOAT *ls = tl_sum[(size_t)tid].data();
+			int *lc = tl_cnt[(size_t)tid].data();
+			#pragma omp for schedule(static)
+			for (long int k = 0; k < zdim; k++)
+			{
+				const long int kp = (k < xdim) ? k : (k - zdim);
+				const long int kp2 = kp * kp;
+				for (long int i = 0; i < ydim; i++)
+				{
+					const long int ip = (i < xdim) ? i : (i - ydim);
+					const long int kip2 = kp2 + ip * ip;
+					for (long int j = 0; j < xdim; j++)
+					{
+						const int idx = ROUND(sqrt((RFLOAT)(kip2 + j * j)));
+						if (idx < minr || idx >= myradius)
+							continue;
+						int best_kpp, best_ipp, best_jpp;
+						if (!findSurfacePixel(idx, kp, ip, j, best_kpp, best_ipp, best_jpp, myradius_count, 2))
+						{
+							#pragma omp critical
+							std::cerr << "Postprocessing::correctRadialAmplitudeDistribution ERROR! kp= " << kp << " ip= " << ip << " jp= " << j << std::endl;
+						}
+						const size_t flat = (size_t)((best_kpp - sz0) * s3_y + (best_ipp - sy0)) * (size_t)s3_x + (size_t)(best_jpp - sx0);
+						ls[flat] += norm(DIRECT_A3D_ELEM(FT, k, i, j)) / ravg(idx);
+						lc[flat] += 1;
+					}
+				}
+			}
 		}
-
-		// Apply correction on the spectrum-corrected values!
-		RFLOAT aux = norm(DIRECT_A3D_ELEM(FT, k, i, j)) / ravg(idx);
-		A3D_ELEM(sum3d, best_kpp, best_ipp, best_jpp) += aux;
-		A3D_ELEM(count3d, best_kpp, best_ipp, best_jpp) += 1;
+		RFLOAT *s3p = MULTIDIM_ARRAY(sum3d);
+		int *c3p = MULTIDIM_ARRAY(count3d);
+		for (int t = 0; t < nthr; t++)
+		{
+			const RFLOAT *ls = tl_sum[(size_t)t].data();
+			const int *lc = tl_cnt[(size_t)t].data();
+			for (size_t n = 0; n < s3_n; n++)
+			{
+				s3p[n] += ls[n];
+				c3p[n] += lc[n];
+			}
+		}
 	}
 
 	// Average
@@ -1062,22 +1160,30 @@ void Postprocessing::correctRadialAmplitudeDistribution(MultidimArray<RFLOAT > &
 	}
 
 	// Now divide all elements by the normalized correction term
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+	#pragma omp parallel for schedule(static) if(use_omp)
+	for (long int k = 0; k < zdim; k++)
 	{
-		int idx = ROUND(sqrt(kp*kp + ip*ip + jp*jp));
-		// only correct from fit_minres to Nyquist
-		if (idx < minr || idx >= myradius)
-		     	continue;
-
-		int best_kpp, best_ipp, best_jpp;
-		if (!findSurfacePixel(idx, kp, ip, jp, best_kpp, best_ipp, best_jpp, myradius_count, 2))
+		const long int kp = (k < xdim) ? k : (k - zdim);
+		const long int kp2 = kp * kp;
+		for (long int i = 0; i < ydim; i++)
 		{
-			std::cerr << "Postprocessing::correctRadialAmplitudeDistribution ERROR!  kp= " << kp << " ip= " << ip << " jp= " << jp << std::endl;
+			const long int ip = (i < xdim) ? i : (i - ydim);
+			const long int kip2 = kp2 + ip * ip;
+			for (long int j = 0; j < xdim; j++)
+			{
+				const int idx = ROUND(sqrt((RFLOAT)(kip2 + j * j)));
+				if (idx < minr || idx >= myradius)
+					continue;
+				int best_kpp, best_ipp, best_jpp;
+				if (!findSurfacePixel(idx, kp, ip, j, best_kpp, best_ipp, best_jpp, myradius_count, 2))
+				{
+					#pragma omp critical
+					std::cerr << "Postprocessing::correctRadialAmplitudeDistribution ERROR!  kp= " << kp << " ip= " << ip << " jp= " << j << std::endl;
+				}
+				const RFLOAT aux = sqrt(A3D_ELEM(sum3d, best_kpp, best_ipp, best_jpp));
+				DIRECT_A3D_ELEM(FT, k, i, j) /= aux;
+			}
 		}
-
-		// Apply correction on the spectrum-corrected values!
-		RFLOAT aux = sqrt(A3D_ELEM(sum3d, best_kpp, best_ipp, best_jpp));
-		DIRECT_A3D_ELEM(FT, k, i, j) /= aux;
 	}
 
 	transformer.inverseFourierTransform(FT, I);

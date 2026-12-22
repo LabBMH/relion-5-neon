@@ -598,6 +598,21 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_gamma_off = nullptr;
 						oh.active_f_freq = nullptr;
 					}
+
+					if (do_bfac_fit && og < static_cast<int>(bfactorEstimator.getFreqWeights().size()))
+					{
+						oh.bfac_fw = bfactorEstimator.getFreqWeights()[og].data.data;
+						oh.bfac_ri = bfactorEstimator.getRiLut()[og].data();
+						oh.bfac_r = bfactorEstimator.getRLut()[og].data();
+						oh.bfac_as = static_cast<double>(gpu_box_size) * obsModel.getPixelSize(og);
+					}
+					else
+					{
+						oh.bfac_fw = nullptr;
+						oh.bfac_ri = nullptr;
+						oh.bfac_r = nullptr;
+						oh.bfac_as = 1.0;
+					}
 				}
 
 				CudaCtfRefineConfig cfg;
@@ -934,7 +949,12 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 				const size_t n2d = static_cast<size_t>(gpu_box_size) * static_cast<size_t>(gpu_sh);
 				const bool need_stageA = do_defocus_fit || do_bfac_fit;
 				const bool need_stageB = do_tilt_fit || do_aberr_fit || do_mag_fit;
-				const bool need_host_obs_pred = do_bfac_fit || (do_defocus_fit && defocusEstimator.needsFullObsPred());
+				const int ctf_gpu_opt = getCtfGpuOptMode();
+				const bool use_gpu_bfac = do_bfac_fit && !do_defocus_fit && !do_ctf_padding && (ctf_gpu_opt >= 1);
+				static std::atomic<int> bfac_gpu_chk_cnt(0);
+				const bool check_gpu_bfac = use_gpu_bfac && (ctf_gpu_opt == 2) && (bfac_gpu_chk_cnt.fetch_add(1) < 4);
+				const bool need_host_obs_pred = (do_bfac_fit && (!use_gpu_bfac || check_gpu_bfac)) ||
+				                                (do_defocus_fit && defocusEstimator.needsFullObsPred());
 				const bool need_defocus_compact = do_defocus_fit && !defocusEstimator.isBruteForceOnly();
 				const bool single_batch = (pc <= gpu_batch_cap);
 
@@ -1024,6 +1044,32 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						batchPredTmp.resize(static_cast<size_t>(std::min(pc, gpu_batch_cap)) * n2d);
 					}
 
+					int bfac_ogRef = 0;
+					double bfac_asRef = 1.0;
+					std::vector<double> gpu_bfac_t, gpu_bfac_s;
+					bool gpu_bfac_ok = use_gpu_bfac;
+					if (gpu_bfac_ok)
+					{
+						if (bfactorEstimator.isPerMicrograph())
+						{
+							std::vector<int> pogs = obsModel.getOptGroupsPresent_zeroBased(mdt);
+							bfac_ogRef = pogs[0];
+							double angpixMin = obsModel.getPixelSize(pogs[0]);
+							for (size_t i = 1; i < pogs.size(); i++)
+							{
+								const int og = pogs[i];
+								if (obsModel.getPixelSize(og) < angpixMin)
+								{
+									angpixMin = obsModel.getPixelSize(og);
+									bfac_ogRef = og;
+								}
+							}
+							bfac_asRef = static_cast<double>(gpu_box_size) * angpixMin;
+						}
+						gpu_bfac_t.resize(static_cast<size_t>(pc) * static_cast<size_t>(gpu_sh), 0.0);
+						gpu_bfac_s.resize(static_cast<size_t>(pc) * static_cast<size_t>(gpu_sh), 0.0);
+					}
+
 					for (int b0 = 0; gpu_ok && b0 < pc; b0 += gpu_batch_cap)
 					{
 						const int n_b = std::min(gpu_batch_cap, pc - b0);
@@ -1054,6 +1100,19 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 									(skip_host_compact || compactOP.empty()) ? nullptr : (compactOP.data() + partOffsets[b0]),
 									skip_host_compact ? nullptr : (partO2Sum.data() + b0),
 									use_gpu_lbfgs_mg))
+							{
+								gpu_ok = false;
+								break;
+							}
+						}
+
+						if (gpu_bfac_ok)
+						{
+							if (!cudaCtfRefineAccumulateBfactor(
+									gpu_ctx, n_b,
+									bfactorEstimator.isPerMicrograph(), bfac_asRef,
+									gpu_bfac_t.data() + static_cast<size_t>(b0) * static_cast<size_t>(gpu_sh),
+									gpu_bfac_s.data() + static_cast<size_t>(b0) * static_cast<size_t>(gpu_sh)))
 							{
 								gpu_ok = false;
 								break;
@@ -1121,7 +1180,34 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 
 						if (gpu_ok && do_bfac_fit)
 						{
-							bfactorEstimator.processMicrograph(g, mdt, hostObs, hostPredT, do_ctf_padding);
+							if (gpu_bfac_ok)
+							{
+								MetaDataTable mdt_cpu_chk;
+								if (check_gpu_bfac)
+								{
+									mdt_cpu_chk = mdt;
+									bfactorEstimator.processMicrograph(g, mdt_cpu_chk, hostObs, hostPredT, do_ctf_padding);
+								}
+								bfactorEstimator.processMicrographFromGpuRadial(
+									g, mdt, gpu_bfac_t, gpu_bfac_s, gpu_sh, bfac_ogRef);
+								if (check_gpu_bfac)
+								{
+									for (int p = 0; p < pc; p++)
+									{
+										double bg = 0.0, bc = 0.0, sg = 0.0, sc = 0.0;
+										mdt.getValue(EMDL_CTF_BFACTOR, bg, p);
+										mdt_cpu_chk.getValue(EMDL_CTF_BFACTOR, bc, p);
+										mdt.getValue(EMDL_CTF_SCALEFACTOR, sg, p);
+										mdt_cpu_chk.getValue(EMDL_CTF_SCALEFACTOR, sc, p);
+										if (std::fabs(bg - bc) > 1e-4 || std::fabs(sg - sc) > 1e-5)
+											REPORT_ERROR("RELION_CTF_GPU_OPT=2: GPU B-factor refinement mismatch vs CPU!");
+									}
+								}
+							}
+							else
+							{
+								bfactorEstimator.processMicrograph(g, mdt, hostObs, hostPredT, do_ctf_padding);
+							}
 						}
 						if (gpu_ok)
 							stageA_done_on_gpu = true;

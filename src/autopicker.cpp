@@ -464,7 +464,9 @@ void AutoPicker::read(int argc, char **argv)
 
 	if (do_gpu && do_LoG)
 	{
-		REPORT_ERROR("The Laplacian-of-Gaussian picker does not support GPU acceleration. Please remove --gpu option.");
+#if !defined(_CUDA_ENABLED)
+		REPORT_ERROR("The Laplacian-of-Gaussian picker requires a CUDA build for GPU acceleration. Please remove --gpu option.");
+#endif
 	}
 
 	int topaz_section = parser.addSection("Topaz wrapper options");
@@ -4412,6 +4414,69 @@ void AutoPicker::autoPickLoGOneMicrographCore(
 		}
 
 		// Forward FFT of micrograph + fused normalization & windowFourierTransform to workSize
+		bool log_gpu_done = false;
+#ifdef _CUDA_ENABLED
+		static const int log_gpu_mode = []() {
+			const char *sp = std::getenv("RELION_STOCK_PARITY");
+			if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+				return 0;
+			const char *e = std::getenv("RELION_AUTOPICK_LOG_GPU");
+			if (e == NULL || e[0] == '\0')
+				return 1;
+			int m = std::atoi(e);
+			return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+		}();
+		MultidimArray<float> gpu_best_fom, gpu_best_size;
+		bool do_log_gpu_chk = false;
+		if (do_gpu && log_gpu_mode > 0 && !do_write_fom_maps &&
+		    !LoG_weights.empty() && LoG_weights.size() == diams_LoG.size())
+		{
+			const int log_dev = !resolved_gpu_devices.empty()
+				? resolved_gpu_devices[(size_t)imic % resolved_gpu_devices.size()]
+				: device_id;
+			if (log_dev >= 0)
+			{
+				MultidimArray<RFLOAT> Fctf_gpu;
+				const RFLOAT *fctf_gpu_ptr = NULL;
+				if (LoG_use_ctf)
+				{
+					Fctf_gpu.resize(workSize, work_fx);
+					CTF ctf;
+					auto it = mic_to_md_idx.find(std::string(fn_mic));
+					if (it == mic_to_md_idx.end())
+						REPORT_ERROR("Logic error: failed to find CTF information for " + fn_mic);
+					ctf.readByGroup(MDmic, &obsModel, it->second);
+					ctf.getFftwImage(Fctf_gpu, micrograph_size, micrograph_size, angpix, false, false, false, false, false, true);
+					fctf_gpu_ptr = MULTIDIM_ARRAY(Fctf_gpu);
+				}
+				static std::atomic<int> log_chk_cnt(0);
+				do_log_gpu_chk = (log_gpu_mode == 2 && log_chk_cnt.fetch_add(1) < 4);
+				float *out_fom = MULTIDIM_ARRAY(Mbest_fom);
+				float *out_sz  = MULTIDIM_ARRAY(Mbest_size);
+				if (do_log_gpu_chk)
+				{
+					gpu_best_fom.resize(workSize, workSize);
+					gpu_best_size.resize(workSize, workSize);
+					out_fom = MULTIDIM_ARRAY(gpu_best_fom);
+					out_sz  = MULTIDIM_ARRAY(gpu_best_size);
+				}
+				log_gpu_done = cudaAutoPickLoGComputeBestFomSize(
+					MULTIDIM_ARRAY(Imic()),
+					(int)micrograph_size,
+					(int)workSize,
+					fctf_gpu_ptr,
+					diams_LoG,
+					LoG_weights,
+					out_fom,
+					out_sz,
+					log_dev);
+				if (do_log_gpu_chk && !log_gpu_done)
+					do_log_gpu_chk = false;
+			}
+		}
+		if (!log_gpu_done || do_log_gpu_chk)
+		{
+#endif
 		Fmic.resizeNoCp(1, 1, workSize, work_fx);
 #ifndef RELION_SINGLE_PRECISION
 		LoGThreadFftContext local_ctx;
@@ -4550,6 +4615,26 @@ void AutoPicker::autoPickLoGOneMicrographCore(
 			}
 #endif
 		}
+#ifdef _CUDA_ENABLED
+		} // end if (!log_gpu_done || do_log_gpu_chk)
+		if (do_log_gpu_chk)
+		{
+			double max_fom_err = 0.0, max_fom_ref = 1e-6;
+			const float *cf = MULTIDIM_ARRAY(Mbest_fom);
+			const float *gf = MULTIDIM_ARRAY(gpu_best_fom);
+			for (long int n = 0; n < work_npix; n++)
+			{
+				const double e = std::fabs((double)gf[n] - (double)cf[n]);
+				const double r = std::fabs((double)cf[n]);
+				if (e > max_fom_err) max_fom_err = e;
+				if (r > max_fom_ref) max_fom_ref = r;
+			}
+			if (max_fom_err / max_fom_ref > 1e-4)
+				REPORT_ERROR("RELION_AUTOPICK_LOG_GPU=2: GPU LoG Mbest_fom mismatch vs CPU!");
+			std::memcpy(MULTIDIM_ARRAY(Mbest_fom),  gf, (size_t)work_npix * sizeof(float));
+			std::memcpy(MULTIDIM_ARRAY(Mbest_size), MULTIDIM_ARRAY(gpu_best_size), (size_t)work_npix * sizeof(float));
+		}
+#endif
 	} // end if !do_read_fom_maps
 	else
 	{

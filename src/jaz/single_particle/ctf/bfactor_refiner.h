@@ -33,6 +33,19 @@ class BFactorRefiner
 				const std::vector<Image<Complex>>& pred,
 				bool do_ctf_padding = false);
 
+		// Wave 5B: Fit B-factors from GPU-accumulated per-particle radial sums [pc * sh]
+		void processMicrographFromGpuRadial(
+				long g, MetaDataTable& mdt,
+				const std::vector<double>& t_rad_flat,
+				const std::vector<double>& s_rad_flat,
+				int sh_out,
+				int ogRef);
+
+		bool isPerMicrograph() const { return perMicrograph; }
+		const std::vector<Image<RFLOAT> >& getFreqWeights() const { return freqWeights; }
+		const std::vector<std::vector<int> >& getRiLut() const { return ri_lut; }
+		const std::vector<std::vector<double> >& getRLut() const { return r_lut; }
+
 		// Combine all .stars and .eps files
 		std::vector<MetaDataTable> merge(const std::vector<MetaDataTable>& mdts);
 

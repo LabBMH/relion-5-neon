@@ -5850,4 +5850,44 @@ bool cudaApplyPointGroupSymmetry3D(
 	return true;
 }
 
+bool cudaApplyPointGroupSymmetry3DDevice(
+	const void *d_data_double2,
+	const double *d_weight,
+	void *d_sdata_double2,
+	double *d_sweight,
+	int xdim,
+	int ydim,
+	int zdim,
+	long long start_y,
+	long long start_z,
+	int rmax2,
+	const double *d_R_mats,
+	int nops,
+	int *d_err,
+	void *cuda_stream)
+{
+	if (!d_data_double2 || !d_weight || !d_sdata_double2 || !d_sweight ||
+	    !d_R_mats || !d_err || nops <= 0 || xdim <= 0 || ydim <= 0 || zdim <= 0)
+		return false;
+	const size_t total = static_cast<size_t>(zdim) * static_cast<size_t>(ydim) * static_cast<size_t>(xdim);
+	const int threads = 256;
+	const int blocks = static_cast<int>(std::min<size_t>((total + threads - 1) / threads, 1024ULL));
+	cudaStream_t st = reinterpret_cast<cudaStream_t>(cuda_stream);
+	k_applyPointGroupSymmetry3DSlab<<<blocks, threads, 0, st>>>(
+		reinterpret_cast<const double2*>(d_data_double2),
+		d_weight,
+		reinterpret_cast<double2*>(d_sdata_double2),
+		d_sweight,
+		zdim, ydim, xdim,
+		start_z, start_y,
+		0, zdim,
+		rmax2,
+		d_R_mats,
+		nops,
+		d_err);
+	if (cudaGetLastError() != cudaSuccess)
+		return false;
+	return true;
+}
+
 #endif // _CUDA_ENABLED

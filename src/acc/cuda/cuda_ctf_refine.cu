@@ -137,6 +137,109 @@ __device__ __forceinline__ double eval_ctf_fp64(
 	return retval;
 }
 
+// Exact IEEE-754 FP64 match to CTF::getFftwImage(do_damping=false, scale=1.0) used by BFactorRefiner
+__device__ __forceinline__ double eval_ctf_bfac_fp64(
+	const CudaCtfParticleParams &p,
+	int xi, int yi, int box_size, int idx2d,
+	const double * const *d_gamma_ptrs,
+	const int *d_og_has_mag,
+	const double *d_og_mag)
+{
+	const int og = p.og_idx;
+	const int y_log = (yi <= box_size / 2) ? yi : (yi - box_size);
+	double fx = static_cast<double>(xi) * p.inv_s_angpix;
+	double fy = static_cast<double>(y_log) * p.inv_s_angpix;
+
+	if (d_og_has_mag != NULL && d_og_has_mag[og])
+	{
+		const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
+		const double xd = M[0] * fx + M[1] * fy;
+		const double yd = M[2] * fx + M[3] * fy;
+		fx = xd;
+		fy = yd;
+	}
+
+	const double u2 = fx * fx + fy * fy;
+	double gamma = p.K1_Axx * fx * fx + p.K1_2Axy * fx * fy + p.K1_Ayy * fy * fy
+	             + p.K2 * (u2 * u2) + p.gamma_const;
+	if (d_gamma_ptrs != NULL)
+	{
+		const double *g_arr = d_gamma_ptrs[og];
+		if (g_arr != NULL)
+			gamma += __ldg(&g_arr[idx2d]);
+	}
+
+	double retval = -sin(gamma);
+	if (fabs(retval) < 1e-8)
+		retval = (retval >= 0.0) ? 1e-8 : -1e-8;
+	return retval;
+}
+
+// Wave 5B: Per-particle FP64 radial accumulation for BFactorRefiner (--fit_bfacs --gpu).
+__global__ void k_accumulateBfactorRadialFP64(
+	const cufftDoubleComplex * __restrict__ d_obs,
+	const cufftDoubleComplex * __restrict__ d_predT,
+	const CudaCtfParticleParams * __restrict__ d_params,
+	const double * const * __restrict__ d_gamma_ptrs,
+	const int * __restrict__ d_og_has_mag,
+	const double * __restrict__ d_og_mag,
+	const double * const * __restrict__ d_bfac_fw_ptrs,
+	const int * const * __restrict__ d_bfac_ri_ptrs,
+	const double * const * __restrict__ d_bfac_r_ptrs,
+	const double * __restrict__ d_og_as,
+	double * __restrict__ d_t_rad,
+	double * __restrict__ d_s_rad,
+	int n_particles,
+	int box_size,
+	int sh,
+	int per_micrograph,
+	double as_ref)
+{
+	const int b = static_cast<int>(blockIdx.x);
+	if (b >= n_particles) return;
+
+	const CudaCtfParticleParams p = d_params[b];
+	const int og = p.og_idx;
+	const int n2d = box_size * sh;
+	const cufftDoubleComplex *obs_p = d_obs + static_cast<size_t>(b) * static_cast<size_t>(n2d);
+	const cufftDoubleComplex *prd_p = d_predT + static_cast<size_t>(b) * static_cast<size_t>(n2d);
+	const double *fw_arr = d_bfac_fw_ptrs[og];
+	const int *ri_arr = d_bfac_ri_ptrs[og];
+	const double *r_arr = d_bfac_r_ptrs[og];
+	double *t_out = d_t_rad + static_cast<size_t>(b) * static_cast<size_t>(sh);
+	double *s_out = d_s_rad + static_cast<size_t>(b) * static_cast<size_t>(sh);
+
+	const double as_p = d_og_as[og];
+	const bool same_scale = (!per_micrograph) || (as_ref == as_p);
+	const double scale_ratio = same_scale ? 1.0 : (as_ref / as_p);
+
+	for (int idx = static_cast<int>(threadIdx.x); idx < n2d; idx += static_cast<int>(blockDim.x))
+	{
+		int ri = -1;
+		const double wp = __ldg(&fw_arr[idx]);
+		if (same_scale)
+		{
+			ri = __ldg(&ri_arr[idx]);
+			if (ri < 0) continue;
+		}
+		else
+		{
+			if (wp == 0.0) continue;
+			ri = static_cast<int>(scale_ratio * __ldg(&r_arr[idx]) + 0.5);
+			if (ri < 0 || ri >= sh) continue;
+		}
+		const int yi = idx / sh;
+		const int xi = idx - yi * sh;
+		const double c = eval_ctf_bfac_fp64(p, xi, yi, box_size, idx, d_gamma_ptrs, d_og_has_mag, d_og_mag);
+		const cufftDoubleComplex zobs = ldg_cpx(&obs_p[idx]);
+		const cufftDoubleComplex zprd = ldg_cpx(&prd_p[idx]);
+		const double pr = c * zprd.x;
+		const double pi = c * zprd.y;
+		ctf_atomic_add_double(&t_out[ri], wp * (pr * pr + pi * pi));
+		ctf_atomic_add_double(&s_out[ri], wp * (pr * zobs.x + pi * zobs.y));
+	}
+}
+
 // Kernel 1: Normalize 2D cuFFT D2Z output by 1/(s*s) and apply exact Fourier centering shift
 __global__ void k_normalizeAndShiftObsFP64(
 	cufftDoubleComplex * __restrict__ d_obs,
@@ -2480,6 +2583,18 @@ struct CudaCtfRefineContext
 
 	std::vector<double *> d_mag_vec;
 	double **d_mag_ptrs = NULL;
+
+	// Wave 5B: GPU B-factor radial accumulation tables & scratch
+	bool bfac_ready = false;
+	std::vector<double *> d_bfac_fw_vec;
+	std::vector<int *> d_bfac_ri_vec;
+	std::vector<double *> d_bfac_r_vec;
+	double **d_bfac_fw_ptrs = NULL;
+	int **d_bfac_ri_ptrs = NULL;
+	double **d_bfac_r_ptrs = NULL;
+	double *d_og_as = NULL;
+	double *d_bfac_t = NULL;
+	double *d_bfac_s = NULL;
 };
 
 void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
@@ -2572,6 +2687,16 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 
 	for (double *p : ctx->d_mag_vec) if (p) cudaFree(p);
 	if (ctx->d_mag_ptrs) cudaFree(ctx->d_mag_ptrs);
+
+	for (double *p : ctx->d_bfac_fw_vec) if (p) cudaFree(p);
+	for (int *p : ctx->d_bfac_ri_vec) if (p) cudaFree(p);
+	for (double *p : ctx->d_bfac_r_vec) if (p) cudaFree(p);
+	if (ctx->d_bfac_fw_ptrs) cudaFree(ctx->d_bfac_fw_ptrs);
+	if (ctx->d_bfac_ri_ptrs) cudaFree(ctx->d_bfac_ri_ptrs);
+	if (ctx->d_bfac_r_ptrs) cudaFree(ctx->d_bfac_r_ptrs);
+	if (ctx->d_og_as) cudaFree(ctx->d_og_as);
+	if (ctx->d_bfac_t) cudaFree(ctx->d_bfac_t);
+	if (ctx->d_bfac_s) cudaFree(ctx->d_bfac_s);
 
 	if (ctx->has_stream)
 		cudaStreamDestroy(ctx->stream);
@@ -2947,6 +3072,62 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 	}
 
 	// Upload Defocus compact extraction tables (+ GPU L-BFGS / diagnostics buffers)
+	if (cfg.do_bfac)
+	{
+		bool all_bfac = true;
+		for (int og = 0; og < num_optics; og++)
+		{
+			if (!optics[og].bfac_fw || !optics[og].bfac_ri || !optics[og].bfac_r)
+			{
+				all_bfac = false;
+				break;
+			}
+		}
+		if (all_bfac)
+		{
+			ctx->d_bfac_fw_vec.assign(num_optics, NULL);
+			ctx->d_bfac_ri_vec.assign(num_optics, NULL);
+			ctx->d_bfac_r_vec.assign(num_optics, NULL);
+			std::vector<double> h_as(num_optics, 1.0);
+			bool bf_ok = true;
+			for (int og = 0; og < num_optics && bf_ok; og++)
+			{
+				h_as[og] = optics[og].bfac_as;
+				if (cudaMalloc(&ctx->d_bfac_fw_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(double)) != cudaSuccess ||
+				    !uploadRfloatToDouble(ctx->d_bfac_fw_vec[og], optics[og].bfac_fw, static_cast<size_t>(ctx->n2d), ctx->stream) ||
+				    cudaMalloc(&ctx->d_bfac_ri_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(int)) != cudaSuccess ||
+				    cudaMemcpyAsync(ctx->d_bfac_ri_vec[og], optics[og].bfac_ri, static_cast<size_t>(ctx->n2d) * sizeof(int), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+				    cudaMalloc(&ctx->d_bfac_r_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(double)) != cudaSuccess ||
+				    cudaMemcpyAsync(ctx->d_bfac_r_vec[og], optics[og].bfac_r, static_cast<size_t>(ctx->n2d) * sizeof(double), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+				{
+					cudaGetLastError();
+					bf_ok = false;
+				}
+			}
+			const size_t rad_bytes = static_cast<size_t>(batch_cap) * static_cast<size_t>(ctx->sh) * sizeof(double);
+			if (bf_ok &&
+			    cudaMalloc(&ctx->d_bfac_fw_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) == cudaSuccess &&
+			    cudaMalloc(&ctx->d_bfac_ri_ptrs, static_cast<size_t>(num_optics) * sizeof(int *)) == cudaSuccess &&
+			    cudaMalloc(&ctx->d_bfac_r_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) == cudaSuccess &&
+			    cudaMalloc(&ctx->d_og_as, static_cast<size_t>(num_optics) * sizeof(double)) == cudaSuccess &&
+			    cudaMalloc(&ctx->d_bfac_t, rad_bytes) == cudaSuccess &&
+			    cudaMalloc(&ctx->d_bfac_s, rad_bytes) == cudaSuccess &&
+			    cudaMemcpyAsync(ctx->d_bfac_fw_ptrs, ctx->d_bfac_fw_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) == cudaSuccess &&
+			    cudaMemcpyAsync(ctx->d_bfac_ri_ptrs, ctx->d_bfac_ri_vec.data(), static_cast<size_t>(num_optics) * sizeof(int *), cudaMemcpyHostToDevice, ctx->stream) == cudaSuccess &&
+			    cudaMemcpyAsync(ctx->d_bfac_r_ptrs, ctx->d_bfac_r_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) == cudaSuccess &&
+			    cudaMemcpy(ctx->d_og_as, h_as.data(), static_cast<size_t>(num_optics) * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess &&
+			    cudaStreamSynchronize(ctx->stream) == cudaSuccess)
+			{
+				ctx->bfac_ready = true;
+			}
+			else
+			{
+				cudaGetLastError();
+				ctx->bfac_ready = false;
+			}
+		}
+	}
+
 	if (cfg.do_defocus && max_n_active > 0)
 	{
 		std::vector<int> h_n_act(num_optics, 0);
@@ -3386,6 +3567,60 @@ bool cudaCtfRefineDownloadObsPred(
 	{
 		if (!downloadDoubleToComplex(h_predT_dst, ctx->d_predT, total, ctx->stream))
 			return false;
+	}
+	return true;
+}
+
+bool cudaCtfRefineAccumulateBfactor(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	bool per_micrograph,
+	double as_ref,
+	double *h_t_rad_out,
+	double *h_s_rad_out)
+{
+	if (!ctx || !ctx->bfac_ready || !ctx->d_predT || !h_t_rad_out || !h_s_rad_out ||
+	    n_particles <= 0 || n_particles > ctx->batch_cap)
+		return false;
+
+	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
+	if (!dev_guard.ok()) return false;
+
+	const size_t rad_bytes = static_cast<size_t>(n_particles) * static_cast<size_t>(ctx->sh) * sizeof(double);
+	if (cudaMemsetAsync(ctx->d_bfac_t, 0, rad_bytes, ctx->stream) != cudaSuccess ||
+	    cudaMemsetAsync(ctx->d_bfac_s, 0, rad_bytes, ctx->stream) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return false;
+	}
+
+	k_accumulateBfactorRadialFP64<<<static_cast<unsigned>(n_particles), 256, 0, ctx->stream>>>(
+		ctx->d_obs,
+		ctx->d_predT,
+		ctx->d_params,
+		ctx->d_gamma_ptrs,
+		ctx->d_og_has_mag,
+		ctx->d_og_mag,
+		ctx->d_bfac_fw_ptrs,
+		ctx->d_bfac_ri_ptrs,
+		ctx->d_bfac_r_ptrs,
+		ctx->d_og_as,
+		ctx->d_bfac_t,
+		ctx->d_bfac_s,
+		n_particles,
+		ctx->cfg.box_size,
+		ctx->sh,
+		per_micrograph ? 1 : 0,
+		as_ref);
+	if (cudaGetLastError() != cudaSuccess)
+		return false;
+
+	if (cudaMemcpyAsync(h_t_rad_out, ctx->d_bfac_t, rad_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+	    cudaMemcpyAsync(h_s_rad_out, ctx->d_bfac_s, rad_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+	    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return false;
 	}
 	return true;
 }

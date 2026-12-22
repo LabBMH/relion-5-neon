@@ -1105,6 +1105,7 @@ struct SkipAlignPreparedPart
 struct SkipAlignOgCache
 {
 	int imgY = 0;
+	int coarseY = 0;
 	int fullY = 0;
 	int nr_classes = 0;
 	bool do_scale = false;
@@ -1117,6 +1118,7 @@ struct SkipAlignOgCache
 	AccPtr<AccProjectorKernel> d_projs;
 	AccPtr<SkipAlignBPParam> d_bps;
 	AccPtr<XFLOAT> d_Minvsigma2;
+	AccPtr<XFLOAT> d_Minvsigma2_diff2;
 	AccPtr<int> d_Mresol;
 	AccPtr<char> d_active_class;
 	AccPtr<char> d_dvp_gt3;
@@ -1130,6 +1132,7 @@ struct SkipAlignOgCache
 		d_projs.freeIfSet();
 		d_bps.freeIfSet();
 		d_Minvsigma2.freeIfSet();
+		d_Minvsigma2_diff2.freeIfSet();
 		d_Mresol.freeIfSet();
 		d_active_class.freeIfSet();
 		d_dvp_gt3.freeIfSet();
@@ -1137,7 +1140,7 @@ struct SkipAlignOgCache
 		d_phase_corr_i.freeIfSet();
 		d_mtf_scale.freeIfSet();
 		d_gamma_offset.freeIfSet();
-		imgY = fullY = nr_classes = 0;
+		imgY = coarseY = fullY = nr_classes = 0;
 		do_scale = has_phase_corr = has_mtf_scale = has_gamma_offset = has_mag = false;
 	}
 };
@@ -1863,10 +1866,13 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					og_cache_ptr.reset(new SkipAlignOgCache());
 				SkipAlignOgCache &og_cache = *og_cache_ptr;
 
-				if (og_cache.imgY != imgY || og_cache.fullY != fullY || og_cache.nr_classes != K || og_cache.do_scale != need_xa_aa)
+				const int eff_coarseY = (baseMLO->strict_highres_exp > 0. && baseMLO->image_coarse_size[og] < imgY)
+					? baseMLO->image_coarse_size[og] : imgY;
+				if (og_cache.imgY != imgY || og_cache.coarseY != eff_coarseY || og_cache.fullY != fullY || og_cache.nr_classes != K || og_cache.do_scale != need_xa_aa)
 				{
 					og_cache.clear();
 					og_cache.imgY = imgY;
+					og_cache.coarseY = eff_coarseY;
 					og_cache.fullY = fullY;
 					og_cache.nr_classes = K;
 					og_cache.do_scale = need_xa_aa;
@@ -1922,6 +1928,34 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					og_cache.d_Minvsigma2.cpToDevice();
 					og_cache.d_Mresol.cpToDevice();
 					og_cache.d_active_class.cpToDevice();
+
+					if (eff_coarseY < imgY && (int)YSIZE(baseMLO->Mresol_coarse[og]) == eff_coarseY)
+					{
+						const int coarseX = eff_coarseY / 2 + 1;
+						const int *mc_src = baseMLO->Mresol_coarse[og].data;
+						og_cache.d_Minvsigma2_diff2 = ptrFactory.make<XFLOAT>((size_t)imgSize);
+						og_cache.d_Minvsigma2_diff2.allAlloc();
+						for (int y = 0; y < imgY; y++)
+						{
+							const int ip = (y < imgX) ? y : (y - imgY);
+							const bool y_in = (ip >= coarseX - eff_coarseY && ip < coarseX);
+							const int yc = (ip >= 0) ? ip : (eff_coarseY + ip);
+							for (int x = 0; x < imgX; x++)
+							{
+								const int n = y * imgX + x;
+								XFLOAT val = (XFLOAT)0;
+								if (y_in && x < coarseX && yc >= 0 && yc < eff_coarseY)
+								{
+									const int ires_c = mc_src[yc * coarseX + x];
+									const int ires_remapped = ROUND(remap_image_sizes * ires_c);
+									if (ires_c > 0 && ires_remapped < sig_sz)
+										val = (XFLOAT)(1.0 / (baseMLO->sigma2_fudge * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_remapped)));
+								}
+								og_cache.d_Minvsigma2_diff2[n] = val;
+							}
+						}
+						og_cache.d_Minvsigma2_diff2.cpToDevice();
+					}
 
 					if (need_xa_aa)
 					{
@@ -2378,6 +2412,10 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					}
 
 					// Kernel 2: Batched projection + weighted squared differences across (B x K)
+					const XFLOAT *d_diff2_minv = (og_cache.d_Minvsigma2_diff2.getDevicePtr() != NULL)
+						? og_cache.d_Minvsigma2_diff2.getDevicePtr()
+						: og_cache.d_Minvsigma2.getDevicePtr();
+					const int diff2_r_max_out_2 = (og_cache.coarseY / 2) * (og_cache.coarseY / 2);
 					dim3 bk_grid((unsigned)B, (unsigned)K);
 					if (ref_is_3d)
 					{
@@ -2387,13 +2425,13 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								slot.b_Fimg_r.getDevicePtr(),
 								slot.b_Fimg_i.getDevicePtr(),
 								apply_ctf_to_ref ? slot.b_Fctf.getDevicePtr() : NULL,
-								og_cache.d_Minvsigma2.getDevicePtr(),
+								d_diff2_minv,
 								do_scale ? slot.b_scale_raw.getDevicePtr() : NULL,
 								slot.b_iclass_min.getDevicePtr(),
 								slot.b_iclass_max.getDevicePtr(),
 								og_cache.d_active_class.getDevicePtr(),
 								slot.b_diff2.getDevicePtr(),
-								imgX, imgY, imgSize, K);
+								imgX, imgY, imgSize, K, diff2_r_max_out_2);
 					}
 					else
 					{
@@ -2403,13 +2441,13 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								slot.b_Fimg_r.getDevicePtr(),
 								slot.b_Fimg_i.getDevicePtr(),
 								apply_ctf_to_ref ? slot.b_Fctf.getDevicePtr() : NULL,
-								og_cache.d_Minvsigma2.getDevicePtr(),
+								d_diff2_minv,
 								do_scale ? slot.b_scale_raw.getDevicePtr() : NULL,
 								slot.b_iclass_min.getDevicePtr(),
 								slot.b_iclass_max.getDevicePtr(),
 								og_cache.d_active_class.getDevicePtr(),
 								slot.b_diff2.getDevicePtr(),
-								imgX, imgY, imgSize, K);
+								imgX, imgY, imgSize, K, diff2_r_max_out_2);
 					}
 					LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
@@ -2428,6 +2466,104 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					cudaStream_t st = slot_streams[s];
 
 					DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_diff2[s]));
+
+					// Live self-check for RELION_SKIP_ALIGN_EXT=2 when strict_highres_exp shrinks diff2 grid (eff_coarseY < imgY)
+					if (eff_coarseY < imgY)
+					{
+						static const int skip_align_ext_chk = []() {
+							const char *sp = std::getenv("RELION_STOCK_PARITY");
+							if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+								return 0;
+							const char *e = std::getenv("RELION_SKIP_ALIGN_EXT");
+							return (e != NULL && e[0] != '\0') ? std::atoi(e) : 1;
+						}();
+						static std::atomic<int> sa_ext_chk_cnt(0);
+						if (skip_align_ext_chk == 2 && sa_ext_chk_cnt.fetch_add(1) < 8)
+						{
+							const int b = 0;
+							const SkipAlignPreparedPart &part = prepared[(size_t)indices[(size_t)(g_begin + chunk_start + b)]];
+							const double *diff2_row = slot.b_diff2.getHostPtr() + (size_t)b * (size_t)K;
+							std::vector<XFLOAT> h_fr((size_t)imgSize), h_fi((size_t)imgSize), h_fc(do_ctf ? (size_t)imgSize : (size_t)0);
+							DEBUG_HANDLE_ERROR(cudaMemcpy(h_fr.data(), slot.b_Fimg_r.getDevicePtr() + (size_t)b * (size_t)imgSize, (size_t)imgSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost));
+							DEBUG_HANDLE_ERROR(cudaMemcpy(h_fi.data(), slot.b_Fimg_i.getDevicePtr() + (size_t)b * (size_t)imgSize, (size_t)imgSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost));
+							if (do_ctf)
+								DEBUG_HANDLE_ERROR(cudaMemcpy(h_fc.data(), slot.b_Fctf.getDevicePtr() + (size_t)b * (size_t)imgSize, (size_t)imgSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost));
+							const int coarseX = eff_coarseY / 2 + 1;
+							const int coarseSize = eff_coarseY * coarseX;
+							MultidimArray<Complex> Fimg_full(imgY, imgX), Fimg_c(eff_coarseY, coarseX);
+							MultidimArray<RFLOAT> Fctf_full(imgY, imgX), Fctf_c(eff_coarseY, coarseX);
+							for (int n = 0; n < imgSize; n++)
+							{
+								Fimg_full.data[n] = Complex((RFLOAT)h_fr[n], (RFLOAT)h_fi[n]);
+								if (do_ctf) Fctf_full.data[n] = (RFLOAT)h_fc[n];
+							}
+							windowFourierTransform(Fimg_full, Fimg_c, eff_coarseY);
+							if (do_ctf) windowFourierTransform(Fctf_full, Fctf_c, eff_coarseY);
+							AccPtr<XFLOAT> c_fr = ptrFactory.make<XFLOAT>((size_t)coarseSize);
+							AccPtr<XFLOAT> c_fi = ptrFactory.make<XFLOAT>((size_t)coarseSize);
+							AccPtr<XFLOAT> c_fc = ptrFactory.make<XFLOAT>(do_ctf ? (size_t)coarseSize : (size_t)1);
+							AccPtr<XFLOAT> c_minv = ptrFactory.make<XFLOAT>((size_t)coarseSize);
+							AccPtr<double> c_d2 = ptrFactory.make<double>((size_t)K);
+							c_fr.allAlloc(); c_fi.allAlloc(); c_fc.allAlloc(); c_minv.allAlloc(); c_d2.allAlloc();
+							const int *mc = baseMLO->Mresol_coarse[og].data;
+							const int sig_sz_chk = XSIZE(baseMLO->mymodel.sigma2_noise[og]);
+							for (int n = 0; n < coarseSize; n++)
+							{
+								c_fr[n] = (XFLOAT)Fimg_c.data[n].real;
+								c_fi[n] = (XFLOAT)Fimg_c.data[n].imag;
+								if (do_ctf) c_fc[n] = (XFLOAT)Fctf_c.data[n];
+								const int ires_c = mc[n];
+								const int ires_rm = ROUND(remap_image_sizes * ires_c);
+								c_minv[n] = (ires_c > 0 && ires_rm < sig_sz_chk)
+									? (XFLOAT)(1.0 / (baseMLO->sigma2_fudge * (double)DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_rm)))
+									: (XFLOAT)0;
+							}
+							c_fr.cpToDevice(); c_fi.cpToDevice(); if (do_ctf) c_fc.cpToDevice(); c_minv.cpToDevice();
+							const int ref_rmax2 = (coarseX - 1) * (coarseX - 1);
+							dim3 ref_grid(1U, (unsigned)K);
+							if (ref_is_3d)
+							{
+								cuda_kernel_skip_align_diff2<<<ref_grid, SKIP_ALIGN_BLOCK_SIZE, 0, c_d2.getStream()>>>(
+									og_cache.d_projs.getDevicePtr(),
+									slot.b_eulers.getDevicePtr() + (size_t)b * 6ULL,
+									c_fr.getDevicePtr(), c_fi.getDevicePtr(),
+									apply_ctf_to_ref ? c_fc.getDevicePtr() : NULL,
+									c_minv.getDevicePtr(),
+									do_scale ? (slot.b_scale_raw.getDevicePtr() + b) : NULL,
+									slot.b_iclass_min.getDevicePtr() + b,
+									slot.b_iclass_max.getDevicePtr() + b,
+									og_cache.d_active_class.getDevicePtr(),
+									c_d2.getDevicePtr(),
+									coarseX, eff_coarseY, coarseSize, K, ref_rmax2);
+							}
+							else
+							{
+								cuda_kernel_skip_align_diff2_2d<<<ref_grid, SKIP_ALIGN_BLOCK_SIZE, 0, c_d2.getStream()>>>(
+									og_cache.d_projs.getDevicePtr(),
+									slot.b_eulers.getDevicePtr() + (size_t)b * 6ULL,
+									c_fr.getDevicePtr(), c_fi.getDevicePtr(),
+									apply_ctf_to_ref ? c_fc.getDevicePtr() : NULL,
+									c_minv.getDevicePtr(),
+									do_scale ? (slot.b_scale_raw.getDevicePtr() + b) : NULL,
+									slot.b_iclass_min.getDevicePtr() + b,
+									slot.b_iclass_max.getDevicePtr() + b,
+									og_cache.d_active_class.getDevicePtr(),
+									c_d2.getDevicePtr(),
+									coarseX, eff_coarseY, coarseSize, K, ref_rmax2);
+							}
+							LAUNCH_HANDLE_ERROR(cudaGetLastError());
+							c_d2.cpToHost();
+							c_d2.streamSync();
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								if (!h_active_class[c]) continue;
+								const double ref_d2 = c_d2[c];
+								const double rel = std::fabs(diff2_row[c] - ref_d2) / std::max(1.0, std::fabs(ref_d2));
+								if (rel > 1e-10)
+									REPORT_ERROR("RELION_SKIP_ALIGN_EXT=2: GPU strict_highres_exp diff2 mismatch vs explicit Mresol_coarse window!");
+							}
+						}
+					}
 
 					memset(slot.b_norm_weights.getHostPtr(), 0, (size_t)B * (size_t)K * sizeof(XFLOAT));
 

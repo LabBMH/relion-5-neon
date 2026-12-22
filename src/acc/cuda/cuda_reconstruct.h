@@ -314,6 +314,41 @@ bool cudaApplyPointGroupSymmetry3D(
 	size_t min_free_bytes,
 	int nr_threads = 0);
 
+/**
+ * Device-resident exact FP64 point-group symmetrisation (Wave 5A: GPU-resident symmetric VDAM InitialModel).
+ * Operates directly on device buffers (d_data, d_weight) -> (d_sdata, d_sweight) on the caller's stream.
+ */
+bool cudaApplyPointGroupSymmetry3DDevice(
+	const void *d_data_double2,
+	const double *d_weight,
+	void *d_sdata_double2,
+	double *d_sweight,
+	int xdim,
+	int ydim,
+	int zdim,
+	long long start_y,
+	long long start_z,
+	int rmax2,
+	const double *d_R_mats,
+	int nops,
+	int *d_err,
+	void *cuda_stream);
+
+/**
+ * Exact FP64 GPU multi-scale LoG FFT + max-FOM reduction for AutoPicker (--LoG --gpu).
+ * Thread-safe across host OpenMP workers and multi-GPU devices; falls back cleanly to CPU on VRAM tight/error.
+ */
+bool cudaAutoPickLoGComputeBestFomSize(
+	const RFLOAT *h_mic_real,
+	int mic_size,
+	int work_size,
+	const RFLOAT *h_fctf,
+	const std::vector<RFLOAT> &diams,
+	const std::vector<std::vector<RFLOAT> > &weights,
+	float *h_best_fom,
+	float *h_best_size,
+	int gpu_dev_id);
+
 #endif // _CUDA_ENABLED
 
 #endif // CUDA_RECONSTRUCT_H_

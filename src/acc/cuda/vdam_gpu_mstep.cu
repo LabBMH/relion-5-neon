@@ -58,6 +58,17 @@ int vdamGpuMstepMode()
     return v;
 }
 
+int vdamGpuSymMode()
+{
+    static const int v = []() {
+        const char *sp = std::getenv("RELION_STOCK_PARITY");
+        if (sp && *sp && std::atoi(sp) != 0)
+            return 0;
+        return parseEnvToggle("RELION_VDAM_GPU_SYM", 1, 2);
+    }();
+    return v;
+}
+
 int vdamSkipTrimMode()
 {
     static const int v = parseEnvToggle("RELION_VDAM_SKIP_TRIM", 1, 1);
@@ -3044,6 +3055,11 @@ struct VdamGpuState::Impl {
         double *d_trans_tmp = nullptr; size_t cap_trans_tmp = 0;
         double *d_ext_mask = nullptr;  uint64_t ext_mask_hash = 0;
         double *d_misc = nullptr;      size_t cap_misc = 0;
+        // Wave 5A: GPU-resident point-group symmetry scratch for non-C1 3D VDAM InitialModel
+        double2 *d_sym_sdata = nullptr; size_t cap_sym_sdata = 0;
+        double *d_sym_sweight = nullptr; size_t cap_sym_sweight = 0;
+        double *d_sym_Rs = nullptr; size_t cap_sym_Rs = 0;
+        int *d_sym_err = nullptr; size_t cap_sym_err = 0;
     };
     std::vector<Dev3DHelper> dev3d;
 
@@ -3185,6 +3201,10 @@ struct VdamGpuState::Impl {
                 if (dh.d_misc)       { cudaFree(dh.d_misc);       dh.d_misc = nullptr;       dh.cap_misc = 0; }
                 if (dh.d_trans_tmp)  { cudaFree(dh.d_trans_tmp);  dh.d_trans_tmp = nullptr;  dh.cap_trans_tmp = 0; }
                 if (dh.d_peer_stage) { cudaFree(dh.d_peer_stage); dh.d_peer_stage = nullptr; dh.cap_peer_stage = 0; }
+                if (dh.d_sym_sdata)   { cudaFree(dh.d_sym_sdata);   dh.d_sym_sdata = nullptr;   dh.cap_sym_sdata = 0; }
+                if (dh.d_sym_sweight) { cudaFree(dh.d_sym_sweight); dh.d_sym_sweight = nullptr; dh.cap_sym_sweight = 0; }
+                if (dh.d_sym_Rs)      { cudaFree(dh.d_sym_Rs);      dh.d_sym_Rs = nullptr;      dh.cap_sym_Rs = 0; }
+                if (dh.d_sym_err)     { cudaFree(dh.d_sym_err);     dh.d_sym_err = nullptr;     dh.cap_sym_err = 0; }
 #ifndef ACC_DOUBLE_PRECISION
                 if (dh.d_compact_planes) { cudaFree(dh.d_compact_planes); dh.d_compact_planes = nullptr; dh.cap_compact_planes = 0; }
 #endif
@@ -3290,6 +3310,10 @@ struct VdamGpuState::Impl {
                 if (dh.d_ext_mask)   cudaFree(dh.d_ext_mask);
                 if (dh.d_trans_tmp)  cudaFree(dh.d_trans_tmp);
                 if (dh.d_peer_stage) cudaFree(dh.d_peer_stage);
+                if (dh.d_sym_sdata)   cudaFree(dh.d_sym_sdata);
+                if (dh.d_sym_sweight) cudaFree(dh.d_sym_sweight);
+                if (dh.d_sym_Rs)      cudaFree(dh.d_sym_Rs);
+                if (dh.d_sym_err)     cudaFree(dh.d_sym_err);
 #ifndef ACC_DOUBLE_PRECISION
                 if (dh.d_compact_planes) cudaFree(dh.d_compact_planes);
 #endif
@@ -4820,6 +4844,17 @@ bool VdamGpuState::runMstep(
             if (cfg.do_center_classes &&
                 !Impl::growBuf(dh.d_trans_tmp, dh.cap_trans_tmp, ref_elems * sizeof(double), reserve))
             { any_err.store(true); continue; }
+            if (cfg.sym_nops > 0)
+            {
+                if (cfg.sym_Rs == nullptr ||
+                    !Impl::growBuf(dh.d_sym_sdata, dh.cap_sym_sdata, bp_elems * sizeof(double2), reserve) ||
+                    !Impl::growBuf(dh.d_sym_sweight, dh.cap_sym_sweight, bp_elems * sizeof(double), reserve) ||
+                    !Impl::growBuf(dh.d_sym_Rs, dh.cap_sym_Rs, static_cast<size_t>(cfg.sym_nops) * 9ULL * sizeof(double), reserve) ||
+                    !Impl::growBuf(dh.d_sym_err, dh.cap_sym_err, sizeof(int), reserve) ||
+                    cudaMemcpyAsync(dh.d_sym_Rs, cfg.sym_Rs, static_cast<size_t>(cfg.sym_nops) * 9ULL * sizeof(double), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess)
+                { cudaGetLastError(); any_err.store(true); continue; }
+            }
             if (cfg.do_solvent_flatten && cfg.h_ext_solvent_mask != nullptr)
             {
                 if (!dh.d_ext_mask || dh.ext_mask_hash != cfg.ext_mask_hash)
@@ -4914,6 +4949,26 @@ bool VdamGpuState::runMstep(
                 k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
                     cr.d_bp_d2, cr.d_bp_w2, impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
 
+                if (cfg.sym_nops > 0)
+                {
+                    if (cudaMemsetAsync(dh.d_sym_err, 0, sizeof(int), st) != cudaSuccess ||
+                        !cudaApplyPointGroupSymmetry3DDevice(
+                            cr.d_bp_d1, cr.d_bp_w1, dh.d_sym_sdata, dh.d_sym_sweight,
+                            impl_->bp_x, impl_->bp_y, impl_->bp_z,
+                            impl_->bp_yinit, impl_->bp_zinit, cfg.sym_rmax2,
+                            dh.d_sym_Rs, cfg.sym_nops, dh.d_sym_err, st) ||
+                        cudaMemcpyAsync(cr.d_bp_d1, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                        cudaMemcpyAsync(cr.d_bp_w1, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                        !cudaApplyPointGroupSymmetry3DDevice(
+                            cr.d_bp_d2, cr.d_bp_w2, dh.d_sym_sdata, dh.d_sym_sweight,
+                            impl_->bp_x, impl_->bp_y, impl_->bp_z,
+                            impl_->bp_yinit, impl_->bp_zinit, cfg.sym_rmax2,
+                            dh.d_sym_Rs, cfg.sym_nops, dh.d_sym_err, st) ||
+                        cudaMemcpyAsync(cr.d_bp_d2, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                        cudaMemcpyAsync(cr.d_bp_w2, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
+                }
+
                 k_weightSumAndSSNR<<<blocks_bp, threads, smem_ssnr, st>>>(
                     cr.d_bp_w1, impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
                     cfg.max_r2, inv_pad, oversamp_corr, spec_sz,
@@ -4923,13 +4978,16 @@ bool VdamGpuState::runMstep(
                 k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(cr.d_Igrad1_h2, ig_elems, d_sum_all + 4 * c + 2);
 
                 double h_ws = 0.0;
+                int h_sym_err = 0;
                 std::vector<double> h_sig(spec_sz), h_dvp(spec_sz), h_cov(spec_sz), h_cnt(spec_sz);
                 if (cudaMemcpyAsync(&h_ws, d_wsum, sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    (cfg.sym_nops > 0 && cudaMemcpyAsync(&h_sym_err, dh.d_sym_err, sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess) ||
                     cudaMemcpyAsync(h_sig.data(), d_ssnr_sig, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                     cudaMemcpyAsync(h_dvp.data(), d_ssnr_dvp, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                     cudaMemcpyAsync(h_cov.data(), d_ssnr_cov, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                     cudaMemcpyAsync(h_cnt.data(), d_ssnr_cnt, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                    cudaStreamSynchronize(st) != cudaSuccess)
+                    cudaStreamSynchronize(st) != cudaSuccess ||
+                    h_sym_err != 0)
                 { cudaGetLastError(); any_err.store(true); break; }
 
                 out.weight_sums[c] = h_ws;

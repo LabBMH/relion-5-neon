@@ -9,6 +9,7 @@ add_executable(tests
 		helix_regression.cpp
 		cpu_refine_kernels.cpp
 		cpu_utils_tomo.cpp
+		gpu_coverage_w5.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)

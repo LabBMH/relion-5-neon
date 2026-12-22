@@ -360,6 +360,106 @@ void BFactorRefiner::processMicrograph(
 	}
 }
 
+void BFactorRefiner::processMicrographFromGpuRadial(
+		long g, MetaDataTable& mdt,
+		const std::vector<double>& t_rad_flat,
+		const std::vector<double>& s_rad_flat,
+		int sh_out,
+		int ogRef)
+{
+	if (!ready)
+		REPORT_ERROR("ERROR: BFactorRefiner::processMicrographFromGpuRadial: BFactorRefiner not initialized.");
+
+	const long pc = mdt.numberOfObjects();
+	const int ogc = obsModel->numberOfOpticsGroups();
+	std::vector<double> as(ogc), min_B_px(ogc), max_B_px(ogc);
+	for (int og = 0; og < ogc; og++)
+	{
+		as[og] = s[og] * angpix[og];
+		min_B_px[og] = min_B / (as[og] * as[og]);
+		max_B_px[og] = max_B / (as[og] * as[og]);
+	}
+
+	const int stepsPerIter = 20;
+	const int numIters = 5;
+
+	if (perMicrograph)
+	{
+		std::vector<double> t_rad(static_cast<size_t>(sh_out), 0.0);
+		std::vector<double> s_rad(static_cast<size_t>(sh_out), 0.0);
+		for (long p = 0; p < pc; p++)
+		{
+			const double *tp = t_rad_flat.data() + static_cast<size_t>(p) * static_cast<size_t>(sh_out);
+			const double *sp = s_rad_flat.data() + static_cast<size_t>(p) * static_cast<size_t>(sh_out);
+			for (int r = 0; r < sh_out; r++)
+			{
+				t_rad[r] += tp[r];
+				s_rad[r] += sp[r];
+			}
+		}
+
+		d2Vector BK = BFactorRefiner::findBKRec1D(
+			t_rad, s_rad, min_B_px[ogRef], max_B_px[ogRef], min_scale, stepsPerIter, numIters);
+
+		for (long p = 0; p < pc; p++)
+		{
+			mdt.setValue(EMDL_CTF_BFACTOR, as[ogRef] * as[ogRef] * BK[0] - min_B, p);
+			mdt.setValue(EMDL_CTF_SCALEFACTOR, BK[1], p);
+		}
+		writePerMicrographEPS(mdt, s_rad, t_rad, ogRef);
+	}
+	else
+	{
+		std::vector<d2Vector> bk_per_part(pc);
+		#pragma omp parallel for schedule(static) num_threads(nr_omp_threads)
+		for (long p = 0; p < pc; p++)
+		{
+			const int og = obsModel->getOpticsGroup(mdt, p);
+			const double *tp = t_rad_flat.data() + static_cast<size_t>(p) * static_cast<size_t>(sh_out);
+			const double *sp = s_rad_flat.data() + static_cast<size_t>(p) * static_cast<size_t>(sh_out);
+			std::vector<double> t_rad(tp, tp + sh_out);
+			std::vector<double> s_rad(sp, sp + sh_out);
+
+			d2Vector BK = BFactorRefiner::findBKRec1D(
+				t_rad, s_rad, min_B_px[og], max_B_px[og], min_scale, stepsPerIter, numIters);
+			bk_per_part[p] = BK;
+			if (diag) writePerParticleDiagEPS(mdt, BK, s_rad, t_rad, p);
+		}
+
+		for (long p = 0; p < pc; p++)
+		{
+			const d2Vector &BK = bk_per_part[p];
+			const int og = obsModel->getOpticsGroup(mdt, p);
+			if (debug)
+				std::cout << p << ": " << as[og] * as[og] * BK[0] << " \t " << BK[1] << "\n";
+			mdt.setValue(EMDL_CTF_BFACTOR, as[og] * as[og] * BK[0] - min_B, p);
+			mdt.setValue(EMDL_CTF_SCALEFACTOR, BK[1], p);
+		}
+		writePerParticleEPS(mdt);
+
+		if (diag)
+		{
+			std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
+			std::vector<FileName> diagFns;
+			for (int p = 0; p < pc; p++)
+			{
+				std::stringstream sts;
+				sts << p;
+				FileName fn_eps = outRoot + "_diag_particle_" + sts.str() + ".eps";
+				if (exists(fn_eps)) diagFns.push_back(fn_eps);
+			}
+			if (diagFns.size() > 0)
+				joinMultipleEPSIntoSinglePDF(outRoot + "_bfactors_per-particle.pdf", diagFns);
+		}
+	}
+
+	if (write_temp_files)
+	{
+		std::string outRoot = CtfRefiner::getOutputFilenameRoot(mdt, outPath);
+		mdt.write(outRoot + "_bfactor_fit.star");
+	}
+}
+
 void BFactorRefiner::writePerMicrographEPS(
 		const MetaDataTable& mdt,
 		const std::vector<double>& s_rad,

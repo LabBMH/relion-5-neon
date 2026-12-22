@@ -497,7 +497,8 @@ __global__ void cuda_kernel_skip_align_diff2(
 		int imgX,
 		int imgY,
 		int imgSize,
-		int nr_classes)
+		int nr_classes,
+		int r_max_out_2)
 {
 	const int b = blockIdx.x;
 	const int c = blockIdx.y;
@@ -523,7 +524,6 @@ __global__ void cuda_kernel_skip_align_diff2(
 	const XFLOAT e3 = s_eulers[2], e4 = s_eulers[3];
 	const XFLOAT e6 = s_eulers[4], e7 = s_eulers[5];
 
-	const int r_max_out_2 = (imgX - 1) * (imgX - 1);
 	const XFLOAT myscale = (d_scale_raw != NULL) ? d_scale_raw[b] : (XFLOAT)1;
 	const bool apply_ctf = (d_Fctf != NULL);
 	const bool apply_scale = (d_scale_raw != NULL);
@@ -897,7 +897,8 @@ __global__ void cuda_kernel_skip_align_diff2_2d(
 		int imgX,
 		int imgY,
 		int imgSize,
-		int nr_classes)
+		int nr_classes,
+		int r_max_out_2)
 {
 	const int b = blockIdx.x;
 	const int c = blockIdx.y;
@@ -922,7 +923,6 @@ __global__ void cuda_kernel_skip_align_diff2_2d(
 	const XFLOAT e0 = s_eulers[0], e1 = s_eulers[1];
 	const XFLOAT e3 = s_eulers[2], e4 = s_eulers[3];
 
-	const int r_max_out_2 = (imgX - 1) * (imgX - 1);
 	const XFLOAT myscale = (d_scale_raw != NULL) ? d_scale_raw[b] : (XFLOAT)1;
 	const bool apply_ctf = (d_Fctf != NULL);
 	const bool apply_scale = (d_scale_raw != NULL);

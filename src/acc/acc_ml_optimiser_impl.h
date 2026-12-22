@@ -246,6 +246,21 @@ static inline void d10BuildCoarsePriors(
 
 // H7-S10 (adapted from genisvalentin/relion): device-resident per-particle transforms & CTF.
 // Strictly excludes Neon --focused_mask subtraction and deep joint PPS (RELION_PPS_EXP).
+static inline int h7OddZernikeMode()
+{
+	static const int v = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_H7_ODD_ZERNIKE");
+		if (e == NULL || e[0] == '\0')
+			return 1;
+		int m = std::atoi(e);
+		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+	}();
+	return v;
+}
+
 template <class MlClass>
 static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, OptimisationParamters &op, SamplingParameters &sp)
 {
@@ -257,10 +272,11 @@ static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisa
 	if (baseMLO->shouldUseDeepJointPPS())
 		return false;
 #endif
+	const bool odd_zernike_ok = !baseMLO->mydata.obsModel.hasOddZernike || h7OddZernikeMode() > 0;
 	return !accMLO->dataIs3D && sp.nr_images == 1 && !op.is_tomo &&
 		(baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
 		(!baseMLO->do_helical_refine || relion_helix::optMode() > 0) && !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
-		!baseMLO->mydata.obsModel.hasOddZernike && !baseMLO->mydata.obsModel.hasMultipleMtfs &&
+		odd_zernike_ok && !baseMLO->mydata.obsModel.hasMultipleMtfs &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) && baseMLO->do_map;
 }
 
@@ -283,6 +299,22 @@ struct S10PerIterCache
 				return ~(*x.d);
 		return NULL;
 	}
+	struct PhaseCorrEntry
+	{
+		int og = -1;
+		int ydim = 0;
+		int xdim = 0;
+		std::unique_ptr<AccPtr<float2> > d_f32;
+		std::unique_ptr<AccPtr<double2> > d_f64;
+	};
+	std::vector<PhaseCorrEntry> phase_corr;
+	PhaseCorrEntry *findPhaseCorr(int og, int ydim, int xdim)
+	{
+		for (PhaseCorrEntry &x : phase_corr)
+			if (x.og == og && x.ydim == ydim && x.xdim == xdim)
+				return &x;
+		return NULL;
+	}
 };
 
 template <class MlClass>
@@ -291,6 +323,74 @@ static inline S10PerIterCache *s10PerIterCache(MlClass *accMLO)
 	if (!accMLO->s10minv)
 		accMLO->s10minv = std::shared_ptr<void>(new S10PerIterCache(), [](void *p) { delete static_cast<S10PerIterCache *>(p); });
 	return static_cast<S10PerIterCache *>(accMLO->s10minv.get());
+}
+
+template <class MlClass, class F>
+static inline float2 *h7s10PhaseCorrF32(MlOptimiser *baseMLO, MlClass *accMLO, int og, int ydim, int xdim, F &f)
+{
+	if (!baseMLO->mydata.obsModel.hasOddZernikeForGroup(og))
+		return NULL;
+	S10PerIterCache *c = s10PerIterCache(accMLO);
+	S10PerIterCache::PhaseCorrEntry *pe = c->findPhaseCorr(og, ydim, xdim);
+	if (pe != NULL && pe->d_f32)
+		return ~(*pe->d_f32);
+	const BufferedImage<Complex> &corr = baseMLO->mydata.obsModel.getPhaseCorrection(og, ydim);
+	if ((int)corr.ydim != ydim || (int)corr.xdim != xdim)
+		return NULL;
+	const size_t n = (size_t)ydim * (size_t)xdim;
+	if (pe == NULL)
+	{
+		c->phase_corr.emplace_back();
+		pe = &c->phase_corr.back();
+		pe->og = og;
+		pe->ydim = ydim;
+		pe->xdim = xdim;
+	}
+	pe->d_f32.reset(new AccPtr<float2>(f.template make<float2>(n)));
+	pe->d_f32->allAlloc();
+	for (int y = 0; y < ydim; y++)
+	for (int x = 0; x < xdim; x++)
+	{
+		const Complex cv = corr(x, y);
+		(*pe->d_f32)[(size_t)y * (size_t)xdim + (size_t)x] = make_float2((float)cv.real, (float)cv.imag);
+	}
+	pe->d_f32->cpToDevice();
+	pe->d_f32->streamSync();
+	return ~(*pe->d_f32);
+}
+
+template <class MlClass, class F>
+static inline double2 *h7s10PhaseCorrF64(MlOptimiser *baseMLO, MlClass *accMLO, int og, int ydim, int xdim, F &f)
+{
+	if (!baseMLO->mydata.obsModel.hasOddZernikeForGroup(og))
+		return NULL;
+	S10PerIterCache *c = s10PerIterCache(accMLO);
+	S10PerIterCache::PhaseCorrEntry *pe = c->findPhaseCorr(og, ydim, xdim);
+	if (pe != NULL && pe->d_f64)
+		return ~(*pe->d_f64);
+	const BufferedImage<Complex> &corr = baseMLO->mydata.obsModel.getPhaseCorrection(og, ydim);
+	if ((int)corr.ydim != ydim || (int)corr.xdim != xdim)
+		return NULL;
+	const size_t n = (size_t)ydim * (size_t)xdim;
+	if (pe == NULL)
+	{
+		c->phase_corr.emplace_back();
+		pe = &c->phase_corr.back();
+		pe->og = og;
+		pe->ydim = ydim;
+		pe->xdim = xdim;
+	}
+	pe->d_f64.reset(new AccPtr<double2>(f.template make<double2>(n)));
+	pe->d_f64->allAlloc();
+	for (int y = 0; y < ydim; y++)
+	for (int x = 0; x < xdim; x++)
+	{
+		const Complex cv = corr(x, y);
+		(*pe->d_f64)[(size_t)y * (size_t)xdim + (size_t)x] = make_double2((double)cv.real, (double)cv.imag);
+	}
+	pe->d_f64->cpToDevice();
+	pe->d_f64->streamSync();
+	return ~(*pe->d_f64);
 }
 
 template <class MlClass, class F>
@@ -449,7 +549,7 @@ static inline bool tomoS10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimi
 	return (baseMLO->mymodel.nr_bodies == 1) &&
 		!baseMLO->do_helical_refine &&
 		!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
-		!baseMLO->mydata.obsModel.hasOddZernike &&
+		(!baseMLO->mydata.obsModel.hasOddZernike || h7OddZernikeMode() > 0) &&
 		!baseMLO->mydata.obsModel.hasMultipleMtfs &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) &&
 		baseMLO->do_map;
@@ -1566,8 +1666,89 @@ void getFourierTransformsAndCtfs(long int part_id,
         // ------------------------------------------------------------------------------------------
 
         CTIC(accMLO->timer,"selfApplyBeamTilt");
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+        const bool s10_nomask_skip_host =
+            (ts10 != nullptr && ts10->ready() && !ts10->hostValid) ||
+            (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL && !h7s10::get(op.s10)->hostValid);
+        if (!s10_nomask_skip_host)
+        {
+            baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fimg);
+            baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+        }
+#else
         baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fimg);
         baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+#endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+        if (baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) && h7OddZernikeMode() > 0)
+        {
+            AccPtr<ACCCOMPLEX> *d_tgt = NULL;
+            size_t d_off = 0, d_n = 0;
+            int d_cy = 0, d_cx = 0;
+            if (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF)
+            {
+                d_tgt = ts10->fimgNomask.get();
+                d_off = (size_t)img_id * ts10->nF;
+                d_n = ts10->nF;
+                d_cy = ts10->cy;
+                d_cx = ts10->cx;
+            }
+            else if (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL)
+            {
+                h7s10::ParticleData *pd = h7s10::get(op.s10);
+                if (pd->fimgNomask)
+                {
+                    d_tgt = pd->fimgNomask.get();
+                    d_off = 0;
+                    d_n = (size_t)pd->cy * (size_t)pd->cx;
+                    d_cy = pd->cy;
+                    d_cx = pd->cx;
+                }
+            }
+            if (d_tgt != NULL && d_n > 0)
+            {
+                float2 *d_corr = h7s10PhaseCorrF32(baseMLO, accMLO, optics_group, d_cy, d_cx, ptrFactory);
+                if (d_corr != NULL)
+                {
+                    cudaStream_t oz_st = d_tgt->getStream();
+                    static std::atomic<int> oz_chk_cnt(0);
+                    const bool do_oz_chk = (h7OddZernikeMode() == 2 && oz_chk_cnt.fetch_add(1) < 16);
+                    std::vector<float2> h_pre, h_post;
+                    if (do_oz_chk)
+                    {
+                        h_pre.resize(d_n);
+                        HANDLE_ERROR(cudaMemcpyAsync(h_pre.data(), (~(*d_tgt)) + d_off, d_n * sizeof(float2), cudaMemcpyDeviceToHost, oz_st));
+                        HANDLE_ERROR(cudaStreamSynchronize(oz_st));
+                    }
+                    const int nthr = 256;
+                    const int nblk = (int)((d_n + (size_t)nthr - 1) / (size_t)nthr);
+                    i72g::k_applyOddZernikeDemodF32<<<nblk, nthr, 0, oz_st>>>((float2 *)(~(*d_tgt)) + d_off, d_corr, d_n);
+                    LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+                    if (do_oz_chk)
+                    {
+                        h_post.resize(d_n);
+                        HANDLE_ERROR(cudaMemcpyAsync(h_post.data(), (~(*d_tgt)) + d_off, d_n * sizeof(float2), cudaMemcpyDeviceToHost, oz_st));
+                        HANDLE_ERROR(cudaStreamSynchronize(oz_st));
+                        MultidimArray<Complex> ref(1, d_cy, d_cx);
+                        for (size_t i = 0; i < d_n; i++)
+                            ref.data[i] = Complex((RFLOAT)h_pre[i].x, (RFLOAT)h_pre[i].y);
+                        baseMLO->mydata.obsModel.demodulatePhase(optics_group, ref);
+                        double max_err = 0.0, max_ref = 1e-12;
+                        for (size_t i = 0; i < d_n; i++)
+                        {
+                            const double e = std::hypot((double)h_post[i].x - (double)ref.data[i].real,
+                                                        (double)h_post[i].y - (double)ref.data[i].imag);
+                            const double r = std::hypot((double)ref.data[i].real, (double)ref.data[i].imag);
+                            if (e > max_err) max_err = e;
+                            if (r > max_ref) max_ref = r;
+                        }
+                        if (max_err / max_ref > 1e-5)
+                            REPORT_ERROR("RELION_H7_ODD_ZERNIKE=2: GPU odd-Zernike demodulate mismatch vs CPU!");
+                    }
+                }
+            }
+        }
+#endif
         CTOC(accMLO->timer,"selfApplyBeamTilt");
 
         op.Fimg_nomask.at(img_id) = Fimg;
@@ -2186,8 +2367,58 @@ void getFourierTransformsAndCtfs(long int part_id,
 		CTOC(accMLO->timer,"ctfCorr");
 
 		CTIC(accMLO->timer,"selfApplyBeamTilt");
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		const bool s10_fimg_skip_host =
+			(ts10 != nullptr && ts10->ready() && !ts10->hostValid) ||
+			(img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL && !h7s10::get(op.s10)->hostValid);
+		if (!s10_fimg_skip_host)
+		{
+			baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fimg);
+			baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+		}
+#else
 		baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fimg);
 		baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+#endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		if (baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) && h7OddZernikeMode() > 0)
+		{
+			AccPtr<ACCCOMPLEX> *d_tgt = NULL;
+			size_t d_off = 0, d_n = 0;
+			int d_cy = 0, d_cx = 0;
+			if (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF)
+			{
+				d_tgt = ts10->fimg.get();
+				d_off = (size_t)img_id * ts10->nF;
+				d_n = ts10->nF;
+				d_cy = ts10->cy;
+				d_cx = ts10->cx;
+			}
+			else if (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL)
+			{
+				h7s10::ParticleData *pd = h7s10::get(op.s10);
+				if (pd->fimg)
+				{
+					d_tgt = pd->fimg.get();
+					d_off = 0;
+					d_n = (size_t)pd->cy * (size_t)pd->cx;
+					d_cy = pd->cy;
+					d_cx = pd->cx;
+				}
+			}
+			if (d_tgt != NULL && d_n > 0)
+			{
+				float2 *d_corr = h7s10PhaseCorrF32(baseMLO, accMLO, optics_group, d_cy, d_cx, ptrFactory);
+				if (d_corr != NULL)
+				{
+					const int nthr = 256;
+					const int nblk = (int)((d_n + (size_t)nthr - 1) / (size_t)nthr);
+					i72g::k_applyOddZernikeDemodF32<<<nblk, nthr, 0, d_tgt->getStream()>>>((float2 *)(~(*d_tgt)) + d_off, d_corr, d_n);
+					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+				}
+			}
+		}
+#endif
 		CTOC(accMLO->timer,"selfApplyBeamTilt");
 
 		// Store Fimg and Fctf
@@ -2373,7 +2604,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 					const int Y = (int)YSIZE(Fimg), X = (int)XSIZE(Fimg);
 					const long int full_size_mb_f = (long int)baseMLO->image_full_size[optics_group];
 					const bool no_aberr_mtf = !baseMLO->do_ctf_correction ||
-						(!baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) &&
+						((!baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) || h7OddZernikeMode() > 0) &&
 						 !baseMLO->mydata.obsModel.hasMultipleMtfs);
 					h7s10::ParticleData *mb_s10 = (img_id == 0 && !op.is_tomo) ? h7s10::get(op.s10) : NULL;
 					const bool mb_use_s10 = (mb_s10 != NULL && mb_s10->ready() &&
@@ -2395,7 +2626,9 @@ void getFourierTransformsAndCtfs(long int part_id,
 						: NULL;
 					if (ws != NULL)
 					{
-						if (mb_opt_mode == 2)
+						const bool mb_oz_chk = (h7OddZernikeMode() == 2 && baseMLO->do_ctf_correction &&
+						                        baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group));
+						if (mb_opt_mode == 2 || mb_oz_chk)
 						{
 							static std::atomic<int> mb_chk_cnt(0);
 							if (mb_chk_cnt.fetch_add(1) < 16)
@@ -2448,9 +2681,14 @@ void getFourierTransformsAndCtfs(long int part_id,
 						const double *d_ctf_ptr = baseMLO->do_ctf_correction
 							? (mb_use_s10 ? (const double *)~(*mb_s10->fctf) : (const double *)ws->d_Fctf)
 							: NULL;
+						const double2 *d_oz_mod_ptr = (baseMLO->do_ctf_correction &&
+						                               baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group))
+							? h7s10PhaseCorrF64(baseMLO, accMLO, optics_group, Y, X, ptrFactory)
+							: NULL;
 						i72g::k_mbCtfSignWindowUp<<<nblk, nthr, 0, mb_stream>>>(
 								ws->d_Fsum,
 								d_ctf_ptr,
+								d_oz_mod_ptr,
 								(float2 *)~accMLO->transformer1.fouriers,
 								Y, X, Yf, Xf);
 						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
