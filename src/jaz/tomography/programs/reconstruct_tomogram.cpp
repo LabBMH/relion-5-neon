@@ -1414,8 +1414,18 @@ void TomoBackprojectProgram::reconstructOneTomogramFourierImpl(
                                      10, 0, 1.9, 15, 2, true);
 	BP.initZeros();
 
+    const bool use_hybrid_bp = (relion_tomo::cpuOptMode() > 0 && n_threads > 1 && BP.interpolator == TRILINEAR);
+    BPrefHybridContext tomo_bp_ctx;
+    if (use_hybrid_bp)
+        tomo_bp_ctx.prepareSingle(n_threads, BP);
+
     #pragma omp parallel num_threads(n_threads)
     {
+#ifdef _OPENMP
+    const int bp_tid = omp_get_thread_num();
+#else
+    const int bp_tid = 0;
+#endif
     FourierTransformer transformer;
 
     #pragma omp for
@@ -1561,13 +1571,19 @@ void TomoBackprojectProgram::reconstructOneTomogramFourierImpl(
             }
         }
 
-        #pragma omp critical
+        if (!use_hybrid_bp || !BP.set2DFourierTransformHybrid(0, FT1, A, &Fctf, &tomo_bp_ctx, bp_tid, false))
         {
-            BP.set2DFourierTransform(FT1, A, &Fctf);
-        };
+            #pragma omp critical
+            {
+                BP.set2DFourierTransform(FT1, A, &Fctf);
+            };
+        }
 
     } // end for loop over frames
     } // end parallel region
+
+    if (use_hybrid_bp)
+        tomo_bp_ctx.mergeAllCoresSingle(BP);
 
     std::shared_ptr<Image<RFLOAT>> volPtr(new Image<RFLOAT>());
     Image<RFLOAT>& vol = *volPtr;

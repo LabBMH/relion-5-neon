@@ -137,7 +137,9 @@ public:
 	void backprojectOneParticleWithScratch(long int ipart, BackprojectScratch &sc,
 	                                       const RFLOAT *preloaded_img = NULL,
 	                                       int preloaded_nx = 0, int preloaded_ny = 0,
-	                                       bool thread_safe = false);
+	                                       bool thread_safe = false,
+	                                       BPrefHybridContext *hybrid_ctx = NULL,
+	                                       int hybrid_tid = 0);
 
 	// perform the gridding reconstruction
 	void reconstruct();

@@ -102,12 +102,14 @@ void ReconstructParticleProgramMpi::run()
 			/ (1024.0 * 1024.0 * 1024.0);           // in GB
 
 	int outCount = 2 * outer_threads;
-	if (use_gpu && gpu_mode != 2)
+	if ((use_gpu && gpu_mode != 2) || (!use_gpu && relion_tomo::cpuOptMode() > 0))
 	{
 		outCount = 2;
 		if (verb > 0)
 		{
-			Log::print("Memory required for accumulation (GPU mode, 2 host halves): " + ZIO::itoa(GB_per_thread) + " GB");
+			Log::print(std::string("Memory required for accumulation (") +
+			           (use_gpu ? "GPU mode, 2 host halves" : "CPU Z-slab lock-striped mode, 2 halves") +
+			           "): " + ZIO::itoa(GB_per_thread) + " GB");
 		}
 	}
 	else

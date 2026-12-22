@@ -1130,6 +1130,116 @@ void CtfRefinementProgram::updateScale(
 			Log::beginProgress("Accumulating scale evidence", pc);
 		}
 
+		// Wave 4: Flip OpenMP from inner frame loop (<=41 frames) to outer particle loop with thread-local
+		// FP64 reductions + hoisted observation/prediction scratch (deterministic thread-order merge!).
+		const int tomo_cpu_opt = relion_tomo::cpuOptMode();
+		if (tomo_cpu_opt > 0 && pc > 1 && num_threads > 1)
+		{
+			const int n_thr = std::min(num_threads, pc);
+			std::vector<std::vector<double>> thr_obs((size_t)n_thr, std::vector<double>((size_t)fc, 0.0));
+			std::vector<std::vector<double>> thr_sqr((size_t)n_thr, std::vector<double>((size_t)fc, 0.0));
+			const bool compat = relion_tomo::stockBugCompat();
+
+			#pragma omp parallel num_threads(n_thr)
+			{
+				const int tid = omp_get_thread_num();
+				std::vector<double>& loc_obs = thr_obs[(size_t)tid];
+				std::vector<double>& loc_sqr = thr_sqr[(size_t)tid];
+				BufferedImage<tComplex<float>> observation(sh, s);
+
+				#pragma omp for schedule(dynamic, 1)
+				for (int p = 0; p < pc; p++)
+				{
+					if (showProgress && tid == 0)
+						Log::updateProgress(p);
+
+					const ParticleIndex part_id = particles[t][p];
+					const std::vector<d3Vector> traj = particleSet.getTrajectoryInPixels(
+							part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
+					const std::vector<bool> isVisible = tomogram.determineVisiblity(traj, s / 2.0);
+					const d3Vector partPos = particleSet.getPosition(part_id, tomogram.centre, true);
+
+					for (int f = f0; f <= f1; f++)
+					{
+						if (!isVisible[f]) continue;
+
+						d4Matrix projCut;
+						TomoExtraction::extractFrameAt3D_Fourier(
+							tomogram.stack, f, s, 1.0, tomogram, traj[f],
+							observation, projCut, 1, true);
+
+						CTF ctf = tomogram.getCtf(f, partPos);
+						const RawImage<float> doseSlice = doseWeights.getConstSliceRef(f);
+
+						BufferedImage<fComplex> prediction = Prediction::predictModulated(
+							part_id, particleSet, tomogram.projectionMatrices[f], s,
+							ctf, tomogram.centre, tomogram.optics.pixelSize, aberrationsCache,
+							referenceMap.image_FS,
+							Prediction::OwnHalf,
+							Prediction::AmplitudeModulated,
+							&doseSlice,
+							Prediction::CtfUnscaled);
+
+						double f_obs = 0.0, f_sqr = 0.0;
+						if (!compat)
+						{
+							for (int y = 0; y < s; y++)
+							{
+								const double yy = (y < s / 2) ? y : (y - s);
+								const double yy2 = yy * yy;
+								for (int x = 0; x < sh; x++)
+								{
+									const int ri = (int)std::sqrt((double)(x * x) + yy2);
+									if (ri < sh)
+									{
+										const fComplex obs = -observation(x, y);
+										const fComplex prd = prediction(x, y);
+										const float fw = freqWeights(x, y, f);
+										f_obs += fw * (prd.real * obs.real + prd.imag * obs.imag);
+										f_sqr += fw * (prd.real * prd.real + prd.imag * prd.imag);
+									}
+								}
+							}
+						}
+						else
+						{
+							for (int y = 0; y < sh; y++)
+							{
+								const double yy = (y < s / 2) ? y : (y - s);
+								const double yy2 = yy * yy;
+								for (int x = 0; x < s; x++)
+								{
+									const int ri = (int)std::sqrt((double)(x * x) + yy2);
+									if (ri < sh)
+									{
+										const fComplex obs = -observation(x, y);
+										const fComplex prd = prediction(x, y);
+										f_obs += freqWeights(x, y) * (prd.real * obs.real + prd.imag * obs.imag);
+										f_sqr += freqWeights(x, y) * (prd.real * prd.real + prd.imag * prd.imag);
+									}
+								}
+							}
+						}
+						loc_obs[(size_t)f] += f_obs;
+						loc_sqr[(size_t)f] += f_sqr;
+					}
+				}
+			}
+			for (int tid = 0; tid < n_thr; tid++)
+			{
+				for (int f = f0; f <= f1; f++)
+				{
+					dst_prdObs[f] += thr_obs[(size_t)tid][(size_t)f];
+					dst_prdSqr[f] += thr_sqr[(size_t)tid][(size_t)f];
+				}
+			}
+			if (showProgress)
+			{
+				Log::endProgress();
+			}
+			return;
+		}
+
 		for (int p = 0; p < pc; p++)
 		{
 			if (showProgress)

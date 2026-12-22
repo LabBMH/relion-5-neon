@@ -1330,6 +1330,99 @@ void BPrefHybridContext::mergeAllCores(std::vector<BackProjector> &BPrefs)
 	}
 }
 
+void BPrefHybridContext::prepareSingle(
+		int num_threads,
+		const BackProjector &bp,
+		int requested_r_core)
+{
+	const int nt = std::max(1, num_threads);
+	const int nc = 1;
+	const bool is_3d = (bp.ref_dim == 3 && bp.data.data != NULL);
+	const bool is_2d = (bp.ref_dim == 2 && bp.data.data != NULL);
+
+	if (is_3d)
+	{
+		if (nc != n_classes || !slab_locks)
+			slab_locks.reset(new BPrefZSlabLock[(size_t)N_Z_SLABS]);
+	}
+	else
+	{
+		slab_locks.reset();
+	}
+	n_classes = nc;
+
+	int eff_r = 0;
+	if (is_3d)
+	{
+		const int lim_x = (int)bp.data.xdim - 1;
+		const int lim_y = std::min((int)(-STARTINGY(bp.data)), (int)(bp.data.ydim + STARTINGY(bp.data) - 1));
+		const int lim_z = std::min((int)(-STARTINGZ(bp.data)), (int)(bp.data.zdim + STARTINGZ(bp.data) - 1));
+		eff_r = std::min(requested_r_core, std::min(lim_x, std::min(lim_y, lim_z)));
+		if (eff_r < 2) eff_r = 0;
+		const size_t max_buf_bytes = 512ULL * 1024ULL * 1024ULL;
+		if (eff_r > 0)
+		{
+			const size_t vox = (size_t)(2 * eff_r + 1) * (size_t)(2 * eff_r + 1) * (size_t)(eff_r + 1);
+			if ((size_t)nt * vox * (sizeof(Complex) + sizeof(RFLOAT)) > max_buf_bytes)
+				eff_r = 0;
+		}
+	}
+
+	n_threads = nt;
+	r_core = eff_r;
+	thread_cores.resize((size_t)nt);
+	for (int t = 0; t < nt; t++)
+	{
+		thread_cores[t].resize(1);
+		thread_cores[t][0].configure(eff_r);
+	}
+
+	const size_t max_buf_bytes = 512ULL * 1024ULL * 1024ULL;
+	const size_t bytes_2d = is_2d ? ((size_t)bp.data.xdim * (size_t)bp.data.ydim * (sizeof(Complex) + sizeof(RFLOAT))) : 0;
+	has_2d_buffers = (is_2d && ((size_t)nt * bytes_2d <= max_buf_bytes));
+	if (has_2d_buffers)
+	{
+		thread_2d.resize((size_t)nt);
+		for (int t = 0; t < nt; t++)
+		{
+			thread_2d[t].resize(1);
+			thread_2d[t][0].configure((int)bp.data.xdim, (int)bp.data.ydim, (int)STARTINGY(bp.data));
+		}
+	}
+	else
+	{
+		thread_2d.clear();
+	}
+}
+
+void BPrefHybridContext::mergeAllCoresSingle(BackProjector &bp)
+{
+	if (n_classes < 1 || n_threads <= 0)
+		return;
+	if (r_core > 0)
+	{
+		for (int t = 0; t < n_threads; t++)
+		{
+			if (thread_cores[t][0].touched)
+			{
+				thread_cores[t][0].mergeInto(bp);
+				thread_cores[t][0].resetIfTouched();
+			}
+		}
+	}
+	if (has_2d_buffers && (int)thread_2d.size() == n_threads)
+	{
+		for (int t = 0; t < n_threads; t++)
+		{
+			if (!thread_2d[t].empty() && thread_2d[t][0].touched)
+			{
+				thread_2d[t][0].mergeInto(bp);
+				thread_2d[t][0].resetIfTouched();
+			}
+		}
+	}
+}
+
 void BPrefHybridContext::clear()
 {
 	thread_cores.clear();

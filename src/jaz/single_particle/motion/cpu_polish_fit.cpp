@@ -52,6 +52,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include "src/cpu_tomo_kernels.h"
 #include <set>
 #include <memory>
 #include <mutex>
@@ -322,12 +323,29 @@ bool MotionEstimator::processListCpu(
 		// movie order): keep the sequential order in both cases.
 		std::set<std::string> roots;
 		bool dupRoot = false, anyEER = false;
+		long firstEerG = -1;
 		for (long idx = 0; idx < my_nr_micrographs; idx++)
 		{
 			const long g = mg_indices[idx];
 			if (mdts[g].numberOfObjects() == 0) continue;
 			if (!roots.insert(MotionRefiner::getOutputFileNameRoot(outPath, mdts[g])).second) dupRoot = true;
-			if (!anyEER) anyEER = EERRenderer::isEER(micrographHandler->getMovieFilename(mdts[g]));
+			if (!anyEER && EERRenderer::isEER(micrographHandler->getMovieFilename(mdts[g])))
+			{
+				anyEER = true;
+				firstEerG = g;
+			}
+		}
+		// Wave 4: Probe first EER movie metadata once serially to latch automatic EER params,
+		// unlocking full multi-worker CPU polishing while preserving exact Stock movie-order latching!
+		if (!dupRoot && anyEER && firstEerG >= 0 &&
+		    (micrographHandler->eer_upsampling < 0 || micrographHandler->eer_grouping < 0) &&
+		    cpu_util::cpuUtilOptMode() > 0)
+		{
+			Micrograph probeMic = micrographHandler->loadMicrographMetadata(mdts[firstEerG], false);
+			if (micrographHandler->eer_upsampling < 0 && probeMic.getEERUpsampling() > 0)
+				micrographHandler->eer_upsampling = probeMic.getEERUpsampling();
+			if (micrographHandler->eer_grouping < 0 && probeMic.getEERGrouping() > 0)
+				micrographHandler->eer_grouping = probeMic.getEERGrouping();
 		}
 		const bool eerAuto = anyEER && (micrographHandler->eer_upsampling < 0 || micrographHandler->eer_grouping < 0);
 		if (dupRoot || eerAuto)

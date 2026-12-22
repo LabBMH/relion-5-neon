@@ -159,119 +159,196 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 		Log::beginProgress("Computing cross correlations", pc/num_threads);
 	}
 	
-	#pragma omp parallel for num_threads(num_threads)
-	for (int p = 0; p < pc; p++)
+	const int tomo_cpu_opt = relion_tomo::cpuOptMode();
+	#pragma omp parallel num_threads(num_threads)
 	{
 		const int th = omp_get_thread_num();
-		
-		if (verbose && th == 0)
+
+		// Wave 4: Reusable per-thread workspaces (eliminates 6 heap allocations per particle per frame!)
+		BufferedImage<fComplex> observation(sh, s);
+		BufferedImage<fComplex> prediction(sh, s);
+		BufferedImage<float> ctfImg(sh, s);
+		BufferedImage<fComplex> ccFS(sh, s);
+		BufferedImage<fComplex> ccFS_padded(sh_act, s_act);
+		BufferedImage<float> ccRS_full(s_act, s_act);
+
+		#pragma omp for schedule(dynamic, 1)
+		for (int p = 0; p < pc; p++)
 		{
-			Log::updateProgress(p);
-		}
-		
-		const ParticleIndex part_id = partIndices[p];
-		
-		const std::vector<d3Vector> traj = dataSet.getTrajectoryInPixels(
-					part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
-		
-		d4Matrix projCut;
-		
-		BufferedImage<fComplex> observation(sh,s);
-
-
-		for (int ft = 0; ft < fc; ft++)
-		{
-			const int f = sequence[ft];
-
-			const RawImage<float> doseSlice = doseWeights.getConstSliceRef(f);
-
-			if (!tomogram.isVisible(traj[f], f, s/2.0))
+			if (verbose && th == 0)
 			{
-				const int sliceIdx = relion_tomo::stockBugCompat() ? f : ft;
-				CCs[p].getSliceRef(sliceIdx).fill(0.0);
-
-				continue;
+				Log::updateProgress(p);
 			}
-			
-			TomoExtraction::extractFrameAt3D_Fourier(
-					tomogram.stack, f, s, 1.0, tomogram,
-					traj[f], observation, projCut, 1, true);
 
-			BufferedImage<fComplex> prediction = Prediction::predictModulated(
-					part_id, dataSet, projCut, s, 
-					tomogram.getCtf(f, dataSet.getPosition(part_id, tomogram.centre, true)),
-					tomogram.centre,
-                    tomogram.optics.pixelSize,
-					aberrationsCache,
-					referenceMap.image_FS, halfSet,
-					AmplitudeAndPhaseModulated,
-					&doseSlice,
-					CtfScaled,
-					&xRanges(0,f));
-					
-			BufferedImage<fComplex> ccFS(sh,s);
-			
-			const float scale = flip_value? -1.f : 1.f;
-			
-			observation(0,0) = fComplex(0.f, 0.f);
-			prediction(0,0) = fComplex(0.f, 0.f);
-			
-			for (int y = 0; y < s;  y++)
+			const ParticleIndex part_id = partIndices[p];
+			const std::vector<d3Vector> traj = dataSet.getTrajectoryInPixels(
+						part_id, fc, tomogram.centre, tomogram.optics.pixelSize);
+			const d3Vector partPos = dataSet.getPosition(part_id, tomogram.centre, true);
+			const d4Matrix particleToTomo = dataSet.getMatrix4x4(part_id, tomogram.centre, s, s, s);
+			const int og = dataSet.getOpticsGroup(part_id);
+			const int hs0 = dataSet.getHalfSet(part_id);
+			const int hs = (halfSet == OppositeHalf) ? (1 - hs0) : hs0;
+			const BufferedImage<double>* gammaOffset =
+				aberrationsCache.hasSymmetrical ? &aberrationsCache.symmetrical[og] : 0;
+
+			d4Matrix projCut;
+
+			for (int ft = 0; ft < fc; ft++)
 			{
-				for (int x = 0; x < xRanges(y,f); x++)
-				{
-					ccFS(x,y) = scale * freqWeights(x,y,f) * observation(x,y) * prediction(x,y).conj();
-				}
-				for (int x = xRanges(y,f); x < sh; x++)
-				{
-					ccFS(x,y) = fComplex(0.f, 0.f);
-				}
-			}
-			
-			BufferedImage<fComplex> ccFS_padded = Padding::padCorner2D_half(ccFS, sh_act, s_act);
-			
-			BufferedImage<float> ccRS_full;
-			
-			/* Note: we don't use "FFT::Both" here, because the values of the CC 
-			   are already normalised in Fourier space due to whitening:		*/
-			const bool preserveInput = (relion_tomo::cpuOptMode() == 0);
-			FFT::inverseFourierTransform(ccFS_padded, ccRS_full, FFT::FwdOnly, preserveInput);
-			
-			CCs[p].copySliceFrom(ft, 
-				Centering::fftwFullToHumanFull(
-					Padding::unpadCorner2D_full(ccRS_full, border)));
+				const int f = sequence[ft];
+				const RawImage<float> doseSlice = doseWeights.getConstSliceRef(f);
 
-			if (pad_by_3)
-			{
-				for (int y = 0; y < 3; y++)
+				if (!tomogram.isVisible(traj[f], f, s / 2.0))
 				{
-					for (int x = 0; x < diam; x++)
-					{
-						CCs[p](x,y,ft) = 0.0;
-					}
+					const int sliceIdx = relion_tomo::stockBugCompat() ? f : ft;
+					CCs[p].getSliceRef(sliceIdx).fill(0.0);
+					continue;
 				}
 
-				for (int y = 3; y < diam - 3; y++)
+				TomoExtraction::extractFrameAt3D_Fourier(
+						tomogram.stack, f, s, 1.0, tomogram,
+						traj[f], observation, projCut, 1, true);
+
+				const float scale = flip_value ? -1.f : 1.f;
+				if (tomo_cpu_opt > 0)
 				{
-					for (int x = 0; x < 3; x++)
+					// Zero-allocation in-place predictModulated + CC + corner-pad + unpad-center
+					const d4Matrix projPart = projCut * particleToTomo;
+					ForwardProjection::forwardProjectWithinRange(
+							&xRanges(0, f), referenceMap.image_FS[hs], {projPart}, prediction, 1);
+
+					CTF ctf = tomogram.getCtf(f, partPos);
+					ctf.draw(s, s, tomogram.optics.pixelSize, gammaOffset, &ctfImg[0]);
+
+					const bool has_anti = aberrationsCache.hasAntisymmetrical;
+					if (has_anti && aberrationsCache.phaseShift[og].ydim != s)
 					{
-						CCs[p](x,y,ft) = 0.0;
+						REPORT_ERROR_STR(
+							"Prediction::computeCroppedCCs: wrong cached phase-shift size. Box size: "
+							<< s << ", cache size: " << aberrationsCache.phaseShift[og].ydim);
+					}
+					const fComplex* phase_p = has_anti ? aberrationsCache.phaseShift[og].data : nullptr;
+
+					ccFS_padded.fill(fComplex(0.f, 0.f));
+					const int w0_lim = std::min(sh / 2, sh_act);
+					const int h0_half = s / 2;
+
+					for (int y = 0; y < s; y++)
+					{
+						const int x_lim = std::min(xRanges(y, f), w0_lim);
+						// Map y in [0, s) to padded target y_pad matching Padding::padCorner2D_half:
+						// y1 in [-h0/2, h0/2): y_pad = (y1 >= 0) ? y1 : (y1 + s_act)
+						const int y1 = (y < h0_half) ? y : (y - s);
+						if (y1 < -h0_half) continue;
+						const int y_pad = (y1 >= 0) ? y1 : (y1 + s_act);
+						if (y_pad < 0 || y_pad >= s_act) continue;
+						const int y_pad_check = (y_pad < s_act / 2) ? y_pad : (y_pad - s_act);
+						if (y_pad_check != y1) continue;
+
+						for (int x = 0; x < x_lim; x++)
+						{
+							if (x == 0 && y == 0) continue;
+							fComplex prd = prediction(x, y) * (ctfImg(x, y) * doseSlice(x, y));
+							if (has_anti)
+								prd *= phase_p[y * sh + x];
+							const fComplex obs = observation(x, y);
+							ccFS_padded(x, y_pad) = (scale * freqWeights(x, y, f)) * (obs * prd.conj());
+						}
 					}
 
-					for (int x = diam - 3; x < diam; x++)
-					{
-						CCs[p](x,y,ft) = 0.0;
-					}
-				}
+					FFT::inverseFourierTransform(ccFS_padded, ccRS_full, FFT::FwdOnly, false);
 
-				for (int y = diam - 3; y < diam; y++)
-				{
-					for (int x = 0; x < diam; x++)
+					const int w0 = s_act - 2 * border;
+					const int h0 = s_act - 2 * border;
+					if (w0 == diam && h0 == diam)
 					{
-						CCs[p](x,y,ft) = 0.0;
+						const int cx = w0 - w0 / 2;
+						const int cy = h0 - h0 / 2;
+						const int y_start = pad_by_3 ? 3 : 0;
+						const int y_end   = pad_by_3 ? (diam - 3) : diam;
+						const int x_start = pad_by_3 ? 3 : 0;
+						const int x_end   = pad_by_3 ? (diam - 3) : diam;
+						if (pad_by_3)
+						{
+							CCs[p].getSliceRef(ft).fill(0.0);
+						}
+						for (int y = y_start; y < y_end; y++)
+						{
+							const int uy = (y + cy) % h0;
+							const int sy = (uy < h0 / 2) ? uy : (uy - h0 + s_act);
+							for (int x = x_start; x < x_end; x++)
+							{
+								const int ux = (x + cx) % w0;
+								const int sx = (ux < w0 / 2) ? ux : (ux - w0 + s_act);
+								CCs[p](x, y, ft) = static_cast<double>(ccRS_full(sx, sy));
+							}
+						}
+					}
+					else
+					{
+						CCs[p].copySliceFrom(ft,
+							Centering::fftwFullToHumanFull(
+								Padding::unpadCorner2D_full(ccRS_full, border)));
+						if (pad_by_3)
+						{
+							for (int y = 0; y < 3; y++)
+								for (int x = 0; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+							for (int y = 3; y < diam - 3; y++)
+							{
+								for (int x = 0; x < 3; x++) CCs[p](x, y, ft) = 0.0;
+								for (int x = diam - 3; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+							}
+							for (int y = diam - 3; y < diam; y++)
+								for (int x = 0; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+						}
 					}
 				}
-			}
+				else
+				{
+					BufferedImage<fComplex> pred_stock = Prediction::predictModulated(
+							part_id, dataSet, projCut, s,
+							tomogram.getCtf(f, partPos),
+							tomogram.centre,
+							tomogram.optics.pixelSize,
+							aberrationsCache,
+							referenceMap.image_FS, halfSet,
+							AmplitudeAndPhaseModulated,
+							&doseSlice,
+							CtfScaled,
+							&xRanges(0, f));
+
+					observation(0, 0) = fComplex(0.f, 0.f);
+					pred_stock(0, 0) = fComplex(0.f, 0.f);
+
+					for (int y = 0; y < s; y++)
+					{
+						for (int x = 0; x < xRanges(y, f); x++)
+							ccFS(x, y) = scale * freqWeights(x, y, f) * observation(x, y) * pred_stock(x, y).conj();
+						for (int x = xRanges(y, f); x < sh; x++)
+							ccFS(x, y) = fComplex(0.f, 0.f);
+					}
+
+					BufferedImage<fComplex> ccFS_pad_stock = Padding::padCorner2D_half(ccFS, sh_act, s_act);
+					BufferedImage<float> ccRS_stock;
+					FFT::inverseFourierTransform(ccFS_pad_stock, ccRS_stock, FFT::FwdOnly, true);
+
+					CCs[p].copySliceFrom(ft,
+						Centering::fftwFullToHumanFull(
+							Padding::unpadCorner2D_full(ccRS_stock, border)));
+
+					if (pad_by_3)
+					{
+						for (int y = 0; y < 3; y++)
+							for (int x = 0; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+						for (int y = 3; y < diam - 3; y++)
+						{
+							for (int x = 0; x < 3; x++) CCs[p](x, y, ft) = 0.0;
+							for (int x = diam - 3; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+						}
+						for (int y = diam - 3; y < diam; y++)
+							for (int x = 0; x < diam; x++) CCs[p](x, y, ft) = 0.0;
+					}
+				}
 
 			#if TEST_CC_SCALE
 			
@@ -344,6 +421,7 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 			
 		}
 	}
+	} // end omp parallel
 	
 	if (verbose)
 	{

@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/reconstructor.h"
+#include "src/cpu_tomo_kernels.h"
 #include "src/mrcs_reader.h"
 #include <algorithm>
 #include <atomic>
@@ -1302,6 +1303,17 @@ void Reconstructor::backproject(int rank, int size)
 
 	const int n_thr = std::max(1, std::min<int>(nr_threads, static_cast<int>(chunks.size())));
 	const bool use_thread_safe = (n_thr > 1);
+	const int recon_cpu_opt = cpu_util::reconCpuOptMode();
+	const bool use_hybrid_bp = (use_thread_safe && recon_cpu_opt > 0 && !do_ewald &&
+	                            backprojector.interpolator == TRILINEAR &&
+	                            (backprojector.ref_dim == 2 || backprojector.ref_dim == 3));
+	BPrefHybridContext recon_bp_ctx;
+	BPrefHybridContext *recon_bp_ptr = nullptr;
+	if (use_hybrid_bp)
+	{
+		recon_bp_ctx.prepareSingle(n_thr, backprojector);
+		recon_bp_ptr = &recon_bp_ctx;
+	}
 	const size_t barstep = std::max<size_t>(1, my_count / 120);
 	std::atomic<size_t> done_atomic(0);
 	size_t last_progress_reported = 0;
@@ -1316,6 +1328,11 @@ void Reconstructor::backproject(int rank, int size)
 
 		#pragma omp parallel num_threads(n_thr) if(n_thr > 1)
 		{
+#ifdef _OPENMP
+			const int bp_tid = omp_get_thread_num();
+#else
+			const int bp_tid = 0;
+#endif
 			BackprojectScratch sc;
 			std::vector<uint8_t> raw_buf;
 			std::vector<RFLOAT> dec_buf;
@@ -1347,7 +1364,8 @@ void Reconstructor::backproject(int rank, int size)
 									dec_buf.resize(npix);
 								MrcsFastReader::decodeSlice<RFLOAT>(raw_ptr, npix, meta.mode, meta.swap, dec_buf.data());
 								backprojectOneParticleWithScratch(active[item_idx].particle_id, sc,
-								                                  dec_buf.data(), meta.nx, meta.ny, use_thread_safe);
+								                                  dec_buf.data(), meta.nx, meta.ny, use_thread_safe,
+								                                  recon_bp_ptr, bp_tid);
 								processed_in_chunk++;
 								size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
 								if (verb > 0 && ((prev + 1) % barstep == 0))
@@ -1374,7 +1392,8 @@ void Reconstructor::backproject(int rank, int size)
 							{
 								if (abort_flag.load(std::memory_order_relaxed))
 									break;
-								backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe);
+								backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe,
+								                                  recon_bp_ptr, bp_tid);
 								size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
 								if (verb > 0 && ((prev + 1) % barstep == 0))
 								{
@@ -1397,7 +1416,8 @@ void Reconstructor::backproject(int rank, int size)
 						{
 							if (abort_flag.load(std::memory_order_relaxed))
 								break;
-							backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe);
+							backprojectOneParticleWithScratch(active[k].particle_id, sc, NULL, 0, 0, use_thread_safe,
+							                                  recon_bp_ptr, bp_tid);
 							size_t prev = done_atomic.fetch_add(1, std::memory_order_relaxed);
 							if (verb > 0 && ((prev + 1) % barstep == 0))
 							{
@@ -1429,6 +1449,8 @@ void Reconstructor::backproject(int rank, int size)
 
 	if (first_exc)
 		std::rethrow_exception(first_exc);
+	if (recon_bp_ptr != nullptr)
+		recon_bp_ctx.mergeAllCoresSingle(backprojector);
 
 	if (verb > 0)
 		progress_bar(static_cast<long int>(my_count));
@@ -1443,7 +1465,9 @@ void Reconstructor::backprojectOneParticle(long int p)
 void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScratch &sc,
                                                       const RFLOAT *preloaded_img,
                                                       int preloaded_nx, int preloaded_ny,
-                                                      bool thread_safe)
+                                                      bool thread_safe,
+                                                      BPrefHybridContext *hybrid_ctx,
+                                                      int hybrid_tid)
 {
 	RFLOAT rot = 0., tilt = 0., psi = 0., fom = 1., r_ewald_sphere = -1.;
 	Matrix2D<RFLOAT> A3D;
@@ -1765,7 +1789,8 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 			DIRECT_MULTIDIM_ELEM(F2D, n) -= DIRECT_MULTIDIM_ELEM(Fsub, n);
 		}
 		// Back-project difference image
-		backprojector.set2DFourierTransform(F2D, A3D, NULL, -1., true, 0, thread_safe);
+		if (hybrid_ctx == NULL || !backprojector.set2DFourierTransformHybrid(0, F2D, A3D, NULL, hybrid_ctx, hybrid_tid, false))
+			backprojector.set2DFourierTransform(F2D, A3D, NULL, -1., true, 0, thread_safe);
 	}
 	else
 	{
@@ -1902,7 +1927,8 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 		}
 		else
 		{
-			backprojector.set2DFourierTransform(F2D, A3D, &Fctf, -1., true, 0, thread_safe);
+			if (hybrid_ctx == NULL || !backprojector.set2DFourierTransformHybrid(0, F2D, A3D, &Fctf, hybrid_ctx, hybrid_tid, false))
+				backprojector.set2DFourierTransform(F2D, A3D, &Fctf, -1., true, 0, thread_safe);
 		}
 	}
 

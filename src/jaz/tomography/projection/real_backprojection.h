@@ -34,6 +34,8 @@
 #include <src/jaz/tomography/extraction.h>
 #include <src/jaz/tomography/tomogram.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/cpu_tomo_kernels.h>
+#include <type_traits>
 #include <src/jaz/image/tapering.h>
 
 
@@ -184,35 +186,81 @@ void RealSpaceBackprojection::backproject(
 						std::fill(row_taper.begin(), row_taper.end(), 0.0);
 					}
 
+					const cpu_sa::SimdTier simd_tier = cpu_sa::selectSimdTier();
 					for (int f = 0; f < fc; f++)
 					{
 						const gravis::d4Matrix& P = proj[f];
 						const double dx_f = P(0, 0) * spacing;
 						const double dy_f = P(1, 0) * spacing;
-						double pi_x = P(0, 0) * origin.x + P(0, 1) * wy + P(0, 2) * wz + P(0, 3);
-						double pi_y = P(1, 0) * origin.x + P(1, 1) * wy + P(1, 2) * wz + P(1, 3);
+						const double pi_x0 = P(0, 0) * origin.x + P(0, 1) * wy + P(0, 2) * wz + P(0, 3);
+						const double pi_y0 = P(1, 0) * origin.x + P(1, 1) * wy + P(1, 2) * wz + P(1, 3);
 
-						for (size_t x = 0; x < nx; x++, pi_x += dx_f, pi_y += dy_f)
+						size_t x_begin = 0, x_end = nx, in_begin = nx, in_end = nx;
+						cpu_util::computeRealBackprojRowRanges(
+								nx, pi_x0, pi_y0, dx_f, dy_f,
+								static_cast<int>(stack.xdim), static_cast<int>(stack.ydim),
+								x_begin, x_end, in_begin, in_end);
+
+						if (x_begin >= x_end) continue;
+
+						if (!doTaper && interpolation == Linear && std::is_same<SrcType, float>::value && in_begin < in_end)
 						{
-							if (pi_x >= 0.0 && pi_x < sx && pi_y >= 0.0 && pi_y < sy)
+							// Left boundary scalar clip
+							for (size_t x = x_begin; x < in_begin; x++)
 							{
-								if (doTaper)
-								{
-									const double t = Tapering::getTaperWeight2D(
-											pi_x, pi_y, stack.xdim, stack.ydim, taperFalloff, taperDist);
-									if (t > row_taper[x]) row_taper[x] = t;
-								}
-
-								if (interpolation == Linear)
+								const double pi_x = pi_x0 + static_cast<double>(x) * dx_f;
+								const double pi_y = pi_y0 + static_cast<double>(x) * dy_f;
+								if (pi_x >= 0.0 && pi_x < sx && pi_y >= 0.0 && pi_y < sy)
 								{
 									row_sum[x] += Interpolation::linearXY_clip(stack, pi_x, pi_y, f);
+									row_wgh[x] += 1.0;
 								}
-								else
+							}
+							// Interior 3-tier SIMD (AVX-512 / AVX2+FMA / scalar)
+							const float *slice_ptr = reinterpret_cast<const float *>(
+									stack.data + static_cast<size_t>(f) * static_cast<size_t>(stack.xdim) * static_cast<size_t>(stack.ydim));
+							cpu_util::realBackprojLinearInteriorSimdF(
+									slice_ptr, static_cast<int>(stack.xdim), static_cast<int>(stack.ydim),
+									pi_x0, pi_y0, dx_f, dy_f, in_begin, in_end,
+									row_sum.data(), row_wgh.data(), simd_tier);
+							// Right boundary scalar clip
+							for (size_t x = in_end; x < x_end; x++)
+							{
+								const double pi_x = pi_x0 + static_cast<double>(x) * dx_f;
+								const double pi_y = pi_y0 + static_cast<double>(x) * dy_f;
+								if (pi_x >= 0.0 && pi_x < sx && pi_y >= 0.0 && pi_y < sy)
 								{
-									row_sum[x] += Interpolation::cubicXY_clip(stack, pi_x, pi_y, f);
+									row_sum[x] += Interpolation::linearXY_clip(stack, pi_x, pi_y, f);
+									row_wgh[x] += 1.0;
 								}
+							}
+						}
+						else
+						{
+							double pi_x = pi_x0 + static_cast<double>(x_begin) * dx_f;
+							double pi_y = pi_y0 + static_cast<double>(x_begin) * dy_f;
+							for (size_t x = x_begin; x < x_end; x++, pi_x += dx_f, pi_y += dy_f)
+							{
+								if (pi_x >= 0.0 && pi_x < sx && pi_y >= 0.0 && pi_y < sy)
+								{
+									if (doTaper)
+									{
+										const double t = Tapering::getTaperWeight2D(
+												pi_x, pi_y, stack.xdim, stack.ydim, taperFalloff, taperDist);
+										if (t > row_taper[x]) row_taper[x] = t;
+									}
 
-								row_wgh[x] += 1.0;
+									if (interpolation == Linear)
+									{
+										row_sum[x] += Interpolation::linearXY_clip(stack, pi_x, pi_y, f);
+									}
+									else
+									{
+										row_sum[x] += Interpolation::cubicXY_clip(stack, pi_x, pi_y, f);
+									}
+
+									row_wgh[x] += 1.0;
+								}
 							}
 						}
 					}

@@ -22,6 +22,7 @@
 #include "src/helix.h"
 #include "src/topaz_daemon.h"
 #include "src/fftw_plan_cache.h"
+#include "src/cpu_tomo_kernels.h"
 #include <src/jaz/single_particle/new_ft.h>
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_reconstruct.h"
@@ -5084,8 +5085,281 @@ void AutoPicker::autoPickOneMicrograph(FileName &fn_mic, long int imic)
 			timer.tic(TIMING_B3);
 #endif
 			Mccf_best.initConstant(-LARGE_NUMBER);
-			bool is_first_psi = true;
-			for (RFLOAT psi = 0. ; psi < 360.; psi+=psi_sampling)
+			const int ap_cpu_opt = (!do_gpu) ? cpu_util::autopickCpuOptMode() : 0;
+			std::vector<RFLOAT> psis;
+			for (RFLOAT psi = 0.; psi < 360.; psi += psi_sampling)
+				psis.push_back(psi);
+
+			// Wave 4: Fast CPU Template AutoPick
+			// 1) Precompute is_first_psi (psi == 0) serially so global rnd_gaus(0., 1.) RNG sequence matches Stock bit-for-bit.
+			// 2) Hoist exp(-diff2/2.) and constant normalization out of the psi loop with exact sign-aware monotonicity.
+			// 3) Parallelize remaining psi angles across OpenMP threads with per-thread FourierTransformer & deterministic tie-breaking.
+			bool did_fast_cpu_pick = false;
+			bool computed_first_psi = false;
+			if (ap_cpu_opt > 0 && !psis.empty())
+			{
+				// Serial psi == 0: exact RNG & expected_Pratio calculation
+				{
+					Matrix2D<RFLOAT> A0(3, 3);
+					Euler_angles2matrix(0., 0., psis[0], A0);
+					Faux.initZeros(downsize_mic, downsize_mic / 2 + 1);
+					PPref[iref].get2DFourierTransform(Faux, A0);
+					if (do_ctf)
+					{
+						FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Faux)
+							DIRECT_MULTIDIM_ELEM(Faux, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+					}
+					windowFourierTransform(Faux, Faux2, micrograph_size);
+					CenterFFTbySign(Faux2);
+					Maux.resize(micrograph_size, micrograph_size);
+					transformer.inverseFourierTransform(Faux2, Maux);
+					Maux.setXmippOrigin();
+
+					sum_ref_under_circ_mask = 0.;
+					sum_ref2_under_circ_mask = 0.;
+					RFLOAT suma2 = 0.;
+					RFLOAT sumn = 1.;
+					MultidimArray<RFLOAT> Mctfref(particle_size, particle_size);
+					Mctfref.setXmippOrigin();
+					FOR_ALL_ELEMENTS_IN_ARRAY2D(Mctfref)
+					{
+						if (i * i + j * j < particle_radius2)
+						{
+							const RFLOAT v = A2D_ELEM(Maux, i, j);
+							suma2 += v * v;
+							suma2 += 2. * v * rnd_gaus(0., 1.);
+							sum_ref_under_circ_mask += v;
+							sum_ref2_under_circ_mask += v * v;
+							sumn += 1.;
+						}
+					}
+					sum_ref_under_circ_mask /= sumn;
+					sum_ref2_under_circ_mask /= sumn;
+					expected_Pratio = exp(suma2 / (2. * sumn));
+					Maux.resize(workSize, workSize);
+					computed_first_psi = true;
+				}
+
+				if (expected_Pratio != (RFLOAT)1.0 && std::isfinite((double)expected_Pratio))
+				{
+					did_fast_cpu_pick = true;
+					const bool maximize_raw = (expected_Pratio > (RFLOAT)1.0);
+					const long int npix = MULTIDIM_SIZE(Mccf_best);
+					const int n_psi = (int)psis.size();
+
+					// Compute psi == 0 cross-correlation using already-computed Faux
+					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Faux)
+						DIRECT_MULTIDIM_ELEM(Faux, n) = conj(DIRECT_MULTIDIM_ELEM(Faux, n)) * DIRECT_MULTIDIM_ELEM(Fmic, n);
+					windowFourierTransform(Faux, Faux2, workSize);
+					CenterFFTbySign(Faux2);
+					transformer.inverseFourierTransform(Faux2, Maux);
+
+					std::vector<RFLOAT> best_raw((size_t)npix);
+					std::vector<int> best_ipsi((size_t)npix, 0);
+					std::memcpy(best_raw.data(), Maux.data, (size_t)npix * sizeof(RFLOAT));
+
+					int n_thr = 1;
+#ifdef _OPENMP
+					n_thr = std::max(1, std::min(omp_get_max_threads(), std::max(1, n_psi - 1)));
+#endif
+					if (n_psi > 1)
+					{
+						std::vector<std::vector<RFLOAT>> thr_raw((size_t)n_thr);
+						std::vector<std::vector<int>> thr_ipsi((size_t)n_thr);
+						const RFLOAT init_raw = maximize_raw ? (RFLOAT)(-LARGE_NUMBER) : (RFLOAT)(LARGE_NUMBER);
+
+						#pragma omp parallel num_threads(n_thr) if(n_thr > 1)
+						{
+#ifdef _OPENMP
+							const int tid = omp_get_thread_num();
+#else
+							const int tid = 0;
+#endif
+							thr_raw[(size_t)tid].assign((size_t)npix, init_raw);
+							thr_ipsi[(size_t)tid].assign((size_t)npix, n_psi);
+							RFLOAT * __restrict__ lraw = thr_raw[(size_t)tid].data();
+							int * __restrict__ lipsi = thr_ipsi[(size_t)tid].data();
+
+							FourierTransformer loc_tf;
+							MultidimArray<Complex> loc_Faux(downsize_mic, downsize_mic / 2 + 1);
+							MultidimArray<Complex> loc_Faux2(workSize, workSize / 2 + 1);
+							MultidimArray<RFLOAT> loc_Maux(workSize, workSize);
+							Matrix2D<RFLOAT> loc_A(3, 3);
+							const long int nf_sz = MULTIDIM_SIZE(loc_Faux);
+							const Complex * __restrict__ fmic_p = Fmic.data;
+							const RFLOAT * __restrict__ fctf_p = do_ctf ? Fctf.data : nullptr;
+
+							#pragma omp for schedule(static)
+							for (int ip = 1; ip < n_psi; ip++)
+							{
+								Euler_angles2matrix(0., 0., psis[(size_t)ip], loc_A);
+								loc_Faux.initZeros();
+								PPref[iref].get2DFourierTransform(loc_Faux, loc_A);
+								Complex * __restrict__ fa = loc_Faux.data;
+								if (fctf_p != nullptr)
+								{
+									for (long int n = 0; n < nf_sz; n++)
+									{
+										const RFLOAT c = fctf_p[n];
+										const Complex m = fmic_p[n];
+										const RFLOAT ar = fa[n].real * c;
+										const RFLOAT ai = -fa[n].imag * c; // conj(fa * c)
+										fa[n].real = ar * m.real - ai * m.imag;
+										fa[n].imag = ar * m.imag + ai * m.real;
+									}
+								}
+								else
+								{
+									for (long int n = 0; n < nf_sz; n++)
+									{
+										const Complex m = fmic_p[n];
+										const RFLOAT ar = fa[n].real;
+										const RFLOAT ai = -fa[n].imag;
+										fa[n].real = ar * m.real - ai * m.imag;
+										fa[n].imag = ar * m.imag + ai * m.real;
+									}
+								}
+								windowFourierTransform(loc_Faux, loc_Faux2, workSize);
+								CenterFFTbySign(loc_Faux2);
+								loc_tf.inverseFourierTransform(loc_Faux2, loc_Maux);
+
+								const RFLOAT * __restrict__ ma = loc_Maux.data;
+								if (maximize_raw)
+								{
+									for (long int n = 0; n < npix; n++)
+									{
+										const RFLOAT v = ma[n];
+										if (v > lraw[n] || (v == lraw[n] && ip < lipsi[n]))
+										{
+											lraw[n] = v;
+											lipsi[n] = ip;
+										}
+									}
+								}
+								else
+								{
+									for (long int n = 0; n < npix; n++)
+									{
+										const RFLOAT v = ma[n];
+										if (v < lraw[n] || (v == lraw[n] && ip < lipsi[n]))
+										{
+											lraw[n] = v;
+											lipsi[n] = ip;
+										}
+									}
+								}
+							}
+						}
+
+						// Deterministic merge preserving exact ascending psi tie-breaking
+						for (int t = 0; t < n_thr; t++)
+						{
+							const RFLOAT * __restrict__ lraw = thr_raw[(size_t)t].data();
+							const int * __restrict__ lipsi = thr_ipsi[(size_t)t].data();
+							if (maximize_raw)
+							{
+								for (long int n = 0; n < npix; n++)
+								{
+									const RFLOAT v = lraw[n];
+									if (v > best_raw[(size_t)n] || (v == best_raw[(size_t)n] && lipsi[n] < best_ipsi[(size_t)n]))
+									{
+										best_raw[(size_t)n] = v;
+										best_ipsi[(size_t)n] = lipsi[n];
+									}
+								}
+							}
+							else
+							{
+								for (long int n = 0; n < npix; n++)
+								{
+									const RFLOAT v = lraw[n];
+									if (v < best_raw[(size_t)n] || (v == best_raw[(size_t)n] && lipsi[n] < best_ipsi[(size_t)n]))
+									{
+										best_raw[(size_t)n] = v;
+										best_ipsi[(size_t)n] = lipsi[n];
+									}
+								}
+							}
+						}
+					}
+
+					// Single hoisted exp() + normalization pass per pixel
+					const RFLOAT inv_denom = (RFLOAT)1.0 / (expected_Pratio - (RFLOAT)1.0);
+					const RFLOAT m2_normfft = (RFLOAT)(-2.0) * normfft;
+					const RFLOAT two_s1 = (RFLOAT)2.0 * sum_ref_under_circ_mask;
+					const RFLOAT s2 = sum_ref2_under_circ_mask;
+					const RFLOAT * __restrict__ mmean_p = Mmean.data;
+					const RFLOAT * __restrict__ mstd_p = Mstddev.data;
+					RFLOAT * __restrict__ ccf_p = Mccf_best.data;
+					RFLOAT * __restrict__ psi_p = Mpsi_best.data;
+
+					#pragma omp parallel for schedule(static) num_threads(n_thr) if(n_thr > 1)
+					for (long int n = 0; n < npix; n++)
+					{
+						RFLOAT diff2 = m2_normfft * best_raw[(size_t)n] + two_s1 * mmean_p[n];
+						if (mstd_p[n] > (RFLOAT)1E-10)
+							diff2 /= mstd_p[n];
+						diff2 += s2;
+						diff2 = exp(-diff2 * (RFLOAT)0.5);
+						ccf_p[n] = (diff2 - (RFLOAT)1.0) * inv_denom;
+						psi_p[n] = psis[(size_t)best_ipsi[(size_t)n]];
+					}
+
+					// Live =2 self-check on first micrograph & first reference against Stock per-psi loop
+					if (ap_cpu_opt == 2 && imic == 0 && iref == 0)
+					{
+						MultidimArray<RFLOAT> ref_ccf(workSize, workSize);
+						MultidimArray<RFLOAT> ref_psi(workSize, workSize);
+						ref_ccf.initConstant(-LARGE_NUMBER);
+						for (int ip = 0; ip < n_psi; ip++)
+						{
+							Matrix2D<RFLOAT> Ac(3, 3);
+							Euler_angles2matrix(0., 0., psis[(size_t)ip], Ac);
+							Faux.initZeros(downsize_mic, downsize_mic / 2 + 1);
+							PPref[iref].get2DFourierTransform(Faux, Ac);
+							if (do_ctf)
+								FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Faux)
+									DIRECT_MULTIDIM_ELEM(Faux, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Faux)
+								DIRECT_MULTIDIM_ELEM(Faux, n) = conj(DIRECT_MULTIDIM_ELEM(Faux, n)) * DIRECT_MULTIDIM_ELEM(Fmic, n);
+							windowFourierTransform(Faux, Faux2, workSize);
+							CenterFFTbySign(Faux2);
+							transformer.inverseFourierTransform(Faux2, Maux);
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Maux)
+							{
+								RFLOAT d2 = -2. * normfft * DIRECT_MULTIDIM_ELEM(Maux, n) + 2. * DIRECT_MULTIDIM_ELEM(Mmean, n) * sum_ref_under_circ_mask;
+								if (DIRECT_MULTIDIM_ELEM(Mstddev, n) > 1E-10) d2 /= DIRECT_MULTIDIM_ELEM(Mstddev, n);
+								d2 += sum_ref2_under_circ_mask;
+								d2 = (exp(-d2 / 2.) - 1.) / (expected_Pratio - 1.);
+								if (d2 > DIRECT_MULTIDIM_ELEM(ref_ccf, n))
+								{
+									DIRECT_MULTIDIM_ELEM(ref_ccf, n) = d2;
+									DIRECT_MULTIDIM_ELEM(ref_psi, n) = psis[(size_t)ip];
+								}
+							}
+						}
+						double max_ccf_err = 0.0;
+						for (long int n = 0; n < npix; n++)
+						{
+							const double r = (double)ref_ccf.data[n];
+							const double f = (double)Mccf_best.data[n];
+							if (!std::isfinite(r) || !std::isfinite(f))
+								REPORT_ERROR("RELION_AUTOPICK_CPU_OPT=2 self-check FAILED: non-finite FOM");
+							const double rel = std::fabs(f - r) / std::max(1.0, std::fabs(r));
+							if (rel > max_ccf_err) max_ccf_err = rel;
+						}
+						const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 1e-4;
+						if (!(max_ccf_err <= tol))
+						{
+							REPORT_ERROR("RELION_AUTOPICK_CPU_OPT=2 self-check FAILED: max_ccf_err=" +
+							             std::to_string(max_ccf_err));
+						}
+					}
+				}
+			}
+
+			bool is_first_psi = !computed_first_psi;
+			for (RFLOAT psi = 0. ; !did_fast_cpu_pick && psi < 360.; psi+=psi_sampling)
 			{
 				// Get the Euler matrix
 				Matrix2D<RFLOAT> A(3,3);

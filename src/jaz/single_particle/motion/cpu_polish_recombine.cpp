@@ -60,6 +60,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include "src/cpu_tomo_kernels.h"
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -194,6 +195,7 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	// re-evaluate it against the already-updated model).
 	std::vector<char> eligible(my_nr_micrographs, 0);
 	bool anyEER = false;
+	long firstEerG = -1;
 	std::map<std::string, long> roots;
 	std::string dupRoot;
 	for (long idx = 0; idx < my_nr_micrographs; idx++)
@@ -233,8 +235,25 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 		if (!anyEER)
 		{
 			const FileName mf = micrographHandler->getMovieFilename(mdts[g]);
-			anyEER = EERRenderer::isEER(mf);
+			if (EERRenderer::isEER(mf))
+			{
+				anyEER = true;
+				firstEerG = g;
+			}
 		}
+	}
+
+	// Wave 4: Probe first EER movie metadata once serially to latch automatic EER params,
+	// unlocking full multi-worker recombination while preserving exact Stock movie-order latching!
+	if (K > 1 && dupRoot.empty() && anyEER && firstEerG >= 0 &&
+	    (micrographHandler->eer_upsampling < 0 || micrographHandler->eer_grouping < 0) &&
+	    cpu_util::cpuUtilOptMode() > 0)
+	{
+		Micrograph probeMic = micrographHandler->loadMicrographMetadata(mdts[firstEerG], false);
+		if (micrographHandler->eer_upsampling < 0 && probeMic.getEERUpsampling() > 0)
+			micrographHandler->eer_upsampling = probeMic.getEERUpsampling();
+		if (micrographHandler->eer_grouping < 0 && probeMic.getEERGrouping() > 0)
+			micrographHandler->eer_grouping = probeMic.getEERGrouping();
 	}
 
 	// Concurrent movies would write the same stack/STAR (the sequential loop

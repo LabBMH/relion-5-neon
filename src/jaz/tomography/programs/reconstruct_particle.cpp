@@ -386,10 +386,12 @@ void ReconstructParticleProgram::run()
 			/ (1024.0 * 1024.0 * 1024.0);           // in GB
 
 	int outCount = 2 * outer_threads;
-	if (use_gpu && gpu_mode != 2)
+	if ((use_gpu && gpu_mode != 2) || (!use_gpu && relion_tomo::cpuOptMode() > 0))
 	{
 		outCount = 2;
-		Log::print("Memory required for accumulation (GPU mode, 2 host halves): " + ZIO::itoa(GB_per_thread) + " GB");
+		Log::print(std::string("Memory required for accumulation (") +
+		           (use_gpu ? "GPU mode, 2 host halves" : "CPU Z-slab lock-striped mode, 2 halves") +
+		           "): " + ZIO::itoa(GB_per_thread) + " GB");
 	}
 	else
 	{
@@ -620,14 +622,22 @@ void ReconstructParticleProgram::processTomograms(
 				std::vector<BufferedImage<double>>& dstCtf,
 				bool report_progress)
 		{
+			const int tomo_cpu_opt = relion_tomo::cpuOptMode();
+			const bool use_slab_striped = (tomo_cpu_opt > 0 && dstData.size() >= 2);
 			const int max_outer = std::max(1, static_cast<int>(dstData.size() / 2));
-			const int eff_outer = std::min(outer_threads, max_outer);
-			const int eff_inner = (eff_outer < outer_threads)
-					? std::max(inner_threads, num_threads / eff_outer)
-					: inner_threads;
+			const int eff_outer = use_slab_striped
+					? std::max(1, std::min(pc, std::max(outer_threads, num_threads)))
+					: std::min(outer_threads, max_outer);
+			const int eff_inner = use_slab_striped
+					? 1
+					: ((eff_outer < outer_threads)
+						? std::max(inner_threads, num_threads / eff_outer)
+						: inner_threads);
 
 			std::vector<BufferedImage<float>> weightStack(eff_outer, BufferedImage<float>(sh,s,fc));
 			std::vector<BufferedImage<fComplex>> particleStack(eff_outer, BufferedImage<fComplex>(sh,s,fc));
+			std::vector<BufferedImage<float>> ctfImgBuf(eff_outer, BufferedImage<float>(sh,s));
+			cpu_util::TomoZSlabLocks slabLocks;
 
 			if (!do_ctf)
 			{
@@ -637,7 +647,7 @@ void ReconstructParticleProgram::processTomograms(
 				}
 			}
 
-			#pragma omp parallel for num_threads(eff_outer)
+			#pragma omp parallel for num_threads(eff_outer) schedule(dynamic, 1)
 			for (int p = 0; p < pc; p++)
 			{
 				const int th = omp_get_thread_num();
@@ -679,6 +689,7 @@ void ReconstructParticleProgram::processTomograms(
 					aberrationsCache.hasSymmetrical? &aberrationsCache.symmetrical[og] : 0;
 
 				const float sign = flip_value? -1.f : 1.f;
+				BufferedImage<float>& ctfImg = ctfImgBuf[th];
 				for (int f = 0; f < fc; f++)
 				{
 					if (!isVisible[f]) continue;
@@ -689,7 +700,6 @@ void ReconstructParticleProgram::processTomograms(
 					if (do_ctf)
 					{
 						CTF ctf = tomogram.getCtf(f, pos);
-						BufferedImage<float> ctfImg(sh,s);
 						ctf.draw(s, s, binnedPixelSize, gammaOffset, &ctfImg(0,0,0));
 
 						for (int y = 0; y < s;  y++)
@@ -727,14 +737,30 @@ void ReconstructParticleProgram::processTomograms(
 				{
 					if (isVisible[f])
 					{
-						FourierBackprojection::backprojectSlice_backward(
-							xRanges(0,f),
-							particleStack[th].getSliceRef(f),
-							weightStack[th].getSliceRef(f),
-							projPart[f],
-							dstData[2*th + halfSet],
-							dstCtf[2*th + halfSet],
-							eff_inner);
+						if (use_slab_striped)
+						{
+							FourierBackprojection::backprojectSlice_backward_locked(
+								xRanges(0,f),
+								particleStack[th].getSliceRef(f),
+								weightStack[th].getSliceRef(f),
+								projPart[f],
+								dstData[halfSet],
+								dstCtf[halfSet],
+								slabLocks,
+								halfSet,
+								th);
+						}
+						else
+						{
+							FourierBackprojection::backprojectSlice_backward(
+								xRanges(0,f),
+								particleStack[th].getSliceRef(f),
+								weightStack[th].getSliceRef(f),
+								projPart[f],
+								dstData[2*th + halfSet],
+								dstCtf[2*th + halfSet],
+								eff_inner);
+						}
 					}
 				}
 			} // particles

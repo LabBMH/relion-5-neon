@@ -19,6 +19,11 @@
  ***************************************************************************/
 
 #include "src/local_symmetry.h"
+#include "src/cpu_tomo_kernels.h"
+#include <atomic>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 //#define DEBUG
 #define NEW_APPLY_SYMMETRY_METHOD
@@ -1238,23 +1243,54 @@ void applyLocalSymmetry(MultidimArray<RFLOAT>& sym_map,
 		mask().copyShape(ori_map); // VERY IMPORTANT!
 
 		// 'Vol1' contains one symmetrised subunit, make it into perfect "mask-weighted sum"
-		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol1)
+		const int lsym_opt = cpu_util::localsymOptMode();
+		const long int nz_v = ZSIZE(vol1), ny_v = YSIZE(vol1), nx_v = XSIZE(vol1);
+		if (lsym_opt > 0 && nz_v > 1)
 		{
-			// Get values of mask in every voxel
-			mask_val = DIRECT_A3D_ELEM(mask(), k, i, j); // "weights from mask" - w
-			if ((mask_val < -(XMIPP_EQUAL_ACCURACY)) || ((mask_val - 1.) > (XMIPP_EQUAL_ACCURACY)))
-				REPORT_ERROR("ERROR: mask " + std::string(fn_masks[imask]) + " - values are not in range [0,1]!");
-
-			// This voxel is inside the mask
-			if (mask_val > (XMIPP_EQUAL_ACCURACY))
+			std::atomic<bool> bad_mask(false);
+			#pragma omp parallel for schedule(static)
+			for (long int k = 0; k < nz_v; k++)
 			{
-                //DIRECT_A3D_ELEM(vol1, k, i, j) *= mask_val / (nr_ops + 1.); // "mask-weighted sum" - wsum
-                DIRECT_A3D_ELEM(vol1, k, i, j) *= mask_val / sumweight; // "mask-weighted sum" - wsum
+				for (long int i = 0; i < ny_v; i++)
+				{
+					for (long int j = 0; j < nx_v; j++)
+					{
+						const RFLOAT mv = DIRECT_A3D_ELEM(mask(), k, i, j);
+						if ((mv < -(XMIPP_EQUAL_ACCURACY)) || ((mv - 1.) > (XMIPP_EQUAL_ACCURACY)))
+						{
+							bad_mask.store(true, std::memory_order_relaxed);
+							continue;
+						}
+						if (mv > (XMIPP_EQUAL_ACCURACY))
+							DIRECT_A3D_ELEM(vol1, k, i, j) *= mv / sumweight;
+						else
+							DIRECT_A3D_ELEM(vol1, k, i, j) = 0.;
+					}
+				}
 			}
-			else
+			if (bad_mask.load(std::memory_order_relaxed))
+				REPORT_ERROR("ERROR: mask " + std::string(fn_masks[imask]) + " - values are not in range [0,1]!");
+		}
+		else
+		{
+			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol1)
 			{
-				// This voxel is not inside the mask
-				DIRECT_A3D_ELEM(vol1, k, i, j) = 0.;
+				// Get values of mask in every voxel
+				mask_val = DIRECT_A3D_ELEM(mask(), k, i, j); // "weights from mask" - w
+				if ((mask_val < -(XMIPP_EQUAL_ACCURACY)) || ((mask_val - 1.) > (XMIPP_EQUAL_ACCURACY)))
+					REPORT_ERROR("ERROR: mask " + std::string(fn_masks[imask]) + " - values are not in range [0,1]!");
+
+				// This voxel is inside the mask
+				if (mask_val > (XMIPP_EQUAL_ACCURACY))
+				{
+					//DIRECT_A3D_ELEM(vol1, k, i, j) *= mask_val / (nr_ops + 1.); // "mask-weighted sum" - wsum
+					DIRECT_A3D_ELEM(vol1, k, i, j) *= mask_val / sumweight; // "mask-weighted sum" - wsum
+				}
+				else
+				{
+					// This voxel is not inside the mask
+					DIRECT_A3D_ELEM(vol1, k, i, j) = 0.;
+				}
 			}
 		}
 
@@ -1293,32 +1329,28 @@ void applyLocalSymmetry(MultidimArray<RFLOAT>& sym_map,
 	// TODO: check! please always ensure - free memory space in time!
 
 	// sym_map and w contain all symmetised subunits (wsum) and mask coefficients (w) needed
-	FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(sym_map)
+	const int lsym_opt_fin = cpu_util::localsymOptMode();
+	const long int nz_s = ZSIZE(sym_map), ny_s = YSIZE(sym_map), nx_s = XSIZE(sym_map);
+	#pragma omp parallel for schedule(static) if(lsym_opt_fin > 0 && nz_s > 1)
+	for (long int k = 0; k < nz_s; k++)
 	{
-		mask_val = DIRECT_A3D_ELEM(w, k, i, j); // get weights
-
-		// TODO: check radius2 here!
-
-		// This voxel is inside one of the masks
-		if (mask_val > (XMIPP_EQUAL_ACCURACY)) // weight > 0
+		for (long int i = 0; i < ny_s; i++)
 		{
-			if ((mask_val - 1.) > (XMIPP_EQUAL_ACCURACY)) // weight > 1
+			for (long int j = 0; j < nx_s; j++)
 			{
-				// ncs = wsum / w
-				DIRECT_A3D_ELEM(sym_map, k, i, j) /= mask_val;
+				const RFLOAT mv = DIRECT_A3D_ELEM(w, k, i, j);
+				if (mv > (XMIPP_EQUAL_ACCURACY))
+				{
+					if ((mv - 1.) > (XMIPP_EQUAL_ACCURACY))
+						DIRECT_A3D_ELEM(sym_map, k, i, j) /= mv;
+					else if ((mv - 1.) < (-(XMIPP_EQUAL_ACCURACY)))
+						DIRECT_A3D_ELEM(sym_map, k, i, j) = DIRECT_A3D_ELEM(sym_map, k, i, j) + (1. - mv) * DIRECT_A3D_ELEM(ori_map, k, i, j);
+				}
+				else
+				{
+					DIRECT_A3D_ELEM(sym_map, k, i, j) = DIRECT_A3D_ELEM(ori_map, k, i, j);
+				}
 			}
-			else if ((mask_val - 1.) < (-(XMIPP_EQUAL_ACCURACY))) // 0 < weight < 1
-			{
-				// ncs = w * (wsum / w) + (1 - w) * ori_val
-				sym_val = DIRECT_A3D_ELEM(sym_map, k, i, j);
-				DIRECT_A3D_ELEM(sym_map, k, i, j) = sym_val + (1. - mask_val) * DIRECT_A3D_ELEM(ori_map, k, i, j);
-			}
-			// weight = 1, ncs = wsum / w, nothing to do...
-		}
-		else
-		{
-			// weight <= 0, ncs = ori_val
-			DIRECT_A3D_ELEM(sym_map, k, i, j) = DIRECT_A3D_ELEM(ori_map, k, i, j);
 		}
 	}
 
@@ -1330,13 +1362,22 @@ void applyLocalSymmetry(MultidimArray<RFLOAT>& sym_map,
 		yinit = FIRST_XMIPP_INDEX(YSIZE(sym_map));
 		zinit = FIRST_XMIPP_INDEX(ZSIZE(sym_map));
 
-		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(sym_map)
+		#pragma omp parallel for schedule(static) if(lsym_opt_fin > 0 && nz_s > 1)
+		for (long int k = 0; k < nz_s; k++)
 		{
-			dist2 = (k + zinit) * (k + zinit) + (i + yinit) * (i + yinit) + (j + xinit) * (j + xinit);
-			if (dist2 > radiusw2)
-				DIRECT_A3D_ELEM(sym_map, k, i, j) = 0.;
-			else if (dist2 > radius2)
-				DIRECT_A3D_ELEM(sym_map, k, i, j) *= 0.5 + 0.5 * cos(PI * (radius + cosine_width_pix - sqrt(dist2)) / cosine_width_pix);
+			const RFLOAT dz2 = (k + zinit) * (k + zinit);
+			for (long int i = 0; i < ny_s; i++)
+			{
+				const RFLOAT dyz2 = dz2 + (i + yinit) * (i + yinit);
+				for (long int j = 0; j < nx_s; j++)
+				{
+					const RFLOAT d2 = dyz2 + (j + xinit) * (j + xinit);
+					if (d2 > radiusw2)
+						DIRECT_A3D_ELEM(sym_map, k, i, j) = 0.;
+					else if (d2 > radius2)
+						DIRECT_A3D_ELEM(sym_map, k, i, j) *= 0.5 + 0.5 * cos(PI * (radius + cosine_width_pix - sqrt(d2)) / cosine_width_pix);
+				}
+			}
 		}
 	}
 
@@ -1761,33 +1802,99 @@ void calculateOperatorCC(
 		barstep = op_samplings.size() / 100;
 		updatebar = totalbar = 0;
 	}
-	for (int iop = 0; iop < op_samplings.size(); iop++)
+	const int lsym_opt = cpu_util::localsymOptMode();
+	const int n_ops = (int)op_samplings.size();
+	if (lsym_opt > 0 && n_ops > 1)
 	{
-		Localsym_operator2matrix(op_samplings[iop], op_mat, LOCALSYM_OP_DO_INVERT);
-		applyGeometry(dest, vol, op_mat, IS_NOT_INV, DONT_WRAP);
-
-		cc = 0.;
-		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol)
+		std::atomic<int> done_ops(0);
+		#pragma omp parallel
 		{
-			mask_val = DIRECT_A3D_ELEM(mask, k, i, j);
-			if (mask_val < XMIPP_EQUAL_ACCURACY)
-				continue;
-
-			val = DIRECT_A3D_ELEM(vol, k, i, j) - DIRECT_A3D_ELEM(src, k, i, j);
-			//cc += val * val;
-			cc += mask_val * val * val; // weighted by mask value ?
-		}
-		VEC_ELEM(op_samplings[iop], CC_POS) = sqrt(cc / mask_val_sum);
-
-		if (verb)
-		{
-			if (updatebar > barstep)
+			Matrix2D<RFLOAT> loc_op_mat;
+			MultidimArray<RFLOAT> loc_vol;
+			#pragma omp for schedule(dynamic, 1)
+			for (int iop = 0; iop < n_ops; iop++)
 			{
-				updatebar = 0;
-				progress_bar(totalbar);
+				Localsym_operator2matrix(op_samplings[iop], loc_op_mat, LOCALSYM_OP_DO_INVERT);
+				applyGeometry(dest, loc_vol, loc_op_mat, IS_NOT_INV, DONT_WRAP);
+
+				RFLOAT loc_cc = 0.;
+				const long int nvox = MULTIDIM_SIZE(loc_vol);
+				const RFLOAT * __restrict__ mp = mask.data;
+				const RFLOAT * __restrict__ vp = loc_vol.data;
+				const RFLOAT * __restrict__ sp = src.data;
+				for (long int n = 0; n < nvox; n++)
+				{
+					const RFLOAT mv = mp[n];
+					if (mv < XMIPP_EQUAL_ACCURACY)
+						continue;
+					const RFLOAT dv = vp[n] - sp[n];
+					loc_cc += mv * dv * dv;
+				}
+				VEC_ELEM(op_samplings[iop], CC_POS) = sqrt(loc_cc / mask_val_sum);
+
+				if (verb)
+				{
+					const int d = done_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (barstep <= 0 || (d % barstep == 0))
+					{
+						#pragma omp critical(localsym_cc_bar)
+						{
+							progress_bar(d);
+						}
+					}
+				}
 			}
-			updatebar++;
-			totalbar++;
+		}
+		if (lsym_opt == 2)
+		{
+			// Live =2 self-check on first operator against Stock scalar loop
+			Localsym_operator2matrix(op_samplings[0], op_mat, LOCALSYM_OP_DO_INVERT);
+			applyGeometry(dest, vol, op_mat, IS_NOT_INV, DONT_WRAP);
+			RFLOAT ref_cc = 0.;
+			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol)
+			{
+				const RFLOAT mv = DIRECT_A3D_ELEM(mask, k, i, j);
+				if (mv < XMIPP_EQUAL_ACCURACY) continue;
+				const RFLOAT dv = DIRECT_A3D_ELEM(vol, k, i, j) - DIRECT_A3D_ELEM(src, k, i, j);
+				ref_cc += mv * dv * dv;
+			}
+			const double r0 = (double)sqrt(ref_cc / mask_val_sum);
+			const double f0 = (double)VEC_ELEM(op_samplings[0], CC_POS);
+			const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-5;
+			if (!std::isfinite(f0) || !std::isfinite(r0) || !(std::fabs(f0 - r0) <= tol * std::max(1.0, std::fabs(r0))))
+				REPORT_ERROR("RELION_LOCALSYM_OPT=2 self-check FAILED: CC mismatch");
+		}
+	}
+	else
+	{
+		for (int iop = 0; iop < n_ops; iop++)
+		{
+			Localsym_operator2matrix(op_samplings[iop], op_mat, LOCALSYM_OP_DO_INVERT);
+			applyGeometry(dest, vol, op_mat, IS_NOT_INV, DONT_WRAP);
+
+			cc = 0.;
+			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol)
+			{
+				mask_val = DIRECT_A3D_ELEM(mask, k, i, j);
+				if (mask_val < XMIPP_EQUAL_ACCURACY)
+					continue;
+
+				val = DIRECT_A3D_ELEM(vol, k, i, j) - DIRECT_A3D_ELEM(src, k, i, j);
+				//cc += val * val;
+				cc += mask_val * val * val; // weighted by mask value ?
+			}
+			VEC_ELEM(op_samplings[iop], CC_POS) = sqrt(cc / mask_val_sum);
+
+			if (verb)
+			{
+				if (updatebar > barstep)
+				{
+					updatebar = 0;
+					progress_bar(totalbar);
+				}
+				updatebar++;
+				totalbar++;
+			}
 		}
 	}
 	if (verb)

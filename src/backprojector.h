@@ -112,7 +112,9 @@ struct BPrefHybridContext
 	std::vector<std::vector<BPref2DBuffer> > thread_2d;
 
 	void prepare(int num_threads, int num_classes, const std::vector<BackProjector> &BPrefs, int requested_r_core = DEFAULT_R_CORE);
+	void prepareSingle(int num_threads, const BackProjector &bp, int requested_r_core = DEFAULT_R_CORE);
 	void mergeAllCores(std::vector<BackProjector> &BPrefs);
+	void mergeAllCoresSingle(BackProjector &bp);
 	void clear();
 
 	inline BPrefZSlabLock *classLocks(int cls) const

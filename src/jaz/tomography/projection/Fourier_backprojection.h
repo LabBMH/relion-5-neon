@@ -31,6 +31,7 @@
 #include <src/jaz/tomography/extraction.h>
 #include <src/jaz/tomography/tomo_stack.h>
 #include <src/jaz/optics/dual_contrast/dual_contrast_voxel.h>
+#include <src/cpu_tomo_kernels.h>
 
 
 class FourierBackprojection
@@ -55,6 +56,20 @@ class FourierBackprojection
 			RawImage<tComplex<DestType>>& destFS,
 			RawImage<DestType>& destCTF,
 			int num_threads);
+
+		// Wave 4: Z-slab lock-striped backward backprojection directly into shared half-set volumes
+		// Eliminates 2*outer_threads volume duplication while preserving 100% Gold-Standard half-set isolation.
+		template <typename SrcType, typename DestType>
+		static void backprojectSlice_backward_locked(
+			int maxFreq,
+			const RawImage<tComplex<SrcType>>& dataFS,
+			const RawImage<SrcType>& weight,
+			const gravis::d4Matrix& proj,
+			RawImage<tComplex<DestType>>& destFS,
+			RawImage<DestType>& destCTF,
+			cpu_util::TomoZSlabLocks& slabLocks,
+			int halfSet,
+			int thread_id);
 
 		template <typename SrcType, typename DestType>
 		static void backprojectSlice_backward_withMultiplicity(
@@ -467,6 +482,112 @@ void FourierBackprojection::backprojectSlice_backward(
 				destCTF(x,y,z) += c * wgh;
 			}
 		}
+	}
+}
+
+template <typename SrcType, typename DestType>
+void FourierBackprojection::backprojectSlice_backward_locked(
+				int maxFreq,
+				const RawImage<tComplex<SrcType>>& dataFS,
+				const RawImage<SrcType>& weight,
+				const gravis::d4Matrix& proj,
+				RawImage<tComplex<DestType>>& destFS,
+				RawImage<DestType>& destCTF,
+				cpu_util::TomoZSlabLocks& slabLocks,
+				int halfSet,
+				int thread_id)
+{
+	const int wh2 = dataFS.xdim;
+	const int h2 = dataFS.ydim;
+
+	const int wh3 = destFS.xdim;
+	const int h3 = destFS.ydim;
+	const int d3 = destFS.zdim;
+
+	if (!destCTF.hasSize(wh3, h3, d3))
+	{
+		REPORT_ERROR_STR("FourierBackprojection::backprojectSlice_backward_locked: destCTF has wrong size ("
+						 << destCTF.getSizeString() << " instead of " << destFS.getSizeString() << ")");
+	}
+
+	gravis::d3Matrix A(proj(0,0), proj(0,1), proj(0,2),
+					   proj(1,0), proj(1,1), proj(1,2),
+					   proj(2,0), proj(2,1), proj(2,2) );
+
+	gravis::d3Matrix projInvTransp = A.invert().transpose();
+	gravis::d3Vector normal(projInvTransp(2,0), projInvTransp(2,1), projInvTransp(2,2));
+	const double maxFreq2 = static_cast<double>(maxFreq) * static_cast<double>(maxFreq);
+
+	// Stagger starting slab per thread to prevent lock-convoy contention across outer particles
+	const int n_slabs = cpu_util::TomoZSlabLocks::N_SLABS;
+	const int start_slab = (thread_id * 17) % n_slabs;
+	for (int si = 0; si < n_slabs; si++)
+	{
+		const int slab = (start_slab + si) % n_slabs;
+		const long int z_beg = (static_cast<long int>(slab) * d3) / n_slabs;
+		const long int z_end = (static_cast<long int>(slab + 1) * d3) / n_slabs;
+		if (z_beg >= z_end) continue;
+
+		// Quick slab-level Z sphere reject before acquiring slab lock
+		bool any_z_in_sphere = false;
+		for (long int z = z_beg; z < z_end; z++)
+		{
+			const double zz = (z >= d3 / 2) ? (z - d3) : z;
+			if (zz * zz <= maxFreq2) { any_z_in_sphere = true; break; }
+		}
+		if (!any_z_in_sphere) continue;
+
+		slabLocks.acquire(halfSet, slab);
+		for (long int z = z_beg; z < z_end; z++)
+		{
+			const double zz = (z >= d3 / 2) ? (z - d3) : z;
+			const double zz2 = zz * zz;
+			if (zz2 > maxFreq2) continue;
+
+			for (long int y = 0; y < h3; y++)
+			{
+				const double yy = (y >= h3 / 2) ? (y - h3) : y;
+				const double r2 = yy * yy + zz2;
+				if (r2 > maxFreq2) continue;
+
+				const double yz = normal.y * yy + normal.z * zz;
+				long int x0, x1;
+				if (normal.x == 0.0)
+				{
+					if (yz > -1.0 && yz < 1.0) { x0 = 0; x1 = wh3 - 1; }
+					else { x0 = 0; x1 = -1; }
+				}
+				else
+				{
+					const double a0 = (-yz - 1.0) / normal.x;
+					const double a1 = (-yz + 1.0) / normal.x;
+					if (a0 < a1) { x0 = std::ceil(a0); x1 = std::floor(a1); }
+					else         { x0 = std::ceil(a1); x1 = std::floor(a0); }
+					if (x0 < 0) x0 = 0;
+					if (x1 > wh3 - 1) x1 = wh3 - 1;
+				}
+				const int max_x = (int)std::sqrt(maxFreq2 - r2);
+				if (x1 > max_x) x1 = max_x;
+
+				for (long int x = x0; x <= x1; x++)
+				{
+					gravis::d3Vector pw(x, yy, zz);
+					gravis::d3Vector pi = projInvTransp * pw;
+
+					if (pi.z > -1.0 && pi.z < 1.0 &&
+						std::abs(pi.x) < wh2 && std::abs(pi.y) < h2 / 2 + 1)
+					{
+						const double c = 1.0 - std::abs(pi.z);
+						tComplex<SrcType> z0 = Interpolation::linearXY_complex_FftwHalf_clip(dataFS, pi.x, pi.y, 0);
+						const DestType wgh = Interpolation::linearXY_symmetric_FftwHalf_clip(weight, pi.x, pi.y, 0);
+
+						destFS(x, y, z) += tComplex<DestType>(c * z0.real, c * z0.imag);
+						destCTF(x, y, z) += c * wgh;
+					}
+				}
+			}
+		}
+		slabLocks.release(halfSet, slab);
 	}
 }
 
