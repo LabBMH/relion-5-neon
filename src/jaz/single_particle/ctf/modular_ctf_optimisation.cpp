@@ -3,9 +3,7 @@
 #include <src/ctf.h>
 #include <src/macros.h>
 #include <src/acc/settings.h>
-#ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_ctf_refine.h>
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -476,9 +474,21 @@ double ModularCtfOptimisation::gradAndValue(
 #ifdef _CUDA_ENABLED
 	if (gpuCtx != nullptr)
 	{
+		double *params_buf = scratchGpuParams.data();
+		double *out_buf = scratchGpuOut.data();
+		if (getCtfGpuOptMode() >= 1)
+		{
+			double *pin_p = nullptr, *pin_o = nullptr;
+			if (cudaCtfRefineGetLbfgsPinnedBuffers(gpuCtx, &pin_p, &pin_o))
+			{
+				params_buf = pin_p;
+				out_buf = pin_o;
+			}
+		}
+
 		for (int p = 0; p < particle_count; p++)
 		{
-			double *dst = scratchGpuParams.data() + static_cast<size_t>(p) * CtfParamCount;
+			double *dst = params_buf + static_cast<size_t>(p) * CtfParamCount;
 			dst[Phase]               = readParam(Phase, x, p);
 			dst[Defocus]             = readParam(Defocus, x, p);
 			dst[Astigmatism1]        = readParam(Astigmatism1, x, p);
@@ -489,7 +499,7 @@ double ModularCtfOptimisation::gradAndValue(
 		}
 
 		if (cudaCtfRefineEvalDefocusGradAndValue(
-				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data(), active_param_mask))
+				gpuCtx, particle_count, params_buf, out_buf, active_param_mask))
 		{
 			for (int cp = 0; cp < CtfParamCount; cp++)
 			{
@@ -500,7 +510,7 @@ double ModularCtfOptimisation::gradAndValue(
 			double gpu_cost = 0.0;
 			for (int p = 0; p < particle_count; p++)
 			{
-				const double *row = scratchGpuOut.data() + static_cast<size_t>(p) * 8;
+				const double *row = out_buf + static_cast<size_t>(p) * 8;
 				gpu_cost += row[0];
 				for (int cp = 0; cp < CtfParamCount; cp++)
 				{
@@ -572,8 +582,29 @@ double ModularCtfOptimisation::gradAndValue(
 		}
 		else if (compactP2.empty())
 		{
-			// On unexpected GPU error, fall through to CPU compact arrays if populated
-			REPORT_ERROR("ModularCtfOptimisation::gradAndValue: GPU L-BFGS evaluation failed.");
+			// Lazily download raw compact arrays from GPU on unexpected GPU eval failure
+			size_t total_act = 0;
+			for (int p = 0; p < particle_count; p++)
+				total_act += (*activeByGroup)[partOg[p]].pix_idx.size();
+			if (total_act > 0)
+			{
+				auto *self = const_cast<ModularCtfOptimisation *>(this);
+				self->compactP2.resize(total_act);
+				self->compactOP.resize(total_act);
+				if (static_cast<int>(self->partO2Sum.size()) != particle_count)
+					self->partO2Sum.assign(particle_count, 0.0);
+				if (!cudaCtfRefineDownloadLbfgsCompact(
+						gpuCtx, particle_count, partOg.data(), partOffsets.data(), total_act,
+						self->compactP2.data(), self->compactOP.data(), self->partO2Sum.data()))
+				{
+					self->compactP2.clear();
+					self->compactOP.clear();
+					REPORT_ERROR("ModularCtfOptimisation::gradAndValue: GPU L-BFGS evaluation failed.");
+				}
+				double o2tot = 0.0;
+				for (int p = 0; p < particle_count; p++) o2tot += self->partO2Sum[p];
+				self->totalO2Sum = o2tot;
+			}
 		}
 	}
 #endif
@@ -875,9 +906,21 @@ void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 #ifdef _CUDA_ENABLED
 	if (fast_mode >= 1 && gpuCtx != nullptr)
 	{
+		double *params_buf = scratchGpuParams.data();
+		double *out_buf = scratchGpuOut.data();
+		if (getCtfGpuOptMode() >= 1)
+		{
+			double *pin_p = nullptr, *pin_o = nullptr;
+			if (cudaCtfRefineGetLbfgsPinnedBuffers(gpuCtx, &pin_p, &pin_o))
+			{
+				params_buf = pin_p;
+				out_buf = pin_o;
+			}
+		}
+
 		for (int p = 0; p < particle_count; p++)
 		{
-			double *dst = scratchGpuParams.data() + static_cast<size_t>(p) * 8;
+			double *dst = params_buf + static_cast<size_t>(p) * 8;
 			dst[0] = readParam(Phase, x, p);
 			dst[1] = readParam(Defocus, x, p);
 			dst[2] = readParam(Astigmatism1, x, p);
@@ -888,12 +931,12 @@ void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 			dst[7] = partK1[p];
 		}
 		if (cudaCtfRefineEvalDefocusDiagnostics(
-				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data()))
+				gpuCtx, particle_count, params_buf, out_buf))
 		{
 			for (int p = 0; p < particle_count; p++)
 			{
 				const ActivePixelsByGroup &ap = (*activeByGroup)[partOg[p]];
-				const double *row = scratchGpuOut.data() + static_cast<size_t>(p) * 3;
+				const double *row = out_buf + static_cast<size_t>(p) * 3;
 				out_E[p]     = row[0];
 				out_H[p]     = row[1];
 				out_V[p]     = row[2];
@@ -908,10 +951,42 @@ void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 
 	if (!gpu_done && compactP2.empty())
 	{
-		for (int p = 0; p < particle_count; p++)
+#ifdef _CUDA_ENABLED
+		if (gpuCtx != nullptr)
 		{
-			if (!(*activeByGroup)[partOg[p]].pix_idx.empty())
-				REPORT_ERROR("ModularCtfOptimisation::computeStage1DefocusDiagnostics: GPU evaluation failed and host compact arrays are empty.");
+			size_t total_act = 0;
+			for (int p = 0; p < particle_count; p++)
+				total_act += (*activeByGroup)[partOg[p]].pix_idx.size();
+			if (total_act > 0)
+			{
+				auto *self = const_cast<ModularCtfOptimisation *>(this);
+				self->compactP2.resize(total_act);
+				self->compactOP.resize(total_act);
+				if (static_cast<int>(self->partO2Sum.size()) != particle_count)
+					self->partO2Sum.assign(particle_count, 0.0);
+				if (!cudaCtfRefineDownloadLbfgsCompact(
+						gpuCtx, particle_count, partOg.data(), partOffsets.data(), total_act,
+						self->compactP2.data(), self->compactOP.data(), self->partO2Sum.data()))
+				{
+					self->compactP2.clear();
+					self->compactOP.clear();
+				}
+				else
+				{
+					double o2tot = 0.0;
+					for (int p = 0; p < particle_count; p++) o2tot += self->partO2Sum[p];
+					self->totalO2Sum = o2tot;
+				}
+			}
+		}
+#endif
+		if (compactP2.empty())
+		{
+			for (int p = 0; p < particle_count; p++)
+			{
+				if (!(*activeByGroup)[partOg[p]].pix_idx.empty())
+					REPORT_ERROR("ModularCtfOptimisation::computeStage1DefocusDiagnostics: GPU evaluation failed and host compact arrays are empty.");
+			}
 		}
 	}
 
@@ -1033,9 +1108,21 @@ void ModularCtfOptimisation::evaluateParticles1DCost(
 #ifdef _CUDA_ENABLED
 	if (fast_mode >= 1 && gpuCtx != nullptr)
 	{
+		double *params_buf = scratchGpuParams.data();
+		double *out_buf = scratchGpuOut.data();
+		if (getCtfGpuOptMode() >= 1)
+		{
+			double *pin_p = nullptr, *pin_o = nullptr;
+			if (cudaCtfRefineGetLbfgsPinnedBuffers(gpuCtx, &pin_p, &pin_o))
+			{
+				params_buf = pin_p;
+				out_buf = pin_o;
+			}
+		}
+
 		for (int p = 0; p < particle_count; p++)
 		{
-			double *dst = scratchGpuParams.data() + static_cast<size_t>(p) * CtfParamCount;
+			double *dst = params_buf + static_cast<size_t>(p) * CtfParamCount;
 			dst[Phase]               = readParam(Phase, x, p);
 			dst[Defocus]             = dzCandidates[p];
 			dst[Astigmatism1]        = readParam(Astigmatism1, x, p);
@@ -1045,12 +1132,12 @@ void ModularCtfOptimisation::evaluateParticles1DCost(
 			dst[ScaleFactor]         = readParam(ScaleFactor, x, p);
 		}
 		if (cudaCtfRefineEvalDefocus1DCost(
-				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data()))
+				gpuCtx, particle_count, params_buf, out_buf))
 		{
 			for (int p = 0; p < particle_count; p++)
 			{
 				if (activeAlpha[p] <= 0.0) continue;
-				double cost = scratchGpuOut[p];
+				double cost = out_buf[p];
 				if (hasDefocusPrior && p < static_cast<int>(priorAlpha.size()) && priorAlpha[p] > 0.0)
 				{
 					const double diff = dzCandidates[p] - priorDzPlane[p];
@@ -1067,10 +1154,42 @@ void ModularCtfOptimisation::evaluateParticles1DCost(
 	{
 		if (compactP2.empty())
 		{
-			for (int p = 0; p < particle_count; p++)
+#ifdef _CUDA_ENABLED
+			if (gpuCtx != nullptr)
 			{
-				if (activeAlpha[p] > 0.0 && !(*activeByGroup)[partOg[p]].pix_idx.empty())
-					REPORT_ERROR("ModularCtfOptimisation::evaluateParticles1DCost: GPU evaluation failed and host compact arrays are empty.");
+				size_t total_act = 0;
+				for (int p = 0; p < particle_count; p++)
+					total_act += (*activeByGroup)[partOg[p]].pix_idx.size();
+				if (total_act > 0)
+				{
+					auto *self = const_cast<ModularCtfOptimisation *>(this);
+					self->compactP2.resize(total_act);
+					self->compactOP.resize(total_act);
+					if (static_cast<int>(self->partO2Sum.size()) != particle_count)
+						self->partO2Sum.assign(particle_count, 0.0);
+					if (!cudaCtfRefineDownloadLbfgsCompact(
+							gpuCtx, particle_count, partOg.data(), partOffsets.data(), total_act,
+							self->compactP2.data(), self->compactOP.data(), self->partO2Sum.data()))
+					{
+						self->compactP2.clear();
+						self->compactOP.clear();
+					}
+					else
+					{
+						double o2tot = 0.0;
+						for (int p = 0; p < particle_count; p++) o2tot += self->partO2Sum[p];
+						self->totalO2Sum = o2tot;
+					}
+				}
+			}
+#endif
+			if (compactP2.empty())
+			{
+				for (int p = 0; p < particle_count; p++)
+				{
+					if (activeAlpha[p] > 0.0 && !(*activeByGroup)[partOg[p]].pix_idx.empty())
+						REPORT_ERROR("ModularCtfOptimisation::evaluateParticles1DCost: GPU evaluation failed and host compact arrays are empty.");
+				}
 			}
 		}
 		#pragma omp parallel for schedule(static) num_threads(num_treads)

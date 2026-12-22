@@ -3279,6 +3279,9 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 		// I49-S3 (adapted from genisvalentin/relion): exact FP64 GPU point-group symmetrisation.
 		// RELION_I49_SYMM: 0 = CPU, 1 = GPU (default), 2 = run both and compare.
 		static const int i49_symm_mode = [] {
+			const char *sp = std::getenv("RELION_STOCK_PARITY");
+			if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+				return 0;
 			const char *e = std::getenv("RELION_I49_SYMM");
 			return (e == NULL || e[0] == '\0') ? 1 : std::atoi(e);
 		}();
@@ -3304,7 +3307,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 						MULTIDIM_ARRAY(data), MULTIDIM_ARRAY(weight),
 						(int)XSIZE(data), (int)YSIZE(data), (int)ZSIZE(data),
 						STARTINGY(data), STARTINGZ(data), rmax2,
-						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes))
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes, threads))
 					return;
 			}
 			else if (i49_symm_mode == 2)
@@ -3315,7 +3318,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 						MULTIDIM_ARRAY(symm_gpu_data), MULTIDIM_ARRAY(symm_gpu_weight),
 						(int)XSIZE(symm_gpu_data), (int)YSIZE(symm_gpu_data), (int)ZSIZE(symm_gpu_data),
 						STARTINGY(symm_gpu_data), STARTINGZ(symm_gpu_data), rmax2,
-						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes);
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes, threads);
 			}
 		}
 #else
@@ -3453,7 +3456,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 			const double rel_d = (ref_d > 0.) ? max_d / ref_d : max_d;
 			const double rel_w = (ref_w > 0.) ? max_w / ref_w : max_w;
 			std::fprintf(stderr, "I49_SYMM_CHECK nsym=%d n=%zu rel_data=%.3e rel_weight=%.3e\n", nsym, n, rel_d, rel_w);
-			if (rel_d > 1e-12 || rel_w > 1e-12)
+			if (!std::isfinite(rel_d) || !std::isfinite(rel_w) || rel_d > 1e-12 || rel_w > 1e-12)
 				REPORT_ERROR("I49_SYMM_CHECK: GPU point-group symmetry differs from CPU beyond 1e-12");
 		}
 #endif

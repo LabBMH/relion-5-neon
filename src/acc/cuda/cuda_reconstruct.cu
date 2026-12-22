@@ -22,6 +22,7 @@
 #include <cufft.h>
 #include <iostream>
 #include <locale>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <sys/ipc.h>
@@ -29,6 +30,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Hash physical PCI bus ID (matching GpuPressureShm) so CUDA_VISIBLE_DEVICES remapping
 // never causes unrelated GPUs to serialize or shared physical GPUs to skip serialization.
@@ -114,6 +118,321 @@ inline bool isGpuReconstructDisabled()
 }
 
 using GpuReconSemGuard = CudaDeviceSemGuard;
+
+// -------------------- SPA-U4: Chunked Double-Buffered Pinned Async Staging --------------------
+
+static void parallelHostMemcpy(void *dst, const void *src, size_t nbytes, int req_threads = 0)
+{
+	if (nbytes == 0)
+		return;
+#ifdef _OPENMP
+	if (nbytes >= (4ULL << 20) && !omp_in_parallel())
+	{
+		int nthr = (req_threads > 0) ? req_threads : omp_get_max_threads();
+		nthr = std::max(1, std::min(nthr, 8));
+		if (nthr > 1)
+		{
+			uint8_t *d = static_cast<uint8_t *>(dst);
+			const uint8_t *s = static_cast<const uint8_t *>(src);
+			const size_t raw_step = (nbytes + static_cast<size_t>(nthr) - 1) / static_cast<size_t>(nthr);
+			const size_t step = (raw_step + 4095ULL) & ~4095ULL;
+			#pragma omp parallel num_threads(nthr)
+			{
+				const int tid = omp_get_thread_num();
+				const size_t off = static_cast<size_t>(tid) * step;
+				if (off < nbytes)
+				{
+					const size_t len = std::min(step, nbytes - off);
+					std::memcpy(d + off, s + off, len);
+				}
+			}
+			return;
+		}
+	}
+#else
+	(void)req_threads;
+#endif
+	std::memcpy(dst, src, nbytes);
+}
+
+struct PinnedBounceState
+{
+	std::mutex mtx;
+	int dev_id = -1;
+	uint8_t *buf[2] = {NULL, NULL};
+	size_t chunk_bytes = 0;
+	cudaStream_t stream = NULL;
+	cudaEvent_t ev[2] = {NULL, NULL};
+	cudaEvent_t ev_dep = NULL;
+	bool init_failed = false;
+
+	void releaseUnlocked()
+	{
+		if (buf[0] || buf[1] || ev[0] || ev[1] || ev_dep || stream)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev_id >= 0 && dev_id != prev_dev)
+					cudaSetDevice(dev_id);
+				if (stream)
+					cudaStreamSynchronize(stream);
+				if (ev_dep) { cudaEventDestroy(ev_dep); ev_dep = NULL; }
+				for (int s = 0; s < 2; s++)
+				{
+					if (ev[s]) { cudaEventDestroy(ev[s]); ev[s] = NULL; }
+					if (buf[s]) { cudaFreeHost(buf[s]); buf[s] = NULL; }
+				}
+				if (stream) { cudaStreamDestroy(stream); stream = NULL; }
+				cudaGetLastError();
+				if (dev_id >= 0 && prev_dev >= 0 && dev_id != prev_dev)
+					cudaSetDevice(prev_dev);
+			}
+			else
+			{
+				ev_dep = NULL;
+				for (int s = 0; s < 2; s++) { ev[s] = NULL; buf[s] = NULL; }
+				stream = NULL;
+			}
+		}
+		chunk_bytes = 0;
+		init_failed = false;
+	}
+
+	~PinnedBounceState()
+	{
+		releaseUnlocked();
+	}
+
+	bool ensureAllocatedUnlocked(int target_dev)
+	{
+		if (buf[0] && buf[1] && stream && ev[0] && ev[1] && ev_dep && dev_id == target_dev)
+			return true;
+		if (init_failed && dev_id == target_dev)
+			return false;
+		releaseUnlocked();
+		dev_id = target_dev;
+
+		if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ev_dep, cudaEventDisableTiming) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess)
+		{
+			cudaGetLastError();
+			releaseUnlocked();
+			init_failed = true;
+			return false;
+		}
+
+		// 2x 64 MiB pinned bounce buffers, gracefully stepping down if RLIMIT_MEMLOCK is tight
+		const size_t try_sizes[3] = { 64ULL << 20, 32ULL << 20, 16ULL << 20 };
+		for (int t = 0; t < 3; t++)
+		{
+			const size_t sz = try_sizes[t];
+			if (cudaHostAlloc(&buf[0], sz, cudaHostAllocDefault) == cudaSuccess &&
+			    cudaHostAlloc(&buf[1], sz, cudaHostAllocDefault) == cudaSuccess)
+			{
+				chunk_bytes = sz;
+				return true;
+			}
+			for (int s = 0; s < 2; s++)
+			{
+				if (buf[s]) { cudaFreeHost(buf[s]); buf[s] = NULL; }
+			}
+			cudaGetLastError();
+		}
+		releaseUnlocked();
+		init_failed = true;
+		return false;
+	}
+};
+
+struct PinnedBouncePool
+{
+	std::mutex map_mtx;
+	std::unordered_map<int, std::unique_ptr<PinnedBounceState>> by_dev;
+
+	PinnedBounceState *get(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(map_mtx);
+		auto &ptr = by_dev[dev_id];
+		if (!ptr)
+			ptr.reset(new PinnedBounceState());
+		return ptr.get();
+	}
+
+	void tryReleaseDevice(int dev_id)
+	{
+		PinnedBounceState *st = NULL;
+		{
+			std::lock_guard<std::mutex> lk(map_mtx);
+			auto it = by_dev.find(dev_id);
+			if (it != by_dev.end())
+				st = it->second.get();
+		}
+		if (st)
+		{
+			std::unique_lock<std::mutex> ulk(st->mtx, std::try_to_lock);
+			if (ulk.owns_lock())
+				st->releaseUnlocked();
+		}
+	}
+};
+
+static PinnedBouncePool &getPinnedBouncePool()
+{
+	static PinnedBouncePool pool;
+	return pool;
+}
+
+static void tryReleaseSymmCacheForDevice(int dev_id);
+
+static void releaseAuxGpuCachesForDevice(int dev_id)
+{
+	tryReleaseSymmCacheForDevice(dev_id);
+	getPinnedBouncePool().tryReleaseDevice(dev_id);
+}
+
+// Reusable per-device double-buffered pinned async H2D/D2H staging overlapping OpenMP host memcpy
+// of chunk k+/-1 with true async PCIe DMA of chunk k on a non-blocking stream.
+// Caller must already have cudaSetDevice(dev_id) active.
+// On return (true), all DMA + host copies are complete and visible to any stream.
+static bool copyHostDevicePinnedAsync(
+	int dev_id,
+	void *dst,
+	const void *src,
+	size_t nbytes,
+	cudaMemcpyKind kind,
+	cudaStream_t dep_stream = 0,
+	int req_threads = 0)
+{
+	if (nbytes == 0)
+		return true;
+	if (!dst || !src)
+		return false;
+
+	// Tiny transfers do not benefit from double-buffered bounce staging
+	if (nbytes < (256ULL << 10))
+	{
+		if (cudaMemcpyAsync(dst, src, nbytes, kind, dep_stream) != cudaSuccess ||
+		    cudaStreamSynchronize(dep_stream) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+		return true;
+	}
+
+	PinnedBounceState *pb = getPinnedBouncePool().get(dev_id);
+	std::lock_guard<std::mutex> lk(pb->mtx);
+
+	if (!pb->ensureAllocatedUnlocked(dev_id))
+	{
+		// Clean fallback if pinned host memory is denied by OS limits
+		if (cudaMemcpyAsync(dst, src, nbytes, kind, dep_stream) != cudaSuccess ||
+		    cudaStreamSynchronize(dep_stream) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+		return true;
+	}
+
+	const size_t chunk = pb->chunk_bytes;
+	const size_t nchunks = (nbytes + chunk - 1) / chunk;
+
+	// Order pb->stream strictly after pending work on dep_stream without blocking CPU
+	if (cudaEventRecord(pb->ev_dep, dep_stream) != cudaSuccess ||
+	    cudaStreamWaitEvent(pb->stream, pb->ev_dep, 0) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return false;
+	}
+
+	if (kind == cudaMemcpyHostToDevice)
+	{
+		uint8_t *d_base = static_cast<uint8_t *>(dst);
+		const uint8_t *h_base = static_cast<const uint8_t *>(src);
+
+		for (size_t c = 0; c < nchunks; c++)
+		{
+			const int slot = static_cast<int>(c & 1ULL);
+			if (c >= 2)
+			{
+				if (cudaEventSynchronize(pb->ev[slot]) != cudaSuccess)
+				{
+					cudaStreamSynchronize(pb->stream);
+					cudaGetLastError();
+					return false;
+				}
+			}
+			const size_t off = c * chunk;
+			const size_t len = std::min(chunk, nbytes - off);
+			parallelHostMemcpy(pb->buf[slot], h_base + off, len, req_threads);
+			if (cudaMemcpyAsync(d_base + off, pb->buf[slot], len, cudaMemcpyHostToDevice, pb->stream) != cudaSuccess ||
+			    cudaEventRecord(pb->ev[slot], pb->stream) != cudaSuccess)
+			{
+				cudaStreamSynchronize(pb->stream);
+				cudaGetLastError();
+				return false;
+			}
+		}
+		// FIFO stream: synchronizing the final chunk event ensures all prior chunks finished DMA
+		const int last_slot = static_cast<int>((nchunks - 1) & 1ULL);
+		if (cudaEventSynchronize(pb->ev[last_slot]) != cudaSuccess)
+		{
+			cudaStreamSynchronize(pb->stream);
+			cudaGetLastError();
+			return false;
+		}
+		return true;
+	}
+	else if (kind == cudaMemcpyDeviceToHost)
+	{
+		uint8_t *h_base = static_cast<uint8_t *>(dst);
+		const uint8_t *d_base = static_cast<const uint8_t *>(src);
+
+		const size_t len0 = std::min(chunk, nbytes);
+		if (cudaMemcpyAsync(pb->buf[0], d_base, len0, cudaMemcpyDeviceToHost, pb->stream) != cudaSuccess ||
+		    cudaEventRecord(pb->ev[0], pb->stream) != cudaSuccess)
+		{
+			cudaStreamSynchronize(pb->stream);
+			cudaGetLastError();
+			return false;
+		}
+
+		for (size_t c = 0; c < nchunks; c++)
+		{
+			const int slot = static_cast<int>(c & 1ULL);
+			if (c + 1 < nchunks)
+			{
+				const int next_slot = slot ^ 1;
+				const size_t next_off = (c + 1) * chunk;
+				const size_t next_len = std::min(chunk, nbytes - next_off);
+				if (cudaMemcpyAsync(pb->buf[next_slot], d_base + next_off, next_len, cudaMemcpyDeviceToHost, pb->stream) != cudaSuccess ||
+				    cudaEventRecord(pb->ev[next_slot], pb->stream) != cudaSuccess)
+				{
+					cudaStreamSynchronize(pb->stream);
+					cudaGetLastError();
+					return false;
+				}
+			}
+			if (cudaEventSynchronize(pb->ev[slot]) != cudaSuccess)
+			{
+				cudaStreamSynchronize(pb->stream);
+				cudaGetLastError();
+				return false;
+			}
+			const size_t off = c * chunk;
+			const size_t len = std::min(chunk, nbytes - off);
+			parallelHostMemcpy(h_base + off, pb->buf[slot], len, req_threads);
+		}
+		return true;
+	}
+
+	return false;
+}
 
 // -------------------- Phase A Kernels (Exact FP64) --------------------
 
@@ -1188,7 +1507,7 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 
 	if (!host_staged)
 	{
-		if (cudaMemcpy(d_Fweight, h_fw_ptr, fw_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+		if (!copyHostDevicePinnedAsync(cur_dev, d_Fweight, h_fw_ptr, fw_bytes, cudaMemcpyHostToDevice, 0))
 		{
 			cleanup();
 			return false;
@@ -1466,7 +1785,7 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 
 	if (!host_staged)
 	{
-		if (cudaMemcpy(h_Fnewweight, d_Fnewweight, fnw_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+		if (!copyHostDevicePinnedAsync(cur_dev, h_Fnewweight, d_Fnewweight, fnw_bytes, cudaMemcpyDeviceToHost, 0))
 		{
 			cleanup();
 			return false;
@@ -1804,11 +2123,19 @@ bool cudaReconstructPreweight3D(
 
 	const int slab_mode = getReconSlabGpuMode();
 	size_t mem_free = 0, mem_tot = 0;
-	const bool vram_ok = plan_3d_ok
-	                  && (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
-	                  && (mem_free > base_margin)
-	                  && ((mem_free - base_margin) > min_free_bytes)
-	                  && ((mem_free - base_margin - min_free_bytes) > total_req);
+	bool vram_ok = plan_3d_ok
+	            && (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
+	            && (mem_free > base_margin)
+	            && ((mem_free - base_margin) > min_free_bytes)
+	            && ((mem_free - base_margin - min_free_bytes) > total_req);
+	if (!vram_ok && plan_3d_ok)
+	{
+		releaseAuxGpuCachesForDevice(gpu_dev_id);
+		vram_ok = (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
+		       && (mem_free > base_margin)
+		       && ((mem_free - base_margin) > min_free_bytes)
+		       && ((mem_free - base_margin - min_free_bytes) > total_req);
+	}
 	auto fallbackToSlab = [&]() -> bool {
 		if (has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
 		if (has_d2z) { cufftDestroy(plan_d2z); has_d2z = false; }
@@ -1866,10 +2193,10 @@ bool cudaReconstructPreweight3D(
 		return false;
 	}
 
-	// Upload Fweight (convert if compiled in single precision)
+	// Upload Fweight (convert if compiled in single precision) via chunked pinned async staging
 	if (sizeof(RFLOAT) == sizeof(double))
 	{
-		if (cudaMemcpy(d_Fweight, h_Fweight, fw_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+		if (!copyHostDevicePinnedAsync(gpu_dev_id, d_Fweight, h_Fweight, fw_bytes, cudaMemcpyHostToDevice, 0))
 		{
 			cleanup();
 			return false;
@@ -1880,7 +2207,7 @@ bool cudaReconstructPreweight3D(
 		std::vector<double> tmp_fw(f_elems);
 		for (size_t i = 0; i < f_elems; i++)
 			tmp_fw[i] = static_cast<double>(h_Fweight[i]);
-		if (cudaMemcpy(d_Fweight, tmp_fw.data(), fw_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+		if (!copyHostDevicePinnedAsync(gpu_dev_id, d_Fweight, tmp_fw.data(), fw_bytes, cudaMemcpyHostToDevice, 0))
 		{
 			cleanup();
 			return false;
@@ -1919,7 +2246,7 @@ bool cudaReconstructPreweight3D(
 		if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
 	}
 
-	if (cudaMemcpy(h_Fnewweight, d_Fnewweight, fnw_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+	if (!copyHostDevicePinnedAsync(gpu_dev_id, h_Fnewweight, d_Fnewweight, fnw_bytes, cudaMemcpyDeviceToHost, 0) ||
 		cudaDeviceSynchronize() != cudaSuccess)
 	{
 		cleanup();
@@ -2085,10 +2412,20 @@ bool cudaReconstructWindowToRealSpace3D(
 	size_t mem_free = 0, mem_tot = 0;
 	if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess || mem_free <= base_margin || (mem_free - base_margin) <= min_free_bytes)
 	{
-		cleanup();
-		return false;
+		releaseAuxGpuCachesForDevice(gpu_dev_id);
+		if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess || mem_free <= base_margin || (mem_free - base_margin) <= min_free_bytes)
+		{
+			cleanup();
+			return false;
+		}
 	}
-	const size_t avail_bytes = mem_free - base_margin - min_free_bytes;
+	size_t avail_bytes = mem_free - base_margin - min_free_bytes;
+	if (plan_3d_ok && avail_bytes <= peak_full)
+	{
+		releaseAuxGpuCachesForDevice(gpu_dev_id);
+		if (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess && mem_free > base_margin && (mem_free - base_margin) > min_free_bytes)
+			avail_bytes = mem_free - base_margin - min_free_bytes;
+	}
 	const bool full_fits = plan_3d_ok && (avail_bytes > peak_full);
 
 	bool use_slab_upload = (slab_mode > 0) && !full_fits;
@@ -2156,13 +2493,13 @@ bool cudaReconstructWindowToRealSpace3D(
 			if (cudaMalloc(&l_in[0], in_bytes) != cudaSuccess) { l_clean(); return false; }
 			if (sizeof(Complex) == sizeof(cufftDoubleComplex))
 			{
-				if (cudaMemcpy(l_in[0], h_Fconv, in_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { l_clean(); return false; }
+				if (!copyHostDevicePinnedAsync(gpu_dev_id, l_in[0], h_Fconv, in_bytes, cudaMemcpyHostToDevice, 0)) { l_clean(); return false; }
 			}
 			else
 			{
 				std::vector<cufftDoubleComplex> tmp_in(in_elems);
 				for (size_t i = 0; i < in_elems; i++) { tmp_in[i].x = (double)h_Fconv[i].real; tmp_in[i].y = (double)h_Fconv[i].imag; }
-				if (cudaMemcpy(l_in[0], tmp_in.data(), in_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { l_clean(); return false; }
+				if (!copyHostDevicePinnedAsync(gpu_dev_id, l_in[0], tmp_in.data(), in_bytes, cudaMemcpyHostToDevice, 0)) { l_clean(); return false; }
 			}
 			if (out_x > in_x)
 			{
@@ -2483,7 +2820,7 @@ bool cudaReconstructWindowToRealSpace3D(
 		if (out_f64_opt != NULL)
 		{
 			out_f64_opt->resize(vol_elems);
-			if (cudaMemcpy(out_f64_opt->data(), l_vol, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+			if (!copyHostDevicePinnedAsync(gpu_dev_id, out_f64_opt->data(), l_vol, vol_bytes, cudaMemcpyDeviceToHost, 0) ||
 				cudaDeviceSynchronize() != cudaSuccess)
 			{
 				l_clean();
@@ -2492,7 +2829,7 @@ bool cudaReconstructWindowToRealSpace3D(
 		}
 		else if (sizeof(RFLOAT) == sizeof(double))
 		{
-			if (cudaMemcpy(h_vol_out, l_vol, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+			if (!copyHostDevicePinnedAsync(gpu_dev_id, h_vol_out, l_vol, vol_bytes, cudaMemcpyDeviceToHost, 0) ||
 				cudaDeviceSynchronize() != cudaSuccess)
 			{
 				l_clean();
@@ -2502,7 +2839,7 @@ bool cudaReconstructWindowToRealSpace3D(
 		else
 		{
 			std::vector<double> tmp_vol(vol_elems);
-			if (cudaMemcpy(tmp_vol.data(), l_vol, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+			if (!copyHostDevicePinnedAsync(gpu_dev_id, tmp_vol.data(), l_vol, vol_bytes, cudaMemcpyDeviceToHost, 0) ||
 				cudaDeviceSynchronize() != cudaSuccess)
 			{
 				l_clean();
@@ -3033,6 +3370,332 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 	}
 }
 
+// Z-slab partitioned exact-FP64 2D->3D backprojection kernel (SPA-U4).
+// Computes (xp, yp, zp), Friedel flip, exact full-volume bounds check, and Z-slab overlap BEFORE
+// FFT load / phase-shift sincos / CTF / optics LUTs. Scatters ONLY corners whose Z-index lies in
+// [z_slab_start, z_slab_end) -> zero double-counting, zero missed voxels, zero halo at slab seams.
+__global__ void k_prepAndBackproject2Dto3D_FP64_Slab(
+	const cufftDoubleComplex * __restrict__ d_fft,
+	const CudaBp2DParticleParams * __restrict__ d_params,
+	cufftDoubleComplex * __restrict__ d_data,
+	double * __restrict__ d_weight,
+	const double * const * __restrict__ d_gamma_ptrs,
+	const cufftDoubleComplex * const * __restrict__ d_phase_ptrs,
+	const double * const * __restrict__ d_mtf_ptrs,
+	const double * __restrict__ d_avg_mtf,
+	const int * __restrict__ d_og_has_mag,
+	const double * __restrict__ d_og_mag,
+	int num_optics,
+	int n_particles,
+	int box_size,
+	int sh,
+	int vol_xdim,
+	int vol_ydim,
+	int vol_zdim,
+	int vol_start_y,
+	int vol_start_z,
+	int max_r2,
+	int min_r2_nn,
+	int is_trilinear,
+	int do_ctf,
+	int do_ignore_optics,
+	int ctf_phase_flipped,
+	int only_flip_phases,
+	int intact_ctf_first_peak,
+	int do_fom_weighting,
+	int z_slab_start,
+	int z_slab_end)
+{
+	const int b = static_cast<int>(blockIdx.y);
+	if (b >= n_particles)
+		return;
+
+	const int idx2d = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+	const int n2d = box_size * sh;
+	if (idx2d >= n2d)
+		return;
+
+	const int i = idx2d / sh;
+	const int j = idx2d - i * sh;
+
+	// Skip redundant x == 0 negative-y half-plane (exact match to BackProjector::backproject2Dto3D)
+	if (i >= sh && j == 0)
+		return;
+
+	const int y = (i < sh) ? i : (i - box_size);
+	const CudaBp2DParticleParams p = d_params[b];
+
+	// Compute (xp, yp, zp) and exact full-volume + Z-slab culling BEFORE shift/CTF/sincos/LUT loads
+	double xp = p.a00 * static_cast<double>(j) + p.a01 * static_cast<double>(y);
+	double yp = p.a10 * static_cast<double>(j) + p.a11 * static_cast<double>(y);
+	double zp = p.a20 * static_cast<double>(j) + p.a21 * static_cast<double>(y);
+	const double r2_3D = xp * xp + yp * yp + zp * zp;
+	if (r2_3D > static_cast<double>(max_r2))
+		return;
+
+	const bool do_trilinear = (is_trilinear || r2_3D < static_cast<double>(min_r2_nn));
+	bool is_neg_x = false;
+	int x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
+	double fx = 0.0, fy = 0.0, fz = 0.0;
+
+	if (do_trilinear)
+	{
+		if (xp < 0.0)
+		{
+			xp = -xp;
+			yp = -yp;
+			zp = -zp;
+			is_neg_x = true;
+		}
+		x0 = static_cast<int>(floor(xp));
+		fx = xp - static_cast<double>(x0);
+		x1 = x0 + 1;
+
+		const double y_fl = floor(yp);
+		fy = yp - y_fl;
+		y0 = static_cast<int>(y_fl) - vol_start_y;
+		y1 = y0 + 1;
+
+		const double z_fl = floor(zp);
+		fz = zp - z_fl;
+		z0 = static_cast<int>(z_fl) - vol_start_z;
+		z1 = z0 + 1;
+
+		// Exact full-volume bounds check
+		if (x0 < 0 || x1 >= vol_xdim || y0 < 0 || y1 >= vol_ydim || z0 < 0 || z1 >= vol_zdim)
+			return;
+		// Early-out if neither z0 nor z1 intersects [z_slab_start, z_slab_end)
+		if (z1 < z_slab_start || z0 >= z_slab_end)
+			return;
+	}
+	else
+	{
+		x0 = recon_round_away_from_zero(xp);
+		int iy0 = recon_round_away_from_zero(yp);
+		int iz0 = recon_round_away_from_zero(zp);
+		if (x0 < 0)
+		{
+			x0 = -x0;
+			iy0 = -iy0;
+			iz0 = -iz0;
+			is_neg_x = true;
+		}
+		y0 = iy0 - vol_start_y;
+		z0 = iz0 - vol_start_z;
+		// Exact full-volume bounds check
+		if (x0 < 0 || x0 >= vol_xdim || y0 < 0 || y0 >= vol_ydim || z0 < 0 || z0 >= vol_zdim)
+			return;
+		// Early-out if zr is outside [z_slab_start, z_slab_end)
+		if (z0 < z_slab_start || z0 >= z_slab_end)
+			return;
+	}
+
+	// Load unnormalized cuFFT output and apply RELION FourierTransformer 1/(s*s) forward normalization
+	cufftDoubleComplex val = d_fft[static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d)];
+	const double inv_n2 = 1.0 / (static_cast<double>(box_size) * static_cast<double>(box_size));
+	val.x *= inv_n2;
+	val.y *= inv_n2;
+
+	// CenterFFTbySign (2D: negate when (i ^ j) & 1)
+	if ((i ^ j) & 1)
+	{
+		val.x = -val.x;
+		val.y = -val.y;
+	}
+
+	// shiftImageInFourierTransform
+	if (p.has_shift)
+	{
+		const double dotp = p.twopi_xshift * static_cast<double>(j) + p.twopi_yshift * static_cast<double>(y);
+		double sb, ca;
+		sincos(dotp, &sb, &ca);
+		const double nr = ca * val.x - sb * val.y;
+		const double ni = ca * val.y + sb * val.x;
+		val.x = nr;
+		val.y = ni;
+	}
+
+	double weight_val = 1.0;
+	if (do_ctf)
+	{
+		const int og = p.og_idx;
+		const bool valid_og = (!do_ignore_optics && og >= 0 && og < num_optics);
+
+		if (valid_og)
+		{
+			if (d_phase_ptrs != NULL)
+			{
+				const cufftDoubleComplex *corr_arr = d_phase_ptrs[og];
+				if (corr_arr != NULL)
+				{
+					const cufftDoubleComplex c = corr_arr[idx2d];
+					const double nr = val.x * c.x - val.y * c.y;
+					const double ni = val.x * c.y + val.y * c.x;
+					val.x = nr;
+					val.y = ni;
+				}
+			}
+			if (d_mtf_ptrs != NULL && d_avg_mtf != NULL)
+			{
+				const double *mtf_arr = d_mtf_ptrs[og];
+				if (mtf_arr != NULL)
+				{
+					const double m = mtf_arr[idx2d];
+					const double am = d_avg_mtf[idx2d];
+					const double scale_mtf = (m > 0.0) ? (am / m) : 1.0;
+					val.x *= scale_mtf;
+					val.y *= scale_mtf;
+				}
+			}
+		}
+
+		double fx_u = static_cast<double>(j) * p.inv_s_angpix;
+		double fy_u = static_cast<double>(y) * p.inv_s_angpix;
+		if (valid_og && d_og_has_mag != NULL && d_og_has_mag[og])
+		{
+			const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
+			const double xd = M[0] * fx_u + M[1] * fy_u;
+			const double yd = M[2] * fx_u + M[3] * fy_u;
+			fx_u = xd;
+			fy_u = yd;
+		}
+		const double u2 = fx_u * fx_u + fy_u * fy_u;
+		double gamma = p.K1_Axx * fx_u * fx_u + p.K1_2Axy * fx_u * fy_u + p.K1_Ayy * fy_u * fy_u
+		             + p.K2 * (u2 * u2) + p.gamma_const;
+		if (valid_og && d_gamma_ptrs != NULL)
+		{
+			const double *g_arr = d_gamma_ptrs[og];
+			if (g_arr != NULL)
+				gamma += g_arr[idx2d];
+		}
+
+		double ctf_val;
+		if (intact_ctf_first_peak && fabs(gamma) < (0.5 * RECON_BP_PI))
+			ctf_val = 1.0;
+		else
+			ctf_val = -sin(gamma);
+
+		if (p.dose >= 0.0)
+		{
+			if (u2 > 0.0)
+			{
+				const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+				ctf_val *= exp(-0.5 * p.dose / d0);
+			}
+		}
+		else if (p.K4 != 0.0)
+		{
+			ctf_val *= exp(p.K4 * u2);
+		}
+
+		if (ctf_phase_flipped)
+			ctf_val = fabs(ctf_val);
+		else if (only_flip_phases)
+			ctf_val = (ctf_val < 0.0) ? -1.0 : 1.0;
+
+		ctf_val *= p.scale;
+		if (fabs(ctf_val) < 1e-8)
+			ctf_val = (ctf_val >= 0.0) ? 1e-8 : -1e-8;
+
+		if (!p.ctf_premultiplied)
+		{
+			val.x *= ctf_val;
+			val.y *= ctf_val;
+		}
+		weight_val = ctf_val * ctf_val;
+	}
+
+	if (do_fom_weighting)
+	{
+		val.x *= p.fom;
+		val.y *= p.fom;
+		weight_val *= p.fom;
+	}
+
+	if (i == 0 && j == 0)
+	{
+		val.x = 0.0;
+		val.y = 0.0;
+	}
+
+	if (weight_val <= 0.0)
+		return;
+
+	if (is_neg_x)
+		val.y = -val.y;
+
+	const size_t xdim_s = static_cast<size_t>(vol_xdim);
+	const size_t ydim_s = static_cast<size_t>(vol_ydim);
+
+	if (do_trilinear)
+	{
+		const double mfx = 1.0 - fx;
+		const double mfy = 1.0 - fy;
+		const double mfz = 1.0 - fz;
+
+		if (z0 >= z_slab_start && z0 < z_slab_end)
+		{
+			const double dd000 = mfz * mfy * mfx;
+			const double dd001 = mfz * mfy *  fx;
+			const double dd010 = mfz *  fy * mfx;
+			const double dd011 = mfz *  fy *  fx;
+
+			const size_t z0_loc = static_cast<size_t>(z0 - z_slab_start);
+			const size_t z0y0 = (z0_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s;
+			const size_t z0y1 = (z0_loc * ydim_s + static_cast<size_t>(y1)) * xdim_s;
+
+			const size_t idx000 = z0y0 + static_cast<size_t>(x0);
+			const size_t idx001 = z0y0 + static_cast<size_t>(x1);
+			const size_t idx010 = z0y1 + static_cast<size_t>(x0);
+			const size_t idx011 = z0y1 + static_cast<size_t>(x1);
+
+			recon_atomic_add_complex(&d_data[idx000], dd000 * val.x, dd000 * val.y);
+			recon_atomic_add_complex(&d_data[idx001], dd001 * val.x, dd001 * val.y);
+			recon_atomic_add_complex(&d_data[idx010], dd010 * val.x, dd010 * val.y);
+			recon_atomic_add_complex(&d_data[idx011], dd011 * val.x, dd011 * val.y);
+
+			if (dd000 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx000], dd000 * weight_val);
+			if (dd001 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx001], dd001 * weight_val);
+			if (dd010 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx010], dd010 * weight_val);
+			if (dd011 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx011], dd011 * weight_val);
+		}
+
+		if (z1 >= z_slab_start && z1 < z_slab_end)
+		{
+			const double dd100 =  fz * mfy * mfx;
+			const double dd101 =  fz * mfy *  fx;
+			const double dd110 =  fz *  fy * mfx;
+			const double dd111 =  fz *  fy *  fx;
+
+			const size_t z1_loc = static_cast<size_t>(z1 - z_slab_start);
+			const size_t z1y0 = (z1_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s;
+			const size_t z1y1 = (z1_loc * ydim_s + static_cast<size_t>(y1)) * xdim_s;
+
+			const size_t idx100 = z1y0 + static_cast<size_t>(x0);
+			const size_t idx101 = z1y0 + static_cast<size_t>(x1);
+			const size_t idx110 = z1y1 + static_cast<size_t>(x0);
+			const size_t idx111 = z1y1 + static_cast<size_t>(x1);
+
+			recon_atomic_add_complex(&d_data[idx100], dd100 * val.x, dd100 * val.y);
+			recon_atomic_add_complex(&d_data[idx101], dd101 * val.x, dd101 * val.y);
+			recon_atomic_add_complex(&d_data[idx110], dd110 * val.x, dd110 * val.y);
+			recon_atomic_add_complex(&d_data[idx111], dd111 * val.x, dd111 * val.y);
+
+			if (dd100 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx100], dd100 * weight_val);
+			if (dd101 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx101], dd101 * weight_val);
+			if (dd110 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx110], dd110 * weight_val);
+			if (dd111 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx111], dd111 * weight_val);
+		}
+	}
+	else
+	{
+		const size_t zr_loc = static_cast<size_t>(z0 - z_slab_start);
+		const size_t idx = (zr_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s + static_cast<size_t>(x0);
+		recon_atomic_add_complex(&d_data[idx], val.x, val.y);
+		recon_atomic_add_double(&d_weight[idx], weight_val);
+	}
+}
+
 } // anonymous namespace
 
 struct CudaBackproject2DContext
@@ -3042,6 +3705,12 @@ struct CudaBackproject2DContext
 	int batch_cap;
 	int num_optics;
 	size_t vol_elems;
+	size_t slice_elems;
+	int slab_z;
+	int num_slabs;
+	int cur_slab_start;
+	int cur_slab_end;
+	bool need_zero_slab;
 
 	GpuReconSemGuard sem_guard;
 	bool has_prev_dev;
@@ -3077,7 +3746,8 @@ struct CudaBackproject2DContext
 	double *d_og_mag;
 
 	CudaBackproject2DContext()
-		: sh(0), batch_cap(0), num_optics(0), vol_elems(0),
+		: sh(0), batch_cap(0), num_optics(0), vol_elems(0), slice_elems(0),
+		  slab_z(0), num_slabs(1), cur_slab_start(0), cur_slab_end(0), need_zero_slab(false),
 		  has_prev_dev(false), prev_dev(0),
 		  stream(NULL), has_stream(false),
 		  plan_2d(0), has_plan(false), d_work(NULL),
@@ -3164,7 +3834,8 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 	ctx->cfg = cfg;
 	ctx->sh = cfg.box_size / 2 + 1;
 	ctx->num_optics = std::max(0, num_optics);
-	ctx->vol_elems = static_cast<size_t>(cfg.vol_zdim) * static_cast<size_t>(cfg.vol_ydim) * static_cast<size_t>(cfg.vol_xdim);
+	ctx->slice_elems = static_cast<size_t>(cfg.vol_ydim) * static_cast<size_t>(cfg.vol_xdim);
+	ctx->vol_elems = static_cast<size_t>(cfg.vol_zdim) * ctx->slice_elems;
 
 	// Dynamic batch size (~32 MiB real buffer per batch): B=64 for <=256, 32 for 352, 16 for 512, 4 for 1024
 	const size_t box_pix = static_cast<size_t>(cfg.box_size) * static_cast<size_t>(cfg.box_size);
@@ -3256,15 +3927,82 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 		lut_bytes += static_cast<size_t>(ctx->num_optics) * (sizeof(int) + 4 * sizeof(double) + 3 * sizeof(void *));
 	}
 
-	const size_t total_req = data_bytes + weight_bytes + batch_real_bytes + batch_fft_bytes + batch_param_bytes + ws_2d + lut_bytes;
+	const size_t fixed_overhead = batch_real_bytes + batch_fft_bytes + batch_param_bytes + ws_2d + lut_bytes;
+	const size_t total_req = data_bytes + weight_bytes + fixed_overhead;
 	const size_t base_margin = 512ULL << 20;
 
 	size_t mem_free = 0, mem_tot = 0;
-	const bool vram_ok = (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
-	                  && (mem_free > base_margin)
-	                  && ((mem_free - base_margin) > cfg.min_free_bytes)
-	                  && ((mem_free - base_margin - cfg.min_free_bytes) > total_req);
-	if (!vram_ok)
+	if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess)
+	{
+		fail_reason = "cudaMemGetInfo failed";
+		cudaBackproject2DDestroy(ctx);
+		return NULL;
+	}
+
+	auto computeAvailVram = [&](size_t mf) -> size_t {
+		if (mf <= base_margin) return 0;
+		const size_t after_base = mf - base_margin;
+		if (after_base <= cfg.min_free_bytes) return 0;
+		return after_base - cfg.min_free_bytes;
+	};
+
+	size_t avail_vram = computeAvailVram(mem_free);
+	if (avail_vram <= total_req)
+	{
+		// Reclaim any cached symmetry slabs / pinned bounce buffers on VRAM pressure before slabbing or failing
+		releaseAuxGpuCachesForDevice(cfg.gpu_dev_id);
+		if (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
+			avail_vram = computeAvailVram(mem_free);
+	}
+
+	const int bp_slab_mode = cudaReconBpSlabMode();
+	const size_t slice_bytes = ctx->slice_elems * (sizeof(cufftDoubleComplex) + sizeof(double));
+	int slab_z = cfg.vol_zdim;
+	int num_slabs = 1;
+
+	if (cfg.force_num_slabs >= 2)
+	{
+		const int req_n = std::min(cfg.force_num_slabs, cfg.vol_zdim);
+		slab_z = std::max(1, (cfg.vol_zdim + req_n - 1) / req_n);
+		num_slabs = (cfg.vol_zdim + slab_z - 1) / slab_z;
+		const size_t slab_req = static_cast<size_t>(slab_z) * slice_bytes + fixed_overhead;
+		if (avail_vram <= slab_req)
+		{
+			fail_reason = "insufficient GPU VRAM for forced " + std::to_string(num_slabs) + "-slab backprojection";
+			cudaBackproject2DDestroy(ctx);
+			return NULL;
+		}
+	}
+	else if (avail_vram > total_req)
+	{
+		// Fits in 1 pass: keep fast single-pass path completely unchanged
+		slab_z = cfg.vol_zdim;
+		num_slabs = 1;
+	}
+	else if (bp_slab_mode >= 1 && avail_vram > fixed_overhead && slice_bytes > 0)
+	{
+		const size_t max_slab_z_sz = (avail_vram - fixed_overhead) / slice_bytes;
+		const int max_slab_z = static_cast<int>(std::min<size_t>(max_slab_z_sz, static_cast<size_t>(cfg.vol_zdim)));
+		if (max_slab_z < 32)
+		{
+			fail_reason = "insufficient GPU VRAM for Z-slab backprojection (slab_z=" + std::to_string(max_slab_z)
+			            + " < 32, " + std::to_string(mem_free >> 20) + " MiB free)";
+			cudaBackproject2DDestroy(ctx);
+			return NULL;
+		}
+		num_slabs = (cfg.vol_zdim + max_slab_z - 1) / max_slab_z;
+		if (num_slabs > 8)
+		{
+			fail_reason = "insufficient GPU VRAM for Z-slab backprojection (num_slabs=" + std::to_string(num_slabs)
+			            + " > 8, " + std::to_string(mem_free >> 20) + " MiB free)";
+			cudaBackproject2DDestroy(ctx);
+			return NULL;
+		}
+		// Balance slab heights evenly across num_slabs (guaranteed <= max_slab_z)
+		slab_z = (cfg.vol_zdim + num_slabs - 1) / num_slabs;
+		num_slabs = (cfg.vol_zdim + slab_z - 1) / slab_z;
+	}
+	else
 	{
 		fail_reason = "insufficient GPU VRAM (~" + std::to_string((total_req >> 20) + (base_margin >> 20) + (cfg.min_free_bytes >> 20))
 		            + " MiB required, " + std::to_string(mem_free >> 20) + " MiB free)";
@@ -3272,9 +4010,19 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 		return NULL;
 	}
 
+	ctx->slab_z = slab_z;
+	ctx->num_slabs = num_slabs;
+	ctx->cur_slab_start = 0;
+	ctx->cur_slab_end = std::min(slab_z, cfg.vol_zdim);
+	ctx->need_zero_slab = false;
+
+	const size_t alloc_elems = static_cast<size_t>(slab_z) * ctx->slice_elems;
+	const size_t alloc_data_bytes = alloc_elems * sizeof(cufftDoubleComplex);
+	const size_t alloc_weight_bytes = alloc_elems * sizeof(double);
+
 	// Allocate device buffers
-	if (cudaMalloc(&ctx->d_data, data_bytes) != cudaSuccess ||
-		cudaMalloc(&ctx->d_weight, weight_bytes) != cudaSuccess ||
+	if (cudaMalloc(&ctx->d_data, alloc_data_bytes) != cudaSuccess ||
+		cudaMalloc(&ctx->d_weight, alloc_weight_bytes) != cudaSuccess ||
 		cudaMalloc(&ctx->d_real, batch_real_bytes) != cudaSuccess ||
 		cudaMalloc(&ctx->d_fft, batch_fft_bytes) != cudaSuccess ||
 		cudaMalloc(&ctx->d_params, batch_param_bytes) != cudaSuccess)
@@ -3294,8 +4042,8 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 		}
 	}
 
-	if (cudaMemsetAsync(ctx->d_data, 0, data_bytes, ctx->stream) != cudaSuccess ||
-		cudaMemsetAsync(ctx->d_weight, 0, weight_bytes, ctx->stream) != cudaSuccess ||
+	if (cudaMemsetAsync(ctx->d_data, 0, alloc_data_bytes, ctx->stream) != cudaSuccess ||
+		cudaMemsetAsync(ctx->d_weight, 0, alloc_weight_bytes, ctx->stream) != cudaSuccess ||
 		cudaMemsetAsync(ctx->d_real, 0, batch_real_bytes, ctx->stream) != cudaSuccess)
 	{
 		fail_reason = "cudaMemsetAsync failed";
@@ -3445,6 +4193,53 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 	return ctx;
 }
 
+int cudaBackproject2DGetNumSlabs(const CudaBackproject2DContext *ctx)
+{
+	return ctx ? ctx->num_slabs : 0;
+}
+
+void cudaBackproject2DGetSlabRange(
+	const CudaBackproject2DContext *ctx,
+	int slab_idx,
+	int &z_start,
+	int &z_end)
+{
+	if (!ctx || slab_idx < 0 || slab_idx >= ctx->num_slabs)
+	{
+		z_start = 0;
+		z_end = 0;
+		return;
+	}
+	z_start = slab_idx * ctx->slab_z;
+	z_end = std::min(z_start + ctx->slab_z, ctx->cfg.vol_zdim);
+}
+
+bool cudaBackproject2DBeginSlab(
+	CudaBackproject2DContext *ctx,
+	int slab_idx)
+{
+	if (!ctx || slab_idx < 0 || slab_idx >= ctx->num_slabs)
+		return false;
+
+	int z_start = 0, z_end = 0;
+	cudaBackproject2DGetSlabRange(ctx, slab_idx, z_start, z_end);
+	ctx->cur_slab_start = z_start;
+	ctx->cur_slab_end = z_end;
+
+	if (ctx->need_zero_slab)
+	{
+		const size_t cur_elems = static_cast<size_t>(z_end - z_start) * ctx->slice_elems;
+		if (cudaMemsetAsync(ctx->d_data, 0, cur_elems * sizeof(cufftDoubleComplex), ctx->stream) != cudaSuccess ||
+		    cudaMemsetAsync(ctx->d_weight, 0, cur_elems * sizeof(double), ctx->stream) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+		ctx->need_zero_slab = false;
+	}
+	return true;
+}
+
 double *cudaBackproject2DAcquireSlot(
 	CudaBackproject2DContext *ctx,
 	int slot,
@@ -3492,38 +4287,128 @@ bool cudaBackproject2DSubmitSlot(
 	const int threads = 256;
 	dim3 grid(static_cast<unsigned int>((n2d + threads - 1) / threads), static_cast<unsigned int>(n_particles));
 
-	k_prepAndBackproject2Dto3D_FP64<<<grid, threads, 0, ctx->stream>>>(
-		ctx->d_fft,
-		ctx->d_params,
-		ctx->d_data,
-		ctx->d_weight,
-		ctx->d_gamma_ptrs,
-		ctx->d_phase_ptrs,
-		ctx->d_mtf_ptrs,
-		ctx->d_avg_mtf,
-		ctx->d_og_has_mag,
-		ctx->d_og_mag,
-		ctx->num_optics,
-		n_particles,
-		ctx->cfg.box_size,
-		ctx->sh,
-		ctx->cfg.vol_xdim,
-		ctx->cfg.vol_ydim,
-		ctx->cfg.vol_zdim,
-		ctx->cfg.vol_start_y,
-		ctx->cfg.vol_start_z,
-		ctx->cfg.max_r2,
-		ctx->cfg.min_r2_nn,
-		ctx->cfg.is_trilinear,
-		ctx->cfg.do_ctf,
-		ctx->cfg.do_ignore_optics,
-		ctx->cfg.ctf_phase_flipped,
-		ctx->cfg.only_flip_phases,
-		ctx->cfg.intact_ctf_first_peak,
-		ctx->cfg.do_fom_weighting);
+	if (ctx->num_slabs == 1)
+	{
+		k_prepAndBackproject2Dto3D_FP64<<<grid, threads, 0, ctx->stream>>>(
+			ctx->d_fft,
+			ctx->d_params,
+			ctx->d_data,
+			ctx->d_weight,
+			ctx->d_gamma_ptrs,
+			ctx->d_phase_ptrs,
+			ctx->d_mtf_ptrs,
+			ctx->d_avg_mtf,
+			ctx->d_og_has_mag,
+			ctx->d_og_mag,
+			ctx->num_optics,
+			n_particles,
+			ctx->cfg.box_size,
+			ctx->sh,
+			ctx->cfg.vol_xdim,
+			ctx->cfg.vol_ydim,
+			ctx->cfg.vol_zdim,
+			ctx->cfg.vol_start_y,
+			ctx->cfg.vol_start_z,
+			ctx->cfg.max_r2,
+			ctx->cfg.min_r2_nn,
+			ctx->cfg.is_trilinear,
+			ctx->cfg.do_ctf,
+			ctx->cfg.do_ignore_optics,
+			ctx->cfg.ctf_phase_flipped,
+			ctx->cfg.only_flip_phases,
+			ctx->cfg.intact_ctf_first_peak,
+			ctx->cfg.do_fom_weighting);
+	}
+	else
+	{
+		k_prepAndBackproject2Dto3D_FP64_Slab<<<grid, threads, 0, ctx->stream>>>(
+			ctx->d_fft,
+			ctx->d_params,
+			ctx->d_data,
+			ctx->d_weight,
+			ctx->d_gamma_ptrs,
+			ctx->d_phase_ptrs,
+			ctx->d_mtf_ptrs,
+			ctx->d_avg_mtf,
+			ctx->d_og_has_mag,
+			ctx->d_og_mag,
+			ctx->num_optics,
+			n_particles,
+			ctx->cfg.box_size,
+			ctx->sh,
+			ctx->cfg.vol_xdim,
+			ctx->cfg.vol_ydim,
+			ctx->cfg.vol_zdim,
+			ctx->cfg.vol_start_y,
+			ctx->cfg.vol_start_z,
+			ctx->cfg.max_r2,
+			ctx->cfg.min_r2_nn,
+			ctx->cfg.is_trilinear,
+			ctx->cfg.do_ctf,
+			ctx->cfg.do_ignore_optics,
+			ctx->cfg.ctf_phase_flipped,
+			ctx->cfg.only_flip_phases,
+			ctx->cfg.intact_ctf_first_peak,
+			ctx->cfg.do_fom_weighting,
+			ctx->cur_slab_start,
+			ctx->cur_slab_end);
+	}
 
 	if (cudaGetLastError() != cudaSuccess)
 		return false;
+	return true;
+}
+
+bool cudaBackproject2DFinishSlabAndCopy(
+	CudaBackproject2DContext *ctx,
+	int slab_idx,
+	Complex *h_data,
+	RFLOAT *h_weight,
+	size_t vol_elems)
+{
+	if (!ctx || !h_data || !h_weight || vol_elems != ctx->vol_elems ||
+	    slab_idx < 0 || slab_idx >= ctx->num_slabs)
+		return false;
+
+	int z_start = 0, z_end = 0;
+	cudaBackproject2DGetSlabRange(ctx, slab_idx, z_start, z_end);
+	const size_t elem_off = static_cast<size_t>(z_start) * ctx->slice_elems;
+	const size_t cur_elems = static_cast<size_t>(z_end - z_start) * ctx->slice_elems;
+	const size_t data_bytes = cur_elems * sizeof(cufftDoubleComplex);
+	const size_t weight_bytes = cur_elems * sizeof(double);
+
+	if (sizeof(Complex) == sizeof(cufftDoubleComplex) && sizeof(RFLOAT) == sizeof(double))
+	{
+		if (!copyHostDevicePinnedAsync(ctx->cfg.gpu_dev_id, reinterpret_cast<void *>(h_data + elem_off),
+		                               ctx->d_data, data_bytes, cudaMemcpyDeviceToHost, ctx->stream) ||
+		    !copyHostDevicePinnedAsync(ctx->cfg.gpu_dev_id, reinterpret_cast<void *>(h_weight + elem_off),
+		                               ctx->d_weight, weight_bytes, cudaMemcpyDeviceToHost, ctx->stream))
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+	else
+	{
+		std::vector<cufftDoubleComplex> tmp_d(cur_elems);
+		std::vector<double> tmp_w(cur_elems);
+		if (!copyHostDevicePinnedAsync(ctx->cfg.gpu_dev_id, tmp_d.data(),
+		                               ctx->d_data, data_bytes, cudaMemcpyDeviceToHost, ctx->stream) ||
+		    !copyHostDevicePinnedAsync(ctx->cfg.gpu_dev_id, tmp_w.data(),
+		                               ctx->d_weight, weight_bytes, cudaMemcpyDeviceToHost, ctx->stream))
+		{
+			cudaGetLastError();
+			return false;
+		}
+		for (size_t k = 0; k < cur_elems; k++)
+		{
+			h_data[elem_off + k].real = static_cast<RFLOAT>(tmp_d[k].x);
+			h_data[elem_off + k].imag = static_cast<RFLOAT>(tmp_d[k].y);
+			h_weight[elem_off + k] = static_cast<RFLOAT>(tmp_w[k]);
+		}
+	}
+
+	ctx->need_zero_slab = true;
 	return true;
 }
 
@@ -3533,45 +4418,9 @@ bool cudaBackproject2DFinishAndCopy(
 	RFLOAT *h_weight,
 	size_t vol_elems)
 {
-	if (!ctx || !h_data || !h_weight || vol_elems != ctx->vol_elems)
+	if (!ctx || ctx->num_slabs != 1)
 		return false;
-
-	if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-	{
-		cudaGetLastError();
-		return false;
-	}
-
-	const size_t data_bytes = vol_elems * sizeof(cufftDoubleComplex);
-	const size_t weight_bytes = vol_elems * sizeof(double);
-
-	if (sizeof(Complex) == sizeof(cufftDoubleComplex) && sizeof(RFLOAT) == sizeof(double))
-	{
-		if (cudaMemcpy(h_data, ctx->d_data, data_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaMemcpy(h_weight, ctx->d_weight, weight_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-		{
-			cudaGetLastError();
-			return false;
-		}
-	}
-	else
-	{
-		std::vector<cufftDoubleComplex> tmp_d(vol_elems);
-		std::vector<double> tmp_w(vol_elems);
-		if (cudaMemcpy(tmp_d.data(), ctx->d_data, data_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaMemcpy(tmp_w.data(), ctx->d_weight, weight_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-		{
-			cudaGetLastError();
-			return false;
-		}
-		for (size_t k = 0; k < vol_elems; k++)
-		{
-			h_data[k].real = static_cast<RFLOAT>(tmp_d[k].x);
-			h_data[k].imag = static_cast<RFLOAT>(tmp_d[k].y);
-			h_weight[k] = static_cast<RFLOAT>(tmp_w[k]);
-		}
-	}
-	return true;
+	return cudaBackproject2DFinishSlabAndCopy(ctx, 0, h_data, h_weight, vol_elems);
 }
 
 // -------------------- Exact FP64 GPU Gradient Reconstruction (3D) --------------------
@@ -4484,26 +5333,31 @@ __device__ __forceinline__ int symm_floor_relion(double x)
 	return (x == (int)x) ? (int)x : ((x > 0) ? (int)x : (int)(x - 1));
 }
 
-__global__ void k_applyPointGroupSymmetry3D(
+__global__ void k_applyPointGroupSymmetry3DSlab(
 	const double2 *__restrict__ data,
 	const double *__restrict__ weight,
-	double2 *__restrict__ sdata,
-	double *__restrict__ sweight,
+	double2 *__restrict__ sdata_slab,
+	double *__restrict__ sweight_slab,
 	int bz, int by, int bx,
 	long long bz0, long long by0,
+	int z_slab_start, int z_slab_count,
 	int rmax2,
 	const double *__restrict__ R,
 	int nops,
 	int *__restrict__ err)
 {
-	const size_t n = static_cast<size_t>(bz) * static_cast<size_t>(by) * static_cast<size_t>(bx);
+	const size_t xy = static_cast<size_t>(by) * static_cast<size_t>(bx);
+	const size_t slab_n = static_cast<size_t>(z_slab_count) * xy;
+	const size_t z_off = static_cast<size_t>(z_slab_start) * xy;
 	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+	for (size_t local_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	     local_idx < slab_n; local_idx += stride)
 	{
-		const int jx = static_cast<int>(idx % static_cast<size_t>(bx));
-		const size_t t = idx / static_cast<size_t>(bx);
+		const size_t idx = z_off + local_idx;
+		const int jx = static_cast<int>(local_idx % static_cast<size_t>(bx));
+		const size_t t = local_idx / static_cast<size_t>(bx);
 		const int iy = static_cast<int>(t % static_cast<size_t>(by));
-		const int kz = static_cast<int>(t / static_cast<size_t>(by));
+		const int kz = z_slab_start + static_cast<int>(t / static_cast<size_t>(by));
 		const double x = static_cast<double>(jx);
 		const double y = static_cast<double>(iy + by0);
 		const double z = static_cast<double>(kz + bz0);
@@ -4567,8 +5421,8 @@ __global__ void k_applyPointGroupSymmetry3D(
 				sw = __dadd_rn(sw, symm_lerp_rn(fz, wxy0, wxy1));
 			}
 		}
-		sdata[idx] = sd;
-		sweight[idx] = sw;
+		sdata_slab[local_idx] = sd;
+		sweight_slab[local_idx] = sw;
 	}
 }
 
@@ -4578,6 +5432,189 @@ static std::mutex &symmDeviceMutex(int dev_id)
 	static std::unordered_map<int, std::mutex> dev_mus;
 	std::lock_guard<std::mutex> g(map_mu);
 	return dev_mus[dev_id];
+}
+
+// Persistent per-device symmetry cache (SPA-U4): avoids per-call cudaStreamCreate / cudaMalloc churn
+// and double-buffers Z-slab outputs to cut symmetry VRAM from 2*(data+weight) to 1*(data+weight) + <=192 MiB.
+struct SymmGpuCache
+{
+	int dev_id = -1;
+	cudaStream_t compute_stream = NULL;
+	cudaStream_t d2h_stream = NULL;
+	cudaEvent_t ev_kern_done[2] = {NULL, NULL};
+	cudaEvent_t ev_d2h_done[2] = {NULL, NULL};
+	int *d_err = NULL;
+	int *h_pin_err[2] = {NULL, NULL};
+	double *d_R = NULL;
+	size_t d_R_cap = 0;
+	double2 *d_sdata_slab[2] = {NULL, NULL};
+	double *d_sw_slab[2] = {NULL, NULL};
+	double2 *h_pin_sdata[2] = {NULL, NULL};
+	double *h_pin_sw[2] = {NULL, NULL};
+	size_t slab_cap_elems[2] = {0, 0};
+
+	void release()
+	{
+		if (compute_stream || d2h_stream || d_err || d_R ||
+		    d_sdata_slab[0] || d_sdata_slab[1] || d_sw_slab[0] || d_sw_slab[1] ||
+		    h_pin_sdata[0] || h_pin_sdata[1] || h_pin_sw[0] || h_pin_sw[1] ||
+		    h_pin_err[0] || h_pin_err[1] || ev_kern_done[0] || ev_kern_done[1] ||
+		    ev_d2h_done[0] || ev_d2h_done[1])
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev_id >= 0 && dev_id != prev_dev)
+					cudaSetDevice(dev_id);
+				if (compute_stream) cudaStreamSynchronize(compute_stream);
+				if (d2h_stream)     cudaStreamSynchronize(d2h_stream);
+				for (int s = 0; s < 2; s++)
+				{
+					if (ev_kern_done[s]) { cudaEventDestroy(ev_kern_done[s]); ev_kern_done[s] = NULL; }
+					if (ev_d2h_done[s])  { cudaEventDestroy(ev_d2h_done[s]);  ev_d2h_done[s] = NULL; }
+					if (d_sdata_slab[s]) { cudaFree(d_sdata_slab[s]);         d_sdata_slab[s] = NULL; }
+					if (d_sw_slab[s])    { cudaFree(d_sw_slab[s]);            d_sw_slab[s] = NULL; }
+					if (h_pin_sdata[s])  { cudaFreeHost(h_pin_sdata[s]);      h_pin_sdata[s] = NULL; }
+					if (h_pin_sw[s])     { cudaFreeHost(h_pin_sw[s]);         h_pin_sw[s] = NULL; }
+					if (h_pin_err[s])    { cudaFreeHost(h_pin_err[s]);        h_pin_err[s] = NULL; }
+					slab_cap_elems[s] = 0;
+				}
+				if (d_R)   { cudaFree(d_R);   d_R = NULL; }
+				if (d_err) { cudaFree(d_err); d_err = NULL; }
+				if (compute_stream) { cudaStreamDestroy(compute_stream); compute_stream = NULL; }
+				if (d2h_stream)     { cudaStreamDestroy(d2h_stream);     d2h_stream = NULL; }
+				cudaGetLastError();
+				if (dev_id >= 0 && prev_dev >= 0 && dev_id != prev_dev)
+					cudaSetDevice(prev_dev);
+			}
+			else
+			{
+				for (int s = 0; s < 2; s++)
+				{
+					ev_kern_done[s] = NULL; ev_d2h_done[s] = NULL;
+					d_sdata_slab[s] = NULL; d_sw_slab[s] = NULL;
+					h_pin_sdata[s] = NULL;  h_pin_sw[s] = NULL;
+					h_pin_err[s] = NULL;    slab_cap_elems[s] = 0;
+				}
+				d_R = NULL; d_err = NULL;
+				compute_stream = NULL; d2h_stream = NULL;
+			}
+		}
+		d_R_cap = 0;
+	}
+
+	~SymmGpuCache() { release(); }
+
+	size_t extraVramNeeded(size_t req_slab_elems, int req_slots, size_t req_R_bytes) const
+	{
+		size_t extra = 0;
+		if (!d_err) extra += 256;
+		if (d_R_cap < req_R_bytes) extra += req_R_bytes;
+		for (int s = 0; s < req_slots; s++)
+		{
+			if (slab_cap_elems[s] < req_slab_elems)
+				extra += req_slab_elems * (sizeof(double2) + sizeof(double));
+		}
+		return extra;
+	}
+
+	bool ensureAllocated(int target_dev, size_t req_slab_elems, int req_slots, size_t req_R_bytes)
+	{
+		if (dev_id != target_dev)
+		{
+			release();
+			dev_id = target_dev;
+		}
+		if (!compute_stream && cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking) != cudaSuccess)
+			return false;
+		if (!d2h_stream && cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking) != cudaSuccess)
+			return false;
+		for (int s = 0; s < 2; s++)
+		{
+			if (!ev_kern_done[s] && cudaEventCreateWithFlags(&ev_kern_done[s], cudaEventDisableTiming) != cudaSuccess)
+				return false;
+			if (!ev_d2h_done[s] && cudaEventCreateWithFlags(&ev_d2h_done[s], cudaEventDisableTiming) != cudaSuccess)
+				return false;
+			if (!h_pin_err[s] && cudaHostAlloc(&h_pin_err[s], sizeof(int), cudaHostAllocDefault) != cudaSuccess)
+				return false;
+		}
+		if (!d_err && cudaMalloc(&d_err, sizeof(int)) != cudaSuccess)
+			return false;
+		if (d_R_cap < req_R_bytes)
+		{
+			if (d_R) { cudaFree(d_R); d_R = NULL; d_R_cap = 0; }
+			if (cudaMalloc(&d_R, req_R_bytes) != cudaSuccess)
+				return false;
+			d_R_cap = req_R_bytes;
+		}
+		for (int s = 0; s < req_slots; s++)
+		{
+			if (slab_cap_elems[s] < req_slab_elems)
+			{
+				if (d_sdata_slab[s]) { cudaFree(d_sdata_slab[s]); d_sdata_slab[s] = NULL; }
+				if (d_sw_slab[s])    { cudaFree(d_sw_slab[s]);    d_sw_slab[s] = NULL; }
+				if (h_pin_sdata[s])  { cudaFreeHost(h_pin_sdata[s]); h_pin_sdata[s] = NULL; }
+				if (h_pin_sw[s])     { cudaFreeHost(h_pin_sw[s]);    h_pin_sw[s] = NULL; }
+				slab_cap_elems[s] = 0;
+
+				const size_t sd_b = req_slab_elems * sizeof(double2);
+				const size_t sw_b = req_slab_elems * sizeof(double);
+				if (cudaMalloc(&d_sdata_slab[s], sd_b) != cudaSuccess ||
+				    cudaMalloc(&d_sw_slab[s], sw_b) != cudaSuccess ||
+				    cudaHostAlloc(&h_pin_sdata[s], sd_b, cudaHostAllocDefault) != cudaSuccess ||
+				    cudaHostAlloc(&h_pin_sw[s], sw_b, cudaHostAllocDefault) != cudaSuccess)
+				{
+					if (d_sdata_slab[s]) { cudaFree(d_sdata_slab[s]); d_sdata_slab[s] = NULL; }
+					if (d_sw_slab[s])    { cudaFree(d_sw_slab[s]);    d_sw_slab[s] = NULL; }
+					if (h_pin_sdata[s])  { cudaFreeHost(h_pin_sdata[s]); h_pin_sdata[s] = NULL; }
+					if (h_pin_sw[s])     { cudaFreeHost(h_pin_sw[s]);    h_pin_sw[s] = NULL; }
+					cudaGetLastError();
+					return false;
+				}
+				slab_cap_elems[s] = req_slab_elems;
+			}
+		}
+		return true;
+	}
+};
+
+struct SymmGpuCachePool
+{
+	std::mutex map_mtx;
+	std::unordered_map<int, std::unique_ptr<SymmGpuCache>> by_dev;
+
+	SymmGpuCache *get(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(map_mtx);
+		auto &ptr = by_dev[dev_id];
+		if (!ptr)
+			ptr.reset(new SymmGpuCache());
+		return ptr.get();
+	}
+
+	SymmGpuCache *find(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(map_mtx);
+		auto it = by_dev.find(dev_id);
+		return (it != by_dev.end()) ? it->second.get() : NULL;
+	}
+};
+
+static SymmGpuCachePool &getSymmGpuCachePool()
+{
+	static SymmGpuCachePool pool;
+	return pool;
+}
+
+static void tryReleaseSymmCacheForDevice(int dev_id)
+{
+	std::unique_lock<std::mutex> ulk(symmDeviceMutex(dev_id), std::try_to_lock);
+	if (!ulk.owns_lock())
+		return;
+	SymmGpuCache *c = getSymmGpuCachePool().find(dev_id);
+	if (c)
+		c->release();
 }
 
 } // anonymous namespace
@@ -4594,7 +5631,8 @@ bool cudaApplyPointGroupSymmetry3D(
 	const double *h_R_mats,
 	int nops,
 	int gpu_dev_id,
-	size_t min_free_bytes)
+	size_t min_free_bytes,
+	int nr_threads)
 {
 	if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
 		return false;
@@ -4604,11 +5642,12 @@ bool cudaApplyPointGroupSymmetry3D(
 	    xdim <= 0 || ydim <= 0 || zdim <= 0 || nops <= 0 || gpu_dev_id < 0)
 		return false;
 
-	const size_t nb = static_cast<size_t>(xdim) * static_cast<size_t>(ydim) * static_cast<size_t>(zdim);
+	const size_t slice_elems = static_cast<size_t>(ydim) * static_cast<size_t>(xdim);
+	const size_t nb = static_cast<size_t>(zdim) * slice_elems;
 	const size_t data_bytes = nb * sizeof(double2);
 	const size_t weight_bytes = nb * sizeof(double);
 	const size_t R_bytes = static_cast<size_t>(nops) * 9 * sizeof(double);
-	const size_t need = 2 * (data_bytes + weight_bytes) + R_bytes + (64ULL << 20);
+	const size_t slice_bytes = slice_elems * (sizeof(double2) + sizeof(double));
 	const size_t reserve = std::max<size_t>(min_free_bytes, 256ULL << 20);
 
 	std::lock_guard<std::mutex> thread_lock(symmDeviceMutex(gpu_dev_id));
@@ -4619,77 +5658,193 @@ bool cudaApplyPointGroupSymmetry3D(
 	if (!sem_guard.lock(gpu_dev_id, 0x5245434Eu))
 		return false;
 
+	SymmGpuCache *cache = getSymmGpuCachePool().get(gpu_dev_id);
+
+	// Choose Z-slab height targeting <= 96 MiB per slab slot (<= 192 MiB total VRAM for 2 slots),
+	// stepping down gracefully on tight VRAM or RLIMIT_MEMLOCK.
 	size_t mfree = 0, mtot = 0;
-	if (cudaMemGetInfo(&mfree, &mtot) != cudaSuccess || mfree < need + reserve)
+	if (cudaMemGetInfo(&mfree, &mtot) != cudaSuccess)
 	{
 		cudaGetLastError();
 		return false;
 	}
 
-	cudaStream_t st = 0;
-	double2 *d_data = NULL, *d_sdata = NULL;
-	double *d_w = NULL, *d_sw = NULL, *d_R = NULL;
-	int *d_err = NULL;
-	int h_err = 0;
+	const size_t slot_budgets[4] = { 96ULL << 20, 48ULL << 20, 24ULL << 20, 16ULL << 20 };
+	int slab_z = 0;
+	int num_slabs = 0;
+	int req_slots = 1;
+	size_t slab_elems = 0;
+	bool cache_ready = false;
+
+	for (int bi = 0; bi < 4; bi++)
+	{
+		const size_t max_slot_bytes = slot_budgets[bi];
+		const int cand_z = std::min(zdim, std::min(64, std::max(1, static_cast<int>(max_slot_bytes / std::max<size_t>(1, slice_bytes)))));
+		const int cand_n = (zdim + cand_z - 1) / cand_z;
+		const int cand_slots = (cand_n > 1) ? 2 : 1;
+		const size_t cand_elems = static_cast<size_t>(cand_z) * slice_elems;
+		const size_t extra = cache->extraVramNeeded(cand_elems, cand_slots, R_bytes);
+		const size_t need = data_bytes + weight_bytes + extra + (32ULL << 20);
+		if (mfree < need + reserve)
+			continue;
+		if (cache->ensureAllocated(gpu_dev_id, cand_elems, cand_slots, R_bytes))
+		{
+			slab_z = cand_z;
+			num_slabs = cand_n;
+			req_slots = cand_slots;
+			slab_elems = cand_elems;
+			cache_ready = true;
+			break;
+		}
+		cudaGetLastError();
+	}
+
+	if (!cache_ready)
+		return false;
+
+	double2 *d_data = NULL;
+	double *d_w = NULL;
+	size_t committed_elems = 0;
 	bool ok = false;
 
-	auto cleanup = [&]() {
-		if (d_data)  cudaFree(d_data);
-		if (d_sdata) cudaFree(d_sdata);
-		if (d_w)     cudaFree(d_w);
-		if (d_sw)    cudaFree(d_sw);
-		if (d_R)     cudaFree(d_R);
-		if (d_err)   cudaFree(d_err);
-		if (st)      cudaStreamDestroy(st);
-		if (!ok)     cudaGetLastError();
+	auto restoreCommittedIfNeeded = [&]() {
+		if (committed_elems > 0 && d_data && d_w)
+		{
+			cudaStreamSynchronize(cache->compute_stream);
+			cudaStreamSynchronize(cache->d2h_stream);
+			cudaGetLastError();
+			(void)cudaMemcpy(reinterpret_cast<void *>(h_data), d_data,
+			                 committed_elems * sizeof(double2), cudaMemcpyDeviceToHost);
+			(void)cudaMemcpy(reinterpret_cast<void *>(h_weight), d_w,
+			                 committed_elems * sizeof(double), cudaMemcpyDeviceToHost);
+		}
 	};
 
-	if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
-	    cudaMalloc(&d_data, data_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_sdata, data_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_w, weight_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_sw, weight_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_R, R_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_err, sizeof(int)) != cudaSuccess)
+	auto cleanup = [&]() {
+		if (!ok)
+		{
+			if (cache->compute_stream) cudaStreamSynchronize(cache->compute_stream);
+			if (cache->d2h_stream)     cudaStreamSynchronize(cache->d2h_stream);
+			restoreCommittedIfNeeded();
+		}
+		if (d_data) { cudaFree(d_data); d_data = NULL; }
+		if (d_w)    { cudaFree(d_w);    d_w = NULL; }
+		if (!ok)    cudaGetLastError();
+	};
+
+	if (cudaMalloc(&d_data, data_bytes) != cudaSuccess ||
+	    cudaMalloc(&d_w, weight_bytes) != cudaSuccess)
+	{
+		// Release cached symmetry slabs on unexpected fragmentation/VRAM pressure, then fall back cleanly
+		cache->release();
+		cleanup();
+		return false;
+	}
+
+	// Upload input volume via double-buffered pinned async staging (zero blocking pageable cudaMemcpy_ptds)
+	if (!copyHostDevicePinnedAsync(gpu_dev_id, d_data, reinterpret_cast<const void *>(h_data),
+	                               data_bytes, cudaMemcpyHostToDevice, cache->compute_stream, nr_threads) ||
+	    !copyHostDevicePinnedAsync(gpu_dev_id, d_w, reinterpret_cast<const void *>(h_weight),
+	                               weight_bytes, cudaMemcpyHostToDevice, cache->compute_stream, nr_threads))
 	{
 		cleanup();
 		return false;
 	}
 
-	if (cudaMemsetAsync(d_err, 0, sizeof(int), st) != cudaSuccess ||
-	    cudaMemcpyAsync(d_data, h_data, data_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-	    cudaMemcpyAsync(d_w, h_weight, weight_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-	    cudaMemcpyAsync(d_R, h_R_mats, R_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess)
+	if (cudaMemsetAsync(cache->d_err, 0, sizeof(int), cache->compute_stream) != cudaSuccess ||
+	    cudaMemcpyAsync(cache->d_R, h_R_mats, R_bytes, cudaMemcpyHostToDevice, cache->compute_stream) != cudaSuccess)
 	{
 		cleanup();
 		return false;
 	}
+
+	uint8_t *h_data_bytes = reinterpret_cast<uint8_t *>(h_data);
+	uint8_t *h_weight_bytes = reinterpret_cast<uint8_t *>(h_weight);
+
+	auto commitSlot = [&](int slot, size_t off_elems, size_t cnt_elems) -> bool {
+		if (cudaEventSynchronize(cache->ev_d2h_done[slot]) != cudaSuccess)
+			return false;
+		if (*(cache->h_pin_err[slot]) != 0)
+			return false;
+		parallelHostMemcpy(h_data_bytes + off_elems * sizeof(double2),
+		                   cache->h_pin_sdata[slot], cnt_elems * sizeof(double2), nr_threads);
+		parallelHostMemcpy(h_weight_bytes + off_elems * sizeof(double),
+		                   cache->h_pin_sw[slot], cnt_elems * sizeof(double), nr_threads);
+		committed_elems = off_elems + cnt_elems;
+		return true;
+	};
 
 	const int threads = 256;
-	const int blocks = static_cast<int>(std::min<size_t>((nb + threads - 1) / threads, 1024ULL));
-	k_applyPointGroupSymmetry3D<<<blocks, threads, 0, st>>>(
-		d_data, d_w, d_sdata, d_sw,
-		zdim, ydim, xdim,
-		static_cast<long long>(start_z), static_cast<long long>(start_y),
-		rmax2, d_R, nops, d_err);
+	size_t prev_off = 0;
+	size_t prev_cnt = 0;
 
-	if (cudaGetLastError() != cudaSuccess ||
-	    cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-	    cudaStreamSynchronize(st) != cudaSuccess ||
-	    h_err != 0)
+	for (int k = 0; k < num_slabs; k++)
 	{
-		cleanup();
-		return false;
+		const int slot = (req_slots == 2) ? (k & 1) : 0;
+		const int z_start = k * slab_z;
+		const int cur_z = std::min(slab_z, zdim - z_start);
+		const size_t cur_off = static_cast<size_t>(z_start) * slice_elems;
+		const size_t cur_cnt = static_cast<size_t>(cur_z) * slice_elems;
+		const int blocks = static_cast<int>(std::min<size_t>((cur_cnt + threads - 1) / threads, 2048ULL));
+
+		// Launch slab k kernel on compute_stream (overlaps with slab k-1 D2H on d2h_stream!)
+		k_applyPointGroupSymmetry3DSlab<<<blocks, threads, 0, cache->compute_stream>>>(
+			d_data, d_w, cache->d_sdata_slab[slot], cache->d_sw_slab[slot],
+			zdim, ydim, xdim,
+			static_cast<long long>(start_z), static_cast<long long>(start_y),
+			z_start, cur_z, rmax2, cache->d_R, nops, cache->d_err);
+
+		if (cudaGetLastError() != cudaSuccess ||
+		    cudaEventRecord(cache->ev_kern_done[slot], cache->compute_stream) != cudaSuccess ||
+		    cudaStreamWaitEvent(cache->d2h_stream, cache->ev_kern_done[slot], 0) != cudaSuccess ||
+		    cudaMemcpyAsync(cache->h_pin_sdata[slot], cache->d_sdata_slab[slot],
+		                    cur_cnt * sizeof(double2), cudaMemcpyDeviceToHost, cache->d2h_stream) != cudaSuccess ||
+		    cudaMemcpyAsync(cache->h_pin_sw[slot], cache->d_sw_slab[slot],
+		                    cur_cnt * sizeof(double), cudaMemcpyDeviceToHost, cache->d2h_stream) != cudaSuccess ||
+		    cudaMemcpyAsync(cache->h_pin_err[slot], cache->d_err,
+		                    sizeof(int), cudaMemcpyDeviceToHost, cache->d2h_stream) != cudaSuccess ||
+		    cudaEventRecord(cache->ev_d2h_done[slot], cache->d2h_stream) != cudaSuccess)
+		{
+			cleanup();
+			return false;
+		}
+
+		if (req_slots == 2)
+		{
+			// Commit slab k-1 (in slot^1) while GPU executes slab k kernel + D2H!
+			if (k >= 1)
+			{
+				if (!commitSlot(slot ^ 1, prev_off, prev_cnt))
+				{
+					cleanup();
+					return false;
+				}
+			}
+			prev_off = cur_off;
+			prev_cnt = cur_cnt;
+		}
+		else
+		{
+			// Single slab (or single-slot fallback): single sync + err check + commit
+			if (!commitSlot(0, cur_off, cur_cnt))
+			{
+				cleanup();
+				return false;
+			}
+		}
 	}
 
-	if (cudaMemcpyAsync(h_data, d_sdata, data_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-	    cudaMemcpyAsync(h_weight, d_sw, weight_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-	    cudaStreamSynchronize(st) != cudaSuccess)
+	if (req_slots == 2 && num_slabs > 0)
 	{
-		cleanup();
-		return false;
+		const int last_slot = (num_slabs - 1) & 1;
+		if (!commitSlot(last_slot, prev_off, prev_cnt))
+		{
+			cleanup();
+			return false;
+		}
 	}
 
+	(void)slab_elems;
 	ok = true;
 	cleanup();
 	return true;

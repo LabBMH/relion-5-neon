@@ -1767,15 +1767,29 @@ void Postprocessing::run_locres(int rank, int size)
 						RFLOAT *fil_row    = &DIRECT_A3D_ELEM(Ifil,    z, y, x0);
 						RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z, y, x0);
 						RFLOAT *sumw_row   = &DIRECT_A3D_ELEM(Isumw,   z, y, x0);
-						for (int dx = 0; dx < Lx; dx++)
+						if (fil_in)
 						{
-							const double w = tpl_row[dx];
-							if (w > 0.0)
+							for (int dx = 0; dx < Lx; dx++)
 							{
-								if (fil_in)
-									fil_row[dx] += static_cast<RFLOAT>(w * fil_in[dx]);
-								locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
-								sumw_row[dx]   += static_cast<RFLOAT>(w);
+								const double w = tpl_row[dx];
+								if (w > 0.0)
+								{
+									fil_row[dx]    += static_cast<RFLOAT>(w * fil_in[dx]);
+									locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
+									sumw_row[dx]   += static_cast<RFLOAT>(w);
+								}
+							}
+						}
+						else
+						{
+							for (int dx = 0; dx < Lx; dx++)
+							{
+								const double w = tpl_row[dx];
+								if (w > 0.0)
+								{
+									locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
+									sumw_row[dx]   += static_cast<RFLOAT>(w);
+								}
 							}
 						}
 					}
