@@ -39,6 +39,7 @@
 	#include "src/acc/cuda/cuda_ml_optimiser.h"
 	#include "src/acc/cuda/cuda_settings.h"
 	#include "src/acc/cuda/cuda_mask_create.h"
+	#include "src/acc/cuda/vdam_gpu_mstep.h"
 #elif _HIP_ENABLED
 	#include "src/acc/hip/hip_ml_optimiser.h"
 #elif _SYCL_ENABLED
@@ -56,10 +57,49 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <deque>
 #include <limits>
+#include <memory>
 #include <exception>
+#include <thread>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+// SPA-4: Multi-Body M-step & setup pipelining toggle:
+//   0 = synchronous stock execution (forced when RELION_STOCK_PARITY=1)
+//   1 = overlapped CPU/GPU/MPI Multi-Body pipelining + direct-to-GPU PPref upload (default)
+//   2 = live self-check vs synchronous execution (fails loudly on mismatch)
+static int multibodyMstepPipeMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_MULTIBODY_MSTEP_PIPE");
+		if (e == NULL || e[0] == '\0')
+			return 1;
+		const int v = std::atoi(e);
+		return v < 0 ? 0 : (v > 2 ? 2 : v);
+	}();
+	return mode;
+}
+
+#ifdef _CUDA_ENABLED
+static std::vector<bool> computeMultibodyHostReadMask(const MlModel &model)
+{
+	const int n_ppref = (int)model.PPref.size();
+	std::vector<bool> host_read(n_ppref, false);
+	for (int ib = 0; ib < model.nr_bodies; ib++)
+		for (int ob = 0; ob < model.nr_bodies; ob++)
+			if (ib != ob)
+			{
+				const int e = DIRECT_A2D_ELEM(model.pointer_body_overlap, ib, ob);
+				if (e >= 0 && e < n_ppref)
+					host_read[e] = true;
+			}
+	return host_read;
+}
 #endif
 
 // I102: multi-body host-memory helpers.
@@ -91,7 +131,7 @@ static void i102PprefHash(int rank, int iter, const MlModel &model)
 	for (size_t e = 0; e < model.PPref.size(); e++)
 	{
 		const unsigned char *p = (const unsigned char *)MULTIDIM_ARRAY(model.PPref[e].data);
-		const size_t nb = (size_t)MULTIDIM_SIZE(model.PPref[e].data) * sizeof(Complex);
+		const size_t nb = (p != NULL) ? ((size_t)MULTIDIM_SIZE(model.PPref[e].data) * sizeof(Complex)) : 0;
 		unsigned long long h = 1469598103934665603ULL;
 		for (size_t k = 0; k < nb; k++)
 		{
@@ -118,7 +158,9 @@ static void i102MemLog(int rank, int iter, const char *phase, const MlModel &mod
 	double masks = 0., iref = 0., ppref = 0., bpref = 0.;
 	masks = model.bodyMaskBytes();
 	for (size_t i = 0; i < model.Iref.size(); i++) iref += (double)MULTIDIM_SIZE(model.Iref[i]) * sizeof(RFLOAT);
-	for (size_t i = 0; i < model.PPref.size(); i++) ppref += (double)MULTIDIM_SIZE(model.PPref[i].data) * sizeof(Complex);
+	for (size_t i = 0; i < model.PPref.size(); i++)
+		if (model.PPref[i].data.data != NULL)
+			ppref += (double)MULTIDIM_SIZE(model.PPref[i].data) * sizeof(Complex);
 	for (size_t i = 0; i < wsum.BPref.size(); i++)
 		bpref += (double)MULTIDIM_SIZE(wsum.BPref[i].data) * sizeof(Complex) + (double)MULTIDIM_SIZE(wsum.BPref[i].weight) * sizeof(RFLOAT);
 	const double MiB = 1024. * 1024.;
@@ -1485,9 +1527,301 @@ void MlOptimiserMpi::expectation()
 #ifdef TIMING
 	timer.tic(TIMING_EXP_1a);
 #endif
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+	bool direct_mb_bundles_precreated = false;
+#endif
+#if defined(_CUDA_ENABLED) && defined(RELION_CUDA_FLOAT2_TEX)
+	struct DirectMbBundleCleanupGuard
+	{
+		std::vector<void*> &bundles;
+		bool armed = false;
+		explicit DirectMbBundleCleanupGuard(std::vector<void*> &b) : bundles(b) {}
+		void disarm() { armed = false; }
+		~DirectMbBundleCleanupGuard()
+		{
+			if (!armed) return;
+			for (size_t i = 0; i < bundles.size(); i++)
+			{
+				MlDeviceBundle *b = (MlDeviceBundle*)bundles[i];
+				if (b == NULL) continue;
+				if (b->device_id >= 0)
+					accGPUSetDevice(b->device_id);
+				delete b;
+			}
+			bundles.clear();
+		}
+	} direct_mb_bundle_guard(accDataBundles);
+#endif
 	if (!node->isLeader())
 	{
-		MlOptimiser::expectationSetup();
+		bool handled_mb_direct_setup = false;
+#if defined(_CUDA_ENABLED) && defined(RELION_CUDA_FLOAT2_TEX)
+		// SPA-4: Under RELION_MULTIBODY_HOST_MEM >= 1, stream GPU-only (!host_read[e]) body
+		// projectors directly from GPU cuFFT into MlDeviceBundle 3D cudaArray textures without
+		// allocating/retaining redundant host PPref[e].data copies (preserves RELION_MULTIBODY_HOST_MEM=2 checks).
+		if (multibodyMstepPipeMode() >= 1 &&
+		    i102PprefRelease() &&
+		    do_gpu &&
+		    mymodel.nr_bodies > 1 &&
+		    mymodel.ref_dim == 3 &&
+		    !gpuDevices.empty() &&
+		    accDataBundles.empty() &&
+		    std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL &&
+		    i102LogLevel() < 2 &&
+		    do_split_random_halves &&
+		    ((node->size - 1) / 2) == 1 &&
+		    mymodel.PPrefRank.size() <= 1)
+		{
+			const bool will_calc_acc =
+				!((iter == 1 && do_firstiter_cc) || do_always_cc) &&
+				!(do_skip_align && do_skip_rotate || do_only_sample_tilt) &&
+				(do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1);
+			const bool needs_host_for_acc = (node->rank == first_follower) && will_calc_acc;
+
+			if (!needs_host_for_acc)
+			{
+				const int n_ppref = (int)mymodel.PPref.size();
+				const int n_uploaded = std::min(mymodel.nr_bodies, n_ppref);
+				const std::vector<bool> host_read = computeMultibodyHostReadMask(mymodel);
+				bool any_gpu_only = false;
+				for (int e = 0; e < n_uploaded; e++)
+				{
+					if (!host_read[e])
+					{
+						any_gpu_only = true;
+						break;
+					}
+				}
+				if (any_gpu_only)
+				{
+					// Reset random perturbation identically to MlOptimiser::expectationSetup()
+					RandomStream rng(random_seed, RANDOM_SAMPLING, iter);
+					sampling.resetRandomlyPerturbedSampling(rng);
+
+					MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
+					const MultidimArray<RFLOAT> *my_focused_mask = do_focused_mask ? &focused_mask : NULL;
+					const Matrix1D<RFLOAT> *my_focused_com = (do_focused_mask && do_focused_center_pivot) ? &focused_com : NULL;
+					gpu_direct_ppref_uploaded.clear();
+					gpu_direct_ppref_all_bundles = false;
+
+					const size_t n_bundles = gpuDevices.size();
+					const size_t owner_bidx = (node->rank > 0) ? ((size_t)(node->rank - 1) % n_bundles) : 0;
+					mymodel.gpu_device_id = gpuDevices[owner_bidx];
+
+					std::vector<std::vector<void*>> dst_tex_per_bundle(n_bundles);
+					direct_mb_bundle_guard.armed = true;
+					for (size_t bi = 0; bi < n_bundles; bi++)
+					{
+						MlDeviceBundle *b = new MlDeviceBundle(this);
+						b->setDevice(gpuDevices[bi]);
+						accDataBundles.push_back((void*)b);
+						b->prepareProjectorTexturesForDirectUpload(mymodel.current_size, dst_tex_per_bundle[bi]);
+					}
+
+					std::vector<void*> dst_tex_owner((size_t)n_ppref, NULL);
+					for (int e = 0; e < n_uploaded; e++)
+					{
+						if (!host_read[e] &&
+						    e < (int)dst_tex_per_bundle[owner_bidx].size() &&
+						    dst_tex_per_bundle[owner_bidx][e] != NULL)
+						{
+							dst_tex_owner[e] = dst_tex_per_bundle[owner_bidx][e];
+						}
+					}
+
+					mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+					                                &dst_tex_owner, &gpu_direct_ppref_uploaded, NULL,
+					                                my_focused_mask, my_focused_com);
+
+					bool all_bcast_ok = true;
+					if (n_bundles > 1)
+					{
+						for (int e = 0; e < n_uploaded; e++)
+						{
+							if (e >= (int)gpu_direct_ppref_uploaded.size() || !gpu_direct_ppref_uploaded[e])
+								continue;
+							std::vector<int> dst_devs;
+							std::vector<void*> dst_arrs;
+							for (size_t bi = 0; bi < n_bundles; bi++)
+							{
+								if (bi == owner_bidx) continue;
+								if (e >= (int)dst_tex_per_bundle[bi].size() || dst_tex_per_bundle[bi][e] == NULL)
+								{
+									all_bcast_ok = false;
+									break;
+								}
+								dst_devs.push_back(gpuDevices[bi]);
+								dst_arrs.push_back(dst_tex_per_bundle[bi][e]);
+							}
+							if (!all_bcast_ok)
+								break;
+							if (!vdam_mstep::broadcast3DTextureArray(
+									gpuDevices[owner_bidx], dst_tex_per_bundle[owner_bidx][e],
+									dst_devs, dst_arrs,
+									(int)mymodel.PPref[e].data.xdim,
+									(int)mymodel.PPref[e].data.ydim,
+									(int)mymodel.PPref[e].data.zdim))
+							{
+								all_bcast_ok = false;
+								gpu_direct_ppref_uploaded[e] = false;
+								break;
+							}
+						}
+					}
+
+					if (!all_bcast_ok)
+					{
+						// Clean fallback to host PPref so setupFixedSizedObjects uploads normally
+						gpu_direct_ppref_uploaded.clear();
+						gpu_direct_ppref_all_bundles = false;
+						mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask,
+						                                NULL, NULL, NULL, my_focused_mask, my_focused_com);
+					}
+					else
+					{
+						gpu_direct_ppref_all_bundles = true;
+						// Live self-check under RELION_MULTIBODY_HOST_MEM=2 or RELION_MULTIBODY_MSTEP_PIPE=2
+						static int mb_direct_verify_count = 0;
+						if ((MlModel::multibodyHostMemMode() == 2 || multibodyMstepPipeMode() == 2) &&
+						    mb_direct_verify_count < 2)
+						{
+							const int min_ires_chk = (strict_lowres_exp > 0)
+								? ROUND(mymodel.pixel_size * mymodel.ori_size / strict_lowres_exp)
+								: -1;
+							for (int e = 0; e < n_uploaded; e++)
+							{
+								if (e >= (int)gpu_direct_ppref_uploaded.size() || !gpu_direct_ppref_uploaded[e])
+									continue;
+								const int xd = (int)mymodel.PPref[e].data.xdim;
+								const int yd = (int)mymodel.PPref[e].data.ydim;
+								const int zd = (int)mymodel.PPref[e].data.zdim;
+								std::vector<float> rb_owner;
+								if (!vdam_mstep::readback3DTextureArray(gpuDevices[owner_bidx],
+								                                        dst_tex_per_bundle[owner_bidx][e],
+								                                        xd, yd, zd, rb_owner))
+									REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: direct PPref texture readback failed");
+
+								for (size_t idx = 0; idx < rb_owner.size(); idx++)
+								{
+									if (!std::isfinite(rb_owner[idx]))
+										REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite texel in direct PPref entry " + integerToString(e));
+								}
+
+								if (n_bundles > 1)
+								{
+									for (size_t bi = 0; bi < n_bundles; bi++)
+									{
+										if (bi == owner_bidx) continue;
+										std::vector<float> rb_other;
+										if (!vdam_mstep::readback3DTextureArray(gpuDevices[bi],
+										                                        dst_tex_per_bundle[bi][e],
+										                                        xd, yd, zd, rb_other) ||
+										    rb_other.size() != rb_owner.size() ||
+										    std::memcmp(rb_other.data(), rb_owner.data(), rb_owner.size() * sizeof(float)) != 0)
+											REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: multi-GPU direct PPref P2P mismatch on entry " + integerToString(e));
+									}
+								}
+
+								const int ibody = mymodel.pointer_body_overlap_inv[e];
+								MultidimArray<RFLOAT> mask_scratch, ref_masked, ref_trans;
+								const MultidimArray<RFLOAT> &mask_i = mymodel.bodyMaskFull(e, mask_scratch);
+								ref_masked = mymodel.Iref[ibody] * mask_i;
+								ref_trans.reshape(ref_masked);
+								translate(ref_masked, ref_trans, -mymodel.com_bodies[ibody], DONT_WRAP);
+								Projector ref_proj(mymodel.ori_size, mymodel.PPref[e].interpolator,
+								                   mymodel.PPref[e].padding_factor, mymodel.PPref[e].r_min_nn,
+								                   mymodel.data_dim);
+								MultidimArray<RFLOAT> dummy_ps;
+								ref_proj.computeFourierTransformMap(ref_trans, dummy_ps, mymodel.current_size,
+								                                    nr_threads, true, true, min_ires_chk,
+								                                    my_fourier_mask, false);
+								const size_t n_el = (size_t)MULTIDIM_SIZE(ref_proj.data);
+								if (rb_owner.size() != 2 * n_el)
+									REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: direct PPref shape mismatch on entry " + integerToString(e));
+								const Complex *rc = MULTIDIM_ARRAY(ref_proj.data);
+								double num = 0.0, den = 0.0;
+								for (size_t idx = 0; idx < n_el; idx++)
+								{
+									const double rr = (double)(float)rc[idx].real;
+									const double ri = (double)(float)rc[idx].imag;
+									const double dr = (double)rb_owner[2 * idx + 0] - rr;
+									const double di = (double)rb_owner[2 * idx + 1] - ri;
+									num += dr * dr + di * di;
+									den += rr * rr + ri * ri;
+								}
+								const double rel_err = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+								if (!std::isfinite(rel_err) || rel_err > 1e-5)
+								{
+									REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: direct PPref rel_err="
+									             + std::to_string(rel_err) + " on entry " + integerToString(e));
+								}
+								std::cout << " [RELION_MULTIBODY_MSTEP_PIPE=2] DIRECT_PPREF PASS (rank=" << node->rank
+								          << ", iter=" << iter << ", entry=" << e << ", rel_err=" << rel_err << ")" << std::endl;
+							}
+							mb_direct_verify_count++;
+						}
+					}
+
+					// Remaining MlOptimiser::expectationSetup() steps (exact parity with src/ml_optimiser.cpp)
+					static const bool d2_bpref_skip_zero = []() {
+						const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
+						return !(e && *e && std::atoi(e) == 0);
+					}();
+					const bool skip_bpref_zero = d2_bpref_skip_zero && do_gpu &&
+						!do_skip_align && !do_gpu_skip_align && !do_sycl && !do_cpu && !gpuDevices.empty();
+					wsum_model.initZeros(skip_bpref_zero);
+					bpref_needs_overwrite = skip_bpref_zero;
+
+					if ((int)exp_thread_transformers.size() != nr_threads)
+					{
+						exp_thread_transformers.clear();
+						exp_thread_transformers.resize(nr_threads);
+					}
+
+					const int n_og = mydata.numberOfOpticsGroups();
+					cached_logsigma2_per_image.assign(n_og, 0.);
+					cached_remapped_sigma_noise.resize(n_og);
+					for (int og = 0; og < n_og; og++)
+					{
+						const int my_img_sz = mydata.getOpticsImageSize(og);
+						const RFLOAT my_pix_sz = mydata.getOpticsPixelSize(og);
+						const RFLOAT remap_fine = (mymodel.ori_size * mymodel.pixel_size) / (my_img_sz * my_pix_sz);
+						RFLOAT ls2 = 0.;
+						if (og < (int)Mresol_fine.size() && og < (int)mymodel.sigma2_noise.size())
+						{
+							const int sig_sz = XSIZE(mymodel.sigma2_noise[og]);
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Mresol_fine[og])
+							{
+								const int ires = DIRECT_MULTIDIM_ELEM(Mresol_fine[og], n);
+								const int ires_remapped = ROUND(remap_fine * ires);
+								if (ires > 0 && ires_remapped < sig_sz)
+									ls2 += log(2. * PI * DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], ires_remapped));
+							}
+						}
+						cached_logsigma2_per_image[og] = ls2;
+
+						if (og < (int)mymodel.sigma2_noise.size())
+						{
+							const int half_sz = my_img_sz / 2 + 1;
+							cached_remapped_sigma_noise[og].initZeros(half_sz);
+							const RFLOAT remap_img = (my_img_sz * my_pix_sz) / (mymodel.ori_size * mymodel.pixel_size);
+							FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(mymodel.sigma2_noise[og])
+							{
+								const int i_remap = ROUND(remap_img * i);
+								if (i_remap >= 0 && i_remap < half_sz)
+									DIRECT_A1D_ELEM(cached_remapped_sigma_noise[og], i_remap) = sqrt(sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[og], i));
+							}
+						}
+					}
+
+					direct_mb_bundles_precreated = true;
+					handled_mb_direct_setup = true;
+				}
+			}
+		}
+#endif
+		if (!handled_mb_direct_setup)
+			MlOptimiser::expectationSetup();
 
 		mydata.MDimg.clear();
 	}
@@ -1879,15 +2213,105 @@ void MlOptimiserMpi::expectation()
 
 	if (do_gpu && ! node->isLeader())
 	{
+#if defined(_CUDA_ENABLED) && defined(RELION_CUDA_FLOAT2_TEX)
+		direct_mb_bundle_guard.disarm();
+		const bool use_mgpu_p2p_host_release =
+			(!direct_mb_bundles_precreated &&
+			 multibodyMstepPipeMode() >= 1 &&
+			 i102PprefRelease() &&
+			 mymodel.nr_bodies > 1 &&
+			 mymodel.ref_dim == 3 &&
+			 gpuDevices.size() > 1 &&
+			 i102LogLevel() < 2);
+		if (use_mgpu_p2p_host_release)
+		{
+			// SPA-4: On multi-GPU followers where host PPref[e].data was needed earlier (e.g. rank 1
+			// accuracy estimation), upload GPU 0 first, then P2P-copy !host_read[e] directly to GPUs 1..N-1
+			// and immediately free host PPref[e].data before setting up GPUs 1..N-1.
+#ifdef TIMING
+			timer.tic(TIMING_EXP_4b);
+#endif
+			MlDeviceBundle *b0 = new MlDeviceBundle(this);
+			b0->setDevice(gpuDevices[0]);
+			b0->setupFixedSizedObjects();
+			accDataBundles.push_back((void*)b0);
+
+			const int n_ppref = (int)mymodel.PPref.size();
+			const int n_uploaded = std::min(mymodel.nr_bodies, n_ppref);
+			const std::vector<bool> host_read = computeMultibodyHostReadMask(mymodel);
+			std::vector<std::vector<void*>> dst_tex_others(gpuDevices.size());
+			for (size_t i = 1; i < gpuDevices.size(); i++)
+			{
+				MlDeviceBundle *bi = new MlDeviceBundle(this);
+				bi->setDevice(gpuDevices[i]);
+				accDataBundles.push_back((void*)bi);
+				bi->prepareProjectorTexturesForDirectUpload(mymodel.current_size, dst_tex_others[i]);
+			}
+			for (int e = 0; e < n_uploaded; e++)
+			{
+				if (host_read[e] || mymodel.PPref[e].data.data == NULL || e >= (int)b0->projectors.size())
+					continue;
+				void *src_arr = static_cast<void*>(b0->projectors[e].get3DTexArray());
+				if (src_arr == NULL)
+					continue;
+				std::vector<int> dst_devs;
+				std::vector<void*> dst_arrs;
+				bool can_p2p = true;
+				for (size_t i = 1; i < gpuDevices.size(); i++)
+				{
+					if (e >= (int)dst_tex_others[i].size() || dst_tex_others[i][e] == NULL)
+					{
+						can_p2p = false;
+						break;
+					}
+					dst_devs.push_back(gpuDevices[i]);
+					dst_arrs.push_back(dst_tex_others[i][e]);
+				}
+				const int xd = (int)mymodel.PPref[e].data.xdim;
+				const int yd = (int)mymodel.PPref[e].data.ydim;
+				const int zd = (int)mymodel.PPref[e].data.zdim;
+				if (b0->projectors[e].getMdlX() != xd || b0->projectors[e].getMdlY() != yd || b0->projectors[e].getMdlZ() != zd)
+					can_p2p = false;
+				for (size_t i = 1; can_p2p && i < gpuDevices.size(); i++)
+				{
+					MlDeviceBundle *bi = (MlDeviceBundle*)accDataBundles[i];
+					if (e >= (int)bi->projectors.size() ||
+					    bi->projectors[e].getMdlX() != xd || bi->projectors[e].getMdlY() != yd || bi->projectors[e].getMdlZ() != zd)
+						can_p2p = false;
+				}
+				if (can_p2p && vdam_mstep::broadcast3DTextureArray(b0->device_id, src_arr, dst_devs, dst_arrs, xd, yd, zd))
+				{
+					// Release redundant host payload immediately while keeping metadata shape for setupFixedSizedObjects
+					mymodel.PPref[e].data.clear();
+					mymodel.PPref[e].data.setDimensions(xd, yd, zd, 1);
+					mymodel.PPref[e].data.setXmippOrigin();
+					mymodel.PPref[e].data.xinit = 0;
+				}
+			}
+			for (size_t i = 1; i < gpuDevices.size(); i++)
+			{
+				((MlDeviceBundle*)accDataBundles[i])->setupFixedSizedObjects();
+			}
+#ifdef TIMING
+			timer.toc(TIMING_EXP_4b);
+#endif
+		}
+		else
+#endif
 		for (int i = 0; i < gpuDevices.size(); i ++)
 		{
 #ifdef TIMING
 		timer.tic(TIMING_EXP_4b);
 #endif
-			MlDeviceBundle *b = new MlDeviceBundle(this);
-			b->setDevice(gpuDevices[i]);
+			MlDeviceBundle *b = direct_mb_bundles_precreated
+				? (MlDeviceBundle*)accDataBundles[i]
+				: new MlDeviceBundle(this);
+			if (!direct_mb_bundles_precreated)
+			{
+				b->setDevice(gpuDevices[i]);
+				accDataBundles.push_back((void*)b);
+			}
 			b->setupFixedSizedObjects();
-			accDataBundles.push_back((void*)b);
 #ifdef TIMING
 		timer.toc(TIMING_EXP_4b);
 #endif
@@ -1947,15 +2371,7 @@ void MlOptimiserMpi::expectation()
 		if (i102PprefRelease() && mymodel.nr_bodies > 1 && !accDataBundles.empty())
 		{
 			const int n_ppref = (int)mymodel.PPref.size();
-			std::vector<bool> host_read(n_ppref, false);
-			for (int ib = 0; ib < mymodel.nr_bodies; ib++)
-				for (int ob = 0; ob < mymodel.nr_bodies; ob++)
-					if (ib != ob)
-					{
-						const int e = DIRECT_A2D_ELEM(mymodel.pointer_body_overlap, ib, ob);
-						if (e >= 0 && e < n_ppref)
-							host_read[e] = true;
-					}
+			const std::vector<bool> host_read = computeMultibodyHostReadMask(mymodel);
 			const int n_uploaded = std::min(mymodel.nr_bodies, n_ppref);
 			for (int e = 0; e < n_uploaded; e++)
 				if (!host_read[e])
@@ -4332,6 +4748,507 @@ void MlOptimiserMpi::maximization()
 		}
 		RCTOC(timer, RCT_1);
 	}
+	else if (multibodyMstepPipeMode() >= 1 &&
+	         mymodel.nr_bodies > 1 && mymodel.nr_classes == 1 &&
+	         !do_sequential_halves_recons &&
+	         !do_grad && !do_external_reconstruct && !do_blush &&
+	         fn_local_symmetry_masks.empty() &&
+	         !(do_helical_refine && !ignore_helical_symmetry) &&
+	         wsum_model.pdf_class[0] > 0. &&
+	         node->size > 1)
+	{
+		// SPA-4: Overlapped Multi-Body maximization() pipeline across bodies owned by this rank.
+		// Overlaps CPU post-processing (selfTranslate) of body b-1 and CPU pre-processing (updateSSNRarrays)
+		// of body b+1 with GPU BackProjector::reconstruct of body b, and on converged iterations overlaps
+		// temp file reads of b+1 and i49w async _unfil.mrc writing of b-1 with GPU unregularized reconstruction
+		// of b. Strictly joins all worker threads and flushes i49w before returning / MPI_Barrier / unwind.
+		RCTIC(timer, RCT_1);
+		const int mstep_pipe = multibodyMstepPipeMode();
+		std::vector<int> owned_bodies;
+		owned_bodies.reserve((size_t)mymodel.nr_bodies);
+		int my_ihalf = 0;
+		for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
+		{
+			if (mymodel.keep_fixed_bodies[ibody] > 0)
+				continue;
+			const int reconstruct_rank1 = do_split_random_halves
+				? (2 * (ibody % ((node->size - 1) / 2)) + 1)
+				: (ibody % (node->size - 1) + 1);
+			const int reconstruct_rank2 = do_split_random_halves
+				? (2 * (ibody % ((node->size - 1) / 2)) + 2)
+				: -1;
+			if (node->rank == reconstruct_rank1)
+			{
+				owned_bodies.push_back(ibody);
+				my_ihalf = 1;
+			}
+			else if (do_split_random_halves && node->rank == reconstruct_rank2)
+			{
+				owned_bodies.push_back(ibody);
+				my_ihalf = 2;
+			}
+		}
+
+		if (!owned_bodies.empty())
+		{
+			const size_t n_owned = owned_bodies.size();
+			const bool use_gpu_recon = (do_gpu && !gpuDevices.empty());
+			const int recon_dev = use_gpu_recon
+				? ((node->rank > 0) ? gpuDevices[(size_t)(node->rank - 1) % gpuDevices.size()] : gpuDevices[0])
+				: 0;
+			const bool is_whole = (do_join_random_halves || do_always_join_random_halves);
+			const bool do_focus = (do_focused_center_pivot && focusedComIsNonZero());
+
+			std::vector<bool> do_reg_recon(n_owned, false);
+			for (size_t k = 0; k < n_owned; k++)
+			{
+				const int b = owned_bodies[k];
+				if (my_ihalf == 1)
+					do_reg_recon[k] = ((wsum_model.BPref[b].weight).sum() > XMIPP_EQUAL_ACCURACY);
+				else
+					do_reg_recon[k] = !do_join_random_halves;
+			}
+
+			// RELION_MULTIBODY_MSTEP_PIPE=2: snapshot one owned body before in-place BPref::reconstruct()
+			// so we can cross-check pipelined output against exact synchronous stock execution.
+			int chk_k = -1;
+			std::unique_ptr<BackProjector> bp_ref;
+			MultidimArray<RFLOAT> tau2_ref, sig2_ref, dvp_ref, fc_ref;
+			if (mstep_pipe == 2)
+			{
+				if (n_owned >= 2 && do_reg_recon[1])
+					chk_k = 1;
+				else
+				{
+					for (size_t k = 0; k < n_owned; k++)
+					{
+						if (do_reg_recon[k])
+						{
+							chk_k = (int)k;
+							break;
+						}
+					}
+				}
+				if (chk_k >= 0)
+				{
+					const int b_chk = owned_bodies[(size_t)chk_k];
+					bp_ref.reset(new BackProjector(wsum_model.BPref[b_chk]));
+					tau2_ref = mymodel.tau2_class[b_chk];
+					sig2_ref = mymodel.sigma2_class[b_chk];
+					dvp_ref  = mymodel.data_vs_prior_class[b_chk];
+					fc_ref   = mymodel.fourier_coverage_class[b_chk];
+				}
+			}
+
+			auto runUpdateSSNR = [&](int b)
+			{
+				(wsum_model.BPref[b]).updateSSNRarrays(
+					mymodel.tau2_fudge_factor,
+					mymodel.tau2_class[b],
+					mymodel.sigma2_class[b],
+					mymodel.data_vs_prior_class[b],
+					mymodel.fourier_coverage_class[b],
+					mymodel.fsc_halves_class[b],
+					avgctf2,
+					do_split_random_halves,
+					is_whole,
+					do_correct_tau2_by_avgctf2);
+			};
+
+			auto runPostTranslate = [&](size_t k)
+			{
+				const int b = owned_bodies[k];
+				if (my_ihalf == 1)
+				{
+					if (do_reg_recon[k] && do_focus)
+					{
+						mymodel.Iref[b].setXmippOrigin();
+						selfTranslate(mymodel.Iref[b], focused_com, DONT_WRAP);
+					}
+					selfTranslate(mymodel.Iref[b], mymodel.com_bodies[b], DONT_WRAP);
+				}
+				else if (!do_join_random_halves)
+				{
+					if (do_focus)
+					{
+						mymodel.Iref[b].setXmippOrigin();
+						selfTranslate(mymodel.Iref[b], focused_com, DONT_WRAP);
+					}
+					selfTranslate(mymodel.Iref[b], mymodel.com_bodies[b], DONT_WRAP);
+				}
+			};
+
+			// Stage A: Regularized MAP reconstruction pipelined with CPU SSNR (next) + selfTranslate (prev)
+			if (do_reg_recon[0])
+				runUpdateSSNR(owned_bodies[0]);
+
+			const bool overlap_cpu_gpu = (use_gpu_recon || mstep_pipe == 2);
+			for (size_t k = 0; k < n_owned; k++)
+			{
+				const int b_cur = owned_bodies[k];
+				const bool has_prev = (k > 0);
+				const bool has_next_ssnr = (k + 1 < n_owned && do_reg_recon[k + 1]);
+				std::thread cpu_th;
+				std::exception_ptr cpu_exc = nullptr;
+				struct ScopedThreadJoiner
+				{
+					std::thread &th;
+					~ScopedThreadJoiner() { if (th.joinable()) th.join(); }
+				} join_guard{cpu_th};
+
+				if (overlap_cpu_gpu && do_reg_recon[k] && (has_prev || has_next_ssnr))
+				{
+					const size_t k_prev = k - 1;
+					const int b_next = has_next_ssnr ? owned_bodies[k + 1] : -1;
+					cpu_th = std::thread([&, has_prev, k_prev, has_next_ssnr, b_next]() {
+						try
+						{
+							if (has_prev)
+								runPostTranslate(k_prev);
+							if (has_next_ssnr)
+								runUpdateSSNR(b_next);
+						}
+						catch (...)
+						{
+							cpu_exc = std::current_exception();
+						}
+					});
+				}
+				else
+				{
+					if (has_prev)
+						runPostTranslate(k - 1);
+					if (has_next_ssnr)
+						runUpdateSSNR(owned_bodies[k + 1]);
+				}
+
+				if (do_reg_recon[k])
+				{
+					(wsum_model.BPref[b_cur]).reconstruct(
+						mymodel.Iref[b_cur],
+						gradient_refine ? 0 : gridding_nr_iter,
+						do_map,
+						mymodel.tau2_class[b_cur],
+						mymodel.tau2_fudge_factor,
+						wsum_model.pdf_class[0],
+						minres_map,
+						false,
+						0,
+						use_gpu_recon,
+						recon_dev,
+						requested_free_gpu_memory);
+				}
+
+				if (cpu_th.joinable())
+					cpu_th.join();
+				if (cpu_exc)
+					std::rethrow_exception(cpu_exc);
+			}
+			// Final body post-translation
+			runPostTranslate(n_owned - 1);
+
+			// Live =2 self-check for regularized Multi-Body maximization pipeline
+			if (mstep_pipe == 2)
+			{
+				for (size_t k = 0; k < n_owned; k++)
+				{
+					if (!do_reg_recon[k]) continue;
+					const int b = owned_bodies[k];
+					const long int nv = (long int)MULTIDIM_SIZE(mymodel.Iref[b]);
+					const RFLOAT *vp = MULTIDIM_ARRAY(mymodel.Iref[b]);
+					for (long int n = 0; n < nv; n++)
+					{
+						if (!std::isfinite((double)vp[n]))
+							REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite voxel in Iref body " + integerToString(b + 1));
+					}
+				}
+				if (chk_k >= 0 && bp_ref)
+				{
+					const int b_chk = owned_bodies[(size_t)chk_k];
+					bp_ref->updateSSNRarrays(
+						mymodel.tau2_fudge_factor,
+						tau2_ref, sig2_ref, dvp_ref, fc_ref,
+						mymodel.fsc_halves_class[b_chk],
+						avgctf2,
+						do_split_random_halves,
+						is_whole,
+						do_correct_tau2_by_avgctf2);
+					MultidimArray<RFLOAT> iref_ref;
+					bp_ref->reconstruct(
+						iref_ref,
+						gradient_refine ? 0 : gridding_nr_iter,
+						do_map,
+						tau2_ref,
+						mymodel.tau2_fudge_factor,
+						wsum_model.pdf_class[0],
+						minres_map,
+						false,
+						0,
+						use_gpu_recon,
+						recon_dev,
+						requested_free_gpu_memory);
+					if (do_focus)
+					{
+						iref_ref.setXmippOrigin();
+						selfTranslate(iref_ref, focused_com, DONT_WRAP);
+					}
+					selfTranslate(iref_ref, mymodel.com_bodies[b_chk], DONT_WRAP);
+
+					const long int nv = (long int)MULTIDIM_SIZE(mymodel.Iref[b_chk]);
+					if ((long int)MULTIDIM_SIZE(iref_ref) != nv || nv == 0)
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: Iref shape mismatch on body " + integerToString(b_chk + 1));
+					const RFLOAT *p_pipe = MULTIDIM_ARRAY(mymodel.Iref[b_chk]);
+					const RFLOAT *p_sync = MULTIDIM_ARRAY(iref_ref);
+					double max_abs_diff = 0.0, max_abs_ref = 0.0, diff2 = 0.0, ref2 = 0.0;
+					for (long int n = 0; n < nv; n++)
+					{
+						const double vp = (double)p_pipe[n];
+						const double vs = (double)p_sync[n];
+						if (!std::isfinite(vp) || !std::isfinite(vs))
+							REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite voxel in maximization check on body " + integerToString(b_chk + 1));
+						const double d = std::fabs(vp - vs);
+						if (d > max_abs_diff) max_abs_diff = d;
+						if (std::fabs(vs) > max_abs_ref) max_abs_ref = std::fabs(vs);
+						diff2 += d * d;
+						ref2 += vs * vs;
+					}
+					const double l2_rel = std::sqrt(diff2) / std::max(1e-30, std::sqrt(ref2));
+					const double linf_rel = max_abs_diff / std::max(1e-30, max_abs_ref);
+					const double map_rel_err = std::max(l2_rel, linf_rel);
+
+					auto vecRelErr = [&](const MultidimArray<RFLOAT> &a, const MultidimArray<RFLOAT> &b) -> double {
+						if (!a.sameShape(b))
+							REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: SSNR array shape mismatch");
+						double md = 0.0, mr = 0.0;
+						const long int ns = (long int)MULTIDIM_SIZE(a);
+						for (long int i = 0; i < ns; i++)
+						{
+							const double va = (double)DIRECT_MULTIDIM_ELEM(a, i);
+							const double vb = (double)DIRECT_MULTIDIM_ELEM(b, i);
+							if (!std::isfinite(va) || !std::isfinite(vb))
+								REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite SSNR entry");
+							md = std::max(md, std::fabs(va - vb));
+							mr = std::max(mr, std::fabs(vb));
+						}
+						return (mr > 0.0) ? (md / mr) : md;
+					};
+					double ssnr_rel_err = 0.0;
+					ssnr_rel_err = std::max(ssnr_rel_err, vecRelErr(mymodel.tau2_class[b_chk], tau2_ref));
+					ssnr_rel_err = std::max(ssnr_rel_err, vecRelErr(mymodel.sigma2_class[b_chk], sig2_ref));
+					ssnr_rel_err = std::max(ssnr_rel_err, vecRelErr(mymodel.data_vs_prior_class[b_chk], dvp_ref));
+					ssnr_rel_err = std::max(ssnr_rel_err, vecRelErr(mymodel.fourier_coverage_class[b_chk], fc_ref));
+
+					if (!std::isfinite(map_rel_err) || map_rel_err > 1e-6 || !std::isfinite(ssnr_rel_err) || ssnr_rel_err > 1e-6)
+					{
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: maximization body "
+						             + integerToString(b_chk + 1) + " map_rel_err=" + std::to_string(map_rel_err)
+						             + " ssnr_rel_err=" + std::to_string(ssnr_rel_err));
+					}
+					std::cout << " [RELION_MULTIBODY_MSTEP_PIPE=2] MAXIMIZATION PASS (rank=" << node->rank
+					          << ", iter=" << iter << ", body=" << (b_chk + 1)
+					          << ", map_rel_err=" << map_rel_err << ", ssnr_rel_err=" << ssnr_rel_err << ")" << std::endl;
+				}
+			}
+
+			// Stage B (converged final iteration): overlap temp file reads (b+1) + selfTranslate & i49w async
+			// _unfil.mrc writing (b-1) with GPU unregularized reconstruction (b), strictly flushing i49w before return!
+			if (do_auto_refine && has_converged)
+			{
+				const bool use_async_unfil_write = i49w::enabled() && (i49w::async3dMode() > 0);
+				struct ScopedI49FlushGuard
+				{
+					bool active;
+					~ScopedI49FlushGuard()
+					{
+						if (active)
+						{
+							try { i49w::flush(); } catch (...) {}
+						}
+					}
+				} i49_flush_guard{use_async_unfil_write};
+
+				auto buildUnregOutRoot = [&](int b, int ihalf) -> FileName {
+#ifdef DEBUG_RECONSTRUCTION
+					FileName fn_out_root = fn_out + "_it" + integerToString(iter, 3) + "_half" + integerToString(node->rank);
+#else
+					FileName fn_out_root = fn_out + "_half" + integerToString(ihalf);
+#endif
+					fn_out_root.compose(fn_out_root + "_body", b + 1, "", 3);
+					return fn_out_root;
+				};
+
+				auto loadTempBodyArrays = [&](int b, int ihalf)
+				{
+					FileName fn_out_root = buildUnregOutRoot(b, ihalf);
+					FileName fn_temp_root = fn_out_root;
+					if (ihalf == 1 && b < (int)temp_recon_root_half1.size() && !temp_recon_root_half1[b].empty())
+						fn_temp_root = temp_recon_root_half1[b];
+					else if (ihalf == 2 && b < (int)temp_recon_root_half2.size() && !temp_recon_root_half2[b].empty())
+						fn_temp_root = temp_recon_root_half2[b];
+
+					struct TempCleanupGuard
+					{
+						FileName root;
+						bool active;
+						~TempCleanupGuard()
+						{
+							if (active)
+							{
+								remove((root + "_data_real.mrc").c_str());
+								remove((root + "_data_imag.mrc").c_str());
+								remove((root + "_weight.mrc").c_str());
+							}
+						}
+					};
+#ifdef DEBUG_RECONSTRUCTION
+					const bool do_cleanup = false;
+#else
+					const bool do_cleanup = !do_keep_debug_reconstruct_files;
+#endif
+					TempCleanupGuard cleanup_guard{fn_temp_root, do_cleanup};
+					Image<RFLOAT> Itmp;
+
+					Itmp.read(fn_temp_root + "_data_real.mrc");
+					Itmp().setXmippOrigin();
+					Itmp().xinit = 0;
+					if (!Itmp().sameShape(wsum_model.BPref[b].data))
+						REPORT_ERROR("Incompatible size of " + fn_temp_root + "_data_real.mrc");
+					{
+						const long int ntot = (long int)MULTIDIM_SIZE(Itmp());
+						const RFLOAT *src = MULTIDIM_ARRAY(Itmp());
+						Complex *dst = MULTIDIM_ARRAY(wsum_model.BPref[b].data);
+						#pragma omp parallel for num_threads(nr_threads) schedule(static)
+						for (long int n = 0; n < ntot; n++)
+							dst[n].real = src[n];
+					}
+
+					Itmp.read(fn_temp_root + "_data_imag.mrc");
+					Itmp().setXmippOrigin();
+					Itmp().xinit = 0;
+					if (!Itmp().sameShape(wsum_model.BPref[b].data))
+						REPORT_ERROR("Incompatible size of " + fn_temp_root + "_data_imag.mrc");
+					{
+						const long int ntot = (long int)MULTIDIM_SIZE(Itmp());
+						const RFLOAT *src = MULTIDIM_ARRAY(Itmp());
+						Complex *dst = MULTIDIM_ARRAY(wsum_model.BPref[b].data);
+						#pragma omp parallel for num_threads(nr_threads) schedule(static)
+						for (long int n = 0; n < ntot; n++)
+							dst[n].imag = src[n];
+					}
+
+					Itmp.read(fn_temp_root + "_weight.mrc");
+					Itmp().setXmippOrigin();
+					Itmp().xinit = 0;
+					if (!Itmp().sameShape(wsum_model.BPref[b].weight))
+						REPORT_ERROR("Incompatible size of " + fn_temp_root + "_weight.mrc");
+					{
+						const long int ntot = (long int)MULTIDIM_SIZE(Itmp());
+						const RFLOAT *src = MULTIDIM_ARRAY(Itmp());
+						RFLOAT *dst = MULTIDIM_ARRAY(wsum_model.BPref[b].weight);
+						#pragma omp parallel for num_threads(nr_threads) schedule(static)
+						for (long int n = 0; n < ntot; n++)
+							dst[n] = src[n];
+					}
+
+					if (cleanup_guard.active)
+					{
+						remove((fn_temp_root + "_data_real.mrc").c_str());
+						remove((fn_temp_root + "_data_imag.mrc").c_str());
+						remove((fn_temp_root + "_weight.mrc").c_str());
+						cleanup_guard.active = false;
+					}
+				};
+
+				auto finishUnregBody = [&](int b, int ihalf, MultidimArray<RFLOAT> &vol_unreg)
+				{
+					selfTranslate(vol_unreg, mymodel.com_bodies[b], DONT_WRAP);
+					const FileName fn_unfil = buildUnregOutRoot(b, ihalf) + "_unfil.mrc";
+					if (use_async_unfil_write)
+					{
+						Image<RFLOAT> *pimg = i49w::writer().acquire();
+						(*pimg)().moveFrom(vol_unreg);
+						vol_unreg.clear(); // safe: moveFrom already cleared destroyData; nulls data/dims to prevent aliasing
+						pimg->setSamplingRateInHeader(mymodel.pixel_size);
+						i49w::writer().push(pimg, fn_unfil);
+					}
+					else
+					{
+						Image<RFLOAT> Iout;
+						Iout().moveFrom(vol_unreg);
+						vol_unreg.clear(); // safe: moveFrom already cleared destroyData; nulls data/dims to prevent aliasing
+						Iout.setStatisticsInHeader();
+						Iout.setSamplingRateInHeader(mymodel.pixel_size);
+						Iout.write(fn_unfil);
+					}
+				};
+
+				loadTempBodyArrays(owned_bodies[0], my_ihalf);
+				MultidimArray<RFLOAT> unreg_buf[2];
+				int cur_slot = 0;
+				for (size_t k = 0; k < n_owned; k++)
+				{
+					const int b_cur = owned_bodies[k];
+					const bool has_prev = (k > 0);
+					const bool has_next = (k + 1 < n_owned);
+					const int prev_slot = 1 - cur_slot;
+					std::thread io_th;
+					std::exception_ptr io_exc = nullptr;
+					struct ScopedThreadJoiner
+					{
+						std::thread &th;
+						~ScopedThreadJoiner() { if (th.joinable()) th.join(); }
+					} io_join_guard{io_th};
+
+					if (overlap_cpu_gpu && (has_prev || has_next))
+					{
+						const int b_prev = has_prev ? owned_bodies[k - 1] : -1;
+						const int b_next = has_next ? owned_bodies[k + 1] : -1;
+						io_th = std::thread([&, has_prev, b_prev, prev_slot, has_next, b_next]() {
+							try
+							{
+								if (has_prev)
+									finishUnregBody(b_prev, my_ihalf, unreg_buf[prev_slot]);
+								if (has_next)
+									loadTempBodyArrays(b_next, my_ihalf);
+							}
+							catch (...)
+							{
+								io_exc = std::current_exception();
+							}
+						});
+					}
+					else
+					{
+						if (has_prev)
+							finishUnregBody(owned_bodies[k - 1], my_ihalf, unreg_buf[prev_slot]);
+						if (has_next)
+							loadTempBodyArrays(owned_bodies[k + 1], my_ihalf);
+					}
+
+					MultidimArray<RFLOAT> dummy;
+					wsum_model.BPref[b_cur].reconstruct(
+						unreg_buf[cur_slot], gridding_nr_iter, false, dummy, 1., 1., -1, false, 0,
+						use_gpu_recon, recon_dev, requested_free_gpu_memory);
+
+					if (io_th.joinable())
+						io_th.join();
+					if (io_exc)
+						std::rethrow_exception(io_exc);
+
+					cur_slot ^= 1;
+				}
+				finishUnregBody(owned_bodies[n_owned - 1], my_ihalf, unreg_buf[1 - cur_slot]);
+
+				// Strictly flush all async _unfil.mrc writes BEFORE returning / MPI_Barrier
+				if (use_async_unfil_write)
+				{
+					i49w::flush();
+					i49_flush_guard.active = false;
+				}
+			}
+		}
+		RCTOC(timer, RCT_1);
+	}
 	else
 	for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
 	{
@@ -5306,8 +6223,132 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 		return;
 
 	// Hoist leader FFTW transformer across bodies so 3D FFTW plans are reused for all bodies,
-	// and pipeline follower GPU reconstructions with leader FSC calculations via point-to-point
-	// ready signals instead of a per-body MPI_Barrier/MPI_Bcast stall.
+	// and pipeline follower GPU reconstructions with leader FSC calculations via non-blocking
+	// MPI_Isend / MPI_Irecv + MPI_Waitall (SPA-4) instead of blocking per-body stalls.
+	const int mstep_pipe = multibodyMstepPipeMode();
+	const bool use_nb_mpi = (mstep_pipe >= 1);
+	static constexpr size_t kNbFloatChunk = (512ULL * 1024ULL * 1024ULL) / sizeof(float);
+
+	auto postChunkedIsendFloat = [&](const float *buf, size_t count, int dest, int tag, std::vector<MPI_Request> &reqs)
+	{
+		if (count == 0)
+		{
+			MPI_Request rq = MPI_REQUEST_NULL;
+			int rc = MPI_Isend(const_cast<float*>(buf), 0, MPI_FLOAT, dest, tag, MPI_COMM_WORLD, &rq);
+			if (rc != MPI_SUCCESS)
+				node->report_MPI_ERROR(rc);
+			reqs.push_back(rq);
+			return;
+		}
+		size_t off = 0;
+		while (off < count)
+		{
+			const int chunk = (int)std::min<size_t>(kNbFloatChunk, count - off);
+			MPI_Request rq = MPI_REQUEST_NULL;
+			int rc = MPI_Isend(const_cast<float*>(buf + off), chunk, MPI_FLOAT, dest, tag, MPI_COMM_WORLD, &rq);
+			if (rc != MPI_SUCCESS)
+				node->report_MPI_ERROR(rc);
+			reqs.push_back(rq);
+			off += (size_t)chunk;
+		}
+	};
+
+	auto postChunkedIrecvFloat = [&](float *buf, size_t count, int src, int tag, std::vector<MPI_Request> &reqs)
+	{
+		if (count == 0)
+		{
+			MPI_Request rq = MPI_REQUEST_NULL;
+			int rc = MPI_Irecv(buf, 0, MPI_FLOAT, src, tag, MPI_COMM_WORLD, &rq);
+			if (rc != MPI_SUCCESS)
+				node->report_MPI_ERROR(rc);
+			reqs.push_back(rq);
+			return;
+		}
+		size_t off = 0;
+		while (off < count)
+		{
+			const int chunk = (int)std::min<size_t>(kNbFloatChunk, count - off);
+			MPI_Request rq = MPI_REQUEST_NULL;
+			int rc = MPI_Irecv(buf + off, chunk, MPI_FLOAT, src, tag, MPI_COMM_WORLD, &rq);
+			if (rc != MPI_SUCCESS)
+				node->report_MPI_ERROR(rc);
+			reqs.push_back(rq);
+			off += (size_t)chunk;
+		}
+	};
+
+	// Keeps follower MPI_Isend buffers strictly alive (pointer-stable deque) until MPI_Waitall completes.
+	struct PendingUnfilSend
+	{
+		int dims[4] = {0, 0, 0, 0};
+		int ready_val = 1;
+		std::vector<float> fbuf;
+		std::vector<MPI_Request> reqs;
+	};
+	struct PendingUnfilSendList
+	{
+		MpiNode *mpi_node = nullptr;
+		std::deque<PendingUnfilSend> items;
+
+		void reapCompleted()
+		{
+			while (!items.empty())
+			{
+				auto &front = items.front();
+				if (front.reqs.empty())
+				{
+					items.pop_front();
+					continue;
+				}
+				int flag = 0;
+				int rc = MPI_Testall((int)front.reqs.size(), front.reqs.data(), &flag, MPI_STATUSES_IGNORE);
+				if (rc != MPI_SUCCESS)
+					mpi_node->report_MPI_ERROR(rc);
+				if (!flag)
+					break;
+				items.pop_front();
+			}
+		}
+
+		void waitAll()
+		{
+			std::vector<MPI_Request> all_reqs;
+			for (auto &it : items)
+				all_reqs.insert(all_reqs.end(), it.reqs.begin(), it.reqs.end());
+			if (!all_reqs.empty())
+			{
+				int rc = MPI_Waitall((int)all_reqs.size(), all_reqs.data(), MPI_STATUSES_IGNORE);
+				if (rc != MPI_SUCCESS)
+					mpi_node->report_MPI_ERROR(rc);
+			}
+			items.clear();
+		}
+
+		~PendingUnfilSendList()
+		{
+			if (!items.empty())
+			{
+				std::vector<MPI_Request> all_reqs;
+				for (auto &it : items)
+					all_reqs.insert(all_reqs.end(), it.reqs.begin(), it.reqs.end());
+				if (!all_reqs.empty())
+					MPI_Waitall((int)all_reqs.size(), all_reqs.data(), MPI_STATUSES_IGNORE);
+				items.clear();
+			}
+		}
+	} pending_sends{node};
+
+	// Saved unmasked MPI-received half-maps on leader for RELION_MULTIBODY_MSTEP_PIPE=2 self-check (bounded RAM)
+	struct FscPipeCheckSave
+	{
+		int ibody = -1;
+		std::vector<float> fbuf1;
+		std::vector<float> fbuf2;
+	};
+	std::vector<FscPipeCheckSave> pipe_chk_saves;
+	size_t pipe_chk_saved_bytes = 0;
+	static constexpr size_t kPipeChkMaxBytes = 1024ULL * 1024ULL * 1024ULL;
+
 	FourierTransformer fsc_transformer;
 	if (node->rank == 0)
 	{
@@ -5315,6 +6356,10 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 		FourierTransformer::setFftwPlanThreads(nr_threads);
 #endif
 	}
+
+	const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
+	                                 (iter > -1) && !has_converged && do_split_random_halves &&
+	                                 !do_external_reconstruct && !do_blush && (mymodel.ref_dim == 3);
 
 	for (int ibody = 0; ibody< mymodel.nr_bodies; ibody++ )
 	{
@@ -5366,94 +6411,222 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 
 			// Update header information
 			Iunreg().setXmippOrigin();
-			Iunreg.setStatisticsInHeader();
-			Iunreg.setSamplingRateInHeader(mymodel.pixel_size);
 
-			// Wave 2 (Item 3): On intermediate iterations without external reconstruct/Blush,
+			// Wave 2 (Item 3) + SPA-4: On intermediate iterations without external reconstruct/Blush,
 			// offload _unfil.mrc write to background i49w thread AND transfer exact float32-quantized
-			// half-map directly to rank 0 via MPI (eliminating both NFS write & NFS read-back stalls!).
-			const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
-			                                 (iter > -1) && !has_converged && do_split_random_halves &&
-			                                 !do_external_reconstruct && !do_blush;
+			// half-map directly to rank 0 via non-blocking MPI_Isend (overlapping follower GPU recon of
+			// body b+1 with leader FSC computation of body b!).
 			if (use_async_unfil_mpi)
 			{
-				Image<RFLOAT> *pimg = i49w::writer().acquire();
-				(*pimg)() = Iunreg();
-				pimg->setSamplingRateInHeader(mymodel.pixel_size);
-				i49w::writer().push(pimg, fn_root + "_unfil.mrc");
-
-				const int dims[4] = {
-					mymodel.current_size,
-					static_cast<int>(ZSIZE(Iunreg())),
-					static_cast<int>(YSIZE(Iunreg())),
-					static_cast<int>(XSIZE(Iunreg()))
-				};
-				const size_t nvox = static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]) * static_cast<size_t>(dims[3]);
-				std::vector<float> fbuf(nvox);
-				const RFLOAT *src_p = MULTIDIM_ARRAY(Iunreg());
-				for (size_t idx = 0; idx < nvox; idx++)
-					fbuf[idx] = static_cast<float>(src_p[idx]);
 				const int dim_tag = (node->rank == reconstruct_rank1) ? MPITAG_INT : MPITAG_WAIT;
 				const int buf_tag = (node->rank == reconstruct_rank1) ? (MPITAG_INT + 71) : (MPITAG_WAIT + 72);
-				node->relion_MPI_Send((void*)dims, 4, MPI_INT, 0, dim_tag, MPI_COMM_WORLD);
-				node->relion_MPI_Send(fbuf.data(), static_cast<std::ptrdiff_t>(nvox), MPI_FLOAT, 0, buf_tag, MPI_COMM_WORLD);
+				const size_t nvox = static_cast<size_t>(ZSIZE(Iunreg())) * static_cast<size_t>(YSIZE(Iunreg())) * static_cast<size_t>(XSIZE(Iunreg()));
+
+				if (use_nb_mpi)
+				{
+					pending_sends.reapCompleted();
+					pending_sends.items.emplace_back();
+					PendingUnfilSend &ps = pending_sends.items.back();
+					ps.dims[0] = mymodel.current_size;
+					ps.dims[1] = static_cast<int>(ZSIZE(Iunreg()));
+					ps.dims[2] = static_cast<int>(YSIZE(Iunreg()));
+					ps.dims[3] = static_cast<int>(XSIZE(Iunreg()));
+					ps.fbuf.resize(nvox);
+					const RFLOAT *src_p = MULTIDIM_ARRAY(Iunreg());
+					float *dst_f = ps.fbuf.data();
+					#pragma omp parallel for schedule(static) num_threads(nr_threads) if(nvox > 262144)
+					for (size_t idx = 0; idx < nvox; idx++)
+						dst_f[idx] = static_cast<float>(src_p[idx]);
+
+					MPI_Request drq = MPI_REQUEST_NULL;
+					int rc = MPI_Isend(ps.dims, 4, MPI_INT, 0, dim_tag, MPI_COMM_WORLD, &drq);
+					if (rc != MPI_SUCCESS)
+						node->report_MPI_ERROR(rc);
+					ps.reqs.push_back(drq);
+					postChunkedIsendFloat(ps.fbuf.data(), nvox, 0, buf_tag, ps.reqs);
+
+					// Move volume into i49w background writer without an extra 3D copy; i49w computes exact header stats on writer thread
+					Image<RFLOAT> *pimg = i49w::writer().acquire();
+					(*pimg)().moveFrom(Iunreg());
+					pimg->setSamplingRateInHeader(mymodel.pixel_size);
+					i49w::writer().push(pimg, fn_root + "_unfil.mrc");
+				}
+				else
+				{
+					Iunreg.setStatisticsInHeader();
+					Iunreg.setSamplingRateInHeader(mymodel.pixel_size);
+					Image<RFLOAT> *pimg = i49w::writer().acquire();
+					(*pimg)() = Iunreg();
+					pimg->setSamplingRateInHeader(mymodel.pixel_size);
+					i49w::writer().push(pimg, fn_root + "_unfil.mrc");
+
+					const int dims[4] = {
+						mymodel.current_size,
+						static_cast<int>(ZSIZE(Iunreg())),
+						static_cast<int>(YSIZE(Iunreg())),
+						static_cast<int>(XSIZE(Iunreg()))
+					};
+					std::vector<float> fbuf(nvox);
+					const RFLOAT *src_p = MULTIDIM_ARRAY(Iunreg());
+					for (size_t idx = 0; idx < nvox; idx++)
+						fbuf[idx] = static_cast<float>(src_p[idx]);
+					node->relion_MPI_Send((void*)dims, 4, MPI_INT, 0, dim_tag, MPI_COMM_WORLD);
+					node->relion_MPI_Send(fbuf.data(), static_cast<std::ptrdiff_t>(nvox), MPI_FLOAT, 0, buf_tag, MPI_COMM_WORLD);
+				}
 			}
 			else
 			{
 				// Synchronous write (final iteration, external reconstruct, Blush, or RELION_ASYNC_3D_WRITE=0)
+				Iunreg.setStatisticsInHeader();
+				Iunreg.setSamplingRateInHeader(mymodel.pixel_size);
 				Iunreg.write(fn_root+"_unfil.mrc");
 			}
 		}
-
-		const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
-		                                 (iter > -1) && !has_converged && do_split_random_halves &&
-		                                 !do_external_reconstruct && !do_blush && (mymodel.ref_dim == 3);
 
 		// Point-to-point ready notifications (or direct float32 MPI half-map receive on rank 0)
 		MPI_Status status;
 		Image<RFLOAT> Iunreg1_mpi, Iunreg2_mpi;
 		if (!use_async_unfil_mpi)
 		{
-			if (node->rank == reconstruct_rank1)
-				node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
-			if (do_split_random_halves && node->rank == reconstruct_rank2)
+			if (use_nb_mpi)
 			{
-				int ready = 1;
-				node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
-			}
-			if (node->rank == 0)
-			{
-				node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
-				if (do_split_random_halves)
+				if (node->rank == reconstruct_rank1)
 				{
+					pending_sends.reapCompleted();
+					pending_sends.items.emplace_back();
+					PendingUnfilSend &ps = pending_sends.items.back();
+					ps.dims[0] = mymodel.current_size;
+					MPI_Request rq = MPI_REQUEST_NULL;
+					int rc = MPI_Isend(&ps.dims[0], 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD, &rq);
+					if (rc != MPI_SUCCESS)
+						node->report_MPI_ERROR(rc);
+					ps.reqs.push_back(rq);
+				}
+				if (do_split_random_halves && node->rank == reconstruct_rank2)
+				{
+					pending_sends.reapCompleted();
+					pending_sends.items.emplace_back();
+					PendingUnfilSend &ps = pending_sends.items.back();
+					ps.ready_val = 1;
+					MPI_Request rq = MPI_REQUEST_NULL;
+					int rc = MPI_Isend(&ps.ready_val, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD, &rq);
+					if (rc != MPI_SUCCESS)
+						node->report_MPI_ERROR(rc);
+					ps.reqs.push_back(rq);
+				}
+				if (node->rank == 0)
+				{
+					MPI_Request rreqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+					int nreq = 0;
 					int ready = 0;
-					node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+					int rc = MPI_Irecv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, &rreqs[nreq++]);
+					if (rc != MPI_SUCCESS)
+						node->report_MPI_ERROR(rc);
+					if (do_split_random_halves)
+					{
+						rc = MPI_Irecv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, &rreqs[nreq++]);
+						if (rc != MPI_SUCCESS)
+							node->report_MPI_ERROR(rc);
+					}
+					rc = MPI_Waitall(nreq, rreqs, MPI_STATUSES_IGNORE);
+					if (rc != MPI_SUCCESS)
+						node->report_MPI_ERROR(rc);
+				}
+			}
+			else
+			{
+				if (node->rank == reconstruct_rank1)
+					node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
+				if (do_split_random_halves && node->rank == reconstruct_rank2)
+				{
+					int ready = 1;
+					node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
+				}
+				if (node->rank == 0)
+				{
+					node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+					if (do_split_random_halves)
+					{
+						int ready = 0;
+						node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+					}
 				}
 			}
 		}
 		else if (node->rank == 0)
 		{
 			int dims1[4] = {0, 0, 0, 0}, dims2[4] = {0, 0, 0, 0};
-			node->relion_MPI_Recv(dims1, 4, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
-			mymodel.current_size = dims1[0];
-			const size_t nvox1 = static_cast<size_t>(dims1[1]) * static_cast<size_t>(dims1[2]) * static_cast<size_t>(dims1[3]);
-			std::vector<float> fbuf1(nvox1);
-			node->relion_MPI_Recv(fbuf1.data(), static_cast<std::ptrdiff_t>(nvox1), MPI_FLOAT, reconstruct_rank1, MPITAG_INT + 71, MPI_COMM_WORLD, status);
-			Iunreg1_mpi().resize(dims1[1], dims1[2], dims1[3]);
-			RFLOAT *dst1 = MULTIDIM_ARRAY(Iunreg1_mpi());
-			for (size_t idx = 0; idx < nvox1; idx++)
-				dst1[idx] = static_cast<RFLOAT>(fbuf1[idx]);
-			fbuf1.clear();
-			fbuf1.shrink_to_fit();
+			if (use_nb_mpi)
+			{
+				// Post concurrent MPI_Irecv for both half-sets (preserves exact tags & Gold-Standard isolation)
+				MPI_Request dreqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+				int rc = MPI_Irecv(dims1, 4, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, &dreqs[0]);
+				if (rc != MPI_SUCCESS) node->report_MPI_ERROR(rc);
+				rc = MPI_Irecv(dims2, 4, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, &dreqs[1]);
+				if (rc != MPI_SUCCESS) node->report_MPI_ERROR(rc);
+				rc = MPI_Waitall(2, dreqs, MPI_STATUSES_IGNORE);
+				if (rc != MPI_SUCCESS) node->report_MPI_ERROR(rc);
 
-			node->relion_MPI_Recv(dims2, 4, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
-			const size_t nvox2 = static_cast<size_t>(dims2[1]) * static_cast<size_t>(dims2[2]) * static_cast<size_t>(dims2[3]);
-			std::vector<float> fbuf2(nvox2);
-			node->relion_MPI_Recv(fbuf2.data(), static_cast<std::ptrdiff_t>(nvox2), MPI_FLOAT, reconstruct_rank2, MPITAG_WAIT + 72, MPI_COMM_WORLD, status);
-			Iunreg2_mpi().resize(dims2[1], dims2[2], dims2[3]);
-			RFLOAT *dst2 = MULTIDIM_ARRAY(Iunreg2_mpi());
-			for (size_t idx = 0; idx < nvox2; idx++)
-				dst2[idx] = static_cast<RFLOAT>(fbuf2[idx]);
+				mymodel.current_size = dims1[0];
+				const size_t nvox1 = static_cast<size_t>(dims1[1]) * static_cast<size_t>(dims1[2]) * static_cast<size_t>(dims1[3]);
+				const size_t nvox2 = static_cast<size_t>(dims2[1]) * static_cast<size_t>(dims2[2]) * static_cast<size_t>(dims2[3]);
+				std::vector<float> fbuf1(nvox1), fbuf2(nvox2);
+				std::vector<MPI_Request> breqs;
+				postChunkedIrecvFloat(fbuf1.data(), nvox1, reconstruct_rank1, MPITAG_INT + 71, breqs);
+				postChunkedIrecvFloat(fbuf2.data(), nvox2, reconstruct_rank2, MPITAG_WAIT + 72, breqs);
+				rc = MPI_Waitall((int)breqs.size(), breqs.data(), MPI_STATUSES_IGNORE);
+				if (rc != MPI_SUCCESS) node->report_MPI_ERROR(rc);
+
+				Iunreg1_mpi().resize(dims1[1], dims1[2], dims1[3]);
+				Iunreg2_mpi().resize(dims2[1], dims2[2], dims2[3]);
+				RFLOAT *dst1 = MULTIDIM_ARRAY(Iunreg1_mpi());
+				RFLOAT *dst2 = MULTIDIM_ARRAY(Iunreg2_mpi());
+				const float *src1 = fbuf1.data();
+				const float *src2 = fbuf2.data();
+				#pragma omp parallel for schedule(static) num_threads(nr_threads) if(nvox1 > 262144)
+				for (size_t idx = 0; idx < nvox1; idx++)
+					dst1[idx] = static_cast<RFLOAT>(src1[idx]);
+				#pragma omp parallel for schedule(static) num_threads(nr_threads) if(nvox2 > 262144)
+				for (size_t idx = 0; idx < nvox2; idx++)
+					dst2[idx] = static_cast<RFLOAT>(src2[idx]);
+
+				if (mstep_pipe == 2)
+				{
+					const size_t need_bytes = (nvox1 + nvox2) * sizeof(float);
+					if (pipe_chk_saves.empty() || pipe_chk_saved_bytes + need_bytes <= kPipeChkMaxBytes)
+					{
+						FscPipeCheckSave sv;
+						sv.ibody = ibody;
+						sv.fbuf1 = std::move(fbuf1);
+						sv.fbuf2 = std::move(fbuf2);
+						pipe_chk_saves.push_back(std::move(sv));
+						pipe_chk_saved_bytes += need_bytes;
+					}
+				}
+			}
+			else
+			{
+				node->relion_MPI_Recv(dims1, 4, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+				mymodel.current_size = dims1[0];
+				const size_t nvox1 = static_cast<size_t>(dims1[1]) * static_cast<size_t>(dims1[2]) * static_cast<size_t>(dims1[3]);
+				std::vector<float> fbuf1(nvox1);
+				node->relion_MPI_Recv(fbuf1.data(), static_cast<std::ptrdiff_t>(nvox1), MPI_FLOAT, reconstruct_rank1, MPITAG_INT + 71, MPI_COMM_WORLD, status);
+				Iunreg1_mpi().resize(dims1[1], dims1[2], dims1[3]);
+				RFLOAT *dst1 = MULTIDIM_ARRAY(Iunreg1_mpi());
+				for (size_t idx = 0; idx < nvox1; idx++)
+					dst1[idx] = static_cast<RFLOAT>(fbuf1[idx]);
+				fbuf1.clear();
+				fbuf1.shrink_to_fit();
+
+				node->relion_MPI_Recv(dims2, 4, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+				const size_t nvox2 = static_cast<size_t>(dims2[1]) * static_cast<size_t>(dims2[2]) * static_cast<size_t>(dims2[3]);
+				std::vector<float> fbuf2(nvox2);
+				node->relion_MPI_Recv(fbuf2.data(), static_cast<std::ptrdiff_t>(nvox2), MPI_FLOAT, reconstruct_rank2, MPITAG_WAIT + 72, MPI_COMM_WORLD, status);
+				Iunreg2_mpi().resize(dims2[1], dims2[2], dims2[3]);
+				RFLOAT *dst2 = MULTIDIM_ARRAY(Iunreg2_mpi());
+				for (size_t idx = 0; idx < nvox2; idx++)
+					dst2[idx] = static_cast<RFLOAT>(fbuf2[idx]);
+			}
 		}
 
 		if (node->rank == 0) // Let's do this on the leader (hopefully it has more memory)
@@ -5627,6 +6800,156 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 		}
 
 	} // end loop over all bodies
+
+	// Ensure all follower non-blocking MPI_Isend transfers complete before releasing buffers or broadcasting FSCs
+	pending_sends.waitAll();
+
+	// Live =2 self-check: flush async _unfil.mrc writes and cross-check pipelined half-maps & FSCs
+	// against synchronous disk readback and fresh FSC computation on leader.
+	if (mstep_pipe == 2 && do_split_random_halves && mymodel.ref_dim == 3)
+	{
+		if (use_async_unfil_mpi)
+			i49w::flush();
+		MPI_Barrier(MPI_COMM_WORLD);
+		if (node->rank == 0)
+		{
+			for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
+			{
+				if (mymodel.nr_bodies > 1 && mymodel.keep_fixed_bodies[ibody] > 0)
+					continue;
+				FileName fn_root1, fn_root2;
+				if (iter > -1)
+					fn_root1.compose(fn_out + "_it", iter, "", 3);
+				else
+					fn_root1 = fn_out;
+				if (mymodel.nr_bodies > 1)
+				{
+					fn_root2.compose(fn_root1 + "_half2_body", ibody + 1, "", 3);
+					fn_root1.compose(fn_root1 + "_half1_body", ibody + 1, "", 3);
+				}
+				else
+				{
+					fn_root2.compose(fn_root1 + "_half2_class", 1, "", 3);
+					fn_root1.compose(fn_root1 + "_half1_class", 1, "", 3);
+				}
+				Image<RFLOAT> Idisk1, Idisk2;
+				Idisk1.read(fn_root1 + "_unfil.mrc");
+				Idisk2.read(fn_root2 + "_unfil.mrc");
+				Idisk1().setXmippOrigin();
+				Idisk2().setXmippOrigin();
+
+				double map_rel_err = 0.0;
+				for (const auto &sv : pipe_chk_saves)
+				{
+					if (sv.ibody != ibody) continue;
+					const size_t nv1 = (size_t)MULTIDIM_SIZE(Idisk1());
+					const size_t nv2 = (size_t)MULTIDIM_SIZE(Idisk2());
+					if (sv.fbuf1.size() != nv1 || sv.fbuf2.size() != nv2)
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: _unfil.mrc half-map size mismatch on body " + integerToString(ibody + 1));
+					auto cmpMap = [&](const std::vector<float> &fb, const MultidimArray<RFLOAT> &dm) -> double {
+						const RFLOAT *dp = MULTIDIM_ARRAY(dm);
+						double max_d = 0.0, max_r = 0.0;
+						for (size_t i = 0; i < fb.size(); i++)
+						{
+							const double vp = (double)fb[i];
+							const double vd = (double)dp[i];
+							if (!std::isfinite(vp) || !std::isfinite(vd))
+								REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite voxel in half-map check on body " + integerToString(ibody + 1));
+							max_d = std::max(max_d, std::fabs(vp - vd));
+							max_r = std::max(max_r, std::fabs(vd));
+						}
+						return (max_r > 0.0) ? (max_d / max_r) : max_d;
+					};
+					map_rel_err = std::max(cmpMap(sv.fbuf1, Idisk1()), cmpMap(sv.fbuf2, Idisk2()));
+				}
+				if (!std::isfinite(map_rel_err) || map_rel_err > 1e-6)
+					REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: half-map rel_err=" + std::to_string(map_rel_err) + " on body " + integerToString(ibody + 1));
+
+				// Synchronous fresh FSC computation from disk half-maps
+				FourierTransformer sync_tf;
+				MultidimArray<RFLOAT> sf_unm, sf_msk, sf_rnd, sf_true, sf_ref;
+				MultidimArray<Complex> sFT1, sFT2, sFTm1, sFTm2;
+				sync_tf.FourierTransform(Idisk1(), sFT1, true);
+				sync_tf.FourierTransform(Idisk2(), sFT2, true);
+				getFSC(sFT1, sFT2, sf_unm);
+
+				MultidimArray<RFLOAT> sync_mask_view;
+				const MultidimArray<RFLOAT> &sMask = (mymodel.nr_bodies > 1)
+					? mymodel.bodyMaskFull(ibody, sync_mask_view)
+					: cached_fsc_mask;
+				const long int nsz = MULTIDIM_SIZE(Idisk1());
+				for (long int n = 0; n < nsz; n++)
+				{
+					const RFLOAT mv = DIRECT_MULTIDIM_ELEM(sMask, n);
+					DIRECT_MULTIDIM_ELEM(Idisk1(), n) *= mv;
+					DIRECT_MULTIDIM_ELEM(Idisk2(), n) *= mv;
+				}
+				sync_tf.FourierTransform(Idisk1(), sFTm1, true);
+				sync_tf.FourierTransform(Idisk2(), sFTm2, false);
+				getFSC(sFTm1, sFTm2, sf_msk);
+				int s_rand_at = -1;
+				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(sf_unm)
+				{
+					if (i > 0 && DIRECT_A1D_ELEM(sf_unm, i) < 0.8) { s_rand_at = i; break; }
+				}
+				if (s_rand_at > 0)
+				{
+					RandomStream srng(random_seed, RANDOM_PHASES, iter);
+					randomizePhasesBeyondFourier(sFT1, s_rand_at, &srng);
+					randomizePhasesBeyondFourier(sFT2, s_rand_at, &srng);
+					sync_tf.inverseFourierTransform(sFT1, Idisk1());
+					sync_tf.inverseFourierTransform(sFT2, Idisk2());
+					for (long int n = 0; n < nsz; n++)
+					{
+						const RFLOAT mv = DIRECT_MULTIDIM_ELEM(sMask, n);
+						DIRECT_MULTIDIM_ELEM(Idisk1(), n) *= mv;
+						DIRECT_MULTIDIM_ELEM(Idisk2(), n) *= mv;
+					}
+					sync_tf.FourierTransform(Idisk1(), sFTm1, true);
+					sync_tf.FourierTransform(Idisk2(), sFTm2, false);
+					getFSC(sFTm1, sFTm2, sf_rnd);
+					sf_true.resize(sf_msk);
+					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY1D(sf_true)
+					{
+						if (i < s_rand_at + 2)
+							DIRECT_A1D_ELEM(sf_true, i) = DIRECT_A1D_ELEM(sf_msk, i);
+						else
+						{
+							RFLOAT fsct = DIRECT_A1D_ELEM(sf_msk, i);
+							RFLOAT fscn = DIRECT_A1D_ELEM(sf_rnd, i);
+							DIRECT_A1D_ELEM(sf_true, i) = (fscn > fsct) ? (RFLOAT)0. : (fsct - fscn) / ((RFLOAT)1. - fscn);
+						}
+					}
+					sf_ref = sf_true;
+				}
+				else
+				{
+					sf_ref = sf_unm;
+				}
+				for (int idx = mymodel.current_size / 2 + 1; idx < MULTIDIM_SIZE(sf_ref); idx++)
+					DIRECT_A1D_ELEM(sf_ref, idx) = 0.;
+
+				if (!sf_ref.sameShape(mymodel.fsc_halves_class[ibody]))
+					REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: FSC shape mismatch on body " + integerToString(ibody + 1));
+				double fsc_max_d = 0.0, fsc_max_r = 0.0;
+				const long int nf = (long int)MULTIDIM_SIZE(sf_ref);
+				for (long int i = 0; i < nf; i++)
+				{
+					const double vp = (double)DIRECT_A1D_ELEM(mymodel.fsc_halves_class[ibody], i);
+					const double vs = (double)DIRECT_A1D_ELEM(sf_ref, i);
+					if (!std::isfinite(vp) || !std::isfinite(vs))
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite FSC entry on body " + integerToString(ibody + 1));
+					fsc_max_d = std::max(fsc_max_d, std::fabs(vp - vs));
+					fsc_max_r = std::max(fsc_max_r, std::fabs(vs));
+				}
+				const double fsc_rel_err = (fsc_max_r > 0.0) ? (fsc_max_d / fsc_max_r) : fsc_max_d;
+				if (!std::isfinite(fsc_rel_err) || fsc_rel_err > 1e-6)
+					REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: FSC rel_err=" + std::to_string(fsc_rel_err) + " on body " + integerToString(ibody + 1));
+				std::cout << " [RELION_MULTIBODY_MSTEP_PIPE=2] FSC PASS (iter=" << iter << ", body=" << (ibody + 1)
+				          << ", map_rel_err=" << map_rel_err << ", fsc_rel_err=" << fsc_rel_err << ")" << std::endl;
+			}
+		}
+	}
 
 	// Now the leader sends all computed FSC curves to everyone else
 	for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)

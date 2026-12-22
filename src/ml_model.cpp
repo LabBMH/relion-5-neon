@@ -25,9 +25,29 @@
 #include <atomic>
 #include <cstring>
 #include <exception>
+#include <thread>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+// SPA-4: Multi-Body M-step & setup pipelining toggle:
+//   0 = synchronous stock execution (forced when RELION_STOCK_PARITY=1)
+//   1 = overlapped CPU/GPU/MPI Multi-Body pipelining (default)
+//   2 = live self-check vs synchronous execution (fails loudly on mismatch)
+static int multibodyMstepPipeMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_MULTIBODY_MSTEP_PIPE");
+		if (e == NULL || e[0] == '\0')
+			return 1;
+		const int v = std::atoi(e);
+		return v < 0 ? 0 : (v > 2 ? 2 : v);
+	}();
+	return mode;
+}
 
 // I67 (adapted from genisvalentin/relion): fused 3D mask * reference + translation in one OpenMP pass,
 // avoiding the intermediate 3D volume and single-threaded applyGeometry.
@@ -2334,6 +2354,244 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, 
 
 	// Note that PPref.size() can be bigger than nr_bodies in multi-body refinement, due to extra PPrefs needed for overlapping bodies
 	// These only exist in PPref form, they are not needed for reconstructions, only for subtractions in getFourierTransformsAndCtfs
+	const int mstep_pipe = multibodyMstepPipeMode();
+	const bool do_mb_overlap_prep = (nr_bodies > 1 && n_ppref > 1 && mstep_pipe >= 1 && !in_parallel &&
+	                                 (do_gpu || mstep_pipe == 2));
+
+	auto prepareBodyVolume = [&](int cls, MultidimArray<RFLOAT> &out_vol, MultidimArray<RFLOAT> &mask_scratch, int prep_threads)
+	{
+		// ibody deals with overlapping bodies here, as cls can be larger than nr_bodies when bodies overlap,
+		// but there are only nr_bodies Iref; ibody is the number of the original body (max nr_bodies)
+		const int ibody = pointer_body_overlap_inv[cls];
+		// Full-grid mask view (bit-exact expansion when masks are stored compactly; preserves RELION_MULTIBODY_HOST_MEM=2 checks)
+		const MultidimArray<RFLOAT> &mask_i = bodyMaskFull(cls, mask_scratch);
+		const int i67 = i67Mode();
+		if (i67 == 1 && Iref[ibody].sameShape(mask_i) && Iref[ibody].getDim() == 3)
+		{
+			i67MaskTranslate(Iref[ibody], mask_i, -com_bodies[ibody], out_vol, prep_threads);
+		}
+		else
+		{
+			MultidimArray<RFLOAT> tmp_masked;
+			if (Iref[ibody].sameShape(mask_i))
+			{
+				tmp_masked.reshape(Iref[ibody]);
+				const long int nsz = (long int)MULTIDIM_SIZE(Iref[ibody]);
+				const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[ibody]);
+				const RFLOAT *msk_p = MULTIDIM_ARRAY(mask_i);
+				RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
+				const bool use_omp_mul = (nsz > 65536 && prep_threads > 1)
+#ifdef _OPENMP
+					&& !omp_in_parallel()
+#endif
+					;
+				#pragma omp parallel for schedule(static) num_threads(prep_threads) if(use_omp_mul)
+				for (long int n = 0; n < nsz; n++)
+					dst_p[n] = ref_p[n] * msk_p[n];
+			}
+			else
+			{
+				tmp_masked = Iref[ibody] * mask_i;
+			}
+			out_vol.reshape(tmp_masked);
+			translate(tmp_masked, out_vol, -com_bodies[ibody], DONT_WRAP);
+			if (i67 == 2 && Iref[ibody].sameShape(mask_i) && Iref[ibody].getDim() == 3)
+			{
+				MultidimArray<RFLOAT> fused;
+				i67MaskTranslate(Iref[ibody], mask_i, -com_bodies[ibody], fused, prep_threads);
+				if (!fused.sameShape(out_vol) || STARTINGX(fused) != STARTINGX(out_vol) ||
+				    STARTINGY(fused) != STARTINGY(out_vol) || STARTINGZ(fused) != STARTINGZ(out_vol) ||
+				    std::memcmp(MULTIDIM_ARRAY(fused), MULTIDIM_ARRAY(out_vol), MULTIDIM_SIZE(out_vol) * sizeof(RFLOAT)) != 0)
+					REPORT_ERROR("I67_CHECK: fused mask x reference + translation differs from stock");
+			}
+		}
+	};
+
+	if (do_mb_overlap_prep)
+	{
+		// SPA-4: Overlap CPU body mask expansion + i67MaskTranslate for next heavy body/overlap entry
+		// with GPU computeFourierTransformMap for the current entry. Strictly read-only shared inputs
+		// (Iref, masks_bodies, com_bodies, pointer_body_overlap_inv); disjoint per-stage output buffers.
+		auto findNextHeavy = [&](int start_cls) -> int {
+			for (int c = start_cls; c < n_ppref; c++)
+			{
+				if (PPrefRank.size() <= 1 || PPrefRank[c])
+					return c;
+			}
+			return -1;
+		};
+
+		MultidimArray<RFLOAT> cur_mask_view, next_mask_view;
+		MultidimArray<RFLOAT> vol_buf[2];
+		int cur_slot = 0;
+		int next_slot = 1;
+		std::thread prep_thread;
+		std::exception_ptr prep_exc = nullptr;
+		int prefetched_cls = -1;
+		bool logged_pipe_check = false;
+
+		struct PrepThreadGuard
+		{
+			std::thread &th;
+			~PrepThreadGuard()
+			{
+				if (th.joinable())
+					th.join();
+			}
+		} prep_guard{prep_thread};
+
+		const int prep_thr = do_gpu ? nr_threads : std::max(1, nr_threads / 2);
+
+		// If leading entries are !do_heavy, prefetch the first heavy entry concurrently with them
+		const int first_heavy = findNextHeavy(0);
+		if (first_heavy > 0)
+		{
+			prefetched_cls = first_heavy;
+			prep_exc = nullptr;
+			const int target_slot = next_slot;
+			prep_thread = std::thread([&, first_heavy, prep_thr, target_slot]() {
+				try
+				{
+					prepareBodyVolume(first_heavy, vol_buf[target_slot], next_mask_view, prep_thr);
+				}
+				catch (...)
+				{
+					prep_exc = std::current_exception();
+				}
+			});
+		}
+
+		for (int iclass = 0; iclass < n_ppref; iclass++)
+		{
+			const bool do_heavy = (PPrefRank.size() > 1) ? PPrefRank[iclass] : true;
+			MultidimArray<RFLOAT> dummy_noheavy;
+			MultidimArray<RFLOAT> *Irefp_ptr = &vol_buf[cur_slot];
+			bool was_overlapped = false;
+
+			if (!do_heavy)
+			{
+				if (ref_dim == 2)
+					dummy_noheavy.reshape(2, 2);
+				else
+					dummy_noheavy.reshape(2, 2, 2);
+				Irefp_ptr = &dummy_noheavy;
+			}
+			else
+			{
+				if (prefetched_cls == iclass)
+				{
+					if (prep_thread.joinable())
+						prep_thread.join();
+					if (prep_exc)
+					{
+						std::exception_ptr e = prep_exc;
+						prep_exc = nullptr;
+						prefetched_cls = -1;
+						std::rethrow_exception(e);
+					}
+					std::swap(cur_slot, next_slot);
+					Irefp_ptr = &vol_buf[cur_slot];
+					prefetched_cls = -1;
+					was_overlapped = true;
+				}
+				else
+				{
+					prepareBodyVolume(iclass, vol_buf[cur_slot], cur_mask_view, nr_threads);
+					Irefp_ptr = &vol_buf[cur_slot];
+				}
+
+				if (mstep_pipe == 2 && was_overlapped)
+				{
+					MultidimArray<RFLOAT> sync_vol;
+					prepareBodyVolume(iclass, sync_vol, cur_mask_view, nr_threads);
+					const MultidimArray<RFLOAT> &cur_vol = *Irefp_ptr;
+					if (!cur_vol.sameShape(sync_vol) ||
+					    STARTINGX(cur_vol) != STARTINGX(sync_vol) ||
+					    STARTINGY(cur_vol) != STARTINGY(sync_vol) ||
+					    STARTINGZ(cur_vol) != STARTINGZ(sync_vol))
+					{
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: overlapped mask/translate shape mismatch on entry "
+						             + integerToString(iclass));
+					}
+					const long int nsz = (long int)MULTIDIM_SIZE(cur_vol);
+					const RFLOAT *p_ov = MULTIDIM_ARRAY(cur_vol);
+					const RFLOAT *p_sy = MULTIDIM_ARRAY(sync_vol);
+					double max_abs = 0.0;
+					for (long int n = 0; n < nsz; n++)
+					{
+						const double vo = (double)p_ov[n];
+						const double vs = (double)p_sy[n];
+						if (!std::isfinite(vo) || !std::isfinite(vs))
+							REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: non-finite voxel in overlapped mask/translate on entry "
+							             + integerToString(iclass));
+						const double d = std::fabs(vo - vs);
+						if (d > max_abs)
+							max_abs = d;
+					}
+					if (max_abs > 1e-12)
+					{
+						REPORT_ERROR("RELION_MULTIBODY_MSTEP_PIPE=2 self-check FAILED: overlapped mask/translate max_abs="
+						             + std::to_string(max_abs) + " > 1e-12 on entry " + integerToString(iclass));
+					}
+					if (!logged_pipe_check)
+					{
+						logged_pipe_check = true;
+						std::cout << " [RELION_MULTIBODY_MSTEP_PIPE=2] MASK_TRANSLATE PASS (entry=" << iclass
+						          << ", max_abs=" << max_abs << ")" << std::endl;
+					}
+				}
+
+				// Launch background CPU mask+translate for the NEXT heavy entry concurrently with GPU FFT of iclass
+				const int next_heavy = findNextHeavy(iclass + 1);
+				if (next_heavy >= 0)
+				{
+					prefetched_cls = next_heavy;
+					prep_exc = nullptr;
+					const int target_slot = next_slot;
+					prep_thread = std::thread([&, next_heavy, prep_thr, target_slot]() {
+						try
+						{
+							prepareBodyVolume(next_heavy, vol_buf[target_slot], next_mask_view, prep_thr);
+						}
+						catch (...)
+						{
+							prep_exc = std::current_exception();
+						}
+					});
+				}
+			}
+
+			void *dst_tex = (dst_tex_arrays_3d != NULL && iclass < (int)dst_tex_arrays_3d->size())
+			                ? (*dst_tex_arrays_3d)[iclass] : NULL;
+			bool direct_ok = false;
+
+			if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+			{
+				PPref[iclass].computeFourierTransformMap(
+					*Irefp_ptr, tau2_class[iclass], current_size, nr_threads, true, do_heavy,
+					min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, gpu_device_id,
+					NULL, dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
+			}
+			else
+			{
+				MultidimArray<RFLOAT> dummy;
+				PPref[iclass].computeFourierTransformMap(
+					*Irefp_ptr, dummy, current_size, nr_threads, true, do_heavy,
+					min_ires, fourier_mask, do_gpu, free_gpu_memory_bytes, gpu_device_id,
+					NULL, dst_tex, (did_direct_uploads != NULL ? &direct_ok : NULL));
+			}
+
+			if (did_direct_uploads != NULL)
+				(*did_direct_uploads)[iclass] = direct_ok;
+		}
+
+		if (prep_thread.joinable())
+			prep_thread.join();
+		if (prep_exc)
+			std::rethrow_exception(prep_exc);
+		return;
+	}
+
 	MultidimArray<RFLOAT> body_mask_view; // reused full-grid buffer for compact body masks
 	for (int iclass = 0; iclass < n_ppref; iclass++)
 	{
@@ -2353,51 +2611,7 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, 
 		}
 		else if (nr_bodies > 1)
 		{
-			// ibody deals with overlapping bodies here, as iclass can be larger than nr_bodies when bodies overlap,
-			// but there are only nr_bodies Iref; ibody is the number of the original body (max nr_bodies)
-			int ibody = pointer_body_overlap_inv[iclass];
-			// Full-grid mask view (bit-exact expansion when masks are stored compactly)
-			const MultidimArray<RFLOAT> &mask_i = bodyMaskFull(iclass, body_mask_view);
-			const int i67 = i67Mode();
-			if (i67 == 1 && Iref[ibody].sameShape(mask_i) && Iref[ibody].getDim() == 3)
-			{
-				i67MaskTranslate(Iref[ibody], mask_i, -com_bodies[ibody], Irefp_storage, nr_threads);
-			}
-			else
-			{
-				MultidimArray<RFLOAT> tmp_masked;
-				if (Iref[ibody].sameShape(mask_i))
-				{
-					tmp_masked.reshape(Iref[ibody]);
-					const long int nsz = (long int)MULTIDIM_SIZE(Iref[ibody]);
-					const RFLOAT *ref_p = MULTIDIM_ARRAY(Iref[ibody]);
-					const RFLOAT *msk_p = MULTIDIM_ARRAY(mask_i);
-					RFLOAT *dst_p = MULTIDIM_ARRAY(tmp_masked);
-					const bool use_omp_mul = (nsz > 65536)
-#ifdef _OPENMP
-						&& !omp_in_parallel()
-#endif
-						;
-					#pragma omp parallel for schedule(static) num_threads(nr_threads) if(use_omp_mul)
-					for (long int n = 0; n < nsz; n++)
-						dst_p[n] = ref_p[n] * msk_p[n];
-				}
-				else
-				{
-					tmp_masked = Iref[ibody] * mask_i;
-				}
-				Irefp_storage.reshape(tmp_masked);
-				translate(tmp_masked, Irefp_storage, -com_bodies[ibody], DONT_WRAP);
-				if (i67 == 2 && Iref[ibody].sameShape(mask_i) && Iref[ibody].getDim() == 3)
-				{
-					MultidimArray<RFLOAT> fused;
-					i67MaskTranslate(Iref[ibody], mask_i, -com_bodies[ibody], fused, nr_threads);
-					if (!fused.sameShape(Irefp_storage) || STARTINGX(fused) != STARTINGX(Irefp_storage) ||
-					    STARTINGY(fused) != STARTINGY(Irefp_storage) || STARTINGZ(fused) != STARTINGZ(Irefp_storage) ||
-					    std::memcmp(MULTIDIM_ARRAY(fused), MULTIDIM_ARRAY(Irefp_storage), MULTIDIM_SIZE(Irefp_storage) * sizeof(RFLOAT)) != 0)
-						REPORT_ERROR("I67_CHECK: fused mask x reference + translation differs from stock");
-				}
-			}
+			prepareBodyVolume(iclass, Irefp_storage, body_mask_view, nr_threads);
 		}
 		else if (focused_mask != NULL && NZYXSIZE(*focused_mask) > 0)
 		{

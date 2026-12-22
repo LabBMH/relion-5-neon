@@ -91,6 +91,27 @@
 
 #define NR_CLASS_MUTEXES 5
 
+// SPA-3: Parallel startup noise / init-blobs / initial low-pass filter toggle:
+//   RELION_INIT_PAR = 1 (default): parallelize independent startup loops with OpenMP
+//                   = 0          : strict serial stock path (also forced when RELION_STOCK_PARITY=1)
+//                   = 2          : parallel + live bit-exact/1e-12 verification against serial path
+static int getInitParMode()
+{
+    static const int mode = []() {
+        const char *sp = std::getenv("RELION_STOCK_PARITY");
+        if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+            return 0;
+        const char *e = std::getenv("RELION_INIT_PAR");
+        if (e == nullptr || e[0] == '\0')
+            return 1;
+        int v = std::atoi(e);
+        if (v < 0) v = 0;
+        if (v > 2) v = 2;
+        return v;
+    }();
+    return mode;
+}
+
 //Some global threads management variables
 static omp_lock_t global_mutex2[NR_CLASS_MUTEXES] = {};
 static omp_lock_t global_mutex;
@@ -4153,43 +4174,139 @@ void MlOptimiser::initialiseReferences()
 
         if (do_init_blobs && fn_ref == "None" && !(mydata.is_tomo || mymodel.data_dim == 3))
         {
+            const int init_par = getInitParMode();
+            const bool run_par = (init_par >= 1 && mymodel.nr_classes > 1 && nr_threads > 1);
             bool is_helical_segment =
                     (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
             RFLOAT diameter = particle_diameter / mymodel.pixel_size;
-            for (unsigned i = 0; i < mymodel.nr_classes; i++)
-            {
+
+            auto makeBlobsOneClass = [&](unsigned i, MultidimArray<RFLOAT> &target_ref) {
                 if (mymodel.pdf_class[i] > 0. || !do_som)
                 {
+                    // Pure counter-based Philox4x32 stream keyed by (random_seed, RANDOM_BLOBS, i):
+                    // zero global RNG state, 100% thread-safe and bit-identical to serial execution.
                     RandomStream rng(random_seed, RANDOM_BLOBS, i);
-                    MultidimArray<RFLOAT> blobs_pos(mymodel.Iref[i]), blobs_neg(mymodel.Iref[i]);
+                    MultidimArray<RFLOAT> blobs_pos(target_ref), blobs_neg(target_ref);
                     if (mymodel.ref_dim == 2)
                     {
                         SomGraph::make_blobs_2d(
-                                blobs_pos, mymodel.Iref[i], 40,
+                                blobs_pos, target_ref, 40,
                                 diameter, is_helical_segment, rng);
                         SomGraph::make_blobs_2d(
-                                blobs_neg, mymodel.Iref[i], 40,
+                                blobs_neg, target_ref, 40,
                                 diameter, is_helical_segment, rng);
                     }
                     else
                     {
                         SomGraph::make_blobs_3d(
-                                blobs_pos, mymodel.Iref[i], 40,
+                                blobs_pos, target_ref, 40,
                                 diameter, is_helical_segment, rng);
                         SomGraph::make_blobs_3d(
-                                blobs_neg, mymodel.Iref[i], 40,
+                                blobs_neg, target_ref, 40,
                                 diameter, is_helical_segment, rng);
                     }
                     //Maintain standard deviation
-                    RFLOAT std = SomGraph::std(mymodel.Iref[i]);
-                    mymodel.Iref[i] = blobs_pos - blobs_neg / 2;
-                    mymodel.Iref[i] *= std / SomGraph::std(mymodel.Iref[i]);
+                    RFLOAT std = SomGraph::std(target_ref);
+                    target_ref = blobs_pos - blobs_neg / 2;
+                    target_ref *= std / SomGraph::std(target_ref);
                 }
+            };
+
+            if (run_par)
+            {
+                std::vector<MultidimArray<RFLOAT> > ref_blobs_chk;
+                if (init_par == 2)
+                    ref_blobs_chk = mymodel.Iref;
+
+                std::exception_ptr eptr = nullptr;
+                std::atomic<bool> has_exc(false);
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nr_threads, (int)mymodel.nr_classes))
+                for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                {
+                    if (has_exc.load(std::memory_order_acquire))
+                        continue;
+                    try
+                    {
+                        makeBlobsOneClass(i, mymodel.Iref[i]);
+                    }
+                    catch (...)
+                    {
+                        #pragma omp critical(MlOpt_initblobs_exc)
+                        {
+                            if (!eptr)
+                                eptr = std::current_exception();
+                            has_exc.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+                if (eptr)
+                    std::rethrow_exception(eptr);
+
+                if (init_par == 2)
+                {
+                    double max_abs = 0.0;
+                    for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                    {
+                        makeBlobsOneClass(i, ref_blobs_chk[i]);
+                        const RFLOAT *gp = MULTIDIM_ARRAY(mymodel.Iref[i]);
+                        const RFLOAT *rp = MULTIDIM_ARRAY(ref_blobs_chk[i]);
+                        const long int nsz = MULTIDIM_SIZE(mymodel.Iref[i]);
+                        for (long int n = 0; n < nsz; n++)
+                        {
+                            const double gv = (double)gp[n], rv = (double)rp[n];
+                            if (!std::isfinite(gv) || !std::isfinite(rv))
+                                REPORT_ERROR("RELION_INIT_PAR=2 init-blobs verification failed: non-finite value");
+                            max_abs = std::max(max_abs, std::fabs(gv - rv));
+                        }
+                    }
+                    if (max_abs > 1e-12)
+                        REPORT_ERROR("RELION_INIT_PAR=2 init-blobs mismatch vs serial: max_abs=" + std::to_string(max_abs));
+                }
+            }
+            else
+            {
+                for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                    makeBlobsOneClass(i, mymodel.Iref[i]);
             }
 
             initialLowPassFilterReferences();
-            for (unsigned i = 0; i < mymodel.nr_classes; i++)
-                softMaskOutsideMap(mymodel.Iref[i], diameter / 2., (RFLOAT) width_mask_edge);
+
+            if (run_par)
+            {
+                std::vector<MultidimArray<RFLOAT> > ref_mask_chk;
+                if (init_par == 2)
+                    ref_mask_chk = mymodel.Iref;
+
+                #pragma omp parallel for schedule(static) num_threads(std::min(nr_threads, (int)mymodel.nr_classes))
+                for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                    softMaskOutsideMap(mymodel.Iref[i], diameter / 2., (RFLOAT) width_mask_edge);
+
+                if (init_par == 2)
+                {
+                    double max_abs = 0.0;
+                    for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                    {
+                        softMaskOutsideMap(ref_mask_chk[i], diameter / 2., (RFLOAT) width_mask_edge);
+                        const RFLOAT *gp = MULTIDIM_ARRAY(mymodel.Iref[i]);
+                        const RFLOAT *rp = MULTIDIM_ARRAY(ref_mask_chk[i]);
+                        const long int nsz = MULTIDIM_SIZE(mymodel.Iref[i]);
+                        for (long int n = 0; n < nsz; n++)
+                        {
+                            const double gv = (double)gp[n], rv = (double)rp[n];
+                            if (!std::isfinite(gv) || !std::isfinite(rv))
+                                REPORT_ERROR("RELION_INIT_PAR=2 init-blobs softMask verification failed: non-finite value");
+                            max_abs = std::max(max_abs, std::fabs(gv - rv));
+                        }
+                    }
+                    if (max_abs > 1e-12)
+                        REPORT_ERROR("RELION_INIT_PAR=2 init-blobs softMask mismatch vs serial: max_abs=" + std::to_string(max_abs));
+                }
+            }
+            else
+            {
+                for (unsigned i = 0; i < (unsigned)mymodel.nr_classes; i++)
+                    softMaskOutsideMap(mymodel.Iref[i], diameter / 2., (RFLOAT) width_mask_edge);
+            }
         }
     }
 }
@@ -4250,8 +4367,15 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
     }
     wsum_model.initZeros();
 
+    const int init_par_mode = getInitParMode();
     const bool is_helical_segment_global = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
-    bool use_fast_spa = (!mydata.is_tomo && !mydata.is_3D && mymodel.data_dim == 2 && !is_helical_segment_global && mydata.numberOfParticles() > 0);
+    bool use_fast_spa = (init_par_mode >= 1 && !mydata.is_tomo && !mydata.is_3D && mymodel.data_dim == 2 && !is_helical_segment_global && mydata.numberOfParticles() > 0);
+    bool verify_init_par_noise = false;
+    MultidimArray<RFLOAT> par_Mavg_chk;
+    std::vector<MultidimArray<RFLOAT> > par_sigma2_chk;
+    std::vector<RFLOAT> par_sumw_chk;
+    std::vector<MultidimArray<Complex> > par_bpref_data_chk;
+    std::vector<MultidimArray<RFLOAT> > par_bpref_weight_chk;
     std::vector<long int> fast_part_ids;
     std::vector<long int> fast_part_sorted_ids;
     std::vector<int> fast_optics_groups;
@@ -4295,6 +4419,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
 
     if (use_fast_spa && !fast_part_ids.empty())
     {
+        const bool saved_dont_raise_norm_error = dont_raise_norm_error;
         ScopedFftwPlanThreads fftw_guard(1);
 
         const bool build_initial_refs = (fn_ref == "None");
@@ -4308,15 +4433,10 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
         const int spectral_size = (mymodel.ori_size / 2) + 1;
         const int nthreads = XMIPP_MAX(1, nr_threads);
         std::vector<MultidimArray<RFLOAT> > t_Mavg(nthreads);
-        std::vector<std::vector<MultidimArray<RFLOAT> > > t_sigma2(nthreads);
-        std::vector<std::vector<RFLOAT> > t_sumw(nthreads, std::vector<RFLOAT>(mymodel.nr_optics_groups, 0.));
         for (int t = 0; t < nthreads; t++)
         {
             t_Mavg[t].initZeros(mymodel.ori_size, mymodel.ori_size);
             t_Mavg[t].setXmippOrigin();
-            t_sigma2[t].resize(mymodel.nr_optics_groups);
-            for (int og = 0; og < mymodel.nr_optics_groups; og++)
-                t_sigma2[t][og].initZeros(spectral_size);
         }
 
         // Precompute exact 2D radial shell counts for (ori_size, spectral_size)
@@ -4339,6 +4459,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
         const size_t chunk_size = 256;
         std::vector<FileName> chunk_fns;
         std::vector<MultidimArray<RFLOAT> > chunk_imgs;
+        std::vector<RFLOAT> chunk_ind_spec;
         std::vector<CTF> chunk_ctfs;
         std::vector<MultidimArray<Complex> > chunk_Fimg;
         std::vector<MultidimArray<RFLOAT> > chunk_Fctf;
@@ -4352,6 +4473,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
             const size_t c_len = c_end - c0;
 
             chunk_fns.resize(c_len);
+            chunk_ind_spec.assign(c_len * (size_t)spectral_size, (RFLOAT)0.);
             if (!(do_preread_images && do_parallel_disc_io))
             {
                 for (size_t ci = 0; ci < c_len; ci++)
@@ -4491,10 +4613,9 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                         }
                     }
 
-                    RFLOAT *lsig_p = MULTIDIM_ARRAY(t_sigma2[tid][optics_group]);
+                    RFLOAT *dst_spec = chunk_ind_spec.data() + ci * (size_t)spectral_size;
                     for (int idx = 0; idx < spectral_size; idx++)
-                        lsig_p[idx] += DIRECT_A1D_ELEM(ind_spectrum, idx) / DIRECT_A1D_ELEM(shell_count, idx);
-                    t_sumw[tid][optics_group] += 1.;
+                        dst_spec[idx] = DIRECT_A1D_ELEM(ind_spectrum, idx) / DIRECT_A1D_ELEM(shell_count, idx);
 
                     if (build_initial_refs)
                     {
@@ -4525,6 +4646,17 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     }
                 }
                 ltransformer.clear();
+            }
+
+            // Deterministic ascending part_id_sorted accumulation of sigma2_noise (bit-exact with serial path)
+            for (size_t ci = 0; ci < c_len; ci++)
+            {
+                const int og = fast_optics_groups[c0 + ci];
+                RFLOAT *dst_sig = MULTIDIM_ARRAY(wsum_model.sigma2_noise[og]);
+                const RFLOAT *src_sig = chunk_ind_spec.data() + ci * (size_t)spectral_size;
+                for (int idx = 0; idx < spectral_size; idx++)
+                    dst_sig[idx] += src_sig[idx];
+                wsum_model.sumw_group[og] += 1.;
             }
 
             // Deterministic per-class accumulation into BPref in ascending part_id_sorted order
@@ -4567,7 +4699,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
 
         dont_raise_norm_error = norm_warned.load();
 
-        // Deterministic reduction across threads
+        // Deterministic reduction of Mavg across threads
         RFLOAT *Mavg_p = MULTIDIM_ARRAY(Mavg);
         const long int mavg_sz = MULTIDIM_SIZE(Mavg);
         for (int t = 0; t < nthreads; t++)
@@ -4575,21 +4707,41 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
             const RFLOAT *src_p = MULTIDIM_ARRAY(t_Mavg[t]);
             for (long int n = 0; n < mavg_sz; n++)
                 Mavg_p[n] += src_p[n];
-            for (int og = 0; og < mymodel.nr_optics_groups; og++)
-            {
-                wsum_model.sigma2_noise[og] += t_sigma2[t][og];
-                wsum_model.sumw_group[og] += t_sumw[t][og];
-            }
         }
-        (void)aborted;
 
-        if (myverb > 0)
-            progress_bar(total_nr_particles_todo);
+        if (init_par_mode == 2 && !aborted)
+        {
+            // Snapshot parallel outputs and fall through to serial path for live parity verification
+            par_Mavg_chk = Mavg;
+            par_sigma2_chk = wsum_model.sigma2_noise;
+            par_sumw_chk = wsum_model.sumw_group;
+            if (build_initial_refs)
+            {
+                par_bpref_data_chk.resize(wsum_model.BPref.size());
+                par_bpref_weight_chk.resize(wsum_model.BPref.size());
+                for (size_t ic = 0; ic < wsum_model.BPref.size(); ic++)
+                {
+                    par_bpref_data_chk[ic] = wsum_model.BPref[ic].data;
+                    par_bpref_weight_chk[ic] = wsum_model.BPref[ic].weight;
+                }
+            }
+            verify_init_par_noise = true;
+            Mavg.initZeros();
+            wsum_model.initZeros();
+            nr_particles_done = 0;
+            std::fill(nr_particles_done_per_optics_group.begin(), nr_particles_done_per_optics_group.end(), 0);
+            dont_raise_norm_error = saved_dont_raise_norm_error;
+        }
+        else
+        {
+            if (myverb > 0)
+                progress_bar(total_nr_particles_todo);
 
 #ifdef DEBUG_INI
-        std::cerr<<"MlOptimiser::calculateSumOfPowerSpectraAndAverageImage Leaving"<<std::endl;
+            std::cerr<<"MlOptimiser::calculateSumOfPowerSpectraAndAverageImage Leaving"<<std::endl;
 #endif
-        return;
+            return;
+        }
     }
 
     bool is_done_all_optics_groups = false;
@@ -4881,6 +5033,84 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
     // Clear plans without calling global fftw_cleanup() (which destroys FFTW thread pool before iter 1!)
     transformer.clear();
 
+    if (verify_init_par_noise)
+    {
+        const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-4;
+        double max_mavg_err = 0.0, max_mavg_ref = 0.0;
+        const RFLOAT *gp = MULTIDIM_ARRAY(par_Mavg_chk);
+        const RFLOAT *rp = MULTIDIM_ARRAY(Mavg);
+        const long int msz = MULTIDIM_SIZE(Mavg);
+        for (long int n = 0; n < msz; n++)
+        {
+            const double gv = (double)gp[n], rv = (double)rp[n];
+            if (!std::isfinite(gv) || !std::isfinite(rv))
+                REPORT_ERROR("RELION_INIT_PAR=2 noise Mavg verification failed: non-finite value");
+            max_mavg_err = std::max(max_mavg_err, std::fabs(gv - rv));
+            max_mavg_ref = std::max(max_mavg_ref, std::fabs(rv));
+        }
+        if (max_mavg_err > tol * std::max(1.0, max_mavg_ref))
+            REPORT_ERROR("RELION_INIT_PAR=2 noise Mavg mismatch vs serial: max_abs=" + std::to_string(max_mavg_err));
+
+        for (int og = 0; og < mymodel.nr_optics_groups; og++)
+        {
+            if (std::fabs((double)par_sumw_chk[og] - (double)wsum_model.sumw_group[og]) > 1e-12)
+                REPORT_ERROR("RELION_INIT_PAR=2 noise sumw_group mismatch vs serial");
+            const RFLOAT *gs = MULTIDIM_ARRAY(par_sigma2_chk[og]);
+            const RFLOAT *rs = MULTIDIM_ARRAY(wsum_model.sigma2_noise[og]);
+            const long int ssz = MULTIDIM_SIZE(wsum_model.sigma2_noise[og]);
+            double max_serr = 0.0, max_sref = 0.0;
+            for (long int n = 0; n < ssz; n++)
+            {
+                const double gv = (double)gs[n], rv = (double)rs[n];
+                if (!std::isfinite(gv) || !std::isfinite(rv))
+                    REPORT_ERROR("RELION_INIT_PAR=2 noise sigma2_noise verification failed: non-finite value");
+                max_serr = std::max(max_serr, std::fabs(gv - rv));
+                max_sref = std::max(max_sref, std::fabs(rv));
+            }
+            if (max_serr > tol * std::max(1.0, max_sref))
+                REPORT_ERROR("RELION_INIT_PAR=2 noise sigma2_noise mismatch vs serial: max_abs=" + std::to_string(max_serr));
+        }
+
+        if (fn_ref == "None")
+        {
+            for (size_t ic = 0; ic < par_bpref_data_chk.size(); ic++)
+            {
+                const Complex *gd = MULTIDIM_ARRAY(par_bpref_data_chk[ic]);
+                const Complex *rd = MULTIDIM_ARRAY(wsum_model.BPref[ic].data);
+                const RFLOAT  *gw = MULTIDIM_ARRAY(par_bpref_weight_chk[ic]);
+                const RFLOAT  *rw = MULTIDIM_ARRAY(wsum_model.BPref[ic].weight);
+                const long int dsz = MULTIDIM_SIZE(wsum_model.BPref[ic].data);
+                double max_berr = 0.0, max_bref = 0.0;
+                for (long int n = 0; n < dsz; n++)
+                {
+                    if (!std::isfinite((double)gd[n].real) || !std::isfinite((double)gd[n].imag) || !std::isfinite((double)gw[n]) ||
+                        !std::isfinite((double)rd[n].real) || !std::isfinite((double)rd[n].imag) || !std::isfinite((double)rw[n]))
+                        REPORT_ERROR("RELION_INIT_PAR=2 noise BPref verification failed: non-finite value");
+                    max_berr = std::max(max_berr, std::fabs((double)gd[n].real - (double)rd[n].real));
+                    max_berr = std::max(max_berr, std::fabs((double)gd[n].imag - (double)rd[n].imag));
+                    max_berr = std::max(max_berr, std::fabs((double)gw[n]      - (double)rw[n]));
+                    max_bref = std::max(max_bref, std::fabs((double)rd[n].real));
+                    max_bref = std::max(max_bref, std::fabs((double)rd[n].imag));
+                    max_bref = std::max(max_bref, std::fabs((double)rw[n]));
+                }
+                if (max_berr > tol * std::max(1.0, max_bref))
+                    REPORT_ERROR("RELION_INIT_PAR=2 noise BPref mismatch vs serial: max_abs=" + std::to_string(max_berr));
+            }
+        }
+        // Keep verified parallel results
+        Mavg = par_Mavg_chk;
+        wsum_model.sigma2_noise = par_sigma2_chk;
+        wsum_model.sumw_group = par_sumw_chk;
+        if (fn_ref == "None")
+        {
+            for (size_t ic = 0; ic < par_bpref_data_chk.size(); ic++)
+            {
+                wsum_model.BPref[ic].data = par_bpref_data_chk[ic];
+                wsum_model.BPref[ic].weight = par_bpref_weight_chk[ic];
+            }
+        }
+    }
+
     if (myverb > 0)
         progress_bar(total_nr_particles_todo);
 
@@ -4907,10 +5137,14 @@ void MlOptimiser::setSigmaNoiseEstimatesAndSetAverageImage(MultidimArray<RFLOAT>
 
     if (fn_ref == "None")
     {
+        const int init_par = getInitParMode();
         const int nr_recons = mymodel.nr_classes * mymodel.nr_bodies;
         const bool use_gpu_recon = (do_gpu && !gpuDevices.empty());
-        if (mymodel.ref_dim == 2 && nr_recons > 1 && mymodel.nr_bodies == 1 && nr_threads > 1)
+        if (init_par >= 1 && mymodel.ref_dim == 2 && nr_recons > 1 && mymodel.nr_bodies == 1 && nr_threads > 1)
         {
+            BackProjector bp0_chk;
+            if (init_par == 2)
+                bp0_chk = wsum_model.BPref[0];
             ScopedFftwPlanThreads fftw_guard(1);
             std::exception_ptr eptr = nullptr;
             #pragma omp parallel num_threads(std::min(nr_threads, nr_recons))
@@ -4940,9 +5174,29 @@ void MlOptimiser::setSigmaNoiseEstimatesAndSetAverageImage(MultidimArray<RFLOAT>
             }
             if (eptr)
                 std::rethrow_exception(eptr);
+            if (init_par == 2)
+            {
+                MultidimArray<RFLOAT> ref0, dummy;
+                bp0_chk.reconstruct(ref0, gridding_nr_iter, false, dummy, 1., 1., -1, false, 0, false, 0, 0);
+                const RFLOAT *gp = MULTIDIM_ARRAY(mymodel.Iref[0]);
+                const RFLOAT *rp = MULTIDIM_ARRAY(ref0);
+                const long int nsz = MULTIDIM_SIZE(ref0);
+                const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-4;
+                double max_err = 0.0, max_ref = 0.0;
+                for (long int n = 0; n < nsz; n++)
+                {
+                    const double gv = (double)gp[n], rv = (double)rp[n];
+                    if (!std::isfinite(gv) || !std::isfinite(rv))
+                        REPORT_ERROR("RELION_INIT_PAR=2 initial 2D reconstruct verification failed: non-finite value");
+                    max_err = std::max(max_err, std::fabs(gv - rv));
+                    max_ref = std::max(max_ref, std::fabs(rv));
+                }
+                if (max_err > tol * std::max(1.0, max_ref))
+                    REPORT_ERROR("RELION_INIT_PAR=2 initial 2D reconstruct mismatch vs serial: max_abs=" + std::to_string(max_err));
+            }
             refs_are_ctf_corrected = true;
         }
-        else if (mymodel.ref_dim == 3 && use_gpu_recon && nr_recons > 1 && gpuDevices.size() > 1)
+        else if (init_par >= 1 && mymodel.ref_dim == 3 && use_gpu_recon && nr_recons > 1 && gpuDevices.size() > 1)
         {
             const int n_gpu_threads = std::min<int>((int)gpuDevices.size(), nr_recons);
             const int threads_per_gpu = std::max(1, nr_threads / n_gpu_threads);
@@ -5062,14 +5316,13 @@ void MlOptimiser::initialLowPassFilterReferences()
 
         // Make a soft (raised cosine) filter in Fourier space to prevent artefacts in real-space
         // The raised cosine goes through 0.5 at the filter frequency and has a width of width_mask_edge fourier pixels
-        RFLOAT radius = mymodel.ori_size * mymodel.pixel_size / ini_high;
-        radius -= WIDTH_FMASK_EDGE / 2.;
-        RFLOAT radius_p = radius + WIDTH_FMASK_EDGE;
-        FourierTransformer transformer;
-        MultidimArray<Complex > Faux;
-        for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
-        {
-            transformer.FourierTransform(mymodel.Iref[iclass], Faux);
+        const RFLOAT radius = mymodel.ori_size * mymodel.pixel_size / ini_high - WIDTH_FMASK_EDGE / 2.;
+        const RFLOAT radius_p = radius + WIDTH_FMASK_EDGE;
+        const int init_par = getInitParMode();
+        const bool run_par = (init_par >= 1 && mymodel.nr_classes > 1 && nr_threads > 1);
+
+        auto filterOneClass = [&](FourierTransformer &tr, MultidimArray<Complex> &Faux, MultidimArray<RFLOAT> &ref) {
+            tr.FourierTransform(ref, Faux);
             FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux)
             {
                 RFLOAT r = sqrt((RFLOAT)(kp*kp + ip*ip + jp*jp));
@@ -5082,7 +5335,78 @@ void MlOptimiser::initialLowPassFilterReferences()
                     DIRECT_A3D_ELEM(Faux, k, i, j) *= 0.5 - 0.5 * cos(PI * (radius_p - r) / WIDTH_FMASK_EDGE);
                 }
             }
-            transformer.inverseFourierTransform(Faux, mymodel.Iref[iclass]);
+            tr.inverseFourierTransform(Faux, ref);
+        };
+
+        if (run_par)
+        {
+            std::vector<MultidimArray<RFLOAT> > ref_lpf_chk;
+            if (init_par == 2)
+                ref_lpf_chk = mymodel.Iref;
+
+            ScopedFftwPlanThreads fftw_guard(1);
+            std::exception_ptr eptr = nullptr;
+            std::atomic<bool> has_exc(false);
+            #pragma omp parallel num_threads(std::min(nr_threads, mymodel.nr_classes))
+            {
+                FourierTransformer ltransformer;
+                MultidimArray<Complex> lFaux;
+                #pragma omp for schedule(static)
+                for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+                {
+                    if (has_exc.load(std::memory_order_acquire))
+                        continue;
+                    try
+                    {
+                        filterOneClass(ltransformer, lFaux, mymodel.Iref[iclass]);
+                    }
+                    catch (...)
+                    {
+                        #pragma omp critical(MlOpt_initlpf_exc)
+                        {
+                            if (!eptr)
+                                eptr = std::current_exception();
+                            has_exc.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+                ltransformer.clear();
+            }
+            if (eptr)
+                std::rethrow_exception(eptr);
+
+            if (init_par == 2)
+            {
+                FourierTransformer stransformer;
+                MultidimArray<Complex> sFaux;
+                const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-5;
+                double max_err = 0.0, max_ref = 0.0;
+                for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+                {
+                    filterOneClass(stransformer, sFaux, ref_lpf_chk[iclass]);
+                    const RFLOAT *gp = MULTIDIM_ARRAY(mymodel.Iref[iclass]);
+                    const RFLOAT *rp = MULTIDIM_ARRAY(ref_lpf_chk[iclass]);
+                    const long int nsz = MULTIDIM_SIZE(mymodel.Iref[iclass]);
+                    for (long int n = 0; n < nsz; n++)
+                    {
+                        const double gv = (double)gp[n], rv = (double)rp[n];
+                        if (!std::isfinite(gv) || !std::isfinite(rv))
+                            REPORT_ERROR("RELION_INIT_PAR=2 initialLowPassFilterReferences verification failed: non-finite value");
+                        max_err = std::max(max_err, std::fabs(gv - rv));
+                        max_ref = std::max(max_ref, std::fabs(rv));
+                    }
+                }
+                stransformer.clear();
+                if (max_err > tol * std::max(1.0, max_ref))
+                    REPORT_ERROR("RELION_INIT_PAR=2 initialLowPassFilterReferences mismatch vs serial: max_abs=" + std::to_string(max_err));
+            }
+        }
+        else
+        {
+            FourierTransformer transformer;
+            MultidimArray<Complex> Faux;
+            for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+                filterOneClass(transformer, Faux, mymodel.Iref[iclass]);
         }
 
     }
@@ -6354,8 +6678,15 @@ void MlOptimiser::expectation()
                     {
                         if (b->backprojectors[j].isCompact())
                         {
-                            ptrs_ok = false;
-                            break;
+                            if (mymodel.ref_dim == 3 && bpCompactMode() >= 1)
+                            {
+                                bp_views[i].setCompactFrom(j, b->backprojectors[j]);
+                            }
+                            else
+                            {
+                                ptrs_ok = false;
+                                break;
+                            }
                         }
                         b->backprojectors[j].flushInnerToMdl();
                         bp_views[i].d_real[j] = b->backprojectors[j].d_mdlReal;
@@ -7628,11 +7959,22 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
                     const char *e = std::getenv("RELION_E1_BATCH_FINE");
                     return (e && *e) ? (std::atoi(e) != 0) : true;
                 }();
-                static const long e1_max_p = [] {
-                    const char *e = std::getenv("RELION_E1_MAX_P");
-                    long v = (e && *e) ? std::atol(e) : 14000L;
-                    return (v < 1L) ? 1L : v;
-                }();
+                long e1_max_p = e2::e1MaxStandaloneP(-1);
+                if (!accDataBundles.empty())
+                {
+                    long min_cap = std::numeric_limits<long>::max();
+                    for (size_t bi = 0; bi < accDataBundles.size(); bi++)
+                    {
+                        MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[bi];
+                        if (b != NULL)
+                        {
+                            const long c = e2::e1MaxStandaloneP(b->device_id);
+                            if (c < min_cap) min_cap = c;
+                        }
+                    }
+                    if (min_cap < std::numeric_limits<long>::max())
+                        e1_max_p = min_cap;
+                }
                 if (e1_on && coarse_pixels_min <= e1_max_p &&
                     adaptive_oversampling > 0 && adaptive_fraction < 1.0 &&
                     !is_som_iter && !((iter == 1 && do_firstiter_cc) || do_always_cc))

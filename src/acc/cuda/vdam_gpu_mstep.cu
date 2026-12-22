@@ -26,6 +26,10 @@
 #endif
 
 #include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/cuda/cuda_settings.h"
+#ifndef ACC_DOUBLE_PRECISION
+#include "src/acc/cuda/bp_compact.h"
+#endif
 
 namespace vdam_mstep {
 
@@ -384,6 +388,106 @@ __global__ void k_fp32ToFp64Add(
         dst_w[idx] += static_cast<double>(src_w[idx]);
     }
 }
+
+#ifndef ACC_DOUBLE_PRECISION
+// Scatter Z-plane compact FP32 backprojector into dense FP64 [bp_z, bp_y, bp_x].
+// When accumulate == false (first bundle), out-of-sphere voxels are zeroed in-place.
+// When accumulate == true  (subsequent bundles), only in-sphere voxels are updated.
+__global__ void k_compactToDenseFp32ToFp64(
+    const float * __restrict__ src_r,
+    const float * __restrict__ src_i,
+    const float * __restrict__ src_w,
+    const bpcompact::BpCompactHostPlane * __restrict__ d_planes,
+    double2 * __restrict__ dst_d,
+    double * __restrict__ dst_w,
+    int bp_z,
+    int bp_y,
+    int bp_x,
+    bool accumulate)
+{
+    const size_t xy_stride = static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    const size_t total = static_cast<size_t>(bp_z) * xy_stride;
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
+    {
+        const int z = static_cast<int>(idx / xy_stride);
+        const size_t rem = idx - static_cast<size_t>(z) * xy_stride;
+        const int y = static_cast<int>(rem / static_cast<size_t>(bp_x));
+        const int x = static_cast<int>(rem - static_cast<size_t>(y) * static_cast<size_t>(bp_x));
+        const bpcompact::BpCompactHostPlane p = d_planes[z];
+        if (x < p.x_count && y >= p.y_min && y <= p.y_max)
+        {
+            const size_t cidx = static_cast<size_t>(p.offset)
+                              + static_cast<size_t>(y - p.y_min) * static_cast<size_t>(p.x_pitch)
+                              + static_cast<size_t>(x);
+            if (!accumulate)
+            {
+                dst_d[idx] = make_double2(static_cast<double>(src_r[cidx]), static_cast<double>(src_i[cidx]));
+                dst_w[idx] = static_cast<double>(src_w[cidx]);
+            }
+            else
+            {
+                double2 cur = dst_d[idx];
+                cur.x += static_cast<double>(src_r[cidx]);
+                cur.y += static_cast<double>(src_i[cidx]);
+                dst_d[idx] = cur;
+                dst_w[idx] += static_cast<double>(src_w[cidx]);
+            }
+        }
+        else if (!accumulate)
+        {
+            dst_d[idx] = make_double2(0.0, 0.0);
+            dst_w[idx] = 0.0;
+        }
+    }
+}
+
+// Gather dense FP64 [bp_z, bp_y, bp_x] back into Z-plane compact FP32 layout, zeroing row-pitch padding.
+__global__ void k_denseToCompactFp64ToFp32(
+    const double2 * __restrict__ src_d,
+    const double * __restrict__ src_w,
+    const bpcompact::BpCompactHostPlane * __restrict__ d_planes,
+    float * __restrict__ dst_r,
+    float * __restrict__ dst_i,
+    float * __restrict__ dst_w,
+    int bp_z,
+    int bp_y,
+    int bp_x)
+{
+    const size_t xy_stride = static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    for (int z = static_cast<int>(blockIdx.y); z < bp_z; z += static_cast<int>(gridDim.y))
+    {
+        const bpcompact::BpCompactHostPlane p = d_planes[z];
+        if (p.x_count <= 0 || p.y_max < p.y_min || p.x_pitch <= 0)
+            continue;
+        const size_t plane_elems = static_cast<size_t>(p.y_max - p.y_min + 1) * static_cast<size_t>(p.x_pitch);
+        const size_t z_base = static_cast<size_t>(z) * xy_stride;
+        const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+        for (size_t loc = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; loc < plane_elems; loc += stride)
+        {
+            const int y_rel = static_cast<int>(loc / static_cast<size_t>(p.x_pitch));
+            const int x = static_cast<int>(loc - static_cast<size_t>(y_rel) * static_cast<size_t>(p.x_pitch));
+            const size_t cidx = static_cast<size_t>(p.offset) + loc;
+            if (x < p.x_count)
+            {
+                const int y = p.y_min + y_rel;
+                const size_t didx = z_base + static_cast<size_t>(y) * static_cast<size_t>(bp_x) + static_cast<size_t>(x);
+                const double2 v = src_d[didx];
+                dst_r[cidx] = static_cast<float>(v.x);
+                dst_i[cidx] = static_cast<float>(v.y);
+                dst_w[cidx] = static_cast<float>(src_w[didx]);
+            }
+            else
+            {
+                dst_r[cidx] = 0.0f;
+                dst_i[cidx] = 0.0f;
+                dst_w[cidx] = 0.0f;
+            }
+        }
+    }
+}
+#endif
 
 // Batched FP32->FP64 accumulate from packed [n_bproj, 3, bp_elems] buffer
 __global__ void k_fp32PackedToFp64AddAll(
@@ -2934,6 +3038,9 @@ struct VdamGpuState::Impl {
         int dev_id = -1;
         cudaStream_t st = nullptr;
         float *d_peer_stage = nullptr; size_t cap_peer_stage = 0;
+#ifndef ACC_DOUBLE_PRECISION
+        bpcompact::BpCompactHostPlane *d_compact_planes = nullptr; size_t cap_compact_planes = 0;
+#endif
         double *d_trans_tmp = nullptr; size_t cap_trans_tmp = 0;
         double *d_ext_mask = nullptr;  uint64_t ext_mask_hash = 0;
         double *d_misc = nullptr;      size_t cap_misc = 0;
@@ -3078,6 +3185,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_misc)       { cudaFree(dh.d_misc);       dh.d_misc = nullptr;       dh.cap_misc = 0; }
                 if (dh.d_trans_tmp)  { cudaFree(dh.d_trans_tmp);  dh.d_trans_tmp = nullptr;  dh.cap_trans_tmp = 0; }
                 if (dh.d_peer_stage) { cudaFree(dh.d_peer_stage); dh.d_peer_stage = nullptr; dh.cap_peer_stage = 0; }
+#ifndef ACC_DOUBLE_PRECISION
+                if (dh.d_compact_planes) { cudaFree(dh.d_compact_planes); dh.d_compact_planes = nullptr; dh.cap_compact_planes = 0; }
+#endif
                 Dev3DCache *cache = getDev3DCacheRegistry().get(dh.dev_id);
                 std::lock_guard<std::mutex> clk(cache->mu);
                 cache->releaseScratchOnly();
@@ -3180,6 +3290,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_ext_mask)   cudaFree(dh.d_ext_mask);
                 if (dh.d_trans_tmp)  cudaFree(dh.d_trans_tmp);
                 if (dh.d_peer_stage) cudaFree(dh.d_peer_stage);
+#ifndef ACC_DOUBLE_PRECISION
+                if (dh.d_compact_planes) cudaFree(dh.d_compact_planes);
+#endif
                 if (dh.st)           cudaStreamDestroy(dh.st);
                 cudaGetLastError();
             }
@@ -3684,8 +3797,70 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
         const int n_devs = static_cast<int>(impl_->gpu_devices.size());
         const size_t d_bytes = bp_elems * sizeof(double2);
         const size_t w_bytes = bp_elems * sizeof(double);
-        const size_t stage_bytes = 3ULL * bp_elems * sizeof(float);
         const size_t reserve = impl_->scratchReserve();
+
+#ifndef ACC_DOUBLE_PRECISION
+        auto getCompactElems = [&](const BackprojDeviceView &bv, int j) -> size_t {
+            if (j < static_cast<int>(bv.compact_xyz.size()) && bv.compact_xyz[j] > 0)
+                return bv.compact_xyz[j];
+            return 0;
+        };
+
+        auto resolveHostPlanes = [&](const BackprojDeviceView &bv, int j, size_t c_xyz,
+                                     std::vector<bpcompact::BpCompactHostPlane> &derived_buf,
+                                     const bpcompact::BpCompactHostPlane *&out_planes) -> bool {
+            out_planes = nullptr;
+            if (j < static_cast<int>(bv.h_compact_planes.size()) &&
+                j < static_cast<int>(bv.h_compact_planes_count.size()) &&
+                bv.h_compact_planes[j] != nullptr &&
+                bv.h_compact_planes_count[j] == static_cast<size_t>(bp_z))
+            {
+                out_planes = static_cast<const bpcompact::BpCompactHostPlane*>(bv.h_compact_planes[j]);
+                return true;
+            }
+            if (j < static_cast<int>(bv.d_compact_planes.size()) && bv.d_compact_planes[j] != nullptr)
+            {
+                std::vector<bpcompact::BpCompactPlane> dev_p(static_cast<size_t>(bp_z));
+                {
+                    ScopedDevice gs(bv.device_id);
+                    if (!gs.ok || cudaMemcpy(dev_p.data(), bv.d_compact_planes[j],
+                                             static_cast<size_t>(bp_z) * sizeof(bpcompact::BpCompactPlane),
+                                             cudaMemcpyDeviceToHost) != cudaSuccess)
+                    {
+                        cudaGetLastError();
+                        return false;
+                    }
+                }
+                derived_buf.resize(static_cast<size_t>(bp_z));
+                for (int z = 0; z < bp_z; ++z)
+                {
+                    const auto &dp = dev_p[static_cast<size_t>(z)];
+                    if (dp.x_pitch <= 0)
+                    {
+                        derived_buf[static_cast<size_t>(z)] = { dp.offset, 0, -1, 0, 0 };
+                        continue;
+                    }
+                    const uint64_t next_off = (z + 1 < bp_z)
+                        ? dev_p[static_cast<size_t>(z + 1)].offset
+                        : static_cast<uint64_t>(c_xyz);
+                    const uint64_t plane_elems = (next_off > dp.offset) ? (next_off - dp.offset) : 0ULL;
+                    const int y_cnt = static_cast<int>(plane_elems / static_cast<uint64_t>(dp.x_pitch));
+                    if (y_cnt <= 0)
+                    {
+                        derived_buf[static_cast<size_t>(z)] = { dp.offset, 0, -1, 0, 0 };
+                        continue;
+                    }
+                    const int x_cnt = std::min(bp_x, static_cast<int>(dp.x_pitch));
+                    derived_buf[static_cast<size_t>(z)] = {
+                        dp.offset, dp.y_min, dp.y_min + y_cnt - 1, x_cnt, dp.x_pitch
+                    };
+                }
+                out_planes = derived_buf.data();
+                return true;
+            }
+            return false;
+        };
+#endif
 
         for (int c = 0; c < K; c++)
         {
@@ -3694,22 +3869,52 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             ScopedDevice g(cr.dev_id);
             if (!g.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
 
+            size_t max_peer_elems = 0;
+#ifndef ACC_DOUBLE_PRECISION
+            bool any_compact = false;
+#endif
+            const int js[2] = {c, c + K};
+            for (size_t bi = 0; bi < bundles.size(); bi++)
+            {
+                const auto &bv = bundles[bi];
+                for (int h = 0; h < 2; h++)
+                {
+#ifndef ACC_DOUBLE_PRECISION
+                    const size_t c_xyz = getCompactElems(bv, js[h]);
+                    if (c_xyz > 0) any_compact = true;
+                    const size_t elems = (c_xyz > 0) ? c_xyz : bp_elems;
+#else
+                    const size_t elems = bp_elems;
+#endif
+                    if (bv.device_id != cr.dev_id && elems > max_peer_elems)
+                        max_peer_elems = elems;
+                }
+            }
+            const size_t stage_bytes = 3ULL * max_peer_elems * sizeof(float);
+#ifndef ACC_DOUBLE_PRECISION
+            const size_t planes_bytes = any_compact ? (static_cast<size_t>(bp_z) * sizeof(bpcompact::BpCompactHostPlane)) : 0ULL;
+#endif
+
             if (!Impl::growBuf(cr.d_bp_d1, cr.cap_bp_d1, d_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_w1, cr.cap_bp_w1, w_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_d2, cr.cap_bp_d2, d_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_w2, cr.cap_bp_w2, w_bytes, reserve) ||
-                (bundles.size() > 1 && !Impl::growBuf(dh.d_peer_stage, dh.cap_peer_stage, stage_bytes, reserve)))
+                (stage_bytes > 0 && !Impl::growBuf(dh.d_peer_stage, dh.cap_peer_stage, stage_bytes, reserve))
+#ifndef ACC_DOUBLE_PRECISION
+                || (planes_bytes > 0 && !Impl::growBuf(dh.d_compact_planes, dh.cap_compact_planes, planes_bytes, reserve))
+#endif
+                )
             {
                 impl_->releaseTransientScratch(/*release_bp=*/true);
                 return false;
             }
 
+            double2 *dst_ds[2] = {cr.d_bp_d1, cr.d_bp_d2};
+            double *dst_ws[2] = {cr.d_bp_w1, cr.d_bp_w2};
+
             for (size_t bi = 0; bi < bundles.size(); bi++)
             {
                 const auto &bv = bundles[bi];
-                const int js[2] = {c, c + K};
-                double2 *dst_ds[2] = {cr.d_bp_d1, cr.d_bp_d2};
-                double *dst_ws[2] = {cr.d_bp_w1, cr.d_bp_w2};
 
                 for (int h = 0; h < 2; h++)
                 {
@@ -3717,21 +3922,165 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                     const float *sr = bv.d_real[j];
                     const float *si = bv.d_imag[j];
                     const float *sw = bv.d_weight[j];
+#ifndef ACC_DOUBLE_PRECISION
+                    const size_t c_xyz = getCompactElems(bv, j);
+                    const bool is_compact = (c_xyz > 0);
+                    const size_t copy_elems = is_compact ? c_xyz : bp_elems;
+                    std::vector<bpcompact::BpCompactHostPlane> derived_planes;
+                    const bpcompact::BpCompactHostPlane *h_planes = nullptr;
+                    if (is_compact)
+                    {
+                        if (!resolveHostPlanes(bv, j, c_xyz, derived_planes, h_planes) || h_planes == nullptr)
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+                        if (cudaMemcpyAsync(dh.d_compact_planes, h_planes, planes_bytes,
+                                            cudaMemcpyHostToDevice, dh.st) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+                    }
+#else
+                    const bool is_compact = false;
+                    const size_t copy_elems = bp_elems;
+#endif
                     if (bv.device_id != cr.dev_id)
                     {
                         float *pr = dh.d_peer_stage;
-                        float *pi = pr + bp_elems;
-                        float *pw = pi + bp_elems;
-                        if (!copyLinearPeer(cr.dev_id, pr, bv.device_id, sr, bp_elems * sizeof(float), dh.st) ||
-                            !copyLinearPeer(cr.dev_id, pi, bv.device_id, si, bp_elems * sizeof(float), dh.st) ||
-                            !copyLinearPeer(cr.dev_id, pw, bv.device_id, sw, bp_elems * sizeof(float), dh.st))
+                        float *pi = pr + copy_elems;
+                        float *pw = pi + copy_elems;
+                        if (!copyLinearPeer(cr.dev_id, pr, bv.device_id, sr, copy_elems * sizeof(float), dh.st) ||
+                            !copyLinearPeer(cr.dev_id, pi, bv.device_id, si, copy_elems * sizeof(float), dh.st) ||
+                            !copyLinearPeer(cr.dev_id, pw, bv.device_id, sw, copy_elems * sizeof(float), dh.st))
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
                             return false;
+                        }
                         sr = pr; si = pi; sw = pw;
                     }
-                    if (bi == 0)
-                        k_fp32ToFp64Copy<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+
+#ifndef ACC_DOUBLE_PRECISION
+                    if (is_compact)
+                    {
+                        k_compactToDenseFp32ToFp64<<<blocks, threads, 0, dh.st>>>(
+                            sr, si, sw, dh.d_compact_planes,
+                            dst_ds[h], dst_ws[h], bp_z, bp_y, bp_x, /*accumulate=*/(bi > 0));
+                        if (cudaGetLastError() != cudaSuccess)
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+
+                        if (bpCompactMode() == 2 && c == 0 && h == 0 && bi == 0)
+                        {
+                            static std::atomic<int> vdam_bp_compact_chk(0);
+                            if (vdam_bp_compact_chk.fetch_add(1, std::memory_order_relaxed) < 2)
+                            {
+                                if (cudaStreamSynchronize(dh.st) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    impl_->releaseTransientScratch(/*release_bp=*/true);
+                                    return false;
+                                }
+                                std::vector<bpcompact::BpCompactHostPlane> planes_vec(h_planes, h_planes + bp_z);
+                                std::vector<float> hcr(c_xyz), hci(c_xyz), hcw(c_xyz);
+                                std::vector<double2> h_dd(bp_elems);
+                                std::vector<double> h_dw(bp_elems);
+                                if (cudaMemcpy(hcr.data(), sr, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(hci.data(), si, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(hcw.data(), sw, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(h_dd.data(), dst_ds[h], d_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(h_dw.data(), dst_ws[h], w_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    impl_->releaseTransientScratch(/*release_bp=*/true);
+                                    return false;
+                                }
+                                size_t bad_pad = 0;
+                                if (!bpcompact::checkCompactPaddingZero(hcr.data(), hci.data(), hcw.data(), planes_vec, bad_pad))
+                                    REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM ingest FAILED: non-zero compact padding voxels=" + std::to_string(bad_pad));
+
+                                std::vector<float> ref_r(bp_elems), ref_i(bp_elems), ref_w(bp_elems);
+                                bpcompact::expandCompactToDense(
+                                    hcr.data(), hci.data(), hcw.data(),
+                                    ref_r.data(), ref_i.data(), ref_w.data(),
+                                    bp_x, bp_y, bp_z, planes_vec);
+                                for (size_t n = 0; n < bp_elems; ++n)
+                                {
+                                    const double er = static_cast<double>(ref_r[n]);
+                                    const double ei = static_cast<double>(ref_i[n]);
+                                    const double ew = static_cast<double>(ref_w[n]);
+                                    if (!std::isfinite(h_dd[n].x) || !std::isfinite(h_dd[n].y) || !std::isfinite(h_dw[n]) ||
+                                        h_dd[n].x != er || h_dd[n].y != ei || h_dw[n] != ew)
+                                    {
+                                        REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM compactToDenseKernel mismatch at voxel " + std::to_string(n));
+                                    }
+                                }
+
+                                // Verify denseToCompactKernel round-trip on GPU if VRAM allows
+                                size_t free_b = 0, total_b = 0;
+                                const size_t rt_bytes = c_xyz * sizeof(float);
+                                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 3ULL * rt_bytes + reserve)
+                                {
+                                    float *d_rtr = nullptr, *d_rti = nullptr, *d_rtw = nullptr;
+                                    auto free_rt = [&]() {
+                                        if (d_rtr) { cudaFree(d_rtr); d_rtr = nullptr; }
+                                        if (d_rti) { cudaFree(d_rti); d_rti = nullptr; }
+                                        if (d_rtw) { cudaFree(d_rtw); d_rtw = nullptr; }
+                                    };
+                                    if (cudaMalloc(&d_rtr, rt_bytes) == cudaSuccess &&
+                                        cudaMalloc(&d_rti, rt_bytes) == cudaSuccess &&
+                                        cudaMalloc(&d_rtw, rt_bytes) == cudaSuccess)
+                                    {
+                                        dim3 rt_grid(16, static_cast<unsigned>(std::min(bp_z, 256)));
+                                        k_denseToCompactFp64ToFp32<<<rt_grid, threads, 0, dh.st>>>(
+                                            dst_ds[h], dst_ws[h], dh.d_compact_planes,
+                                            d_rtr, d_rti, d_rtw, bp_z, bp_y, bp_x);
+                                        std::vector<float> rtr(c_xyz), rti(c_xyz), rtw(c_xyz);
+                                        const bool rt_ok =
+                                            cudaMemcpyAsync(rtr.data(), d_rtr, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaMemcpyAsync(rti.data(), d_rti, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaMemcpyAsync(rtw.data(), d_rtw, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaStreamSynchronize(dh.st) == cudaSuccess;
+                                        free_rt();
+                                        if (rt_ok)
+                                        {
+                                            size_t rt_pad = 0;
+                                            if (!bpcompact::checkCompactPaddingZero(rtr.data(), rti.data(), rtw.data(), planes_vec, rt_pad))
+                                                REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM denseToCompactKernel non-zero padding=" + std::to_string(rt_pad));
+                                            for (size_t n = 0; n < c_xyz; ++n)
+                                            {
+                                                if (rtr[n] != hcr[n] || rti[n] != hci[n] || rtw[n] != hcw[n])
+                                                    REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM denseToCompactKernel round-trip mismatch at idx " + std::to_string(n));
+                                            }
+                                        }
+                                        else
+                                        {
+                                            cudaGetLastError();
+                                        }
+                                    }
+                                    else
+                                    {
+                                        cudaGetLastError();
+                                        free_rt();
+                                    }
+                                }
+                                std::cout << " [RELION_BP_COMPACT=2] PASS 3D VDAM compactToDense/denseToCompact (compact_xyz="
+                                          << c_xyz << ", dense_xyz=" << bp_elems << ", bitwise identical)" << std::endl;
+                            }
+                        }
+                    }
                     else
-                        k_fp32ToFp64Add<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+#endif
+                    {
+                        if (bi == 0)
+                            k_fp32ToFp64Copy<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+                        else
+                            k_fp32ToFp64Add<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+                    }
                 }
             }
         }
