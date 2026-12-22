@@ -244,6 +244,13 @@ class ModularAlignment : public FastDifferentiableOptimization
 			const std::vector<gravis::d4Matrix>& P_theta,
 			const std::vector<gravis::d4Matrix>& P_psi) const;
 
+		void buildHostFrameMatrices(
+			const std::vector<double>& x,
+			std::vector<gravis::d4Matrix>& P,
+			std::vector<gravis::d4Matrix>& P_phi,
+			std::vector<gravis::d4Matrix>& P_theta,
+			std::vector<gravis::d4Matrix>& P_psi) const;
+
 		inline int getFrameStride() const
 		{
 			int out = 0;
@@ -689,7 +696,7 @@ bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
 
 	std::unique_ptr<relion_tomo::TomoAlignLbfgsGpuContext> ctx(
 			new relion_tomo::TomoAlignLbfgsGpuContext());
-	if (!ctx->init(cfg, CCs, initialPos, original2DPos, verboseGpu))
+	if (!ctx->init(cfg, CCs, initialPos, original2DPos, frameProj, minusCentre, plusCentre, verboseGpu))
 	{
 		return false;
 	}
@@ -700,23 +707,17 @@ bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
 #endif
 
 template<class MotionModel, class DeformationModel2D>
-double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
-        const std::vector<double>& x, std::vector<double>& gradDest) const
+void ModularAlignment<MotionModel, DeformationModel2D>::buildHostFrameMatrices(
+        const std::vector<double>& x,
+        std::vector<gravis::d4Matrix>& P,
+        std::vector<gravis::d4Matrix>& P_phi,
+        std::vector<gravis::d4Matrix>& P_theta,
+        std::vector<gravis::d4Matrix>& P_psi) const
 {
-	const int fs = getFrameStride();
-	const int xs = x.size();
-	const int mot_block = getMotionBlockOffset(fs);
-	const int def_block = get2DDeformationsBlockOffset(fs);
-
-	for (int i = 0; i < xs; i++)
-	{
-		if (!(x[i] == x[i])) // reject NaNs
-		{
-			return std::numeric_limits<double>::max();
-		}
-	}
-
-	std::vector<gravis::d4Matrix> P(fc), P_phi(fc), P_theta(fc), P_psi(fc);
+	P.resize(fc);
+	P_phi.resize(fc);
+	P_theta.resize(fc);
+	P_psi.resize(fc);
 
 	for (int f = 0; f < fc; f++)
 	{
@@ -724,9 +725,9 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 
 		readViewParams(x, f, phi, theta, psi, dx, dy);
 
-		const gravis::d4Matrix Q = 
+		const gravis::d4Matrix Q =
 				TaitBryan::anglesToMatrix4(phi, theta, psi);
-		
+
 		gravis::t4Vector<gravis::d3Matrix> dQ =
 				TaitBryan::anglesToMatrixAndDerivatives(phi, theta, psi);
 
@@ -749,11 +750,93 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 		P[f](0,3) += dx;
 		P[f](1,3) += dy;
 	}
+}
+
+template<class MotionModel, class DeformationModel2D>
+double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
+        const std::vector<double>& x, std::vector<double>& gradDest) const
+{
+	const int fs = getFrameStride();
+	const int xs = x.size();
+	const int mot_block = getMotionBlockOffset(fs);
+	const int def_block = get2DDeformationsBlockOffset(fs);
+
+	for (int i = 0; i < xs; i++)
+	{
+		if (!(x[i] == x[i])) // reject NaNs
+		{
+			return std::numeric_limits<double>::max();
+		}
+	}
 
 #ifdef _CUDA_ENABLED
 	if (gpuCtx && gpuCtx->isInitialized())
 	{
-		double cost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, gradDest);
+		const int gpuMode = relion_tomo::alignGpuMode();
+		const int gpuOptMode = relion_tomo::tomoAlignGpuOptMode();
+		const uint64_t evalIdx = gpuEvalCount++;
+		const bool doGpuSelfCheck = (gpuMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
+		const bool doOptSelfCheck = (gpuOptMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
+
+		std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
+		bool hostMatsBuilt = false;
+
+		double cost = 0.0;
+		if (gpuOptMode == 0)
+		{
+			buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+			hostMatsBuilt = true;
+			cost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, gradDest);
+		}
+		else
+		{
+			cost = gpuCtx->evalDataTerm(x, gradDest);
+
+			if (doOptSelfCheck)
+			{
+				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+				hostMatsBuilt = true;
+
+				std::vector<double> legacyGrad(xs, 0.0);
+				const double legacyCost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, legacyGrad);
+
+				if (!std::isfinite(cost) || !std::isfinite(legacyCost))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite cost: opt="
+						<< cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
+				}
+				const double costRel = std::abs(cost - legacyCost) / std::max(1.0, std::abs(legacyCost));
+				if (!std::isfinite(costRel) || !(costRel <= 1e-11))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check cost mismatch: rel_err="
+						<< costRel << ", opt=" << cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
+				}
+
+				double maxGradDiff = 0.0;
+				double maxGradRef = 0.0;
+				for (int i = 0; i < xs; i++)
+				{
+					if (!std::isfinite(gradDest[i]) || !std::isfinite(legacyGrad[i]))
+					{
+						REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite grad at idx="
+							<< i << ", eval=" << evalIdx);
+					}
+					const double ad = std::abs(gradDest[i] - legacyGrad[i]);
+					const double ar = std::abs(legacyGrad[i]);
+					if (ad > maxGradDiff) maxGradDiff = ad;
+					if (ar > maxGradRef) maxGradRef = ar;
+				}
+				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
+				const double gradTol = 1e-11 * std::max(1.0, maxGradRef) + 1e-13 * std::abs(legacyCost);
+				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check grad mismatch: maxDiff="
+						<< maxGradDiff << ", rel_err=" << gradRel << ", tol=" << gradTol
+						<< ", maxRef=" << maxGradRef << ", legacyCost=" << legacyCost
+						<< ", eval=" << evalIdx);
+				}
+			}
+		}
 
 		if (!settings.constParticles)
 		{
@@ -784,48 +867,50 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 			}
 		}
 
-		if (relion_tomo::alignGpuMode() == 2)
+		if (doGpuSelfCheck)
 		{
-			const uint64_t evalIdx = gpuEvalCount++;
-			if (evalIdx < 3 || (evalIdx % 64) == 0)
+			if (!hostMatsBuilt)
 			{
-				std::vector<double> refGrad(xs, 0.0);
-				const double refCost = gradAndValueCpu(x, refGrad, P, P_phi, P_theta, P_psi);
+				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+				hostMatsBuilt = true;
+			}
 
-				if (!std::isfinite(cost) || !std::isfinite(refCost))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite cost: gpu="
-						<< cost << ", cpu=" << refCost << ", eval=" << evalIdx);
-				}
+			std::vector<double> refGrad(xs, 0.0);
+			const double refCost = gradAndValueCpu(x, refGrad, P, P_phi, P_theta, P_psi);
 
-				const double costRel = std::abs(cost - refCost) / std::max(1.0, std::abs(refCost));
-				if (!std::isfinite(costRel) || !(costRel <= 1e-10))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check cost mismatch: rel_err="
-						<< costRel << ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
-				}
+			if (!std::isfinite(cost) || !std::isfinite(refCost))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite cost: gpu="
+					<< cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+			}
 
-				double maxGradDiff = 0.0;
-				double maxGradRef = 0.0;
-				for (int i = 0; i < xs; i++)
+			const double costRel = std::abs(cost - refCost) / std::max(1.0, std::abs(refCost));
+			if (!std::isfinite(costRel) || !(costRel <= 1e-10))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check cost mismatch: rel_err="
+					<< costRel << ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+			}
+
+			double maxGradDiff = 0.0;
+			double maxGradRef = 0.0;
+			for (int i = 0; i < xs; i++)
+			{
+				if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
 				{
-					if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
-					{
-						REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite grad at idx="
-							<< i << ", eval=" << evalIdx);
-					}
-					const double ad = std::abs(gradDest[i] - refGrad[i]);
-					const double ar = std::abs(refGrad[i]);
-					if (ad > maxGradDiff) maxGradDiff = ad;
-					if (ar > maxGradRef) maxGradRef = ar;
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite grad at idx="
+						<< i << ", eval=" << evalIdx);
 				}
-				const double gradTol = 1e-9 * std::max(1.0, maxGradRef) + 1e-11 * std::abs(refCost);
-				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="
-						<< maxGradDiff << ", tol=" << gradTol << ", maxRef=" << maxGradRef
-						<< ", refCost=" << refCost << ", eval=" << evalIdx);
-				}
+				const double ad = std::abs(gradDest[i] - refGrad[i]);
+				const double ar = std::abs(refGrad[i]);
+				if (ad > maxGradDiff) maxGradDiff = ad;
+				if (ar > maxGradRef) maxGradRef = ar;
+			}
+			const double gradTol = 1e-9 * std::max(1.0, maxGradRef) + 1e-11 * std::abs(refCost);
+			if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="
+					<< maxGradDiff << ", tol=" << gradTol << ", maxRef=" << maxGradRef
+					<< ", refCost=" << refCost << ", eval=" << evalIdx);
 			}
 		}
 
@@ -833,6 +918,8 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 	}
 #endif
 
+	std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
+	buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
 	return gradAndValueCpu(x, gradDest, P, P_phi, P_theta, P_psi);
 }
 

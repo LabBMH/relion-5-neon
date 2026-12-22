@@ -13,6 +13,8 @@
 #include "src/jaz/math/Gaussian_process.h"
 #include "src/jaz/math/Zernike_helper.h"
 #include "src/jaz/math/fft.h"
+#include "src/jaz/optimization/lbfgs.h"
+#include "src/jaz/cuda/tomo_align_gpu.h"
 #include "src/jaz/tomography/extraction.h"
 #include "src/jaz/tomography/motion/modular_alignment/GP_motion_model.h"
 #include "src/jaz/tomography/motion/modular_alignment/spline_2D_deformation_model.h"
@@ -1076,4 +1078,55 @@ TEST_CASE("STA v5.0.7 Wave 1 LPT partitioner and MultiAnisoBasisOptimisation par
 			REQUIRE(std::abs(fastGrad[i] - refGrad[i]) / std::max(1.0, std::abs(refGrad[i])) < 1e-14);
 		}
 	}
+}
+
+TEST_CASE("STA v5.0.7 Wave 2 large-N LBFGS determinism and toggle parity", "[tomo][v507]")
+{
+	struct DiagQuadOpt : public FastDifferentiableOptimization
+	{
+		std::vector<double> target;
+		std::vector<double> scale;
+		explicit DiagQuadOpt(int n) : target(n), scale(n)
+		{
+			for (int i = 0; i < n; i++)
+			{
+				target[i] = std::sin(0.01 * i);
+				scale[i] = 1.0 + 0.5 * ((i % 7) / 6.0);
+			}
+		}
+		double gradAndValue(const std::vector<double>& x, std::vector<double>& g) const override
+		{
+			double sum = 0.0;
+			const size_t n = x.size();
+			for (size_t i = 0; i < n; i++)
+			{
+				const double d = x[i] - target[i];
+				sum += 0.5 * scale[i] * d * d;
+				g[i] = scale[i] * d;
+			}
+			return sum;
+		}
+	};
+
+	const int N = 40000; // >= 32768 exercises OpenMP + 16-block deterministic vecdot in arithmetic_ansi.h
+	DiagQuadOpt prob(N);
+	std::vector<double> init(N, 0.0);
+	std::vector<double> sol1 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
+	std::vector<double> sol2 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
+	REQUIRE(sol1.size() == static_cast<size_t>(N));
+	double maxErr = 0.0;
+	double maxDet = 0.0;
+	for (int i = 0; i < N; i++)
+	{
+		REQUIRE(std::isfinite(sol1[i]));
+		maxErr = std::max(maxErr, std::abs(sol1[i] - prob.target[i]));
+		maxDet = std::max(maxDet, std::abs(sol1[i] - sol2[i]));
+	}
+	REQUIRE(maxErr < 1e-9);
+	REQUIRE(maxDet == 0.0);
+
+	// RELION_STOCK_PARITY=1 must force tomoAlignGpuOptMode() to 0
+	setenv("RELION_STOCK_PARITY", "1", 1);
+	REQUIRE(relion_tomo::tomoAlignGpuOptMode() == 0);
+	unsetenv("RELION_STOCK_PARITY");
 }

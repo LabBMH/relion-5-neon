@@ -2990,6 +2990,472 @@ inline bool launchDiff2FineV2(
 }
 
 } // namespace fd2fine
+
+/*
+ * ============================================================================
+ * STA-1b (Option B2): Mode A (--stack2d) Within-Particle Cross-Tilt Fusion
+ * Batched s10 pass + batched translation/sqrt(corr/2) prep + register-tiled
+ * multi-tilt coarse diff2 kernel accumulating across T_chunk tilts in registers
+ * before writing once into g_diff2s.
+ * ============================================================================
+ */
+namespace tomo_d2c_fused {
+
+static __device__ __forceinline__ size_t tomoS10WinSrc(int n, int np, int nph, int cy, int cx, bool identity)
+{
+	if (identity)
+		return (size_t)n;
+	const int i = n / nph;
+	const int j = n - i * nph;
+	const int ip = (i < nph) ? i : i - np;
+	const int r = (ip < 0) ? ip + cy : ip;
+	return (size_t)r * (size_t)cx + (size_t)j;
+}
+
+// Batched equivalent of h7s10::cuda_kernel_s10_pass across grid.y = T_chunk tilts.
+// Bit-for-bit identical (0-ULP) IEEE-754 double/float operation sequence.
+static __global__ void cuda_kernel_tomo_s10_pass_batched(
+		const float2 * __restrict__ fimg_all,
+		const double * __restrict__ fctf_all,
+		const float * __restrict__ minv,
+		float * __restrict__ fimg_batch,
+		float * __restrict__ corr_batch,
+		size_t src_stride_nF,
+		int T_chunk,
+		int np, int nph, int cy, int cx, int identity,
+		float scale_correction, int do_ctf, int refs_ctf_corrected, int do_scale, float myscale)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	const int t = blockIdx.y;
+	const int N = np * nph;
+	if (n >= N || t >= T_chunk)
+		return;
+	const size_t s = (size_t)t * src_stride_nF + tomoS10WinSrc(n, np, nph, cy, cx, identity != 0);
+	const float2 f = fimg_all[s];
+	const double ctf = fctf_all[s];
+	float pc = __double2float_rn(__ddiv_rn(1.0, (double)scale_correction));
+	if (do_ctf && fabs(ctf) > 1e-8 && refs_ctf_corrected)
+		pc = __double2float_rn(__ddiv_rn((double)pc, ctf));
+	const size_t f_base = (size_t)t * (size_t)(2 * N);
+	fimg_batch[f_base + (size_t)n] = __double2float_rn(__dmul_rn((double)f.x, (double)pc));
+	fimg_batch[f_base + (size_t)N + (size_t)n] = __double2float_rn(__dmul_rn((double)f.y, (double)pc));
+	float c = minv[n];
+	if (do_ctf && refs_ctf_corrected)
+		c = __double2float_rn(__dmul_rn((double)c, __dmul_rn(ctf, ctf)));
+	if (do_scale)
+		c = __fmul_rn(c, __fmul_rn(myscale, myscale));
+	corr_batch[(size_t)t * (size_t)N + (size_t)n] = c;
+}
+
+// Batched coalesced direct-form prep across grid.y = T_chunk tilts:
+//   img_t_batch[(t * P + p) * T + tr] = sqrt(0.5 * corr[t, ps]) * translate(Fimg[t, ps], trans[t, tr])
+//   fp_batch[t * P + p]               = sqrt(0.5 * corr[t, ps])
+//   pxy[p]                            = (float(x), float(y))  [written once by t == 0]
+// Bitwise identical (0-ULP) to d2c_tiled::prep_kernel_coalesced / translatePixel().
+static __global__ void __launch_bounds__(128) cuda_kernel_prep_tomo_multitilt(
+		const float * __restrict__ trans_batch,
+		const float * __restrict__ fimg_batch,
+		const float * __restrict__ corr_batch,
+		float2 * __restrict__ img_t_batch,
+		float * __restrict__ fp_batch,
+		float2 * __restrict__ pxy,
+		int T,
+		int P,
+		int image_size,
+		int T_chunk,
+		int imgX,
+		int imgY,
+		int maxR,
+		const unsigned * __restrict__ act)
+{
+	constexpr int BP = 32;
+	constexpr int NT = 128;
+	__shared__ int s_x[BP], s_y[BP];
+	__shared__ float s_re[BP], s_im[BP], s_f[BP];
+	__shared__ float s_tx[128], s_ty[128];
+
+	const int tid = threadIdx.x;
+	const int t_img = blockIdx.y;
+	if (t_img >= T_chunk)
+		return;
+	const int p0 = blockIdx.x * BP;
+	const int n_p = min(BP, P - p0);
+	if (n_p <= 0)
+		return;
+
+	const float *g_real = fimg_batch + (size_t)t_img * (size_t)(2 * image_size);
+	const float *g_imag = g_real + (size_t)image_size;
+	const float *g_corr = corr_batch + (size_t)t_img * (size_t)image_size;
+	const float *trans_x = trans_batch + (size_t)t_img * (size_t)(2 * T);
+	const float *trans_y = trans_x + (size_t)T;
+	float *fp = fp_batch + (size_t)t_img * (size_t)P;
+	float2 *img_t = img_t_batch + (size_t)t_img * (size_t)P * (size_t)T;
+
+	if (tid < n_p)
+	{
+		const int p = p0 + tid;
+		const int ps = (act != nullptr) ? (int)act[p] : p;
+		int x = ps % imgX;
+		int y = ps / imgX;
+		if (y > maxR)
+			y -= imgY;
+		const float re = g_real[ps];
+		const float im = g_imag[ps];
+		const float c2 = 0.5f * g_corr[ps];
+		const float f = sqrtf(c2);
+		fp[p] = f;
+		if (t_img == 0)
+			pxy[p] = make_float2((float)x, (float)y);
+		s_x[tid] = x;
+		s_y[tid] = y;
+		s_re[tid] = re;
+		s_im[tid] = im;
+		s_f[tid] = f;
+	}
+	if (T <= 128 && tid < T)
+	{
+		s_tx[tid] = trans_x[tid];
+		s_ty[tid] = trans_y[tid];
+	}
+	__syncthreads();
+
+	const int n_out = n_p * T;
+	if (tid >= n_out)
+		return;
+
+	const int dpl = NT / T;
+	const int dt = NT - dpl * T;
+	int pl = tid / T;
+	int tr = tid - pl * T;
+	const size_t base = (size_t)p0 * (size_t)T;
+	for (int idx = tid; idx < n_out; idx += NT)
+	{
+		const float tx = (T <= 128) ? s_tx[tr] : __ldg(&trans_x[tr]);
+		const float ty = (T <= 128) ? s_ty[tr] : __ldg(&trans_y[tr]);
+		const float arg = __fmaf_rn((float)s_x[pl], tx, __fmul_rn((float)s_y[pl], ty));
+		float s, c;
+		sincosf(arg, &s, &c);
+		const float re = s_re[pl];
+		const float im = s_im[pl];
+		const float f = s_f[pl];
+		const float tr_re = __fmaf_rn(c, re, -__fmul_rn(s, im));
+		const float tr_im = __fmaf_rn(c, im,  __fmul_rn(s, re));
+		img_t[base + (size_t)idx] = make_float2(__fmul_rn(tr_re, f), __fmul_rn(tr_im, f));
+		pl += dpl;
+		tr += dt;
+		if (tr >= T)
+		{
+			tr -= T;
+			pl++;
+		}
+	}
+}
+
+// Register-tiled multi-tilt coarse squared-difference kernel (3D ref, 2D tilt images).
+// Loops over t = 0..T_chunk-1 inside the kernel, accumulating diff2 across all tilts in
+// registers acc[RO][RT], reducing across G pixel groups once, and writing ONCE to g_diff2s.
+template<int RO, int RT, int TO, int TT, int PC, int G>
+__global__ void __launch_bounds__(TO * TT * G, 3) cuda_kernel_diff2_coarse_tomo_multitilt(
+		const uintptr_t * __restrict__ d_eulers_addrs,
+		const float2 * __restrict__ img_t_batch,
+		const float * __restrict__ fp_batch,
+		const float2 * __restrict__ pxy,
+		AccProjectorKernel projector,
+		float * __restrict__ g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		int chunks_per_split)
+{
+	constexpr int NT = TO * TT * G;
+	constexpr int OB = TO * RO;
+	constexpr int TB = TT * RT;
+	constexpr int SPC = PC * G;
+	constexpr int REF_STRIDE = OB + 1;
+	constexpr int IMG_STRIDE = TB + 1;
+	static_assert(G * TO * TB <= SPC * REF_STRIDE * 2, "s_red must fit in s_ref");
+
+	const int total_chunks = (P + SPC - 1) / SPC;
+	const int c_beg = (int)blockIdx.y * chunks_per_split;
+	const int c_end = min(total_chunks, c_beg + chunks_per_split);
+	const int p_beg = c_beg * SPC;
+	const int p_end = min(P, c_end * SPC);
+	if (p_beg >= p_end || T_chunk <= 0)
+		return;
+
+	__shared__ float s_e[OB][6];
+	__shared__ float2 s_ref[SPC * REF_STRIDE];
+	__shared__ float2 s_img[SPC * IMG_STRIDE];
+
+	const int tid = threadIdx.x;
+	const int g_id = tid / (TO * TT);
+	const int local_id = tid - g_id * (TO * TT);
+	const int to_id = local_id / TT;
+	const int tt_id = local_id - to_id * TT;
+
+	const int o0 = (int)blockIdx.x * OB;
+	const int tr0 = (int)blockIdx.z * TB;
+
+	const float pad = projector.padding_factor;
+	const float offY = 0.5f - (float)projector.mdlInitY;
+	const float offZ = 0.5f - (float)projector.mdlInitZ;
+
+	float acc[RO][RT];
+	#pragma unroll
+	for (int ro = 0; ro < RO; ro++)
+		#pragma unroll
+		for (int rt = 0; rt < RT; rt++)
+			acc[ro][rt] = 0.0f;
+
+	const size_t img_t_tilt_stride = (size_t)P * (size_t)T;
+	const size_t fp_tilt_stride = (size_t)P;
+
+	for (int t = 0; t < T_chunk; t++)
+	{
+		const float *g_eulers_t = reinterpret_cast<const float *>(d_eulers_addrs[t]);
+		for (int idx = tid; idx < OB * 6; idx += NT)
+		{
+			const int o_loc = idx / 6;
+			const int k = idx - o_loc * 6;
+			const int kk = (k >> 1) * 3 + (k & 1); // e0, e1, e3, e4, e6, e7
+			s_e[o_loc][k] = (o0 + o_loc < O)
+				? (__ldg(&g_eulers_t[(size_t)(o0 + o_loc) * 9u + (size_t)kk]) * pad)
+				: 0.0f;
+		}
+		__syncthreads();
+
+		const float2 *img_t_tilt = img_t_batch + (size_t)t * img_t_tilt_stride;
+		const float *fp_tilt = fp_batch + (size_t)t * fp_tilt_stride;
+
+		for (int p0 = p_beg; p0 < p_end; p0 += SPC)
+		{
+			for (int idx = tid; idx < SPC * OB; idx += NT)
+			{
+				const int pl = idx / OB;
+				const int o_loc = idx - pl * OB;
+				const int p = p0 + pl;
+				float2 val = make_float2(0.0f, 0.0f);
+				if (p < p_end && o0 + o_loc < O)
+				{
+					const float2 xy = __ldg(&pxy[p]);
+					const float f = __ldg(&fp_tilt[p]);
+					float rr, ri;
+					fd2fine::project3D_premul_bf(
+						projector, xy.x, xy.y,
+						s_e[o_loc][0], s_e[o_loc][1], s_e[o_loc][2],
+						s_e[o_loc][3], s_e[o_loc][4], s_e[o_loc][5],
+						offY, offZ, rr, ri);
+					val = make_float2(rr * f, ri * f);
+				}
+				s_ref[pl * REF_STRIDE + o_loc] = val;
+			}
+
+			for (int idx = tid; idx < SPC * TB; idx += NT)
+			{
+				const int pl = idx / TB;
+				const int tr_loc = idx - pl * TB;
+				const int p = p0 + pl;
+				const int tr = tr0 + tr_loc;
+				float2 val = make_float2(0.0f, 0.0f);
+				if (p < p_end && tr < T)
+					val = __ldg(&img_t_tilt[(size_t)p * (size_t)T + (size_t)tr]);
+				s_img[pl * IMG_STRIDE + tr_loc] = val;
+			}
+
+			__syncthreads();
+
+			#pragma unroll
+			for (int k = 0; k < PC; k++)
+			{
+				const int pl = g_id * PC + k;
+				if (p0 + pl < p_end)
+				{
+					float2 r_ref[RO];
+					float2 r_img[RT];
+					#pragma unroll
+					for (int ro = 0; ro < RO; ro++)
+						r_ref[ro] = s_ref[pl * REF_STRIDE + to_id + ro * TO];
+					#pragma unroll
+					for (int rt = 0; rt < RT; rt++)
+						r_img[rt] = s_img[pl * IMG_STRIDE + tt_id + rt * TT];
+					#pragma unroll
+					for (int ro = 0; ro < RO; ro++)
+					{
+						#pragma unroll
+						for (int rt = 0; rt < RT; rt++)
+						{
+							const float dr = r_ref[ro].x - r_img[rt].x;
+							const float di = r_ref[ro].y - r_img[rt].y;
+							acc[ro][rt] = fmaf(dr, dr, acc[ro][rt]);
+							acc[ro][rt] = fmaf(di, di, acc[ro][rt]);
+						}
+					}
+				}
+			}
+
+			__syncthreads();
+		}
+	}
+
+	float *s_red = reinterpret_cast<float *>(s_ref);
+	constexpr int SLICE_OUT = TO * TB;
+	#pragma unroll
+	for (int ro = 0; ro < RO; ro++)
+	{
+		if (ro > 0)
+			__syncthreads();
+		#pragma unroll
+		for (int rt = 0; rt < RT; rt++)
+		{
+			const int tr_loc = tt_id + rt * TT;
+			s_red[(g_id * TO + to_id) * TB + tr_loc] = acc[ro][rt];
+		}
+		__syncthreads();
+		for (int idx = tid; idx < SLICE_OUT; idx += NT)
+		{
+			const int to_out = idx / TB;
+			const int tr_loc = idx - to_out * TB;
+			const int o_out = o0 + to_out + ro * TO;
+			const int tr_out = tr0 + tr_loc;
+			if (o_out < O && tr_out < T)
+			{
+				float sum = 0.0f;
+				#pragma unroll
+				for (int g = 0; g < G; g++)
+					sum += s_red[(g * TO + to_out) * TB + tr_loc];
+				const size_t out_idx = (size_t)o_out * (size_t)T + (size_t)tr_out;
+				if (gridDim.y == 1u)
+					g_diff2s[out_idx] += sum;
+				else
+					atomicAdd(&g_diff2s[out_idx], sum);
+			}
+		}
+	}
+}
+
+inline cudaError_t launchS10PassBatched(
+		const float2 *fimg_all,
+		const double *fctf_all,
+		const float *minv,
+		float *fimg_batch,
+		float *corr_batch,
+		size_t src_stride_nF,
+		int T_chunk,
+		int np, int nph, int cy, int cx, int identity,
+		float scale_correction, int do_ctf, int refs_ctf_corrected, int do_scale, float myscale,
+		cudaStream_t stream)
+{
+	const int N = np * nph;
+	if (N <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	const dim3 grid((unsigned)((N + 255) / 256), (unsigned)T_chunk, 1u);
+	cuda_kernel_tomo_s10_pass_batched<<<grid, 256, 0, stream>>>(
+			fimg_all, fctf_all, minv, fimg_batch, corr_batch,
+			src_stride_nF, T_chunk, np, nph, cy, cx, identity,
+			scale_correction, do_ctf, refs_ctf_corrected, do_scale, myscale);
+	return cudaGetLastError();
+}
+
+inline cudaError_t launchPrepMultitilt(
+		const float *trans_batch,
+		const float *fimg_batch,
+		const float *corr_batch,
+		float2 *img_t_batch,
+		float *fp_batch,
+		float2 *pxy,
+		int T,
+		int P,
+		int image_size,
+		int T_chunk,
+		int imgX,
+		int imgY,
+		int maxR,
+		const unsigned *act,
+		cudaStream_t stream)
+{
+	if (T <= 0 || P <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	const dim3 grid((unsigned)((P + 31) / 32), (unsigned)T_chunk, 1u);
+	cuda_kernel_prep_tomo_multitilt<<<grid, 128, 0, stream>>>(
+			trans_batch, fimg_batch, corr_batch,
+			img_t_batch, fp_batch, pxy,
+			T, P, image_size, T_chunk, imgX, imgY, maxR, act);
+	return cudaGetLastError();
+}
+
+template<int RO, int RT, int TO, int TT, int PC, int G>
+inline cudaError_t launchDiff2CoarseMultitiltCfg(
+		const AccProjectorKernel &projector,
+		const uintptr_t *d_eulers_addrs,
+		const float2 *img_t_batch,
+		const float *fp_batch,
+		const float2 *pxy,
+		float *g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		cudaStream_t stream)
+{
+	constexpr int NT = TO * TT * G;
+	constexpr int OB = TO * RO;
+	constexpr int TB = TT * RT;
+	constexpr int SPC = PC * G;
+
+	const int gx = (O + OB - 1) / OB;
+	const int gz = (T + TB - 1) / TB;
+	const int total_chunks = (P + SPC - 1) / SPC;
+	const int base_blocks = gx * gz;
+
+	int dev = 0;
+	if (cudaGetDevice(&dev) != cudaSuccess)
+	{
+		cudaGetLastError();
+		dev = 0;
+	}
+	const int nSMs = fd2fine::getSmCount(dev);
+	const int target_blocks = 4 * nSMs;
+	int ksplit = (base_blocks < target_blocks) ? ((target_blocks + base_blocks - 1) / base_blocks) : 1;
+	int max_split = std::min(32, std::max(1, total_chunks / 2));
+	if (ksplit > max_split) ksplit = max_split;
+	if (ksplit < 1) ksplit = 1;
+	const int cps = (total_chunks + ksplit - 1) / ksplit;
+	ksplit = (total_chunks + cps - 1) / cps;
+
+	const dim3 grid((unsigned)gx, (unsigned)ksplit, (unsigned)gz);
+	cuda_kernel_diff2_coarse_tomo_multitilt<RO, RT, TO, TT, PC, G><<<grid, NT, 0, stream>>>(
+			d_eulers_addrs, img_t_batch, fp_batch, pxy, projector, g_diff2s,
+			O, T, P, T_chunk, cps);
+	return cudaGetLastError();
+}
+
+inline cudaError_t launchDiff2CoarseMultitilt(
+		const AccProjectorKernel &projector,
+		const uintptr_t *d_eulers_addrs,
+		const float2 *img_t_batch,
+		const float *fp_batch,
+		const float2 *pxy,
+		float *g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		cudaStream_t stream)
+{
+	if (O <= 0 || T <= 0 || P <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	if (T <= 8)
+		return launchDiff2CoarseMultitiltCfg<4, 2, 16, 4, 4, 4>(
+				projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+	if (T <= 16)
+		return launchDiff2CoarseMultitiltCfg<4, 2, 8, 8, 4, 4>(
+				projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+	return launchDiff2CoarseMultitiltCfg<4, 4, 8, 8, 4, 4>(
+			projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+}
+
+} // namespace tomo_d2c_fused
 #endif // !ACC_DOUBLE_PRECISION
 
 #endif /* CUDA_DIFF2_KERNELS_CUH_ */

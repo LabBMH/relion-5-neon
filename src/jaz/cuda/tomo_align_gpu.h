@@ -1,6 +1,7 @@
 #ifndef RELION_TOMO_ALIGN_GPU_H
 #define RELION_TOMO_ALIGN_GPU_H
 
+#include <cstdlib>
 #include <vector>
 #include <src/jaz/image/buffered_image.h>
 #include <src/jaz/gravis/t2Vector.h>
@@ -72,6 +73,33 @@ struct AlignGpuLbfgsConfig
 	AlignGpuDeformDesc deform;
 };
 
+// STA-2 Phase B GPU optimization toggle:
+// 0 = legacy unspecialized Phase B GPU kernel + host frameMats
+// 1 = optimized specialized kernel + 2-stage deterministic reduction + GPU frameMats + CUDA Graph (default)
+// 2 = live self-check of optimized path vs legacy Phase B GPU path (evals 0, 1, 2 and every 64th)
+// Forced to 0 under RELION_STOCK_PARITY=1 or RELION_TOMO_ALIGN_GPU=0.
+inline int tomoAlignGpuOptMode()
+{
+	static const int mode = []() -> int {
+		const char* sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+
+		const char* ag = std::getenv("RELION_TOMO_ALIGN_GPU");
+		if (ag && ag[0] != '\0' && std::atoi(ag) <= 0)
+			return 0;
+
+		const char* val = std::getenv("RELION_TOMO_ALIGN_GPU_OPT");
+		if (!val || val[0] == '\0')
+			return 1;
+		int parsed = std::atoi(val);
+		if (parsed < 0) parsed = 0;
+		if (parsed > 2) parsed = 2;
+		return parsed;
+	}();
+	return mode;
+}
+
 #ifdef _CUDA_ENABLED
 
 // Phase A: GPU-accelerated Prediction::computeCroppedCCs.
@@ -117,13 +145,24 @@ class TomoAlignLbfgsGpuContext
 				const std::vector<BufferedImage<double>>& CCs,
 				const std::vector<gravis::d3Vector>& initialPos,
 				const std::vector<gravis::d2Vector>& original2DPos,
+				const std::vector<gravis::d4Matrix>& frameProj,
+				const gravis::d4Matrix& minusCentre,
+				const gravis::d4Matrix& plusCentre,
 				bool verbose);
 
 		void release();
 		bool isInitialized() const;
 
-		// Evaluates data-term cost and writes data-term gradient into gradDest.
+		// Fast STA-2 path: constructs frame projection matrices on GPU from persistent
+		// centProj + x, runs specialized low-register kernel + deterministic 2-stage
+		// block reduction inside a lazily-captured CUDA Graph on a dedicated stream.
 		// Reports fatal error via REPORT_ERROR_STR on CUDA/cuBLAS execution failures.
+		double evalDataTerm(
+				const std::vector<double>& x,
+				std::vector<double>& gradDest) const;
+
+		// Legacy Phase B path: accepts host-computed frame matrices and runs unspecialized kernel.
+		// Used when RELION_TOMO_ALIGN_GPU_OPT=0 and for RELION_TOMO_ALIGN_GPU_OPT=2 self-check.
 		double evalDataTerm(
 				const std::vector<double>& x,
 				const std::vector<gravis::d4Matrix>& P,

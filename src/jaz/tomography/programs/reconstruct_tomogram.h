@@ -62,6 +62,9 @@ class ReconstructSnrOptimisation : public FastDifferentiableOptimization
 
 };
 
+struct TomoAsyncIoContext;
+struct TomoReconTask;
+
 class TomoBackprojectProgram
 {
 	public:
@@ -107,6 +110,12 @@ class TomoBackprojectProgram
         void reconstructOneTomogramFourier(int tomoIndex);
         void setMetaDataAllTomograms();
     private:
+        void reconstructOneTomogramImpl(int tomoIndex, bool doEven, bool doOdd,
+                                        TomoAsyncIoContext* asyncCtx,
+                                        const TomoReconTask* nextTask);
+        void reconstructOneTomogramFourierImpl(int tomoIndex,
+                                               TomoAsyncIoContext* asyncCtx,
+                                               const TomoReconTask* nextTask);
         FileName getOutputFileName(int index, bool nameEven, bool nameOdd, bool is_2dproj = false);
 };
 

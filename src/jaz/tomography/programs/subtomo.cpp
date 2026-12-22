@@ -30,8 +30,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -1118,6 +1121,129 @@ CpuSubtomoRefResult computeCpuReferenceParticle(
 }
 
 #endif // _CUDA_ENABLED
+
+// STA-6 env toggle: RELION_TOMO_ASYNC_IO=0|1 (default 1, forced 0 under RELION_STOCK_PARITY=1)
+inline int tomoAsyncIoMode()
+{
+	static const int mode = []() {
+		const int v = relion_tomo::parseToggleEnv("RELION_TOMO_ASYNC_IO", 1);
+		return (v > 0) ? 1 : 0;
+	}();
+	return mode;
+}
+
+size_t queryAvailableSystemRamBytes()
+{
+	std::ifstream ifs("/proc/meminfo");
+	if (!ifs) return 0;
+	std::string line;
+	size_t mem_available_kb = 0;
+	size_t mem_free_kb = 0;
+	size_t buffers_kb = 0;
+	size_t cached_kb = 0;
+	while (std::getline(ifs, line))
+	{
+		if (line.compare(0, 13, "MemAvailable:") == 0)
+		{
+			std::istringstream iss(line.substr(13));
+			iss >> mem_available_kb;
+			return mem_available_kb * 1024ULL;
+		}
+		else if (line.compare(0, 8, "MemFree:") == 0)
+		{
+			std::istringstream iss(line.substr(8));
+			iss >> mem_free_kb;
+		}
+		else if (line.compare(0, 8, "Buffers:") == 0)
+		{
+			std::istringstream iss(line.substr(8));
+			iss >> buffers_kb;
+		}
+		else if (line.compare(0, 7, "Cached:") == 0)
+		{
+			std::istringstream iss(line.substr(7));
+			iss >> cached_kb;
+		}
+	}
+	return (mem_free_kb + buffers_kb + cached_kb) * 1024ULL;
+}
+
+// RAM-gated depth-1 async tomogram prefetcher for SubtomoProgram::processTomograms().
+// Strictly read-only on `tomogramSet`; RAII-joins on abort or exception unwind.
+class SubtomoTomogramPrefetcher
+{
+public:
+	SubtomoTomogramPrefetcher() = default;
+	~SubtomoTomogramPrefetcher()
+	{
+		cancelAndJoinNoThrow();
+	}
+	SubtomoTomogramPrefetcher(const SubtomoTomogramPrefetcher&) = delete;
+	SubtomoTomogramPrefetcher& operator=(const SubtomoTomogramPrefetcher&) = delete;
+
+	bool active() const { return active_; }
+	bool matches(int tomoIndex) const { return active_ && target_idx_ == tomoIndex; }
+
+	void start(const TomogramSet& tomogramSet, int tomoIndex)
+	{
+		cancelAndJoinNoThrow();
+		target_idx_ = tomoIndex;
+		result_.reset();
+		error_ = nullptr;
+		active_ = true;
+
+		worker_ = std::thread([this, &tomogramSet, tomoIndex]() {
+			try
+			{
+				std::unique_ptr<Tomogram> loaded(new Tomogram(
+					tomogramSet.loadTomogram(tomoIndex, true)));
+				result_ = std::move(loaded);
+			}
+			catch (...)
+			{
+				error_ = std::current_exception();
+			}
+		});
+	}
+
+	std::unique_ptr<Tomogram> take()
+	{
+		if (worker_.joinable())
+		{
+			worker_.join();
+		}
+		active_ = false;
+		target_idx_ = -1;
+		if (error_)
+		{
+			std::exception_ptr e = error_;
+			error_ = nullptr;
+			result_.reset();
+			std::rethrow_exception(e);
+		}
+		return std::move(result_);
+	}
+
+	void cancelAndJoinNoThrow()
+	{
+		if (worker_.joinable())
+		{
+			worker_.join();
+		}
+		active_ = false;
+		target_idx_ = -1;
+		result_.reset();
+		error_ = nullptr;
+	}
+
+private:
+	std::thread worker_;
+	std::unique_ptr<Tomogram> result_;
+	std::exception_ptr error_;
+	bool active_ = false;
+	int target_idx_ = -1;
+};
+
 } // anonymous namespace
 
 BufferedImage<float> SubtomoProgram::extractRealSubtomograms(
@@ -1251,6 +1377,9 @@ void SubtomoProgram::processTomograms(
 	}
 #endif
 
+	const bool use_async_prefetch = (tomoAsyncIoMode() > 0 && tc > 1);
+	SubtomoTomogramPrefetcher prefetcher;
+
 	for (int tt = 0; tt < tc; tt++)
 	{
 		const int t = tomoIndices[tt];
@@ -1260,6 +1389,7 @@ void SubtomoProgram::processTomograms(
 
 		if (run_from_GUI && pipeline_control_check_abort_job())
 		{
+			prefetcher.cancelAndJoinNoThrow();
 			if (run_from_MPI)
 			{
 				MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
@@ -1277,7 +1407,47 @@ void SubtomoProgram::processTomograms(
 			Log::print("Loading");
 		}
 
-		Tomogram tomogram = tomogramSet.loadTomogram(t, true);
+		std::unique_ptr<Tomogram> tomogramPtr;
+		if (prefetcher.matches(t))
+		{
+			tomogramPtr = prefetcher.take();
+		}
+		else
+		{
+			if (prefetcher.active()) prefetcher.cancelAndJoinNoThrow();
+			tomogramPtr.reset(new Tomogram(tomogramSet.loadTomogram(t, true)));
+		}
+		Tomogram& tomogram = *tomogramPtr;
+
+		// Overlap loading the next non-empty tomogram when system RAM has > 3x headroom
+		if (use_async_prefetch)
+		{
+			int next_t = -1;
+			for (int next_tt = tt + 1; next_tt < tc; next_tt++)
+			{
+				if (!particles[tomoIndices[next_tt]].empty())
+				{
+					next_t = tomoIndices[next_tt];
+					break;
+				}
+			}
+			if (next_t >= 0 && tomogram.stack.xdim > 0 && tomogram.stack.ydim > 0)
+			{
+				const size_t frame_bytes =
+					static_cast<size_t>(tomogram.stack.xdim) * static_cast<size_t>(tomogram.stack.ydim) * sizeof(float);
+				const int next_fc = std::max(1, tomogramSet.getFrameCount(next_t));
+				if (frame_bytes > 0 &&
+				    static_cast<size_t>(next_fc) <= (std::numeric_limits<size_t>::max() / 4ULL) / frame_bytes)
+				{
+					const size_t est_stack_bytes = frame_bytes * static_cast<size_t>(next_fc);
+					if (queryAvailableSystemRamBytes() > 3ULL * est_stack_bytes)
+					{
+						prefetcher.start(tomogramSet, next_t);
+					}
+				}
+			}
+		}
+
         tomogram.validateParticleOptics(particles[t], particleSet);
 
         // If using the real_subtomo approach, then need to read in the reconstructed tomogram volume
@@ -2225,6 +2395,8 @@ void SubtomoProgram::processTomograms(
 			Log::endSection(); // tomogram
 		}
 	}
+
+	prefetcher.cancelAndJoinNoThrow();
 }
 
 BufferedImage<float> SubtomoProgram::cropAndTaper(const BufferedImage<float>& imgFS, int boundary, int num_threads) const
