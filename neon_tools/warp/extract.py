@@ -400,6 +400,12 @@ def run_extract(args: argparse.Namespace) -> int:
                 str(int(perdevice)),
             ]
             if args.flip_phases:
+                print(
+                    "[relion_warp extract] WARNING: --flip_phases pre-flips particle phases by sign(CTF). "
+                    "Standard RELION Refine3D/CtfRefine/Polish expect un-flipped particles (downstream "
+                    "relion_refine requires --ctf_phase_flipped when --flip_phases is used).",
+                    file=sys.stderr,
+                )
                 cmd.append("--flip_phases")
             if args.dont_invert:
                 cmd.append("--dont_invert")

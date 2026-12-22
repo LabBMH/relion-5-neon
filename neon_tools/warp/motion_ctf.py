@@ -153,25 +153,30 @@ def _prepare_warp_movie_links(
         if not dst.exists():
             os.symlink(src, dst)
 
+    # Place gain/defect symlinks inside warp_meta (folder_processing) and pass resolved absolute paths
+    # so both WarpTools create_settings and WarpWorker2 resolve them unambiguously from any CWD.
+    meta_dir = raw_links_dir.parent
     gain_rel = ""
     if gain_path:
         gsrc = Path(gain_path).resolve()
         if not gsrc.is_file():
             raise FileNotFoundError(f"Gain reference not found: {gain_path}")
-        gdst = raw_links_dir / f"__warp_gain{gsrc.suffix}"
-        if not gdst.exists():
-            os.symlink(gsrc, gdst)
-        gain_rel = gdst.name
+        gdst = meta_dir / f"__warp_gain{gsrc.suffix}"
+        if gdst.is_symlink() or gdst.exists():
+            gdst.unlink()
+        os.symlink(gsrc, gdst)
+        gain_rel = str(gsrc)
 
     defect_rel = ""
     if defect_path:
         dsrc = Path(defect_path).resolve()
         if not dsrc.is_file():
             raise FileNotFoundError(f"Defect file not found: {defect_path}")
-        ddst = raw_links_dir / f"__warp_defects{dsrc.suffix}"
-        if not ddst.exists():
-            os.symlink(dsrc, ddst)
-        defect_rel = ddst.name
+        ddst = meta_dir / f"__warp_defects{dsrc.suffix}"
+        if ddst.is_symlink() or ddst.exists():
+            ddst.unlink()
+        os.symlink(dsrc, ddst)
+        defect_rel = str(dsrc)
 
     ext = next(iter(exts)) if len(exts) == 1 else ".*"
     return f"*{ext}", gain_rel, defect_rel, stem_to_orig
@@ -366,8 +371,12 @@ def emit_relion_motion_and_ctf_stars(
 
 def discover_warp_meta_dir(in_star: Path, explicit: str | None = None) -> Path | None:
     """Auto-discover warp_meta/ from an explicit path or from an input micrographs STAR file."""
-    if explicit and Path(explicit).is_dir():
-        return Path(explicit)
+    if explicit:
+        p = Path(explicit)
+        if p.is_dir():
+            return p
+        if p.is_file():
+            return p.parent
     # 1. Sibling warp_meta next to STAR file
     sib = in_star.parent / "warp_meta"
     if sib.is_dir():

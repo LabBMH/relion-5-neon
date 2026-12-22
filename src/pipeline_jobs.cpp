@@ -763,8 +763,11 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 						"RELION_WARP_BIN",
 						"RELION_WARP_MODEL_DIR",
 						"RELION_WARP_SCRATCH_DIR",
+						"RELION_WARP_PYTHON",
 						"WARP_ENV_PREFIX",
-						"WARP_MODELS"
+						"WARP_MODELS",
+						"WARP_BOXNET3_DIR",
+						"WARP_BOXNET2_DIR"
 					};
 					for (size_t iv = 0; iv < sizeof(neon_env_vars) / sizeof(neon_env_vars[0]); iv++)
 					{
@@ -1777,15 +1780,15 @@ Note that multiple MotionCor2 processes should not share a GPU; otherwise, it ca
 		joboptions["do_neon_warp"] = JobOption("Use Warp backend (out-of-process)?", false, "Run WarpTools Motion+CTF (or Single-Pass Motion+CTF+Pick+Extract) strictly out-of-process via relion_warp, emitting full RELION-5 corrected_micrographs.star, Bayesian Polishing metadata, and micrographs_ctf.star.");
 		joboptions["neon_warp_mode"] = JobOption("Warp preprocessing mode:", job_neon_warp_mc_mode_options, 0, "Motion and CTF runs WarpTools fs_motion_and_ctf. Single-Pass loads each raw movie ONCE for Motion, CTF, Dual BoxNet picking/sweeps, and optional extraction.");
 		joboptions["neon_warp_m_grid"] = JobOption("Warp motion grid (XxYxZ):", std::string("5x5x40"), "Warp 3D B-spline motion grid dimensions XxYxZ (e.g. 5x5x40).");
-		joboptions["neon_warp_c_grid"] = JobOption("Warp CTF grid (XxY):", std::string("2x2"), "Warp spatial defocus grid dimensions XxY (e.g. 2x2).");
+		joboptions["neon_warp_c_grid"] = JobOption("Warp CTF grid (XxY):", std::string("2x2"), "Warp grids: Field 1 = 3D B-spline motion grid (XxYxZ, e.g. 5x5x40); Field 2 = spatial CTF defocus grid (XxY, e.g. 2x2).");
 		joboptions["neon_warp_c_defocus_min"] = JobOption("Warp defocus min (um):", std::string("0.5"), "Minimum defocus search bound in micrometers.");
-		joboptions["neon_warp_c_defocus_max"] = JobOption("Warp defocus max (um):", std::string("5.0"), "Maximum defocus search bound in micrometers.");
+		joboptions["neon_warp_c_defocus_max"] = JobOption("Warp defocus max (um):", std::string("5.0"), "Warp defocus search range in micrometers: Field 1 = minimum defocus (default 0.5 um); Field 2 = maximum defocus (default 5.0 um).");
 		joboptions["do_neon_warp_mask_ctf"] = JobOption("Mask contaminants during Warp CTF?", false, "Generate BoxNet contaminant masks (gold/carbon/ice) and softly mask contaminants before Warp CTF fitting.");
 		joboptions["do_neon_warp_halves"] = JobOption("Export odd/even halves (Noise2Mic)?", false, "Export odd and even frame aligned half-averages for micrograph denoising.");
 		joboptions["neon_warp_picker"] = JobOption("Single-pass picker:", job_neon_warp_picker_options, 0, "Picker used in Single-Pass mode (BoxNet3, BoxNet2, Both simultaneously, or None).");
 		joboptions["neon_warp_pick_presets"] = JobOption("Multi-setting sweep:", std::string(""), "Optional simultaneous picking sweep spec, e.g. 't=0.3,0.5,0.7;d=150;m=0,20'.");
 		joboptions["neon_warp_extract_box"] = JobOption("Single-pass extract box (px, 0=skip):", std::string("0"), "If > 0 in Single-Pass mode, extract particles immediately without reloading raw movies.");
-		joboptions["neon_warp_diameter"] = JobOption("Single-pass particle diam (A):", std::string("150"), "Approximate particle diameter in Angstroms for Single-Pass picking and extraction.");
+		joboptions["neon_warp_diameter"] = JobOption("Single-pass particle diam (A):", std::string("150"), "Single-pass picking & extraction: Field 1 = extract box size in px (0 = skip extraction); Field 2 = approximate particle diameter in Angstroms (default 150 A).");
 		joboptions["neon_warp_gpu_ids"] = JobOption("Warp GPU IDs:", std::string(""), "Optional comma-separated GPU IDs for WarpTools (leave empty to use all visible GPUs).");
 	}
 }
@@ -1799,6 +1802,23 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 	// RELION-5 Neon v5.0.8: Out-of-process Warp/WarpTools backend for SPA MotionCorr
 	if (!is_tomo && joboptions.find("do_neon_warp") != joboptions.end() && joboptions["do_neon_warp"].getBoolean())
 	{
+		if (joboptions.find("do_own_motioncor_gpu") != joboptions.end() && joboptions["do_own_motioncor_gpu"].getBoolean())
+		{
+			error_message = "ERROR: Choose either 'Use Warp backend' OR 'Accelerate own MotionCorr on GPU', not both.";
+			return false;
+		}
+		if (!joboptions["do_dose_weighting"].getBoolean())
+		{
+			error_message = "ERROR: Warp Motion+CTF always applies dose-weighting. Enable 'Do dose-weighting?' or use native RELION MotionCorr.";
+			return false;
+		}
+		int flast = (int)joboptions["last_frame_sum"].getNumber(error_message);
+		if (error_message != "") return false;
+		if (flast > 0)
+		{
+			error_message = "ERROR: Warp MotionCorr uses all trailing frames by default (set Last frame for corrected sum to -1, or pass --skip_last N in Additional arguments).";
+			return false;
+		}
 		if (joboptions["input_star_mics"].getString() == "")
 		{
 			error_message = "ERROR: empty field for input STAR file...";
@@ -1816,6 +1836,17 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 		std::string wmode = joboptions["neon_warp_mode"].getString();
 		bool is_single_pass = (wmode.find("Single-Pass") != std::string::npos);
 		label += is_single_pass ? ".warp.preprocess" : ".warp";
+		if (is_single_pass)
+		{
+			bool has_picker = (joboptions["neon_warp_picker"].getString().find("None") == std::string::npos);
+			outputNodes.push_back(Node(outputname + "micrographs_ctf.star", LABEL_CTFFIND_MICS));
+			if (has_picker)
+				outputNodes.push_back(Node(outputname + "autopick.star", LABEL_AUTOPICK_COORDS));
+			int ext_box_chk = (int)joboptions["neon_warp_extract_box"].getNumber(error_message);
+			if (error_message != "") return false;
+			if (has_picker && ext_box_chk > 0)
+				outputNodes.push_back(Node(outputname + "particles.star", LABEL_EXTRACT_PARTS));
+		}
 
 		std::string cmd = "`which relion_warp` ";
 		cmd += is_single_pass ? "preprocess" : "motion-ctf";
@@ -2159,7 +2190,7 @@ void RelionJob::initialiseCtffindJob()
 		joboptions["neon_warp_c_grid"] = JobOption("Warp spatial CTF grid (XxY):", std::string("2x2"), "Spatial defocus grid dimensions for WarpTools fs_ctf.");
 		joboptions["neon_warp_gpu_ids"] = JobOption("Warp GPU IDs:", std::string(""), "Optional comma-separated GPU IDs for WarpTools.");
 		joboptions["do_neon_warp_mask_ctf"] = JobOption("Mask contaminants before CTF?", false, "Use Warp BoxNet masks to softly replace gold/carbon/crystalline-ice regions with clean-ice background before CTF estimation (works for BOTH CTFFIND and Warp CTF; always restores untouched original micrograph paths in micrographs_ctf.star!).");
-		joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR (empty=auto BoxNet):", std::string(""), "Optional warp_masks.star from a previous BoxNet job. Leave empty to generate BoxNet3 contaminant masks automatically.");
+		joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR (empty=auto BoxNet):", "", "STAR files (*.star)", ".", "Optional warp_masks.star (or directory of 8 A/px mask .tif files) from a previous BoxNet job. Leave empty to generate BoxNet3 contaminant masks automatically.");
 		joboptions["neon_warp_feather_angst"] = JobOption("Mask feather width (A):", 40, 8, 200, 8, "Cosine-tapered soft feather width in Angstroms to prevent sharp-edge FFT ringing.");
 		joboptions["neon_warp_mask_fill"] = JobOption("Masked region fill mode:", job_neon_warp_mask_fill_options, 0, "Replace masked contaminant pixels with clean-ice mean (recommended) or matched Gaussian noise.");
 	}
@@ -2257,6 +2288,11 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
 			if (joboptions["input_star_mics"].getString() == "")
 			{
 				error_message = "ERROR: empty field for input STAR file...";
+				return false;
+			}
+			if (joboptions["use_noDW"].getBoolean())
+			{
+				error_message = "ERROR: Contaminant-masked CTFFIND masks the primary micrograph entries in input_star_mics; set 'Use micrograph without dose-weighting?' to No.";
 				return false;
 			}
 			if (joboptions.find("do_tilt_search") != joboptions.end() && joboptions["do_tilt_search"].getBoolean() &&
@@ -2681,17 +2717,17 @@ Helical tubes with shorter lengths will not be picked. Note that a long helical 
     // RELION-5 Neon v5.0.8: Warp BoxNet3/BoxNet2 picking + Universal Contaminant Mask Filter
     joboptions["do_neon_warp_boxnet"] = JobOption("Pick with Warp BoxNet?", false, "Run out-of-process Warp BoxNet3 (WarpTools), Windows Warp 1.0.9 BoxNet2 (ONNX/PyTorch), or BOTH simultaneously with multi-setting sweeps, emitting standard autopick.star + reusable warp_masks.star.");
     joboptions["neon_warp_picker"] = JobOption("BoxNet engine:", job_neon_warp_autopick_engine_options, 0, "Choose BoxNet3 (WarpTools), BoxNet2 (Windows Warp 1.0.9), or Both simultaneously.");
-    joboptions["fn_neon_warp_boxnet_model"] = JobOption("BoxNet3 model (.pt, empty=auto):", std::string(""), "Path to BoxNet3 .pt weights (empty auto-resolves RELION_WARP_MODEL_DIR / WARP_MODELS).");
-    joboptions["fn_neon_warp_boxnet2_model"] = JobOption("BoxNet2 model (.onnx, empty=auto):", std::string(""), "Path to converted Windows Warp 1.0.9 BoxNet2 .onnx/.pt weights (empty auto-resolves RELION_WARP_MODEL_DIR/boxnet2).");
+    joboptions["fn_neon_warp_boxnet_model"] = JobOption("BoxNet3 model (.pt, empty=auto):", "", "PyTorch models (*.pt)", ".", "Path to BoxNet3 .pt weights (empty auto-resolves RELION_WARP_MODEL_DIR / WARP_MODELS).");
+    joboptions["fn_neon_warp_boxnet2_model"] = JobOption("BoxNet2 model (.onnx, empty=auto):", "", "ONNX/PyTorch models (*.{onnx,pt})", ".", "Path to converted Windows Warp 1.0.9 BoxNet2 .onnx/.pt weights (empty auto-resolves RELION_WARP_MODEL_DIR/boxnet2).");
     joboptions["neon_warp_diameter"] = JobOption("Particle diameter (A):", std::string("150"), "Approximate particle diameter in Angstroms.");
     joboptions["neon_warp_threshold"] = JobOption("Picking threshold:", std::string("0.5"), "BoxNet score threshold between 0.0 and 1.0.");
-    joboptions["neon_warp_mask_dist"] = JobOption("Min distance to mask (A):", std::string("20"), "Minimum clearance in Angstroms from Warp contaminant mask edge.");
+    joboptions["neon_warp_mask_dist"] = JobOption("Min distance to mask (A):", std::string("20"), "BoxNet picking parameters: Field 1 = particle diameter in A (default 150); Field 2 = score threshold 0..1 (default 0.5); Field 3 = minimum clearance from contaminant mask edge in A (default 20).");
     joboptions["neon_warp_pick_presets"] = JobOption("Multi-setting sweep (optional):", std::string(""), "Optional simultaneous preset sweep, e.g. 't=0.3,0.5,0.7;d=150;m=0,20'.");
     joboptions["neon_warp_gpu_ids"] = JobOption("Warp GPU IDs:", std::string(""), "Optional comma-separated GPU IDs for BoxNet.");
     joboptions["do_neon_warp_mask_filter"] = JobOption("Filter picks with Warp masks?", false, "After Topaz/LoG/Template picking, filter coordinates cleanly against Warp contaminant masks (Euclidean distance transform).");
-    joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR (empty=auto BoxNet):", std::string(""), "Path to warp_masks.star or mask directory (leave empty to auto-generate BoxNet3 masks).");
+    joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR (empty=auto BoxNet):", "", "STAR files (*.star)", ".", "Path to warp_masks.star or mask directory (leave empty to auto-generate BoxNet3 masks).");
     joboptions["neon_warp_filter_diam"] = JobOption("Mask filter diameter (A):", std::string("150"), "Particle diameter in Angstroms used for contaminant clearance.");
-    joboptions["neon_warp_filter_dist"] = JobOption("Mask filter clearance (A):", std::string("20"), "Extra clearance distance in Angstroms from contaminant masks.");
+    joboptions["neon_warp_filter_dist"] = JobOption("Mask filter clearance (A):", std::string("20"), "Warp contaminant mask post-filter: Field 1 = particle diameter in A (default 150); Field 2 = extra clearance from mask edge in A (default 20).");
 
 }
 
@@ -3285,10 +3321,10 @@ The optimal inter-box distance might also depend on the box size, the helical ri
 	// RELION-5 Neon v5.0.8: Warp Extraction (movie-level local motion + DW, or fast micrograph GPU)
 	joboptions["do_neon_warp_extract"] = JobOption("Use Warp extraction backend?", false, "Extract particles via relion_warp extract (choice of Warp movie-level local-motion + dose-weighted extraction or fast GPU micrograph extraction), emitting RELION-5 particles.star ready for direct Bayesian Polishing.");
 	joboptions["neon_warp_extract_source"] = JobOption("Extraction source:", job_neon_warp_extract_src_options, 0, "Movie extracts directly from raw gain-corrected movie frames with per-particle local motion and dose weighting. Micrograph extracts rapidly from aligned dose-weighted averages.");
-	joboptions["fn_neon_warp_meta"] = JobOption("Warp meta dir (empty=auto):", std::string(""), "Optional path to warp_meta/ directory (auto-discovered from input micrographs STAR when empty).");
-	joboptions["do_neon_warp_flip_phases"] = JobOption("Pre-flip CTF phases in 2x box?", false, "Apply sign(CTF) phase pre-flipping in a 2x box to reduce high-defocus delocalization (keeps rlnCtfDataAreCtfPremultiplied=0).");
+	joboptions["fn_neon_warp_meta"] = JobOption("Warp meta dir (empty=auto):", "", "Warp settings (*.settings)", ".", "Optional path to warp_meta/ directory or .settings file (auto-discovered from input micrographs STAR when empty).");
+	joboptions["do_neon_warp_flip_phases"] = JobOption("Pre-flip CTF phases in 2x box?", false, "Apply sign(CTF) phase pre-flipping in a 2x box. WARNING: Standard RELION Refine3D/CtfRefine/Polish expect un-flipped particles (leave No for RELION workflows; phase-flipped stacks require --ctf_phase_flipped in relion_refine).");
 	joboptions["neon_warp_skip_first"] = JobOption("Skip first N frames:", std::string("0"), "Number of initial movie frames to skip during movie-level extraction.");
-	joboptions["neon_warp_skip_last"] = JobOption("Skip last N frames:", std::string("0"), "Number of trailing movie frames to skip during movie-level extraction.");
+	joboptions["neon_warp_skip_last"] = JobOption("Skip last N frames:", std::string("0"), "Movie frame trimming for Warp movie-level extraction: Field 1 = skip first N frames (default 0); Field 2 = skip last N frames (default 0).");
 	joboptions["neon_warp_diameter"] = JobOption("Particle diameter for norm (A):", 150, 20, 1000, 10, "Particle diameter in Angstroms used for background normalization.");
 	joboptions["neon_warp_gpu_ids"] = JobOption("Warp GPU IDs:", std::string(""), "Optional comma-separated GPU IDs for Warp extraction.");
 
@@ -3316,6 +3352,16 @@ bool RelionJob::getCommandsExtractJob(std::string &outputname, std::vector<std::
 		if (joboptions["do_reextract"].getBoolean() && joboptions["do_reset_offsets"].getBoolean() && joboptions["do_recenter"].getBoolean())
 		{
 			error_message = "ERROR: you cannot both reset the refined offsets to zero and recenter the particles on them.";
+			return false;
+		}
+		if (joboptions["do_reextract"].getBoolean() && joboptions["do_reset_offsets"].getBoolean())
+		{
+			error_message = "ERROR: Warp extraction does not support resetting refined offsets; disable 'Reset refined offsets to zero?' or use native RELION Extract.";
+			return false;
+		}
+		if (joboptions["do_fom_threshold"].getBoolean())
+		{
+			error_message = "ERROR: Warp extraction does not apply autopick FOM thresholding directly; filter coordinates with Subset selection first or disable 'Use autopick FOM threshold?'.";
 			return false;
 		}
 		Node node_m(joboptions["star_mics"].getString(), joboptions["star_mics"].node_type);
@@ -3600,11 +3646,11 @@ void RelionJob::initialiseSelectJob()
 
 	// RELION-5 Neon v5.0.8: Universal Warp contaminant mask & quality filter in Select
 	joboptions["do_neon_warp_mask_filter"] = JobOption("OR: filter by Warp contaminant masks?", false, "Filter input particles.star or micrographs.star against Warp BoxNet contaminant masks and quality thresholds (preserving data_optics and Gold-Standard random subsets).");
-	joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR or mask dir:", std::string(""), "Path to warp_masks.star or a directory of 8 A/px Warp mask .tif files.");
+	joboptions["fn_neon_warp_masks"] = JobOption("Warp masks STAR or mask dir:", "", "STAR files (*.star)", ".", "Path to warp_masks.star or a directory of 8 A/px Warp mask .tif files.");
 	joboptions["neon_warp_diameter"] = JobOption("Particle diameter (A):", std::string("150"), "Particle diameter in Angstroms for mask clearance calculation.");
-	joboptions["neon_warp_mask_dist"] = JobOption("Min distance to mask (A):", std::string("20"), "Minimum clearance distance in Angstroms from masked contaminant pixels.");
+	joboptions["neon_warp_mask_dist"] = JobOption("Min distance to mask (A):", std::string("20"), "Contaminant clearance: Field 1 = particle diameter in A (default 150); Field 2 = minimum distance from mask edge in A (default 20).");
 	joboptions["neon_warp_max_mask_pct"] = JobOption("Max masked area (%):", std::string("100"), "Reject micrographs (and their particles) whose masked contaminant area exceeds this percentage.");
-	joboptions["neon_warp_max_ctf_res"] = JobOption("Max CTF resolution (A):", std::string("999"), "Reject items with rlnCtfMaxResolution worse (larger) than this cutoff in Angstroms.");
+	joboptions["neon_warp_max_ctf_res"] = JobOption("Max CTF resolution (A):", std::string("999"), "Quality cutoffs: Field 1 = maximum masked contaminant area % (default 100); Field 2 = maximum rlnCtfMaxResolution in A (default 999).");
 }
 
 bool RelionJob::getCommandsSelectJob(std::string &outputname, std::vector<std::string> &commands,
@@ -4083,7 +4129,7 @@ Remember that running a single MPI follower on each node that runs as many threa
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
 	if (!is_tomo)
 	{
-		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
 	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
@@ -4420,7 +4466,7 @@ Remember that running a single MPI follower on each node that runs as many threa
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
 	if (!is_tomo)
 	{
-		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
 	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
@@ -4831,7 +4877,7 @@ Remember that running a single MPI follower on each node that runs as many threa
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
 	if (!is_tomo)
 	{
-		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
 	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
@@ -4845,7 +4891,7 @@ This will affect the time it takes between the progress-bar in the expectation s
 	{
 		joboptions["neon_c3d_pps_mode"] = JobOption("Per-particle intensity scaling:", job_neon_c3d_pps_options, 0, "RELION-5 Neon Version B per-particle scale correction (_rlnCtfScalefactor) for Class3D.\n- Off (Stock): standard RELION Class3D.\n- Frozen Consensus Scale (Recommended): estimates per-particle scales once from the initial consensus reference before iteration 1 and freezes them, preventing ice-thickness/scale-vs-class confounding (4.75x cleaner class separation!).\n- Live Per-Particle Scale: updates per-particle scales at each iteration starting from the start iteration below.");
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Empirical-Bayes Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scale estimates toward 1.0 (default 4.0; 0 = unregularized ML).");
-		joboptions["neon_pps_start_iter"] = JobOption("Live scale start iteration:", std::string("2"), "First iteration at which to update per-particle scales when using Live Per-Particle Scale mode (default 2).");
+		joboptions["neon_pps_start_iter"] = JobOption("Live scale start iteration:", std::string("2"), "Per-Particle Scale (PPS): Field 1 = Gaussian prior precision (default 4.0); Field 2 = first iteration to update per-particle scales in Live PPS mode (default 2).");
 
 		joboptions["do_neon_focused"] = JobOption("True focused classification (Neon)?", false, "Enable RELION-5 Neon True Focused Classification with optional on-the-fly subtraction of (1 - focused_mask) * reference in RAM (0 GB subtracted stack disk bloat!) and automatic center-of-mass pivoting.");
 		joboptions["fn_neon_focused_mask"] = JobOption("Focused 3D mask:", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Soft 3D mask (values 0..1) enclosing the flexible/target domain to classify.");
@@ -4855,7 +4901,7 @@ This will affect the time it takes between the progress-bar in the expectation s
 		joboptions["do_neon_early_stop"] = JobOption("Enable Class3D early-stop (Neon)?", false, "Automatically stop Class3D once particle class-assignment switching drops below the threshold for the configured patience window.");
 		joboptions["neon_early_stop_pct"] = JobOption("Early-stop switch threshold (%):", std::string("2.0"), "Stop Class3D when fewer than this percentage of particles switch classes per iteration (default 2.0%).");
 		joboptions["neon_early_stop_min_iter"] = JobOption("Early-stop minimum iteration:", std::string("10"), "Do not trigger early-stop before completing at least this many iterations (default 10).");
-		joboptions["neon_early_stop_patience"] = JobOption("Early-stop patience (iters):", std::string("3"), "Number of consecutive iterations below the switch threshold required before stopping (default 3).");
+		joboptions["neon_early_stop_patience"] = JobOption("Early-stop patience (iters):", std::string("3"), "Class3D early stopping: Field 1 = max class-switching % threshold (default 2.0%); Field 2 = minimum iteration before checking (default 10); Field 3 = consecutive iterations below threshold required to stop (default 3).");
 	}
 }
 
@@ -5427,7 +5473,7 @@ Remember that running a single MPI follower on each node that runs as many threa
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
 	if (!is_tomo)
 	{
-		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
 	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
@@ -5442,15 +5488,15 @@ This will affect the time it takes between the progress-bar in the expectation s
 		joboptions["neon_pps_mode"] = JobOption("Per-particle scale mode:", job_neon_pps_mode_options, 0, "Lagged-EM (Recommended): updates per-particle scales at each M-step using exact GPU/CPU reduction in standard relion_refine[_mpi].\nDeep Joint (experimental): selects relion_refine_pps_exp[_mpi] which profiles optimal per-particle scale directly inside the E-step likelihood kernel.");
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (default 4.0; 0 = pure ML).");
 		joboptions["neon_pps_start_iter"] = JobOption("Scale start iteration:", std::string("2"), "First iteration at which per-particle scales are updated (default 2).");
-		joboptions["neon_pps_freeze_iter"] = JobOption("Freeze scale after iter (-1=never):", std::string("-1"), "Optional iteration after which per-particle scales are frozen (-1 = update throughout refinement).");
+		joboptions["neon_pps_freeze_iter"] = JobOption("Freeze scale after iter (-1=never):", std::string("-1"), "Per-Particle Scale (PPS): Field 1 = prior precision (default 4.0); Field 2 = start iteration (default 2); Field 3 = freeze scale after iteration (-1 = update throughout refinement).");
 		joboptions["neon_pps_min"] = JobOption("Scale minimum clamp:", std::string("0.2"), "Minimum allowed per-particle scale factor (default 0.2).");
-		joboptions["neon_pps_max"] = JobOption("Scale maximum clamp:", std::string("5.0"), "Maximum allowed per-particle scale factor (default 5.0).");
+		joboptions["neon_pps_max"] = JobOption("Scale maximum clamp:", std::string("5.0"), "Per-Particle Scale clamp bounds: Field 1 = minimum allowed scale factor (default 0.2); Field 2 = maximum allowed scale factor (default 5.0).");
 
 		joboptions["do_neon_dynmask"] = JobOption("Dynamic auto-masking (Neon)?", false, "Enable on-the-fly dynamic solvent auto-masking from the gold-standard half-maps once resolution passes the minimum threshold.");
 		joboptions["fn_neon_dynmask_env"] = JobOption("Dynamic mask envelope (optional):", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Optional outer envelope 3D mask constraining the dynamic auto-mask (prevents mask leakage into micelles/membrane/neighboring particles).");
 		joboptions["neon_dynmask_min_res"] = JobOption("Dynamic mask min res (A):", std::string("12.0"), "Resolution threshold (in Angstroms) below which dynamic auto-masking activates (default 12.0 A).");
 		joboptions["neon_dynmask_extend"] = JobOption("Dynamic mask extend (A):", std::string("6.0"), "Binary dilation radius in Angstroms applied before soft-edge cosine falloff (default 6.0 A).");
-		joboptions["neon_dynmask_edge"] = JobOption("Dynamic mask soft edge (A):", std::string("12.0"), "Soft cosine edge width in Angstroms (default 12.0 A).");
+		joboptions["neon_dynmask_edge"] = JobOption("Dynamic mask soft edge (A):", std::string("12.0"), "Dynamic auto-masking: Field 1 = activation resolution in A (default 12.0); Field 2 = binary dilation extension in A (default 6.0); Field 3 = soft cosine edge width in A (default 12.0).");
 
 		joboptions["do_neon_focused"] = JobOption("True focused local refinement (Neon)?", false, "Enable RELION-5 Neon True Focused Refinement with automatic center-of-mass pivoting, solvent-corrected FSC, and optional on-the-fly Gold-Standard-pure subtraction in RAM (0 GB disk bloat!).");
 		joboptions["fn_neon_focused_mask"] = JobOption("Focused 3D mask:", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Soft 3D mask (values 0..1) enclosing the flexible target domain to refine.");
@@ -5981,7 +6027,7 @@ Remember that running a single MPI follower on each node that runs as many threa
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
 	if (!is_tomo)
 	{
-		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
 	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
@@ -6623,7 +6669,7 @@ In such cases, set this option to Yes and provide an ad-hoc filter as described 
 	joboptions["do_neon_posthoc_spisonet"] = JobOption("Run post-hoc spIsoNet anisotropy restore?", false, "Run RELION-5 Neon post-hoc spIsoNet fixed-AMP anisotropy restoration on the two half-maps (30-100x faster and sharper than in-loop spIsoNet!) and post-process the restored half-maps (standardized --auto_bfac --autob_lowres 10) alongside standard PostProcess.");
 	joboptions["neon_spisonet_epochs"] = JobOption("spIsoNet epochs:", std::string("5"), "Number of spIsoNet AMP self-supervised training epochs (default 5).");
 	joboptions["neon_spisonet_nsub"] = JobOption("spIsoNet subvolumes:", std::string("200"), "Number of 3D training subvolumes per epoch (default 200).");
-	joboptions["neon_spisonet_gpu"] = JobOption("spIsoNet GPU ID:", std::string("0"), "GPU device ID for spIsoNet training (e.g. '0').");
+	joboptions["neon_spisonet_gpu"] = JobOption("spIsoNet GPU ID:", std::string("0"), "Post-hoc spIsoNet anisotropy restoration: Field 1 = training epochs (default 5); Field 2 = number of subvolumes (default 200); Field 3 = GPU device ID (e.g. '0').");
 
 	joboptions["do_neon_diag_orient"] = JobOption("Run 3DFSC and orientation diagnostics?", false, "Run relion_neon_diag orient to compute 3DFSC, sphericity, cFAR, tFAR, and (if particles STAR is provided) exact SCF* orientation sampling diagnostics, saving JSON + PNG plots in this job directory.");
 	joboptions["fn_neon_diag_parts"] = JobOption("Particles STAR for SCF* (optional):", LABEL_PARTS_CPIPE, 1, "", "STAR files (*.star)", "Optional refined particles _data.star file to compute exact SCF* and angular-distribution plots alongside half-map 3DFSC.");
@@ -7257,7 +7303,7 @@ The mask used for this postprocessing will be applied to the unfiltered half-map
 	// RELION-5 Neon Wave 8: strictly opt-in exact-FP64 GPU acceleration for Bayesian Polishing
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT + batched movie frame FFTs) for relion_motion_refine. Defaults to No.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
-	joboptions["do_neon_polish_fp32"] = JobOption("Use fast FP32 GPU FFTs (opt-in, ~1e-7 RMS)?", false, "Opt-in RELION-5 Neon FP32 cuFFT acceleration for GPU Bayesian Polishing (RELION_POLISH_GPU_FP32=1). Keeps particle accumulation in FP64 while running movie-frame cuFFTs in FP32 (~1e-7 relative RMS vs exact FP64). Defaults to No (exact FP64).");
+	joboptions["do_neon_polish_fp32"] = JobOption("Fast FP32 GPU FFTs (~1e-7 RMS)?", false, "Opt-in RELION-5 Neon FP32 cuFFT acceleration for GPU Bayesian Polishing (RELION_POLISH_GPU_FP32=1). Keeps particle accumulation in FP64 while running movie-frame cuFFTs in FP32 (~1e-7 relative RMS vs exact FP64). Defaults to No (exact FP64).");
 }
 
 bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<std::string> &commands,

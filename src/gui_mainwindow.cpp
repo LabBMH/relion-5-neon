@@ -498,13 +498,18 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar->add("Neon/Version B Tools/Diagnostics: CTF and Tilted-Ice Plane Audit...", 0, cb_neon_preset_diag_ctf, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Version B Tools/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
 
+	menubar->add("Neon/Warp Tools/Probe Warp Environment and Models...", 0, cb_neon_warp_probe, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Warp Tools/Standalone Contaminant-Masked Micrographs...", 0, cb_neon_preset_warp_mask_mics, this);
+	menubar->add("Neon/Warp Tools/Import External Warp Folder for Polishing...", 0, cb_neon_preset_warp_import_polish, this);
+	menubar->add("Neon/Warp Tools/Import Windows Warp 1.0.9 BoxNet2 Model...", 0, cb_neon_preset_warp_boxnet2_import, this);
+
 	menubar->add("Neon/UI Scale/100% (Compact)", 0, cb_neon_set_scale_100, this, FL_MENU_RADIO);
 	menubar->add("Neon/UI Scale/120% (Comfortable)", 0, cb_neon_set_scale_120, this, FL_MENU_RADIO);
 	menubar->add("Neon/UI Scale/140% (Large, HiDPI)", 0, cb_neon_set_scale_140, this, FL_MENU_RADIO);
 
 	menubar->add("Neon/Refresh Rate/2 seconds (Default)", 0, cb_neon_set_refresh_2, this, FL_MENU_RADIO);
 	menubar->add("Neon/Refresh Rate/5 seconds (Low-bandwidth SSH)", 0, cb_neon_set_refresh_5, this, FL_MENU_RADIO);
-	menubar->add("Neon/Refresh Rate/Paused (Manual refresh)", 0, cb_neon_set_refresh_pause, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
+	menubar->add("Neon/Refresh Rate/Paused (Manual refresh)", 0, cb_neon_set_refresh_pause, this, FL_MENU_RADIO);
 
 	menubar->add("Neon/Show Active Neon Settings...", 0, cb_neon_show_settings, this);
 
@@ -1217,7 +1222,7 @@ void GuiMainWindow::applyScale(double new_scale, bool resize_win)
 	if (run_button)
 		run_button->labelsize((is_main_continue || do_overwrite_continue) ? relion_neon::scaledFont(13) : relion_neon::scaledFont(15));
 
-	int min_w = relion_neon::scaled(760);
+	int min_w = relion_neon::scaled(860);
 	int min_h = relion_neon::scaled(620);
 	relion_neon::clampWindowToWorkArea(min_w, min_h);
 	this->size_range(min_w, min_h);
@@ -2751,13 +2756,19 @@ void GuiMainWindow::cb_load_i()
 	bool loaded_is_continue = false;
 	if (thisjob.read(fn_job, loaded_is_continue, true)) // true means initialise
 	{
-		// Match both job type AND SPA/Tomo mode so we never abort in updateMyJob()
+		// Match job type AND SPA/Tomo mode for dual-mode jobs (tomography-only PROC_TOMO_* windows
+		// are always constructed with is_tomo=false but their CLI/pipeliner job.star may set _rlnJobIsTomo 1).
+		auto isDualModeJob = [](int jtype) {
+			return jtype == PROC_MOTIONCORR || jtype == PROC_CTFFIND ||
+			       jtype == PROC_INIMODEL   || jtype == PROC_3DCLASS ||
+			       jtype == PROC_3DAUTO     || jtype == PROC_POST;
+		};
 		int matched_tab = -1;
 		for (int t = 0; t < nr_browse_tabs; t++)
 		{
 			if (gui_jobwindows[t] != NULL &&
 			    gui_jobwindows[t]->myjob.type == thisjob.type &&
-			    gui_jobwindows[t]->is_tomo == thisjob.is_tomo)
+			    (!isDualModeJob(thisjob.type) || gui_jobwindows[t]->is_tomo == thisjob.is_tomo))
 			{
 				matched_tab = t;
 				break;
@@ -3585,7 +3596,7 @@ void GuiMainWindow::cb_neon_show_storage_status(Fl_Widget*, void* v)
 	const char *legacy_sdir = getenv("RELION_SCRATCH_DIR");
 
 	std::ostringstream oss;
-	oss << "RELION-5 Neon v5.0.4 - Storage and Local NVMe Cache Status\n";
+	oss << "RELION-5 Neon v5.0.8 - Storage and Local NVMe Cache Status\n";
 	oss << "========================================================\n\n";
 	oss << "Project Directory Filesystem:  " << proj_fs << (is_remote ? " (Remote / Slow Storage Detected)" : " (Local Storage)") << "\n\n";
 	oss << "Persistent Source-Mirrored Local NVMe Cache:\n";
@@ -3628,11 +3639,12 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	const char *blush_mpi = getenv("RELION_BLUSH_MPI_PARALLEL");
 	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n\n";
 
-	oss << "Neon v5.0.4 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
+	oss << "Neon v5.0.8 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
 	auto showOpt = [&](const char *name, const char *def_label) {
 		const char *val = getenv(name);
 		oss << "  " << name << ": " << ((val && val[0]) ? val : def_label) << "\n";
 	};
+	showOpt("RELION_STOCK_PARITY", "0 (default OFF; 1 disables Neon runtime opts)");
 	showOpt("RELION_LOCAL_CACHE", "1 (default ON for remote mounts)");
 	showOpt("RELION_LOCAL_CACHE_DIR", "(not set)");
 	showOpt("RELION_LOCAL_CACHE_GB", "(auto 50% up to 500 GiB)");
@@ -3649,10 +3661,25 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	showOpt("RELION_RECON_SLAB_GPU", "1 (default ON)");
 	showOpt("RELION_RECON_SLAB_2STREAM", "1 (default ON)");
 	showOpt("RELION_MULTIBODY_GPU_OPT", "1 (default ON)");
+	showOpt("RELION_MULTIBODY_HOST_MEM", "1 (default ON)");
+	showOpt("RELION_BP_COMPACT", "1 (default ON)");
 	showOpt("RELION_CTF_REG_FAST", "1 (default ON)");
+	showOpt("RELION_CTF_GPU_OPT", "1 (default ON)");
+	showOpt("RELION_PREPROCESS_OPT", "1 (default ON)");
+	showOpt("RELION_SUBTRACT_OPT", "1 (default ON)");
+	showOpt("RELION_LOCRES_GPU_FAST", "1 (default ON)");
+	showOpt("RELION_SKIP_ALIGN_DBUF", "1 (default ON)");
+	showOpt("RELION_TOMO_REFINE_OPT", "1 (default ON)");
 	showOpt("RELION_POLISH_GPU_ASYNC", "1 (default ON)");
 	showOpt("RELION_POLISH_GPU_FP32", "0 (default OFF, exact FP64)");
 	showOpt("RELION_SMALL_L2_OPT", "1 (default ON)");
+	oss << "\nWarp / WarpTools Out-of-Process Bridge (v5.0.8):\n";
+	showOpt("WARP_ENV_PREFIX", "(auto-discovered)");
+	showOpt("RELION_WARP_BIN", "(auto-discovered)");
+	showOpt("RELION_WARP_MODEL_DIR", "(auto-discovered)");
+	showOpt("RELION_WARP_SCRATCH_DIR", "(auto local NVMe / tmp)");
+	showOpt("RELION_WARP_PYTHON", "(auto-discovered)");
+	showOpt("WARP_MODELS", "(not set)");
 	oss << "\n";
 
 	int iwin = browser->value() - 1;
@@ -3838,6 +3865,85 @@ void GuiMainWindow::cb_neon_preset_csparc2star(Fl_Widget*, void* v)
 		"1. On the Params tab, enter cs_file (path to CryoSPARC .cs file) and optional passthrough .cs file (leave blank if unused).\n"
 		"2. Set copy_alpha / copy_anisomag to Yes if converting CryoSPARC per-particle scales or anisotropic mag.\n"
 		"3. Click Run! Outputs particles_converted.star as a pipeline Particle node.");
+}
+
+void GuiMainWindow::cb_neon_warp_probe(Fl_Widget*, void* v)
+{
+	(void)v;
+	std::ostringstream oss;
+	oss << "RELION-5 Neon v5.0.8 - Warp / WarpTools Environment Probe\n";
+	oss << "=========================================================\n\n";
+	FILE *fp = popen("relion_warp probe --allow-missing 2>&1", "r");
+	if (fp == NULL)
+	{
+		oss << "ERROR: Failed to launch relion_warp probe.\n";
+	}
+	else
+	{
+		char buf[512];
+		while (fgets(buf, sizeof(buf), fp) != NULL)
+			oss << buf;
+		int rc = pclose(fp);
+		if (rc != 0)
+			oss << "\n(relion_warp probe exited with status " << rc << ")\n";
+	}
+	oss << "\nTip: Install or update the isolated GPL-3.0 Warp environment via:\n"
+	    << "  ./scripts/install_relion_neon.sh --tools warp\n"
+	    << "or ./neon_tools/warp/install_warp_env.sh --from-source\n";
+	ShowHelpText info(oss.str().c_str());
+}
+
+void GuiMainWindow::cb_neon_preset_warp_mask_mics(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("masks_star", ""));
+	params.push_back(std::make_pair("mask_engine", "boxnet3"));
+	params.push_back(std::make_pair("feather_angst", "40"));
+	params.push_back(std::make_pair("fill_mode", "mean"));
+	params.push_back(std::make_pair("max_mask_pct", "95"));
+	params.push_back(std::make_pair("gpu", "0"));
+	T->loadNeonExternalPreset(
+		"Standalone Contaminant-Masked Micrographs", "warp_mask_micrographs", params,
+		"1. On the Input tab, select Input micrographs (corrected_micrographs.star).\n"
+		"2. On the Params tab, optionally provide masks_star (leave empty to auto-generate BoxNet3 contaminant masks), feather_angst (40 A cosine taper), fill_mode (mean or noise), and GPU ID.\n"
+		"3. Click Run! Outputs masked_micrographs.star + mask_map.json for external CTF estimation (CTFFIND / CryoSPARC) without altering original micrographs.");
+}
+
+void GuiMainWindow::cb_neon_preset_warp_import_polish(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("warp_dir", ""));
+	params.push_back(std::make_pair("movies_dir", ""));
+	params.push_back(std::make_pair("angpix", "0.885"));
+	params.push_back(std::make_pair("dose_per_frame", "1.0"));
+	params.push_back(std::make_pair("bin_factor", "1.0"));
+	params.push_back(std::make_pair("voltage", "300"));
+	params.push_back(std::make_pair("cs", "2.7"));
+	params.push_back(std::make_pair("gainref", ""));
+	T->loadNeonExternalPreset(
+		"Import External Warp Folder for Bayesian Polishing", "warp_import_polish", params,
+		"1. On the Params tab, enter warp_dir (external Windows Warp 1.0.9 or Linux WarpTools folder with *.xml & average/), movies_dir (raw movies), raw pixel size (angpix), and dose_per_frame.\n"
+		"2. Optionally select an external Warp particles.star on the Input tab (Input particles) to upgrade it to RELION-5 data_optics format.\n"
+		"3. Click Run! Emits corrected_micrographs.star + per-movie *_shifts.star ready directly for RELION Bayesian Polishing.");
+}
+
+void GuiMainWindow::cb_neon_preset_warp_boxnet2_import(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("import_dir", ""));
+	params.push_back(std::make_pair("msi", ""));
+	params.push_back(std::make_pair("url", ""));
+	params.push_back(std::make_pair("target_dir", ""));
+	params.push_back(std::make_pair("model_name", "BoxNet2Mask_20180918"));
+	params.push_back(std::make_pair("overwrite", "No"));
+	T->loadNeonExternalPreset(
+		"Import Windows Warp 1.0.9 BoxNet2 Model", "warp_boxnet2_import", params,
+		"1. On the Params tab, specify one source: import_dir (existing Windows Warp boxnet2models/ folder), msi (local Warp_1.0.9.msi), or url (direct archive/ONNX URL).\n"
+		"2. Leave target_dir blank to install into RELION_WARP_MODEL_DIR/boxnet2 (or ~/.cache/relion_neon_warp/boxnet2).\n"
+		"3. Click Run! Converts TensorFlow FrozenGraph/SavedModel to ONNXRuntime-GPU format asynchronously.");
 }
 
 void GuiMainWindow::cb_quit(Fl_Widget* o, void* v)

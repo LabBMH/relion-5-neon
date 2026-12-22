@@ -130,9 +130,15 @@ def load_mask_tif(mask_path: Path) -> np.ndarray:
             if arr.ndim == 3:
                 arr = arr[0]
             return arr
-    import tifffile  # type: ignore
+    try:
+        import tifffile  # type: ignore
 
-    arr = np.asarray(tifffile.imread(str(mask_path)), dtype=np.float32)
+        arr = np.asarray(tifffile.imread(str(mask_path)), dtype=np.float32)
+    except Exception:
+        from PIL import Image
+
+        with Image.open(mask_path) as im:
+            arr = np.asarray(im, dtype=np.float32)
     if arr.ndim == 3:
         arr = arr[0]
     return arr
@@ -1356,9 +1362,29 @@ def run_ctf_restore(args: argparse.Namespace) -> int:
     write_star_blocks(out_star, out_blocks)
 
     if args.cleanup_masked:
-        mdir = map_data.get("masked_dir")
-        if mdir and Path(mdir).is_dir():
-            shutil.rmtree(mdir, ignore_errors=True)
+        # Remove ONLY temporary masked .mrc micrographs (never rmtree masked_dir!) so that
+        # CTFFIND outputs (.ctf power spectra, _ctffind4.log, _avrot.txt) remain intact for
+        # Display and Continue! jobs.
+        mdir_str = map_data.get("masked_dir")
+        mdir = Path(mdir_str).resolve() if mdir_str else None
+        for k in restore_map.keys():
+            if not k.lower().endswith((".mrc", ".mrcs")):
+                continue
+            raw_cand = Path(k)
+            if not raw_cand.is_absolute():
+                raw_cand = Path.cwd() / raw_cand
+            # Resolve parent dir only so symlinks inside masked_dir are unlinked without dereferencing target
+            cand = raw_cand.parent.resolve() / raw_cand.name
+            if mdir is not None:
+                try:
+                    cand.relative_to(mdir)
+                except ValueError:
+                    continue
+            if cand.is_symlink() or cand.is_file():
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
 
     print(f"[relion_warp ctf-restore] Restored {restored}/{len(mic_blk.rows)} original micrograph paths in {out_star}")
     return 0

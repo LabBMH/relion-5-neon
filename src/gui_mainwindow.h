@@ -386,6 +386,10 @@ private:
     static void cb_neon_preset_diag_ctf(Fl_Widget*, void*);
     static void cb_neon_preset_posthoc_spisonet(Fl_Widget*, void*);
     static void cb_neon_preset_csparc2star(Fl_Widget*, void*);
+    static void cb_neon_warp_probe(Fl_Widget*, void*);
+    static void cb_neon_preset_warp_mask_mics(Fl_Widget*, void*);
+    static void cb_neon_preset_warp_import_polish(Fl_Widget*, void*);
+    static void cb_neon_preset_warp_boxnet2_import(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_daemon(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_keep_files(Fl_Widget*, void*);
     static void cb_neon_set_blush_precision(Fl_Widget*, void*);

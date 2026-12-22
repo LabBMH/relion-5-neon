@@ -327,11 +327,15 @@ class TestWarpPipelines(unittest.TestCase):
             masked_star = mm_out / "masked_micrographs.star"
             self.assertTrue(masked_star.is_file())
 
-            # Simulate CTFFIND writing micrographs_ctf.star referencing masked mic, then restore
+            # Simulate CTFFIND writing .ctf + _ctffind4.log into masked_mics/ and micrographs_ctf.star
             fake_ctf = root / "micrographs_ctf.star"
             m_blks = read_star_blocks(masked_star)
             m_blks["micrographs"].ensure_column("_rlnDefocusU", "15000.0")
             write_star_blocks(fake_ctf, [m_blks["optics"], m_blks["micrographs"]])
+            fake_ps = mm_out / "masked_mics" / "mic01.ctf"
+            fake_log = mm_out / "masked_mics" / "mic01_ctffind4.log"
+            fake_ps.write_bytes(b"CTF")
+            fake_log.write_text("LOG\n", encoding="utf-8")
 
             rc_r = run_ctf_restore(
                 argparse.Namespace(
@@ -345,7 +349,10 @@ class TestWarpPipelines(unittest.TestCase):
             self.assertEqual(rc_r, 0)
             restored = read_star_blocks(fake_ctf)["micrographs"].rows[0]
             self.assertEqual(restored["_rlnMicrographName"], str(mic_p))
-            self.assertFalse((mm_out / "masked_mics").exists())
+            # Temporary masked .mrc removed while CTFFIND .ctf & .log outputs survive intact!
+            self.assertFalse((mm_out / "masked_mics" / "mic01.mrc").exists())
+            self.assertTrue(fake_ps.is_file())
+            self.assertTrue(fake_log.is_file())
 
     def test_import_polish_upgrades_legacy_warp_particles(self) -> None:
         with tempfile.TemporaryDirectory() as td:

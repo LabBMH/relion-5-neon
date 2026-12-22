@@ -181,11 +181,11 @@ if [[ "$INSTALL_MODE" == "conda" ]]; then
     if [[ ! -d "$ENV_PREFIX" ]]; then
         run_env_create "$ENV_PREFIX" \
             -c warpem -c nvidia/label/cuda-12.9.0 -c conda-forge \
-            "${WARP_CONDA_SPEC}" python=3.11.9 scipy tifffile mrcfile pillow numpy matplotlib-base
+            "${WARP_CONDA_SPEC}" python=3.11.9 scipy tifffile imagecodecs mrcfile pillow numpy matplotlib-base
     else
         run_env_install "$ENV_PREFIX" \
             -c warpem -c nvidia/label/cuda-12.9.0 -c conda-forge \
-            "${WARP_CONDA_SPEC}" scipy tifffile mrcfile pillow numpy matplotlib-base
+            "${WARP_CONDA_SPEC}" scipy tifffile imagecodecs mrcfile pillow numpy matplotlib-base
     fi
     if [[ "$WITH_BOXNET2_RUNTIME" -eq 1 ]]; then
         "${ENV_PREFIX}/bin/python" -m pip install --no-cache-dir onnxruntime-gpu || \
@@ -222,6 +222,7 @@ else
         git
         scipy
         tifffile
+        imagecodecs
         mrcfile
         pillow
         numpy
