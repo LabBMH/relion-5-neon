@@ -53,7 +53,8 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         print(f"  Version / Mode  : {caps.version_tag} ({caps.install_mode})")
         print(
             f"  Capabilities    : task_dir={caps.has_task_dir} gain_fix={caps.has_gain_fix} "
-            f"wait_async={caps.has_wait_async} stack_resident={caps.has_stack_resident}"
+            f"wait_async={caps.has_wait_async} stack_resident={caps.has_stack_resident} "
+            f"native_accel_ok={caps.native_accel_ok}"
         )
         print(f"  BoxNet3 model   : {caps.boxnet3_model or 'NOT CONFIGURED'}")
         print(f"  BoxNet2 model   : {caps.boxnet2_model or 'NOT CONFIGURED'}")
@@ -156,7 +157,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pp.add_argument("--box-size", "--box_size", dest="box_size", type=int, default=256)
     p_pp.add_argument("--angpix-out", "--angpix_out", dest="angpix_out", type=float, default=None)
     p_pp.add_argument("--flip-phases", "--flip_phases", dest="flip_phases", action="store_true")
-    p_pp.add_argument("--batch-size", type=int, default=16, help="Bounded micro-batch size for local cache reuse")
+    p_pp.add_argument("--batch-size", type=int, default=0, help="Max movies per rolling NVMe staging batch (0=auto byte budget)")
+    p_pp.add_argument("--scratch-max-gb", "--scratch_max_gb", dest="scratch_max_gb", type=float, default=None, help="Max GiB staged on local NVMe per rolling batch (default 64 or RELION_WARP_SCRATCH_MAX_GB)")
+    p_pp.add_argument("--scratch-min-free-gb", "--scratch_min_free_gb", dest="scratch_min_free_gb", type=float, default=None, help="Minimum GiB kept free on local NVMe before falling back to NAS (default 50 or RELION_WARP_SCRATCH_MIN_FREE_GB)")
+    p_pp.add_argument("--no-stage-movies", "--no_stage_movies", dest="no_stage_movies", action="store_true", help="Stream raw movies directly from NAS; use --scratch_dir only for Warp --task_dir queues")
     _add_common(p_pp)
 
     # 4. ctf
@@ -273,6 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--skip-first", "--skip_first", dest="skip_first", type=int, default=0)
     p_ex.add_argument("--skip-last", "--skip_last", dest="skip_last", type=int, default=0)
     p_ex.add_argument("--gain-safe-stage", choices=["auto", "force", "off"], default="auto")
+    p_ex.add_argument("--scratch-max-gb", "--scratch_max_gb", dest="scratch_max_gb", type=float, default=None, help="Max GiB staged on local NVMe per batch for legacy <= dev41 gain staging")
+    p_ex.add_argument("--scratch-min-free-gb", "--scratch_min_free_gb", dest="scratch_min_free_gb", type=float, default=None, help="Minimum GiB kept free on local NVMe during legacy <= dev41 gain staging")
     p_ex.add_argument("--nr-threads", "--nr_threads", dest="nr_threads", type=int, default=4)
     _add_common(p_ex)
 

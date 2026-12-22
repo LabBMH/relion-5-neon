@@ -33,8 +33,8 @@ Set `RELION_WARP_MODEL_DIR` (or `WARP_MODELS`) to the directory holding your Box
 
 ## CLI Subcommands (`relion_warp`)
 
-- `relion_warp probe` : Inspect detected `WarpTools`/`WarpWorker2` capabilities, GPUs, VRAM, and BoxNet models.
-- `relion_warp preprocess` : Single-round all-in-one Motion + CTF + Dose-Weighting + Dual BoxNet2/BoxNet3 multi-setting sweep + optional movie-level extraction (reads raw movies from NAS **once**).
+- `relion_warp probe` : Inspect detected `WarpTools`/`WarpWorker2` capabilities, live `libNativeAcceleration.so` loadability (`native_accel_ok`), GPUs, VRAM, and BoxNet models.
+- `relion_warp preprocess` : Single-round all-in-one Motion + CTF + Dose-Weighting + Dual BoxNet2/BoxNet3 multi-setting sweep + optional movie-level extraction (reads raw movies from NAS **once** using NVMe-bounded rolling batches safe for multi-TB datasets: default `--batch-size 0` auto byte-budget, `--scratch-max-gb 64` / `RELION_WARP_SCRATCH_MAX_GB`, `--scratch-min-free-gb 50` / `RELION_WARP_SCRATCH_MIN_FREE_GB`, `--no-stage-movies` / `RELION_WARP_STAGE_MOVIES=0`, with automatic zero-copy NAS fallback if NVMe headroom is below the reserve or `ENOSPC` occurs).
 - `relion_warp motion-ctf` : Warp Motion + CTF emitting RELION-5 `corrected_micrographs.star`, per-micrograph Bayesian Polishing `.star` metadata, `micrographs_ctf.star`, and `logfile.pdf`.
 - `relion_warp ctf` : Zero-recompute `--reuse-from-warp` import, standalone `WarpTools fs_ctf`, or contaminant-masked CTF (`--mask_ctf`).
 - `relion_warp boxnet` : Dual BoxNet3 / BoxNet2 picking + simultaneous multi-setting sweeps on Warp or native RELION micrographs, emitting `autopick.star`, `pick_presets/`, `warp_masks.star`, and `logfile.pdf`.

@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
+from .env_probe import _sanitized_env, choose_safe_perdevice, ensure_warp_runtime_ready, probe_warp_environment
 from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, local_task_dir, run_subprocess_checked
 from .reporting import write_motion_ctf_pdf
 from .star_io import (
@@ -200,10 +200,15 @@ def emit_relion_motion_and_ctf_stars(
     eer_grouping: int,
     start_frame: int = 1,
     write_ctf_star: bool = True,
+    write_pdf: bool = True,
+    movies_dir_override: Path | None = None,
+    star_out_dir: Path | None = None,
 ) -> tuple[Path, Path | None, Path, dict[str, Any]]:
     """Translate Warp XMLs + average/*.mrc into standard RELION-5 MotionCorr + Polishing + CTF STARs."""
-    movies_out_dir = out_dir / "Movies"
+    movies_out_dir = movies_dir_override if movies_dir_override is not None else (out_dir / "Movies")
     movies_out_dir.mkdir(parents=True, exist_ok=True)
+    star_dir = star_out_dir if star_out_dir is not None else out_dir
+    star_dir.mkdir(parents=True, exist_ok=True)
     polishing_gain_path = _prepare_polishing_gain(gain_path, gain_rot, gain_flip, out_dir)
 
     opt_by_id = {r.get("_rlnOpticsGroup", "1"): r for r in (in_optics.rows if in_optics else [])}
@@ -325,7 +330,7 @@ def emit_relion_motion_and_ctf_stars(
         ],
         rows=corr_rows,
     )
-    corr_star = out_dir / "corrected_micrographs.star"
+    corr_star = star_dir / "corrected_micrographs.star"
     write_star_blocks(corr_star, [out_opt_blk, corr_blk])
 
     ctf_star: Path | None = None
@@ -344,7 +349,7 @@ def emit_relion_motion_and_ctf_stars(
             ],
             rows=ctf_rows,
         )
-        ctf_star = out_dir / "micrographs_ctf.star"
+        ctf_star = star_dir / "micrographs_ctf.star"
         write_star_blocks(ctf_star, [out_opt_blk, ctf_blk])
 
     # Save sidecar manifest for zero-config downstream discovery by CtfFind / Extract / Polish
@@ -358,18 +363,21 @@ def emit_relion_motion_and_ctf_stars(
         "gain_flip": int(gain_flip),
         "defect_path": defect_path,
     }
-    (warp_meta_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if star_out_dir is None:
+        (warp_meta_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    pdf_path = write_motion_ctf_pdf(
-        out_dir / "logfile.pdf",
-        title=f"RELION-5 Neon Warp Motion + CTF ({len(corr_rows)} micrographs)",
-        total_motion=tot_motions,
-        early_motion=early_motions,
-        defocus_um=defocus_ums,
-        astig_angst=astigs,
-        ctf_res_angst=ctf_res,
-        mask_pct=mask_pcts,
-    )
+    pdf_path = out_dir / "logfile.pdf"
+    if write_pdf:
+        pdf_path = write_motion_ctf_pdf(
+            pdf_path,
+            title=f"RELION-5 Neon Warp Motion + CTF ({len(corr_rows)} micrographs)",
+            total_motion=tot_motions,
+            early_motion=early_motions,
+            defocus_um=defocus_ums,
+            astig_angst=astigs,
+            ctf_res_angst=ctf_res,
+            mask_pct=mask_pcts,
+        )
     return corr_star, ctf_star, pdf_path, manifest
 
 
@@ -435,8 +443,7 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
         )
         return 0
 
-    if not caps.warp_tools:
-        raise RuntimeError("WarpTools binary not found. Run ./neon_tools/warp/install_warp_env.sh first.")
+    ensure_warp_runtime_ready(caps)
 
     blocks = read_star_blocks(in_movies)
     opt_blk = blocks.get("optics")
@@ -834,8 +841,7 @@ def run_ctf(args: argparse.Namespace) -> int:
 
         # 2b. Warp fs_ctf on softly masked 2D micrographs -> update warp_meta XMLs + emit micrographs_ctf.star!
         caps = probe_warp_environment(explicit_bin=args.warp_bin, gpu_ids=args.gpu)
-        if not caps.warp_tools:
-            raise RuntimeError("WarpTools not found for Warp masked CTF estimation.")
+        ensure_warp_runtime_ready(caps)
         m_warp = out_dir / "warp_masked_ctf_meta"
         m_warp.mkdir(parents=True, exist_ok=True)
         o0 = opt_blk.rows[0] if (opt_blk and opt_blk.rows) else {}
@@ -903,9 +909,14 @@ def run_ctf(args: argparse.Namespace) -> int:
         finally:
             shutil.rmtree(mask_stage_dir / "masked_mics", ignore_errors=True)
 
-        # Read masked CTF fits; only update warp_meta XMLs when warp_meta lives inside THIS job dir
-        # (never mutate an upstream MotionCorr/jobXXX directory in-place!)
-        can_update_xml = bool(warp_meta and str(warp_meta.resolve()).startswith(str(out_dir.parent.resolve())))
+        # Read masked CTF fits; only update warp_meta XMLs when called internally from
+        # MotionCorr/preprocess (<job_dir>/masked_ctf sibling of <job_dir>/warp_meta) —
+        # NEVER mutate an upstream job's warp_meta/*.xml from a standalone CtfFind job!
+        can_update_xml = bool(
+            warp_meta
+            and out_dir.name in ("masked_ctf", "masked_ctf_pass")
+            and warp_meta.resolve().parent == out_dir.resolve().parent
+        )
         mask_map_info = json.loads(mask_map_json.read_text(encoding="utf-8")) if mask_map_json.is_file() else {}
         pct_by_stem = mask_map_info.get("mask_pct_by_stem", {})
         ctf_rows = []
@@ -974,8 +985,7 @@ def run_ctf(args: argparse.Namespace) -> int:
 
     # Mode 3: Standalone unmasked Warp fs_ctf on micrographs/movies
     caps = probe_warp_environment(explicit_bin=args.warp_bin, gpu_ids=args.gpu)
-    if not caps.warp_tools:
-        raise RuntimeError("WarpTools binary not found.")
+    ensure_warp_runtime_ready(caps)
     wmeta = out_dir / "warp_meta"
     wmeta.mkdir(parents=True, exist_ok=True)
     raw_links = wmeta / "mic_links"

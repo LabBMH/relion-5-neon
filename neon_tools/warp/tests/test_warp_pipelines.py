@@ -486,6 +486,186 @@ class TestWarpPipelines(unittest.TestCase):
             parsed = json.loads(proc.stdout)
             self.assertIsInstance(parsed, dict)
 
+    def test_nvme_staging_batch_planner_multi_tb_and_concurrent_shrink(self) -> None:
+        from collections import namedtuple
+        from warp.perf_io import (
+            has_explicit_local_scratch,
+            parse_stage_movie_limits,
+            select_next_staging_batch,
+        )
+
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        GiB = 1024**3
+
+        # 500 movies x 10 GiB = 5 TB dataset on a 500 GiB NVMe (cap 64 GiB, reserve 50 GiB)
+        movies = [f"mov_{i:04d}.tif" for i in range(500)]
+        offset = 0
+        batches = []
+        while offset < len(movies):
+            b, raw_b, budget_b, _ = select_next_staging_batch(
+                movies[offset:],
+                lambda _: 10 * GiB,
+                Path("/tmp"),
+                max_count=0,
+                max_stage_gb=64.0,
+                min_free_gb=50.0,
+                disk_usage_fn=lambda _: DiskUsage(500 * GiB, 200 * GiB, 300 * GiB),
+            )
+            self.assertGreater(len(b), 0)
+            # 6 x 10 GiB x 1.05 = 63 GiB <= 64 GiB; 7 would exceed 64 GiB
+            self.assertLessEqual(len(b), 6)
+            self.assertLessEqual(raw_b, budget_b)
+            batches.append(b)
+            offset += len(b)
+        self.assertEqual(sum(len(b) for b in batches), 500)
+        self.assertEqual([m for b in batches for m in b], movies)
+
+        # Low headroom (48 GiB free < 50 GiB reserve) -> empty batch signals zero-copy NAS fallback
+        b_low, raw_low, budget_low, _ = select_next_staging_batch(
+            movies,
+            lambda _: 2 * GiB,
+            Path("/tmp"),
+            max_stage_gb=64.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 452 * GiB, 48 * GiB),
+        )
+        self.assertEqual(b_low, [])
+        self.assertEqual(raw_low, 0)
+        self.assertEqual(budget_low, 0)
+
+        # Dynamic live shrink simulation across batches (concurrent SLURM job takes NVMe space)
+        free_seq = iter([200 * GiB, 75 * GiB, 45 * GiB])
+        b1, _, _, _ = select_next_staging_batch(
+            movies[:20],
+            lambda _: 10 * GiB,
+            Path("/tmp"),
+            max_stage_gb=64.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 0, next(free_seq)),
+        )
+        b2, _, _, _ = select_next_staging_batch(
+            movies[len(b1) : 20],
+            lambda _: 10 * GiB,
+            Path("/tmp"),
+            max_stage_gb=64.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 0, next(free_seq)),
+        )
+        b3, _, _, _ = select_next_staging_batch(
+            movies[len(b1) + len(b2) : 20],
+            lambda _: 10 * GiB,
+            Path("/tmp"),
+            max_stage_gb=64.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 0, next(free_seq)),
+        )
+        self.assertEqual(len(b1), 6)  # bounded by 64 GiB cap
+        self.assertEqual(len(b2), 2)  # 75 - 50 = 25 GiB usable -> 2 x 10.5 GiB fits
+        self.assertEqual(len(b3), 0)  # 45 < 50 reserve -> NAS fallback
+
+        # Explicit max_count caps batch size even when byte budget allows more
+        b_cap, _, _, _ = select_next_staging_batch(
+            movies[:20],
+            lambda _: 1 * GiB,
+            Path("/tmp"),
+            max_count=3,
+            max_stage_gb=64.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 100 * GiB, 400 * GiB),
+        )
+        self.assertEqual(len(b_cap), 3)
+
+        # has_explicit_local_scratch never auto-stages on implicit /tmp or unwritable paths
+        old_env = os.environ.pop("RELION_WARP_SCRATCH_DIR", None)
+        try:
+            self.assertFalse(has_explicit_local_scratch(None))
+            self.assertFalse(has_explicit_local_scratch(""))
+            self.assertFalse(has_explicit_local_scratch("/proc/nonexistent_nvme_mount_xyz"))
+            with tempfile.TemporaryDirectory() as td_ok:
+                self.assertTrue(has_explicit_local_scratch(td_ok))
+                os.environ["RELION_WARP_SCRATCH_DIR"] = td_ok
+                self.assertTrue(has_explicit_local_scratch(None))
+                os.environ["RELION_WARP_SCRATCH_DIR"] = "/proc/nonexistent_nvme_mount_xyz"
+                self.assertFalse(has_explicit_local_scratch(None))
+        finally:
+            if old_env is None:
+                os.environ.pop("RELION_WARP_SCRATCH_DIR", None)
+            else:
+                os.environ["RELION_WARP_SCRATCH_DIR"] = old_env
+
+        # parse_stage_movie_limits respects --no-stage-movies, env vars, and rejects 0/neg/NaN/Inf caps
+        en, mx, mn, cnt = parse_stage_movie_limits(
+            argparse.Namespace(no_stage_movies=True, scratch_max_gb=32.0, scratch_min_free_gb=25.0, batch_size=8)
+        )
+        self.assertEqual((en, mx, mn, cnt), (False, 32.0, 25.0, 8))
+
+        _, mx_nan, mn_inf, _ = parse_stage_movie_limits(
+            argparse.Namespace(no_stage_movies=False, scratch_max_gb=float("nan"), scratch_min_free_gb=float("inf"), batch_size=0)
+        )
+        self.assertEqual((mx_nan, mn_inf), (64.0, 50.0))
+
+        # max_stage_gb <= 0 must cap budget to 0 (safe NAS fallback), NEVER unlimited!
+        b_zero, _, budget_zero, _ = select_next_staging_batch(
+            movies[:5],
+            lambda _: 1 * GiB,
+            Path("/tmp"),
+            max_stage_gb=0.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 100 * GiB, 400 * GiB),
+        )
+        self.assertEqual(b_zero, [])
+        self.assertEqual(budget_zero, 0)
+
+        b_neg, _, budget_neg, _ = select_next_staging_batch(
+            movies[:5],
+            lambda _: 1 * GiB,
+            Path("/tmp"),
+            max_stage_gb=-10.0,
+            min_free_gb=50.0,
+            disk_usage_fn=lambda _: DiskUsage(500 * GiB, 100 * GiB, 400 * GiB),
+        )
+        self.assertEqual(b_neg, [])
+        self.assertEqual(budget_neg, 0)
+
+    def test_stage_or_link_batch_enospc_mid_batch_recovery(self) -> None:
+        import errno
+        from unittest import mock
+        from warp import preprocess as pp_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nas = root / "nas"
+            nas.mkdir()
+            rows = []
+            for i in range(3):
+                m = nas / f"mov_{i}.tif"
+                m.write_bytes(b"movie-data-" * 100)
+                rows.append({"_rlnMicrographMovieName": str(m)})
+
+            b_links = root / "b_links"
+            b_cache = root / "b_cache"
+            calls = {"n": 0}
+            real_copy = pp_mod.atomic_copy_file
+
+            def flaky_copy(src: Path, dst: Path) -> None:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_copy(src, dst)
+
+            with mock.patch.object(pp_mod, "atomic_copy_file", side_effect=flaky_copy):
+                staged_ok, staged_bytes = pp_mod._stage_or_link_batch(
+                    rows, b_links, b_cache, stage_to_nvme=True, batch_label="batch-001"
+                )
+
+            self.assertFalse(staged_ok)
+            self.assertEqual(staged_bytes, 0)
+            self.assertFalse(b_cache.exists())
+            for i in range(3):
+                lnk = b_links / f"mov_{i}.tif"
+                self.assertTrue(lnk.is_symlink())
+                self.assertEqual(lnk.resolve(), (nas / f"mov_{i}.tif").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

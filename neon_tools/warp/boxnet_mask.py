@@ -27,7 +27,7 @@ from .boxnet2_runner import (
     PickPreset,
     infer_micrograph_boxnet2,
 )
-from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
+from .env_probe import _sanitized_env, choose_safe_perdevice, ensure_warp_runtime_ready, probe_warp_environment
 from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, local_task_dir, run_subprocess_checked
 from .reporting import write_picking_sweep_pdf
 from .star_io import (
@@ -704,6 +704,142 @@ def compute_consensus_picks(
     return consensus, jaccard
 
 
+def finalize_boxnet_outputs(
+    *,
+    out_dir: Path,
+    mic_rows: Sequence[dict[str, str]],
+    opt_by_id: dict[str, dict[str, str]],
+    presets: Sequence[PickPreset],
+    all_coords: dict[str, dict[str, list[tuple[float, float, float]]]],
+    bn3_masks: dict[str, Path],
+    bn3_pcts: dict[str, float],
+    bn2_masks: dict[str, Path],
+    bn2_pcts: dict[str, float],
+    engine: str,
+    threshold: float,
+    diameter: float,
+    mask_distance: float,
+    telemetry_dict: dict[str, Any] | None = None,
+) -> tuple[Path, Path, Path, list[int]]:
+    """Write consensus picks, autopick.star, pick_presets/*, warp_masks.star, summary TSV/JSON, and logfile.pdf."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bn3_presets = [p for p in presets if p.engine == "boxnet3"]
+    bn2_presets = [p for p in presets if p.engine == "boxnet2"]
+
+    preset_summary: list[dict[str, Any]] = []
+    for p in presets:
+        cmap = all_coords.get(p.preset_id, {})
+        tot = sum(len(v) for v in cmap.values())
+        preset_summary.append(
+            {
+                "preset_id": p.preset_id,
+                "engine": p.engine,
+                "threshold": p.threshold,
+                "diameter_angst": p.diameter_angst,
+                "mask_distance_angst": p.mask_distance_angst,
+                "total_picks": tot,
+                "mean_per_mic": round(tot / max(1, len(mic_rows)), 2),
+            }
+        )
+
+    if bn3_presets and bn2_presets:
+        p3_id = bn3_presets[0].preset_id
+        p2_id = bn2_presets[0].preset_id
+        first_apix = _angpix_for_mic_row(mic_rows[0], opt_by_id) if mic_rows else 1.0
+        rad_px = max(2.0, (0.35 * diameter) / max(1e-6, first_apix))
+        cons_map, jaccard = compute_consensus_picks(all_coords[p3_id], all_coords[p2_id], match_radius_px=rad_px)
+        cons_id = "consensus_bn2_bn3"
+        all_coords[cons_id] = cons_map
+        tot_c = sum(len(v) for v in cons_map.values())
+        preset_summary.append(
+            {
+                "preset_id": cons_id,
+                "engine": "consensus",
+                "threshold": threshold,
+                "diameter_angst": diameter,
+                "mask_distance_angst": mask_distance,
+                "total_picks": tot_c,
+                "mean_per_mic": round(tot_c / max(1, len(mic_rows)), 2),
+                "jaccard_bn2_bn3": round(jaccard, 4),
+            }
+        )
+
+    primary_id = presets[0].preset_id
+    ap_path, primary_counts = _write_autopick_outputs(
+        out_dir,
+        mic_rows,
+        all_coords[primary_id],
+        coords_subdir="coords",
+        autopick_star_name="autopick.star",
+        create_manual_links=True,
+    )
+
+    if len(all_coords) > 1:
+        for pid, cmap in all_coords.items():
+            pdir = out_dir / "pick_presets" / pid
+            _write_autopick_outputs(pdir, mic_rows, cmap, coords_subdir="coords", autopick_star_name="autopick.star")
+
+    primary_masks = bn3_masks if bn3_masks else bn2_masks
+    primary_pcts = bn3_pcts if bn3_pcts else bn2_pcts
+    masks_star = _write_warp_masks_star(out_dir / "warp_masks.star", mic_rows, primary_masks, primary_pcts)
+    if bn3_masks and bn2_masks:
+        _write_warp_masks_star(out_dir / "warp_masks_boxnet2.star", mic_rows, bn2_masks, bn2_pcts)
+
+    summary_json = out_dir / "pick_sweep_summary.json"
+    summary_payload: dict[str, Any] = {"presets": preset_summary}
+    if telemetry_dict is not None:
+        summary_payload["telemetry"] = telemetry_dict
+    summary_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    tsv_lines = ["preset_id\tengine\tthreshold\tdiameter_A\tmask_dist_A\ttotal_picks\tmean_per_mic"]
+    for item in preset_summary:
+        tsv_lines.append(
+            f"{item['preset_id']}\t{item['engine']}\t{item['threshold']}\t{item['diameter_angst']}\t"
+            f"{item['mask_distance_angst']}\t{item['total_picks']}\t{item['mean_per_mic']}"
+        )
+    (out_dir / "pick_sweep_summary.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+
+    overlays: list[dict[str, Any]] = []
+    for row in mic_rows[:2]:
+        mic_rel = row.get("_rlnMicrographName", "")
+        stem = movie_stem(mic_rel)
+        try:
+            img, mrc_apix = _read_mrc_2d(Path(mic_rel))
+            apix = _angpix_for_mic_row(row, opt_by_id) or mrc_apix
+            from .boxnet2_runner import resample_to_8_angpix
+
+            img8, sx, sy = resample_to_8_angpix(img, apix, MASK_PIXEL_SIZE_ANGST)
+            mpath = primary_masks.get(stem)
+            mask8 = load_mask_tif(mpath) if (mpath and mpath.is_file()) else None
+            if mask8 is not None and mask8.shape != img8.shape:
+                from PIL import Image
+
+                mask8 = np.asarray(
+                    Image.fromarray(mask8, mode="F").resize((img8.shape[1], img8.shape[0]), Image.Resampling.NEAREST),
+                    dtype=np.float32,
+                )
+            pts_scaled = [(x * sx, y * sy) for x, y, _ in all_coords[primary_id].get(stem, [])]
+            overlays.append({"label": f"{stem} ({primary_id})", "image": img8, "mask": mask8, "coords_xy": pts_scaled})
+        except Exception:
+            continue
+
+    pdf_path = write_picking_sweep_pdf(
+        out_dir / "logfile.pdf",
+        title=f"RELION-5 Neon Warp Picking ({engine}, primary={primary_id})",
+        primary_counts=primary_counts,
+        mask_pcts=[primary_pcts.get(movie_stem(r.get("_rlnMicrographName", "")), -1.0) for r in mic_rows],
+        preset_summary=(preset_summary if len(preset_summary) > 1 else None),
+        sample_overlays=(overlays if overlays else None),
+    )
+    write_output_nodes_star(
+        out_dir,
+        [
+            (relion_project_relpath(ap_path), "MicrographCoordsGroup.star.relion.autopick"),
+            (relion_project_relpath(pdf_path), "LogFile.pdf.relion.autopick"),
+        ],
+    )
+    return ap_path, masks_star, pdf_path, primary_counts
+
+
 def run_boxnet(args: argparse.Namespace) -> int:
     """Execute Dual BoxNet3 / BoxNet2 picking + simultaneous multi-setting sweep."""
     in_mics = Path(args.in_mics)
@@ -758,8 +894,7 @@ def run_boxnet(args: argparse.Namespace) -> int:
 
     with TelemetryTracker("boxnet", task_dir_local=True) as tel:
         if bn3_presets:
-            if not caps.warp_tools:
-                raise RuntimeError("WarpTools binary not found for BoxNet3 inference.")
+            ensure_warp_runtime_ready(caps)
             if not caps.boxnet3_model:
                 raise RuntimeError("BoxNet3 model (.pt) not found. Set RELION_WARP_MODEL_DIR or pass --boxnet3-model.")
             c3, bn3_masks, bn3_pcts = _run_boxnet3_on_micrographs(
@@ -794,120 +929,21 @@ def run_boxnet(args: argparse.Namespace) -> int:
             )
             all_coords.update(c2)
 
-    # If both engines ran, also build consensus preset + union masks automatically
-    preset_summary: list[dict[str, Any]] = []
-    for p in presets:
-        cmap = all_coords.get(p.preset_id, {})
-        tot = sum(len(v) for v in cmap.values())
-        preset_summary.append(
-            {
-                "preset_id": p.preset_id,
-                "engine": p.engine,
-                "threshold": p.threshold,
-                "diameter_angst": p.diameter_angst,
-                "mask_distance_angst": p.mask_distance_angst,
-                "total_picks": tot,
-                "mean_per_mic": round(tot / max(1, len(mic_rows)), 2),
-            }
-        )
-
-    if bn3_presets and bn2_presets:
-        p3_id = bn3_presets[0].preset_id
-        p2_id = bn2_presets[0].preset_id
-        first_apix = _angpix_for_mic_row(mic_rows[0], opt_by_id) if mic_rows else 1.0
-        rad_px = max(2.0, (0.35 * args.diameter) / max(1e-6, first_apix))
-        cons_map, jaccard = compute_consensus_picks(all_coords[p3_id], all_coords[p2_id], match_radius_px=rad_px)
-        cons_id = "consensus_bn2_bn3"
-        all_coords[cons_id] = cons_map
-        tot_c = sum(len(v) for v in cons_map.values())
-        preset_summary.append(
-            {
-                "preset_id": cons_id,
-                "engine": "consensus",
-                "threshold": args.threshold,
-                "diameter_angst": args.diameter,
-                "mask_distance_angst": args.mask_distance,
-                "total_picks": tot_c,
-                "mean_per_mic": round(tot_c / max(1, len(mic_rows)), 2),
-                "jaccard_bn2_bn3": round(jaccard, 4),
-            }
-        )
-
-    # Write primary preset to standard RELION autopick.star + coords/ (plus manual-continue symlinks)
-    primary_id = presets[0].preset_id
-    ap_path, primary_counts = _write_autopick_outputs(
-        out_dir,
-        mic_rows,
-        all_coords[primary_id],
-        coords_subdir="coords",
-        autopick_star_name="autopick.star",
-        create_manual_links=True,
-    )
-
-    # Write every tested preset cleanly under pick_presets/<preset_id>/
-    if len(all_coords) > 1:
-        for pid, cmap in all_coords.items():
-            pdir = out_dir / "pick_presets" / pid
-            _write_autopick_outputs(pdir, mic_rows, cmap, coords_subdir="coords", autopick_star_name="autopick.star")
-
-    # Write warp_masks.star (prefer BoxNet3 masks; if BoxNet2-only use BoxNet2 masks)
-    primary_masks = bn3_masks if bn3_masks else bn2_masks
-    primary_pcts = bn3_pcts if bn3_pcts else bn2_pcts
-    masks_star = _write_warp_masks_star(out_dir / "warp_masks.star", mic_rows, primary_masks, primary_pcts)
-    if bn3_masks and bn2_masks:
-        _write_warp_masks_star(out_dir / "warp_masks_boxnet2.star", mic_rows, bn2_masks, bn2_pcts)
-
-    # Save sweep summary TSV + JSON
-    summary_json = out_dir / "pick_sweep_summary.json"
-    summary_json.write_text(json.dumps({"presets": preset_summary, "telemetry": tel.to_dict()}, indent=2), encoding="utf-8")
-    tsv_lines = ["preset_id\tengine\tthreshold\tdiameter_A\tmask_dist_A\ttotal_picks\tmean_per_mic"]
-    for item in preset_summary:
-        tsv_lines.append(
-            f"{item['preset_id']}\t{item['engine']}\t{item['threshold']}\t{item['diameter_angst']}\t"
-            f"{item['mask_distance_angst']}\t{item['total_picks']}\t{item['mean_per_mic']}"
-        )
-    (out_dir / "pick_sweep_summary.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
-
-    # Build up to 2 sample visual overlays at 8 A/px for logfile.pdf
-    overlays: list[dict[str, Any]] = []
-    for row in mic_rows[:2]:
-        mic_rel = row.get("_rlnMicrographName", "")
-        stem = movie_stem(mic_rel)
-        try:
-            img, mrc_apix = _read_mrc_2d(Path(mic_rel))
-            apix = _angpix_for_mic_row(row, opt_by_id) or mrc_apix
-            from .boxnet2_runner import resample_to_8_angpix
-
-            img8, sx, sy = resample_to_8_angpix(img, apix, MASK_PIXEL_SIZE_ANGST)
-            mpath = primary_masks.get(stem)
-            mask8 = load_mask_tif(mpath) if (mpath and mpath.is_file()) else None
-            if mask8 is not None and mask8.shape != img8.shape:
-                from PIL import Image
-
-                mask8 = np.asarray(
-                    Image.fromarray(mask8, mode="F").resize((img8.shape[1], img8.shape[0]), Image.Resampling.NEAREST),
-                    dtype=np.float32,
-                )
-            pts_scaled = [(x * sx, y * sy) for x, y, _ in all_coords[primary_id].get(stem, [])]
-            overlays.append({"label": f"{stem} ({primary_id})", "image": img8, "mask": mask8, "coords_xy": pts_scaled})
-        except Exception:
-            continue
-
-    pdf_path = write_picking_sweep_pdf(
-        out_dir / "logfile.pdf",
-        title=f"RELION-5 Neon Warp Picking ({args.engine}, primary={primary_id})",
-        primary_counts=primary_counts,
-        mask_pcts=[primary_pcts.get(movie_stem(r.get("_rlnMicrographName", "")), -1.0) for r in mic_rows],
-        preset_summary=(preset_summary if len(preset_summary) > 1 else None),
-        sample_overlays=(overlays if overlays else None),
-    )
-
-    write_output_nodes_star(
-        out_dir,
-        [
-            (relion_project_relpath(ap_path), "MicrographCoordsGroup.star.relion.autopick"),
-            (relion_project_relpath(pdf_path), "LogFile.pdf.relion.autopick"),
-        ],
+    ap_path, masks_star, pdf_path, primary_counts = finalize_boxnet_outputs(
+        out_dir=out_dir,
+        mic_rows=mic_rows,
+        opt_by_id=opt_by_id,
+        presets=presets,
+        all_coords=all_coords,
+        bn3_masks=bn3_masks,
+        bn3_pcts=bn3_pcts,
+        bn2_masks=bn2_masks,
+        bn2_pcts=bn2_pcts,
+        engine=args.engine,
+        threshold=args.threshold,
+        diameter=args.diameter,
+        mask_distance=args.mask_distance,
+        telemetry_dict=tel.to_dict(),
     )
     if args.telemetry_json:
         Path(args.telemetry_json).write_text(json.dumps(tel.to_dict(), indent=2), encoding="utf-8")

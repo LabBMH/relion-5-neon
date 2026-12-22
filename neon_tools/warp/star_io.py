@@ -415,15 +415,21 @@ def write_job_exit_marker(
 
 
 def relion_project_relpath(target: str | Path, project_root: str | Path | None = None) -> str:
-    """Return a clean POSIX path relative to the RELION project root (cwd by default)."""
-    base = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    """Return a clean POSIX path relative to the RELION project root (cwd by default) without dereferencing symlinks."""
+    base_raw = Path(os.path.abspath(str(project_root))) if project_root else Path(os.path.abspath(os.getcwd()))
     t = Path(target)
     if not t.is_absolute():
         return t.as_posix()
+    t_abs = Path(os.path.abspath(str(t)))
     try:
-        return t.resolve().relative_to(base).as_posix()
+        return t_abs.relative_to(base_raw).as_posix()
     except ValueError:
-        return os.path.relpath(str(t), str(base)).replace(os.sep, "/")
+        pass
+    base_res = base_raw.resolve()
+    try:
+        return t_abs.relative_to(base_res).as_posix()
+    except ValueError:
+        return os.path.relpath(str(t_abs), str(base_raw)).replace(os.sep, "/")
 
 
 def strip_job_prefix(mic_name: str) -> str:

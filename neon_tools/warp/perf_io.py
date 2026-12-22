@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import atexit
+import errno
+import math
 import os
 import resource
 import shutil
@@ -17,9 +19,15 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence, TypeVar
 
 import numpy as np
+
+_T = TypeVar("_T")
+
+DEFAULT_SCRATCH_MAX_GB = 64.0
+DEFAULT_SCRATCH_MIN_FREE_GB = 50.0
+_STAGE_OVERHEAD_BYTES = 4 * 1024 * 1024
 
 
 class JobAbortedError(RuntimeError):
@@ -246,6 +254,119 @@ def resolve_local_scratch_root(explicit_scratch: str | None = None) -> Path:
         except OSError:
             continue
     return Path(tempfile.gettempdir())
+
+
+def has_explicit_local_scratch(explicit_scratch: str | None) -> bool:
+    """Return True only when an explicit local NVMe scratch path is configured AND writable.
+
+    Never auto-stage multi-GB raw movies into a fallback /tmp partition if --scratch_dir
+    or RELION_WARP_SCRATCH_DIR is unset, unmounted, or unwritable.
+    """
+    cand_raw = (str(explicit_scratch).strip() if explicit_scratch else "") or os.environ.get(
+        "RELION_WARP_SCRATCH_DIR", ""
+    ).strip()
+    if not cand_raw:
+        return False
+    cand = Path(cand_raw).expanduser()
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+        if os.access(cand, os.W_OK | os.X_OK):
+            return True
+    except OSError:
+        pass
+    print(
+        f"[relion_warp] WARNING: Explicit scratch path '{cand}' is unavailable or unwritable; "
+        "disabling NVMe movie staging (falling back to zero-copy NAS streaming).",
+        flush=True,
+    )
+    return False
+
+
+def parse_stage_movie_limits(args: Any) -> tuple[bool, float, float, int]:
+    """Resolve (stage_enabled, max_stage_gb, min_free_gb, max_batch_count) from CLI + env."""
+    env_enable = os.environ.get("RELION_WARP_STAGE_MOVIES", "1").strip().lower()
+    stage_enabled = (not bool(getattr(args, "no_stage_movies", False))) and (
+        env_enable not in ("0", "false", "no", "off")
+    )
+
+    raw_max = getattr(args, "scratch_max_gb", None)
+    if raw_max is None:
+        env_max = os.environ.get("RELION_WARP_SCRATCH_MAX_GB", "").strip()
+        try:
+            max_stage_gb = float(env_max) if env_max else DEFAULT_SCRATCH_MAX_GB
+        except ValueError:
+            max_stage_gb = DEFAULT_SCRATCH_MAX_GB
+    else:
+        max_stage_gb = float(raw_max)
+    if not math.isfinite(max_stage_gb):
+        max_stage_gb = DEFAULT_SCRATCH_MAX_GB
+    max_stage_gb = max(0.0, max_stage_gb)
+
+    raw_min = getattr(args, "scratch_min_free_gb", None)
+    if raw_min is None:
+        env_min = os.environ.get("RELION_WARP_SCRATCH_MIN_FREE_GB", "").strip()
+        try:
+            min_free_gb = float(env_min) if env_min else DEFAULT_SCRATCH_MIN_FREE_GB
+        except ValueError:
+            min_free_gb = DEFAULT_SCRATCH_MIN_FREE_GB
+    else:
+        min_free_gb = float(raw_min)
+    if not math.isfinite(min_free_gb):
+        min_free_gb = DEFAULT_SCRATCH_MIN_FREE_GB
+    min_free_gb = max(0.0, min_free_gb)
+
+    max_batch_count = max(0, int(getattr(args, "batch_size", 0) or 0))
+    return stage_enabled, max_stage_gb, min_free_gb, max_batch_count
+
+
+def select_next_staging_batch(
+    remaining_items: Sequence[_T],
+    size_fn: Callable[[_T], int],
+    scratch_dir: Path,
+    *,
+    max_count: int = 0,
+    max_stage_gb: float = DEFAULT_SCRATCH_MAX_GB,
+    min_free_gb: float = DEFAULT_SCRATCH_MIN_FREE_GB,
+    overhead_factor: float = 1.05,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+) -> tuple[list[_T], int, int, int]:
+    """Select the largest consecutive prefix of remaining_items that fits safely in local NVMe scratch.
+
+    Checks live filesystem free space immediately before each rolling batch so concurrent jobs
+    sharing a node NVMe volume never trigger ENOSPC. Invariant: staged <= min(max_stage_gb, free - min_free_gb).
+
+    Returns (batch_items, raw_bytes_selected, budget_bytes, free_bytes).
+    An empty batch_items list signals that even the next single item exceeds safe headroom
+    (or max_stage_gb <= 0) and the caller should fall back to zero-copy NAS streaming.
+    """
+    usage = disk_usage_fn(scratch_dir)
+    free_bytes = int(usage.free)
+    eff_min_gb = min_free_gb if math.isfinite(min_free_gb) and min_free_gb >= 0.0 else DEFAULT_SCRATCH_MIN_FREE_GB
+    eff_max_gb = max_stage_gb if math.isfinite(max_stage_gb) else DEFAULT_SCRATCH_MAX_GB
+    reserve_bytes = max(0, int(eff_min_gb * (1024**3)))
+    usable_bytes = max(0, free_bytes - reserve_bytes)
+    cap_bytes = int(eff_max_gb * (1024**3)) if eff_max_gb > 0.0 else 0
+    budget_bytes = min(cap_bytes, usable_bytes)
+
+    batch: list[_T] = []
+    raw_total = 0
+    est_total = 0
+    for item in remaining_items:
+        if max_count > 0 and len(batch) >= max_count:
+            break
+        raw_sz = max(0, int(size_fn(item)))
+        est_sz = int(math.ceil(raw_sz * overhead_factor)) + _STAGE_OVERHEAD_BYTES
+        if est_total + est_sz > budget_bytes:
+            break
+        batch.append(item)
+        raw_total += raw_sz
+        est_total += est_sz
+    return batch, raw_total, budget_bytes, free_bytes
+
+
+def is_enospc_error(exc: BaseException) -> bool:
+    """Return True if an OSError represents out-of-space (ENOSPC / EDQUOT)."""
+    return isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
 
 
 _ACTIVE_SCRATCH_DIRS: list[Path] = []

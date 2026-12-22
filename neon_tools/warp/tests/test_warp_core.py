@@ -310,9 +310,28 @@ class TestWarpCore(unittest.TestCase):
             self.assertEqual(manual_path.resolve(), (out_dir / "coords" / "mic01_autopick.star").resolve())
 
     def test_probe_command_json_cpu_safe(self) -> None:
+        from warp.env_probe import WarpCapabilities, ensure_warp_runtime_ready
+        from warp.star_io import relion_project_relpath
+
         caps = probe_warp_environment(explicit_bin="/nonexistent/WarpTools")
         self.assertIsNone(caps.warp_tools)
         self.assertGreater(len(caps.warnings), 0)
+
+        bad_caps = WarpCapabilities(warp_tools="/fake/WarpTools", native_accel_ok=False, native_accel_error="GLIBC_2.38 not found")
+        with self.assertRaisesRegex(RuntimeError, "GLIBC_2.38"):
+            ensure_warp_runtime_ready(bad_caps)
+
+        # relion_project_relpath must preserve symlink logical paths even when given an absolute path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            avg = root / "MotionCorr" / "job001" / "warp_meta" / "average" / "mic01.mrc"
+            avg.parent.mkdir(parents=True)
+            avg.write_bytes(b"x")
+            mic_link = root / "MotionCorr" / "job001" / "Movies" / "mic01.mrc"
+            mic_link.parent.mkdir(parents=True)
+            os.symlink(os.path.relpath(avg, mic_link.parent), mic_link)
+            rel = relion_project_relpath(mic_link, project_root=root)
+            self.assertEqual(rel, "MotionCorr/job001/Movies/mic01.mrc")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,8 @@ class WarpCapabilities:
     has_stack_resident: bool = False
     has_boxnet2_onnxruntime: bool = False
     has_boxnet2_cuda_ep: bool = False
+    native_accel_ok: bool = True
+    native_accel_error: str | None = None
     boxnet3_model: str | None = None
     boxnet2_model: str | None = None
     gpus: list[GpuDeviceInfo] = field(default_factory=list)
@@ -53,7 +56,8 @@ class WarpCapabilities:
 
 def _sanitized_env(warp_bin: str | Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
-    env.pop("LC_ALL", None)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
     env["LC_NUMERIC"] = "C"
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env.setdefault("MPLBACKEND", "Agg")
@@ -495,6 +499,35 @@ def probe_warp_environment(
     except Exception:
         pass
 
+    # 4. Verify libNativeAcceleration.so can actually dlopen on this host's glibc/CUDA runtime
+    #    (catches Ubuntu 24.04 -> 22.04 GLIBC mismatches immediately instead of hanging in WarpTools!)
+    if env_prefix is not None:
+        na_lib = env_prefix / "lib" / "libNativeAcceleration.so"
+        if na_lib.is_file():
+            try:
+                env_chk = _sanitized_env(wt)
+                p_na = subprocess.run(
+                    [sys.executable, "-c", f"import ctypes; ctypes.CDLL({str(na_lib)!r})"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env_chk,
+                    check=False,
+                )
+                if p_na.returncode != 0:
+                    err_line = (p_na.stderr or p_na.stdout or "").strip().splitlines()
+                    msg = err_line[-1] if err_line else f"dlopen failed (rc={p_na.returncode})"
+                    caps.native_accel_ok = False
+                    caps.native_accel_error = msg
+                    caps.warnings.append(
+                        f"libNativeAcceleration.so failed to load on this host ({msg}). "
+                        "Rebuild NativeAcceleration natively on this OS/glibc via "
+                        "./neon_tools/warp/install_warp_env.sh --from-source."
+                    )
+            except Exception as exc:
+                caps.native_accel_ok = False
+                caps.native_accel_error = str(exc)
+
     if not caps.has_gain_fix:
         caps.warnings.append(
             f"Detected WarpTools {caps.version_tag} without upstream eb946d20 gain/async fix. "
@@ -503,3 +536,15 @@ def probe_warp_environment(
         )
 
     return caps
+
+
+def ensure_warp_runtime_ready(caps: WarpCapabilities) -> None:
+    """Fail fast with an actionable error if WarpTools or libNativeAcceleration.so is unusable."""
+    if not caps.warp_tools:
+        raise RuntimeError("WarpTools binary not found. Run ./neon_tools/warp/install_warp_env.sh first.")
+    if not caps.native_accel_ok:
+        raise RuntimeError(
+            f"WarpTools native library check failed: {caps.native_accel_error}. "
+            "Rebuild libNativeAcceleration.so natively on this host OS/glibc via "
+            "./neon_tools/warp/install_warp_env.sh --from-source."
+        )

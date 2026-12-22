@@ -15,15 +15,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .env_probe import _sanitized_env, choose_safe_perdevice, probe_warp_environment
-from .motion_ctf import discover_warp_meta_dir
+from .env_probe import _sanitized_env, choose_safe_perdevice, ensure_warp_runtime_ready, probe_warp_environment
+from .motion_ctf import _probe_movie_dims, discover_warp_meta_dir
 from .perf_io import (
     ProgressReporter,
     TelemetryTracker,
     atomic_copy_file,
     check_job_aborted,
+    is_enospc_error,
     local_task_dir,
+    parse_stage_movie_limits,
     run_subprocess_checked,
+    select_next_staging_batch,
     stage_gain_corrected_movie_streaming,
     wait_for_mrcs_ready,
 )
@@ -206,6 +209,18 @@ def run_extract(args: argparse.Namespace) -> int:
     # =========================================================================
     if args.source == "micrograph":
         relion_pre = _find_relion_preprocess()
+        eff_out_box = box_out
+        if box_out == box_extract and args.angpix_out and float(args.angpix_out) > mic_px * 1.001:
+            eff_out_box = max(4, int(round(box_extract * mic_px / float(args.angpix_out) / 2.0)) * 2)
+        raw_bg_r = max(4, int(round((args.diameter / 2.0) / max(1e-6, angpix_out))))
+        max_bg_r = max(4, (eff_out_box // 2) - 2)
+        bg_r = min(raw_bg_r, max_bg_r)
+        if bg_r < raw_bg_r:
+            print(
+                f"[relion_warp extract] Clamped --bg_radius from {raw_bg_r} to {bg_r} px "
+                f"for output box size {eff_out_box} px.",
+                flush=True,
+            )
         cmd = [
             str(relion_pre),
             "--i",
@@ -218,7 +233,7 @@ def run_extract(args: argparse.Namespace) -> int:
             "--extract_size",
             str(box_extract),
             "--bg_radius",
-            str(max(4, int(round((args.diameter / 2.0) / max(1e-6, angpix_out))))),
+            str(bg_r),
             "--white_dust",
             "-1",
             "--black_dust",
@@ -236,11 +251,8 @@ def run_extract(args: argparse.Namespace) -> int:
             cmd.append("--invert_contrast")
         if not args.dont_normalize:
             cmd.append("--norm")
-        if box_out != box_extract:
-            cmd.extend(["--scale", str(box_out)])
-        elif args.angpix_out and float(args.angpix_out) > mic_px * 1.001:
-            scaled_box = max(4, int(round(box_extract * mic_px / float(args.angpix_out) / 2.0)) * 2)
-            cmd.extend(["--scale", str(scaled_box)])
+        if eff_out_box != box_extract:
+            cmd.extend(["--scale", str(eff_out_box)])
         if caps.gpus:
             cmd.append("--gpu")
             if args.gpu:
@@ -262,8 +274,7 @@ def run_extract(args: argparse.Namespace) -> int:
     # =========================================================================
     # Mode B: True Movie-Level Local-Motion + Dose-Weighted Extraction (WarpTools)
     # =========================================================================
-    if not caps.warp_tools:
-        raise RuntimeError("WarpTools binary not found for movie-level extraction.")
+    ensure_warp_runtime_ready(caps)
 
     warp_meta = discover_warp_meta_dir(in_mics, args.warp_meta_dir)
     if warp_meta is None:
@@ -272,14 +283,20 @@ def run_extract(args: argparse.Namespace) -> int:
             "(run Warp Motion+CTF first, or pass --warp-meta-dir, or use --source micrograph)."
         )
 
-    settings_candidates = [
-        warp_meta / "warp_frameseries.settings",
-        warp_meta / "align_and_ctf_frameseries.settings",
-        warp_meta / "previous.settings",
-    ]
-    settings_path = next((p for p in settings_candidates if p.is_file()), None)
-    if settings_path is None:
-        raise FileNotFoundError(f"No Warp .settings file found in {warp_meta}")
+    settings_override = getattr(args, "settings_override", None)
+    if settings_override:
+        settings_path = Path(settings_override)
+        if not settings_path.is_file():
+            raise FileNotFoundError(f"Explicit Warp settings override not found: {settings_path}")
+    else:
+        settings_candidates = [
+            warp_meta / "warp_frameseries.settings",
+            warp_meta / "align_and_ctf_frameseries.settings",
+            warp_meta / "previous.settings",
+        ]
+        settings_path = next((p for p in settings_candidates if p.is_file()), None)
+        if settings_path is None:
+            raise FileNotFoundError(f"No Warp .settings file found in {warp_meta}")
 
     manifest_path = warp_meta / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
@@ -295,6 +312,10 @@ def run_extract(args: argparse.Namespace) -> int:
     )
     n_total_coords = sum(len(v) for v in rows_by_stem.values())
     if n_total_coords == 0:
+        shutil.rmtree(coord_stage, ignore_errors=True)
+        if bool(getattr(args, "allow_empty", False)):
+            print("[relion_warp extract] Zero matching particle coordinates in batch; skipping extraction.", flush=True)
+            return 0
         raise RuntimeError("Zero matching particle coordinates found for input micrographs.")
 
     # Check whether <= dev41 gain-safe staging is needed
@@ -311,165 +332,267 @@ def run_extract(args: argparse.Namespace) -> int:
     elif args.gain_safe_stage == "force" and has_gain_ref:
         need_gain_stage = True
 
-    particles_out_dir = out_dir / "Particles"
+    out_particles_dir_override = getattr(args, "out_particles_dir", None)
+    particles_out_dir = Path(out_particles_dir_override) if out_particles_dir_override else (out_dir / "Particles")
     particles_out_dir.mkdir(parents=True, exist_ok=True)
     raw_warp_star = out_dir / "warp_raw_particles.star"
 
     gpu_ids = [g.logical_index for g in caps.gpus]
     perdevice = choose_safe_perdevice(caps.gpus, len(rows_by_stem), "extract", args.perdevice)
 
+    def _run_fs_export_once(
+        active_settings: Path,
+        active_proc_dir: Path,
+        coord_dir: Path,
+        star_out: Path,
+        batch_stems: dict[str, list[dict[str, str]]],
+        queue_dir: Path,
+    ) -> StarBlock:
+        n_batch_coords = sum(len(v) for v in batch_stems.values())
+        cmd = [
+            caps.warp_tools,
+            "fs_export_particles",
+            "--settings",
+            str(active_settings),
+            "--input",
+            str(coord_dir),
+            "--patterns",
+            "*_coords.star",
+            "--output",
+            str(star_out),
+            "--box",
+            str(box_out),
+            "--diameter",
+            str(int(round(args.diameter))),
+            "--averages",
+            "--angpix_coords",
+            f"{mic_px:.6f}",
+            "--angpix_out",
+            f"{angpix_out:.6f}",
+            "--skip_first_frames",
+            str(int(args.skip_first)),
+            "--skip_last_frames",
+            str(int(args.skip_last)),
+            "--perdevice",
+            str(int(perdevice)),
+        ]
+        if args.flip_phases:
+            print(
+                "[relion_warp extract] WARNING: --flip_phases pre-flips particle phases by sign(CTF). "
+                "Standard RELION Refine3D/CtfRefine/Polish expect un-flipped particles (downstream "
+                "relion_refine requires --ctf_phase_flipped when --flip_phases is used).",
+                file=sys.stderr,
+            )
+            cmd.append("--flip_phases")
+        if args.dont_invert:
+            cmd.append("--dont_invert")
+        if args.dont_normalize:
+            cmd.append("--dont_normalize")
+        if args.dont_center:
+            cmd.append("--dont_center")
+        if args.keep_ctf:
+            cmd.append("--keep_ctf")
+        if gpu_ids:
+            cmd.append("--device_list")
+            cmd.extend(str(g) for g in gpu_ids)
+        if caps.has_task_dir:
+            queue_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--task_dir", str(queue_dir)])
+
+        print(
+            f"[relion_warp extract] Running WarpTools fs_export_particles "
+            f"({n_batch_coords} particles across {len(batch_stems)} movie(s), box={box_out})...",
+            flush=True,
+        )
+        p = run_subprocess_checked(cmd, env=_sanitized_env())
+        if p.returncode != 0 and perdevice > 1:
+            print("[relion_warp extract] Retrying fs_export_particles with --perdevice 1...", flush=True)
+            idx_pd = cmd.index("--perdevice") + 1
+            cmd[idx_pd] = "1"
+            p = run_subprocess_checked(cmd, env=_sanitized_env())
+        if p.returncode != 0:
+            raise RuntimeError(f"WarpTools fs_export_particles failed (rc={p.returncode})")
+
+        # Verify every .mrcs stack is completely flushed and move cleanly into Extract/jobXXX/Particles/
+        src_parts_dir = active_proc_dir / "particles"
+        mrcs_prog = ProgressReporter("extract/verify-mrcs", len(batch_stems))
+        for idx_r, (st, rows) in enumerate(batch_stems.items(), start=1):
+            mrcs_prog.update(idx_r, st)
+            if not rows:
+                continue
+            src_mrcs = src_parts_dir / f"{st}.mrcs"
+            ok, reason = wait_for_mrcs_ready(src_mrcs, expected_particles=len(rows), expected_box=box_out, timeout_s=30.0)
+            if not ok:
+                raise RuntimeError(f"Particle stack integrity check failed for {st}: {reason}")
+            dst_mrcs = particles_out_dir / f"{st}.mrcs"
+            if src_mrcs.resolve() != dst_mrcs.resolve():
+                atomic_copy_file(src_mrcs, dst_mrcs)
+                try:
+                    src_mrcs.unlink()
+                except OSError:
+                    pass
+
+        blks = read_star_blocks(star_out)
+        ptbl = get_primary_table(blks, ("particles", ""))
+        if ptbl is None or not ptbl.rows:
+            raise RuntimeError(f"Warp fs_export_particles produced an empty STAR file: {star_out}")
+        return ptbl
+
+    merged_w_cols: list[str] = []
+    merged_w_rows: list[dict[str, str]] = []
+
     with TelemetryTracker("extract_movie", task_dir_local=caps.has_task_dir) as tel:
         with local_task_dir(args.scratch_dir, prefix="warp_ext_q_") as qdir:
-            active_settings = settings_path
-            active_proc_dir = warp_meta
-            gain_stage_dir: Path | None = None
-
-            if need_gain_stage:
-                # Bounded micro-batch gain pre-application on local NVMe so <= dev41 never extracts raw un-gained frames!
-                print(
-                    "[relion_warp extract] WarpTools <= dev41 detected with gain reference; "
-                    "staging gain-corrected movies in local NVMe scratch for exact movie-level extraction.",
-                    flush=True,
+            if not need_gain_stage:
+                w_ptbl = _run_fs_export_once(
+                    active_settings=settings_path,
+                    active_proc_dir=warp_meta,
+                    coord_dir=coord_stage,
+                    star_out=raw_warp_star,
+                    batch_stems=rows_by_stem,
+                    queue_dir=qdir / "queue",
                 )
-                gain_stage_dir = qdir / "gain_staged"
-                raw_gdir = gain_stage_dir / "movies"
-                proc_gdir = gain_stage_dir / "proc"
-                raw_gdir.mkdir(parents=True, exist_ok=True)
-                proc_gdir.mkdir(parents=True, exist_ok=True)
-
+                merged_w_cols = list(w_ptbl.columns)
+                merged_w_rows = list(w_ptbl.rows)
+            else:
+                # Bounded NVMe rolling-batch gain pre-application so <= dev41 never extracts raw un-gained frames
+                # and never fills local NVMe on multi-TB datasets!
+                _, max_stage_gb, min_free_gb, _ = parse_stage_movie_limits(args)
                 gain_p = Path(manifest["gain_path"]).resolve()
                 gain_rot = int(manifest.get("gain_rot", 0))
                 gain_flip = int(manifest.get("gain_flip", 0))
                 dose_pf = float(manifest.get("dose_per_frame", 1.0))
                 bin_f = float(manifest.get("bin_factor", 1.0))
 
-                gain_prog = ProgressReporter("extract/gain-stage", len(rows_by_stem))
-                for idx_g, st in enumerate(rows_by_stem.keys(), start=1):
-                    gain_prog.update(idx_g, st)
-                    xml_src = warp_meta / f"{st}.xml"
-                    if not xml_src.is_file():
-                        continue
-                    # Locate raw movie via raw_links or Polishing metadata
-                    raw_cands = list((warp_meta / "raw_links").glob(f"{st}.*"))
-                    if not raw_cands:
-                        continue
-                    raw_src = raw_cands[0].resolve()
-                    dst_m = raw_gdir / f"{st}.mrc"
-                    stage_gain_corrected_movie_streaming(
-                        raw_src,
-                        gain_p,
-                        dst_m,
-                        gain_flip_x=(gain_flip == 2),
-                        gain_flip_y=(gain_flip == 1),
-                        gain_rot_90=gain_rot,
-                        pixel_size=orig_px,
-                    )
-                    shutil.copy2(xml_src, proc_gdir / f"{st}.xml")
+                stem_list = list(rows_by_stem.keys())
+                raw_links_dir = warp_meta / "raw_links"
+                raw_index: dict[str, Path] = {}
+                if raw_links_dir.is_dir():
+                    for entry in raw_links_dir.iterdir():
+                        if entry.is_file() or entry.is_symlink():
+                            raw_index.setdefault(entry.stem, entry)
 
-                active_settings = proc_gdir / "gain_safe.settings"
-                write_warp_settings_xml(
-                    active_settings,
-                    data_folder=str(raw_gdir.resolve()),
-                    processing_folder=str(proc_gdir.resolve()),
-                    extension="*.mrc",
-                    pixel_size=orig_px,
-                    bin_times=math.log2(max(1.0, bin_f)),
-                    exposure_per_frame=dose_pf,
-                    gain_path="",
-                )
-                active_proc_dir = proc_gdir
+                raw_src_by_stem: dict[str, Path] = {}
+                est_bytes_by_stem: dict[str, int] = {}
+                for st in stem_list:
+                    rlink = raw_index.get(st)
+                    if rlink is not None:
+                        rsrc = rlink.resolve()
+                        raw_src_by_stem[st] = rsrc
+                        try:
+                            nx, ny, nf = _probe_movie_dims(rsrc)
+                            est_bytes_by_stem[st] = 1024 + 2 * nx * ny * nf
+                        except Exception:
+                            est_bytes_by_stem[st] = max(1, rsrc.stat().st_size) * 4
+                    else:
+                        est_bytes_by_stem[st] = 0
 
-            cmd = [
-                caps.warp_tools,
-                "fs_export_particles",
-                "--settings",
-                str(active_settings),
-                "--input",
-                str(coord_stage),
-                "--patterns",
-                "*_coords.star",
-                "--output",
-                str(raw_warp_star),
-                "--box",
-                str(box_out),
-                "--diameter",
-                str(int(round(args.diameter))),
-                "--averages",
-                "--angpix_coords",
-                f"{mic_px:.6f}",
-                "--angpix_out",
-                f"{angpix_out:.6f}",
-                "--skip_first_frames",
-                str(int(args.skip_first)),
-                "--skip_last_frames",
-                str(int(args.skip_last)),
-                "--perdevice",
-                str(int(perdevice)),
-            ]
-            if args.flip_phases:
                 print(
-                    "[relion_warp extract] WARNING: --flip_phases pre-flips particle phases by sign(CTF). "
-                    "Standard RELION Refine3D/CtfRefine/Polish expect un-flipped particles (downstream "
-                    "relion_refine requires --ctf_phase_flipped when --flip_phases is used).",
-                    file=sys.stderr,
+                    "[relion_warp extract] WarpTools <= dev41 detected with gain reference; "
+                    f"staging gain-corrected movies in NVMe-bounded rolling batches (cap={max_stage_gb:.1f} GiB, "
+                    f"min_free={min_free_gb:.1f} GiB).",
+                    flush=True,
                 )
-                cmd.append("--flip_phases")
-            if args.dont_invert:
-                cmd.append("--dont_invert")
-            if args.dont_normalize:
-                cmd.append("--dont_normalize")
-            if args.dont_center:
-                cmd.append("--dont_center")
-            if args.keep_ctf:
-                cmd.append("--keep_ctf")
-            if gpu_ids:
-                cmd.append("--device_list")
-                cmd.extend(str(g) for g in gpu_ids)
-            if caps.has_task_dir:
-                sub_q = qdir / "queue"
-                sub_q.mkdir(parents=True, exist_ok=True)
-                cmd.extend(["--task_dir", str(sub_q)])
-
-            print(
-                f"[relion_warp extract] Running WarpTools fs_export_particles "
-                f"({n_total_coords} particles across {len(rows_by_stem)} movie(s), box={box_out})...",
-                flush=True,
-            )
-            p = run_subprocess_checked(cmd, env=_sanitized_env())
-            if p.returncode != 0 and perdevice > 1:
-                print("[relion_warp extract] Retrying fs_export_particles with --perdevice 1...", flush=True)
-                idx_pd = cmd.index("--perdevice") + 1
-                cmd[idx_pd] = "1"
-                p = run_subprocess_checked(cmd, env=_sanitized_env())
-            if p.returncode != 0:
-                raise RuntimeError(f"WarpTools fs_export_particles failed (rc={p.returncode})")
-
-            # Verify every .mrcs stack is completely flushed and move cleanly into Extract/jobXXX/Particles/
-            src_parts_dir = active_proc_dir / "particles"
-            mrcs_prog = ProgressReporter("extract/verify-mrcs", len(rows_by_stem))
-            for idx_r, (st, rows) in enumerate(rows_by_stem.items(), start=1):
-                mrcs_prog.update(idx_r, st)
-                if not rows:
-                    continue
-                src_mrcs = src_parts_dir / f"{st}.mrcs"
-                ok, reason = wait_for_mrcs_ready(src_mrcs, expected_particles=len(rows), expected_box=box_out, timeout_s=30.0)
-                if not ok:
-                    raise RuntimeError(f"Particle stack integrity check failed for {st}: {reason}")
-                dst_mrcs = particles_out_dir / f"{st}.mrcs"
-                if src_mrcs.resolve() != dst_mrcs.resolve():
-                    atomic_copy_file(src_mrcs, dst_mrcs)
+                offset = 0
+                b_idx = 0
+                while offset < len(stem_list):
+                    check_job_aborted()
+                    b_stems, b_bytes, budget_bytes, free_bytes = select_next_staging_batch(
+                        stem_list[offset:],
+                        lambda s: est_bytes_by_stem.get(s, 0),
+                        qdir,
+                        max_count=0,
+                        max_stage_gb=max_stage_gb,
+                        min_free_gb=min_free_gb,
+                    )
+                    if not b_stems:
+                        need_gib = est_bytes_by_stem.get(stem_list[offset], 0) / (1024**3)
+                        free_gib = free_bytes / (1024**3)
+                        raise RuntimeError(
+                            f"Insufficient local NVMe scratch space for WarpTools <= dev41 gain-safe staging "
+                            f"(need ~{need_gib:.2f} GiB for '{stem_list[offset]}', free={free_gib:.2f} GiB, "
+                            f"reserve={min_free_gb:.1f} GiB). Upgrade to WarpTools >= main@8fb08e9b (native gain fix, "
+                            "zero movie staging), pass a larger --scratch_dir, or lower --scratch-min-free-gb."
+                        )
+                    b_idx += 1
+                    gain_stage_dir = qdir / f"gain_staged_b{b_idx:04d}"
+                    raw_gdir = gain_stage_dir / "movies"
+                    proc_gdir = gain_stage_dir / "proc"
+                    b_coord_dir = gain_stage_dir / "coords"
+                    raw_gdir.mkdir(parents=True, exist_ok=True)
+                    proc_gdir.mkdir(parents=True, exist_ok=True)
+                    b_coord_dir.mkdir(parents=True, exist_ok=True)
                     try:
-                        src_mrcs.unlink()
-                    except OSError:
-                        pass
+                        gain_prog = ProgressReporter(f"extract/gain-stage-b{b_idx}", len(b_stems))
+                        staged_stems: list[str] = []
+                        for idx_g, st in enumerate(b_stems, start=1):
+                            gain_prog.update(idx_g, st)
+                            xml_src = warp_meta / f"{st}.xml"
+                            raw_src = raw_src_by_stem.get(st)
+                            if not xml_src.is_file() or raw_src is None or not raw_src.is_file():
+                                raise FileNotFoundError(
+                                    f"Missing Warp XML or raw movie for gain-safe staging of '{st}' "
+                                    f"(xml={xml_src.is_file()}, raw={raw_src})."
+                                )
+                            dst_m = raw_gdir / f"{st}.mrc"
+                            try:
+                                stage_gain_corrected_movie_streaming(
+                                    raw_src,
+                                    gain_p,
+                                    dst_m,
+                                    gain_flip_x=(gain_flip == 2),
+                                    gain_flip_y=(gain_flip == 1),
+                                    gain_rot_90=gain_rot,
+                                    pixel_size=orig_px,
+                                )
+                            except OSError as exc:
+                                if is_enospc_error(exc):
+                                    raise RuntimeError(
+                                        f"Local NVMe ran out of space (ENOSPC) during WarpTools <= dev41 gain-safe "
+                                        f"staging of '{st}'. Upgrade to WarpTools >= main@8fb08e9b (native gain fix, "
+                                        "zero movie staging) or provide a larger --scratch_dir."
+                                    ) from exc
+                                raise
+                            shutil.copy2(xml_src, proc_gdir / f"{st}.xml")
+                            cfile = coord_stage / f"{st}_coords.star"
+                            if cfile.is_file():
+                                shutil.copy2(cfile, b_coord_dir / cfile.name)
+                            staged_stems.append(st)
+
+                        b_settings = proc_gdir / "gain_safe.settings"
+                        write_warp_settings_xml(
+                            b_settings,
+                            data_folder=str(raw_gdir.resolve()),
+                            processing_folder=str(proc_gdir.resolve()),
+                            extension="*.mrc",
+                            pixel_size=orig_px,
+                            bin_times=math.log2(max(1.0, bin_f)),
+                            exposure_per_frame=dose_pf,
+                            gain_path="",
+                        )
+                        b_star = gain_stage_dir / "batch_raw_particles.star"
+                        b_ptbl = _run_fs_export_once(
+                            active_settings=b_settings,
+                            active_proc_dir=proc_gdir,
+                            coord_dir=b_coord_dir,
+                            star_out=b_star,
+                            batch_stems={s: rows_by_stem[s] for s in staged_stems},
+                            queue_dir=gain_stage_dir / "queue",
+                        )
+                        for col in b_ptbl.columns:
+                            if col not in merged_w_cols:
+                                merged_w_cols.append(col)
+                        merged_w_rows.extend(b_ptbl.rows)
+                    finally:
+                        shutil.rmtree(gain_stage_dir, ignore_errors=True)
+                    offset += len(b_stems)
 
     # Post-process Warp output STAR into strict RELION-5 (# version 50001) particles.star
     # Preserving multi-optics, exact micrograph names (for direct Polishing!), subset & pose columns,
     # and setting rlnCtfDataAreCtfPremultiplied = 0 (Warp --flip_phases is sign(CTF) only!).
-    w_blks = read_star_blocks(raw_warp_star)
-    w_ptbl = get_primary_table(w_blks, ("particles", ""))
-    if w_ptbl is None or not w_ptbl.rows:
-        raise RuntimeError(f"Warp fs_export_particles produced an empty STAR file: {raw_warp_star}")
+    w_ptbl = StarBlock(name="particles", columns=merged_w_cols, rows=merged_w_rows)
+    if not w_ptbl.rows:
+        raise RuntimeError("Warp fs_export_particles produced an empty particle table.")
 
     # Build strict RELION-5 data_optics block (preserving multi-optics from input particles or micrographs)
     src_opt = in_part_optics if (in_part_optics and in_part_optics.rows) else mic_opt
