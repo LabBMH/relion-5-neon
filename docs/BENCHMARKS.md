@@ -375,8 +375,9 @@ Two system-level findings stand out across our controlled workstation comparison
 | **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Visually and numerically nearly identical in this tested case |
 | **Polishing Apply Mean Stack CC** | EMPIAR-10204 (`24` `.mrcs`) | Mean CC = **`0.999994`** vs Stock | Exact frame-trajectory parity |
 | **Multi-Body 2-Body Parity & Half-2 Canary (`v5.0.4`)** | EMPIAR-10028 (`105k`, `360^3`) | Stock PP **`3.6000 A`** (body 1) & **`3.8592 A`** (body 2) matching Stock (`r = 0.99993-0.999996`); Half-2 canary **`0 / 980`** Half-1 diffs | Matching resolution & zero cross-half leakage |
-| **Stock RELION 5.1.1 `job.star` Interop** | All 38 default GUI job types (`22` SPA + `16` Tomo-mode) | **`38 / 38` PASS**, `0` stderr bytes | Bidirectional SPA + Tomo project compatibility |
-| **Cross-Workstation Edge-Case Matrix (`v5.0.3` + `v5.0.4`)** | EMPIAR-10028 + EMPIAR-10204 | **`100 / 100` PASS** + all `v5.0.4` `=2` self-checks & legacy scratch PASS | `0` OOMs, `0` locale/self-check failures |
+| **Helical TMV Seeded Dual-Stock Parity (`v5.0.9`)** | EMPIAR-10020 (`260^3`, `3,177` segs) | Stock PP **`4.647 A`** (Stock) vs **`4.647 A`** (`COMPAT=1`, `CC=0.999583`) & **`4.574 A`** (`COMPAT=0`, `CC=0.999530`) | Exact `COMPAT=1` match; `6.37x-6.43x` speedup |
+| **Stock RELION 5.1.1 `job.star` Interop** | All 42 default GUI job types (`22` SPA + `20` Tomo-mode) | **`42 / 42` PASS**, `0` stderr bytes | Bidirectional SPA + Tomo project compatibility (GPU & CPU) |
+| **Cross-Workstation Edge-Case & `=2` Matrix (`v5.0.3`-`v5.0.9`)** | All 8 public EMPIAR datasets | **`100 / 100` SPA** + **`54 / 54` `v5.0.9` adversarial** + **`16 / 16` Wave 1-5 `=2` self-checks** PASS | `0` OOMs, `0` locale/self-check failures, `0 SIGILL` |
 
 ### Side-by-Side Visual 2D Class Cross-Validation (`EMPIAR-10028`, `105,247` Particles)
 

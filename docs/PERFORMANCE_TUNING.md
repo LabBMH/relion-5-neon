@@ -41,10 +41,11 @@ RELION-5 Neon automatically adapts to GPU architecture, L2 cache size, free VRAM
 
 ---
 
-## 4A. CPU-Only `Class3D --skip_align` (SPA & STA, `v5.0.7`)
+## 4A. Across-the-Board CPU-Only Engine (`-DCUDA=OFF` or No `--gpu`, `v5.0.9`)
 
-- When running **CPU-only** `Class3D --skip_align` (omitting `--gpu`, e.g., on high-core CPU nodes or very large multi-class runs), `v5.0.7` automatically dispatches across **3 runtime SIMD tiers** (**AVX-512** -> graceful **AVX2+FMA** -> portable scalar/OpenMP) with `min voxel CC = 1.000000000000` vs Stock RELION 5.1.1.
-- A single compiled binary runs safely on both AVX-512 CPUs (Zen 4, Skylake-X, Sapphire Rapids) and AVX2-only CPUs (e.g., i7-7700K) with zero illegal-instruction traps; override with `RELION_CPU_SIMD=avx512|avx2|scalar` for testing.
+- When running **CPU-only** jobs (either `-DCUDA=OFF` builds or omitting `--gpu` on CPU nodes), `v5.0.9` accelerates **all** `relion_refine[_mpi]` modes (`Class2D` EM & VDAM, `InitialModel` 3D VDAM, `Class3D` aligned & `--skip_align`, `Refine3D` global & local, `MultiBody`, helical, and STA Mode A/B) plus `relion_reconstruct`, `AutoPick`, `PostProcess`, `LocalSym`, and Cryo-ET/STA CPU engines using **3 runtime SIMD tiers** (**AVX-512** -> graceful **AVX2+FMA** -> portable scalar/OpenMP) compiled with zero global `-mavx*` flags.
+- **Single-process OpenMP vs MPI splits**: For CPU-only `Class2D` and `Class3D` on a single node, prefer single-process `--j <physical_cores>` (`17.5x` scaling across 24 cores on Zen 4, `3.68x` across 4 cores on Core i7-7700K) rather than splitting into many small MPI ranks (which adds duplicate model/I/O overhead). For `relion_reconstruct` on 24C hosts, `--j 8` to `--j 12` hits peak memory bandwidth (`13.3 s` at 8T, `4.25x` vs Stock).
+- **Intel Skylake-X tip**: A single compiled binary runs safely on both AVX-512 CPUs and AVX2-only CPUs (verified live on Core i7-7700K with `0 SIGILL`). On legacy Intel Skylake-X (`Core i9-9940X`), heavy 512-bit FMA loops trigger AVX-512 turbo downclocking, so exporting `RELION_CPU_SIMD=avx2` can improve CPU-only `Class2D` VDAM/EM throughput (`13.5 s` AVX2 vs `16.3 s` AVX-512).
 - For large `K` (`K >= 6`), `RELION_CPU_3D_CLASS_PAR=1` automatically parallelizes per-class 3D M-step/setup within available host RAM while keeping small `K <= 4` on full multi-threaded `fftw3_omp`.
 
 ---

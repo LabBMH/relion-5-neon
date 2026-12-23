@@ -3606,7 +3606,7 @@ void GuiMainWindow::cb_neon_show_storage_status(Fl_Widget*, void* v)
 	const char *legacy_sdir = getenv("RELION_SCRATCH_DIR");
 
 	std::ostringstream oss;
-	oss << "RELION-5 Neon v5.0.8 - Storage and Local NVMe Cache Status\n";
+	oss << "RELION-5 Neon v5.0.9 - Storage and Local NVMe Cache Status\n";
 	oss << "========================================================\n\n";
 	oss << "Project Directory Filesystem:  " << proj_fs << (is_remote ? " (Remote / Slow Storage Detected)" : " (Local Storage)") << "\n\n";
 	oss << "Persistent Source-Mirrored Local NVMe Cache:\n";
@@ -3649,7 +3649,7 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	const char *blush_mpi = getenv("RELION_BLUSH_MPI_PARALLEL");
 	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n\n";
 
-	oss << "Neon v5.0.8 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
+	oss << "Neon v5.0.9 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
 	auto showOpt = [&](const char *name, const char *def_label) {
 		const char *val = getenv(name);
 		oss << "  " << name << ": " << ((val && val[0]) ? val : def_label) << "\n";
@@ -3683,7 +3683,15 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	showOpt("RELION_POLISH_GPU_ASYNC", "1 (default ON)");
 	showOpt("RELION_POLISH_GPU_FP32", "0 (default OFF, exact FP64)");
 	showOpt("RELION_SMALL_L2_OPT", "1 (default ON)");
-	oss << "\nWarp / WarpTools Out-of-Process Bridge (v5.0.8):\n";
+	showOpt("RELION_HELIX_OPT", "1 (default ON)");
+	showOpt("RELION_HELIX_SYM_GPU", "1 (default ON)");
+	showOpt("RELION_HELIX_STOCK_BUG_COMPAT", "0 (default OFF, 5 upstream helical fixes ON)");
+	showOpt("RELION_CPU_SIMD", "auto (runtime AVX-512 -> AVX2+FMA -> scalar)");
+	showOpt("RELION_AUTOPICK_LOG_GPU", "1 (default ON with --gpu)");
+	showOpt("RELION_VDAM_GPU_SYM", "1 (default ON)");
+	showOpt("RELION_SKIP_ALIGN_EXT", "1 (default ON)");
+	showOpt("RELION_E2_EXTENDED", "1 (default ON)");
+	oss << "\nWarp / WarpTools Out-of-Process Bridge:\n";
 	showOpt("WARP_ENV_PREFIX", "(auto-discovered)");
 	showOpt("RELION_WARP_BIN", "(auto-discovered)");
 	showOpt("RELION_WARP_MODEL_DIR", "(auto-discovered)");
@@ -3881,7 +3889,7 @@ void GuiMainWindow::cb_neon_warp_probe(Fl_Widget*, void* v)
 {
 	(void)v;
 	std::ostringstream oss;
-	oss << "RELION-5 Neon v5.0.8 - Warp / WarpTools Environment Probe\n";
+	oss << "RELION-5 Neon v5.0.9 - Warp / WarpTools Environment Probe\n";
 	oss << "=========================================================\n\n";
 	FILE *fp = popen("relion_warp probe --allow-missing 2>&1", "r");
 	if (fp == NULL)
