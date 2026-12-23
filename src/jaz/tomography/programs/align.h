@@ -60,7 +60,7 @@ class AlignProgram : public RefinementProgram
 
 		void parseInput();
 
-		void initialise();
+		void initialise(bool create_output_dir = true);
 
 		bool initGpuDevice(
 				int mpi_rank,
@@ -80,6 +80,7 @@ class AlignProgram : public RefinementProgram
 				const std::string& tomogram_name);
 
 	private:
+		bool did_phase_a_self_check_ = false;
 		
 		void writeTempAlignmentData(
 				const std::vector<gravis::d4Matrix>& proj,

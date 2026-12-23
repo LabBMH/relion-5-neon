@@ -46,7 +46,8 @@ void AlignProgramMpi::run()
 
 	initGpuDevice(rank, nodeCount, "relion_tomo_align_mpi", verbosity > 0);
 
-	initialise();
+	initialise(node->isLeader());
+	MPI_Barrier(MPI_COMM_WORLD);
 
 	AberrationsCache aberrationsCache(particleSet.optTable, boxSize, particleSet.getTiltSeriesPixelSize(0));
 

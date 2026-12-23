@@ -486,11 +486,12 @@ void MotioncorrRunnerMpi::run()
 		all_stats.resize(total_records);
 	}
 
+	MpiMotionStatRecord dummy_stat{};
 	MPI_Gatherv(
-		local_stats.empty() ? NULL : local_stats.data(),
+		local_stats.empty() ? &dummy_stat : local_stats.data(),
 		my_stat_count * static_cast<int>(sizeof(MpiMotionStatRecord)),
 		MPI_BYTE,
-		all_stats.empty() ? NULL : all_stats.data(),
+		node->isLeader() ? (all_stats.empty() ? &dummy_stat : all_stats.data()) : NULL,
 		node->isLeader() ? byte_counts.data() : NULL,
 		node->isLeader() ? byte_displs.data() : NULL,
 		MPI_BYTE,

@@ -519,8 +519,9 @@ void CtffindRunnerMpi::run()
 			gathered.resize((size_t)total_gathered);
 		}
 
-		MPI_Gatherv(local_results.empty() ? NULL : local_results.data(), local_count, result_type,
-		            (node->isLeader() && !gathered.empty()) ? gathered.data() : NULL,
+		CtffindMicrographResult dummy_res{};
+		MPI_Gatherv(local_results.empty() ? &dummy_res : local_results.data(), local_count, result_type,
+		            node->isLeader() ? (gathered.empty() ? &dummy_res : gathered.data()) : NULL,
 		            node->isLeader() ? recv_counts.data() : NULL,
 		            node->isLeader() ? displs.data() : NULL,
 		            result_type, 0, MPI_COMM_WORLD);

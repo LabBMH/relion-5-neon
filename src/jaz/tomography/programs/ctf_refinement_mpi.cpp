@@ -41,7 +41,7 @@ void CtfRefinementProgramMpi::run()
 
 	use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_refine_ctf_mpi", verbosity > 0);
 
-	RefinementProgram::init();
+	RefinementProgram::init(node->isLeader());
 
 	if (node->isLeader())
 	{

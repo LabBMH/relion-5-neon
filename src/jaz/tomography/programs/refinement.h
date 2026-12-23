@@ -46,7 +46,7 @@ class RefinementProgram
 			
 		void _readParams(IOParser& parser);
 		
-		void init();
+		void init(bool create_output_dir = true);
 		
 		BufferedImage<float> computeFrequencyWeights(
 						const Tomogram& tomogram,

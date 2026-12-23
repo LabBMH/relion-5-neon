@@ -63,12 +63,16 @@ void SubtomoProgramMpi::readParameters(int argc, char *argv[])
 		do_narrow_circle_crop = true;
 	}
 
-	outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
-
 	if (node->isLeader())
 	{
+		outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
 		ZIO::makeDir(outDir + "/Subtomograms");
 	}
+	else
+	{
+		outDir = ZIO::ensureEndingSlash(outDir);
+	}
+	MPI_Barrier(MPI_COMM_WORLD);
 }
 
 void SubtomoProgramMpi::run()

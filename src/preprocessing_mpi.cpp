@@ -20,6 +20,7 @@
 #include "src/preprocessing_mpi.h"
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -67,7 +68,7 @@ void PreprocessingMpi::runExtractParticles()
 		MPI_Comm comm = MPI_COMM_NULL;
 		~ActiveCommGuard()
 		{
-			if (comm != MPI_COMM_NULL)
+			if (comm != MPI_COMM_NULL && std::uncaught_exceptions() == 0)
 			{
 				MPI_Comm_free(&comm);
 				comm = MPI_COMM_NULL;
@@ -156,7 +157,13 @@ void PreprocessingMpi::runExtractParticles()
 						shm_comm = MPI_COMM_NULL;
 					}
 				}
-				~ShmWorkGuard() { release(); }
+				~ShmWorkGuard()
+				{
+					// Avoid collective MPI_Win_free/MPI_Comm_free deadlock when unwinding on a
+					// single-rank exception so execution reaches catch -> MPI_Abort cleanly.
+					if (std::uncaught_exceptions() == 0)
+						release();
+				}
 			} shm_guard;
 
 			int split_rc = MPI_Comm_split_type(

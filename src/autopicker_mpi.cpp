@@ -216,15 +216,11 @@ void AutoPickerMpi::deviceInitialise()
 	if (!do_gpu)
 		return;
 
+	int local_gpu_ok = 1;
 #ifdef _CUDA_ENABLED
 	if (!cudaResolveGpuDevices(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
 	{
-		if (node->isLeader())
-			std::cerr << " + WARNING: No usable CUDA devices found for --gpu \"" << gpu_ids
-			          << "\"; falling back cleanly to CPU (zero silent GPU hijack)." << std::endl;
-		do_gpu = false;
-		device_id = -1;
-		return;
+		local_gpu_ok = 0;
 	}
 #elif defined _HIP_ENABLED
 	int devCount = 0;
@@ -240,27 +236,38 @@ void AutoPickerMpi::deviceInitialise()
 	}
 	if (resolved_gpu_devices.empty())
 	{
-		do_gpu = false;
-		device_id = -1;
-		return;
+		local_gpu_ok = 0;
 	}
 #else
 	if (do_topaz_train || do_topaz_extract)
 	{
 		if (!parseGpuIdsMpiNoCuda(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
 		{
-			do_gpu = false;
-			device_id = -1;
-			return;
+			local_gpu_ok = 0;
 		}
 	}
 	else
 	{
+		local_gpu_ok = 0;
+	}
+#endif
+
+	// Synchronize GPU availability across all MPI ranks so heterogeneous nodes
+	// never diverge between GPU and CPU collective paths.
+	int all_gpu_ok = 0;
+	MPI_Allreduce(&local_gpu_ok, &all_gpu_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+	if (all_gpu_ok == 0)
+	{
+#ifdef _CUDA_ENABLED
+		if (node->isLeader())
+			std::cerr << " + WARNING: No usable CUDA devices found on one or more MPI ranks for --gpu \"" << gpu_ids
+			          << "\"; falling back cleanly to CPU on all ranks (zero silent GPU hijack)." << std::endl;
+#endif
+		resolved_gpu_devices.clear();
 		do_gpu = false;
 		device_id = -1;
 		return;
 	}
-#endif
 
 	// Safe modulo assignment (fixes OOB segfault on --gpu "0,1" or -np > nr_gpus!)
 	device_id = resolved_gpu_devices[(size_t)node->rank % resolved_gpu_devices.size()];
@@ -757,11 +764,12 @@ void AutoPickerMpi::gatherPickStats()
 		recv_buf.resize((size_t)total_bytes);
 	}
 
+	unsigned char dummy_byte = 0;
 	MPI_Gatherv(
-			local_picked_stats.empty() ? NULL : reinterpret_cast<const void*>(local_picked_stats.data()),
+			local_picked_stats.empty() ? reinterpret_cast<const void*>(&dummy_byte) : reinterpret_cast<const void*>(local_picked_stats.data()),
 			my_bytes,
 			MPI_BYTE,
-			node->isLeader() && !recv_buf.empty() ? reinterpret_cast<void*>(recv_buf.data()) : NULL,
+			node->isLeader() ? (recv_buf.empty() ? reinterpret_cast<void*>(&dummy_byte) : reinterpret_cast<void*>(recv_buf.data())) : NULL,
 			node->isLeader() ? recv_bytes.data() : NULL,
 			node->isLeader() ? displs.data() : NULL,
 			MPI_BYTE,

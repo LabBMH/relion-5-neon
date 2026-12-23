@@ -237,11 +237,7 @@ class TomoMpiWorkQueue
 					&win_);
 			if (alloc_rc != MPI_SUCCESS)
 			{
-				if (shm_comm_ != MPI_COMM_NULL)
-				{
-					MPI_Comm_free(&shm_comm_);
-					shm_comm_ = MPI_COMM_NULL;
-				}
+				counter_ptr_ = nullptr;
 				REPORT_ERROR("TomoMpiWorkQueue: MPI_Win_allocate_shared failed.");
 			}
 
@@ -251,7 +247,7 @@ class TomoMpiWorkQueue
 			const int query_rc = MPI_Win_shared_query(win_, 0, &queried_size, &disp_unit, &base_ptr);
 			if (query_rc != MPI_SUCCESS || base_ptr == nullptr || queried_size < static_cast<MPI_Aint>(sizeof(int)))
 			{
-				close(false);
+				counter_ptr_ = nullptr;
 				REPORT_ERROR("TomoMpiWorkQueue: MPI_Win_shared_query failed.");
 			}
 
@@ -268,8 +264,17 @@ class TomoMpiWorkQueue
 
 		~TomoMpiWorkQueue()
 		{
-			// Avoid barrier hang if unwinding due to an active exception on a subset of ranks.
-			close(std::uncaught_exceptions() == 0);
+			// Skip ALL collective MPI cleanup (MPI_Barrier, MPI_Win_free, MPI_Comm_free)
+			// when unwinding due to an active exception so a single-rank failure reaches
+			// catch -> MPI_Abort instead of deadlocking inside collective teardown.
+			if (std::uncaught_exceptions() == 0)
+			{
+				close(true);
+			}
+			else
+			{
+				counter_ptr_ = nullptr;
+			}
 		}
 
 		// Atomically claim the next work item for this node.

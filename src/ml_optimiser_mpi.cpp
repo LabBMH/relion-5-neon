@@ -4446,7 +4446,9 @@ void MlOptimiserMpi::symmetriseReconstructions()
 			if (!need_sym)
 				continue;
 
-			const int sym_dev = use_gpu_sym ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : 0;
+			const int sym_dev = use_gpu_sym
+				? gpuDevices[((size_t)ith_recons + (size_t)std::max(0, node->rank - 1)) % gpuDevices.size()]
+				: 0;
 			wsum_model.BPref[ith_recons].enforceHermitianSymmetry(nr_threads);
 			if (mymodel.nr_bodies == 1)
 				wsum_model.BPref[ith_recons].applyHelicalSymmetry(
@@ -5528,6 +5530,7 @@ void MlOptimiserMpi::maximization()
 				const bool do_self_check = (par3d_mode == 2 && !cpu_sa_par3d_max_checked);
 				std::vector<MultidimArray<Complex> > snap_bp_data;
 				std::vector<MultidimArray<RFLOAT> > snap_bp_weight, snap_tau2, snap_sig2, snap_dvp, snap_fc, snap_iref;
+				std::vector<RFLOAT> snap_helical_rise, snap_helical_twist;
 				if (do_self_check)
 				{
 					const size_t na = owned_classes.size();
@@ -5538,6 +5541,8 @@ void MlOptimiserMpi::maximization()
 					snap_dvp.resize(na);
 					snap_fc.resize(na);
 					snap_iref.resize(na);
+					snap_helical_rise.resize(na, (RFLOAT)0.);
+					snap_helical_twist.resize(na, (RFLOAT)0.);
 					for (size_t idx = 0; idx < na; idx++)
 					{
 						const int ic = owned_classes[idx];
@@ -5548,6 +5553,10 @@ void MlOptimiserMpi::maximization()
 						snap_dvp[idx] = mymodel.data_vs_prior_class[ic];
 						snap_fc[idx] = mymodel.fourier_coverage_class[ic];
 						snap_iref[idx] = mymodel.Iref[ic];
+						if (ic < (int)mymodel.helical_rise.size())
+							snap_helical_rise[idx] = mymodel.helical_rise[ic];
+						if (ic < (int)mymodel.helical_twist.size())
+							snap_helical_twist[idx] = mymodel.helical_twist[ic];
 					}
 				}
 
@@ -5584,10 +5593,21 @@ void MlOptimiserMpi::maximization()
 				{
 					const size_t na = owned_classes.size();
 					std::vector<MultidimArray<RFLOAT> > par_iref(na);
+					std::vector<RFLOAT> par_helical_rise(na, (RFLOAT)0.), par_helical_twist(na, (RFLOAT)0.);
 					for (size_t idx = 0; idx < na; idx++)
 					{
 						const int ic = owned_classes[idx];
 						par_iref[idx] = mymodel.Iref[ic];
+						if (ic < (int)mymodel.helical_rise.size())
+						{
+							par_helical_rise[idx] = mymodel.helical_rise[ic];
+							mymodel.helical_rise[ic] = snap_helical_rise[idx];
+						}
+						if (ic < (int)mymodel.helical_twist.size())
+						{
+							par_helical_twist[idx] = mymodel.helical_twist[ic];
+							mymodel.helical_twist[ic] = snap_helical_twist[idx];
+						}
 						wsum_model.BPref[ic].data = snap_bp_data[idx];
 						wsum_model.BPref[ic].weight = snap_bp_weight[idx];
 						mymodel.tau2_class[ic] = snap_tau2[idx];
@@ -5618,6 +5638,20 @@ void MlOptimiserMpi::maximization()
 						const double rel = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
 						if (rel > max_rel) max_rel = rel;
 						mymodel.Iref[ic] = par_iref[idx];
+						if (ic < (int)mymodel.helical_rise.size())
+						{
+							const double rise_diff = std::fabs((double)par_helical_rise[idx] - (double)mymodel.helical_rise[ic]);
+							if (!std::isfinite(rise_diff) || rise_diff > 1e-4)
+								REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 MPI maximization helical_rise mismatch: diff=" + std::to_string(rise_diff));
+							mymodel.helical_rise[ic] = par_helical_rise[idx];
+						}
+						if (ic < (int)mymodel.helical_twist.size())
+						{
+							const double twist_diff = std::fabs((double)par_helical_twist[idx] - (double)mymodel.helical_twist[ic]);
+							if (!std::isfinite(twist_diff) || twist_diff > 1e-4)
+								REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 MPI maximization helical_twist mismatch: diff=" + std::to_string(twist_diff));
+							mymodel.helical_twist[ic] = par_helical_twist[idx];
+						}
 					}
 #ifdef RELION_SINGLE_PRECISION
 					const double tol = 1e-4;
@@ -5773,7 +5807,9 @@ void MlOptimiserMpi::maximization()
 
 					// Shaoda Jul26,2015 - Helical symmetry local refinement
 					const bool use_gpu_h1 = (do_gpu && !gpuDevices.empty());
-					const int h1_dev = use_gpu_h1 ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : -1;
+					const int h1_dev = use_gpu_h1
+						? gpuDevices[((size_t)ith_recons + (size_t)std::max(0, node->rank - 1)) % gpuDevices.size()]
+						: -1;
 					if ( (iter > 1) && (do_helical_refine) && (!ignore_helical_symmetry) && (do_helical_symmetry_local_refinement) && mymodel.ref_dim != 2)
 					{
 						localSearchHelicalSymmetry(
@@ -5933,7 +5969,9 @@ void MlOptimiserMpi::maximization()
 
 							// Shaoda Jul26,2015 - Helical symmetry local refinement
 							const bool use_gpu_h2 = (do_gpu && !gpuDevices.empty());
-							const int h2_dev = use_gpu_h2 ? gpuDevices[(size_t)ith_recons % gpuDevices.size()] : -1;
+							const int h2_dev = use_gpu_h2
+								? gpuDevices[((size_t)ith_recons + (size_t)std::max(0, node->rank - 1)) % gpuDevices.size()]
+								: -1;
 							if ( (iter > 1) && (do_helical_refine) && (!ignore_helical_symmetry) && (do_helical_symmetry_local_refinement) && mymodel.ref_dim != 2 )
 							{
 								localSearchHelicalSymmetry(
@@ -6731,15 +6769,15 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 
 		~PendingUnfilSendList()
 		{
-			if (!items.empty())
+			if (!items.empty() && std::uncaught_exceptions() == 0)
 			{
 				std::vector<MPI_Request> all_reqs;
 				for (auto &it : items)
 					all_reqs.insert(all_reqs.end(), it.reqs.begin(), it.reqs.end());
 				if (!all_reqs.empty())
 					MPI_Waitall((int)all_reqs.size(), all_reqs.data(), MPI_STATUSES_IGNORE);
-				items.clear();
 			}
+			items.clear();
 		}
 	} pending_sends{node};
 
@@ -8512,15 +8550,27 @@ void MlOptimiserMpi::iterate()
 		if (do_write_unmasked_refs && node->rank == 1)
 			mymodel.write(fn_out+"_unmasked", sampling, false, true);
 
-		// Conservative Gold-Standard-pure, strictly causal dynamic auto-masking (Track B4a-1)
+		// Conservative Gold-Standard-pure, strictly causal dynamic auto-masking (Track B4a-1).
+		// Rank 0 skips initialiseDataVersusPrior() at iter 0, so mymodel.current_resolution can
+		// differ between rank 0 and workers on iter 1 when ini_high <= 0; broadcast the trigger
+		// decision from rank 1 so all ranks take the exact same collective branch.
+		int run_dyn_automask = 0;
 		if (do_dynamic_automask && !has_converged && !do_join_random_halves &&
 		    do_auto_refine && do_split_random_halves &&
 		    mymodel.nr_classes == 1 && mymodel.nr_bodies == 1 && mymodel.ref_dim == 3 &&
 		    !do_helical_refine && fn_focused_mask.empty() && !user_supplied_solvent_mask &&
 		    node->size >= 3 &&
-		    mymodel.current_resolution > (RFLOAT)0. &&
-		    ((RFLOAT)1.0 / mymodel.current_resolution) <= dynamic_automask_min_res &&
 		    iter >= dynamic_automask_min_iter)
+		{
+			if (node->rank == 1 &&
+			    mymodel.current_resolution > (RFLOAT)0. &&
+			    ((RFLOAT)1.0 / mymodel.current_resolution) <= dynamic_automask_min_res)
+			{
+				run_dyn_automask = 1;
+			}
+			MPI_Bcast(&run_dyn_automask, 1, MPI_INT, 1, MPI_COMM_WORLD);
+		}
+		if (run_dyn_automask == 1)
 		{
 			int accepted = 0;
 			double dyn_stats[4] = {0.0, 0.0, 0.0, 0.0}; // {thresh, bin_frac, soft_frac, used_gpu}

@@ -3939,7 +3939,11 @@ void SubtomoProgram::processTomograms(
 			}
 		};
 
-		const bool use_mpi_prefetch = (tomoAsyncIoMode() > 0 && opt_mode >= 1 && node_todo > 1);
+		const int shm_ranks = std::max(1, mpi_queue->shmSize());
+		// Only prefetch the next tomogram off the shared queue when enough items remain
+		// to avoid hoarding an unprocessed tomogram from idle sibling ranks, and budget
+		// system RAM headroom across all intra-node ranks.
+		const bool use_mpi_prefetch = (tomoAsyncIoMode() > 0 && opt_mode >= 1 && node_todo > 2 * shm_ranks);
 		runTomogramStream(
 			pullMpi,
 			onMpiDone,
@@ -3947,7 +3951,7 @@ void SubtomoProgram::processTomograms(
 			0,
 			use_mpi_prefetch,
 			num_threads,
-			1,
+			shm_ranks,
 			use_gpu,
 			-1);
 

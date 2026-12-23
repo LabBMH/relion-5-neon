@@ -1599,6 +1599,22 @@ CacheStats getStats()
 	return s;
 }
 
+static std::mutex g_print_stats_mtx;
+static bool g_has_printed_stats = false;
+static CacheStats g_last_printed_stats{};
+
+static bool statsEqual(const CacheStats &a, const CacheStats &b)
+{
+	return a.hits == b.hits &&
+	       a.misses_populated == b.misses_populated &&
+	       a.bytes_populated == b.bytes_populated &&
+	       a.evictions == b.evictions &&
+	       a.bytes_evicted == b.bytes_evicted &&
+	       a.fallbacks == b.fallbacks &&
+	       a.verified_chunks == b.verified_chunks &&
+	       a.verified_bytes == b.verified_bytes;
+}
+
 void resetStats()
 {
 	g_stat_hits.store(0, std::memory_order_relaxed);
@@ -1609,6 +1625,9 @@ void resetStats()
 	g_stat_fallbacks.store(0, std::memory_order_relaxed);
 	g_stat_verified_chunks.store(0, std::memory_order_relaxed);
 	g_stat_verified_bytes.store(0, std::memory_order_relaxed);
+	std::lock_guard<std::mutex> lk(g_print_stats_mtx);
+	g_has_printed_stats = false;
+	g_last_printed_stats = CacheStats{};
 }
 
 void printStatsSummary(const char *tag)
@@ -1616,6 +1635,14 @@ void printStatsSummary(const char *tag)
 	const CacheStats s = getStats();
 	if (s.hits == 0 && s.misses_populated == 0 && s.fallbacks == 0 && s.verified_chunks == 0)
 		return;
+	{
+		std::lock_guard<std::mutex> lk(g_print_stats_mtx);
+		if (tag != nullptr && std::strcmp(tag, "exit") == 0 &&
+		    g_has_printed_stats && statsEqual(g_last_printed_stats, s))
+			return;
+		g_has_printed_stats = true;
+		g_last_printed_stats = s;
+	}
 	const double pop_gb = static_cast<double>(s.bytes_populated) / (1024.0 * 1024.0 * 1024.0);
 	const double evict_gb = static_cast<double>(s.bytes_evicted) / (1024.0 * 1024.0 * 1024.0);
 	std::ostringstream oss;

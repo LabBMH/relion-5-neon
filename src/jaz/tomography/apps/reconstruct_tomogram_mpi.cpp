@@ -46,6 +46,8 @@ int main(int argc, char *argv[])
 	}
 	catch (RelionError e)
 	{
+		std::cerr << e;
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 		return RELION_EXIT_FAILURE;
 	}
 

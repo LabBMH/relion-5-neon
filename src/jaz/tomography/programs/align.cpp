@@ -135,9 +135,9 @@ void AlignProgram::parseInput()
 	}
 }
 
-void AlignProgram::initialise()
+void AlignProgram::initialise(bool create_output_dir)
 {
-	RefinementProgram::init();
+	RefinementProgram::init(create_output_dir);
 
 	if (verbosity > 0)
 	{
@@ -165,7 +165,10 @@ void AlignProgram::initialise()
 	}
 
 
-	ZIO::ensureParentDir(getTempFilenameRoot(""));
+	if (create_output_dir)
+	{
+		ZIO::ensureParentDir(getTempFilenameRoot(""));
+	}
 }
 
 bool AlignProgram::initGpuDevice(
@@ -275,7 +278,7 @@ void AlignProgram::processTomograms(
 	}
 
 #ifdef _CUDA_ENABLED
-	bool didPhaseASelfCheck = false;
+	bool& didPhaseASelfCheck = did_phase_a_self_check_;
 #endif
 
 	for (int tt = 0; tt < ttc; tt++)

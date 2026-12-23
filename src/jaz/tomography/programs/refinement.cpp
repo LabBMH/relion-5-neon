@@ -55,11 +55,18 @@ void RefinementProgram::_readParams(IOParser &parser)
 	run_from_GUI = is_under_pipeline_control();
 }
 
-void RefinementProgram::init()
+void RefinementProgram::init(bool create_output_dir)
 {
 	relionInitCpuThreading(num_threads);
 
-	outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
+	if (create_output_dir)
+	{
+		outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
+	}
+	else
+	{
+		outDir = ZIO::ensureEndingSlash(outDir);
+	}
 
 	tomogramSet = TomogramSet(optimisationSet.tomograms, verbosity > 0);
 	

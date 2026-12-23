@@ -2343,16 +2343,24 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, 
 					std::vector<MultidimArray<RFLOAT> > par_tau((size_t)n_ppref);
 					for (int ic = 0; ic < n_ppref; ic++)
 					{
+						if (PPrefRank.size() > 1 && !PPrefRank[ic])
+							continue;
 						par_data[ic] = PPref[ic].data;
 						if (update_tau2_spectra && ic < nr_classes * nr_bodies)
 							par_tau[ic] = tau2_class[ic];
 					}
 					for (int ic = 0; ic < n_ppref; ic++)
+					{
+						if (PPrefRank.size() > 1 && !PPrefRank[ic])
+							continue;
 						runOneClassCpu(ic, nr_threads, NULL);
+					}
 
 					double max_rel = 0.0;
 					for (int ic = 0; ic < n_ppref; ic++)
 					{
+						if (PPrefRank.size() > 1 && !PPrefRank[ic])
+							continue;
 						const long int nsz = (long int)MULTIDIM_SIZE(PPref[ic].data);
 						if (nsz != (long int)MULTIDIM_SIZE(par_data[ic]))
 							REPORT_ERROR("RELION_CPU_3D_CLASS_PAR=2 setFourierTransformMaps shape mismatch");
