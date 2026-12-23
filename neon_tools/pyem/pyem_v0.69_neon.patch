@@ -1,3 +1,7 @@
+# Upstream source: asarnow/pyem (v0.69 @ 22f28768)
+# License: GPL-3.0-or-later (Copyright (C) Daniel Asarnow & contributors).
+# See neon_tools/pyem/LICENSE for verbatim terms.
+
 --- a/pyem/cli/angdist.py
 +++ b/pyem/cli/angdist.py
 @@ -105,7 +105,7 @@

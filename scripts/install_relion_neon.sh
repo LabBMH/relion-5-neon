@@ -8,8 +8,11 @@
 #   # Core RELION-5 Neon + all out-of-process companion tools:
 #   ./scripts/install_relion_neon.sh --with-tools
 #
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
+#
 # All companion tools are staged strictly out-of-process inside ./build-tools/
-# (gitignored, preserving GPL-2.0 isolation for core RELION libraries) before
+# (gitignored, preserving GPL-2.0-or-later isolation for core RELION libraries) before
 # RELION CMake runs, and passed explicitly to CMake so wrapper scripts under
 # build/bin/ discover every companion tool automatically.
 set -euo pipefail

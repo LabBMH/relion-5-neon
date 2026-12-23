@@ -1,7 +1,10 @@
 /***************************************************************************
  *
- * Author: "Sjors H.W. Scheres"
- * MRC Laboratory of Molecular Biology
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
+ *
+ * Portable 3-tier runtime SIMD (AVX-512 / AVX2+FMA / scalar) CPU kernels
+ * for Class3D, Refine3D, and Class2D.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -12,10 +15,6 @@
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
- *
- * This complete copyright notice must be included in any revised version of the
- * source code. Additional authorship citations may be added, but existing
- * author citations must be preserved.
  ***************************************************************************/
 
 #ifndef CPU_SKIP_ALIGN_KERNELS_H_

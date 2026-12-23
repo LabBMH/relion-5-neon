@@ -17,7 +17,7 @@
 
 > **GUI & Stock Interop:** Audited FLTK GUI for both SPA and `relion --tomo` (`Neon` tabs, `LC_NUMERIC=C`, live completion/abort polling, slow-storage NVMe cache controls) with **`42/42` (`22/22` SPA + `20/20` Tomo-mode)** tested default `job.star` files opening with 0 warnings in untouched Stock RELION 5.1.1 on both GPU and CPU builds, **`18.49M`** Catch2 unit assertions (`70` test cases), **`16/16`** Wave 1-5 live `=2` self-checks PASS, **`6/6`** build configs PASS, `0` `compute-sanitizer` errors across all 4 NVIDIA architectures + `0` Neon Host `ASan+UBSan` errors, and **`0`** Neon GPU OOMs across the test matrix.
 >
-> **Maintainer & Attribution:** Maintained by **Ole Unseld** (`ole.unseld@ki.se`, LabBMH) and developed/audited using **Google Antigravity (`agy`) / Gemini Neon**. Built on [`3dem/relion`](https://github.com/3dem/relion) (`ver5.1`, GPL-2.0) with major optimizations adapted from [`genisvalentin/relion`](https://github.com/genisvalentin/relion) (`relion-opt-v16`, `feature/cpu-polishing` & PR #2, GPL-2.0) and [`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo) (GPL-2.0).
+> **Maintainer & Attribution:** Maintained by **Ole Unseld** (`ole.unseld@ki.se`, LabBMH) and developed/audited using **Google Antigravity (`agy`) / Gemini Neon**. Built on [`3dem/relion`](https://github.com/3dem/relion) (`ver5.1`, GPL-2.0-or-later) with major optimizations adapted from [`genisvalentin/relion`](https://github.com/genisvalentin/relion) (`relion-opt-v16`, `feature/cpu-polishing` & PR #2, GPL-2.0-or-later) and [`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo) (GPL-2.0-or-later).
 
 ![RELION-5 Neon SPA Benchmark Summary](docs/benchmarks/fig1_headline_speedups.png)
 

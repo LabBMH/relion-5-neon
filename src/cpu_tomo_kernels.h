@@ -1,5 +1,8 @@
 /***************************************************************************
  *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
+ *
  * RELION-5 Neon Wave 4: Portable 3-Tier Runtime SIMD Utility & Cryo-ET Kernels
  *
  * Strictly zero global -mavx* flags required: AVX-512 / AVX2+FMA kernels are

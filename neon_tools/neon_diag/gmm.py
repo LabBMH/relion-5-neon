@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Pure NumPy 1D K in {1, 2} EM Gaussian Mixture Model (GPL-2.0 clean-room).
+"""Pure NumPy 1D K in {1, 2} EM Gaussian Mixture Model (GPL-2.0-or-later clean-room).
 
 Implements:
 - Optional ``--log-scale`` transform with strict ``x > 0`` validation and

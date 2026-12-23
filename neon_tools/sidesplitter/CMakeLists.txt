@@ -3,7 +3,7 @@ project(sidesplitter_neon C CXX)
 
 # Standalone GPL-3.0 out-of-tree CMake build for SideSplitter V1.2
 # (upstream commit 4978ea3 + Neon OpenMP/64-bit fixes + optional CUDA FP32 cuFFT backend).
-# Strictly standalone executable — NEVER linked into GPL-2.0 relion_lib!
+# Strictly standalone executable - NEVER linked into GPL-2.0-or-later relion_lib!
 
 option(ENABLE_CUDA "Build sidesplitter_neon with opt-in CUDA cuFFT acceleration" ON)
 set(SIDESPLITTER_STOCK_SRC "" CACHE PATH "Optional path to read-only upstream SideSplitter source tree (builds sidesplitter_stock oracle)")

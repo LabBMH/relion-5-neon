@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 #include <catch2/catch.hpp>
 
 #include <cstdlib>

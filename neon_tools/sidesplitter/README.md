@@ -21,7 +21,7 @@ Standalone **GPL-3.0** build of [SideSplitter V1.2](https://github.com/Structura
    - Queries `cudaMemGetInfo()` prior to allocation and falls back cleanly to CPU OpenMP if VRAM is insufficient or no CUDA device is available.
 
 3. **License Isolation:**
-   - SideSplitter is licensed under **GNU GPL-3.0**. This directory builds a strictly standalone executable (`sidesplitter_neon`) and is **never** linked into GPL-2.0 `relion_lib`.
+   - SideSplitter is licensed under **GNU GPL-3.0**. This directory builds a strictly standalone executable (`sidesplitter_neon`) and is **never** linked into GPL-2.0-or-later `relion_lib`.
 
 ## Building
 

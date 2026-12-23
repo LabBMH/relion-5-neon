@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 #include <src/jaz/cuda/tomo_subtomo_gpu.h>
 #include <src/jaz/cuda/tomo_gpu_common.h>
 #include <src/error.h>

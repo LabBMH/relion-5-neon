@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RELION-5 Neon Diagnostics & Curation Package (GPL-2.0 clean-room).
+"""RELION-5 Neon Diagnostics & Curation Package (GPL-2.0-or-later clean-room).
 
 Provides fast, VRAM-safe, clean-room implementations of cryo-EM diagnostics:
 - ``scale``: per-particle scale statistics, 1D EM-GMM curation & comparisons

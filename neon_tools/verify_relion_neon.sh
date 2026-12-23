@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Featherweight end-to-end validation test for RELION-5 Neon.
 # Designed to be safe on busy workstations:
 #   - Uses 1 CPU thread (--j 1)

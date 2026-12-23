@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """RELION Euler conventions, exact point-group matrices, Friedel ASU & Fibonacci grids.
 
-Point-group definitions match RELION ``src/symmetries.cpp`` (GPL-2.0):
+Point-group definitions match RELION ``src/symmetries.cpp`` (GPL-2.0-or-later):
 - ``C<n>``: n-fold rotation around Z
 - ``D<n>``: n-fold rotation around Z + 2-fold rotation around X
 - ``T``:    3-fold around Z + 2-fold around ``(0, sqrt(2/3), 1/sqrt(3))``

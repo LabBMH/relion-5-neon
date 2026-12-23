@@ -278,3 +278,47 @@ references:
     journal: "bioRxiv"
     year: 2026
     doi: "10.64898/2026.08.11.744264"
+  - type: article
+    title: "An image processing pipeline for electron cryo-tomography in RELION-5"
+    authors:
+      - family-names: "Burt"
+        given-names: "Alister"
+      - family-names: "Toader"
+        given-names: "Bogdan"
+      - family-names: "Warshamanage"
+        given-names: "Rangana"
+      - family-names: "von Kugelgen"
+        given-names: "Andriko"
+      - family-names: "Pyle"
+        given-names: "Euan"
+      - family-names: "Zivanov"
+        given-names: "Jasenko"
+      - family-names: "Kimanius"
+        given-names: "Dari"
+      - family-names: "Bharat"
+        given-names: "Tanmay A. M."
+      - family-names: "Scheres"
+        given-names: "Sjors H. W."
+      - family-names: "Tegunov"
+        given-names: "Dimitry"
+    journal: "FEBS Open Bio"
+    volume: 14
+    issue: 11
+    start: 1788
+    end: 1804
+    year: 2024
+    doi: "10.1002/2211-5463.13873"
+  - type: software
+    title: "genisvalentin/relion: GPU and CPU Bayesian Polishing optimizations for RELION"
+    authors:
+      - family-names: "Valentin"
+        given-names: "Genis"
+    repository-code: "https://github.com/genisvalentin/relion"
+    license: GPL-2.0-or-later
+  - type: software
+    title: "tt-cryo: Host, MPI, FFT, and GPU algorithmic optimizations for RELION"
+    authors:
+      - family-names: "Thüning"
+        given-names: "Moritz"
+    repository-code: "https://github.com/moritztng/tt-cryo"
+    license: GPL-2.0-or-later

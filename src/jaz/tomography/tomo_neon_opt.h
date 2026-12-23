@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 #ifndef RELION_TOMO_NEON_OPT_H
 #define RELION_TOMO_NEON_OPT_H
 

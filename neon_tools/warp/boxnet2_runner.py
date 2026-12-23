@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Ole Unseld / RELION-5 Neon contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Clean-room GPL-2.0 GPU/CPU runner & importer for Windows Warp 1.0.9 BoxNet2 models.
+"""Clean-room GPL-2.0-or-later GPU/CPU runner & importer for Windows Warp 1.0.9 BoxNet2 models.
 
 Implements exact Windows Warp 1.0.9 BoxNet2 preprocessing & postprocessing:
 - Anti-aliased 8.0 A/px resampling

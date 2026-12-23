@@ -138,7 +138,7 @@ When running RELION-5 Neon on a new SPA or Cryo-ET / STA project for the first t
 
 ## 5. Individual Companion Tool Recipes (`neon_tools/`)
 
-If you prefer to build individual companion tools manually instead of using `./scripts/install_relion_neon.sh --with-tools`, all companion tools remain strictly out-of-process (preserving GPL-2.0 isolation for core RELION libraries):
+If you prefer to build individual companion tools manually instead of using `./scripts/install_relion_neon.sh --with-tools`, all companion tools remain strictly out-of-process (preserving GPL-2.0-or-later isolation for core RELION libraries):
 
 | Recipe Directory | Tool & Upstream License | Manual Setup Script |
 |---|---|---|
@@ -150,7 +150,7 @@ If you prefer to build individual companion tools manually instead of using `./s
 | `neon_tools/spisonet/` | **spIsoNet v1.0** fixed-AMP patch + `/dev/shm` daemon (MIT) | `neon_tools/spisonet/apply_spisonet_neon.sh` |
 | `neon_tools/recovar/` | **RECOVAR v1.0.0b1** isolated Python 3.11 / JAX CUDA 12 env (MIT) | `neon_tools/recovar/install_recovar_env.sh` |
 | `neon_tools/warp/` | **Warp / WarpTools** (`main` @ `8fb08e9b`, GPL-3.0) + ONNXRuntime-GPU BoxNet2 runtime | `neon_tools/warp/install_warp_env.sh --from-source` |
-| `neon_tools/neon_diag/` | **Neon Diagnostics CLI** (`relion_neon_diag`, GPL-2.0) | Configured automatically by CMake |
+| `neon_tools/neon_diag/` | **Neon Diagnostics CLI** (`relion_neon_diag`, GPL-2.0-or-later) | Configured automatically by CMake |
 
 ### Optional Warp / WarpTools Model Provisioning
 Set `RELION_WARP_MODEL_DIR` (or `WARP_MODELS`) to the directory containing your BoxNet3 `.pt` weights (and optional `boxnet2/` subfolder for converted Windows Warp 1.0.9 BoxNet2 `.onnx` models). Verify your isolated Warp environment at any time with:

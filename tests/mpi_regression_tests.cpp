@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 // Real multi-rank MPI regression test suite for RELION-5 Neon.
 // Run under mpirun, e.g.:
 //   mpirun -np 4 ./build/bin/relion_mpi_tests

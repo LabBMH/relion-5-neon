@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Per-node native standalone builder for CTFFIND 5.0.2 (stock oracle + Neon CPU-optimized)
 # Links static headless wxBase 3.2 (zero GUI/libwx/libpcre2/liblzma/libcurl dynamic deps)
 # and system FFTW3f + LibTIFF with strict IEEE-754 -O3 -march=native -fprotect-parens.

@@ -873,7 +873,9 @@ if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/warp/__main__.py")
     install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/warp
              DESTINATION share/relion/neon_tools
              PATTERN "__pycache__" EXCLUDE
-             PATTERN "*.pyc" EXCLUDE)
+             PATTERN "*.pyc" EXCLUDE
+             PATTERN "UPSTREAM_WARP_LICENSE*" EXCLUDE
+             PATTERN "tests" EXCLUDE)
 endif()
 
 # install fltk if we built our own version

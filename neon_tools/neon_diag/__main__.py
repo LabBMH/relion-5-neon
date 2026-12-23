@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relion_neon_diag",
         description=(
-            "RELION-5 Neon Diagnostics & Curation CLI (clean-room GPL-2.0): "
+            "RELION-5 Neon Diagnostics & Curation CLI (clean-room GPL-2.0-or-later): "
             "per-particle scale GMM, 3DFSC/cFAR/tFAR/SCF*/rebalancing, "
             "Class3D trajectory/ESS, and CTF tilted-plane diagnostics."
         ),

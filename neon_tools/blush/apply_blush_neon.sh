@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Reproducibly apply RELION-5 Neon patches and persistent daemon onto an upstream
 # 3dem/relion-blush (main @ ab48e63) checkout without mutating global conda site-packages.
 set -euo pipefail

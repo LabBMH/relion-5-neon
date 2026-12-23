@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Reproducibly construct sibling topaz-neon/ runtime tree from read-only upstream Topaz v0.3.21
 # (external_tools/phase4_preprocessing/topaz @ 021faba) + audited topaz_v0.3.21_neon.patch + daemon.py.
 # Never modifies external_tools/ or global conda site-packages.

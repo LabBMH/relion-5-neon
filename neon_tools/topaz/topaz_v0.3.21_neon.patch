@@ -1,3 +1,7 @@
+# Upstream source: tbepler/topaz (v0.3.21 @ 021faba2) + MRC-LMB --filaments extension
+# License: GPL-3.0-or-later (Copyright (C) Tristan Bepler & contributors).
+# See neon_tools/topaz/LICENSE for verbatim terms.
+
 --- a/topaz/algorithms.py
 +++ b/topaz/algorithms.py
 @@ -1,10 +1,256 @@

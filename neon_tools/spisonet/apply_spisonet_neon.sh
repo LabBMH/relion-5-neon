@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Reproducibly construct sibling spisonet-neon/ runtime tree from read-only upstream
 # spIsoNet v1.0/v1.1 (external_tools/phase1_companion_methods/spIsoNet @ fc01e76, MIT)
 # + audited spisonet_neon.patch + persistent /dev/shm daemon.py.

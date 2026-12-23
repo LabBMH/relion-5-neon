@@ -1,5 +1,8 @@
 /***************************************************************************
  *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
+ *
  * CUDA GPU acceleration for relion_tomo_reconstruct_tomogram[_mpi]:
  *  - Batched 2D cuFFT CTF modulation (applyCtf)
  *  - Z-slab-tiled real-space backprojection (backproject & backprojectPsf)

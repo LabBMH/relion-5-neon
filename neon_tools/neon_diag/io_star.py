@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency streaming STAR & CryoSPARC .cs I/O (GPL-2.0 clean-room).
+"""Zero-dependency streaming STAR & CryoSPARC .cs I/O (GPL-2.0-or-later clean-room).
 
 Supports:
 - Streaming column-projected RELION STAR reader (``data_optics``,

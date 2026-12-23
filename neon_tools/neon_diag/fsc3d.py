@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Slice-streamed GPU/CPU 3DFSC, global FSC, cFAR, tFAR & Wadell Sphericity.
 
-100% clean-room GPL-2.0 implementation derived from published formulas and
+100% clean-room GPL-2.0-or-later implementation derived from published formulas and
 community diagnostic conventions:
 - Conical 3DFSC & Wadell Sphericity (Tan et al., Nature Methods 2017;
   Wadell, J. Geol. 1935)

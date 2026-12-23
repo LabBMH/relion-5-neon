@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 # https://peps.python.org/pep-0621/
 [project]
 name = "relion"
-description = "Python programs for RELION"
+description = "Python programs for RELION-5 Neon (fork of 3dem/relion)"
 readme = "README.md"
 requires-python = ">=3.8"
 license = {text = "BSD 3-Clause License"}
@@ -76,8 +76,9 @@ vis = [
 
 
 [project.urls]
-homepage = "https://github.com/3dem/relion"
-repository = "https://github.com/3dem/relion"
+homepage = "https://github.com/LabBMH/relion-5-neon"
+repository = "https://github.com/LabBMH/relion-5-neon"
+upstream = "https://github.com/3dem/relion"
 
 # same as console_scripts entry point
 [project.scripts]

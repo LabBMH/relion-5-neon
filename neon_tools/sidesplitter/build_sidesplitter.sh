@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Standalone GPL-3.0 builder for SideSplitter V1.2 (stock oracle + Neon OpenMP/CUDA cuFFT).
 # Stages read-only upstream source into sibling sidesplitter-neon/, applies sidesplitter_neon.patch,
 # adds sidesplitter_gpu.cu, and compiles into sidesplitter-neon/bin/.
-# NEVER mutates external_tools/ or links into GPL-2.0 relion_lib.
+# NEVER mutates external_tools/ or links into GPL-2.0-or-later relion_lib.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

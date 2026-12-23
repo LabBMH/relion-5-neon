@@ -6,7 +6,7 @@ This directory provides a license-clean, out-of-process integration of **Warp / 
 
 - Core RELION-5 Neon C++/CUDA binaries (`relion_lib`) **never** link against or embed GPL-3.0 Warp C#/C++ source code.
 - `neon_tools/warp/` contains original `GPL-2.0-or-later` Python orchestration, RELION-5 STAR/optics and Bayesian Polishing metadata translators, clean-room Windows Warp 1.0.9 BoxNet2 ONNX/PyTorch inference, Euclidean distance-transform contaminant mask filtering, and Okabe-Ito diagnostic PDF reporting.
-- Upstream `WarpTools` / `WarpWorker2` binaries live in a dedicated isolated conda environment (`warp-neon`) and are invoked strictly out-of-process via `subprocess`. The verbatim upstream GPL-3.0 license is preserved in [`LICENSE`](LICENSE).
+- Upstream `WarpTools` / `WarpWorker2` binaries live in a dedicated isolated conda environment (`warp-neon`) and are invoked strictly out-of-process via `subprocess`. The verbatim upstream GPL-3.0 license is preserved in [`UPSTREAM_WARP_LICENSE.GPL-3.0`](UPSTREAM_WARP_LICENSE.GPL-3.0).
 
 ## Installation
 

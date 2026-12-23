@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 # Materialize a patched sibling pyem-neon tree from the read-only upstream
 # asarnow/pyem v0.69 clone without mutating external_tools/ or conda site-packages.
 set -euo pipefail
