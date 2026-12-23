@@ -42,27 +42,27 @@
 
 ## Summary Benchmarks (Public EMPIAR Datasets)
 
-Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush at stock `FP32`). Real-world speedups vary with dataset size, box size, GPU tier, CPU cores, and storage; see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all **5 workstations / 6 GPU tiers / 4 NVIDIA generations**, all **23 SPA stages**, all **17 figures** (including [`fig15_v509_helical_pipeline.png`](docs/benchmarks/fig15_v509_helical_pipeline.png), [`fig16_v509_cpu_only_simd_scaling.png`](docs/benchmarks/fig16_v509_cpu_only_simd_scaling.png), and [`fig17_v509_wave5_gpu_coverage.png`](docs/benchmarks/fig17_v509_wave5_gpu_coverage.png)), and Gold-Standard parity checks (`3.25946 A` 80S SPA, `4.57-4.65 A` EMPIAR-10020 TMV helical, `3.32308 A` EMPIAR-10164 STA, Half-2 corruption canaries, and `> 6.0 A` null controls).
+Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush at stock `FP32`). Real-world speedups vary with dataset size, box size, GPU tier, CPU cores, and storage; see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all **5 workstations / 6 GPU tiers / 4 NVIDIA generations**, all **25 SPA stages**, all **17 figures** (including [`fig15_v509_helical_pipeline.png`](docs/benchmarks/fig15_v509_helical_pipeline.png), [`fig16_v509_cpu_only_simd_scaling.png`](docs/benchmarks/fig16_v509_cpu_only_simd_scaling.png), and [`fig17_v509_wave5_gpu_coverage.png`](docs/benchmarks/fig17_v509_wave5_gpu_coverage.png)), and Gold-Standard parity checks (`3.25946 A` 80S SPA, `4.57-4.65 A` EMPIAR-10020 TMV helical, `3.32308 A` EMPIAR-10164 STA, Half-2 corruption canaries, and `> 6.0 A` null controls).
 
 ### Single-Particle Analysis (SPA)
 
-| Core SPA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Parity / Memory Note |
+| Core SPA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7-v5.0.9` | Speedup | Parity / Memory Note |
 |---|---|---:|---:|---:|---|
 | **`MotionCorr --use_own --gpu`** | EMPIAR-10204 Beta-Gal (24 mov) | `93.9 s` | **`6.12 s`** (2-GPU) | **`15.34x`** | `2.34x` vs `v5.0.3`; dual-stream pinned pipeline (`6.39 s` 1-GPU) |
 | **`Class2D VDAM` (`K=100`, 200 it)** | EMPIAR-10028 80S (105k) | `25.0 m` | **`1.8 m`** (`109.7 s`, 2-GPU) | **`13.66x`** | 1-GPU `119.3 s` / 2-GPU `109.7 s`; ACS-safe P2P broadcast |
 | **`InitialModel K=3` (1-GPU, 200 it)** | EMPIAR-10028 / 10204 | `59.3 m` | **`6.1 m`** | **`9.65x`**\* | Branch-matched: `5.4x-8.3x` 80S; `9.1x-16.3x` Beta-Gal |
 | **`Refine3D` Std / + Blush (FP32)** | EMPIAR-10028 80S (105k) | `134.5` / `329.3 m` | **`14.2`** / **`22.5 m`** | **`9.50x`** / **`14.64x`** | 31 iters (`849.8 s`; `12.8 m` at 29 iters); exact `3.25946 A` Stock PP (`0 / 105,247` swaps) |
 | **`Multi-Body` (2-Body `360^3`, 5 it)** | EMPIAR-10028 80S | `28.3 m` | **`2.8 m`** (`170.4 s`) | **`9.97x`** | **`1.78x-2.36x`** vs `v5.0.4` across 4 hosts; exact `3.627 A` / `3.859 A` |
-| **`Class3D --skip_align` (CPU-Only)** | EMPIAR-10028 80S (`10k K=4`) | `39.4 s` | **`27.9 s`** (AVX-512) | **`1.41x`** | E-step **`2.7x`**; `28.2 s` AVX2; `CC = 1.000000000000` vs Stock |
+| **`Class3D --skip_align` (CPU-Only)** | EMPIAR-10028 80S (`10k K=4`) | `173.4 s` (full) / `39.4 s` (`--ini_high 6`) | **`13.9 s`** / **`27.9 s`** (AVX-512) | **`12.45x`** / **`1.41x`** | Full `v5.0.9` CPU engine `12.45x` (`173.4 -> 13.9 s`); `v5.0.7` `--ini_high 6` `1.41x` (`CC = 1.000000000000`) |
 | **`Reconstruct --pad 3` (`1083^3` FP64)** | EMPIAR-10028 80S | `724.6 s` (`v5.0.2`) | **`36.0 s`** | **`20.13x`** | `11-16 GiB` 100% GPU Z-slab **`2.42x-4.26x`** vs `v5.0.4` (`25.4-28.5 s`) |
 | **`Subtract --gpu` / `LocalRes --gpu`** | EMPIAR-10028 80S (`360^3`) | `7.5 m` / `54.0 m` | **`6.40 s`** / **`28.1 s`** | **`70.2x`** / **`115.3x`** | **`2.03x`** / **`1.76x`** faster than `v5.0.3` |
 | **`Polish Apply` (CPU / 2-GPU MPI)** | EMPIAR-10204 Beta-Gal | `225.6 s` | **`15.4`** / **`13.7 s`** | **`14.61x`** / **`16.50x`** | 2-GPU FP64 beats matched CPU on all 5 hosts; `CC = 0.999994` |
 
 *\*80S `InitialModel K=3` shows a bimodal bifurcation after iter ~85 in both Stock and Neon; branch-matched speedups are `5.40x-8.25x` on 80S and `9.1x-16.3x` on Beta-Gal (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).*
 
-### Cryo-ET / Subtomogram Averaging (STA, Upgraded in `v5.0.7`)
+### Cryo-ET / Subtomogram Averaging (STA, `v5.0.5-v5.0.9`)
 
-| Core Cryo-ET / STA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Parity / `v5.0.7` Gain vs `v5.0.5` |
+| Core Cryo-ET / STA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7-v5.0.9` | Speedup | Parity / Notes |
 |---|---|---:|---:|---:|---|
 | **`ReconstructTomogram --gpu` (WBP, 5 split)** | EMPIAR-10164 | `146.0 s` | **`7.16 s`** | **`20.39x`** | **`5.45x`** vs `v5.0.5` (`39.0 s`), `CC = 1.0000000` |
 | **`Subtomo --stack2d --gpu` (30.6k) / 3D CPU** | EMPIAR-10164 | `27.4 m` / `15.1 s` | **`38.3 s`** / **`7.26 s`** | **`42.9x`** / **`2.09x`** | Mode B 3D CPU `2.09x` faster; `13.2x-64.9x` 2-GPU across 5 hosts |
@@ -134,7 +134,7 @@ cmake .. \
   -DBUILD_TESTS=ON
 
 make -j$(nproc)
-./bin/tests                              # 18,490,934 Catch2 assertions across 70 test cases
+./bin/tests                              # 18,490,936 Catch2 assertions across 70 test cases
 ../neon_tools/verify_relion_neon.sh      # Optional fast GPU/MPI/SPA+STA node smoke test
 ```
 
@@ -156,7 +156,7 @@ make -j$(nproc)
 - [**Performance Tuning & HPC Guide**](docs/PERFORMANCE_TUNING.md): Recommended `--j`, `--pool`, multi-GPU MPI vs single-process VDAM threading, and SLURM cgroup/affinity settings.
 
 ### Engineering, Benchmarks & Provenance
-- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Complete 23-stage SPA + Helical + CPU-Only + 5-workstation STA + Warp integration benchmark report, all 17 figures, Gold-Standard canaries, and [`version_history.json`](docs/benchmarks/version_history.json).
+- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Complete 25-stage SPA + Helical + CPU-Only + 5-workstation STA + Warp integration benchmark report, all 17 figures, Gold-Standard canaries, and [`version_history.json`](docs/benchmarks/version_history.json).
 - [**Technical Overview**](docs/TECHNICAL_OVERVIEW.md): Subsystem-by-subsystem internals and the full `RELION_*=0|1|2` toggle reference.
 - [**Real-World Issues, Fixes & Roadmap**](docs/ISSUES_AND_BOTTLENECKS.md): Bugs fixed across 5 workstations and measured `v5.1+` bottlenecks.
 - [**Attribution & Licensing**](ATTRIBUTION.md) | [**Changelog**](CHANGELOG.md) | [**Contributing**](CONTRIBUTING.md)
@@ -177,7 +177,7 @@ If you use **RELION-5 Neon** in your research, please cite upstream **RELION** a
 - **RELION Core & Methods** (`3dem/relion`): [Scheres (2012)](https://doi.org/10.1016/j.jsb.2012.09.006); [Chen et al. (2013)](https://doi.org/10.1016/j.ultramic.2013.06.004); [Bai et al. (2015)](https://doi.org/10.7554/eLife.11182); [Kimanius et al. (2016)](https://doi.org/10.7554/eLife.18722); [Zivanov et al. (2018)](https://doi.org/10.7554/eLife.42166); [Nakane et al. (2018)](https://doi.org/10.7554/eLife.36861); [Zivanov et al. (2019)](https://doi.org/10.1107/S205225251801463X); [Zivanov et al. (2020)](https://doi.org/10.1107/S2052252520000081); [Kimanius et al. (2021)](https://doi.org/10.1042/BCJ20210708); [Burt et al. (2024)](https://doi.org/10.1002/2211-5463.13873).
 - **Companion Tools**: **Warp / WarpTools & BoxNet** ([Tegunov & Cramer, 2019](https://doi.org/10.1038/s41592-019-0580-y)); **Blush** ([Kimanius et al., 2024](https://doi.org/10.1038/s41592-024-02304-8)); **CTFFIND5/4** ([Elferich et al., 2024](https://doi.org/10.7554/eLife.97227); [Rohou & Grigorieff, 2015](https://doi.org/10.1016/j.jsb.2015.08.008)); **Topaz** ([Bepler et al., 2019](https://doi.org/10.1038/s41592-019-0575-8); [Lovestam & Scheres, 2022](https://doi.org/10.1039/d2fd00034b)); **UCSF pyem** ([Asarnow et al., 2019](https://doi.org/10.5281/zenodo.3576630)); **SIDESPLITTER** ([Ramlaul et al., 2020](https://doi.org/10.1016/j.jsb.2020.107545)); **spIsoNet** ([Liu et al., 2025](https://doi.org/10.1038/s41592-024-02505-1)); **RECOVAR** ([Gilles & Singer, 2025](https://doi.org/10.1073/pnas.2419140122)); **3DFSC / Sphericity / SCF\* / Orientation Diagnostics** ([Wadell, 1935](https://doi.org/10.1086/624298); [Tan et al., 2017](https://doi.org/10.1038/nmeth.4347); [Baldwin & Lyumkis, 2020](https://doi.org/10.1016/j.pbiomolbio.2019.09.002), [2021](https://doi.org/10.1016/j.pbiomolbio.2020.06.003); [Peretroukhin et al., 2026](https://doi.org/10.64898/2026.08.11.744264)).
 - **Upstream Open-Source Optimizations**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16`, `feature/cpu-polishing` & PR #2); Moritz Thüning & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
-- **Public Benchmark Datasets**: **EMPIAR-10028** ([Wong et al., 2014](https://doi.org/10.7554/eLife.03080)), **EMPIAR-10204** ([Kato et al., EMD-6840](https://doi.org/10.6019/EMPIAR-10204)), **EMPIAR-10180** ([Plaschka et al., 2017](https://doi.org/10.1038/nature22799)), **EMPIAR-10164** ([Schur et al., 2016](https://doi.org/10.1126/science.aaf9620); Zenodo `10.5281/zenodo.11068319`), and **EMPIAR-10045** ([Bharat & Scheres, 2016](https://doi.org/10.1038/nprot.2016.124)).
+- **Public Benchmark Datasets**: **EMPIAR-10028** ([Wong et al., 2014](https://doi.org/10.7554/eLife.03080)), **EMPIAR-10204** ([Kato et al., EMD-6840](https://doi.org/10.6019/EMPIAR-10204)), **EMPIAR-10180** ([Plaschka et al., 2017](https://doi.org/10.1038/nature22799)), **EMPIAR-10164** ([Schur et al., 2016](https://doi.org/10.1126/science.aaf9620); Zenodo `10.5281/zenodo.11068319`), **EMPIAR-10045** ([Bharat & Scheres, 2016](https://doi.org/10.1038/nprot.2016.124)), **EMPIAR-10020** ([Fromm et al., 2015](https://doi.org/10.1016/j.jsb.2014.12.002)), **EMPIAR-10230** ([Fitzpatrick et al., 2017](https://doi.org/10.1038/nature23002)), and **EMPIAR-10019** ([Kudryashev et al., 2015](https://doi.org/10.1016/j.cell.2015.01.037)).
 - **Prior Art & Trademarks**: Opt-in extensions (`--per_particle_scale`, `--dynamic_automask`, `--focused_mask`, `--reg_defocus_sigma`, `relion_neon_diag orient`) are independent clean-room GPL-2.0-or-later implementations for RELION's Bayesian framework drawing conceptual inspiration from the broader cryo-EM literature, including CryoSPARC ([Punjani et al., 2017](https://doi.org/10.1038/nmeth.4169), [2020](https://doi.org/10.1038/s41592-020-00990-8)) and Warp ([Tegunov & Cramer, 2019](https://doi.org/10.1038/s41592-019-0580-y)). See [`ATTRIBUTION.md`](ATTRIBUTION.md) for full details. *CryoSPARC* is a trademark of Structura Biotechnology Inc.; RELION-5 Neon is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Structura Biotechnology Inc.
 
 </details>

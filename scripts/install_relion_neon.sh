@@ -43,14 +43,15 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
 
-Build and validate RELION-5 Neon (SPA + Cryo-ET/STA) with full CPU/GPU
+Build and validate RELION-5 Neon (SPA + Helical + Cryo-ET/STA) with full CPU/GPU
 optimization flags, and optionally stage/build all out-of-process companion
 tools (Blush daemon, CTFFIND 5.0.2, Topaz v0.3.21 daemon, pyem v0.69,
-SideSplitter v1.2 GPU, spIsoNet daemon, and isolated RECOVAR env).
+SideSplitter v1.2 GPU, spIsoNet daemon, isolated RECOVAR env, and isolated
+GPL-3.0 Warp/WarpTools env).
 
 Core options:
   --with-tools             Also fetch, patch, and build all companion tools
-                           (requires git, curl, patch, and conda for RECOVAR)
+                           (requires git, curl, patch, and conda for RECOVAR/Warp)
   --tools CSV              Comma-separated subset of companion tools to install
                            (implies --with-tools). Available:
                            blush,ctffind5,topaz,pyem,sidesplitter,spisonet,recovar,warp
@@ -615,5 +616,6 @@ echo "  # Optional: persistent local NVMe cache if your project lives on NFS/NAS
 echo "  # export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache"
 echo ""
 echo "Guides:"
-echo "  SPA:        ${REPO_DIR}/docs/SPA_USER_GUIDE.md"
+echo "  SPA:         ${REPO_DIR}/docs/SPA_USER_GUIDE.md"
+echo "  Helical:     ${REPO_DIR}/docs/HELICAL_USER_GUIDE.md"
 echo "  Cryo-ET/STA: ${REPO_DIR}/docs/STA_USER_GUIDE.md"

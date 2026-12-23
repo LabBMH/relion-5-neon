@@ -8,7 +8,7 @@ All benchmarks in this document compare **RELION-5 Neon `v5.0.9`** against untou
 - **Longitudinal version tracking**: Release-over-release canary timings (`Stock 5.1.1 -> v5.0.0 -> v5.0.3 -> v5.0.4 -> v5.0.5 -> v5.0.6 -> v5.0.7 -> v5.0.8 -> v5.0.9`) are tracked in [`docs/benchmarks/version_history.json`](benchmarks/version_history.json).
 - **Slow-storage architecture & SLURM cache runbook**: See [`docs/STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md) for the `v5.0.4+` source-mirrored persistent local NVMe cache (including `.mrc` STA caching in `v5.0.5`), MPI lazy copy-on-first-pass, async 3D checkpoints, movie prefetch, and SLURM prolog/epilog design.
 - **Bugs found & future bottlenecks**: See [`docs/ISSUES_AND_BOTTLENECKS.md`](ISSUES_AND_BOTTLENECKS.md) for every real bug caught and fixed during this campaign (including GitHub Issue `#4`, 5 upstream helical fixes, and Wave 6 audit fixes) plus `v5.0.10+` roadmap items.
-- **Provenance & reproducibility**: Figures 1-13 and Figures 15-17 below are generated deterministically from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py), and Figure 14 (`fig14_v508_warp_integration.png`) summarizes the `v5.0.8` EMPIAR-10204 Warp integration validation supplement. The combined public ledger spans all 5 workstations, 8 public EMPIAR datasets (SPA + Helical + Cryo-ET/STA), all 4 NVIDIA generations, and AVX-512/AVX2-only CPUs with **`42 / 42` (`22/22` SPA + `20/20` Tomo-mode)** zero-warning Stock RELION 5.1.1 `job.star` compatibility checks PASS, **`16 / 16`** Wave 1-5 live `=2` numerical self-checks PASS, **`6 / 6`** build configurations PASS, **`0` leaked `%zmm`/`%ymm` symbols**, **`0` `compute-sanitizer` / Neon `ASan+UBSan` errors**, and **`0` Neon GPU OOMs**. All VRAM and host RAM values are standardized to binary `GiB` (`MiB / 1024`).
+- **Provenance & reproducibility**: All 17 figures (`fig1` through `fig17`) are generated deterministically at 300 DPI from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py) using a single Okabe-Ito colorblind-safe palette. The combined public ledger spans all 5 workstations, 8 public EMPIAR datasets (SPA + Helical + Cryo-ET/STA), all 4 NVIDIA generations, and AVX-512/AVX2-only CPUs with **`42 / 42` (`22/22` SPA + `20/20` Tomo-mode)** zero-warning Stock RELION 5.1.1 `job.star` compatibility checks PASS, **`16 / 16`** Wave 1-5 live `=2` numerical self-checks PASS, **`6 / 6`** build configurations PASS, **`0` leaked `%zmm`/`%ymm` symbols**, **`0` `compute-sanitizer` / Neon `ASan+UBSan` errors**, and **`0` Neon GPU OOMs**. All VRAM and host RAM values are standardized to binary `GiB` (`MiB / 1024`).
 
 ---
 
@@ -37,7 +37,7 @@ All benchmarks in this document compare **RELION-5 Neon `v5.0.9`** against untou
 | **Alzheimer's Tau PHF (Helical Tau AD)** | **EMPIAR-10230** | `60` micrographs, `200^2` (`2.3 A/px`), `K=25` | `AutoPick --LoG --gpu` (1G/2G across all 4 NVIDIA archs, matching coords), Helical Extract (CPU/GPU), Helical `Class2D` EM & VDAM (`18.5x` VRAM reduction), `relion_helix_inimodel2d` |
 | **VipA/VipB Contractile Sheath (Helical)** | **EMPIAR-10019** | `12` micrographs, helical tubes | End-to-end helical LoG GPU picking, helical extraction, and `Class2D` validation |
 
-Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark jobs passed (`99.5%`, including `69 / 69` in `v5.0.7`, `73 / 73` in `v5.0.4`, `239 / 239` in `v5.0.3`, and `100 / 100` SPA edge cases), complemented by the full 5-workstation **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`) STA matrix, the `v5.0.8` EMPIAR-10204 Warp integration matrix, the `v5.0.9` 5-workstation Helical + CPU-Only + Wave 5 GPU matrix (`54/54` adversarial & live `=2` cases PASS), **`18,490,934`** Catch2 unit assertions (`70` test cases) across all 4 NVIDIA generations and AVX2-only CPUs, **`18 / 18`** Warp Python unit tests, **`42 / 42` (`22/22` SPA + `20/20` Tomo-mode)** Stock 5.1.1 `job.star` interop checks, and **`0` Neon GPU OOMs**.
+Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark jobs passed (`99.5%`, including `69 / 69` in `v5.0.7`, `73 / 73` in `v5.0.4`, `239 / 239` in `v5.0.3`, and `100 / 100` SPA edge cases), complemented by the full 5-workstation **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`) STA matrix, the `v5.0.8` EMPIAR-10204 Warp integration matrix, the `v5.0.9` 5-workstation Helical + CPU-Only + Wave 5 GPU matrix (`478 / 478` archived passing records, including `54 / 54` adversarial & live `=2` cases PASS), **`18,490,936`** Catch2 unit assertions (`70` test cases) across all 4 NVIDIA generations and AVX2-only CPUs, **`18 / 18`** Warp Python unit tests, **`42 / 42` (`22/22` SPA + `20/20` Tomo-mode)** Stock 5.1.1 `job.star` interop checks, and **`0` Neon GPU OOMs**.
 
 ---
 
@@ -47,7 +47,7 @@ Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark job
 
 *Figure 1: End-to-end public SPA pipeline speedups in workflow order on Workstation A (`2x RTX 4090 + 24C CPU`, left), opt-in GPU utility speedups on public `80S 360^3` (top right), and dynamic peak GPU VRAM vs Stock RELION 5.1.1 across all 6 GPU tiers with zero manual `--free_gpu_memory` tuning and zero OOMs (bottom right).*
 
-| Pipeline Stage | Scope | Public Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Peak VRAM / Notes |
+| Pipeline Stage | Scope | Public Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.7-v5.0.9` | Speedup | Peak VRAM / Notes |
 |---|---|---|---|---:|---:|---:|---|
 | **`MotionCorr --use_own`** | Full (24 K2 mov) | EMPIAR-10204 | 2x RTX 4090 (`--gpu`) | `93.9 s` | **`6.12 s`** | **`15.34x`** | `6.39 s` 1-GPU (`2.34x` vs `v5.0.3`); `14.25x` on 41 STA `TS_03` mov |
 | **`CTFFIND 5.0.2` (batch)** | Full (24 mics, `1T -> 12T`) | EMPIAR-10204 | 24C CPU | `7.70 s` | **`0.59 s`** | **`13.05x`** | `11.88x` 12C Zen 4, `9.16x` 14C Skylake-X |
@@ -77,20 +77,20 @@ Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark job
 
 ---
 
-## 1.9 RELION-5 Neon `v5.0.9`: Complete Helical Pipeline, Across-the-Board CPU-Only SIMD & Wave 5 GPU Coverage
+## 2.1 RELION-5 Neon `v5.0.9`: Complete Helical Pipeline, Across-the-Board CPU-Only SIMD & Wave 5 GPU Coverage
 
 ### Helical Reconstruction Pipeline (`EMPIAR-10020` TMV, `EMPIAR-10230` Tau AD, `EMPIAR-10019` VipA/VipB)
 
 ![v5.0.9 Complete Helical Pipeline Speedups and Stock 5.1.1 Parity](benchmarks/fig15_v509_helical_pipeline.png)
 
-*Figure 15: End-to-end public helical speedups on Workstation A (Panel A), cross-architecture TMV speedups across 4 NVIDIA GPU generations including live `LC_ALL=sv_SE.UTF-8` locale testing (Panel B), dynamic peak VRAM reduction on helical jobs enabling `11-12 GiB` GPUs with 0 OOMs (Panel C), and seeded fixed-half-set TMV dual-Stock `relion_postprocess` parity on 2x RTX PRO 4000 Blackwell (Panel D).*
+*Figure 15: End-to-end public helical speedups on Workstation A (Panel A), cross-architecture TMV speedups across 4 NVIDIA GPU tiers including live `LC_ALL=sv_SE.UTF-8` locale testing (Panel B; on legacy Turing 2-GPU Quadro RTX 5000 + RTX 2080 Ti under `sv_SE`, TMV `Class2D EM` runs `3.22x` faster than `v5.0.8` [`33.0 -> 10.2 s`] and TMV `Refine3D` runs `3.53x` faster [`395 -> 112 s`], with `0` `compute-sanitizer` errors across all 4 GPU architectures; Panel B 2G `Class2D EM` compares 2-GPU MPI against 1-GPU Stock, and `Refine3D` shows converged 4090 vs 3-iter Blackwell/Ada), dynamic peak VRAM reduction enabling `11-12 GiB` GPUs with `0` OOMs (Panel C), and seeded fixed-half-set TMV dual-Stock `relion_postprocess` parity on 2x RTX PRO 4000 Blackwell (Panel D: 5 upstream Stock helical bugs fixed ON by default at `COMPAT=0` yielding `4.574 A` [`CC=0.999530` vs Stock, `CC=0.999761` vs `COMPAT=1`], `COMPAT=1` matching Stock `4.647 A` exactly [`CC=0.999583`], all 4 `RELION_HELIX_*=2` live self-checks PASS).*
 
 | Helical Stage & Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.9` | Speedup | Parity / Peak VRAM Note |
 |---|---|---:|---:|---:|---|
-| **TMV Helical Extract (`14` mics, CPU / GPU)** | 24C / RTX 4090 | `14.13 s` | **`1.76 s`** / **`1.39 s`** | **`8.03x`** / **`10.17x`** | `1.14 s` Ada (`9.11x`), `1.31 s` BlkW (`8.14x`), `2.43 s` 3080 Ti (`7.26x`) |
+| **TMV Helical Extract (`14` mics, CPU / GPU)** | 24C / RTX 4090 | `14.13 s` | **`1.76 s`** / **`1.39 s`** | **`8.02x`** / **`10.18x`** | `1.14 s` Ada (`9.14x`), `1.31 s` BlkW (`8.13x`), `2.43 s` 3080 Ti (`7.25x`) |
 | **TMV Converged `Refine3D` (`--helical_symmetry_search`, `COMPAT=1`)** | 2x RTX 4090 MPI | `542.07 s` | **`63.27 s`** | **`8.57x`** | VRAM `22.04 -> 4.24 GiB` (`5.2x` less); Stock PP **`6.81 A`** vs `6.97 A` Stock |
 | **TMV Seeded Dual-Stock `Refine3D` (`COMPAT=1` / `0`)** | 2x PRO 4000 BlkW | `679.88 s` | **`105.68`** / **`106.65 s`** | **`6.43x`** / **`6.37x`** | Stock PP: Stock **`4.65 A`**, `COMPAT=1` **`4.65 A`** (`CC=0.999583`), default **`4.57 A`** (`CC=0.999530`) |
-| **TMV `Refine3D` 3it / `Class2D` EM 5it (2-GPU)** | 2x Ada 4000 (`sv_SE`) | `572.1` / `27.2 s` | **`81.45`** / **`4.35 s`** | **`7.02x`** / **`6.26x`** | `0` comma-decimal STARs; Turing `3.53x` / `3.22x` vs `v5.0.8` |
+| **TMV `Refine3D` 3it / `Class2D` EM 5it (2-GPU)** | 2x Ada 4000 (`sv_SE`) | `572.1` / `27.2 s` | **`81.45`** / **`4.35 s`** | **`7.02x`** / **`6.26x`** | `0` comma-decimal STARs; BlkW 2G `Class2D EM` `6.71x`; Turing `3.53x` / `3.22x` vs `v5.0.8` |
 | **`relion_helix_toolbox --impose` / `--search` (`260^3`)** | 24C CPU / 4090 GPU | `3.57` / `3.62 s` | **`0.30`** / **`0.21 s`** CPU | **`11.90x`** / **`17.24x`** | GPU `--impose` `0.49 s` (`7.3x`), `--search` `0.90 s` (`4.0x`); `CC=1.000000` |
 | **Tau AD Helical Extract (`60` mics, CPU / GPU)** | 24C / RTX 4090 | `181.36 s` | **`38.95`** / **`13.82 s`** | **`4.66x`** / **`13.12x`** | FP64 rotated background strip ramp/norm/dust parity |
 | **Tau AD Helical `Class2D` EM (`K=25`, 10it, 1G)** | RTX 4090 | `624.76 s` | **`140.33 s`** | **`4.45x`** | Peak VRAM `22.03 -> 1.19 GiB` (**`18.5x`** reduction) |
@@ -102,7 +102,7 @@ Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark job
 
 ![v5.0.9 Across-the-Board CPU-Only Engine, 3-Tier SIMD and Core Scaling](benchmarks/fig16_v509_cpu_only_simd_scaling.png)
 
-*Figure 16: Across-the-board CPU-only (`-DCUDA=OFF`) speedups on 24-core Zen 4 local NVMe covering SPA and Cryo-ET/STA (Panel A), cross-CPU speedups across 4 x86-64 CPU generations including zero-`SIGILL` execution of Zen-4-compiled binaries on an AVX2-only Core i7-7700K (Panel B), 3-tier runtime SIMD staircase (`scalar` / `avx2` / `avx512`, Panel C), and 24-core thread scaling + OpenMP vs MPI-split comparison (Panel D).*
+*Figure 16: Across-the-board CPU-only (`-DCUDA=OFF`) speedups on 24-core Zen 4 local NVMe covering SPA and Cryo-ET/STA (Panel A), cross-CPU speedups across 4 x86-64 CPU generations with zero leaked `%zmm`/`%ymm` symbols and live zero-`SIGILL` verification of Zen-4-built binaries on an AVX2-only Core i7-7700K (Panel B), complete 4-tier runtime SIMD staircase (`Stock` / `scalar` / `avx2` / `avx512`, Panel C, showing Intel Skylake-X AVX-512 turbo downclocking where `RELION_CPU_SIMD=avx2` runs faster on heavy 2D FMA: `28.0 s` vs `31.4 s` on `Class2D EM`, `13.5 s` vs `16.3 s` on `Class2D VDAM`), and 24-core thread scaling on Zen 4 (Panel D; single-process OpenMP `1x24T` `6.68 s` outperforms multi-rank MPI splits `np3 x j12` `11.73 s`, `np5 x j6` `14.66 s`, `np7 x j4` `16.93 s`, and `np9 x j3` `17.94 s`; 4C i7-7700K scales `67.3 -> 18.3 s` = `3.68x` / 92% efficiency).*
 
 | CPU-Only Job (`-DCUDA=OFF`, No `--gpu`) | 24C Zen 4 (Stock -> `v5.0.9`) | 12C Zen 4 `sv_SE` (Stock -> `v5.0.9`) | 14C Skylake-X (Stock -> `v5.0.9`) | 4C AVX2-Only i7-7700K |
 |---|---|---|---|---|
@@ -121,24 +121,24 @@ Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark job
 
 ![v5.0.9 Wave 5 GPU Coverage Unlocks and Verification Gate](benchmarks/fig17_v509_wave5_gpu_coverage.png)
 
-*Figure 17: New `--LoG --gpu` autopicking speedups across all 4 NVIDIA architectures on 4 workstations (Panel A; plus 4-rank 11 GiB SemGuard validation on Workstation D), Wave 5 GPU coverage unlocks vs Stock 5.1.1 and `v5.0.8` on Workstation A (Panel B), multi-architecture GPU `--skip_align --strict_highres_exp 10` speedups over `v5.0.8` CPU fallback (Panel C), and the complete `v5.0.9` multi-node verification scorecard (Panel D).*
+*Figure 17: New `--LoG --gpu` autopicking speedups across all 4 NVIDIA architectures on 4 workstations (Panel A: matching coordinates with `59/60` byte-exact STAR files on 60 Tau mics and `12/12` 2-GPU on Workstations B/C, odd `1023^2` & non-square `1536x1024` `=2` PASS, plus 4-rank 11 GiB `CudaDeviceSemGuard` stress PASS on Workstation D), Wave 5 GPU coverage unlocks vs Stock 5.1.1 and measured `v5.0.8` baselines on Workstation A (Panel B), matched 1-GPU speedups of `--skip_align --strict_highres_exp` over `v5.0.8` CPU fallback across all 6 GPUs (Panel C; on the short 2-iter RTX 4000 Ada run, 12C Zen 4 AVX-512 CPU fallback finished in `17.1 s` vs `22.1 s` 1-GPU [`0.77x` vs `v5.0.8`, `14.51x` vs Stock GPU `320.1 s`]; 2x Blackwell MPI reaches `34.4 s` [`1.94x` vs 1-GPU `v5.0.8`]), and the complete `v5.0.9` multi-node verification scorecard (Panel D).*
 
 | Wave 5 GPU Unlock | Public Benchmark | Stock 5.1.1 | Neon `v5.0.8` | Neon `v5.0.9` | Speedup (vs Stock / vs `v5.0.8`) |
 |---|---|---:|---:|---:|---|
 | **`AutoPick --LoG --gpu` (1G / 2G MPI)** | EMPIAR-10230 (`60` mics, 4090) | `447.25 s` | `236.78 s` | **`34.28`** / **`18.51 s`** | **`13.05x`** / **`24.16x`** (`12.79x` vs `v5.0.8`; `13.1x-23.7x` across all 4 NVIDIA archs on 4 hosts; 4-rank SemGuard PASS on WS D) |
 | **`E2 --sym D2 --relax_sym C2` (2G)** | EMPIAR-10204 (2x 4090) | `408.06 s` | `38.38 s` | **`37.34 s`** | **`10.93x`** vs Stock (`6.5x` lower VRAM: `22.04 -> 3.39 GiB`) |
 | **`InitialModel --sym D2` (50it, 1G)** | EMPIAR-10204 (4090 / Ada / BlkW) | `42.52 s` | `5.45 s` | **`4.48 s`** | **`9.49x`** vs Stock / **`1.22x`** vs `v5.0.8` (`T/O/I1-I4 =2` PASS) |
-| **`Class3D --skip_align --strict_highres`** | EMPIAR-10028 (`10k`, 4 GPU archs) | `401.34 s` | `46.28-101.95 s` | **`24.38-45.23 s`** | **`8.87x`** on 4090; **`1.62x-4.18x`** vs `v5.0.8` on BlkW / 3080 Ti / 2080 Ti / Q5000 |
+| **`Class3D --skip_align --strict_highres`** | EMPIAR-10028 (6 GPUs, 1G matched) | `401.34 s` (4090) | `17.05-101.95 s` | **`22.06-45.23 s`** | **`8.87x`** vs Stock on 4090; **`1.62x-4.18x`** vs `v5.0.8` on BlkW / 3080 Ti / 2080 Ti / Q5000 (`0.77x` vs 12C Zen 4 on 2it Ada4K; `14.51x` vs Stock) |
 | **`CtfRefine --gpu --fit_bfacs`** | EMPIAR-10204 (4090 / BlkW / Ada) | `11.79 s` | `4.17 s` | **`2.49 s`** | **`4.74x`** vs Stock / **`1.67x`** vs `v5.0.8` (`2.43 s` BlkW, `2.46 s` Ada, `=2` PASS) |
-| **STA `tomo_align --gpu --def_model Fourier`** | EMPIAR-10164 (static / `--per_frame`) | `96.89 s` | `96.89 s` | **`31.00`** / **`30.46 s`** | **`3.13x`** / **`3.18x`** vs Stock & `v5.0.8` (FP64 GPU Phase B) |
+| **STA `tomo_align --gpu --def_model Fourier`** | EMPIAR-10164 (static / `--per_frame`) | `96.89 s` | N/A (CPU only) | **`31.00`** / **`30.46 s`** | **`3.13x`** / **`3.18x`** vs Stock CPU (FP64 GPU Phase B) |
 
 ---
 
-## 2.0 RELION-5 Neon `v5.0.8` Out-of-Process Warp Integration, Masked CTF & Direct Polishing (EMPIAR-10204)
+## 2.2 RELION-5 Neon `v5.0.8` Out-of-Process Warp Integration, Masked CTF & Direct Polishing (EMPIAR-10204)
 
 ![v5.0.8 Out-of-Process Warp Integration, Masked CTF and Direct Polishing](benchmarks/fig14_v508_warp_integration.png)
 
-*Figure 14: Controlled head-to-head validation of RELION-5 Neon `v5.0.8` out-of-process Warp/WarpTools integration (`warpem/warp` `main` @ `8fb08e9b`, strictly isolated GPL-3.0 environment) on the 24 raw K2 movies of public **EMPIAR-10204** (`0.885 A/px`, `200 kV`, `Cs=1.4 mm`, `1.277 e-/A^2/frame`, `D2`). All 3D reconstructions are evaluated by untouched Stock RELION 5.1.1 `relion_postprocess` using the canonical tutorial mask and MTF.*
+*Figure 14: Controlled head-to-head validation of RELION-5 Neon `v5.0.8` out-of-process Warp/WarpTools integration (`warpem/warp` `main` @ `8fb08e9b`, strictly isolated GPL-3.0 environment) on the 24 raw K2 movies of public **EMPIAR-10204** (`0.885 A/px`, `200 kV`, `Cs=1.4 mm`, `1.277 e-/A^2/frame`, `D2`). Panel A: preprocessing speed and peak RSS (`20.8 A` defocus RMSE vs CTFFIND5 [`r=0.99991`], `0.0000 A` drift between modular M3 and single-round M4, polishing shift parity across 576 frames `X r=+0.9990` [`0.186 px`], `Y r=+0.9995` [`0.195 px`]). Panel B (`[Log10 Scale]`): gold/Bragg contaminant-masked CTF accuracy with untouched original micrograph paths restored (`0` temp paths left, `.ctf` power spectra & logs preserved intact). Panel C: Gold-Standard FSC curves (`4,452` canonical coordinates; Direct Warp -> Polish masked map `CC=0.9441` vs native Polish; Warp Movie `CC=0.9093` and `19.3 A^2` sharper B-factor than micrograph extraction). Panel D: picking + mask filter and end-to-end 3D resolution evaluated by untouched Stock RELION 5.1.1 `relion_postprocess` (verified across all 5 workstations `sm_75`/`86`/`89`/`120`, `sv_SE.UTF-8`, `PCI_BUS_ID`, `18/18` Warp Python unit tests).*
 
 ### Motion Correction, CTF Estimation & Single-Round Preprocessing (24 Raw K2 Movies)
 
@@ -179,11 +179,11 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ---
 
-## 2.1 RELION-5 Neon `v5.0.7` 5-Wave Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity
+## 2.3 RELION-5 Neon `v5.0.7` 5-Wave Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity
 
 ![v5.0.7 Release Gains, CPU SIMD and Stock 5.1.1 Parity](benchmarks/fig13_v507_perf_and_parity.png)
 
-*Figure 13: RELION-5 Neon `v5.0.7` gains over prior Neon releases and Stock RELION 5.1.1 across all 5 workstations: Cryo-ET / STA pipeline speedups on EMPIAR-10164 (Panel A), SPA multi-workstation gains covering 100% GPU `1083^3` Z-slab backprojection on `11-16 GiB` cards, 4-workstation Multi-Body M-step pipelining, and shared GPU utilities (Panel B), 3-tier runtime **AVX-512 / AVX2+FMA** CPU-only 3D classification `--skip_align` across SPA and STA Mode A/B including graceful execution on an AVX2-only CPU with `min voxel CC = 1.000000000000` (Panel C), and untouched Stock RELION 5.1.1 `relion_postprocess` resolution parity + sanitizer audit (Panel D).*
+*Figure 13: RELION-5 Neon `v5.0.7` gains over prior Neon releases and Stock RELION 5.1.1 across all 5 workstations: Cryo-ET / STA pipeline speedups on EMPIAR-10164 (Panel A), SPA multi-workstation gains covering 100% GPU `1083^3` Z-slab backprojection on `11-16 GiB` cards, 4-workstation Multi-Body M-step pipelining, and shared GPU utilities (Panel B), 3-tier runtime **AVX-512 / AVX2+FMA** CPU-only 3D classification `--skip_align` across SPA and STA Mode A/B including graceful execution on an AVX2-only CPU (`min voxel CC = 1.000000000000` across all 5 workloads, 80S `360^3` E-step `2.7x` faster, Panel C), and untouched Stock RELION 5.1.1 `relion_postprocess` resolution parity + sanitizer audit (`0 / 105,247` subset swaps, `0 / 180` Half-2 canary diffs, Beta-Gal `CtfRefine 0.000000 A` & `Refine3D 3.06215 A`, `36/36` Catch2 across 4 GPU archs + AVX2, `0` Neon ASan/UBSan & `compute-sanitizer` errors, live PCIe ACS P2P probe verified, Panel D).*
 
 ### `v5.0.7` Multi-Workstation SPA Matrix (`1083^3` Z-Slab, Multi-Body, CtfRefine, Polish, VDAM)
 
@@ -215,11 +215,11 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ---
 
-## 2A. RELION-5 Neon `v5.0.5` Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks
+## 2.4 RELION-5 Neon `v5.0.5` Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks
 
 ![v5.0.5 Full Cryo-ET STA Pipeline Speedups](benchmarks/fig11_v505_sta_pipeline.png)
 
-*Figure 11: End-to-end Cryo-ET / STA pipeline speedups on public **EMPIAR-10164** in workflow order on Workstation A (`2x RTX 4090`, with `MotionCorr` super-res `TS_03` on Workstation E `2x Blackwell`, Panel A), 5-workstation / 4-generation 2-GPU MPI STA scaling across all 5 workstations (Panel B), STA `relion_refine_mpi` comparison of Stock 5.1.1 vs `v5.0.4` vs `v5.0.5` across Mode A and Mode B workloads (Panel C), and asymmetric `C1` generalization on **EMPIAR-10045** yeast 80S ribosomes (`7` tilt-series, `3,120` particles, Panel D).*
+*Figure 11: End-to-end Cryo-ET / STA pipeline speedups on public **EMPIAR-10164** in workflow order on Workstation A (`2x RTX 4090`, with `MotionCorr` super-res `TS_03` on Workstation E `2x Blackwell`, Panel A), 5-workstation / 4-generation 2-GPU MPI STA scaling across all 5 workstations (Panel B; on Workstation D Quadro RTX 5000 + RTX 2080 Ti, `Align` 2-GPU completes in `546.7 s`, while the 4C Stock CPU baseline `> 10 h` is omitted), STA `relion_refine_mpi` comparison of Stock 5.1.1 vs `v5.0.4` vs `v5.0.5` across Mode A and Mode B workloads (Panel C), and asymmetric `C1` generalization on **EMPIAR-10045** yeast 80S ribosomes (`7` tilt-series, `3,120` `C1` particles, catching and fixing the odd-`xdim` `w1=833 -> 832` GPU 3D Wiener deconvolution bug to restore exact `CC = 1.0000000` on `TS_05`, Panel D).*
 
 ### 5-Workstation Cryo-ET / STA Matrix (Public **EMPIAR-10164**, Stock 5.1.1 vs Neon `v5.0.5` 2-GPU MPI)
 
@@ -233,7 +233,7 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ![v5.0.5 Wave 6B, PR #2 Host RAM, Issue #3 BP_COMPACT & Gold-Standard Parity](benchmarks/fig12_v505_memory_and_parity.png)
 
-*Figure 12: Wave 6B `O(b^2*N)` analytical plane-slab FP64 `reconstruct_particle` scaling across all 5 workstations down to 11 GiB VRAM with exact `3.98769 A` and `CC = 1.0000000` (Panel A), PR #2 `RELION_MULTIBODY_HOST_MEM=1` host RAM reduction (`-97.5%` mask RAM, `-39.0%` / `-10.53 GiB` total 3-rank HWM, Panel B), Issue #3 `RELION_BP_COMPACT=1` peak GPU VRAM reduction (`-2.01 / -2.10 GiB/GPU` on 3-body `360^3 --pad 2`, crossing below the `20 GiB` boundary) and wall-time/CC parity across all 4 NVIDIA architectures (Panel C), and untouched Stock 5.1.1 `relion_postprocess` Gold-Standard resolution parity across EMPIAR-10164 STA stages and converged EMPIAR-10028 80S SPA (Panel D).*
+*Figure 12: Wave 6B `O(b^2*N)` analytical plane-slab FP64 `reconstruct_particle` scaling across all 5 workstations down to 11 GiB VRAM (`0` OOMs, exact Stock PP `3.98769 A`, Half-1 `CC = 1.0000000`, `max < 1e-6`; final `job078` `3.32308 A`: `433 -> 55.2 s` [`7.86x`], Panel A), PR #2 `RELION_MULTIBODY_HOST_MEM=1` host RAM reduction (`-97.5%` mask RAM, `-39.0%` / `-10.53 GiB` total 3-rank HWM, 7/7 subtests PASS, half-map `CC = 0.999991-0.9999998`, Panel B), Issue #3 `RELION_BP_COMPACT=1` peak GPU VRAM reduction (`-2.01 / -2.10 GiB/GPU` on 3-body `360^3 --pad 2`, crossing below the `20 GiB` boundary; `0` register spills, `=2` PASS across `sm_75`/`86`/`89`/`120`, wall-time/CC parity `1.000000` across `512^3` `19.6->19.4 s`, `Class3D K=4` `13.3->12.9 s`, `Class3D K=8` `36.0->36.3 s`, `STA 192px` `40.8->41.1 s`, and `80S 360^3` `10.3->10.2 s`, Panel C), and untouched Stock 5.1.1 `relion_postprocess` Gold-Standard resolution parity + Half-2 corruption canary (`half1_max_diff = 2.33e-10` vs corrupted Half-2 delta `2.58`) across EMPIAR-10164 STA stages and converged EMPIAR-10028 80S SPA (Panel D).*
 
 ### `v5.0.5` Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks
 
@@ -248,11 +248,11 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ---
 
-## 2B. RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
+## 2.5 RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
 
 ![v5.0.4 Release Gains Over v5.0.3](benchmarks/fig10_v504_release_gains.png)
 
-*Figure 10: Default-ON `v5.0.4` gains over `v5.0.3` across all 5 workstations and 4 NVIDIA generations: 2-GPU `Class2D VDAM` surpassing 1-GPU on every 2-GPU workstation including PCIe ACS and heterogeneous `3080 Ti + 2080 Ti` (Panel A), zero-copy `Multi-Body` GPU acceleration (`1.42x-2.04x` faster across all 5 workstations, 0 OOMs down to 11 GiB, Panel B), double-buffered 2-stream `1083^3` `--pad 3` slab streaming on `11-16 GiB` GPUs + small-L2 `diff2_fine` swizzling on `4 MiB` L2 Quadro RTX 5000 (Panel C), and real-NFS Group A acceleration (`Async 3D Checkpoints`, `MotionCorr Prefetch`, `Subtract Stage-Out`, and persistent `RELION_LOCAL_CACHE` surviving a 50% `Select` subset with `60/60` warm hits and `0` NFS reads, Panel D).*
+*Figure 10: Default-ON `v5.0.4` gains over `v5.0.3` across all 5 workstations and 4 NVIDIA generations: 2-GPU `Class2D VDAM` surpassing 1-GPU on every 2-GPU workstation including PCIe ACS and heterogeneous `3080 Ti + 2080 Ti` (Panel A), zero-copy `Multi-Body` GPU acceleration (`1.42x-2.04x` faster across all 5 workstations, `0` OOMs down to 11 GiB, `0/980` Half-2 canary diffs, `32/32` `=2` checks PASS, Panel B), double-buffered 2-stream `1083^3` `--pad 3` slab streaming on `11-16 GiB` GPUs + small-L2 `diff2_fine` swizzling on `4 MiB` L2 Quadro RTX 5000 while keeping `24 GiB` GPUs 100% resident (Panel C; opt-in `RELION_BLUSH_PRECISION=auto` startup microbenchmark picks `bf16` on Blackwell `6.17 -> 4.86 ms` [`1.27x`] and stays on `fp32` on Ada/Ampere/Turing), and real-NFS Group A acceleration (`Async 3D Checkpoints`, `MotionCorr Prefetch`, `Subtract Stage-Out`, and persistent `RELION_LOCAL_CACHE` surviving a 50% `Select` subset with `60/60` warm hits, `0` NFS reads, and `=2` byte-exact across `4,499` chunks / `3,104 MiB`, Panel D).*
 
 ### `v5.0.4` Real-NFS & Persistent NVMe Cache Verification Summary
 
@@ -266,11 +266,11 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ---
 
-## 2C. RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
+## 2.6 RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
 
 ![v5.0.3 Release Gains Over v5.0.0 and v5.0.2](benchmarks/fig9_v503_release_gains.png)
 
-*Figure 9: Default-ON `v5.0.3` speedups over `v5.0.0`/`v5.0.2` across all 5 workstations and 4 NVIDIA generations: FP64 `1083^3` (`360^3 --pad 3`) slab/pencil GPU M-step (Panel A), `Refine3D` high-`--j` thread-scaling fix (Panel B), GPU-accelerated regularized `CtfRefine --reg_defocus_sigma 300` (Panel C), and 1-GPU `Class2D VDAM` host-pipeline speedup plus warm-cache NFS & GPU Polishing highlights (Panel D).*
+*Figure 9: Default-ON `v5.0.3` speedups over `v5.0.0`/`v5.0.2` across all 5 workstations and 4 NVIDIA generations: FP64 `1083^3` (`360^3 --pad 3`) slab/pencil GPU M-step (`r = 1.000000000000`, `rms_rel = 1.61e-13`, `0` OOMs down to `11 GiB`, Panel A), `Refine3D` high-`--j` thread-scaling fix (Panel B), GPU-accelerated regularized `CtfRefine --reg_defocus_sigma 300` (Panel C), and 1-GPU `Class2D VDAM` host-pipeline speedup (Panel D; `v5.0.3` also cut warm-cache NFS reads across `1,082` `.mrcs` stacks `300.6 -> 102.3 ms` [`2.94x`] first-pass and `16.1 -> 6.6 ms/it` [`2.46x`] steady-state, and sped up 2-GPU MPI FP64 Polishing by `1.24x-1.87x`).*
 
 ---
 
@@ -284,11 +284,11 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 | GPU Tier (Arch, VRAM, L2) | `80S it021` 1-GPU Neon (s) | `Class2D VDAM` 1-GPU Stock -> Neon | `InitialModel K=3` 1-GPU Stock -> Neon | `Class3D 360^3 Skip K=8 Blush` Speedup | `CtfRefine Full Aberr` GPU Speedup |
 |---|---:|---:|---:|---:|---:|
-| **RTX 4090** (`sm_89`, `24G`, `72M` L2) | **`51.8 s`** | `1,703 -> 128 s` (**`13.34x`**) | `3,561 -> 369 s` (**`9.65x`**\*) | **`12.77x`** | **`6.29x`** |
-| **RTX PRO 4000 Blackwell** (`sm_120`, `24G`, `48M` L2) | **`69.3 s`** | `1,685 -> 136 s` (**`12.36x`**) | `3,790 -> 382 s` (**`9.93x`**\*) | **`7.47x`** | **`6.34x`** |
-| **RTX 4000 Ada** (`sm_89`, `20G`, `48M` L2) | **`90.8 s`** | `1,362 -> 165 s` (**`8.23x`**) | `3,669 -> 445 s` (**`8.25x`**) | **`5.31x`** | **`5.96x`** |
-| **RTX 3080 Ti** (`sm_86`, `12G`, `6M` L2) | **`99.0 s`** | `2,185 -> 195 s` (**`11.20x`**) | `5,328 -> 885 s` (**`6.02x`**) | **`13.79x`** | **`6.72x`** |
-| **RTX 2080 Ti** (`sm_75`, `11G`, `5.5M` L2) | **`178.3 s`** | `2,176 -> 223 s` (**`9.75x`**) | `5,400 -> 1,001 s` (**`5.40x`**) | **`7.63x`** | **`7.04x`** |
+| **RTX 4090** (`sm_89`, `24G`, `72M` L2) | **`51.8 s`** | `1,703 -> 119 s` (**`14.28x`**) | `3,561 -> 369 s` (**`9.65x`**\*) | **`12.77x`** | **`6.29x`** |
+| **RTX PRO 4000 Blackwell** (`sm_120`, `24G`, `48M` L2) | **`69.3 s`** | `1,685 -> 131 s` (**`12.85x`**) | `3,790 -> 382 s` (**`9.93x`**\*) | **`7.47x`** | **`6.34x`** |
+| **RTX 4000 Ada** (`sm_89`, `20G`, `48M` L2) | **`90.8 s`** | `1,362 -> 146 s` (**`9.33x`**) | `3,669 -> 445 s` (**`8.25x`**) | **`5.31x`** | **`5.96x`** |
+| **RTX 3080 Ti** (`sm_86`, `12G`, `6M` L2) | **`97.8 s`** | `2,185 -> 184 s` (**`11.88x`**) | `5,328 -> 885 s` (**`6.02x`**) | **`13.79x`** | **`6.72x`** |
+| **RTX 2080 Ti** (`sm_75`, `11G`, `5.5M` L2) | **`173.8 s`** | `2,176 -> 223 s` (**`9.75x`**) | `5,400 -> 1,001 s` (**`5.40x`**) | **`7.63x`** | **`7.04x`** |
 | **Quadro RTX 5000** (`sm_75`, `16G`, `4M` L2, 4C/62G) | **`257.1 s`** | `2,307 -> 566 s` (**`4.07x`**) | `3,913 -> 1,162 s` (**`3.37x`**\*) | **`5.34x`** | **`5.19x`** |
 
 > **\*Note on `80S InitialModel K=3` VDAM stochastic bifurcation**: Under identical CLI parameters (`--denovo_3dref --grad --K 3 --healpix_order 1 --random_seed 1`), 3D VDAM on this homogeneous 80S stack exhibits an inherent bimodal bifurcation after iteration ~85 in **both** Stock 5.1.1 and Neon: either all 3 classes stay cleanly low-pass filtered around `~17.9 A`, or a low-occupancy class triggers `updateCurrentResolution()` runaway to `~4.2 A` (filling `class002`/`class003` with high-frequency noise while `class001` retains the 80S structure; Stock vs Neon `class001` raw CC = `0.9691`, 20 A low-pass CC = `0.9850`). On 1-GPU RTX 4090 and Blackwell, Stock took the heavier `4.23 A` branch while Neon stayed on `17.87 A` (inflating raw wall-time ratio); on Quadro RTX 5000 the exact opposite occurred (Stock `17.87 A` vs Neon `4.39 A`, still `3.37x` faster). On strictly branch-matched 80S runs (`4.2-4.6 A` for both), Neon achieved **`8.25x`** (4000 Ada 1-GPU), **`7.58x`** (2x Ada), **`6.02x`** (3080 Ti), and **`5.40x`** (2080 Ti). On Beta-Gal `InitialModel K=3` (where both Stock and Neon converged cleanly to `18.74 A` on every workstation), Neon achieved **`16.3x`** (Blackwell), **`13.8x`** (4000 Ada), and **`9.1x`** (Quadro RTX 5000).
@@ -328,7 +328,7 @@ Two system-level findings stand out across our controlled workstation comparison
 
 ![Large-Box 3D Scaling on Public EMPIAR-10028](benchmarks/fig4_large_box_scaling.png)
 
-*Figure 4: 100% public large-box scaling using `30,000` EMPIAR-10028 80S particles upsampled to `448^3` and `512^3` (`--pad 2`, 3 iterations) across `2x RTX 4090 (24 GiB)`, `2x RTX PRO 4000 Blackwell (24 GiB)`, and `2x RTX 4000 Ada (20 GiB)` with zero manual `--free_gpu_memory` flags and zero OOMs.*
+*Figure 4: 100% public large-box scaling using `30,000` EMPIAR-10028 80S particles upsampled to `448^3` and `512^3` (`--pad 2`, 3 iterations) across `2x RTX 4090 (24 GiB)`, `2x RTX PRO 4000 Blackwell (24 GiB)`, and `2x RTX 4000 Ada (20 GiB)` with zero manual `--free_gpu_memory` flags and zero OOMs (`512^3 + Blush` host RAM on `2x Blackwell` drops from `152.6 GiB` in Stock to `54.4 GiB` in Neon, `-64%`).*
 
 | Box Size & Mode (`30k` Public 80S, `--pad 2`, 3 it) | Hardware | Stock 5.1.1 | Neon `v5.0.4` | Speedup | Neon Peak VRAM | Notes |
 |---|---|---:|---:|---:|---:|---|
@@ -357,7 +357,7 @@ Two system-level findings stand out across our controlled workstation comparison
 
 ![Thread Tuning and Gold-Standard Verification](benchmarks/fig6_tuning_and_gold_standard.png)
 
-*Figure 6: `-np / --j / --pool` scaling sweep across all three 2-GPU workstations (`4090`, `Blackwell`, `4000 Ada`) showing that `v5.0.3`'s adaptive GPU scorer cap eliminates the `--j 12..24` slowdown while preserving `-np 3 --j 8 --pool 64..128` as the peak sweet spot (Panel A), and Gold-Standard integrity & parity verification including `> 6.0 A` phase-randomized null controls indicating no overfitting in this test (Panel B).*
+*Figure 6: `-np / --j / --pool` scaling sweep across all three 2-GPU workstations (`4090`, `Blackwell`, `4000 Ada`) showing that `v5.0.3+`'s adaptive GPU scorer cap eliminates the `--j 12..24` slowdown (`4090`: `32.3 s` at `-j 8` vs `33.6 s` at `-j 12` vs `33.7 s` at `-j 24`; `1 -> 2 GPU`: `1.60x-1.79x`) while preserving `-np 3 --j 8 --pool 64..128` as the peak sweet spot (Panel A), and Gold-Standard integrity & parity verification (`0 / 105,247` `_rlnRandomSubset` mismatches, `0.0000` Half-2 corruption canary, `> 6.0 A` null controls Stock `6.03 A` / PPS `6.03 A` / DynMask `6.03 A`, `42/42` Stock 5.1.1 default `job.star` zero-warning compat, Panel B).*
 
 ### Gold-Standard Isolation & Parity Checklist
 
@@ -374,7 +374,7 @@ Two system-level findings stand out across our controlled workstation comparison
 | **`1083^3` `--pad 3` FP64 Slab/Pencil M-Step** | EMPIAR-10028 (`360^3 --pad 3`) | **`r = 1.000000000000`**, `rms_rel = 1.61e-13`, `max_rel = 8.28e-11` | Exact IEEE-754 FP64 parity (`16.05x` faster) |
 | **80S Class2D EM Stack CC** | EMPIAR-10028 (`K=100`, `105k`) | Stack CC = **`0.999999`** vs Stock | Visually and numerically nearly identical in this tested case |
 | **Polishing Apply Mean Stack CC** | EMPIAR-10204 (`24` `.mrcs`) | Mean CC = **`0.999994`** vs Stock | Exact frame-trajectory parity |
-| **Multi-Body 2-Body Parity & Half-2 Canary (`v5.0.4`)** | EMPIAR-10028 (`105k`, `360^3`) | Stock PP **`3.6000 A`** (body 1) & **`3.8592 A`** (body 2) matching Stock (`r = 0.99993-0.999996`); Half-2 canary **`0 / 980`** Half-1 diffs | Matching resolution & zero cross-half leakage |
+| **Multi-Body 2-Body Parity & Half-2 Canary (`v5.0.4`/`v5.0.7`)** | EMPIAR-10028 (`105k`, `360^3`) | Stock PP exact match to paired Stock baseline: `3.6000 A` (`v5.0.4`) / `3.62707 A` (`v5.0.7` body 1, `CC = 0.99724`) & `3.8592 A` (body 2, `CC = 0.99503`); Half-2 canary **`0 / 980`** Half-1 diffs | Matching resolution & zero cross-half leakage |
 | **Helical TMV Seeded Dual-Stock Parity (`v5.0.9`)** | EMPIAR-10020 (`260^3`, `3,177` segs) | Stock PP **`4.647 A`** (Stock) vs **`4.647 A`** (`COMPAT=1`, `CC=0.999583`) & **`4.574 A`** (`COMPAT=0`, `CC=0.999530`) | Exact `COMPAT=1` match; `6.37x-6.43x` speedup |
 | **Stock RELION 5.1.1 `job.star` Interop** | All 42 default GUI job types (`22` SPA + `20` Tomo-mode) | **`42 / 42` PASS**, `0` stderr bytes | Bidirectional SPA + Tomo project compatibility (GPU & CPU) |
 | **Cross-Workstation Edge-Case & `=2` Matrix (`v5.0.3`-`v5.0.9`)** | All 8 public EMPIAR datasets | **`100 / 100` SPA** + **`54 / 54` `v5.0.9` adversarial** + **`16 / 16` Wave 1-5 `=2` self-checks** PASS | `0` OOMs, `0` locale/self-check failures, `0 SIGILL` |

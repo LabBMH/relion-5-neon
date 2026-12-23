@@ -9,7 +9,7 @@ labels: bug
 A clear and concise description of the issue (crash, OOM, numerical parity mismatch, or unexpected behavior).
 
 ## Environment
-- **RELION-5 Neon commit / tag**: (e.g. `v5.0.0`)
+- **RELION-5 Neon commit / tag**: (e.g. `v5.0.9`)
 - **GPU model(s) & VRAM**: (e.g. RTX 4090 24 GiB `sm_89`, RTX 3080 Ti 12 GiB `sm_86`)
 - **CUDA & NVIDIA Driver version**: (output of `nvidia-smi` and `nvcc --version`)
 - **CPU, RAM, OS, GCC, MPI**:

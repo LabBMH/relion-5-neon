@@ -4,8 +4,8 @@
 
 This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.9`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), across-the-board CPU-only STA acceleration (`-DCUDA=OFF` or omitting `--gpu`), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
 
-> **Maturity & Recommended Caution (`v5.0.5`)**:
-> Cryo-ET / STA acceleration and bug fixes are **new in `v5.0.5`** and have been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
+> **Maturity & Recommended Caution (`v5.0.5-v5.0.9`)**:
+> Cryo-ET / STA GPU and CPU acceleration (introduced in `v5.0.5` and extended in `v5.0.7` and `v5.0.9`) has been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`, plus CPU-only `-DCUDA=OFF` across 4 x86-64 CPU generations) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
 > - GPU acceleration on the **5 Jaz STA binaries** (`reconstruct_tomogram`, `subtomo`, `reconstruct_particle`, `refine_ctf`, `align`) is **explicitly opt-in via `--gpu`**. Omitting `--gpu` runs on CPU.
 > - Every STA GPU and CPU engine exposes a **`RELION_TOMO_*=0|1|2`** runtime toggle (`0` = off, `1` = on, `2` = live GPU-vs-CPU / Neon-vs-Stock self-check). On a new dataset, validate a small subset or first tomogram with `=2` before launching a large production run.
 
@@ -80,7 +80,7 @@ Without `--bind-to none`, OpenMPI's default `--bind-to core` pins all `--j` Open
 ### Step 2: Tomo Motion Correction (`relion_run_motioncorr[_mpi]`)
 
 **What changed for you vs Stock 5.1.1:**
-- **Opt-in GPU acceleration for RELION's own motion correction (`--use_own --gpu`)**: Accelerates patch alignment, dose weighting, and frame summing on NVIDIA GPUs (`8.44x` measured on 41 super-resolution `7420x7676x8` K2 tilt movies from EMPIAR-10164 `TS_03`, `CC = 0.9996` vs CPU).
+- **Opt-in GPU acceleration for RELION's own motion correction (`--use_own --gpu`)**: Accelerates patch alignment, dose weighting, and frame summing on NVIDIA GPUs (`14.25x` measured in `v5.0.7` on 41 super-resolution `7420x7676x8` K2 tilt movies from EMPIAR-10164 `TS_03` via the dual-stream pinned pipeline, `CC = 0.9996` vs CPU).
 - **`--even_odd_split` hardening (for CryoCARE denoising)**:
   - Works on both CPU and Neon GPU `--use_own` (including with `--float16` and `--grouping_for_ps`).
   - Fixed `--only_do_unfinished` completion tracking for `_EVN.mrc` / `_ODD.mrc` and prevented dangling STAR references.
@@ -152,7 +152,7 @@ mpirun --bind-to none -np 2 relion_align_tiltseries_mpi \
 
 **What changed for you vs Stock 5.1.1:**
 - **Opt-in CUDA acceleration (`--gpu`) for BOTH reconstruction algorithms**:
-  - **Real-space Weighted Backprojection (WBP, default when `--fourier` is omitted)**: GPU-accelerates 2D CTF/PSF prep, real-space backprojection, PSF backprojection, 3D Wiener deconvolution, and **`--generate_split_tomograms`** (odd/even half-tomograms for CryoCARE). Measured **`3.32x-4.17x`** faster across 5 workstations with `CC = 1.0000000`.
+  - **Real-space Weighted Backprojection (WBP, default when `--fourier` is omitted)**: GPU-accelerates 2D CTF/PSF prep, GPU 2D tilt resampling, real-space backprojection, PSF backprojection, 3D Wiener deconvolution, and **`--generate_split_tomograms`** (odd/even half-tomograms for CryoCARE) with overlapped tomogram disk I/O. Measured **`20.39x`** faster on 2x RTX 4090 in `v5.0.7` (`3.32x-4.17x` in `v5.0.5` across 5 workstations) with `CC = 1.0000000`.
   - **Fourier inversion (`--fourier`, GUI default)**: GPU-accelerates 3D `BackProjector::reconstruct()` in double precision (FP64) via cuFFT.
 - **Odd-width (`xdim`) 3D Wiener deconvolution fix**: When binned tomogram width `nx` is odd (e.g., `833` on EMPIAR-10045 `TS_05`), Neon's GPU C2R inverse FFT matches CPU `FFT::resizeRealToMatch` (`nx_out = 2*(wh-1)` and `1/sqrt(N_out)` scaling, restoring `CC = 1.0000000000`).
 - **Note**: `--generate_split_tomograms` and `--fourier` are mutually exclusive.
@@ -234,7 +234,7 @@ mpirun --bind-to none -np 2 relion_tomo_subtomo_mpi \
 
 **What changed for you vs Stock 5.1.1:**
 - **Opt-in double-precision (FP64) GPU backprojection (`--gpu`)**:
-  - Uses an `O(b^2 * N)` analytical dominant-axis plane-slab FP64 kernel (`backprojectExactPlaneFP64Kernel`, active automatically for `box >= 128`) plus FP64 3D cuFFT (`6.6x-14.7x` 2-GPU MPI across 5 workstations; matching Stock `relion_postprocess` resolution: `3.98769 A` at `job025`, `3.32308 A` at `job078`, `CC = 1.0000000`).
+  - Uses an `O(b^2 * N)` analytical dominant-axis plane-slab FP64 kernel (`backprojectExactPlaneFP64Kernel`, active automatically for `box >= 128`) plus coalesced 2D-LUT extraction, persistent Rank-0 FP64 3D cuFFT, async backup, and LPT+SHM MPI balancing (`11.3x` on 2x RTX 4090 in `v5.0.7`; `6.6x-14.7x` 2-GPU MPI across 5 workstations in `v5.0.5`; matching Stock `relion_postprocess` resolution: `3.98769 A` at `job025`, `3.32308 A` at `job078`, `CC = 1.0000000`).
   - **Gold-Standard half-set isolation**: Maintains completely separate `half1` and `half2` FP64 accumulators (verified via Half-2 corruption canary `half1_max_diff = 2.33e-10`).
   - **Automatic tight-VRAM Z-slabbing**: On `11-12 GiB` GPUs with large boxes (`b = 512`), automatically partitions the FP64 accumulator along Z (`0.60 * free_vram`) so jobs complete with `0` OOMs.
 - **Runtime toggles**:
@@ -292,7 +292,7 @@ mpirun --bind-to none -np 3 relion_refine_mpi \
 ### Step 12: Tomo CTF Refinement (`relion_tomo_refine_ctf[_mpi]`)
 
 **What changed for you vs Stock 5.1.1:**
-- **Opt-in double-precision (FP64) GPU engine (`--gpu`)**: Runs `Prediction::OwnHalf`-isolated GPU patch extraction, batched 2D cuFFT, FP64 phase shift, 3D projection, and FP64 defocus / scale / even & odd aberration accumulation (`5.98x-15.11x` 2-GPU MPI across 5 workstations; matching `3.86866 A` downstream Stock `relion_postprocess` resolution on EMPIAR-10164).
+- **Opt-in double-precision (FP64) GPU engine (`--gpu`)**: Runs `Prediction::OwnHalf`-isolated GPU patch extraction, per-tomogram VRAM Fourier slice caching (`RELION_TOMO_CTF_CACHE=1`), batched 2D cuFFT, FP64 phase shift, 3D projection, and FP64 defocus / scale / even & odd aberration accumulation (`25.35x` on 2x RTX 4090 in `v5.0.7`; `5.98x-15.11x` 2-GPU MPI across 5 workstations in `v5.0.5`; matching `3.86866 A` downstream Stock `relion_postprocess` resolution on EMPIAR-10164).
 - **Upstream bug fixes (ON by default)**: Fixes Stock's swapped `x`/`y` loop bounds in `--do_scale` (`updateScale`) and `MultiLambertFit` ice-thickness gradient errors (Section 5).
 - **CLI flag note**: Use `--per_tomogram_scale` on the CLI if refining one scale factor per tomogram (with `--do_scale`; omit both `--per_frame_scale` and `--per_tomogram_scale` for the default global Lambert ice-thickness fit). The Tomo GUI emits `--per_tomogram_scale`, and `relion_tomo_refine_ctf` also accepts `--per_tomo_scale` as a compatibility alias for legacy command strings.
 
@@ -416,5 +416,6 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 | `RELION_TOMO_ASYNC_IO` | `1` | Overlapped asynchronous tomogram disk I/O in `reconstruct_tomogram` & `subtomo` (`0`/`1` boolean toggle). |
 | `RELION_TOMO_SUBTOMO_OPT` | `1` | Persistent MPI GPU runner/writer, separable 1D LUTs & dynamic CPU extraction in `subtomo` (`2` = live self-check). |
 | `RELION_CPU_SKIP_ALIGN_FUSED` / `_BP` / `_PREP` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only `--skip_align` for Mode A & Mode B (`RELION_CPU_SIMD=auto\|avx512\|avx2\|scalar`). |
+| `RELION_CPU_ALIGN_DIFF2` / `_HYBRID_BP` / `_WEIGHT_OPT` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only aligned STA `relion_refine` kernels (`2` = live self-check; plus boolean `RELION_CPU_ALIGN_WSUM=0\|1`, `RELION_CPU_MSTEP_OPT=0\|1`). |
 | `RELION_TOMO_STOCK_BUG_COMPAT` | `0` | `0` = 6 upstream Stock 5.1.1 cryo-ET bug fixes ON; `1` = reproduce Stock bugs (forces CPU in `refine_ctf`/`align`). |
 | `RELION_LOCAL_CACHE_FSYNC` | `0` (with `TOMO_IO_OPT=1`) | Set `1` to force per-file `fdatasync` and persist cached blobs across reboots (when `0`, `boot_id` invalidation automatically discards un-fsynced entries after reboot). |

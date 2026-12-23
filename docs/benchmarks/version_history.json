@@ -35,7 +35,7 @@
     {
       "version": "v5.0.5",
       "date": "2026-12-21",
-      "git_ref": "branch feat/v5.0.5-dev (Full STA/Cryo-ET pipeline + Wave 6B + PR #2 + Issue #3)"
+      "git_ref": "tag v5.0.5 (Full STA/Cryo-ET pipeline + Wave 6B + PR #2 + Issue #3)"
     },
     {
       "version": "v5.0.6",
@@ -45,7 +45,7 @@
     {
       "version": "v5.0.7",
       "date": "2026-12-22",
-      "git_ref": "branch feat/v5.0.7-perf (5-wave SPA+STA perf, 11-16 GiB Z-slab Reconstruct, CPU-only AVX-512/AVX2 --skip_align)"
+      "git_ref": "tag v5.0.7 (5-wave SPA+STA perf, 11-16 GiB Z-slab Reconstruct, CPU-only AVX-512/AVX2 --skip_align)"
     },
     {
       "version": "v5.0.8",
@@ -55,7 +55,7 @@
     {
       "version": "v5.0.9",
       "date": "2026-12-23",
-      "git_ref": "branch feat/v5.0.9-helical-cpu-complete (Helical GPU+CPU, Across-the-board CPU-only SIMD, Wave 5 GPU gaps, GitHub #4)"
+      "git_ref": "tag v5.0.9 (Helical GPU+CPU, Across-the-board CPU-only SIMD, Wave 5 GPU gaps, GitHub #4)"
     }
   ],
   "canaries": [

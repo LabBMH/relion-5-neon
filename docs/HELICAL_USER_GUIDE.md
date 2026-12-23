@@ -39,13 +39,13 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 | Stage | Binary | GPU Flag | CPU Threading / SIMD | Key Speedup vs Stock 5.1.1 (Public Helical Datasets) | Self-Check Env |
 |---|---|---|---|---|---|
 | **AutoPick (LoG / Helical Template)** | `relion_autopick[_mpi]` | **New opt-in `--LoG --gpu`**, template `--helix --gpu` | OpenMP `--j` + fused FOM | **`13.05x`** 1-GPU / **`24.16x`** 2-GPU MPI (`60` Tau AD mics, LoG GPU; matching coords, `59/60` byte-exact STARs); **`10.98x`** VipA/VipB | `RELION_AUTOPICK_LOG_GPU=0\|1\|2`, `RELION_AUTOPICK_CPU_OPT=0\|1\|2` |
-| **Helical Segment Extract** | `relion_preprocess[_mpi] --helix` | **New opt-in `--gpu`** (FP64 rotated strip ramp/norm/dust) | OpenMP `--j` + fast MRCS I/O | TMV 14 mics: **`8.03x`** CPU / **`10.17x`** GPU; Tau AD 60 mics: **`4.66x`** CPU / **`13.12x`** GPU | `RELION_HELIX_GPU_OPT=0\|1\|2`, `RELION_PREPROCESS_OPT=0\|1\|2` |
-| **Helical `Class2D` (EM & VDAM)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (`0` or `0:1` / `0,1`) | 3-tier AVX-512 / AVX2 / scalar CPU | Tau AD `K=25`: **`4.45x`** EM (`18.5x` less VRAM), **`5.19x`** VDAM (`18.2x` less VRAM); TMV: **`6.26x-6.72x`** 2-GPU | `RELION_HELIX_OPT=0\|1\|2`, `RELION_HELIX_CPU_OPT=0\|1\|2` |
+| **Helical Segment Extract** | `relion_preprocess[_mpi] --helix` | **New opt-in `--gpu`** (FP64 rotated strip ramp/norm/dust) | OpenMP `--j` + fast MRCS I/O | TMV 14 mics: **`8.02x`** CPU / **`10.18x`** GPU; Tau AD 60 mics: **`4.66x`** CPU / **`13.12x`** GPU | `RELION_HELIX_GPU_OPT=0\|1\|2`, `RELION_PREPROCESS_OPT=0\|1\|2` |
+| **Helical `Class2D` (EM & VDAM)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (`0` or `0:1` / `0,1`) | 3-tier AVX-512 / AVX2 / scalar CPU | Tau AD `K=25`: **`4.45x`** EM (`18.5x` less VRAM), **`5.19x`** VDAM (`18.2x` less VRAM); TMV: **`6.26x-6.71x`** 2-GPU | `RELION_HELIX_OPT=0\|1\|2`, `RELION_HELIX_CPU_OPT=0\|1\|2` |
 | **2D Helical Initial Model** | `relion_helix_inimodel2d` | CPU (lock-free OpenMP) | `--j` pre-padded FFTW + lock-free alignment | Tau AD `K=25` class averages: **`3.00x`** (`0.75 -> 0.25 s`) | `RELION_HELIX_CPU_OPT=0\|1\|2` |
 | **Helical `Class3D` (Align & `--skip_align`)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (full-GPU `--skip_align` unlocked) | 3-tier AVX-512 / AVX2 / scalar CPU | Unlocks `E1`/`E2` prior bucketing, `H7-S10`, GPU `--skip_align`, MPI Blush, and GPU helical symmetrization | `RELION_HELIX_OPT`, `RELION_HELIX_SYM_GPU`, `RELION_SKIP_ALIGN_EXT` |
 | **Helical `Refine3D` (`--helical_symmetry_search`)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (`0:1` MPI) | 3-tier AVX-512 / AVX2 / scalar + OpenMP sym | Converged TMV 2-GPU MPI: **`8.57x`** on 2x RTX 4090 (`5.2x` less VRAM), **`6.37x-6.43x`** seeded on 2x Blackwell (`4.57-4.65 A`, `CC=0.99958`), **`7.02x`** on 2x Ada 4000 | `RELION_HELIX_OPT`, `RELION_HELIX_GPU_OPT`, `RELION_HELIX_SYM_GPU` |
 | **Helical Toolbox (`--impose`, `--search`)** | `relion_helix_toolbox` | **New opt-in `--gpu`** (FP64 CUDA) | **New `--j`** OpenMP real-space & CC search | `260^3` real TMV volume: `--impose` **`11.9x`** CPU / **`7.3x`** GPU; `--search` **`17.2x`** CPU / **`4.0x`** GPU (`CC = 1.0000000`) | `RELION_HELIX_CPU_OPT=0\|1\|2`, `RELION_HELIX_GPU_OPT=0\|1\|2` |
-| **Helical Mask / PostProcess / Reconstruct** | `relion_mask_create`, `relion_postprocess`, `relion_reconstruct` | Opt-in `--gpu` (FP64) | OpenMP `--j` + fused `applyHelicalSymmetry` | Full FP64 GPU utilities + helical Z-windowed `PostProcess` + fused helical backprojection | `RELION_RECON_CPU_OPT`, `RELION_CPU_UTIL_OPT` |
+| **Helical Mask / PostProcess / Reconstruct** | `relion_mask_create`, `relion_postprocess`, `relion_reconstruct` | Opt-in `--gpu` (FP64) | OpenMP `--j` + fused `applyHelicalSymmetry` | Full FP64 GPU utilities + helical Z-windowed `PostProcess` + fused helical backprojection | `RELION_RECON_CPU_OPT=0\|1`, `RELION_HELIX_CPU_OPT=0\|1\|2` |
 
 ---
 
@@ -64,8 +64,8 @@ mpirun --bind-to none -np 2 relion_autopick_mpi \
 ```
 
 ### 3.2 Helical Segment Extraction (`relion_preprocess[_mpi] --helix`)
-- **Opt-In FP64 GPU Helical Extraction (`--helix --gpu`)**: Performs helical tube start-to-end segmentation, rotated background-strip plane ramp subtraction (`--bg_diameter` / `--helical_outer_diameter`), per-segment normalization, and dust removal in double precision on GPU (`src/acc/cuda/cuda_preprocess.cu`).
-- **Accelerated CPU Helical Extraction (`--helix --j <N>`)**: Uses Neon's multi-threaded micrograph reader pool, flat-loop border statistics, and buffered MRCS writer (`4.66x-8.03x` faster than Stock CPU without touching any GPU).
+- **Opt-In FP64 GPU Helical Extraction (`--helix --gpu`)**: Performs helical tube start-to-end segmentation, rotated background-strip plane ramp subtraction (`--bg_radius` / `--helical_outer_diameter`), per-segment normalization, and dust removal in double precision on GPU (`src/acc/cuda/cuda_preprocess.cu`).
+- **Accelerated CPU Helical Extraction (`--helix --j <N>`)**: Uses Neon's multi-threaded micrograph reader pool, flat-loop border statistics, and buffered MRCS writer (`4.66x-8.02x` faster than Stock CPU without touching any GPU).
 
 **CLI Example (GPU helical segment extraction from start-end coordinates):**
 ```bash
@@ -79,7 +79,7 @@ relion_preprocess \
 ```
 
 ### 3.3 Helical `Class2D` (EM & VDAM) and `relion_helix_inimodel2d`
-- **Helical `Class2D` EM & VDAM (`--helix --gpu`)**: Unlocks Neon's batched 2D GPU engines (`A2_2D`, `D10_2D`, `E1_2D`, `BP8_2D`) and GPU-resident FP64 VDAM M-step for helical segments (`--psi_step`, `--bimodal_psi`, `--helical_tube_outer_diameter`), cutting Tau AD `K=25` runtime by **`4.45x`** (EM) and **`5.19x`** (VDAM) while reducing peak VRAM from `22.03 GiB` to **`1.19-1.21 GiB`**.
+- **Helical `Class2D` EM & VDAM (`--helix --gpu`)**: Unlocks Neon's batched 2D GPU engines (`A2_2D`, `D10_2D`, `E1_2D`, `BP8_2D`) and GPU-resident FP64 VDAM M-step for helical segments (`--psi_step`, `--bimodal_psi`, `--helical_outer_diameter`), cutting Tau AD `K=25` runtime by **`4.45x`** (EM) and **`5.19x`** (VDAM) while reducing peak VRAM from `22.03 GiB` to **`1.19-1.21 GiB`**.
 - **2D Helical Initial Model (`relion_helix_inimodel2d`)**: Eliminates per-thread FFT allocation and lock contention inside `HelixAligner::expectation`, running **`3.00x`** faster (`0.75 -> 0.25 s` on 25 Tau AD 2D class averages) with bit-exact model output (`RELION_HELIX_CPU_OPT=2` PASS).
 
 ### 3.4 Helical `Class3D` & `Refine3D` (`--helix`, `--helical_symmetry_search`)

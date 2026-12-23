@@ -162,7 +162,7 @@ To verify that opt-in extensions do not hallucinate high-frequency resolution be
 |---|---|---|---|---|
 | **`--per_particle_scale`** (`prior = 4 / 1 / 0`) | `360^3` 3-iter Refine3D (`256^3` in parens) | `24.4 s` (`11.8 s`) | `24.3-24.9 s` (`11.6-11.7 s`) | **`~0%` runtime overhead** |
 | **`--dynamic_automask`** (`tight` / `envelope` vs `default`) | `360^3` 4-iter Refine3D (`256^3` in parens) | `15.5 s` (`8.4 s`) default DynMask | `15.5 s` tight / `17.2 s` env (`8.3-8.4 s`) | **`+0-11%`** for envelope vs default |
-| **`CtfRefine` Reg. Defocus** (`--reg_defocus_sigma 300`, `v5.0.3` GPU) | `256^3` `4.8k` Beta-Gal (`--gpu`) | `18.9-52.3 s` (`v5.0.2`) | **`3.27-7.82 s`** (`v5.0.3` GPU L-BFGS) | **`3.80x-6.68x` faster** across all 5 hosts (`max_rel <= 2.15e-13`) |
+| **`CtfRefine` Reg. Defocus** (`--reg_defocus_sigma 300`, `v5.0.7` GPU) | `256^3` `4.8k` Beta-Gal (`--gpu`) | `18.9-29.5 s` (`v5.0.2`) | **`2.24-3.54 s`** (`v5.0.7` GPU L-BFGS) | **`8.3x-8.96x` vs `v5.0.2`** (`1.45x-2.08x` vs `v5.0.3`, `0.000000 A` exact) |
 | **`CtfRefine` Reg. Defocus** (`plane` / `sigma 300`) | `360^3` `10k` 80S (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`v5.0.0` `sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
 | **`SIDESPLITTER v1.2` GPU** (`default` / `--rotfl`) | `360^3` (`256^3` in parens) half-map pair | `232.8 s` (`136.5 s`) Stock CPU | **`6.08 s`** (`2.23 s`) GPU | **`38.3x` (`61.2x`) faster** (auto-inherits `--gpu` in `v5.0.3`) |
 | **`--auto_scratch`** (opt-in NVMe auto-staging) | `360^3` `20k` NFS 3-iter Refine3D | `91.5 s` NFS stream (`54.4 s` preread) | **`55.2 s`** (`-42%` RAM vs preread) | **`1.66x` faster** than NFS stream, auto-cleanup |

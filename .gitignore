@@ -9,3 +9,9 @@ external
 .project
 Debug
 *.pyc
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.vscode/
+*.swp
+.DS_Store

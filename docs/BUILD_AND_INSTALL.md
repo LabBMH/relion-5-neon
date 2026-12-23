@@ -1,6 +1,6 @@
 # Build, Installation & Validation Guide
 
-> **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
+> **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Helical User Guide](HELICAL_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
 This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.9`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs as well as CPU-only systems (`-DCUDA=OFF` with 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch), optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
 
@@ -42,14 +42,14 @@ module load mpi/openmpi-x86_64
 `scripts/install_relion_neon.sh` auto-detects your GPUs (`nvidia-smi` + `nvcc`), enables full optimization flags (`-O3 -march=native`, `Ninja` when available, all CPU cores), builds the Catch2 test suite, and runs post-build validation automatically.
 
 ### Option 1: Core RELION-5 Neon Only (Without Companion Tools)
-Installs full SPA and Cryo-ET / STA GPU/CPU acceleration plus `relion_neon_diag`:
+Installs full SPA, Helical, and Cryo-ET / STA GPU/CPU acceleration plus `relion_neon_diag`:
 
 ```bash
 git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh
 ```
 
 ### Option 2: Core RELION-5 Neon + All Companion Tools
-Also fetches pinned upstream releases into `./build-tools/` (gitignored, strictly out-of-process) and builds/stages all companion tools (**Blush** `/dev/shm` daemon, **CTFFIND 5.0.2**, **Topaz v0.3.21** daemon, **pyem v0.69**, **SideSplitter v1.2** GPU, **spIsoNet** daemon, and the isolated **RECOVAR** Python 3.11 / JAX CUDA 12 conda env when `conda` is available) before configuring RELION so every wrapper is wired automatically:
+Also fetches pinned upstream releases into `./build-tools/` (gitignored, strictly out-of-process) and builds/stages all 8 companion tools (**Blush** `/dev/shm` daemon, **CTFFIND 5.0.2**, **Topaz v0.3.21** daemon, **pyem v0.69**, **SideSplitter v1.2** GPU, **spIsoNet** daemon, the isolated **RECOVAR** Python 3.11 / JAX CUDA 12 env, and the isolated GPL-3.0 **Warp / WarpTools** `warp-neon` env when `conda` is available) before configuring RELION so every wrapper is wired automatically:
 
 ```bash
 git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh --with-tools
@@ -115,7 +115,7 @@ make -j$(nproc)
 ```bash
 ./build/bin/tests
 ```
-Expected result on CUDA builds: **`All tests passed (~18.49M assertions in 70 test cases)`** (covers SPA CPU polishing, helical GPU/CPU regression & Issue `#4` CUDA 11.x guards, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `42/42` Stock RELION 5.1.1 default `job.star` compatibility).
+Expected result on CUDA builds: **`All tests passed (18,490,936 assertions in 70 test cases)`** (covers SPA CPU polishing, helical GPU/CPU regression & Issue `#4` CUDA 11.x guards, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` built-in Catch2 `job.star` checks; full external GUI interop additionally verifies `42/42` Stock RELION 5.1.1 default `job.star` files).
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

@@ -81,17 +81,21 @@ fi
 
 # 3. Native GPU architecture cubin check
 echo "[3/8] Compiled CUDA architectures vs installed GPUs"
-CUOBJ="$(command -v cuobjdump || ls /usr/local/cuda*/bin/cuobjdump 2>/dev/null | head -n 1 || true)"
-if [[ -n "${CUOBJ}" ]]; then
-    BUILT_ARCHS="$("${CUOBJ}" --list-elf "${NEON_BIN}/relion_refine" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-    GPU_CAPS="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'none')"
-    if [[ -n "${BUILT_ARCHS}" ]]; then
-        ok "Compiled cubins: [${BUILT_ARCHS}] | Node GPUs: ${GPU_CAPS}"
-    else
-        fail "No CUDA cubins found in relion_refine"
-    fi
+if [[ "${NO_GPU}" -eq 1 ]]; then
+    warn "Skipped CUDA cubin check (--no-gpu requested)"
 else
-    warn "cuobjdump not found in PATH"
+    CUOBJ="$(command -v cuobjdump || ls /usr/local/cuda*/bin/cuobjdump 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${CUOBJ}" ]]; then
+        BUILT_ARCHS="$("${CUOBJ}" --list-elf "${NEON_BIN}/relion_refine" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+        GPU_CAPS="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'none')"
+        if [[ -n "${BUILT_ARCHS}" ]]; then
+            ok "Compiled cubins: [${BUILT_ARCHS}] | Node GPUs: ${GPU_CAPS}"
+        else
+            fail "No CUDA cubins found in relion_refine"
+        fi
+    else
+        warn "cuobjdump not found in PATH"
+    fi
 fi
 
 # 4. Tiny OpenMPI launch check (0 GPU, <0.2s)

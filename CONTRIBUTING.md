@@ -34,6 +34,6 @@ To contribute:
    - Core RELION code under `src/` and `tests/` must remain strictly **GPL-2.0-or-later** compatible.
    - Companion recipes for GPL-3.0 or other external tools belong strictly under `neon_tools/` as out-of-process scripts/patches with their verbatim upstream `LICENSE` files.
 5. **Testing & Benchmarks**:
-   - Run the Catch2 test suite (`./bin/tests "[polish][cpu]"`) and `neon_tools/verify_relion_neon.sh`.
+   - Run the Catch2 test suite (`./bin/tests`) and `neon_tools/verify_relion_neon.sh`.
    - Include reproducible timings and numerical parity metrics (CC, FSC, max abs diff) on public datasets (such as EMPIAR-10028 or EMPIAR-10204) in your PR description.
    - Avoid private hostnames, internal filesystem paths, or unpublished biological datasets in code comments, tests, or documentation.
