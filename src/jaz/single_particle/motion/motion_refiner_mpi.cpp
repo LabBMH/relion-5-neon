@@ -20,6 +20,7 @@
 
 #include "motion_refiner_mpi.h"
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -75,6 +76,87 @@ std::vector<long> buildLptIndices(
 	std::sort(my_indices.begin(), my_indices.end());
 	return my_indices;
 }
+
+void reduceAndPrintCpuFitSummaryMpi(MpiNode* node, const MotionEstimator& estimator, bool should_print)
+{
+	const MotionEstimator::CpuFitSummary& local = estimator.getCpuFitSummary();
+	int local_used = local.used ? 1 : 0;
+	int total_used = 0;
+	MPI_Reduce(&local_used, &total_used, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	long long local_counts[4] = {local.movies, local.particles, local.evals, local.retries};
+	long long total_counts[4] = {0, 0, 0, 0};
+	MPI_Reduce(local_counts, total_counts, 4, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	double local_wall = local.wall_sec;
+	double max_wall = 0.0;
+	MPI_Reduce(&local_wall, &max_wall, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+
+	constexpr int kNumPhases = MotionEstimator::CpuFitSummary::kNumPhases;
+	double local_times[1 + kNumPhases];
+	double total_times[1 + kNumPhases];
+	local_times[0] = local.cpu_sec;
+	for (int i = 0; i < kNumPhases; i++) local_times[1 + i] = local.phase_sec[i];
+	MPI_Reduce(local_times, total_times, 1 + kNumPhases, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	if (node->isLeader() && should_print && total_used > 0)
+	{
+		MotionEstimator::CpuFitSummary global;
+		global.used = true;
+		global.movies = total_counts[0];
+		global.particles = total_counts[1];
+		global.evals = total_counts[2];
+		global.retries = total_counts[3];
+		global.wall_sec = max_wall;
+		global.cpu_sec = total_times[0];
+		for (int i = 0; i < kNumPhases; i++) global.phase_sec[i] = total_times[1 + i];
+
+		std::string line1, line2;
+		MotionEstimator::formatCpuFitSummary(global, node->size, total_used, line1, line2);
+		std::printf("%s\n%s\n", line1.c_str(), line2.c_str());
+		std::fflush(stdout);
+	}
+}
+
+void reduceAndPrintCpuRecombineSummaryMpi(MpiNode* node, const FrameRecombiner& recombiner, bool should_print)
+{
+	const FrameRecombiner::CpuRecombineSummary& local = recombiner.getCpuRecombineSummary();
+	int local_used = local.used ? 1 : 0;
+	int total_used = 0;
+	MPI_Reduce(&local_used, &total_used, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	long long local_counts[3] = {local.movies, local.fast_movies, local.particles};
+	long long total_counts[3] = {0, 0, 0};
+	MPI_Reduce(local_counts, total_counts, 3, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	double local_wall = local.wall_sec;
+	double max_wall = 0.0;
+	MPI_Reduce(&local_wall, &max_wall, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+
+	constexpr int kNumPhases = FrameRecombiner::CpuRecombineSummary::kNumPhases;
+	double local_times[1 + kNumPhases];
+	double total_times[1 + kNumPhases];
+	local_times[0] = local.cpu_sec;
+	for (int i = 0; i < kNumPhases; i++) local_times[1 + i] = local.phase_sec[i];
+	MPI_Reduce(local_times, total_times, 1 + kNumPhases, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+
+	if (node->isLeader() && should_print && total_used > 0)
+	{
+		FrameRecombiner::CpuRecombineSummary global;
+		global.used = true;
+		global.movies = total_counts[0];
+		global.fast_movies = total_counts[1];
+		global.particles = total_counts[2];
+		global.wall_sec = max_wall;
+		global.cpu_sec = total_times[0];
+		for (int i = 0; i < kNumPhases; i++) global.phase_sec[i] = total_times[1 + i];
+
+		std::string line1, line2;
+		FrameRecombiner::formatCpuRecombineSummary(global, node->size, total_used, line1, line2);
+		std::printf("%s\n%s\n", line1.c_str(), line2.c_str());
+		std::fflush(stdout);
+	}
+}
 } // anonymous namespace
 
 void MotionRefinerMpi::read(int argc, char **argv)
@@ -100,6 +182,7 @@ void MotionRefinerMpi::read(int argc, char **argv)
 			MPI_Comm_free(&shm_comm);
 		}
 		motionEstimator.setLocalMpiRanks(local_ranks, local_rank);
+		motionEstimator.setMpiContext(node->rank, node->size);
 	}
 	
 	// Don't put any output to screen for mpi followers!
@@ -157,7 +240,9 @@ void MotionRefinerMpi::runWithFccUpdate()
 					  << " ... " << my_motion_fcc.back() << '(' << motion2total[my_motion_fcc.back()] << ')' << "\n";
 		}
 		
+		motionEstimator.resetCpuFitSummary();
 		motionEstimator.processList(motionMdts, my_motion_fcc, true);
+		reduceAndPrintCpuFitSummaryMpi(node, motionEstimator, verb > 0);
 	}
 
 	if (debug)
@@ -230,7 +315,9 @@ void MotionRefinerMpi::runWithRecombination()
 					  << " ... " << my_recomb_fcc.back() << '(' << recomb2total[my_recomb_fcc.back()] << ')' << "\n";
 		}
 		
+		frameRecombiner.resetCpuRecombineSummary();
 		frameRecombiner.processList(recombMdts, my_recomb_fcc);
+		reduceAndPrintCpuRecombineSummaryMpi(node, frameRecombiner, verb > 0);
 
 		// Then, align and recombine in an alternating pattern to minimize disk I/O:
 		if (hasAlternating)
@@ -238,6 +325,8 @@ void MotionRefinerMpi::runWithRecombination()
 			std::vector<long> my_alt_mgs = buildLptIndices(
 				chosenMdts, firstTotalMgWithoutFCC, total_nr_micrographs - 1, node->size, node->rank);
 
+			motionEstimator.resetCpuFitSummary();
+			frameRecombiner.resetCpuRecombineSummary();
 			motionEstimator.setVerbosity(0);
 			frameRecombiner.setVerbosity(0);
 			motionEstimator.setCacheLastMovieForRecomb(true);
@@ -291,6 +380,9 @@ void MotionRefinerMpi::runWithRecombination()
 			{
 				progress_bar(left);
 			}
+
+			reduceAndPrintCpuFitSummaryMpi(node, motionEstimator, verb > 0);
+			reduceAndPrintCpuRecombineSummaryMpi(node, frameRecombiner, verb > 0);
 		}
 
 		motionEstimator.releaseGpu();
@@ -312,7 +404,9 @@ void MotionRefinerMpi::runWithRecombination()
 					  << " ... " << my_motion_rem.back() << '(' << motion2total[my_motion_rem.back()] << ')' << "\n";
 		}
 
+		motionEstimator.resetCpuFitSummary();
 		motionEstimator.processList(motionMdts, my_motion_rem, false);
+		reduceAndPrintCpuFitSummaryMpi(node, motionEstimator, verb > 0);
 		motionEstimator.releaseGpu();
 	}
 

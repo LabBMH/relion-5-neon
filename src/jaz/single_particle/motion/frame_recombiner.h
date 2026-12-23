@@ -88,6 +88,35 @@ class FrameRecombiner
 		int getVerbosity();
 		void setVerbosity(int v);
 
+		struct CpuRecombineSummary
+		{
+			static constexpr int kNumPhases = 7;
+			bool used = false;
+			long long movies = 0;
+			long long fast_movies = 0;
+			long long particles = 0;
+			double wall_sec = 0.0;
+			double cpu_sec = 0.0;
+			double phase_sec[kNumPhases] = {}; // decode, defect, extract, sum, stock, finalize, write
+
+			void reset()
+			{
+				used = false;
+				movies = 0;
+				fast_movies = 0;
+				particles = 0;
+				wall_sec = 0.0;
+				cpu_sec = 0.0;
+				for (int i = 0; i < kNumPhases; i++) phase_sec[i] = 0.0;
+			}
+		};
+
+		void resetCpuRecombineSummary() { cpu_recomb_summary.reset(); }
+		const CpuRecombineSummary& getCpuRecombineSummary() const { return cpu_recomb_summary; }
+		static void formatCpuRecombineSummary(
+			const CpuRecombineSummary& summary, int mpi_size, int active_ranks,
+			std::string& line1, std::string& line2);
+
 		
 	protected:
 		// read from cmd. line:
@@ -142,6 +171,7 @@ class FrameRecombiner
 		// CPU polishing engine
 		int recomb_workers = -1, mg_workers_fit = 0, local_ranks = 1, local_rank = 0;
 		std::string mg_bind = "auto";
+		CpuRecombineSummary cpu_recomb_summary;
 		bool processListCpu(const std::vector<MetaDataTable>& mdts, const std::vector<long>& mg_indices);
 		void resetCtfScaleForPremultiply(MetaDataTable& mdtOut, int pc) const;
 		

@@ -9,6 +9,7 @@
 #include "src/jaz/single_particle/motion/m11_fit_loader.h"
 #include "src/jaz/single_particle/motion/m11_gp_motion_fit.h"
 #include "src/jaz/single_particle/motion/motion_estimator.h"
+#include "src/jaz/single_particle/motion/frame_recombiner.h"
 
 #include <tiffio.h>
 
@@ -379,4 +380,78 @@ TEST_CASE("CPU polishing engine: TIFF format probing (uint16 DEFLATE, uint8 LZW,
 	REQUIRE(M11FitLoader::probeTiffFile(fn16Raw, w, h, nf, &bits, &comp));
 	REQUIRE(w == 64); REQUIRE(h == 64); REQUIRE(nf == 4);
 	REQUIRE(bits == 16); REQUIRE(comp == COMPRESSION_NONE);
+}
+
+TEST_CASE("CPU polishing engine: MPI-reduced fit and recombination summary formatting (Issue #5)", "[polish][cpu][mpi]")
+{
+	SECTION("Fit summary single-rank vs full-MPI vs partial-MPI")
+	{
+		MotionEstimator::CpuFitSummary s;
+		s.used = true;
+		s.movies = 23460;
+		s.particles = 537058;
+		s.evals = 912345;
+		s.retries = 12;
+		s.wall_sec = 12770.31;
+		s.cpu_sec = 23460.0 * 67.4;
+		for (int i = 0; i < MotionEstimator::CpuFitSummary::kNumPhases; i++)
+			s.phase_sec[i] = 23460.0 * 0.25 * (i + 1);
+
+		std::string l1, l2;
+		MotionEstimator::formatCpuFitSummary(s, 1, 1, l1, l2);
+		REQUIRE(l1.find("23460 movies, 537058 particles") != std::string::npos);
+		REQUIRE(l1.find("wall 12770.31 s (0.54 s/movie), cpu 67.4 s/movie") != std::string::npos);
+		REQUIRE(l1.find("L-BFGS evals 912345, full-CC retries 12") != std::string::npos);
+		REQUIRE(l1.find("MPI ranks") == std::string::npos);
+		REQUIRE(l2.find("load 0.250") != std::string::npos);
+		REQUIRE(l2.find("write 4.000") != std::string::npos);
+
+		MotionEstimator::formatCpuFitSummary(s, 4, 4, l1, l2);
+		REQUIRE(l1.find("23460 movies, 537058 particles") != std::string::npos);
+		REQUIRE(l1.find("(0.54 s/movie, 4 MPI ranks)") != std::string::npos);
+		REQUIRE(l1.find("cpu 67.4 s/movie") != std::string::npos);
+
+		MotionEstimator::formatCpuFitSummary(s, 4, 2, l1, l2);
+		REQUIRE(l1.find("(0.54 s/movie, 2/4 MPI ranks)") != std::string::npos);
+	}
+
+	SECTION("Recombination summary single-rank vs full-MPI vs partial-MPI")
+	{
+		FrameRecombiner::CpuRecombineSummary s;
+		s.used = true;
+		s.movies = 23460;
+		s.fast_movies = 23460;
+		s.particles = 537058;
+		s.wall_sec = 12314.53;
+		s.cpu_sec = 23460.0 * 64.3;
+		for (int i = 0; i < FrameRecombiner::CpuRecombineSummary::kNumPhases; i++)
+			s.phase_sec[i] = 23460.0 * 0.5 * (i + 1);
+
+		std::string l1, l2;
+		FrameRecombiner::formatCpuRecombineSummary(s, 1, 1, l1, l2);
+		REQUIRE(l1.find("23460 movies (23460 fast), 537058 particles") != std::string::npos);
+		REQUIRE(l1.find("wall 12314.53 s (0.52 s/movie), cpu 64.3 s/movie") != std::string::npos);
+		REQUIRE(l1.find("MPI ranks") == std::string::npos);
+		REQUIRE(l2.find("decode 0.500") != std::string::npos);
+		REQUIRE(l2.find("write 3.500") != std::string::npos);
+
+		FrameRecombiner::formatCpuRecombineSummary(s, 4, 4, l1, l2);
+		REQUIRE(l1.find("(0.52 s/movie, 4 MPI ranks)") != std::string::npos);
+
+		FrameRecombiner::formatCpuRecombineSummary(s, 4, 1, l1, l2);
+		REQUIRE(l1.find("(0.52 s/movie, 1/4 MPI ranks)") != std::string::npos);
+	}
+
+	SECTION("MotionEstimator MPI context and summary reset")
+	{
+		MotionEstimator est;
+		REQUIRE(est.getMpiRank() == 0);
+		REQUIRE(est.getMpiSize() == 1);
+		est.setMpiContext(2, 4);
+		REQUIRE(est.getMpiRank() == 2);
+		REQUIRE(est.getMpiSize() == 4);
+		est.resetCpuFitSummary();
+		REQUIRE_FALSE(est.getCpuFitSummary().used);
+		REQUIRE(est.getCpuFitSummary().movies == 0);
+	}
 }

@@ -1012,15 +1012,88 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	if (verb > 0)
 	{
 		progress_bar(my_nr_micrographs);
+	}
 
-		const double wall = r1Since(tLoop0);
-		const double cpu = r1CpuSeconds() - cpu0;
-		const long nm = std::max(1L, nr_movies.load());
-		std::printf(" + CPU engine recombination loop: %ld movies (%ld fast), %ld particles, wall %.2f s (%.2f s/movie), cpu %.1f s/movie\n",
-		            nr_movies.load(), nr_fast.load(), nr_particles.load(), wall, wall / nm, cpu / nm);
-		std::printf(" + CPU engine recombination phases [s/movie, summed over workers]: decode %.3f defect %.3f extract %.3f sum %.3f stock %.3f finalize %.3f write %.3f\n",
-		            sDecode / nm, sDefect / nm, sExtract / nm, sSum / nm, sStock / nm, sFinal / nm, sWrite / nm);
+	const double wall = r1Since(tLoop0);
+	const double cpu = r1CpuSeconds() - cpu0;
+
+	CpuRecombineSummary runSummary;
+	runSummary.movies = static_cast<long long>(nr_movies.load());
+	runSummary.used = (runSummary.movies > 0);
+	runSummary.fast_movies = static_cast<long long>(nr_fast.load());
+	runSummary.particles = static_cast<long long>(nr_particles.load());
+	runSummary.wall_sec = wall;
+	runSummary.cpu_sec = cpu;
+	runSummary.phase_sec[0] = sDecode;
+	runSummary.phase_sec[1] = sDefect;
+	runSummary.phase_sec[2] = sExtract;
+	runSummary.phase_sec[3] = sSum;
+	runSummary.phase_sec[4] = sStock;
+	runSummary.phase_sec[5] = sFinal;
+	runSummary.phase_sec[6] = sWrite;
+
+	if (runSummary.used)
+	{
+		cpu_recomb_summary.used = true;
+		cpu_recomb_summary.movies += runSummary.movies;
+		cpu_recomb_summary.fast_movies += runSummary.fast_movies;
+		cpu_recomb_summary.particles += runSummary.particles;
+		cpu_recomb_summary.wall_sec += runSummary.wall_sec;
+		cpu_recomb_summary.cpu_sec += runSummary.cpu_sec;
+		for (int i = 0; i < CpuRecombineSummary::kNumPhases; i++)
+			cpu_recomb_summary.phase_sec[i] += runSummary.phase_sec[i];
+	}
+
+	// In MPI mode (mpi_size > 1), MotionRefinerMpi reduces across all ranks at
+	// synchronized phase boundaries so rank 0 prints true job totals without
+	// deadlock risk on empty/fallback ranks.
+	if (mpi_size <= 1 && verb > 0 && runSummary.used)
+	{
+		std::string line1, line2;
+		formatCpuRecombineSummary(runSummary, 1, 1, line1, line2);
+		std::printf("%s\n%s\n", line1.c_str(), line2.c_str());
 		std::fflush(stdout);
 	}
 	return true;
+}
+
+void FrameRecombiner::formatCpuRecombineSummary(
+		const CpuRecombineSummary& summary, int mpi_size, int active_ranks,
+		std::string& line1, std::string& line2)
+{
+	const long long nm = std::max(1LL, summary.movies);
+	char buf[512];
+	if (mpi_size > 1)
+	{
+		if (active_ranks > 0 && active_ranks < mpi_size)
+		{
+			std::snprintf(buf, sizeof(buf),
+			              " + CPU engine recombination loop: %lld movies (%lld fast), %lld particles, wall %.2f s (%.2f s/movie, %d/%d MPI ranks), cpu %.1f s/movie",
+			              summary.movies, summary.fast_movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+			              active_ranks, mpi_size, summary.cpu_sec / nm);
+		}
+		else
+		{
+			std::snprintf(buf, sizeof(buf),
+			              " + CPU engine recombination loop: %lld movies (%lld fast), %lld particles, wall %.2f s (%.2f s/movie, %d MPI ranks), cpu %.1f s/movie",
+			              summary.movies, summary.fast_movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+			              mpi_size, summary.cpu_sec / nm);
+		}
+	}
+	else
+	{
+		std::snprintf(buf, sizeof(buf),
+		              " + CPU engine recombination loop: %lld movies (%lld fast), %lld particles, wall %.2f s (%.2f s/movie), cpu %.1f s/movie",
+		              summary.movies, summary.fast_movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+		              summary.cpu_sec / nm);
+	}
+	line1 = buf;
+
+	char pbuf[512];
+	std::snprintf(pbuf, sizeof(pbuf),
+	              " + CPU engine recombination phases [s/movie, summed over workers]: decode %.3f defect %.3f extract %.3f sum %.3f stock %.3f finalize %.3f write %.3f",
+	              summary.phase_sec[0] / nm, summary.phase_sec[1] / nm, summary.phase_sec[2] / nm,
+	              summary.phase_sec[3] / nm, summary.phase_sec[4] / nm, summary.phase_sec[5] / nm,
+	              summary.phase_sec[6] / nm);
+	line2 = pbuf;
 }

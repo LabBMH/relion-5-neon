@@ -158,6 +158,44 @@ class MotionEstimator
             int requestedK, const CpuPolishRamParams& p,
             uint64_t availPerRankBytes, bool saveMem = false);
 
+        struct CpuFitSummary
+        {
+            static constexpr int kNumPhases = 16;
+            bool used = false;
+            long long movies = 0;
+            long long particles = 0;
+            long long evals = 0;
+            long long retries = 0;
+            double wall_sec = 0.0;
+            double cpu_sec = 0.0;
+            double phase_sec[kNumPhases] = {};
+
+            void reset()
+            {
+                used = false;
+                movies = 0;
+                particles = 0;
+                evals = 0;
+                retries = 0;
+                wall_sec = 0.0;
+                cpu_sec = 0.0;
+                for (int i = 0; i < kNumPhases; i++) phase_sec[i] = 0.0;
+            }
+        };
+
+        void setMpiContext(int rank, int size)
+        {
+            mpi_rank = (rank >= 0) ? rank : 0;
+            mpi_size = (size > 0) ? size : 1;
+        }
+        int getMpiRank() const { return mpi_rank; }
+        int getMpiSize() const { return mpi_size; }
+        void resetCpuFitSummary() { cpu_fit_summary.reset(); }
+        const CpuFitSummary& getCpuFitSummary() const { return cpu_fit_summary; }
+        static void formatCpuFitSummary(
+            const CpuFitSummary& summary, int mpi_size, int active_ranks,
+            std::string& line1, std::string& line2);
+
         int getMgWorkersOption() const { return mg_workers; }
         const std::string& getMgBindOption() const { return mg_bind; }
         int getLocalMpiRanks() const { return local_mpi_ranks; }
@@ -178,7 +216,9 @@ class MotionEstimator
 
             // CPU polishing engine options
             int mg_workers, cc_crop_radius, local_mpi_ranks, local_mpi_rank;
+            int mpi_rank, mpi_size;
             std::string mg_bind;
+            CpuFitSummary cpu_fit_summary;
 
             bool unregGlob, globOff, cutoffOut,
                 diag, expKer, global_init, debugOpt,

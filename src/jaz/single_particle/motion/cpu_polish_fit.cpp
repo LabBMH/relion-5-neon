@@ -867,6 +867,8 @@ bool MotionEstimator::processListCpu(
 							m11::bindThisThread(placement[w].cpus);
 						}
 						MicrographHandler localHandler = *micrographHandler;
+						const double localRead0 = localHandler.timeRead;
+						const double localExtract0 = localHandler.timeExtract;
 						std::vector<ParFourierTransformer> fts(workerThreads);
 						std::vector<Image<RFLOAT>> tables, weights0, weights1;
 						makeTables(1, tables, weights0, weights1);
@@ -880,6 +882,8 @@ bool MotionEstimator::processListCpu(
 							if (idx >= my_nr_micrographs) break;
 							processOne(idx, localHandler, m11Loader, m11Obs, fts, tables, weights0, weights1, prevdir);
 						}
+						m11::fitStats().add(m11::DECODE, localHandler.timeRead - localRead0);
+						m11::fitStats().add(m11::EXTRACT, localHandler.timeExtract - localExtract0);
 					}
 					catch (const RelionError&)
 					{
@@ -921,25 +925,93 @@ bool MotionEstimator::processListCpu(
 		progress_bar(my_nr_micrographs);
 	}
 
-	if (verb > 0)
+	static_assert(CpuFitSummary::kNumPhases == m11::NPHASE, "CpuFitSummary phase count mismatch");
+	m11::FitStats& st = m11::fitStats();
+	if (activeWorkers <= 1)
 	{
-		m11::FitStats& st = m11::fitStats();
 		st.add(m11::DECODE, micrographHandler->timeRead - m11Read0);
 		st.add(m11::EXTRACT, micrographHandler->timeExtract - m11Extract0);
-		const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - m11Loop0).count();
-		const long long nm = std::max(1LL, st.movies.load());
-		struct rusage m11Ru1;
-		getrusage(RUSAGE_SELF, &m11Ru1);
-		const double cpu = (m11Ru1.ru_utime.tv_sec - m11Ru0.ru_utime.tv_sec) + 1e-6 * (m11Ru1.ru_utime.tv_usec - m11Ru0.ru_utime.tv_usec)
-		                 + (m11Ru1.ru_stime.tv_sec - m11Ru0.ru_stime.tv_sec) + 1e-6 * (m11Ru1.ru_stime.tv_usec - m11Ru0.ru_stime.tv_usec);
-		std::printf(" + CPU engine fit loop: %lld movies, %lld particles, wall %.2f s (%.2f s/movie), cpu %.1f s/movie, L-BFGS evals %lld, full-CC retries %lld\n",
-		            st.movies.load(), st.particles.load(), wall, wall / nm, cpu / nm, st.evals.load(), st.retries.load());
-		std::printf(" + CPU engine fit phases [s/movie, summed over workers]:");
-		for (int i = 0; i < m11::NPHASE; i++) std::printf(" %s %.3f", m11::phaseName(i), st.sec(i) / nm);
-		std::printf("\n");
+	}
+	const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - m11Loop0).count();
+	struct rusage m11Ru1;
+	getrusage(RUSAGE_SELF, &m11Ru1);
+	const double cpu = (m11Ru1.ru_utime.tv_sec - m11Ru0.ru_utime.tv_sec) + 1e-6 * (m11Ru1.ru_utime.tv_usec - m11Ru0.ru_utime.tv_usec)
+	                 + (m11Ru1.ru_stime.tv_sec - m11Ru0.ru_stime.tv_sec) + 1e-6 * (m11Ru1.ru_stime.tv_usec - m11Ru0.ru_stime.tv_usec);
+
+	CpuFitSummary runSummary;
+	runSummary.movies = st.movies.load();
+	runSummary.used = (runSummary.movies > 0);
+	runSummary.particles = st.particles.load();
+	runSummary.evals = st.evals.load();
+	runSummary.retries = st.retries.load();
+	runSummary.wall_sec = wall;
+	runSummary.cpu_sec = cpu;
+	for (int i = 0; i < m11::NPHASE; i++) runSummary.phase_sec[i] = st.sec(i);
+
+	if (runSummary.used)
+	{
+		cpu_fit_summary.used = true;
+		cpu_fit_summary.movies += runSummary.movies;
+		cpu_fit_summary.particles += runSummary.particles;
+		cpu_fit_summary.evals += runSummary.evals;
+		cpu_fit_summary.retries += runSummary.retries;
+		cpu_fit_summary.wall_sec += runSummary.wall_sec;
+		cpu_fit_summary.cpu_sec += runSummary.cpu_sec;
+		for (int i = 0; i < m11::NPHASE; i++) cpu_fit_summary.phase_sec[i] += runSummary.phase_sec[i];
+	}
+
+	// In MPI mode (mpi_size > 1), MotionRefinerMpi reduces across all ranks at
+	// synchronized phase boundaries so rank 0 prints true job totals without
+	// deadlock risk on empty/fallback ranks.
+	if (mpi_size <= 1 && verb > 0 && runSummary.used)
+	{
+		std::string line1, line2;
+		formatCpuFitSummary(runSummary, 1, 1, line1, line2);
+		std::printf("%s\n%s\n", line1.c_str(), line2.c_str());
 		std::fflush(stdout);
 	}
 	return true;
+}
+
+void MotionEstimator::formatCpuFitSummary(
+		const CpuFitSummary& summary, int mpi_size, int active_ranks,
+		std::string& line1, std::string& line2)
+{
+	const long long nm = std::max(1LL, summary.movies);
+	char buf[512];
+	if (mpi_size > 1)
+	{
+		if (active_ranks > 0 && active_ranks < mpi_size)
+		{
+			std::snprintf(buf, sizeof(buf),
+			              " + CPU engine fit loop: %lld movies, %lld particles, wall %.2f s (%.2f s/movie, %d/%d MPI ranks), cpu %.1f s/movie, L-BFGS evals %lld, full-CC retries %lld",
+			              summary.movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+			              active_ranks, mpi_size, summary.cpu_sec / nm, summary.evals, summary.retries);
+		}
+		else
+		{
+			std::snprintf(buf, sizeof(buf),
+			              " + CPU engine fit loop: %lld movies, %lld particles, wall %.2f s (%.2f s/movie, %d MPI ranks), cpu %.1f s/movie, L-BFGS evals %lld, full-CC retries %lld",
+			              summary.movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+			              mpi_size, summary.cpu_sec / nm, summary.evals, summary.retries);
+		}
+	}
+	else
+	{
+		std::snprintf(buf, sizeof(buf),
+		              " + CPU engine fit loop: %lld movies, %lld particles, wall %.2f s (%.2f s/movie), cpu %.1f s/movie, L-BFGS evals %lld, full-CC retries %lld",
+		              summary.movies, summary.particles, summary.wall_sec, summary.wall_sec / nm,
+		              summary.cpu_sec / nm, summary.evals, summary.retries);
+	}
+	line1 = buf;
+
+	line2 = " + CPU engine fit phases [s/movie, summed over workers]:";
+	for (int i = 0; i < m11::NPHASE; i++)
+	{
+		char pbuf[64];
+		std::snprintf(pbuf, sizeof(pbuf), " %s %.3f", m11::phaseName(i), summary.phase_sec[i] / nm);
+		line2 += pbuf;
+	}
 }
 
 void MotionEstimator::prepMicrographInternal(

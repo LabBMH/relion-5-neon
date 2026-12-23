@@ -84,7 +84,8 @@ inline int parseEnvMode012(const char* name, int defaultVal)
 MotionEstimator::MotionEstimator()
 	:   paramsRead(false),
 	    ready(false),
-	    mg_workers(0), cc_crop_radius(-1), local_mpi_ranks(1), local_mpi_rank(0), mg_bind("auto"),
+	    mg_workers(0), cc_crop_radius(-1), local_mpi_ranks(1), local_mpi_rank(0),
+	    mpi_rank(0), mpi_size(1), mg_bind("auto"),
 	    cache_last_movie_for_recomb(false),
 	    do_gpu(false),
 	    gpu_dev_id(-1),
