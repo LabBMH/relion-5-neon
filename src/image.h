@@ -482,9 +482,11 @@ public:
 	 * Image<RFLOAT> I;
 	 * @endcode
 	 */
-	Image()
+	Image():
+		fimg(NULL), fhed(NULL), stayOpen(false), dataflag(-1), i(0),
+		offset(0), swap(0), replaceNsize(0), _exists(false),
+		mmapOn(false), mFd(-1), mappedSize(0)
 	{
-		mmapOn = false;
 		clear();
 		MDMainHeader.addObject();
 	}
@@ -498,9 +500,11 @@ public:
 	 * Image I(64,64);
 	 * @endcode
 	 */
-	Image(long int Xdim, long int Ydim, long int Zdim=1, long int Ndim=1)
+	Image(long int Xdim, long int Ydim, long int Zdim=1, long int Ndim=1):
+		fimg(NULL), fhed(NULL), stayOpen(false), dataflag(-1), i(0),
+		offset(0), swap(0), replaceNsize(0), _exists(false),
+		mmapOn(false), mFd(-1), mappedSize(0)
 	{
-		mmapOn = false;
 		clear();
 		data.resize(Ndim, Zdim, Ydim, Xdim);
 		MDMainHeader.addObject();
@@ -520,6 +524,9 @@ public:
 		else
 			data.clear();
 
+		fimg = NULL;
+		fhed = NULL;
+		stayOpen = false;
 		dataflag = -1;
 		i = 0;
 		filename = "";
@@ -527,7 +534,10 @@ public:
 		swap = 0;
 		clearHeader();
 		replaceNsize=0;
+		_exists = false;
 		mmapOn = false;
+		mFd = -1;
+		mappedSize = 0;
 	}
 
 	/** Clear the header of the image
