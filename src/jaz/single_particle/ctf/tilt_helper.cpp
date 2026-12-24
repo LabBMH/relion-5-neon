@@ -658,15 +658,15 @@ std::vector<double> TiltHelper::fitBasisLin(
 		}
 	}
 
-	const double tol = 1e-20;
-	Matrix1D<double> x(cc);
+	const RFLOAT tol = static_cast<RFLOAT>(1e-20);
+	Matrix1D<RFLOAT> x(cc);
 	solve(A, b, x, tol);
 
 	std::vector<double> out(cc);
 
 	for (int c = 0; c < cc; c++)
 	{
-		out[c] = x(c);
+		out[c] = static_cast<double>(x(c));
 	}
 
 	return out;

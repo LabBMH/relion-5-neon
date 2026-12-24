@@ -28,6 +28,7 @@
 
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/cuda/cuda_settings.h"
+#include "src/acc/cuda/cuda_float16.cuh"
 #ifndef ACC_DOUBLE_PRECISION
 #include "src/acc/cuda/bp_compact.h"
 #endif
@@ -631,17 +632,17 @@ __global__ void k_weightSumAndSSNR(
                 const double cov_add = (ratio >= 1.0) ? 1.0 : 0.0;
                 if (use_smem)
                 {
-                    atomicAdd(&s_sig[ires], sig_add);
-                    atomicAdd(&s_dvp[ires], ratio);
-                    atomicAdd(&s_cov[ires], cov_add);
-                    atomicAdd(&s_cnt[ires], 1.0);
+                    relion_atomicAdd_double(&s_sig[ires], sig_add);
+                    relion_atomicAdd_double(&s_dvp[ires], ratio);
+                    relion_atomicAdd_double(&s_cov[ires], cov_add);
+                    relion_atomicAdd_double(&s_cnt[ires], 1.0);
                 }
                 else
                 {
-                    atomicAdd(&out_sigma2[ires], sig_add);
-                    atomicAdd(&out_dvp[ires], ratio);
-                    atomicAdd(&out_cov[ires], cov_add);
-                    atomicAdd(&out_cnt[ires], 1.0);
+                    relion_atomicAdd_double(&out_sigma2[ires], sig_add);
+                    relion_atomicAdd_double(&out_dvp[ires], ratio);
+                    relion_atomicAdd_double(&out_cov[ires], cov_add);
+                    relion_atomicAdd_double(&out_cnt[ires], 1.0);
                 }
             }
         }
@@ -658,7 +659,7 @@ __global__ void k_weightSumAndSSNR(
         __syncthreads();
     }
     if (threadIdx.x == 0 && s_wsum[0] != 0.0)
-        atomicAdd(out_weight_sum, s_wsum[0]);
+        relion_atomicAdd_double(out_weight_sum, s_wsum[0]);
 
     if (use_smem)
     {
@@ -666,10 +667,10 @@ __global__ void k_weightSumAndSSNR(
         {
             if (s_cnt[s] != 0.0)
             {
-                atomicAdd(&out_sigma2[s], s_sig[s]);
-                atomicAdd(&out_dvp[s], s_dvp[s]);
-                atomicAdd(&out_cov[s], s_cov[s]);
-                atomicAdd(&out_cnt[s], s_cnt[s]);
+                relion_atomicAdd_double(&out_sigma2[s], s_sig[s]);
+                relion_atomicAdd_double(&out_dvp[s], s_dvp[s]);
+                relion_atomicAdd_double(&out_cov[s], s_cov[s]);
+                relion_atomicAdd_double(&out_cnt[s], s_cnt[s]);
             }
         }
     }
@@ -704,8 +705,8 @@ __global__ void k_sumComplexArray(
     }
     if (threadIdx.x == 0)
     {
-        if (s_re[0] != 0.0) atomicAdd(&out_sum2[0], s_re[0]);
-        if (s_im[0] != 0.0) atomicAdd(&out_sum2[1], s_im[0]);
+        if (s_re[0] != 0.0) relion_atomicAdd_double(&out_sum2[0], s_re[0]);
+        if (s_im[0] != 0.0) relion_atomicAdd_double(&out_sum2[1], s_im[0]);
     }
 }
 
@@ -836,13 +837,13 @@ __global__ void k_fusedVdamGradStep(
                 const double amp = sqrt(dx * dx + dy * dy);
                 if (use_smem)
                 {
-                    atomicAdd(&s_noise[ires], amp);
-                    atomicAdd(&s_cnt[ires], 1.0);
+                    relion_atomicAdd_double(&s_noise[ires], amp);
+                    relion_atomicAdd_double(&s_cnt[ires], 1.0);
                 }
                 else
                 {
-                    atomicAdd(&out_mom1_noise[ires], amp);
-                    atomicAdd(&out_mom1_cnt[ires], 1.0);
+                    relion_atomicAdd_double(&out_mom1_noise[ires], amp);
+                    relion_atomicAdd_double(&out_mom1_cnt[ires], 1.0);
                 }
             }
         }
@@ -863,7 +864,7 @@ __global__ void k_fusedVdamGradStep(
         __syncthreads();
     }
     if (threadIdx.x == 0 && s_gn[0] != 0.0)
-        atomicAdd(out_avg_grad_sum, s_gn[0]);
+        relion_atomicAdd_double(out_avg_grad_sum, s_gn[0]);
 
     if (use_smem)
     {
@@ -871,8 +872,8 @@ __global__ void k_fusedVdamGradStep(
         {
             if (s_cnt[s] != 0.0)
             {
-                atomicAdd(&out_mom1_noise[s], s_noise[s]);
-                atomicAdd(&out_mom1_cnt[s], s_cnt[s]);
+                relion_atomicAdd_double(&out_mom1_noise[s], s_noise[s]);
+                relion_atomicAdd_double(&out_mom1_cnt[s], s_cnt[s]);
             }
         }
     }
@@ -979,8 +980,8 @@ __global__ void k_gradExtract2DBatched(
                 const int ires = devRound(sqrt(static_cast<double>(r2)) * inv_pad);
                 if (ires >= 0 && ires < spec_len)
                 {
-                    atomicAdd(&prev_p[ires], sqrt(v.x * v.x + v.y * v.y));
-                    atomicAdd(&cnt_p[ires], 1.0);
+                    relion_atomicAdd_double(&prev_p[ires], sqrt(v.x * v.x + v.y * v.y));
+                    relion_atomicAdd_double(&cnt_p[ires], 1.0);
                 }
             }
         }
@@ -1175,8 +1176,8 @@ __global__ void k_softMaskBgReduce2D(
     }
     if (threadIdx.x == 0)
     {
-        if (s_sum[0] != 0.0) atomicAdd(&d_bg_accum[2 * b + 0], s_sum[0]);
-        if (s_bg[0] != 0.0)  atomicAdd(&d_bg_accum[2 * b + 1], s_bg[0]);
+        if (s_sum[0] != 0.0) relion_atomicAdd_double(&d_bg_accum[2 * b + 0], s_sum[0]);
+        if (s_bg[0] != 0.0)  relion_atomicAdd_double(&d_bg_accum[2 * b + 1], s_bg[0]);
     }
 }
 
@@ -1286,8 +1287,8 @@ __global__ void k_projExtract2DBatchedToFloat2(
                 const int ires = devRound(sqrt(static_cast<double>(r2)) * inv_pad);
                 if (ires >= 0 && ires < spec_sz)
                 {
-                    atomicAdd(&ps[ires], (v.x * v.x + v.y * v.y) * 0.5);
-                    atomicAdd(&cnt[ires], 1.0);
+                    relion_atomicAdd_double(&ps[ires], (v.x * v.x + v.y * v.y) * 0.5);
+                    relion_atomicAdd_double(&cnt[ires], 1.0);
                 }
             }
         }
@@ -1348,10 +1349,10 @@ __global__ void k_centerOfMass(
     }
     if (threadIdx.x == 0)
     {
-        if (s_x[0] != 0.0) atomicAdd(&out_4[0], s_x[0]);
-        if (s_y[0] != 0.0) atomicAdd(&out_4[1], s_y[0]);
-        if (s_z[0] != 0.0) atomicAdd(&out_4[2], s_z[0]);
-        if (s_m[0] != 0.0) atomicAdd(&out_4[3], s_m[0]);
+        if (s_x[0] != 0.0) relion_atomicAdd_double(&out_4[0], s_x[0]);
+        if (s_y[0] != 0.0) relion_atomicAdd_double(&out_4[1], s_y[0]);
+        if (s_z[0] != 0.0) relion_atomicAdd_double(&out_4[2], s_z[0]);
+        if (s_m[0] != 0.0) relion_atomicAdd_double(&out_4[3], s_m[0]);
     }
 }
 
@@ -1629,13 +1630,13 @@ __global__ void k_gradExtract3D(
                     const double amp = sqrt(v.x * v.x + v.y * v.y);
                     if (use_smem)
                     {
-                        atomicAdd(&s_pp[ires], amp);
-                        atomicAdd(&s_cn[ires], 1.0);
+                        relion_atomicAdd_double(&s_pp[ires], amp);
+                        relion_atomicAdd_double(&s_cn[ires], 1.0);
                     }
                     else
                     {
-                        atomicAdd(&d_prev_power[ires], amp);
-                        atomicAdd(&d_counter[ires], 1.0);
+                        relion_atomicAdd_double(&d_prev_power[ires], amp);
+                        relion_atomicAdd_double(&d_counter[ires], 1.0);
                     }
                 }
             }
@@ -1653,8 +1654,8 @@ __global__ void k_gradExtract3D(
         {
             if (s_cn[s] != 0.0)
             {
-                atomicAdd(&d_prev_power[s], s_pp[s]);
-                atomicAdd(&d_counter[s], s_cn[s]);
+                relion_atomicAdd_double(&d_prev_power[s], s_pp[s]);
+                relion_atomicAdd_double(&d_counter[s], s_cn[s]);
             }
         }
     }
@@ -1826,8 +1827,8 @@ __global__ void k_softMaskBgReduce3DLocal(
     }
     if (threadIdx.x == 0)
     {
-        if (s_sum[0] != 0.0) atomicAdd(&d_bg_accum[0], s_sum[0]);
-        if (s_bg[0] != 0.0)  atomicAdd(&d_bg_accum[1], s_bg[0]);
+        if (s_sum[0] != 0.0) relion_atomicAdd_double(&d_bg_accum[0], s_sum[0]);
+        if (s_bg[0] != 0.0)  relion_atomicAdd_double(&d_bg_accum[1], s_bg[0]);
     }
 }
 
@@ -1965,13 +1966,13 @@ __global__ void k_projExtract3DFused(
                 const double pval = (v.x * v.x + v.y * v.y) * 0.5;
                 if (use_smem)
                 {
-                    atomicAdd(&s_ps[ires], pval);
-                    atomicAdd(&s_cnt[ires], w);
+                    relion_atomicAdd_double(&s_ps[ires], pval);
+                    relion_atomicAdd_double(&s_cnt[ires], w);
                 }
                 else
                 {
-                    atomicAdd(&d_ps[ires], pval);
-                    atomicAdd(&d_cnt[ires], w);
+                    relion_atomicAdd_double(&d_ps[ires], pval);
+                    relion_atomicAdd_double(&d_cnt[ires], w);
                 }
             }
         }
@@ -1987,8 +1988,8 @@ __global__ void k_projExtract3DFused(
         __syncthreads();
         for (int s = threadIdx.x; s < spec_sz; s += blockDim.x)
         {
-            if (s_ps[s] != 0.0) atomicAdd(&d_ps[s], s_ps[s]);
-            if (s_cnt[s] != 0.0) atomicAdd(&d_cnt[s], s_cnt[s]);
+            if (s_ps[s] != 0.0) relion_atomicAdd_double(&d_ps[s], s_ps[s]);
+            if (s_cnt[s] != 0.0) relion_atomicAdd_double(&d_cnt[s], s_cnt[s]);
         }
     }
 }
