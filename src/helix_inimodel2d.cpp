@@ -1314,13 +1314,13 @@ void HelixAligner::reconstruct2D(int iclass)
 				DIRECT_A1D_ELEM(myline, i) = DIRECT_A2D_ELEM(model.Aref[iclass], i, j);
 
 			CenterFFT(myline, true);
-			transformer.FourierTransform(myline, myFlines[(size_t)j], false);
+			transformer.FourierTransform(myline, myFlines[(size_t)j], true);
 		}
 	}
 
 	// Then reconstruct
     BackProjector BP(ysz, 2, "C1", TRILINEAR, 2, 1, 0, 1.9, 15, 1, false);
-	BP.initialiseDataAndWeight(ysz);
+	BP.initZeros(ysz);
 
     for (int j = 0; j < (int)myFlines.size(); j++)
     {

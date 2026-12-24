@@ -6,6 +6,7 @@
 #include <catch2/catch.hpp>
 
 #include "src/helix.h"
+#include "src/helix_inimodel2d.h"
 #include "src/healpix_sampling.h"
 #include "src/mask.h"
 #include "src/backprojector.h"
@@ -636,4 +637,167 @@ TEST_CASE("W2: HealpixSampling 3D helical prior selection fast vs Stock parity (
 				CHECK(fabs(dp1[k] - dp0[k]) <= tol);
 		}
 	}
+}
+
+TEST_CASE("P2B-01 HelixAligner reconstruct2D reproduces analytic 2D cross-section", "[v509][p2b01][helix]")
+{
+	// Synthetic asymmetric 4-blob amyloid cross-section (64x64, twist 180 deg per 400 A crossover)
+	const int N = 64;
+	const int half = N / 2;
+	const double pix = 4.0;
+	const double D = 400.0;
+	const int K = 12;
+	struct Blob { double x, y, s, a; };
+	const Blob blobs[4] = {
+		{  0.0,  0.0, 2.0, 1.0 },
+		{  7.0,  2.5, 2.0, 1.0 },
+		{ -5.5,  8.0, 1.8, 0.8 },
+		{  3.5, -9.0, 1.8, 0.7 }
+	};
+
+	std::vector<double> truth((size_t)(N * N), 0.0);
+	for (int iy = 0; iy < N; iy++)
+	{
+		const double yy = (double)(iy - half);
+		for (int ix = 0; ix < N; ix++)
+		{
+			const double xx = (double)(ix - half);
+			double val = 0.0;
+			for (const auto &b : blobs)
+			{
+				const double dx = xx - b.x, dy = yy - b.y;
+				val += b.a * std::exp(-(dx * dx + dy * dy) / (2.0 * b.s * b.s));
+			}
+			truth[(size_t)(iy * N + ix)] = val;
+		}
+	}
+
+	// Isolate CWD in a temporary directory because HelixAligner writes DEBUGREC2D .spi files to CWD
+	char orig_cwd[4096];
+	REQUIRE(getcwd(orig_cwd, sizeof(orig_cwd)) != nullptr);
+	std::string tmpdir = "/tmp/relion_p2b01_test_" + std::to_string((long)getpid());
+	std::string mkdir_cmd = "rm -rf " + tmpdir + " && mkdir -p " + tmpdir;
+	REQUIRE(std::system(mkdir_cmd.c_str()) == 0);
+	struct ScopedTmpCwd {
+		std::string orig, tmp;
+		~ScopedTmpCwd() {
+			int rc1 = chdir(orig.c_str()); (void)rc1;
+			std::string rm_cmd = "rm -rf " + tmp;
+			int rc2 = std::system(rm_cmd.c_str()); (void)rc2;
+		}
+	} cwd_guard{orig_cwd, tmpdir};
+	REQUIRE(chdir(tmpdir.c_str()) == 0);
+
+	// Write synthetic 12-class stack (cls.mrcs) & legacy STAR (cls.star)
+	Image<RFLOAT> stack;
+	stack().initZeros(K, 1, N, N);
+	for (int k = 0; k < K; k++)
+	{
+		for (int col = 0; col < N; col++)
+		{
+			const double t = PI * (((double)k * D / (double)K) + (double)(col - half) * pix) / D;
+			const double ct = std::cos(t), st = std::sin(t);
+			for (int row = 0; row < N; row++)
+			{
+				const double u = (double)(row - half);
+				double pr = 0.0;
+				for (const auto &b : blobs)
+				{
+					const double d = u - (b.x * ct + b.y * st);
+					pr += b.a * b.s * std::exp(-(d * d) / (2.0 * b.s * b.s));
+				}
+				DIRECT_NZYX_ELEM(stack(), k, 0, row, col) = (RFLOAT)pr;
+			}
+		}
+	}
+	stack.setSamplingRateInHeader(pix);
+	stack.write("cls.mrcs");
+
+	{
+		std::ofstream sf("cls.star");
+		sf << "\ndata_\n\nloop_\n_rlnReferenceImage #1\n_rlnClassDistribution #2\n";
+		for (int k = 0; k < K; k++)
+			sf << (k + 1) << "@cls.mrcs " << (1.0 / K) << "\n";
+	}
+
+	std::vector<std::string> args = {
+		"relion_helix_inimodel2d",
+		"--i", "cls.star",
+		"--o", "out",
+		"--crossover_distance", "400",
+		"--iter", "2",
+		"--maxres", "10",
+		"--angpix", "4.0",
+		"--j", "2",
+		"--random_seed", "3"
+	};
+	std::vector<char*> argv;
+	for (auto &s : args) argv.push_back(&s[0]);
+
+	HelixAligner aligner;
+	aligner.parseInitial((int)argv.size(), argv.data());
+	aligner.initialise();
+	aligner.run();
+
+	Image<RFLOAT> rec_img;
+	rec_img.read("out_class001_rec2d.spi");
+	const MultidimArray<RFLOAT> &rec = rec_img();
+	REQUIRE((int)YSIZE(rec) == N);
+	REQUIRE((int)XSIZE(rec) == N);
+	for (long int n = 0; n < MULTIDIM_SIZE(rec); n++)
+		REQUIRE(std::isfinite(DIRECT_MULTIDIM_ELEM(rec, n)));
+
+	// Best correlation over arbitrary in-plane rotation (step 5 deg) and mirror flip
+	double tmean = 0.0;
+	for (double v : truth) tmean += v;
+	tmean /= (double)truth.size();
+	double tnorm = 0.0;
+	for (double v : truth) tnorm += (v - tmean) * (v - tmean);
+	tnorm = std::sqrt(tnorm);
+
+	double best_cc = -1.0;
+	for (int flip = 0; flip < 2; flip++)
+	{
+		for (int deg = 0; deg < 360; deg += 5)
+		{
+			const double rad = DEG2RAD((double)deg);
+			const double c = std::cos(rad), s = std::sin(rad);
+			double rmean = 0.0;
+			std::vector<double> cand((size_t)(N * N), 0.0);
+			for (int y = 0; y < N; y++)
+			{
+				const double dy = (double)(y - half);
+				for (int x = 0; x < N; x++)
+				{
+					const double dx = (double)(x - half) * (flip ? -1.0 : 1.0);
+					const double sx = dx * c - dy * s + (double)half;
+					const double sy = dx * s + dy * c + (double)half;
+					const int ix = (int)std::floor(sx), iy = (int)std::floor(sy);
+					double v = 0.0;
+					if (ix >= 0 && ix + 1 < N && iy >= 0 && iy + 1 < N)
+					{
+						const double fx = sx - ix, fy = sy - iy;
+						v = (1 - fx) * (1 - fy) * (double)DIRECT_A2D_ELEM(rec, iy, ix)
+						  + fx       * (1 - fy) * (double)DIRECT_A2D_ELEM(rec, iy, ix + 1)
+						  + (1 - fx) * fy       * (double)DIRECT_A2D_ELEM(rec, iy + 1, ix)
+						  + fx       * fy       * (double)DIRECT_A2D_ELEM(rec, iy + 1, ix + 1);
+					}
+					cand[(size_t)(y * N + x)] = v;
+					rmean += v;
+				}
+			}
+			rmean /= (double)cand.size();
+			double num = 0.0, rnorm = 0.0;
+			for (size_t i = 0; i < cand.size(); i++)
+			{
+				const double a = cand[i] - rmean;
+				const double b = truth[i] - tmean;
+				num += a * b;
+				rnorm += a * a;
+			}
+			const double cc = num / (std::sqrt(rnorm) * tnorm + 1e-30);
+			if (cc > best_cc) best_cc = cc;
+		}
+	}
+	CHECK(best_cc > 0.90);
 }
