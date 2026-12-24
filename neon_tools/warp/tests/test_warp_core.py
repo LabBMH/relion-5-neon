@@ -456,6 +456,20 @@ class TestWarpCore(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "EER"):
                 stage_gain_corrected_movie_streaming(mov_eer_p, g_mrc_p, root / "staged_eer.mrc")
 
+            # Also verify non-identity orientation transforms (rot90 + flip_y) on TIFF movie + TIFF .gain
+            gain_t_raw = np.ones((24, 16), dtype=np.float32)
+            gain_t_raw[3:8, 2:5] = 2.5
+            g_rot_p = root / "g_rot.gain"
+            tifffile.imwrite(str(g_rot_p), gain_t_raw[::-1, :].copy(), photometric="minisblack")
+            want_rot = (movie_mrc * np.flipud(np.rot90(gain_t_raw, k=-1))).astype(np.float16)
+            dst_rot = root / "staged_rot.mrc"
+            stage_gain_corrected_movie_streaming(
+                mov_tif_p, g_rot_p, dst_rot, gain_rot_90=1, gain_flip_y=True
+            )
+            with mrcfile.open(str(dst_rot), permissive=True) as fh:
+                got_rot = np.asarray(fh.data, dtype=np.float16)
+            self.assertTrue(np.allclose(got_rot, want_rot, atol=1e-2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,6 +131,37 @@ class TestApplyNeonScriptsSafety(unittest.TestCase):
                         f"{name} missing .relion_neon_managed marker",
                     )
 
+    def test_refuses_symlink_target_and_uncreated_nested_upstream_child(self) -> None:
+        for name, script, pkg in SCRIPTS:
+            with self.subTest(script=name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    up = self._make_dummy_upstream(root, pkg)
+                    sym = root / f"link_{name}"
+                    os.symlink(up, sym)
+
+                    proc_sym = subprocess.run(
+                        ["bash", str(script), str(up), str(sym)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_sym.returncode, 0, f"{name} should refuse symlink output")
+                    self.assertTrue((up / pkg / "sentinel.txt").is_file())
+
+                    nested_new = up / "new_sub" / "out"
+                    proc_nested = subprocess.run(
+                        ["bash", str(script), str(up), str(nested_new)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_nested.returncode, 0, f"{name} should refuse nested upstream output")
+                    self.assertFalse(
+                        (up / "new_sub").exists(),
+                        f"{name} mutated upstream by creating parent dir before overlap check!",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

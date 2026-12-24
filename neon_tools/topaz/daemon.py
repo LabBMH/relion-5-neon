@@ -81,7 +81,7 @@ def _parse_extra_extract_args(extra_args_str: str):
     p.add_argument("-j", "--num-threads", type=int, default=None)
     p.add_argument("-d", "--device", type=int, default=None)
     p.add_argument("-f", "--filaments", action="store_true", default=None)
-    p.add_argument("-fl", "--filaments-length", type=int, default=None)
+    p.add_argument("-fl", "--filaments_length", "--filaments-length", dest="filaments_length", type=int, default=None)
     ns, unknown = p.parse_known_args(tokens)
     if unknown:
         raise ValueError(

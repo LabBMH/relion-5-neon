@@ -751,6 +751,15 @@ def run_ctf(args: argparse.Namespace) -> int:
 
     # Mode 2: Contaminant-Masked CTF (for CTFFIND 5.0.2/4 OR Warp fs_ctf!)
     if args.mask_ctf:
+        if not args.ctffind_exe:
+            # Fail fast before writing masked micrographs if Warp fs_ctf optics are heterogeneous
+            resolve_uniform_warp_optics(
+                opt_blk,
+                mic_blk.rows,
+                pixel_keys=("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize"),
+                check_ctf_params=True,
+                context="relion_warp ctf",
+            )
         from .boxnet_mask import run_ctf_restore, run_mask_micrographs
 
         mask_stage_dir = out_dir / "warp_masked_mics"

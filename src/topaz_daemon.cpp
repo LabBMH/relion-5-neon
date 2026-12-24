@@ -368,8 +368,9 @@ bool TopazDaemonClient::start(
 	const bool has_extra_args = (extra_args.find_first_not_of(" \t\r\n") != std::string::npos);
 	if (has_extra_args)
 	{
-		argv_str.push_back("--extra-args");
-		argv_str.push_back(extra_args);
+		// Pass as a single --extra-args=<value> token so Python argparse never misinterprets
+		// values beginning with -p/-m/-d/-j/--batch-size as options of main().
+		argv_str.push_back("--extra-args=" + extra_args);
 	}
 
 	std::vector<char*> argv_c;

@@ -1062,14 +1062,9 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                 nx, ny, _ = _probe_mrc_dims_angpix(Path(mn), ap)
                 mic_dims_map[st] = (nx, ny)
     if "optics" in blocks and blocks["optics"].rows:
-        primary_tbl = get_primary_table(blocks, ("particles", "coordinate_files", "micrographs", ""))
-        o0 = resolve_uniform_warp_optics(
-            blocks["optics"],
-            primary_tbl.rows if primary_tbl else None,
-            pixel_keys=("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize", "_rlnImagePixelSize"),
-            check_ctf_params=False,
-            context="relion_warp mask-filter",
-        )
+        # mask-filter never invokes WarpTools and resolves per-optics angpix per row where needed;
+        # keep optics row 0 only as a fallback default when --in-mics is not provided.
+        o0 = blocks["optics"].rows[0]
         for k in ("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize", "_rlnImagePixelSize"):
             if o0.get(k):
                 default_angpix = float(o0[k])

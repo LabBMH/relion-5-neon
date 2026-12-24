@@ -15,7 +15,6 @@ import numpy as np
 
 def _load_daemon_module():
     """Load neon_tools/topaz/daemon.py with lightweight stubs if torch/topaz are absent."""
-    saved = {}
     stubs = {}
 
     def _ensure_stub(name, attrs=None):
@@ -97,7 +96,7 @@ class TestTopazDaemonArgs(unittest.TestCase):
 
     def test_supported_flags_parsed(self):
         parsed = self.daemon._parse_extra_extract_args(
-            "-t 0.5 -r 12 -x 4 -s 2 -p 512 --batch-size 8 -m resnet8 -j 6 -d -1 -f -fl 30"
+            "-t 0.5 -r 12 -x 4 -s 2 -p 512 --batch-size 8 -m resnet8 -j 6 -d -1 -f --filaments_length 30"
         )
         self.assertEqual(parsed["threshold"], 0.5)
         self.assertEqual(parsed["radius"], 12)
@@ -110,6 +109,14 @@ class TestTopazDaemonArgs(unittest.TestCase):
         self.assertEqual(parsed["device"], -1)
         self.assertTrue(parsed["do_filaments"])
         self.assertEqual(parsed["filaments_length"], 30)
+        self.assertEqual(self.daemon._parse_extra_extract_args("-fl 24")["filaments_length"], 24)
+        self.assertEqual(self.daemon._parse_extra_extract_args("-t -3.5")["threshold"], -3.5)
+
+    def test_main_accepts_extra_args_starting_with_main_flags(self):
+        # Verify --extra-args=-p 512 --unknown parses as value of --extra-args (not main()'s -p)
+        # and returns 2 from strict _parse_extra_extract_args rather than SystemExit from argparse.
+        rc = self.daemon.main(["--socket", "/tmp/unused.sock", "--extra-args=-p 512 --unknown 1"])
+        self.assertEqual(rc, 2)
 
     def test_unknown_flag_raises_value_error(self):
         with self.assertRaises(ValueError):
