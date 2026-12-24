@@ -103,27 +103,15 @@ def _prepare_polishing_gain(gain_path: str, gain_rot: int, gain_flip: int, out_d
     if int(gain_rot) % 4 == 0 and int(gain_flip) == 0:
         return gain_path
     import mrcfile  # type: ignore
+    from .perf_io import load_gain_as_mrc_orientation, orient_gain_relion
 
     gsrc = Path(gain_path).resolve()
-    if gsrc.suffix.lower() in (".mrc", ".mrcs", ".gain"):
-        with mrcfile.open(gsrc, permissive=True) as fh:
-            arr = np.asarray(fh.data, dtype=np.float32)
-    else:
-        import tifffile  # type: ignore
-
-        arr = np.asarray(tifffile.imread(str(gsrc)), dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[0]
-    if int(gain_rot) % 4:
-        arr = np.rot90(arr, k=-(int(gain_rot) % 4))
-    if int(gain_flip) == 1:
-        arr = np.flipud(arr)
-    elif int(gain_flip) == 2:
-        arr = np.fliplr(arr)
+    arr = load_gain_as_mrc_orientation(gsrc)
+    arr = orient_gain_relion(arr, gain_rot=int(gain_rot), gain_flip=int(gain_flip))
     dst = out_dir / "gain_relion.mrc"
     dst.parent.mkdir(parents=True, exist_ok=True)
     with mrcfile.new(str(dst), overwrite=True) as out:
-        out.set_data(np.ascontiguousarray(arr, dtype=np.float32))
+        out.set_data(arr)
     return relion_project_relpath(dst)
 
 

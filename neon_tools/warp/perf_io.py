@@ -470,6 +470,60 @@ def atomic_copy_file(src: Path, dst: Path) -> None:
                 pass
 
 
+def is_tiff_file(path: Path) -> bool:
+    """Return True if *path* starts with a classic TIFF or BigTIFF magic header.
+
+    Falcon 4/4i `.gain` files are TIFF containers despite their `.gain` suffix,
+    while legacy `.gain` files may be MRC. Sniffing the 4-byte magic handles both
+    unambiguously, matching RELION's Image::openFile / rwTIFF semantics.
+    """
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(4)
+    except OSError:
+        magic = b""
+    if magic in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        return True
+    return path.suffix.lower() in (".tif", ".tiff")
+
+
+def load_gain_as_mrc_orientation(gain_path: Path) -> np.ndarray:
+    """Load a 2D float32 gain reference in RELION/MRC bottom-up row orientation.
+
+    TIFF images (including Falcon 4/4i `.gain` TIFF files) are flipped vertically
+    (`np.flipud`) to match RELION's `rwTIFF.h` bottom-up row convention.
+    """
+    gsrc = Path(gain_path)
+    if is_tiff_file(gsrc):
+        import tifffile  # type: ignore
+
+        arr = np.asarray(tifffile.imread(str(gsrc)), dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[0]
+        arr = np.flipud(arr)
+    else:
+        import mrcfile  # type: ignore
+
+        with mrcfile.open(str(gsrc), permissive=True) as fh:
+            arr = np.asarray(fh.data, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[0]
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def orient_gain_relion(arr: np.ndarray, gain_rot: int = 0, gain_flip: int = 0) -> np.ndarray:
+    """Apply RELION's exact gain rotation-then-flip convention (src/motioncorr_runner.cpp:1735-1767)."""
+    out = arr
+    rot = int(gain_rot) % 4
+    if rot:
+        out = np.rot90(out, k=-rot)
+    if int(gain_flip) == 1:
+        out = np.flipud(out)
+    elif int(gain_flip) == 2:
+        out = np.fliplr(out)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
 def stage_gain_corrected_movie_streaming(
     raw_movie: Path,
     gain_path: Path,

@@ -369,6 +369,45 @@ class TestWarpCore(unittest.TestCase):
                     f"Mismatch for rot={rot} flip={flip} -> (fx={fx}, fy={fy}, t={transpose})",
                 )
 
+    def test_prepare_polishing_gain_mrc_tiff_and_falcon_gain(self) -> None:
+        import mrcfile
+        import numpy as np
+        import tifffile
+        from warp.motion_ctf import _prepare_polishing_gain
+
+        rng = np.random.default_rng(19)
+        mrc_gain = rng.uniform(0.8, 1.2, (6, 8)).astype(np.float32)
+        # On-disk TIFF stores rows top-down; RELION flips Y on read so TIFF flipud(mrc_gain) == mrc_gain in RELION
+        tiff_disk = np.flipud(mrc_gain).copy()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mrc_path = root / "g.mrc"
+            tif_path = root / "g.tif"
+            gain_path = root / "g.gain"
+            with mrcfile.new(str(mrc_path), overwrite=True) as fh:
+                fh.set_data(mrc_gain)
+            tifffile.imwrite(str(tif_path), tiff_disk, photometric="minisblack")
+            tifffile.imwrite(str(gain_path), tiff_disk, photometric="minisblack")
+
+            for rot, flip in ((1, 0), (2, 1), (3, 2), (0, 1)):
+                expected = np.rot90(mrc_gain, k=-rot) if rot else mrc_gain.copy()
+                if flip == 1:
+                    expected = np.flipud(expected)
+                elif flip == 2:
+                    expected = np.fliplr(expected)
+
+                for tag, src in (("mrc", mrc_path), ("tif", tif_path), ("gain", gain_path)):
+                    out_dir = root / f"out_{tag}_{rot}_{flip}"
+                    _prepare_polishing_gain(str(src), rot, flip, out_dir)
+                    with mrcfile.open(str(out_dir / "gain_relion.mrc"), permissive=True) as fh:
+                        got = np.asarray(fh.data, dtype=np.float32).squeeze()
+                    self.assertEqual(got.shape, expected.shape, f"{tag} rot={rot} flip={flip}")
+                    self.assertTrue(
+                        np.allclose(got, expected, atol=1e-6),
+                        f"Polishing gain mismatch for {tag} rot={rot} flip={flip}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
