@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/pipeline_jobs.h"
+#include <cstdlib>
 #include <sys/stat.h>
 #include <unistd.h>
 
