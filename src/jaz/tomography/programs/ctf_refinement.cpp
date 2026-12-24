@@ -265,7 +265,11 @@ bool CtfRefinementProgram::initGpuDevice(
 	{
 		if (verbose)
 		{
-			Log::print("RELION_TOMO_CTF_GPU=0: forcing CPU fallback.");
+			if (neon_env::stockParity())
+				Log::print(std::string("RELION_STOCK_PARITY=1: forcing CPU fallback for ")
+				           + (prog_name ? prog_name : "relion_tomo_refine_ctf") + ".");
+			else
+				Log::print("RELION_TOMO_CTF_GPU=0: forcing CPU fallback.");
 		}
 		return false;
 	}

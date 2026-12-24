@@ -1596,7 +1596,12 @@ void MotioncorrRunner::initialiseResolveOwnGpu()
 	if (gpu_flag_present && isMotionCorrEnvFlagTrue("RELION_NO_GPU_MOTIONCORR"))
 	{
 		if (verb > 0)
-			std::cout << " + RELION_NO_GPU_MOTIONCORR is set - running --use_own on CPU." << std::endl;
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running --use_own on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_MOTIONCORR is set - running --use_own on CPU." << std::endl;
+		}
 		do_gpu_own = false;
 		return;
 	}

@@ -335,6 +335,8 @@ void Postprocessing::read(int argc, char **argv)
 		nr_threads = 1;
 	do_gpu = parser.checkOption("--gpu", "Use available GPU resources for exact-FP64 post-processing / local resolution (optional device ids: \"\", \"0\", \"0:1\")");
 	gpu_ids = parser.getOption("--gpu", "Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+	if (gpu_ids.rfind("--", 0) == 0)
+		gpu_ids = "default";
 	free_gpu_memory_mb = textToDouble(parser.getOption("--free_gpu_memory", "GPU device memory (in Mb) to leave free after allocation", "0"));
 	if (!std::isfinite(free_gpu_memory_mb) || free_gpu_memory_mb < 0.0 || free_gpu_memory_mb > 1e12)
 		REPORT_ERROR("Postprocessing::read ERROR: Invalid --free_gpu_memory value.");
@@ -409,6 +411,18 @@ void Postprocessing::clear()
 
 void Postprocessing::initialise()
 {
+	if (do_gpu && neon_env::disableFlag("RELION_NO_GPU_POSTPROCESS"))
+	{
+		if (verb > 0)
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running post-processing on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_POSTPROCESS is set: running post-processing on CPU." << std::endl;
+		}
+		do_gpu = false;
+	}
+
 	// Check if input is a tomo optimisation set file
 	if (fn_OS != "")
 	{
@@ -745,6 +759,10 @@ bool Postprocessing::getMask()
 				cfg.gpu_dev_id = devs[0];
 				cfg.min_free_bytes = min_free_gpu_bytes;
 				used_gpu_mask = cudaMaskCreateFromVolume3D(MULTIDIM_ARRAY(bin_mask), NULL, cfg);
+			}
+			if (!used_gpu_mask && verb > 0)
+			{
+				std::cerr << " + NOTE: GPU --auto_mask unavailable; using multi-threaded CPU." << std::endl;
 			}
 		}
 #endif
@@ -3163,6 +3181,12 @@ void Postprocessing::run()
 	// When do_ampl_corr == true, preserve stock disk re-reads for exact parity!
 	if (do_ampl_corr)
 	{
+		if (do_gpu)
+		{
+			if (verb > 0)
+				std::cout << " + NOTE: --ampl_corr runs on CPU for exact stock parity." << std::endl;
+			do_gpu = false;
+		}
 		correctRadialAmplitudeDistribution(I1());
 		correctRadialAmplitudeDistribution(I2());
 

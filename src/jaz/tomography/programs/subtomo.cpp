@@ -2053,8 +2053,15 @@ void SubtomoProgram::processTomograms(
 		}
 		else if (verbosity > 0)
 		{
-			Log::print("relion_tomo_subtomo: GPU disabled via RELION_TOMO_SUBTOMO_GPU=0 (or RELION_STOCK_PARITY=1); running on CPU.");
+			if (neon_env::stockParity())
+				Log::print("relion_tomo_subtomo: RELION_STOCK_PARITY=1: running on CPU.");
+			else
+				Log::print("relion_tomo_subtomo: GPU disabled via RELION_TOMO_SUBTOMO_GPU=0; running on CPU.");
 		}
+	}
+	else if (do_gpu && do_real_subtomo && verbosity > 0)
+	{
+		Log::print("relion_tomo_subtomo: --real_subtomo runs on CPU; skipping GPU initialization.");
 	}
 
 	if (use_gpu)

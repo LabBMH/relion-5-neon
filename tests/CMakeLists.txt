@@ -11,6 +11,7 @@ add_executable(tests
 		cpu_refine_kernels.cpp
 		cpu_utils_tomo.cpp
 		gpu_coverage_w5.cpp
+		v5013_gpu_fallback_tests.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
@@ -88,6 +89,10 @@ if (Python3_FOUND)
 	add_test(NAME cli_nan_pixel_error
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_nan_pixel_error.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_nan_pixel_error PROPERTIES TIMEOUT 120)
+
+	add_test(NAME cli_gpu_fallback_hygiene
+		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_gpu_fallback_hygiene.py ${RELION_TEST_BIN_DIR})
+	set_tests_properties(cli_gpu_fallback_hygiene PROPERTIES TIMEOUT 180)
 
 	if (CUDA)
 		add_test(NAME cli_refine_gpu_vs_cpu

@@ -1528,8 +1528,10 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 	if (isMpiActive())
 		MPI_Barrier(MPI_COMM_WORLD);
 
-	// Strictly opt-in --gpu device resolution: ZERO CUDA calls unless --gpu explicitly passed!
-	// Always check RELION_STOCK_PARITY and RELION_NO_GPU_SUBTRACT BEFORE any CUDA call.
+	opt.read(fn_opt, rank, true); // true means: prevent prereading all particle images
+
+	// Strictly opt-in --gpu device resolution: ZERO CUDA calls unless --gpu explicitly passed
+	// AND the model is GPU-eligible! Check RELION_STOCK_PARITY / RELION_NO_GPU_SUBTRACT first.
 	gpu_dev_id = -1;
 	resolved_gpu_devices.clear();
 	if (do_gpu && isNoGpuSubtractEnvSet())
@@ -1542,6 +1544,22 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 				std::cout << " + RELION_NO_GPU_SUBTRACT is set - running on CPU." << std::endl;
 		}
 		do_gpu = false;
+	}
+	if (do_gpu)
+	{
+		const bool sub_gpu_eligible = (opt.mymodel.ref_dim == 3 && opt.mymodel.data_dim == 2 &&
+		    (opt.mymodel.interpolator == TRILINEAR || opt.mymodel.interpolator == NEAREST_NEIGHBOUR));
+		if (!sub_gpu_eligible)
+		{
+			if (verb > 0)
+			{
+				std::cout << " + NOTE: GPU particle subtraction requires 3D references with 2D particles "
+				          << "and trilinear/nearest-neighbour interpolation (found ref_dim=" << opt.mymodel.ref_dim
+				          << ", data_dim=" << opt.mymodel.data_dim << "); running on CPU." << std::endl;
+			}
+			do_gpu = false;
+			gpu_dev_id = -1;
+		}
 	}
 #ifdef _CUDA_ENABLED
 	if (do_gpu)
@@ -1582,8 +1600,6 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 		do_gpu = false;
 	}
 #endif
-
-	opt.read(fn_opt, rank, true); // true means: prevent prereading all particle images
 
 	// Overwrite the particles STAR file with a smaller subset
 	if (fn_sel != "")

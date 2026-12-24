@@ -1817,6 +1817,13 @@ void Preprocessing::initialise()
 	{
 		if (isNoGpuPreprocessEnvSet())
 		{
+			if (verb > 0)
+			{
+				if (neon_env::stockParity())
+					std::cout << " + RELION_STOCK_PARITY=1: running preprocessing on CPU (--j " << nr_threads << ")." << std::endl;
+				else
+					std::cout << " + RELION_NO_GPU_PREPROCESS is set: running preprocessing on CPU (--j " << nr_threads << ")." << std::endl;
+			}
 			do_gpu = false;
 		}
 		else
@@ -1828,6 +1835,18 @@ void Preprocessing::initialise()
 			const bool eligible_operate = (!do_extract && fn_operate_in != "") && do_rescale;
 			if (!eligible_extract && !eligible_operate)
 			{
+				if (verb > 0)
+				{
+					const char *reason = (do_extract && dimensionality != 2)
+						? "3D subtomogram extraction"
+						: (do_extract_helix && !helix_gpu_ok)
+							? "RELION_HELIX_GPU_OPT=0"
+							: ((!do_extract && fn_operate_in != "" && !do_rescale)
+								? "--operate_on without --scale"
+								: "non-FFT extraction with RELION_PREPROCESS_OPT=0");
+					std::cout << " + NOTE: GPU preprocessing skipped (" << reason
+					          << "); running on CPU (--j " << nr_threads << ")." << std::endl;
+				}
 				// Helical, 3D subtomograms, or legacy non-FFT extraction stay on CPU --j (zero CUDA calls!)
 				do_gpu = false;
 			}
@@ -5268,6 +5287,12 @@ void Preprocessing::runOperateOnInputFile()
 			std::cerr << " + WARNING: GPU --operate_on unavailable (" << fail_reason
 			          << "); falling back to CPU (--j " << nr_threads << ")." << std::endl;
 		}
+	}
+	else if (do_gpu && do_rescale && verb > 0)
+	{
+		std::cout << " + NOTE: GPU --operate_on requires square even input/output box sizes "
+		          << "(got " << in_nx << "x" << in_ny << " -> " << out_nx << "x" << out_ny
+		          << "); running on CPU (--j " << nr_threads << ")." << std::endl;
 	}
 #endif
 

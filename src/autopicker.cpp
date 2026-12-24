@@ -1337,6 +1337,40 @@ void AutoPicker::deviceInitialise()
 	if (!do_gpu)
 		return;
 
+	if (do_read_fom_maps && !do_topaz_train && !do_topaz_extract)
+	{
+		if (verb > 0)
+			std::cout << " + NOTE: --read_fom_maps runs on CPU; skipping GPU initialization." << std::endl;
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
+#ifdef _CUDA_ENABLED
+	if (do_LoG)
+	{
+		if (do_write_fom_maps)
+		{
+			if (verb > 0)
+				std::cout << " + NOTE: --LoG with --write_fom_maps runs on CPU; skipping GPU initialization." << std::endl;
+			do_gpu = false;
+			device_id = -1;
+			return;
+		}
+		if (neon_env::mode("RELION_AUTOPICK_LOG_GPU", 1, 2) == 0)
+		{
+			if (verb > 0)
+			{
+				std::cout << " + NOTE: "
+				          << (neon_env::stockParity() ? "RELION_STOCK_PARITY=1" : "RELION_AUTOPICK_LOG_GPU=0")
+				          << ": --LoG running on CPU; skipping GPU initialization." << std::endl;
+			}
+			do_gpu = false;
+			device_id = -1;
+			return;
+		}
+	}
+#endif
+
 #ifdef _CUDA_ENABLED
 	if (!cudaResolveGpuDevices(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
 	{
@@ -4462,8 +4496,16 @@ void AutoPicker::autoPickLoGOneMicrographCore(
 					out_fom,
 					out_sz,
 					log_dev);
-				if (do_log_gpu_chk && !log_gpu_done)
+				if (!log_gpu_done)
+				{
+					static std::atomic<bool> log_gpu_fallback_warned(false);
+					if (verb > 0 && !log_gpu_fallback_warned.exchange(true))
+					{
+						std::cerr << " + WARNING: GPU LoG autopicking unavailable/failed (e.g. insufficient VRAM) on micrograph "
+						          << fn_mic << "; falling back to CPU." << std::endl;
+					}
 					do_log_gpu_chk = false;
+				}
 			}
 		}
 		if (!log_gpu_done || do_log_gpu_chk)

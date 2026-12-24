@@ -30,6 +30,7 @@
 #include <src/mask.h>
 #include <src/time.h>
 #include <src/helix.h>
+#include <src/neon_env.h>
 #ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_reconstruct.h>
 #include <src/acc/cuda/cuda_mask_create.h>
@@ -75,6 +76,8 @@ class mask_create_parameters
 		n_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		do_gpu = parser.checkOption("--gpu", "Use GPU acceleration (opt-in; exact FP64)");
 		gpu_ids = parser.getOption("--gpu", "Device ids to use (e.g. \"0\")", "default");
+		if (gpu_ids.rfind("--", 0) == 0)
+			gpu_ids = "default";
 		free_gpu_memory_mb = textToInteger(parser.getOption("--free_gpu_memory", "Minimum free GPU memory in MB to leave untouched", "0"));
 
 		int denovo_section = parser.addSection("De novo mask creation");
@@ -99,6 +102,15 @@ class mask_create_parameters
 		n_threads = std::max(1, n_threads);
 		relionInitCpuThreading(n_threads);
 		free_gpu_memory_mb = std::max(0, free_gpu_memory_mb);
+
+		if (do_gpu && neon_env::disableFlag("RELION_NO_GPU_MASK"))
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running mask creation on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_MASK is set: running mask creation on CPU." << std::endl;
+			do_gpu = false;
+		}
 
 #ifndef _CUDA_ENABLED
 		if (do_gpu)
@@ -193,6 +205,7 @@ class mask_create_parameters
 				invert_done_on_gpu = do_invert;
 				return;
 			}
+			std::cerr << " + NOTE: GPU de novo mask creation unavailable; falling back to CPU." << std::endl;
 		}
 #endif
 		(void)use_gpu;
@@ -377,6 +390,11 @@ class mask_create_parameters
 				invert_done_on_gpu = do_invert;
 				return;
 			}
+			std::cerr << " + NOTE: GPU mask creation unavailable; falling back to CPU." << std::endl;
+		}
+		else if (use_gpu)
+		{
+			std::cout << " + NOTE: GPU mask creation requires a single 3D volume (and square XY when --lowpass > 0); running on CPU." << std::endl;
 		}
 #endif
 		(void)use_gpu;

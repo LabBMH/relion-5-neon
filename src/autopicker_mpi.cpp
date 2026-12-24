@@ -20,6 +20,7 @@
 
 #include "src/autopicker_mpi.h"
 #include "src/mpi_shm_util.h"
+#include "src/neon_env.h"
 #include "src/topaz_daemon.h"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_reconstruct.h"
@@ -219,53 +220,96 @@ void AutoPickerMpi::deviceInitialise()
 	if (!do_gpu)
 		return;
 
-	int local_gpu_ok = 1;
+	// Encode local GPU eligibility across ranks so all ranks ALWAYS participate in MPI_Allreduce:
+	//   2 = GPU eligible and device resolved
+	//   1 = CPU fallback by mode/flag/env (never touches CUDA)
+	//   0 = no usable GPU device resolved
+	int local_gpu_state = 2;
+	std::string cpu_fallback_reason;
+
+	if (do_read_fom_maps && !do_topaz_train && !do_topaz_extract)
+	{
+		local_gpu_state = 1;
+		cpu_fallback_reason = "--read_fom_maps runs on CPU";
+	}
 #ifdef _CUDA_ENABLED
-	if (!cudaResolveGpuDevices(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
+	else if (do_LoG)
 	{
-		local_gpu_ok = 0;
-	}
-#elif defined _HIP_ENABLED
-	int devCount = 0;
-	accGPUGetDeviceCount(&devCount);
-	std::vector<int> parsed;
-	if (devCount > 0 && parseGpuIdsMpiNoCuda(gpu_ids, parsed))
-	{
-		for (size_t i = 0; i < parsed.size(); i++)
+		if (do_write_fom_maps)
 		{
-			if (parsed[i] >= 0 && parsed[i] < devCount)
-				resolved_gpu_devices.push_back(parsed[i]);
+			local_gpu_state = 1;
+			cpu_fallback_reason = "--LoG with --write_fom_maps runs on CPU";
 		}
-	}
-	if (resolved_gpu_devices.empty())
-	{
-		local_gpu_ok = 0;
-	}
-#else
-	if (do_topaz_train || do_topaz_extract)
-	{
-		if (!parseGpuIdsMpiNoCuda(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
+		else if (neon_env::mode("RELION_AUTOPICK_LOG_GPU", 1, 2) == 0)
 		{
-			local_gpu_ok = 0;
+			local_gpu_state = 1;
+			cpu_fallback_reason = neon_env::stockParity()
+				? "RELION_STOCK_PARITY=1 (--LoG running on CPU)"
+				: "RELION_AUTOPICK_LOG_GPU=0 (--LoG running on CPU)";
 		}
-	}
-	else
-	{
-		local_gpu_ok = 0;
 	}
 #endif
 
-	// Synchronize GPU availability across all MPI ranks so heterogeneous nodes
-	// never diverge between GPU and CPU collective paths.
-	int all_gpu_ok = 0;
-	MPI_Allreduce(&local_gpu_ok, &all_gpu_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-	if (all_gpu_ok == 0)
+	if (local_gpu_state == 2)
 	{
 #ifdef _CUDA_ENABLED
-		if (node->isLeader())
-			std::cerr << " + WARNING: No usable CUDA devices found on one or more MPI ranks for --gpu \"" << gpu_ids
-			          << "\"; falling back cleanly to CPU on all ranks (zero silent GPU hijack)." << std::endl;
+		if (!cudaResolveGpuDevices(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
+		{
+			local_gpu_state = 0;
+		}
+#elif defined _HIP_ENABLED
+		int devCount = 0;
+		accGPUGetDeviceCount(&devCount);
+		std::vector<int> parsed;
+		if (devCount > 0 && parseGpuIdsMpiNoCuda(gpu_ids, parsed))
+		{
+			for (size_t i = 0; i < parsed.size(); i++)
+			{
+				if (parsed[i] >= 0 && parsed[i] < devCount)
+					resolved_gpu_devices.push_back(parsed[i]);
+			}
+		}
+		if (resolved_gpu_devices.empty())
+		{
+			local_gpu_state = 0;
+		}
+#else
+		if (do_topaz_train || do_topaz_extract)
+		{
+			if (!parseGpuIdsMpiNoCuda(gpu_ids, resolved_gpu_devices) || resolved_gpu_devices.empty())
+			{
+				local_gpu_state = 0;
+			}
+		}
+		else
+		{
+			local_gpu_state = 0;
+		}
 #endif
+	}
+
+	// Synchronize GPU availability across all MPI ranks so heterogeneous nodes or
+	// asymmetric env vars never deadlock or diverge between GPU and CPU collective paths.
+	int all_gpu_state = 0;
+	MPI_Allreduce(&local_gpu_state, &all_gpu_state, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+	if (all_gpu_state < 2)
+	{
+		if (node->isLeader())
+		{
+			if (all_gpu_state == 1)
+			{
+				std::cout << " + NOTE: "
+				          << (cpu_fallback_reason.empty() ? std::string("GPU disabled by env/mode on one or more MPI ranks") : cpu_fallback_reason)
+				          << "; skipping GPU initialization on all ranks." << std::endl;
+			}
+#ifdef _CUDA_ENABLED
+			else
+			{
+				std::cerr << " + WARNING: No usable CUDA devices found on one or more MPI ranks for --gpu \"" << gpu_ids
+				          << "\"; falling back cleanly to CPU on all ranks (zero silent GPU hijack)." << std::endl;
+			}
+#endif
+		}
 		resolved_gpu_devices.clear();
 		do_gpu = false;
 		device_id = -1;

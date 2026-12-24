@@ -42,6 +42,7 @@
 #include <src/pool_prefetch.h>
 #include <src/time.h>
 #include <src/acc/settings.h>
+#include <src/neon_env.h>
 
 #ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_reconstruct.h>
@@ -269,6 +270,18 @@ void CtfRefiner::init()
 
 	// Resolve target CUDA device ONLY when --gpu is explicitly passed (ZERO CUDA calls otherwise!)
 	gpu_dev_id = -1;
+	if (do_gpu && neon_env::disableFlag("RELION_NO_GPU_CTF"))
+	{
+		if (verb > 0)
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running CtfRefine on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_CTF is set: running CtfRefine on CPU." << std::endl;
+		}
+		do_gpu = false;
+		gpu_dev_id = -1;
+	}
 #ifdef _CUDA_ENABLED
 	if (do_gpu)
 	{
@@ -276,11 +289,6 @@ void CtfRefiner::init()
 		if (cudaResolveGpuDevices(gpu_ids, devs) && !devs.empty())
 		{
 			gpu_dev_id = devs[static_cast<size_t>(mpi_rank) % devs.size()];
-			if (verb > 0)
-			{
-				std::cout << " + Using opt-in GPU acceleration (--gpu " << gpu_ids
-				          << "), rank " << mpi_rank << " assigned CUDA device " << gpu_dev_id << std::endl;
-			}
 		}
 		else
 		{
@@ -478,6 +486,31 @@ void CtfRefiner::init()
 
 	// Stage 2: Load & 3D-FFT half-map projectors ONLY if unfinished micrographs remain to be processed
 	const bool any_fit = do_defocus_fit || do_bfac_fit || do_tilt_fit || do_aberr_fit || do_mag_fit;
+	if (do_gpu)
+	{
+		const bool ctf_pad_blocks_gpu = do_ctf_padding && (do_tilt_fit || do_mag_fit);
+		const bool box_ok = obsModel.hasBoxSizes && obsModel.allBoxSizesIdentical()
+		                 && obsModel.numberOfOpticsGroups() > 0;
+		const bool box_even = box_ok && (obsModel.getBoxSize(0) > 0) && ((obsModel.getBoxSize(0) % 2) == 0);
+		if (!any_fit || unfinishedMdts.empty() || ctf_pad_blocks_gpu || !box_ok || !box_even)
+		{
+			if (verb > 0 && any_fit && !unfinishedMdts.empty())
+			{
+				const char* reason = ctf_pad_blocks_gpu
+					? "--ctf_pad active for tilt/mag"
+					: (!box_ok ? "mixed or missing optics box sizes" : "odd box size");
+				std::cout << " + GPU Tier 2 skipped (" << reason
+				          << "); running CtfRefine on CPU (0 MiB GPU context)." << std::endl;
+			}
+			do_gpu = false;
+			gpu_dev_id = -1;
+		}
+		else if (verb > 0)
+		{
+			std::cout << " + Using opt-in GPU acceleration (--gpu " << gpu_ids
+			          << "), rank " << mpi_rank << " assigned CUDA device " << gpu_dev_id << std::endl;
+		}
+	}
 	if (any_fit && !unfinishedMdts.empty())
 	{
 		reference.loadProjectors(verb, debug, nr_omp_threads, do_gpu, gpu_dev_id, min_free_gpu_bytes);
@@ -669,6 +702,11 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 					std::cout << " + GPU Tier 2 inactive (" << fail_reason
 					          << "); continuing with fast CPU execution." << std::endl;
 				}
+			}
+			else if (verb > 0)
+			{
+				std::cout << " + GPU Tier 2 skipped (odd or invalid box size " << gpu_box_size
+				          << "); continuing with fast CPU execution." << std::endl;
 			}
 		}
 		else if (verb > 0)

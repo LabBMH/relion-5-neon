@@ -171,7 +171,12 @@ void MotionRefiner::init()
 	if (do_gpu && isNoGpuMotionEnvSet())
 	{
 		if (verb > 0)
-			std::cout << " + RELION_NO_GPU_MOTION is set - running on CPU." << std::endl;
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running Polish on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_MOTION is set - running on CPU." << std::endl;
+		}
 		do_gpu = false;
 	}
 #ifdef _CUDA_ENABLED

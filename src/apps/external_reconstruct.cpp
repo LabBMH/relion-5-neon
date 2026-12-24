@@ -239,6 +239,10 @@ class ext_recons_parameters
 		{
 			if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
 			{
+				if (neon_env::stockParity())
+					std::cout << " + RELION_STOCK_PARITY=1: running external reconstruction on CPU." << std::endl;
+				else
+					std::cout << " + RELION_NO_GPU_RECONSTRUCT is set: running external reconstruction on CPU." << std::endl;
 				use_gpu = false;
 			}
 			else

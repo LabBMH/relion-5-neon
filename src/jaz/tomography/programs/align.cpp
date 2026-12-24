@@ -181,11 +181,22 @@ bool AlignProgram::initGpuDevice(
 	use_gpu = false;
 	if (!do_gpu) return false;
 
+	if (!do_motion && shiftOnly && globalShift)
+	{
+		if (verbose)
+		{
+			Log::print(std::string(prog_name ? prog_name : "relion_tomo_align")
+			           + ": --shift_only (global shift) runs on CPU; skipping GPU initialization.");
+		}
+		return false;
+	}
+
 	if (relion_tomo::stockBugCompat())
 	{
 		if (verbose)
 		{
-			Log::print("RELION_TOMO_STOCK_BUG_COMPAT=1: forcing CPU fallback for relion_tomo_align.");
+			Log::print(std::string("RELION_TOMO_STOCK_BUG_COMPAT=1: forcing CPU fallback for ")
+			           + (prog_name ? prog_name : "relion_tomo_align") + ".");
 		}
 		return false;
 	}
@@ -195,7 +206,11 @@ bool AlignProgram::initGpuDevice(
 	{
 		if (verbose)
 		{
-			Log::print("RELION_TOMO_ALIGN_GPU=0: forcing CPU fallback.");
+			if (neon_env::stockParity())
+				Log::print(std::string("RELION_STOCK_PARITY=1: forcing CPU fallback for ")
+				           + (prog_name ? prog_name : "relion_tomo_align") + ".");
+			else
+				Log::print("RELION_TOMO_ALIGN_GPU=0: forcing CPU fallback.");
 		}
 		return false;
 	}

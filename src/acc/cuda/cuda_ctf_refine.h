@@ -31,7 +31,7 @@
 #include "src/complex.h"
 
 // Runtime toggle for SPA-U2 CtfRefine --gpu optimizations (RELION_CTF_GPU_OPT):
-//   0 = legacy Tier 2 GPU kernels & synchronous batch staging (forced under RELION_STOCK_PARITY=1 or -DCUDA=OFF)
+//   0 = legacy Tier 2 GPU kernels & synchronous batch staging (note: RELION_STOCK_PARITY=1 disables CtfRefine --gpu completely in CtfRefiner::init())
 //   1 = register-lean specialized L-BFGS kernels + precomputed gamma0/(kf*env) folding,
 //       GPU-resident 1D solver for decoupled fpfff mode, zero-atomic pixel-stationary Stage B kernels,
 //       double-buffered pinned staging, and skipped redundant compact P2/OP D2H [default]

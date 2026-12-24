@@ -30,7 +30,12 @@
 #include <src/healpix_sampling.h>
 #include <src/transformations.h>
 #include <src/acc/cuda/cuda_helix.h>
+#include <src/neon_env.h>
 #include <cctype>
+#include <cstdlib>
+#ifdef _CUDA_ENABLED
+#include <cuda_runtime.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -187,6 +192,7 @@ public:
 
 	// Number of OpenMP threads and optional GPU device ID for --impose / --search
 	int nr_threads;
+	bool do_gpu;
 	std::string fn_gpu;
 
 	// Verbosity?
@@ -195,6 +201,7 @@ public:
 	void initBoolOptions()
 	{
 		show_usage_for_an_option = false;
+		do_gpu = false;
 
 		do_extract_coords_relion = false;
 		do_extract_coords_ximdisp = false;
@@ -355,7 +362,10 @@ public:
 		Ydim = textToInteger(parser.getOption("--ydim", "Dimension Y (in pixels) of the micrographs", "4096"));
 		z_percentage = textToFloat(parser.getOption("--z_percentage", "Percentage of cropped length (along Z axis, 0.1~0.9)", "0.3"));
 		nr_threads = textToInteger(parser.getOption("--j", "Number of OpenMP threads (used by --impose and --search)", "1"));
-		fn_gpu = parser.getOption("--gpu", "Use CUDA GPU device ID for --impose and --search (optional, e.g. --gpu 0)", "");
+		do_gpu = parser.checkOption("--gpu", "Use CUDA GPU device ID for --impose and --search (optional, e.g. --gpu \"\" or --gpu 0)");
+		fn_gpu = parser.getOption("--gpu", "Use CUDA GPU device ID for --impose and --search (optional, e.g. --gpu \"\" or --gpu 0)", "default");
+		if (fn_gpu == "default" || fn_gpu.rfind("--", 0) == 0)
+			fn_gpu.clear();
 
 		RFLOAT tmp_RFLOAT = 0.;
 		if (rise_min_A > rise_max_A)
@@ -373,6 +383,84 @@ public:
 		parser.clear();
 		initBoolOptions();
 	};
+
+	void resolveHelixGpu(bool &use_gpu_out, int &dev_out) const
+	{
+		use_gpu_out = false;
+		dev_out = 0;
+		if (!do_gpu)
+			return;
+		if (fn_gpu == "false" || fn_gpu == "False")
+			return;
+
+		if (relion_helix::isStockParityEnv())
+		{
+			std::cout << " + RELION_STOCK_PARITY=1: running helical symmetry on CPU." << std::endl;
+			return;
+		}
+		if (relion_helix::symGpuMode() <= 0)
+		{
+			std::cout << " + RELION_HELIX_SYM_GPU=0 (or RELION_HELIX_OPT=0): running helical symmetry on CPU." << std::endl;
+			return;
+		}
+
+#ifdef _CUDA_ENABLED
+		std::vector<int> parsed_devs;
+		if (fn_gpu.empty())
+		{
+			parsed_devs.push_back(0);
+		}
+		else
+		{
+			size_t pos = 0;
+			const size_t len = fn_gpu.size();
+			while (pos < len)
+			{
+				while (pos < len && (fn_gpu[pos] == ':' || fn_gpu[pos] == ',' || std::isspace(static_cast<unsigned char>(fn_gpu[pos]))))
+					pos++;
+				if (pos >= len)
+					break;
+				size_t end = pos;
+				while (end < len && fn_gpu[end] != ':' && fn_gpu[end] != ',' && !std::isspace(static_cast<unsigned char>(fn_gpu[end])))
+					end++;
+				const std::string tok = fn_gpu.substr(pos, end - pos);
+				char *endptr = NULL;
+				long v = std::strtol(tok.c_str(), &endptr, 10);
+				if (endptr == tok.c_str() || *endptr != '\0' || v < 0 || v > 1000000L)
+				{
+					std::cerr << " + WARNING: Invalid --gpu device ID '" << fn_gpu
+					          << "'; falling back to CPU." << std::endl;
+					return;
+				}
+				parsed_devs.push_back(static_cast<int>(v));
+				pos = end;
+			}
+			if (parsed_devs.empty())
+				parsed_devs.push_back(0);
+		}
+		int dev_count = 0;
+		if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+		{
+			cudaGetLastError();
+			std::cerr << " + WARNING: No usable CUDA GPU found for --gpu; falling back to CPU." << std::endl;
+			return;
+		}
+		for (size_t di = 0; di < parsed_devs.size(); di++)
+		{
+			if (parsed_devs[di] < 0 || parsed_devs[di] >= dev_count)
+			{
+				std::cerr << " + WARNING: Requested --gpu device " << parsed_devs[di]
+				          << " is out of range (visible CUDA devices: " << dev_count
+				          << "); falling back to CPU." << std::endl;
+				return;
+			}
+		}
+		dev_out = parsed_devs[0];
+		use_gpu_out = true;
+#else
+		std::cerr << " + WARNING: RELION was compiled without CUDA - ignoring --gpu and running on CPU." << std::endl;
+#endif
+	}
 
 	void displayEmptyLine()
 	{
@@ -419,6 +507,13 @@ public:
 			REPORT_ERROR("Please specify one option!");
 		if (valid_options > 1)
 			REPORT_ERROR("Only one option can be specified at one time! valid_options = " + integerToString(valid_options));
+
+		if (do_gpu && !show_usage_for_an_option &&
+		    !do_impose_helical_symmetry && !do_local_search_helical_symmetry &&
+		    fn_gpu != "false" && fn_gpu != "False")
+		{
+			std::cerr << " + WARNING: --gpu is only supported for --impose and --search in relion_helix_toolbox; running on CPU." << std::endl;
+		}
 
 		if (do_extract_coords_relion || do_extract_coords_ximdisp || do_extract_coords_eman)
 		{
@@ -713,10 +808,9 @@ public:
 			if (nr_threads > 0)
 				omp_set_num_threads(nr_threads);
 #endif
-			const bool use_gpu_hlx = (!fn_gpu.empty() && fn_gpu != "false" && fn_gpu != "False");
+			bool use_gpu_hlx = false;
 			int gpu_dev_hlx = 0;
-			if (use_gpu_hlx && std::isdigit(static_cast<unsigned char>(fn_gpu[0])))
-				gpu_dev_hlx = std::atoi(fn_gpu.c_str());
+			resolveHelixGpu(use_gpu_hlx, gpu_dev_hlx);
 			imposeHelicalSymmetryInRealSpace(
 					img(),
 					pixel_size_A,
@@ -766,10 +860,9 @@ public:
 			if (nr_threads > 0)
 				omp_set_num_threads(nr_threads);
 #endif
-			const bool use_gpu_hlx = (!fn_gpu.empty() && fn_gpu != "false" && fn_gpu != "False");
+			bool use_gpu_hlx = false;
 			int gpu_dev_hlx = 0;
-			if (use_gpu_hlx && std::isdigit(static_cast<unsigned char>(fn_gpu[0])))
-				gpu_dev_hlx = std::atoi(fn_gpu.c_str());
+			resolveHelixGpu(use_gpu_hlx, gpu_dev_hlx);
 			localSearchHelicalSymmetry(
 					img(),
 					pixel_size_A,

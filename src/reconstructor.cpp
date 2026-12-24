@@ -171,13 +171,20 @@ void Reconstructor::initThreading()
 void Reconstructor::resolveGpuDevice(int rank)
 {
 	recon_gpu_id = 0;
+	if (!do_gpu)
+		return; // Strictly ZERO CUDA API calls when GPU is not requested
 	if (isNoGpuReconEnvSet())
 	{
+		if (verb > 0)
+		{
+			if (neon_env::stockParity())
+				std::cout << " + RELION_STOCK_PARITY=1: running reconstruction on CPU." << std::endl;
+			else
+				std::cout << " + RELION_NO_GPU_RECONSTRUCT is set: running reconstruction on CPU." << std::endl;
+		}
 		do_gpu = false;
 		return;
 	}
-	if (!do_gpu)
-		return; // Strictly ZERO CUDA API calls when GPU is not requested
 
 #ifdef _CUDA_ENABLED
 	std::vector<int> devs;
@@ -1253,6 +1260,23 @@ void Reconstructor::backproject(int rank, int size)
 				}
 			}
 		}
+		else if (verb > 0)
+		{
+			std::cout << " + NOTE: GPU 2D->3D backprojection requires uniform even box sizes "
+			          << "(box_ok=" << (box_ok ? "yes" : "no") << ", box=" << uniform_box
+			          << "); using multi-threaded CPU backprojection." << std::endl;
+		}
+	}
+	else if (do_gpu && verb > 0)
+	{
+		std::cout << " + NOTE: GPU 2D->3D backprojection skipped for this mode "
+		          << "(data_dim=" << data_dim << ", ref_dim=" << ref_dim
+		          << (do_ewald ? ", --ewald" : "")
+		          << (do_reconstruct_ctf ? ", --ctf_dim" : "")
+		          << (fn_noise != "" ? ", --noise" : "")
+		          << (fn_sub != "" ? ", --subtract" : "")
+		          << (read_weights ? ", --read_weights" : "")
+		          << "); using multi-threaded CPU backprojection." << std::endl;
 	}
 
 	if (gpu_bp_done)

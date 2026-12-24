@@ -451,7 +451,11 @@ bool ReconstructParticleProgram::initGpuDevice(
 	{
 		if (verbose)
 		{
-			Log::print("RELION_TOMO_RECON_PART_GPU=0: forcing CPU fallback.");
+			if (neon_env::stockParity())
+				Log::print(std::string("RELION_STOCK_PARITY=1: forcing CPU fallback for ")
+				           + (prog_name ? prog_name : "relion_tomo_reconstruct_particle") + ".");
+			else
+				Log::print("RELION_TOMO_RECON_PART_GPU=0: forcing CPU fallback.");
 		}
 		return false;
 	}
