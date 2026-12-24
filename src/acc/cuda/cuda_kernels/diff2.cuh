@@ -1840,6 +1840,14 @@ __device__ __forceinline__ void project3D_premul_bf(
 	float offY, float offZ,
 	float &real, float &imag)
 {
+	// At padding_factor == 1.0f, boundary pixels (maxR, +-1) sit on r2 == maxR2 + 1 where
+	// explicit FMA contraction vs standard C++ expression rounding decides truncation (P1B-03 / P3A-02).
+	// Match AccProjectorKernel::project3Dmodel / sample3D directly (uniform branch across warp).
+	if (pk.padding_factor == 1.0f)
+	{
+		pk.sample3D(e0 * fx + e1 * fy, e3 * fx + e4 * fy, e6 * fx + e7 * fy, real, imag);
+		return;
+	}
 	float xp = __fmaf_rn(e0, fx, __fmul_rn(e1, fy));
 	float yp = __fmaf_rn(e3, fx, __fmul_rn(e4, fy));
 	float zp = __fmaf_rn(e6, fx, __fmul_rn(e7, fy));

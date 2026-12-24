@@ -2,6 +2,7 @@
 // Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 #include <catch2/catch.hpp>
 
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -9,12 +10,16 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 #include "src/fftw_plan_cache.h"
 #include "src/local_cache.h"
+#include "src/metadata_table.h"
+#include "src/ml_optimiser.h"
 #include "src/mrcs_reader.h"
 #include "src/mrcs_writer.h"
 
@@ -392,4 +397,141 @@ TEST_CASE("AlignedPlanCache2D and AlignedFloatPlanCache2D preserve FFTW plan thr
 #else
 	CHECK(FourierTransformer::getFftwPlanThreads() == prev);
 #endif
+}
+
+TEST_CASE("P5-01 openExclusiveTempFile never overwrites existing file and flock guards sweeper", "[v5011][p501][io_cache]")
+{
+	char tmpl[] = "/tmp/relion_p501_XXXXXX";
+	char *dir = ::mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string root(dir);
+
+	// 1. Two rapid exclusive temp files with the same prefix MUST get distinct paths
+	std::string p1, p2;
+	int fd1 = relion_io::openExclusiveTempFile(root + "/mrcs", ".mrcs", p1, 0664, true);
+	REQUIRE(fd1 >= 0);
+	int fd2 = relion_io::openExclusiveTempFile(root + "/mrcs", ".mrcs", p2, 0664, true);
+	REQUIRE(fd2 >= 0);
+	CHECK(p1 != p2);
+	const char *msg1 = "PAYLOAD_A";
+	const char *msg2 = "PAYLOAD_B";
+	REQUIRE(::write(fd1, msg1, std::strlen(msg1)) == (ssize_t)std::strlen(msg1));
+	REQUIRE(::write(fd2, msg2, std::strlen(msg2)) == (ssize_t)std::strlen(msg2));
+
+	// 2. While fd1 holds LOCK_EX, a non-blocking LOCK_EX probe MUST fail (protecting cross-namespace live files)
+	int probe = ::open(p1.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	REQUIRE(probe >= 0);
+	CHECK(::flock(probe, LOCK_EX | LOCK_NB) == -1);
+	::close(probe);
+	::close(fd1);
+	::close(fd2);
+
+	// After fd1 closes, lock is released cleanly
+	probe = ::open(p1.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	REQUIRE(probe >= 0);
+	CHECK(::flock(probe, LOCK_EX | LOCK_NB) == 0);
+	::close(probe);
+
+	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
+}
+
+TEST_CASE("P5-03 Disk-full / RLIMIT_FSIZE STAR write throws and preserves pre-existing valid file", "[v5011][p503][io_cache]")
+{
+	char tmpl[] = "/tmp/relion_p503_XXXXXX";
+	char *dir = ::mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string root(dir);
+	const std::string star_path = root + "/particles.star";
+
+	// Pre-populate a known valid STAR file
+	const std::string orig_content = "\ndata_particles\n\nloop_\n_rlnImageName #1\n000001@orig.mrcs\n";
+	{
+		std::ofstream ofs(star_path, std::ios::binary);
+		ofs << orig_content;
+	}
+
+	// Fork child so RLIMIT_FSIZE cannot affect the parent Catch2 process
+	pid_t pid = ::fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0)
+	{
+		std::signal(SIGXFSZ, SIG_IGN);
+		struct rlimit rl{};
+		rl.rlim_cur = 64 * 1024; // 64 KiB cap
+		rl.rlim_max = 64 * 1024;
+		if (::setrlimit(RLIMIT_FSIZE, &rl) != 0)
+			::_exit(90);
+
+		MetaDataTable mdt;
+		mdt.setName("particles");
+		for (int i = 0; i < 6000; i++)
+		{
+			mdt.addObject();
+			mdt.setValue(EMDL_IMAGE_NAME, std::to_string(i + 1) + "@very_long_particle_stack_name_for_fsize_test.mrcs");
+		}
+		try
+		{
+			mdt.write(star_path);
+			::_exit(2); // BUG: silently succeeded despite EFBIG!
+		}
+		catch (const RelionError &)
+		{
+			::_exit(0); // Expected: threw cleanly without replacing orig file
+		}
+		catch (...)
+		{
+			::_exit(3);
+		}
+	}
+
+	int status = 0;
+	REQUIRE(::waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+
+	// Original STAR file MUST remain byte-for-byte identical, and .tmp cleaned up
+	std::ifstream ifs(star_path, std::ios::binary);
+	std::stringstream ss;
+	ss << ifs.rdbuf();
+	CHECK(ss.str() == orig_content);
+	CHECK_FALSE(exists(star_path + ".tmp"));
+
+	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
+}
+
+TEST_CASE("P5-05 sweepStaleAutoScratchDirs removes unlocked stale dirs and preserves locked live dirs", "[v5011][p505][io_cache]")
+{
+	char tmpl[] = "/tmp/relion_p505_XXXXXX";
+	char *dir = ::mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string root(dir);
+
+	const std::string stale_dir = root + "/relion_auto_stale_test";
+	const std::string live_dir = root + "/relion_auto_live_test";
+	REQUIRE(::mkdir(stale_dir.c_str(), 0700) == 0);
+	REQUIRE(::mkdir(live_dir.c_str(), 0700) == 0);
+
+	// Create unlocked lockfile + payload in stale_dir (simulates SIGKILL'd process)
+	{
+		std::ofstream lf(stale_dir + "/.relion_auto.lock");
+		std::ofstream pf(stale_dir + "/particles.mrcs");
+		pf << "stale_bytes";
+	}
+	// Hold LOCK_SH in live_dir (simulates live process)
+	int live_fd = ::open((live_dir + "/.relion_auto.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	REQUIRE(live_fd >= 0);
+	REQUIRE(::flock(live_fd, LOCK_SH | LOCK_NB) == 0);
+
+	MlOptimiser::sweepStaleAutoScratchDirs(root);
+
+	struct stat st{};
+	CHECK(::stat(stale_dir.c_str(), &st) != 0); // stale dir removed!
+	CHECK(::stat(live_dir.c_str(), &st) == 0);  // live dir preserved!
+
+	::close(live_fd);
+	// Now that live_fd is closed, next sweep removes live_dir too
+	MlOptimiser::sweepStaleAutoScratchDirs(root);
+	CHECK(::stat(live_dir.c_str(), &st) != 0);
+
+	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
 }

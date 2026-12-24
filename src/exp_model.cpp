@@ -20,15 +20,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include "src/exp_model.h"
@@ -714,15 +718,43 @@ bool Experiment::prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock)
 	}
 }
 
+namespace {
+bool removeTreeRecursiveNoFollow(const std::string &path) noexcept
+{
+	if (path.empty() || path == "/")
+		return false;
+	struct stat st{};
+	if (::lstat(path.c_str(), &st) != 0)
+		return (errno == ENOENT);
+	if (!S_ISDIR(st.st_mode))
+		return (::unlink(path.c_str()) == 0 || errno == ENOENT);
+	DIR *d = ::opendir(path.c_str());
+	if (!d)
+		return (errno == ENOENT);
+	bool ok = true;
+	struct dirent *e = nullptr;
+	while ((e = ::readdir(d)) != nullptr)
+	{
+		if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0)
+			continue;
+		if (!removeTreeRecursiveNoFollow(path + "/" + e->d_name))
+			ok = false;
+	}
+	::closedir(d);
+	if (::rmdir(path.c_str()) != 0 && errno != ENOENT)
+		ok = false;
+	return ok;
+}
+} // anonymous namespace
+
 void Experiment::deleteDataOnScratch()
 {
 	resetLazyScratch();
-	// Wipe the scratch directory
+	// Wipe the scratch directory safely without spawning a shell (no quoting/injection hazard)
 	if (fn_scratch != "" && exists(fn_scratch))
 	{
-		std::string command = " rm -rf " + fn_scratch;
-		if (system(command.c_str()))
-			REPORT_ERROR("ERROR: cannot execute: " + command);
+		if (!removeTreeRecursiveNoFollow(fn_scratch))
+			REPORT_ERROR("ERROR: cannot remove scratch directory: " + fn_scratch);
 	}
 }
 
@@ -2497,12 +2529,29 @@ void Experiment::writeToStream(std::ostream &ofs, bool remove_offset_priors)
     }
 }
 
-// Write to file
+// Write to file atomically so disk-full / I/O errors never truncate an existing STAR file
 void Experiment::write(FileName fn_out, bool remove_offset_priors)
 {
+    const std::string fn_tmp = fn_out + ".tmp";
     std::vector<char> io_buf(4ULL << 20);
     std::ofstream ofs;
     ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
-    ofs.open(fn_out.c_str());
+    ofs.open(fn_tmp.c_str(), std::ios::out);
+    if (!ofs)
+        REPORT_ERROR("Experiment::write: cannot open temporary file for writing: " + fn_tmp);
     writeToStream(ofs, remove_offset_priors);
+    ofs.flush();
+    ofs.close();
+    if (!ofs)
+    {
+        const int err = errno;
+        std::remove(fn_tmp.c_str());
+        REPORT_ERROR("Experiment::write: failed writing file: " + fn_out + " (" + std::strerror(err) + ")");
+    }
+    if (std::rename(fn_tmp.c_str(), fn_out.c_str()) != 0)
+    {
+        const int err = errno;
+        std::remove(fn_tmp.c_str());
+        REPORT_ERROR("Experiment::write: failed renaming " + fn_tmp + " to " + fn_out + " (" + std::strerror(err) + ")");
+    }
 }

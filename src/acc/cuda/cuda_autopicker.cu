@@ -198,7 +198,10 @@ void AutoPickerCuda::initDeviceAndAllocator()
 	// MUST set active CUDA device BEFORE creating CudaCustomAllocator!
 	HANDLE_ERROR(cudaSetDevice(device_id));
 
-	allocator = new CudaCustomAllocator(0, 1);
+	cudaDeviceProp deviceProp{};
+	HANDLE_ERROR(cudaGetDeviceProperties(&deviceProp, device_id));
+	const size_t memAlignmentSize = std::max<size_t>(256, static_cast<size_t>(deviceProp.textureAlignment));
+	allocator = new CudaCustomAllocator(0, memAlignmentSize);
 
 	// Enable Neon 3-tier dynamic grow-on-demand GPU slab pool
 	size_t free_b = 0, total_b = 0;

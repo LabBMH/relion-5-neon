@@ -246,9 +246,10 @@ void HealpixSampling::write(FileName fn_out)
 	FileName fn_tmp;
 
     fn_tmp = fn_out + "_sampling.star";
-    fh.open((fn_tmp).c_str(), std::ios::out);
+    const FileName fn_tmp_stage = fn_tmp + ".tmp";
+    fh.open((fn_tmp_stage).c_str(), std::ios::out);
     if (!fh)
-        REPORT_ERROR( (std::string)"HealpixSampling::write: Cannot write file: " + fn_tmp);
+        REPORT_ERROR( (std::string)"HealpixSampling::write: Cannot write file: " + fn_tmp_stage);
 
     MD.setIsList(true);
     MD.addObject();
@@ -321,8 +322,21 @@ void HealpixSampling::write(FileName fn_out)
 		fh.write(out_buf.data(), (std::streamsize)out_buf.size());
 	}
 
-	// Close the file
+	// Close and atomically commit the file
+	fh.flush();
 	fh.close();
+	if (!fh)
+	{
+		const int err = errno;
+		std::remove(fn_tmp_stage.c_str());
+		REPORT_ERROR((std::string)"HealpixSampling::write: failed writing file: " + fn_tmp + " (" + std::strerror(err) + ")");
+	}
+	if (std::rename(fn_tmp_stage.c_str(), fn_tmp.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(fn_tmp_stage.c_str());
+		REPORT_ERROR((std::string)"HealpixSampling::write: failed renaming " + fn_tmp_stage + " to " + fn_tmp + " (" + std::strerror(err) + ")");
+	}
 }
 
 void HealpixSampling::setTranslations(

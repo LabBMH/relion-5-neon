@@ -26,7 +26,8 @@ std::vector<double> LBFGS::optimize(
 		const std::vector<double> &initial,
 		const DifferentiableOptimization &opt,
 		int verbosity, int max_iters,
-		double epsilon, double xtol)
+		double epsilon, double xtol,
+		int* status_out)
 {
 	const int N = initial.size();
 
@@ -60,6 +61,7 @@ std::vector<double> LBFGS::optimize(
 	// liblbfgs is reentrant (no mutable globals): concurrent micrograph
 	// workers of the CPU polishing engine may optimise at the same time.
 	ret = lbfgs(N, m_x, &fx, evaluate, progress, &adapter, &param);
+	if (status_out != nullptr) *status_out = ret;
 
 	if (verbosity > 1)
 	{
@@ -86,7 +88,8 @@ std::vector<double> LBFGS::optimize(
 		const std::vector<double> &initial,
 		const FastDifferentiableOptimization &opt,
 		int verbosity, int max_iters,
-		double epsilon, double xtol)
+		double epsilon, double xtol,
+		int* status_out)
 {
 	const int N = initial.size();
 
@@ -119,6 +122,7 @@ std::vector<double> LBFGS::optimize(
 	{
 		ret = lbfgs(N, m_x, &fx, evaluate_fast, progress_fast, &adapter, &param);
 	}
+	if (status_out != nullptr) *status_out = ret;
 
 	if (verbosity > 1)
 	{

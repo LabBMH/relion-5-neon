@@ -630,15 +630,17 @@ std::vector<double> TiltHelper::fitBasisLin(
 	const int w = phase.data.xdim;
 	const int h = phase.data.ydim;
 
-	Matrix2D<RFLOAT> A(cc,cc);
-	Matrix1D<RFLOAT> b(cc);
+	// Accumulate and solve the normal equations in double precision even under DoublePrec_CPU=OFF
+	// because low-frequency Zernike Gram matrices are ill-conditioned in FP32 (P4A-07).
+	Matrix2D<double> A(cc,cc);
+	Matrix1D<double> b(cc);
 
 	for (int c1 = 0; c1 < cc; c1++)
 	{
 		for (int y = 0; y < h; y++)
 		for (int x = 0; x < w; x++)
 		{
-			b(c1) += weight(y,x) * basis[c1](y,x) * phase(y,x);
+			b(c1) += static_cast<double>(weight(y,x)) * static_cast<double>(basis[c1](y,x)) * static_cast<double>(phase(y,x));
 		}
 
 		for (int c2 = c1; c2 < cc; c2++)
@@ -646,7 +648,7 @@ std::vector<double> TiltHelper::fitBasisLin(
 			for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++)
 			{
-				A(c1,c2) += weight(y,x) * basis[c1](y,x) * basis[c2](y,x);
+				A(c1,c2) += static_cast<double>(weight(y,x)) * static_cast<double>(basis[c1](y,x)) * static_cast<double>(basis[c2](y,x));
 			}
 		}
 
@@ -657,7 +659,7 @@ std::vector<double> TiltHelper::fitBasisLin(
 	}
 
 	const double tol = 1e-20;
-	Matrix1D<RFLOAT> x(cc);
+	Matrix1D<double> x(cc);
 	solve(A, b, x, tol);
 
 	std::vector<double> out(cc);

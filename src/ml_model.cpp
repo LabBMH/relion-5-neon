@@ -865,11 +865,13 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 	if (only_write_images)
 		return;
 
-	// B. Write STAR file with metadata
-	fn_tmp = fn_out + "_model.star";
-	fh.open((fn_tmp).c_str(), std::ios::out);
+	// B. Write STAR file with metadata (atomic temp + rename so disk-full never truncates existing file)
+	const FileName fn_model_star = fn_out + "_model.star";
+	const FileName fn_tmp_stage = fn_model_star + ".tmp";
+	fn_tmp = fn_model_star;
+	fh.open((fn_tmp_stage).c_str(), std::ios::out);
 	if (!fh)
-		REPORT_ERROR( (std::string)"MlModel::write: Cannot write file: " + fn_tmp);
+		REPORT_ERROR( (std::string)"MlModel::write: Cannot write file: " + fn_tmp_stage);
 
 	// Write the output STAR file
 	MDlog.setIsList(true);
@@ -1098,6 +1100,20 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 		}
 	}
 
+	fh.flush();
+	fh.close();
+	if (!fh)
+	{
+		const int err = errno;
+		std::remove(fn_tmp_stage.c_str());
+		REPORT_ERROR((std::string)"MlModel::write: failed writing file: " + fn_model_star + " (" + std::strerror(err) + ")");
+	}
+	if (std::rename(fn_tmp_stage.c_str(), fn_model_star.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(fn_tmp_stage.c_str());
+		REPORT_ERROR((std::string)"MlModel::write: failed renaming " + fn_tmp_stage + " to " + fn_model_star + " (" + std::strerror(err) + ")");
+	}
 }
 
 void  MlModel::readTauSpectrum(FileName fn_tau, int verb)

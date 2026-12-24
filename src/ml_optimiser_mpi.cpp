@@ -1309,6 +1309,7 @@ void MlOptimiserMpi::initialiseWorkLoad()
 #endif
 					if (safe && ::access(root.c_str(), W_OK | X_OK) == 0)
 					{
+						sweepStaleAutoScratchDirs(root);
 						struct statvfs vfs;
 						if (::statvfs(root.c_str(), &vfs) == 0)
 						{
@@ -1327,8 +1328,16 @@ void MlOptimiserMpi::initialiseWorkLoad()
 				std::string cand_dir;
 				if (node->isLeader())
 				{
-					cand_dir = root + "/relion_auto_" + std::to_string(static_cast<long long>(::getpid()))
-					         + "_" + std::to_string(static_cast<long long>(::getuid()));
+					struct timespec rts{};
+					::clock_gettime(CLOCK_MONOTONIC, &rts);
+					uint64_t tok = static_cast<uint64_t>(rts.tv_nsec) ^ (static_cast<uint64_t>(rts.tv_sec) << 20)
+					             ^ (static_cast<uint64_t>(::getpid()) << 32) ^ 0x9e3779b97f4a7c15ULL;
+					tok ^= (tok >> 30); tok *= 0xbf58476d1ce4e5b9ULL;
+					tok ^= (tok >> 27); tok *= 0x94d049bb133111ebULL; tok ^= (tok >> 31);
+					char hexbuf[24];
+					std::snprintf(hexbuf, sizeof(hexbuf), "%016llx", static_cast<unsigned long long>(tok));
+					cand_dir = root + "/relion_auto_" + std::to_string(static_cast<long long>(::getuid()))
+					         + "_" + std::to_string(static_cast<long long>(::getpid())) + "_" + hexbuf;
 				}
 				int dlen = (int)cand_dir.size();
 				node->relion_MPI_Bcast(&dlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -1347,6 +1356,7 @@ void MlOptimiserMpi::initialiseWorkLoad()
 					}
 					else if (errno == EEXIST)
 					{
+						// Another rank of THIS job on the same host may have just created cand_dir
 						struct stat st;
 						if (::lstat(cand_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid())
 							mk_ok = 0;
@@ -1374,6 +1384,10 @@ void MlOptimiserMpi::initialiseWorkLoad()
 				auto_scratch_parent_dir = chosen_dir;
 				// In !do_parallel_disc_io mode only leader stages & cleans up (prevents concurrent rm -rf race)
 				keep_scratch = (!do_parallel_disc_io && !node->isLeader());
+				if (do_parallel_disc_io || node->isLeader())
+				{
+					registerAutoScratchCleanup(false);
+				}
 				if (node->isLeader())
 				{
 					std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"

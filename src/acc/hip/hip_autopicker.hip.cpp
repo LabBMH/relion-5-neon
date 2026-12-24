@@ -41,7 +41,7 @@
 AutoPickerHip::AutoPickerHip(AutoPicker *basePicker, const char * timing_fnm) :
 	node(NULL),
 	basePckr(basePicker),
-	allocator(new HipCustomAllocator(0, 1)),
+	allocator(new HipCustomAllocator(0, 256)),
 	micTransformer(0, allocator),
 	hipTransformer1(0, allocator),
 #ifdef TIMING_FILES
@@ -70,7 +70,7 @@ AutoPickerHip::AutoPickerHip(AutoPicker *basePicker, const char * timing_fnm) :
 
 AutoPickerHip::AutoPickerHip(AutoPickerMpi *basePicker, const char * timing_fnm) :
 	basePckr(basePicker),
-	allocator(new HipCustomAllocator(0, 1)),
+	allocator(new HipCustomAllocator(0, 256)),
 	micTransformer(0, allocator),
 	hipTransformer1(0, allocator),
 #ifdef TIMING_FILES

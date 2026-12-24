@@ -102,6 +102,8 @@ class WarpMovieMeta:
     grid_ctf_phase: CubicGridData = field(default_factory=CubicGridData)
     grid_movement_x: CubicGridData = field(default_factory=CubicGridData)
     grid_movement_y: CubicGridData = field(default_factory=CubicGridData)
+    grid_local_movement_x: CubicGridData = field(default_factory=CubicGridData)
+    grid_local_movement_y: CubicGridData = field(default_factory=CubicGridData)
     pyramid_shift_x: list[CubicGridData] = field(default_factory=list)
     pyramid_shift_y: list[CubicGridData] = field(default_factory=list)
 
@@ -136,8 +138,8 @@ class WarpMovieMeta:
         if n_frames <= 0 or original_pixel_size <= 0:
             return []
 
-        gx_list = self.pyramid_shift_x if self.pyramid_shift_x else [self.grid_movement_x]
-        gy_list = self.pyramid_shift_y if self.pyramid_shift_y else [self.grid_movement_y]
+        gx_list = (list(self.pyramid_shift_x) if self.pyramid_shift_x else [self.grid_movement_x]) + [self.grid_local_movement_x]
+        gy_list = (list(self.pyramid_shift_y) if self.pyramid_shift_y else [self.grid_movement_y]) + [self.grid_local_movement_y]
 
         shifts: list[tuple[float, float]] = []
         denom = float(max(1, n_frames - 1))
@@ -153,8 +155,8 @@ class WarpMovieMeta:
 
     def motion_summary_angst(self, n_frames: int = 40) -> tuple[float, float, float]:
         """Return (total_motion_A, early_motion_A, late_motion_A) from movement grid."""
-        gx_list = self.pyramid_shift_x if self.pyramid_shift_x else [self.grid_movement_x]
-        gy_list = self.pyramid_shift_y if self.pyramid_shift_y else [self.grid_movement_y]
+        gx_list = (list(self.pyramid_shift_x) if self.pyramid_shift_x else [self.grid_movement_x]) + [self.grid_local_movement_x]
+        gy_list = (list(self.pyramid_shift_y) if self.pyramid_shift_y else [self.grid_movement_y]) + [self.grid_local_movement_y]
         if n_frames < 2:
             return (0.0, 0.0, 0.0)
         pts = []
@@ -262,6 +264,8 @@ def read_warp_movie_xml(xml_path: str | Path) -> WarpMovieMeta:
     meta.grid_ctf_phase = _parse_cubic_grid(root.find("GridCTFPhase"))
     meta.grid_movement_x = _parse_cubic_grid(root.find("GridMovementX"))
     meta.grid_movement_y = _parse_cubic_grid(root.find("GridMovementY"))
+    meta.grid_local_movement_x = _parse_cubic_grid(root.find("GridLocalMovementX"))
+    meta.grid_local_movement_y = _parse_cubic_grid(root.find("GridLocalMovementY"))
 
     for px_elem in root.findall("PyramidShiftX"):
         meta.pyramid_shift_x.append(_parse_cubic_grid(px_elem))

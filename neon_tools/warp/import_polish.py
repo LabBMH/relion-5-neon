@@ -6,8 +6,10 @@ for immediate Refine3D, CtfRefine, and Bayesian Polishing with zero forced re-ex
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
 from .motion_ctf import _probe_movie_dims
@@ -65,12 +67,89 @@ def run_import_polish(args: argparse.Namespace) -> int:
     orig_px = float(args.angpix)
     bin_f = float(args.bin_factor)
     mic_px = orig_px * bin_f
+
+    # Pre-read input particles STAR (if provided) and first matching XML to recover recorded optics
+    # instead of silently overwriting voltage / Cs / amplitude contrast with hardcoded defaults.
+    p_in: Path | None = Path(args.in_particles) if args.in_particles else None
+    p_opt: StarBlock | None = None
+    p_tbl: StarBlock | None = None
+    star_voltage: float | None = None
+    star_cs: float | None = None
+    star_amp: float | None = None
+    star_premul: str | None = None
+    if p_in is not None:
+        p_blks = read_star_blocks(p_in)
+        p_opt = p_blks.get("optics")
+        p_tbl = get_primary_table(p_blks, ("particles", ""))
+        if p_tbl is None or not p_tbl.rows:
+            raise ValueError(f"No particles found in {p_in}")
+        if p_opt and p_opt.rows:
+            p_o0_pre = resolve_uniform_warp_optics(
+                p_opt,
+                p_tbl.rows,
+                pixel_keys=("_rlnImagePixelSize", "_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize"),
+                check_ctf_params=False,
+                context="relion_warp import-polish",
+            )
+            if p_o0_pre.get("_rlnVoltage"):
+                star_voltage = float(p_o0_pre["_rlnVoltage"])
+            if p_o0_pre.get("_rlnSphericalAberration"):
+                star_cs = float(p_o0_pre["_rlnSphericalAberration"])
+            if p_o0_pre.get("_rlnAmplitudeContrast"):
+                star_amp = float(p_o0_pre["_rlnAmplitudeContrast"])
+            if p_o0_pre.get("_rlnCtfDataAreCtfPremultiplied") is not None:
+                star_premul = str(p_o0_pre["_rlnCtfDataAreCtfPremultiplied"])
+        else:
+            r0 = p_tbl.rows[0]
+            if r0.get("_rlnVoltage"):
+                star_voltage = float(r0["_rlnVoltage"])
+            if r0.get("_rlnSphericalAberration"):
+                star_cs = float(r0["_rlnSphericalAberration"])
+            if r0.get("_rlnAmplitudeContrast"):
+                star_amp = float(r0["_rlnAmplitudeContrast"])
+            if r0.get("_rlnCtfDataAreCtfPremultiplied") is not None:
+                star_premul = str(r0["_rlnCtfDataAreCtfPremultiplied"])
+
+    xml_voltage: float | None = None
+    xml_cs: float | None = None
+    xml_amp: float | None = None
+    for xml_p in xml_files:
+        if xml_p.stem in movie_by_stem and (warp_dir / "average" / f"{xml_p.stem}.mrc").is_file():
+            m0 = read_warp_movie_xml(xml_p)
+            xml_voltage = float(m0.voltage_kv)
+            xml_cs = float(m0.cs_mm)
+            xml_amp = float(m0.amplitude_contrast)
+            break
+
+    def _resolve_optic(cli_val: float | None, star_val: float | None, xml_val: float | None, fallback: float, name: str) -> float:
+        if star_val is not None and xml_val is not None and abs(star_val - xml_val) > 1e-4 * max(1.0, abs(xml_val)):
+            print(
+                f"WARNING [relion_warp import-polish]: Particle STAR {name}={star_val:g} differs from "
+                f"Warp XML {name}={xml_val:g}; preferring STAR value unless --{name} is passed.",
+                file=sys.stderr,
+                flush=True,
+            )
+        recorded = star_val if star_val is not None else xml_val
+        if cli_val is not None:
+            if recorded is not None and abs(float(cli_val) - recorded) > 1e-4 * max(1.0, abs(recorded)):
+                print(
+                    f"WARNING [relion_warp import-polish]: CLI --{name}={cli_val:g} overrides recorded value ({recorded:g}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return float(cli_val)
+        return recorded if recorded is not None else fallback
+
+    eff_voltage = _resolve_optic(args.voltage, star_voltage, xml_voltage, 300.0, "voltage")
+    eff_cs = _resolve_optic(args.cs, star_cs, xml_cs, 2.7, "cs")
+    eff_amp = _resolve_optic(args.amplitude_contrast, star_amp, xml_amp, 0.07, "amplitude-contrast")
+
     opt_blk = make_default_optics_block(
         pixel_size=mic_px,
         original_pixel_size=orig_px,
-        voltage=float(args.voltage),
-        cs=float(args.cs),
-        amplitude_contrast=float(args.amplitude_contrast),
+        voltage=eff_voltage,
+        cs=eff_cs,
+        amplitude_contrast=eff_amp,
         micrograph_pixel_size=mic_px,
         is_particles=False,
     )
@@ -91,16 +170,27 @@ def run_import_polish(args: argparse.Namespace) -> int:
         if not avg_src.is_file():
             continue
 
+        meta = read_warp_movie_xml(xml_p)
+        nx, ny, n_frames = _probe_movie_dims(raw_movie)
+        if args.n_frames and args.n_frames > 0:
+            n_frames = int(args.n_frames)
+        if n_frames < 3:
+            print(
+                f"WARNING [relion_warp import-polish]: Skipping truncated movie '{raw_movie}' "
+                f"(only {n_frames} frame(s), < 3 required).",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+
         mic_link = movies_out / f"{stem}.mrc"
+        if mic_link.is_symlink() and not mic_link.exists():
+            mic_link.unlink()
         if not mic_link.exists():
             os.symlink(avg_src, mic_link)
         mic_rel = relion_project_relpath(mic_link)
         mic_rel_by_stem[stem] = mic_rel
 
-        meta = read_warp_movie_xml(xml_p)
-        nx, ny, n_frames = _probe_movie_dims(raw_movie)
-        if args.n_frames and args.n_frames > 0:
-            n_frames = int(args.n_frames)
         shifts_px = meta.global_shifts_unbinned_px(n_frames=n_frames, original_pixel_size=orig_px, start_frame=1)
         tot_m, early_m, late_m = meta.motion_summary_angst(n_frames=n_frames)
 
@@ -117,7 +207,7 @@ def run_import_polish(args: argparse.Namespace) -> int:
             original_pixel_size=orig_px,
             dose_rate=float(args.dose_per_frame),
             pre_exposure=float(args.pre_exposure),
-            voltage=float(args.voltage),
+            voltage=eff_voltage,
             start_frame=1,
             global_shifts_px=shifts_px,
         )
@@ -212,14 +302,7 @@ def run_import_polish(args: argparse.Namespace) -> int:
     ]
 
     # Optionally upgrade an external legacy or v2 Warp particles.star to full RELION-5 matched to corrected_micrographs.star
-    if args.in_particles:
-        p_in = Path(args.in_particles)
-        p_blks = read_star_blocks(p_in)
-        p_opt = p_blks.get("optics")
-        p_tbl = get_primary_table(p_blks, ("particles", ""))
-        if p_tbl is None or not p_tbl.rows:
-            raise ValueError(f"No particles found in {p_in}")
-
+    if p_in is not None and p_tbl is not None:
         # Determine image pixel size & box size from optics or first .mrcs header
         img_px = mic_px
         img_sz = 0
@@ -278,13 +361,22 @@ def run_import_polish(args: argparse.Namespace) -> int:
                 nr.setdefault("_rlnOpticsGroupName", f"opticsGroup{og_id}")
                 nr["_rlnMicrographOriginalPixelSize"] = f"{float(nr.get('_rlnMicrographOriginalPixelSize', orig_px)):.6f}"
                 nr["_rlnMicrographPixelSize"] = f"{float(nr.get('_rlnMicrographPixelSize', mic_px)):.6f}"
-                nr.setdefault("_rlnVoltage", f"{float(args.voltage):.6f}")
-                nr.setdefault("_rlnSphericalAberration", f"{float(args.cs):.6f}")
-                nr.setdefault("_rlnAmplitudeContrast", f"{float(args.amplitude_contrast):.6f}")
+                if args.voltage is not None:
+                    nr["_rlnVoltage"] = f"{eff_voltage:.6f}"
+                else:
+                    nr.setdefault("_rlnVoltage", f"{eff_voltage:.6f}")
+                if args.cs is not None:
+                    nr["_rlnSphericalAberration"] = f"{eff_cs:.6f}"
+                else:
+                    nr.setdefault("_rlnSphericalAberration", f"{eff_cs:.6f}")
+                if args.amplitude_contrast is not None:
+                    nr["_rlnAmplitudeContrast"] = f"{eff_amp:.6f}"
+                else:
+                    nr.setdefault("_rlnAmplitudeContrast", f"{eff_amp:.6f}")
                 nr["_rlnImagePixelSize"] = f"{float(nr.get('_rlnImagePixelSize', img_px)):.6f}"
                 nr["_rlnImageSize"] = str(int(float(nr.get("_rlnImageSize", img_sz) or img_sz)))
                 nr["_rlnImageDimensionality"] = "2"
-                nr["_rlnCtfDataAreCtfPremultiplied"] = "0"
+                nr.setdefault("_rlnCtfDataAreCtfPremultiplied", "0")
                 out_opt_rows.append(nr)
             out_p_opt = StarBlock(name="optics", columns=opt_cols, rows=out_opt_rows)
         else:
@@ -292,17 +384,21 @@ def run_import_polish(args: argparse.Namespace) -> int:
                 pixel_size=img_px,
                 original_pixel_size=orig_px,
                 micrograph_pixel_size=mic_px,
-                voltage=float(args.voltage),
-                cs=float(args.cs),
-                amplitude_contrast=float(args.amplitude_contrast),
+                voltage=eff_voltage,
+                cs=eff_cs,
+                amplitude_contrast=eff_amp,
                 image_size=img_sz,
                 is_particles=True,
             )
+            if star_premul is not None and out_p_opt.rows:
+                out_p_opt.rows[0]["_rlnCtfDataAreCtfPremultiplied"] = star_premul
 
         # Symlink external .mrcs stacks into out_dir/Particles/ so relative _rlnImageName paths always resolve!
+        # Disambiguate distinct source stacks that share the same basename across different folders.
         parts_link_dir = out_dir / "Particles"
         parts_link_dir.mkdir(parents=True, exist_ok=True)
         linked_stacks: dict[str, str] = {}
+        used_link_targets: dict[str, Path] = {}
 
         # Strip legacy optics columns from particles table, convert rlnOriginX/Y -> Angst, align _rlnMicrographName
         legacy_drop = {"_rlnVoltage", "_rlnSphericalAberration", "_rlnAmplitudeContrast", "_rlnDetectorPixelSize", "_rlnMagnification"}
@@ -330,7 +426,15 @@ def run_import_polish(args: argparse.Namespace) -> int:
                             src_stack = cand.resolve()
                             break
                     if src_stack is not None:
-                        dst_link = parts_link_dir / src_stack.name
+                        link_name = src_stack.name
+                        existing_src = used_link_targets.get(link_name)
+                        if existing_src is not None and existing_src != src_stack:
+                            h8 = hashlib.sha1(str(src_stack).encode("utf-8", errors="replace")).hexdigest()[:8]
+                            link_name = f"{src_stack.stem}_{h8}{src_stack.suffix}"
+                        used_link_targets[link_name] = src_stack
+                        dst_link = parts_link_dir / link_name
+                        if dst_link.is_symlink() and (not dst_link.exists() or dst_link.resolve() != src_stack):
+                            dst_link.unlink()
                         if not dst_link.exists():
                             os.symlink(src_stack, dst_link)
                         linked_stacks[stack_s] = relion_project_relpath(dst_link)

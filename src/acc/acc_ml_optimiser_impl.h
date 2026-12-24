@@ -8339,7 +8339,12 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				const int max_s = (sws_s10nph < n_shells) ? sws_s10nph : n_shells;
 				const int smem_shells = (max_s <= 2048) ? max_s : 0;
 				const size_t smem_bytes = (size_t)smem_shells * sizeof(double);
-				const double ctf2_myscale = (double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[group_id]);
+				const bool ctf2_stock_parity = ([]() {
+					const char *e = std::getenv("RELION_STOCK_PARITY");
+					return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
+				})();
+				const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
+				const double ctf2_myscale = (double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[group_id]) / ctf2_tilt_div;
 				const bool identity = (sws_s10np == ts10_sws_pre->cy && sws_s10nph == ts10_sws_pre->cx);
 				const int threads = 256;
 				const int blocks_x = (int)((sws_s10_sz + (size_t)threads - 1) / (size_t)threads);
@@ -9896,7 +9901,12 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
                 const int n_shells = (int)XSIZE(thr_wsum_ctf2);
                 if (tomoRefineOptMode() == 2)
                 {
-                    RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]);
+                    const bool ctf2_stock_parity = ([]() {
+                        const char *e = std::getenv("RELION_STOCK_PARITY");
+                        return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
+                    })();
+                    const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
+                    RFLOAT myscale = (RFLOAT)((double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]) / ctf2_tilt_div);
                     std::vector<double> cpu_ctf2((size_t)n_shells, 0.0);
                     for (int img_id = 0; img_id < sp.nr_images; img_id++)
                     {
@@ -9952,7 +9962,12 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
             else
 #endif
             {
-                RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]);
+                const bool ctf2_stock_parity = ([]() {
+                    const char *e = std::getenv("RELION_STOCK_PARITY");
+                    return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
+                })();
+                const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
+                RFLOAT myscale = (RFLOAT)((double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]) / ctf2_tilt_div);
                 for (int img_id = 0; img_id < sp.nr_images; img_id++)
                 {
                     FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])

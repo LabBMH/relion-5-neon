@@ -13,8 +13,14 @@
 
 #include "src/backprojector.h"
 #include "src/cpu_tomo_kernels.h"
+#include "src/ctf.h"
 #include "src/local_symmetry.h"
+#include "src/motioncorr_runner.h"
 #include "src/jaz/image/buffered_image.h"
+#include "src/jaz/math/Zernike_helper.h"
+#include "src/jaz/optimization/lbfgs.h"
+#include "src/jaz/single_particle/ctf/tilt_helper.h"
+#include "src/jaz/single_particle/obs_model.h"
 #include "src/jaz/tomography/projection/real_backprojection.h"
 #include "src/jaz/tomography/projection/Fourier_backprojection.h"
 
@@ -345,4 +351,190 @@ TEST_CASE("W4: BPrefHybridContext::prepareSingle & mergeAllCoresSingle + LocalSy
 		CHECK(xb <= 10);
 		CHECK(xe > 10); // x=10 must NOT be dropped!
 	}
+}
+
+TEST_CASE("MAIN-01 LBFGS::optimize reports negative status_out on line-search failure", "[v5011][main01][tomo]")
+{
+	struct BadGradOpt : public FastDifferentiableOptimization
+	{
+		double gradAndValue(const std::vector<double>& x, std::vector<double>& g) const override
+		{
+			// Return a deliberately wrong-sign gradient so More-Thuente line search cannot decrease f
+			g[0] = -1.0;
+			return (x[0] - 1.0) * (x[0] - 1.0) + 10.0 * std::fabs(x[0]);
+		}
+	};
+
+	BadGradOpt prob;
+	int status = LBFGS_SUCCESS;
+	std::vector<double> sol = LBFGS::optimize({0.0}, prob, 0, 20, 1e-6, 1e-4, &status);
+	CHECK(sol.size() == 1);
+	CHECK(status < 0);
+	CHECK_FALSE(LBFGS::decodeStatus(status).empty());
+}
+
+TEST_CASE("P4B-01 ObservationModel default-initializes all boolean flags safely", "[v5011][p4b01]")
+{
+	// Placement-new over non-zero sentinel bytes catches any uninitialized bool member
+	alignas(ObservationModel) unsigned char buf[sizeof(ObservationModel)];
+	std::memset(buf, 0xA5, sizeof(buf));
+	ObservationModel *om = new (buf) ObservationModel();
+	CHECK_FALSE(om->hasEvenZernike);
+	CHECK_FALSE(om->hasOddZernike);
+	CHECK_FALSE(om->hasMagMatrices);
+	CHECK_FALSE(om->hasBoxSizes);
+	CHECK_FALSE(om->hasMultipleMtfs);
+	CHECK_FALSE(om->isTomoStack2D);
+	om->~ObservationModel();
+}
+
+TEST_CASE("P4A-02 CTF::getFftwImage supports do_ctf_padding with even-Zernike aberrations", "[v5011][p4a02]")
+{
+	const int box = 64;
+	const double apix = 1.5;
+	MetaDataTable opt;
+	opt.setName("optics");
+	opt.addObject();
+	opt.setValue(EMDL_IMAGE_OPTICS_GROUP, 1);
+	opt.setValue(EMDL_IMAGE_OPTICS_GROUP_NAME, std::string("og1"));
+	opt.setValue(EMDL_CTF_VOLTAGE, 300.0);
+	opt.setValue(EMDL_CTF_CS, 2.7);
+	opt.setValue(EMDL_CTF_Q0, 0.1);
+	opt.setValue(EMDL_IMAGE_PIXEL_SIZE, apix);
+	opt.setValue(EMDL_IMAGE_SIZE, box);
+	opt.setValue(EMDL_IMAGE_DIMENSIONALITY, 2);
+	std::vector<double> even_z = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0}; // 4-fold spherical Zernike term
+	opt.setValue(EMDL_IMAGE_EVEN_ZERNIKE_COEFFS, even_z);
+
+	ObservationModel obs(opt);
+	REQUIRE(obs.hasEvenZernike);
+
+	// Directly verify padded gammaOffset uses real-space spacing 1/(angpix * 2*box):
+	// frequency index (2*x, 2*y) in the 2*box padded table MUST equal index (x, y) in the unpadded box table!
+	const BufferedImage<RFLOAT>& g_unpad = obs.getGammaOffset(0, box);
+	const BufferedImage<RFLOAT>& g_pad2 = obs.getGammaOffsetPadded(0, 2 * box);
+	REQUIRE(g_pad2.xdim == box + 1);
+	REQUIRE(g_pad2.ydim == 2 * box);
+	for (int y = 0; y < box / 2; y++)
+	for (int x = 0; x < box / 2; x++)
+	{
+		CHECK(std::fabs((double)g_pad2(2 * x, 2 * y) - (double)g_unpad(x, y)) < 1e-6);
+	}
+
+	CTF ctf;
+	ctf.setValuesByGroup(&obs, 0, 5000.0, 4800.0, 30.0);
+
+	MultidimArray<RFLOAT> unpad(box, box / 2 + 1), padded(box, box / 2 + 1);
+	REQUIRE_NOTHROW(ctf.getFftwImage(unpad, box, box, apix, false, false, false, false, false));
+	REQUIRE_NOTHROW(ctf.getFftwImage(padded, box, box, apix, false, false, false, false, true));
+
+	// Low-frequency pixels (weakly aliased at 5000 A defocus in 96 A box) must closely agree
+	double max_low_diff = 0.0;
+	for (int y = 0; y <= 3; y++)
+	for (int x = 0; x <= 3; x++)
+	{
+		REQUIRE(std::isfinite((double)DIRECT_A2D_ELEM(padded, y, x)));
+		max_low_diff = std::max(max_low_diff, std::fabs((double)DIRECT_A2D_ELEM(padded, y, x) - (double)DIRECT_A2D_ELEM(unpad, y, x)));
+	}
+	CHECK(max_low_diff < 0.05);
+}
+
+TEST_CASE("P4A-05 MotioncorrRunner::fillDefectMask handles comments and blank lines without hanging", "[v5011][p4a05]")
+{
+	char tmpl[] = "/tmp/relion_p4a05_XXXXXX";
+	char *dir = ::mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string root(dir);
+	const std::string def_fn = root + "/defects.txt";
+	{
+		std::ofstream ofs(def_fn);
+		ofs << "# UCSF defect file comment\n"
+		    << "\n"
+		    << "  // another comment\n"
+		    << "4 5 2 3 # inline comment\n";
+	}
+
+	MultidimArray<bool> bBad(16, 16);
+	bBad.initZeros();
+	REQUIRE_NOTHROW(MotioncorrRunner::fillDefectMask(bBad, def_fn, 1));
+
+	int masked = 0;
+	for (int y = 0; y < 16; y++)
+	for (int x = 0; x < 16; x++)
+	{
+		const bool expected = (x >= 4 && x < 6 && y >= 5 && y < 8);
+		CHECK(DIRECT_A2D_ELEM(bBad, y, x) == expected);
+		if (DIRECT_A2D_ELEM(bBad, y, x)) masked++;
+	}
+	CHECK(masked == 6);
+
+	// Malformed line MUST throw cleanly instead of hanging
+	const std::string bad_fn = root + "/bad_defects.txt";
+	{
+		std::ofstream ofs(bad_fn);
+		ofs << "not_a_number 1 2 3\n";
+	}
+	CHECK_THROWS_AS(MotioncorrRunner::fillDefectMask(bBad, bad_fn, 1), RelionError);
+
+	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
+}
+
+TEST_CASE("P4A-07 TiltHelper::fitBasisLin solves ill-conditioned even-Zernike normal equations in double precision", "[v5011][p4a07]")
+{
+	const int s = 64;
+	const int sh = s / 2 + 1;
+	const double apix = 1.5;
+	const double as = apix * s;
+	const int ncoeffs = 9; // even Zernike up to radial order 4
+
+	std::vector<Image<RFLOAT>> basis(ncoeffs);
+	for (int c = 0; c < ncoeffs; c++)
+	{
+		int m = 0, n = 0;
+		Zernike::evenIndexToMN(c, m, n);
+		basis[c] = Image<RFLOAT>(sh, s);
+		for (int y = 0; y < s; y++)
+		{
+			const double yy = (y < sh - 1 ? y : (y - s)) / as;
+			for (int x = 0; x < sh; x++)
+			{
+				const double xx = x / as;
+				basis[c](y, x) = static_cast<RFLOAT>(Zernike::Z_cart(m, n, xx, yy));
+			}
+		}
+	}
+
+	const std::vector<double> truth = {0.2, -1.5, 0.8, 2.5, -1.2, 3.0, -0.7, 1.4, 4.0};
+	Image<RFLOAT> phase(sh, s), weight(sh, s);
+	for (int y = 0; y < s; y++)
+	{
+		const double yy = (y < sh - 1 ? y : (y - s)) / as;
+		for (int x = 0; x < sh; x++)
+		{
+			const double xx = x / as;
+			const double r = std::hypot(xx, yy);
+			const double w = (r > 0.02 && r < 0.25) ? 1.0 : 0.0; // narrow low-freq ring -> ill-conditioned Gram matrix
+			double p = 0.0;
+			for (int c = 0; c < ncoeffs; c++) p += truth[c] * static_cast<double>(basis[c](y, x));
+			phase(y, x) = static_cast<RFLOAT>(p);
+			weight(y, x) = static_cast<RFLOAT>(w);
+		}
+	}
+
+	const std::vector<double> fitted = TiltHelper::fitBasisLin(phase, weight, basis);
+	REQUIRE(fitted.size() == static_cast<size_t>(ncoeffs));
+	double sq_err = 0.0, w_sum = 0.0;
+	for (int y = 0; y < s; y++)
+	for (int x = 0; x < sh; x++)
+	{
+		const double w = static_cast<double>(weight(y, x));
+		if (w <= 0.0) continue;
+		double pred = 0.0;
+		for (int c = 0; c < ncoeffs; c++) pred += fitted[c] * static_cast<double>(basis[c](y, x));
+		const double d = pred - static_cast<double>(phase(y, x));
+		sq_err += w * d * d;
+		w_sum += w;
+	}
+	const double rms = std::sqrt(sq_err / w_sum);
+	CHECK(rms < 0.01);
 }

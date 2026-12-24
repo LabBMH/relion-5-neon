@@ -767,6 +767,283 @@ class TestWarpPipelines(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uniform"):
                 ex_mod.run_extract(ex_args)
 
+    def test_p6_11_xml_local_movement_included_in_polishing_shifts(self) -> None:
+        """P6-11: GridLocalMovementX/Y must be included at (0.5, 0.5, w) in polishing shifts & motion stats."""
+        from warp.xml_bridge import read_warp_movie_xml
+
+        with tempfile.TemporaryDirectory() as td:
+            xml_p = Path(td) / "mov01.xml"
+            xml_p.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<Movie>
+  <CTF>
+    <Param Name="PixelSize" Value="1.0" />
+    <Param Name="Cs" Value="2.7" />
+    <Param Name="Voltage" Value="300" />
+    <Param Name="Amplitude" Value="0.07" />
+    <Param Name="Defocus" Value="1.5" />
+  </CTF>
+  <GridMovementX Width="1" Height="1" Depth="2">
+    <Node X="0" Y="0" Z="0" Value="0.0" />
+    <Node X="0" Y="0" Z="1" Value="2.0" />
+  </GridMovementX>
+  <GridMovementY Width="1" Height="1" Depth="2">
+    <Node X="0" Y="0" Z="0" Value="0.0" />
+    <Node X="0" Y="0" Z="1" Value="-1.0" />
+  </GridMovementY>
+  <GridLocalMovementX Width="1" Height="1" Depth="2">
+    <Node X="0" Y="0" Z="0" Value="0.0" />
+    <Node X="0" Y="0" Z="1" Value="1.5" />
+  </GridLocalMovementX>
+  <GridLocalMovementY Width="1" Height="1" Depth="2">
+    <Node X="0" Y="0" Z="0" Value="0.0" />
+    <Node X="0" Y="0" Z="1" Value="0.5" />
+  </GridLocalMovementY>
+</Movie>
+""",
+                encoding="utf-8",
+            )
+            meta = read_warp_movie_xml(xml_p)
+            shifts = meta.global_shifts_unbinned_px(n_frames=2, original_pixel_size=1.0, start_frame=1)
+            self.assertAlmostEqual(shifts[0][0], 0.0, places=5)
+            self.assertAlmostEqual(shifts[0][1], 0.0, places=5)
+            self.assertAlmostEqual(shifts[1][0], 3.5, places=5)
+            self.assertAlmostEqual(shifts[1][1], -0.5, places=5)
+            tot_m, _, _ = meta.motion_summary_angst(n_frames=2)
+            self.assertAlmostEqual(tot_m, (3.5**2 + 0.5**2) ** 0.5, places=5)
+
+    def test_p6_13_mask_filter_preserves_subdirs_and_rejects_masked_stem_collision(self) -> None:
+        """P6-13: mask-filter preserves distinct subdirs for same-name coord files and rejects duplicate masked stems."""
+        from warp import boxnet_mask as bm
+        from warp.__main__ import build_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            c_a = root / "a" / "mic01_autopick.star"
+            c_b = root / "b" / "mic01_autopick.star"
+            write_star_blocks(c_a, [StarBlock("coordinates", ["_rlnCoordinateX", "_rlnCoordinateY"], [{"_rlnCoordinateX": "10", "_rlnCoordinateY": "20"}])])
+            write_star_blocks(c_b, [StarBlock("coordinates", ["_rlnCoordinateX", "_rlnCoordinateY"], [{"_rlnCoordinateX": "80", "_rlnCoordinateY": "90"}, {"_rlnCoordinateX": "85", "_rlnCoordinateY": "95"}])])
+            # Dummy unrelated mask dir so mask_map is non-empty, while mic01 has no mask (unmasked passthrough)
+            mask_dir = root / "masks"
+            mask_dir.mkdir()
+            from PIL import Image as PILImage
+            PILImage.fromarray(np.zeros((16, 16), dtype=np.uint8)).save(str(mask_dir / "other_mic.tif"))
+
+            ap_star = root / "autopick.star"
+            write_star_blocks(
+                ap_star,
+                [
+                    StarBlock(
+                        "coordinate_files",
+                        ["_rlnMicrographName", "_rlnMicrographCoordinates"],
+                        [
+                            {"_rlnMicrographName": "a/mic01.mrc", "_rlnMicrographCoordinates": str(c_a)},
+                            {"_rlnMicrographName": "b/mic01.mrc", "_rlnMicrographCoordinates": str(c_b)},
+                        ],
+                    )
+                ],
+            )
+            out_dir = root / "out_ok"
+            parser = build_parser()
+            args = parser.parse_args(["mask-filter", "--i", str(ap_star), "--o", str(out_dir), "--mask-dir", str(mask_dir)])
+            self.assertEqual(bm.run_mask_filter(args), 0)
+            out_cf = read_star_blocks(out_dir / "autopick.star")["coordinate_files"].rows
+            self.assertEqual(len(out_cf), 2)
+            p0 = Path(out_cf[0]["_rlnMicrographCoordinates"])
+            p1 = Path(out_cf[1]["_rlnMicrographCoordinates"])
+            self.assertNotEqual(p0.resolve(), p1.resolve())
+            self.assertEqual(len(read_star_blocks(p0)["coordinates"].rows), 1)
+            self.assertEqual(len(read_star_blocks(p1)["coordinates"].rows), 2)
+
+            # When a mask DOES match the duplicate stem 'mic01', mask-filter MUST refuse ambiguously reusing it
+            PILImage.fromarray(np.zeros((16, 16), dtype=np.uint8)).save(str(mask_dir / "mic01.tif"))
+            args2 = parser.parse_args(["mask-filter", "--i", str(ap_star), "--o", str(root / "out_dup"), "--mask-dir", str(mask_dir)])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                bm.run_mask_filter(args2)
+
+    @staticmethod
+    def _write_simple_mrc(path: Path, arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        if a.ndim == 2:
+            nz, ny, nx = 1, a.shape[0], a.shape[1]
+        else:
+            nz, ny, nx = a.shape
+        hdr = bytearray(1024)
+        import struct
+        struct.pack_into("<10i", hdr, 0, nx, ny, nz, 2, 0, 0, 0, nx, ny, nz)
+        struct.pack_into("<3f", hdr, 40, float(nx), float(ny), float(nz))
+        struct.pack_into("<3i", hdr, 64, 1, 2, 3)
+        hdr[208:212] = b"MAP "
+        hdr[212:216] = b"\x44\x41\x00\x00"
+        with open(path, "wb") as fh:
+            fh.write(hdr)
+            fh.write(a.tobytes())
+
+    @staticmethod
+    def _read_simple_mrc(path: Path) -> np.ndarray:
+        with open(path, "rb") as fh:
+            hdr = fh.read(1024)
+            import struct
+            nx, ny, nz = struct.unpack_from("<3i", hdr, 0)
+            data = np.frombuffer(fh.read(nx * ny * nz * 4), dtype=np.float32)
+        return data.reshape((nz, ny, nx))
+
+    def test_p6_14_p6_15_import_polish_disambiguates_stacks_and_preserves_optics(self) -> None:
+        """P6-14 & P6-15: import-polish keeps distinct same-basename .mrcs and preserves recorded voltage/Cs/Q0/premultiplied."""
+        from warp import import_polish as ip
+        from warp.__main__ import build_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            warp_dir = root / "warp"
+            (warp_dir / "average").mkdir(parents=True)
+            movies_dir = root / "movies"
+            movies_dir.mkdir()
+            (root / "setA").mkdir()
+            (root / "setB").mkdir()
+
+            # Valid 4-frame raw movie + average + XML with 200 kV / Cs 2.0 / Q0 0.10
+            self._write_simple_mrc(movies_dir / "m01.mrc", np.zeros((4, 16, 16), dtype=np.float32))
+            self._write_simple_mrc(warp_dir / "average" / "m01.mrc", np.zeros((16, 16), dtype=np.float32))
+            (warp_dir / "m01.xml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<Movie>
+  <CTF>
+    <Param Name="PixelSize" Value="1.0" />
+    <Param Name="Cs" Value="2.0" />
+    <Param Name="Voltage" Value="200" />
+    <Param Name="Amplitude" Value="0.10" />
+    <Param Name="Defocus" Value="1.2" />
+  </CTF>
+</Movie>
+""",
+                encoding="utf-8",
+            )
+            # Two distinct .mrcs stacks with identical basename 's.mrcs' and different pixel values
+            self._write_simple_mrc(root / "setA" / "s.mrcs", np.full((1, 8, 8), 1.0, dtype=np.float32))
+            self._write_simple_mrc(root / "setB" / "s.mrcs", np.full((1, 8, 8), 2.0, dtype=np.float32))
+
+            p_star = root / "in_particles.star"
+            write_star_blocks(
+                p_star,
+                [
+                    StarBlock(
+                        "optics",
+                        [
+                            "_rlnOpticsGroup",
+                            "_rlnOpticsGroupName",
+                            "_rlnVoltage",
+                            "_rlnSphericalAberration",
+                            "_rlnAmplitudeContrast",
+                            "_rlnImagePixelSize",
+                            "_rlnImageSize",
+                            "_rlnCtfDataAreCtfPremultiplied",
+                        ],
+                        [
+                            {
+                                "_rlnOpticsGroup": "1",
+                                "_rlnOpticsGroupName": "og1",
+                                "_rlnVoltage": "200.0",
+                                "_rlnSphericalAberration": "2.0",
+                                "_rlnAmplitudeContrast": "0.10",
+                                "_rlnImagePixelSize": "1.0",
+                                "_rlnImageSize": "8",
+                                "_rlnCtfDataAreCtfPremultiplied": "1",
+                            }
+                        ],
+                    ),
+                    StarBlock(
+                        "particles",
+                        ["_rlnImageName", "_rlnMicrographName", "_rlnOpticsGroup"],
+                        [
+                            {"_rlnImageName": "000001@setA/s.mrcs", "_rlnMicrographName": "m01.mrc", "_rlnOpticsGroup": "1"},
+                            {"_rlnImageName": "000001@setB/s.mrcs", "_rlnMicrographName": "m01.mrc", "_rlnOpticsGroup": "1"},
+                        ],
+                    ),
+                ],
+            )
+            out_dir = root / "out"
+            parser = build_parser()
+            args = parser.parse_args(
+                [
+                    "import-polish",
+                    "--warp-dir", str(warp_dir),
+                    "--movies-dir", str(movies_dir),
+                    "--o", str(out_dir),
+                    "--in-particles", str(p_star),
+                    "--angpix", "1.0",
+                    "--dose-per-frame", "1.0",
+                ]
+            )
+            self.assertEqual(ip.run_import_polish(args), 0)
+
+            out_p = read_star_blocks(out_dir / "particles.star")
+            o_row = out_p["optics"].rows[0]
+            self.assertAlmostEqual(float(o_row["_rlnVoltage"]), 200.0, places=3)
+            self.assertAlmostEqual(float(o_row["_rlnSphericalAberration"]), 2.0, places=3)
+            self.assertAlmostEqual(float(o_row["_rlnAmplitudeContrast"]), 0.10, places=3)
+            self.assertEqual(o_row["_rlnCtfDataAreCtfPremultiplied"], "1")
+
+            out_c = read_star_blocks(out_dir / "corrected_micrographs.star")
+            self.assertAlmostEqual(float(out_c["optics"].rows[0]["_rlnVoltage"]), 200.0, places=3)
+
+            # Verify the two stacks resolved to distinct files with distinct pixel contents (1.0 vs 2.0)
+            p_rows = out_p["particles"].rows
+            s0 = p_rows[0]["_rlnImageName"].split("@", 1)[1]
+            s1 = p_rows[1]["_rlnImageName"].split("@", 1)[1]
+            self.assertNotEqual(s0, s1)
+            self.assertAlmostEqual(float(np.mean(self._read_simple_mrc(Path(s0)))), 1.0, places=4)
+            self.assertAlmostEqual(float(np.mean(self._read_simple_mrc(Path(s1)))), 2.0, places=4)
+
+    def test_p6_17_truncated_movie_skipped_with_warning(self) -> None:
+        """P6-17: emit_relion_motion_and_ctf_stars skips movies with < 3 frames and warns."""
+        import io
+        from contextlib import redirect_stderr
+        from warp.motion_ctf import emit_relion_motion_and_ctf_stars
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wmeta = root / "warp_meta"
+            (wmeta / "average").mkdir(parents=True)
+            movies = root / "raw"
+            movies.mkdir()
+            rows = []
+            for name, nf in (("good1", 5), ("trunc", 2), ("good2", 5)):
+                mp = movies / f"{name}.mrc"
+                self._write_simple_mrc(mp, np.zeros((nf, 16, 16), dtype=np.float32))
+                self._write_simple_mrc(wmeta / "average" / f"{name}.mrc", np.zeros((16, 16), dtype=np.float32))
+                (wmeta / f"{name}.xml").write_text("<Movie><CTF><Param Name='Defocus' Value='1.5'/></CTF></Movie>", encoding="utf-8")
+                rows.append({"_rlnMicrographMovieName": str(mp), "_rlnOpticsGroup": "1"})
+
+            opt_blk = StarBlock(
+                "optics",
+                ["_rlnOpticsGroup", "_rlnMicrographOriginalPixelSize", "_rlnVoltage"],
+                [{"_rlnOpticsGroup": "1", "_rlnMicrographOriginalPixelSize": "1.0", "_rlnVoltage": "300.0"}],
+            )
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                corr_star, ctf_star, _, _ = emit_relion_motion_and_ctf_stars(
+                    movie_rows=rows,
+                    in_optics=opt_blk,
+                    warp_meta_dir=wmeta,
+                    out_dir=root / "out",
+                    bin_factor=1.0,
+                    dose_per_frame=1.0,
+                    pre_exposure=0.0,
+                    gain_path="",
+                    defect_path="",
+                    eer_grouping=1,
+                    start_frame=1,
+                    write_pdf=False,
+                )
+            self.assertIn("Skipping truncated movie", err_buf.getvalue())
+            corr_rows = read_star_blocks(corr_star)["micrographs"].rows
+            self.assertEqual(len(corr_rows), 2)
+            self.assertFalse(any("trunc" in r["_rlnMicrographName"] for r in corr_rows))
+
+
 
 if __name__ == "__main__":
     unittest.main()

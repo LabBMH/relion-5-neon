@@ -410,3 +410,107 @@ TEST_CASE("progress_bar thread-safety & clamping and RELION_ABORT_CHECK_DIR fall
 	pipeline_control_outputname = saved_pc;
 	REQUIRE(system(("rm -rf " + tmp_dir).c_str()) == 0);
 }
+
+TEST_CASE("P6-01 Warp Extract refuses non-zero Re-center on X/Y/Z cleanly", "[v5011][warp][p601]")
+{
+	auto makeExtract = [&](const std::string &rx, const std::string &ry, const std::string &rz, bool recenter) {
+		RelionJob job;
+		job.setTomo(false);
+		job.initialise(PROC_EXTRACT);
+		job.joboptions["do_neon_warp_extract"].value = "Yes";
+		job.joboptions["star_mics"].value = "CtfFind/job001/micrographs_ctf.star";
+		job.joboptions["do_reextract"].value = "Yes";
+		job.joboptions["fndata_reextract"].value = "Refine3D/job002/run_data.star";
+		job.joboptions["do_recenter"].value = recenter ? "Yes" : "No";
+		job.joboptions["recenter_x"].value = rx;
+		job.joboptions["recenter_y"].value = ry;
+		job.joboptions["recenter_z"].value = rz;
+		return job;
+	};
+
+	// Non-zero recenter on X, Y, or Z MUST be refused with actionable message
+	const char *nonzero_cases[3][3] = {{"50", "0", "0"}, {"0", "-12.5", "0"}, {"0", "0", "8"}};
+	for (int ci = 0; ci < 3; ci++)
+	{
+		RelionJob job = makeExtract(nonzero_cases[ci][0], nonzero_cases[ci][1], nonzero_cases[ci][2], true);
+		std::string outname = "Extract/job010/", final_cmd, err;
+		std::vector<std::string> cmds;
+		CHECK_FALSE(job.getCommands(outname, cmds, final_cmd, false, 10, err));
+		CHECK(err.find("Re-center") != std::string::npos);
+	}
+
+	// Zero recenter (0,0,0) or do_recenter=No MUST still succeed
+	for (bool recenter : {true, false})
+	{
+		RelionJob job = makeExtract("0", "0", "0", recenter);
+		std::string outname = "Extract/job011/", final_cmd, err;
+		std::vector<std::string> cmds;
+		INFO("recenter=" << recenter << " err=" << err);
+		CHECK(job.getCommands(outname, cmds, final_cmd, false, 11, err));
+	}
+}
+
+TEST_CASE("P6-02 Queue script emits export/setenv before backslash-continued launcher commands", "[v5011][queue][p602]")
+{
+	char tmpl[] = "/tmp/relion_p602_XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string tmp_dir(dir);
+
+	const std::string tpl_path = tmp_dir + "/qsub_continued.sh";
+	{
+		std::ofstream ofs(tpl_path);
+		ofs << "#!/bin/bash\n"
+		    << "#SBATCH --job-name=XXXnameXXX\n"
+		    << "mpirun --bind-to none \\\n"
+		    << "  -np XXXmpinodesXXX \\\n"
+		    << "  XXXcommandXXX\n";
+	}
+
+	const char *old_cache = std::getenv("RELION_LOCAL_CACHE");
+	std::string saved_cache = old_cache ? old_cache : "";
+	setenv("RELION_LOCAL_CACHE", "1", 1);
+
+	RelionJob job;
+	job.setTomo(false);
+	job.initialise(PROC_3DAUTO);
+	job.joboptions["qsubscript"].value = tpl_path;
+	job.joboptions["nr_mpi"].value = "3";
+	job.joboptions["nr_threads"].value = "2";
+	job.joboptions["queuename"].value = "gpu";
+	job.joboptions["qsub"].value = "sbatch";
+
+	const std::string out_dir = tmp_dir + "/Refine3D/job001/";
+	REQUIRE(system(("mkdir -p " + out_dir).c_str()) == 0);
+	std::vector<std::string> cmds = {"`which relion_refine_mpi` --i particles.star --o " + out_dir + "run"};
+	std::string err;
+	const bool ok = job.saveJobSubmissionScript(out_dir + "run_submit.script", out_dir, cmds, err);
+	if (old_cache) setenv("RELION_LOCAL_CACHE", saved_cache.c_str(), 1);
+	else unsetenv("RELION_LOCAL_CACHE");
+
+	INFO("err=" << err);
+	REQUIRE(ok);
+
+	std::ifstream ifs(out_dir + "run_submit.script");
+	std::vector<std::string> lines;
+	std::string l;
+	while (std::getline(ifs, l)) lines.push_back(l);
+
+	int export_idx = -1, mpirun_idx = -1, cmd_idx = -1;
+	for (int i = 0; i < (int)lines.size(); i++)
+	{
+		if (export_idx < 0 && lines[i].find("export RELION_LOCAL_CACHE=") != std::string::npos) export_idx = i;
+		if (mpirun_idx < 0 && lines[i].find("mpirun --bind-to none") != std::string::npos) mpirun_idx = i;
+		if (cmd_idx < 0 && lines[i].find("relion_refine_mpi") != std::string::npos) cmd_idx = i;
+	}
+	REQUIRE(export_idx >= 0);
+	REQUIRE(mpirun_idx > export_idx);
+	REQUIRE(cmd_idx > mpirun_idx);
+	// Crucially, no export line may appear between mpirun \ and relion_refine_mpi
+	for (int i = mpirun_idx; i < cmd_idx; i++)
+	{
+		CHECK(lines[i].find("export ") == std::string::npos);
+	}
+
+	REQUIRE(system(("rm -rf " + tmp_dir).c_str()) == 0);
+}

@@ -517,12 +517,17 @@ public:
 	// Opt-in automatic local NVMe scratch staging (OFF by default)
 	bool do_auto_scratch = false;
 	std::string auto_scratch_parent_dir;
+	int auto_scratch_lock_fd = -1;
 
 	// Format active GPU IDs for SIDESPLITTER_GPU auto-inheritance
 	std::string formatExternalGpuSpec() const;
 
 	// Resolve opt-in --auto_scratch directory when local free space > 2x stack size
 	void resolveAutoScratchDirectory(int verb);
+	// Acquire kernel flock and clean up --auto_scratch safely across serial/MPI ranks
+	static void sweepStaleAutoScratchDirs(const std::string &root) noexcept;
+	void registerAutoScratchCleanup(bool lock_exclusive) noexcept;
+	void cleanupAutoScratch() noexcept;
 
 	// Whether per-GPU concurrent 3D E-step worker cap (RELION_REFINE_THR_OPT) applies
 	bool shouldCapGpuScorerThreads() const;

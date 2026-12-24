@@ -873,7 +873,8 @@ void maybeEvictLru(const Config &cfg, uint64_t incoming_bytes, bool force_scan =
 					continue;
 				const std::string full = p2 + "/" + name;
 
-				// Reap orphaned temp files from crashed processes (dead PID >=5s old, or any stale >=600s)
+				// Reap orphaned temp files from crashed processes, checking flock first so live
+				// writers in other PID namespaces (containers sharing a cache dir) are never unlinked.
 				const size_t tmp_pos = name.find(".tmp.");
 				if (tmp_pos != std::string::npos)
 				{
@@ -881,9 +882,24 @@ void maybeEvictLru(const Config &cfg, uint64_t incoming_bytes, bool force_scan =
 					if (::lstat(full.c_str(), &tst) == 0 && S_ISREG(tst.st_mode))
 					{
 						const time_t age = now - tst.st_mtim.tv_sec;
-						pid_t owner_pid = static_cast<pid_t>(std::strtol(name.c_str() + tmp_pos + 5, nullptr, 10));
-						if ((age >= 5 && isPidDead(owner_pid)) || age >= 600)
-							(void)::unlink(full.c_str());
+						if (age >= 5)
+						{
+							const std::string entry_lock = p2 + "/" + name.substr(0, tmp_pos) + ".lock";
+							int lfd = ::open(entry_lock.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+							bool locked_by_other = false;
+							if (lfd >= 0)
+							{
+								if (::flock(lfd, LOCK_EX | LOCK_NB) != 0)
+									locked_by_other = true;
+							}
+							if (!locked_by_other)
+							{
+								pid_t owner_pid = static_cast<pid_t>(std::strtol(name.c_str() + tmp_pos + 5, nullptr, 10));
+								if (isPidDead(owner_pid) || age >= 600)
+									(void)::unlink(full.c_str());
+							}
+							if (lfd >= 0) ::close(lfd);
+						}
 					}
 					continue;
 				}
@@ -915,6 +931,7 @@ void maybeEvictLru(const Config &cfg, uint64_t incoming_bytes, bool force_scan =
 	::closedir(d0);
 
 	// Sweep orphaned dead-PID temp files in <cache_dir>/.stage_out/ (from aborted Subtract/Extract/Polish)
+	// Always verify non-blocking flock first so live writers in other PID namespaces are never deleted.
 	const std::string stage_dir = cfg.cache_dir + "/.stage_out";
 	if (DIR *ds = ::opendir(stage_dir.c_str()))
 	{
@@ -929,9 +946,20 @@ void maybeEvictLru(const Config &cfg, uint64_t incoming_bytes, bool force_scan =
 				if (::lstat(full.c_str(), &tst) == 0 && S_ISREG(tst.st_mode))
 				{
 					const time_t age = now - tst.st_mtim.tv_sec;
-					pid_t owner_pid = static_cast<pid_t>(std::strtol(name.c_str() + 5, nullptr, 10));
-					if (age >= 5 && isPidDead(owner_pid))
-						(void)::unlink(full.c_str());
+					if (age >= 5)
+					{
+						int lfd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+						if (lfd >= 0)
+						{
+							if (::flock(lfd, LOCK_EX | LOCK_NB) == 0)
+							{
+								pid_t owner_pid = static_cast<pid_t>(std::strtol(name.c_str() + 5, nullptr, 10));
+								if (isPidDead(owner_pid) || age >= 60)
+									(void)::unlink(full.c_str());
+							}
+							::close(lfd);
+						}
+					}
 				}
 			}
 		}
@@ -1313,7 +1341,10 @@ OpenResult openForRead(const std::string &src_path)
 	}
 
 	const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-	const std::string suffix = ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq);
+	struct timespec rts{};
+	::clock_gettime(CLOCK_MONOTONIC, &rts);
+	const uint64_t rtok = static_cast<uint64_t>(rts.tv_nsec) ^ (static_cast<uint64_t>(rts.tv_sec) << 21) ^ (seq * 0x9e3779b97f4a7c15ULL);
+	const std::string suffix = ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq) + "." + std::to_string(rtok);
 	const std::string tmp_blob = ep.shard_dir + "/" + ep.hash + suffix + ".mrcs";
 	const std::string tmp_meta = ep.shard_dir + "/" + ep.hash + suffix + ".meta";
 
@@ -1506,7 +1537,10 @@ bool ingestFromLocalFile(const std::string &nfs_dest_path, const std::string &lo
 		return false;
 
 	const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-	const std::string suffix = ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq);
+	struct timespec rts{};
+	::clock_gettime(CLOCK_MONOTONIC, &rts);
+	const uint64_t rtok = static_cast<uint64_t>(rts.tv_nsec) ^ (static_cast<uint64_t>(rts.tv_sec) << 21) ^ (seq * 0x9e3779b97f4a7c15ULL);
+	const std::string suffix = ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq) + "." + std::to_string(rtok);
 	const std::string tmp_blob = ep.shard_dir + "/" + ep.hash + suffix + ".mrcs";
 	const std::string tmp_meta = ep.shard_dir + "/" + ep.hash + suffix + ".meta";
 

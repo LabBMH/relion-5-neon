@@ -44,6 +44,7 @@ int main(int argc, char **argv)
 	catch (RelionError XE)
 	{
 		try { i49w::flush(); } catch (...) {}
+		optimiser.cleanupAutoScratch();
 		std::cerr << XE;
 		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 

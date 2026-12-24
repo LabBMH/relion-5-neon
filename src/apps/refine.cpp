@@ -47,6 +47,7 @@ int main(int argc, char **argv)
 	catch (RelionError XE)
 	{
 		try { i49w::flush(); } catch (...) {}
+		optimiser.cleanupAutoScratch();
 		//optimiser.usage();
 		std::cerr << XE;
 

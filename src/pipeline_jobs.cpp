@@ -722,6 +722,9 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			}
 		}
 
+		// Buffer template lines first so env-var exports can be emitted BEFORE any
+		// backslash-continued launcher line (e.g. `mpirun --bind-to none \` followed by `XXXcommandXXX`).
+		std::vector<std::string> tpl_lines;
 		while (getline(fh, line, '\n'))
 		{
 			if (is_first_line)
@@ -750,117 +753,160 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 					start_pos += to.length();
 				}
 			}
+			tpl_lines.push_back(line);
+		}
 
+		auto endsWithLineContinuation = [](const std::string &s) -> bool {
+			// POSIX shell comment/scheduler-directive lines (#SBATCH, #PBS, #$, #!) never continue on '\'
+			size_t first_ns = 0;
+			while (first_ns < s.size() && (s[first_ns] == ' ' || s[first_ns] == '\t'))
+				first_ns++;
+			if (first_ns < s.size() && s[first_ns] == '#')
+				return false;
+			size_t end = s.size();
+			while (end > 0 && s[end - 1] == '\r')
+				end--;
+			size_t bs = 0;
+			while (end > bs && s[end - 1 - bs] == '\\')
+				bs++;
+			return (bs % 2) == 1;
+		};
+
+		size_t first_cmd_idx = tpl_lines.size();
+		for (size_t li = 0; li < tpl_lines.size(); li++)
+		{
+			if (tpl_lines[li].find("XXXcommandXXX") != std::string::npos)
+			{
+				first_cmd_idx = li;
+				break;
+			}
+		}
+		size_t env_insert_idx = first_cmd_idx;
+		while (env_insert_idx > 0 && endsWithLineContinuation(tpl_lines[env_insert_idx - 1]))
+		{
+			env_insert_idx--;
+		}
+
+		auto emitNeonAndJobEnv = [&]() {
+			// Propagate any active RELION-5 Neon runtime environment settings AFTER all scheduler
+			// directives (#SBATCH/#PBS/#$) and BEFORE per-job job_env_vars (so per-job wins).
+			if (uses_relion_cmd && !emitted_neon_env)
+			{
+				emitted_neon_env = true;
+				static const char *neon_env_vars[] = {
+					"RELION_LOCAL_CACHE",
+					"RELION_LOCAL_CACHE_DIR",
+					"RELION_LOCAL_CACHE_GB",
+					"RELION_LOCAL_CACHE_MIN_FREE_GB",
+					"RELION_LOCAL_CACHE_MAX_FILE_GB",
+					"RELION_ASYNC_3D_WRITE",
+					"RELION_MOVIE_PREFETCH",
+					"RELION_MOVIE_PREFETCH_MAX_MB",
+					"RELION_LOCAL_STAGE_OUT",
+					"RELION_BLUSH_NO_DAEMON",
+					"RELION_BLUSH_KEEP_FILES",
+					"RELION_BLUSH_PRECISION",
+					"RELION_BLUSH_AUTO_BENCH",
+					"RELION_BLUSH_BATCH_SIZE",
+					"RELION_BLUSH_COMPILE",
+					"RELION_BLUSH_MPI_PARALLEL",
+					"RELION_IO_NFS_OPT",
+					"RELION_AUTO_SCRATCH_ROOT",
+					"RELION_SIDESPLITTER_AUTO_GPU",
+					"SIDESPLITTER_GPU",
+					"RELION_VDAM_PIPE_OPT",
+					"RELION_VDAM_MGPU_OPT",
+					"RELION_REFINE_THR_OPT",
+					"RELION_MAX_GPU_SCORERS",
+					"RELION_RECON_SLAB_GPU",
+					"RELION_RECON_SLAB_2STREAM",
+					"RELION_MULTIBODY_GPU_OPT",
+					"RELION_CTF_REG_FAST",
+					"RELION_POLISH_GPU_ASYNC",
+					"RELION_POLISH_GPU_FP32",
+					"RELION_SMALL_L2_OPT",
+					"RELION_WARP_BIN",
+					"RELION_WARP_MODEL_DIR",
+					"RELION_WARP_SCRATCH_DIR",
+					"RELION_WARP_SCRATCH_MAX_GB",
+					"RELION_WARP_SCRATCH_MIN_FREE_GB",
+					"RELION_WARP_STAGE_MOVIES",
+					"RELION_WARP_PYTHON",
+					"WARP_ENV_PREFIX",
+					"WARP_MODELS",
+					"WARP_BOXNET3_DIR",
+					"WARP_BOXNET2_DIR"
+				};
+				for (size_t iv = 0; iv < sizeof(neon_env_vars) / sizeof(neon_env_vars[0]); iv++)
+				{
+					const char *val = getenv(neon_env_vars[iv]);
+					if (val != NULL && val[0] != '\0')
+					{
+						std::string sv(val);
+						// Strict allowlist for scalar/enum/path/gpu-list values (zero shell/csh injection)
+						std::string clean;
+						clean.reserve(sv.size());
+						for (size_t ci = 0; ci < sv.size(); ci++)
+						{
+							unsigned char ch = (unsigned char)sv[ci];
+							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+							    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
+								clean.push_back((char)ch);
+						}
+						if (!clean.empty())
+						{
+							if (is_csh)
+								fo << "setenv " << neon_env_vars[iv] << " \"" << clean << "\"" << std::endl;
+							else
+								fo << "export " << neon_env_vars[iv] << "=\"" << clean << "\"" << std::endl;
+						}
+					}
+				}
+			}
+			// Emit any per-job Neon environment variables (e.g. RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE)
+			if (!job_env_vars.empty() && !emitted_job_env)
+			{
+				emitted_job_env = true;
+				for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
+				{
+					std::string kclean, vclean;
+					for (size_t ci = 0; ci < eit->first.size(); ci++)
+					{
+						unsigned char ch = (unsigned char)eit->first[ci];
+						if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+							kclean.push_back((char)ch);
+					}
+					for (size_t ci = 0; ci < eit->second.size(); ci++)
+					{
+						unsigned char ch = (unsigned char)eit->second[ci];
+						if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+						    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
+							vclean.push_back((char)ch);
+					}
+					if (!kclean.empty() && !vclean.empty())
+					{
+						if (is_csh)
+							fo << "setenv " << kclean << " \"" << vclean << "\"" << std::endl;
+						else
+							fo << "export " << kclean << "=\"" << vclean << "\"" << std::endl;
+					}
+				}
+			}
+		};
+
+		for (size_t li = 0; li < tpl_lines.size(); li++)
+		{
+			if (li == env_insert_idx && first_cmd_idx < tpl_lines.size())
+			{
+				emitNeonAndJobEnv();
+			}
+			line = tpl_lines[li];
 			if (line.find("XXXcommandXXX") == std::string::npos)
 			{
 				fo << line << std::endl;;
 			}
 			else
 			{
-				// Propagate any active RELION-5 Neon runtime environment settings AFTER all scheduler
-				// directives (#SBATCH/#PBS/#$) and BEFORE per-job job_env_vars (so per-job wins).
-				if (uses_relion_cmd && !emitted_neon_env)
-				{
-					emitted_neon_env = true;
-					static const char *neon_env_vars[] = {
-						"RELION_LOCAL_CACHE",
-						"RELION_LOCAL_CACHE_DIR",
-						"RELION_LOCAL_CACHE_GB",
-						"RELION_LOCAL_CACHE_MIN_FREE_GB",
-						"RELION_LOCAL_CACHE_MAX_FILE_GB",
-						"RELION_ASYNC_3D_WRITE",
-						"RELION_MOVIE_PREFETCH",
-						"RELION_MOVIE_PREFETCH_MAX_MB",
-						"RELION_LOCAL_STAGE_OUT",
-						"RELION_BLUSH_NO_DAEMON",
-						"RELION_BLUSH_KEEP_FILES",
-						"RELION_BLUSH_PRECISION",
-						"RELION_BLUSH_AUTO_BENCH",
-						"RELION_BLUSH_BATCH_SIZE",
-						"RELION_BLUSH_COMPILE",
-						"RELION_BLUSH_MPI_PARALLEL",
-						"RELION_IO_NFS_OPT",
-						"RELION_AUTO_SCRATCH_ROOT",
-						"RELION_SIDESPLITTER_AUTO_GPU",
-						"SIDESPLITTER_GPU",
-						"RELION_VDAM_PIPE_OPT",
-						"RELION_VDAM_MGPU_OPT",
-						"RELION_REFINE_THR_OPT",
-						"RELION_MAX_GPU_SCORERS",
-						"RELION_RECON_SLAB_GPU",
-						"RELION_RECON_SLAB_2STREAM",
-						"RELION_MULTIBODY_GPU_OPT",
-						"RELION_CTF_REG_FAST",
-						"RELION_POLISH_GPU_ASYNC",
-						"RELION_POLISH_GPU_FP32",
-						"RELION_SMALL_L2_OPT",
-						"RELION_WARP_BIN",
-						"RELION_WARP_MODEL_DIR",
-						"RELION_WARP_SCRATCH_DIR",
-						"RELION_WARP_SCRATCH_MAX_GB",
-						"RELION_WARP_SCRATCH_MIN_FREE_GB",
-						"RELION_WARP_STAGE_MOVIES",
-						"RELION_WARP_PYTHON",
-						"WARP_ENV_PREFIX",
-						"WARP_MODELS",
-						"WARP_BOXNET3_DIR",
-						"WARP_BOXNET2_DIR"
-					};
-					for (size_t iv = 0; iv < sizeof(neon_env_vars) / sizeof(neon_env_vars[0]); iv++)
-					{
-						const char *val = getenv(neon_env_vars[iv]);
-						if (val != NULL && val[0] != '\0')
-						{
-							std::string sv(val);
-							// Strict allowlist for scalar/enum/path/gpu-list values (zero shell/csh injection)
-							std::string clean;
-							clean.reserve(sv.size());
-							for (size_t ci = 0; ci < sv.size(); ci++)
-							{
-								unsigned char ch = (unsigned char)sv[ci];
-								if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-								    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
-									clean.push_back((char)ch);
-							}
-							if (!clean.empty())
-							{
-								if (is_csh)
-									fo << "setenv " << neon_env_vars[iv] << " \"" << clean << "\"" << std::endl;
-								else
-									fo << "export " << neon_env_vars[iv] << "=\"" << clean << "\"" << std::endl;
-							}
-						}
-					}
-				}
-				// Emit any per-job Neon environment variables (e.g. RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE)
-				if (!job_env_vars.empty() && !emitted_job_env)
-				{
-					emitted_job_env = true;
-					for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
-					{
-						std::string kclean, vclean;
-						for (size_t ci = 0; ci < eit->first.size(); ci++)
-						{
-							unsigned char ch = (unsigned char)eit->first[ci];
-							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
-								kclean.push_back((char)ch);
-						}
-						for (size_t ci = 0; ci < eit->second.size(); ci++)
-						{
-							unsigned char ch = (unsigned char)eit->second[ci];
-							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-							    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
-								vclean.push_back((char)ch);
-						}
-						if (!kclean.empty() && !vclean.empty())
-						{
-							if (is_csh)
-								fo << "setenv " << kclean << " \"" << vclean << "\"" << std::endl;
-							else
-								fo << "export " << kclean << "=\"" << vclean << "\"" << std::endl;
-						}
-					}
-				}
 				// Append the commands
 				std::string ori_line = line;
 				for (int icom = 0; icom < commands.size(); icom++)
@@ -3412,6 +3458,23 @@ bool RelionJob::getCommandsExtractJob(std::string &outputname, std::vector<std::
 		{
 			error_message = "ERROR: Warp extraction does not support resetting refined offsets; disable 'Reset refined offsets to zero?' or use native RELION Extract.";
 			return false;
+		}
+		if (joboptions["do_reextract"].getBoolean() && joboptions["do_recenter"].getBoolean())
+		{
+			std::string num_err;
+			const float rx = joboptions["recenter_x"].getNumber(num_err);
+			const float ry = joboptions["recenter_y"].getNumber(num_err);
+			const float rz = joboptions["recenter_z"].getNumber(num_err);
+			if (!num_err.empty())
+			{
+				error_message = num_err;
+				return false;
+			}
+			if (std::fabs(rx) > 1e-6f || std::fabs(ry) > 1e-6f || std::fabs(rz) > 1e-6f)
+			{
+				error_message = "ERROR: Warp extraction does not support non-zero 'Re-center on X/Y/Z' offsets; set X/Y/Z to 0 or use native RELION Extract.";
+				return false;
+			}
 		}
 		if (joboptions["do_fom_threshold"].getBoolean())
 		{

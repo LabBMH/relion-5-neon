@@ -146,8 +146,7 @@ public:
 			std::cout << " Helical: z_start= " << z_start << " z_stop= " << z_stop << " z_step= " << z_step << std::endl;
 			for (RFLOAT z_pos = z_start; z_pos <= z_stop; z_pos += z_step)
 			{
-				if (fabs(z_pos) > 0.01)
-					helix_z_pos.push_back(z_pos);
+				helix_z_pos.push_back(z_pos);
 			}
 		}
         else if (do_localsym)

@@ -823,11 +823,13 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 				                 << "supported for square images.\n");
 			}
 
-			if (obsModel->getBoxSize(opticsGroup) != orixdim)
+			const int obs_box = obsModel->getBoxSize(opticsGroup);
+			const bool is_ctf_padded_box = (orixdim == 2 * obs_box || orixdim == 4 * obs_box);
+			if (obs_box != orixdim && !is_ctf_padded_box)
 			{
 				REPORT_ERROR_STR("CTF::getFftwImage: requested output image size "
 				                 << orixdim << " is not consistent with that in the optics group table "
-				                 << obsModel->getBoxSize(opticsGroup) << "\n");
+				                 << obs_box << "\n");
 			}
 
 			if (fabs(obsModel->getPixelSize(opticsGroup) - angpix) > 1e-4)
@@ -837,7 +839,9 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 				                 << obsModel->getPixelSize(opticsGroup) << "\n");
 			}
 
-			const BufferedImage<RFLOAT>& gammaOffset = obsModel->getGammaOffset(opticsGroup, oriydim);
+			const BufferedImage<RFLOAT>& gammaOffset = is_ctf_padded_box
+				? obsModel->getGammaOffsetPadded(opticsGroup, oriydim)
+				: obsModel->getGammaOffset(opticsGroup, oriydim);
 			const int rydim = result.ydim;
 			const int rxdim = result.xdim;
 			const int half_y = rydim / 2;

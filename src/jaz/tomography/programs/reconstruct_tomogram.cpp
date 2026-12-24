@@ -889,8 +889,13 @@ void TomoBackprojectProgram::initialise(bool verbose)
 
         for (int idx = 0; idx < tomogramSet.size(); idx++)
         {
-            if (do_only_unfinished && exists(getOutputFileName(idx,false,false)))
-                continue;
+            if (do_only_unfinished)
+            {
+                const bool done = do_even_odd_tomograms
+                    ? (exists(getOutputFileName(idx, true, false)) && exists(getOutputFileName(idx, false, true)))
+                    : exists(getOutputFileName(idx, false, false));
+                if (done) continue;
+            }
             tomoIndexTodo.push_back(idx);
 
         }

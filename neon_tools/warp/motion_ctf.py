@@ -9,6 +9,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import subprocess
 from pathlib import Path
 from typing import Any, Sequence
@@ -20,6 +21,7 @@ from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, loca
 from .reporting import write_motion_ctf_pdf
 from .star_io import (
     StarBlock,
+    check_unique_stems,
     get_primary_table,
     make_default_optics_block,
     movie_stem,
@@ -232,6 +234,8 @@ def emit_relion_motion_and_ctf_stars(
     mask_pcts: list[float] = []
 
     prog = ProgressReporter("motion-ctf/star", len(movie_rows))
+    frame_counts_seen: list[tuple[str, int]] = []
+    skipped_truncated = 0
     for idx_m, row in enumerate(movie_rows, start=1):
         prog.update(idx_m)
         mrel = row.get("_rlnMicrographMovieName", "")
@@ -246,14 +250,31 @@ def emit_relion_motion_and_ctf_stars(
         if not avg_src.is_file() or not xml_src.is_file():
             continue
 
+        meta = read_warp_movie_xml(xml_src)
+        nx, ny, n_frames = _probe_movie_dims(Path(mrel), eer_grouping=eer_grouping)
+        if n_frames < 3:
+            skipped_truncated += 1
+            print(
+                f"WARNING [relion_warp motion-ctf]: Skipping truncated movie '{mrel}' "
+                f"(only {n_frames} frame(s), < 3 required).",
+                file=sys.stderr,
+                flush=True,
+            )
+            mic_link = movies_out_dir / f"{stem}.mrc"
+            if mic_link.is_symlink() or mic_link.exists():
+                try:
+                    mic_link.unlink()
+                except OSError:
+                    pass
+            continue
+        frame_counts_seen.append((mrel, n_frames))
+
         # Standard RELION micrograph path Movies/<stem>.mrc (symlink to warp_meta/average/<stem>.mrc)
         mic_link = movies_out_dir / f"{stem}.mrc"
         if not mic_link.exists():
             os.symlink(os.path.relpath(avg_src, movies_out_dir), mic_link)
         mic_rel_str = relion_project_relpath(mic_link)
 
-        meta = read_warp_movie_xml(xml_src)
-        nx, ny, n_frames = _probe_movie_dims(Path(mrel), eer_grouping=eer_grouping)
         shifts_px = meta.global_shifts_unbinned_px(n_frames=n_frames, original_pixel_size=orig_px, start_frame=start_frame)
         tot_m, early_m, late_m = meta.motion_summary_angst(n_frames=n_frames)
 
@@ -311,6 +332,23 @@ def emit_relion_motion_and_ctf_stars(
         astigs.append(abs(du - dv))
         ctf_res.append(meta.ctf_resolution_angst)
         mask_pcts.append(meta.mask_percentage)
+
+    if skipped_truncated > 0 and not corr_rows:
+        raise RuntimeError(
+            f"relion_warp motion-ctf: all {skipped_truncated} movie(s) were skipped as truncated (< 3 frames)."
+        )
+
+    if len(frame_counts_seen) >= 2:
+        from collections import Counter
+        modal_frames, _ = Counter(nf for _, nf in frame_counts_seen).most_common(1)[0]
+        for mrel_f, nf in frame_counts_seen:
+            if nf < modal_frames:
+                print(
+                    f"WARNING [relion_warp motion-ctf]: Movie '{mrel_f}' has {nf} frame(s), "
+                    f"fewer than dataset modal frame count ({modal_frames}); check for partial truncation.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     corr_blk = StarBlock(
         name="micrographs",
@@ -690,6 +728,7 @@ def run_ctf(args: argparse.Namespace) -> int:
                 f"Could not locate warp_meta/ from {in_mics}. Pass --warp-meta-dir or disable --reuse-from-warp."
             )
         with TelemetryTracker("ctf_reuse", task_dir_local=True) as tel:
+            check_unique_stems(mic_blk.rows, "_rlnMicrographName", "relion_warp ctf")
             ctf_rows: list[dict[str, str]] = []
             defocus_ums: list[float] = []
             astigs: list[float] = []
@@ -999,6 +1038,7 @@ def run_ctf(args: argparse.Namespace) -> int:
         return 0
 
     # Mode 3: Standalone unmasked Warp fs_ctf on micrographs/movies
+    check_unique_stems(mic_blk.rows, "_rlnMicrographName", "relion_warp ctf")
     caps = probe_warp_environment(explicit_bin=args.warp_bin, gpu_ids=args.gpu)
     ensure_warp_runtime_ready(caps)
     wmeta = out_dir / "warp_meta"
@@ -1008,8 +1048,12 @@ def run_ctf(args: argparse.Namespace) -> int:
     for row in mic_blk.rows:
         mn = row.get("_rlnMicrographName", "")
         src = Path(mn).resolve()
-        if src.is_file() and not (raw_links / src.name).exists():
-            os.symlink(src, raw_links / src.name)
+        dst_l = raw_links / src.name
+        if src.is_file():
+            if dst_l.is_symlink() and not dst_l.exists():
+                dst_l.unlink()
+            if not dst_l.exists():
+                os.symlink(src, dst_l)
     o0 = resolve_uniform_warp_optics(
         opt_blk,
         mic_blk.rows,

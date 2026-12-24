@@ -36,7 +36,8 @@ class LBFGS
 				int verbosity = 0,
 				int max_iters = 0,
 				double epsilon = 1e-5,
-				double xtol = 1e-4);
+				double xtol = 1e-4,
+				int* status_out = nullptr);
 
 		static std::vector<double> optimize(
 				const std::vector<double>& initial,
@@ -44,7 +45,10 @@ class LBFGS
 				int verbosity = 0,
 				int max_iters = 0,
 				double epsilon = 1e-5,
-				double xtol = 1e-4);
+				double xtol = 1e-4,
+				int* status_out = nullptr);
+
+		static std::string decodeStatus(int ret);
 
 		static void test();
 
@@ -88,8 +92,6 @@ class LBFGS
 				int n,
 				int k,
 				int ls);
-		
-		static std::string decodeStatus(int ret);
 
 		class LibLbfgsAdapter
 		{

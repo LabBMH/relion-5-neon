@@ -75,6 +75,7 @@ ObservationModel::ObservationModel(const MetaDataTable &_opticsMdt, bool do_die_
 	hasEvenZernike = opticsMdt.containsLabel(EMDL_IMAGE_EVEN_ZERNIKE_COEFFS);
 	evenZernikeCoeffs = std::vector<std::vector<double> >(opticsMdt.numberOfObjects(), std::vector<double>(0));
 	gammaOffset = std::vector<std::map<int,BufferedImage<RFLOAT> > >(opticsMdt.numberOfObjects());
+	gammaOffsetPadded = std::vector<std::map<int,BufferedImage<RFLOAT> > >(opticsMdt.numberOfObjects());
 
 	// antisymmetrical high-order aberrations:
 	hasOddZernike = opticsMdt.containsLabel(EMDL_IMAGE_ODD_ZERNIKE_COEFFS);
@@ -748,6 +749,8 @@ void ObservationModel::setPixelSize(int opticsGroup, RFLOAT newPixelSize)
 
 	phaseCorr[opticsGroup].clear();
 	gammaOffset[opticsGroup].clear();
+	if (opticsGroup >= 0 && opticsGroup < (int)gammaOffsetPadded.size())
+		gammaOffsetPadded[opticsGroup].clear();
 
 	// mtfImage can be empty
 	if (mtfImage.size() > 0)
@@ -797,6 +800,8 @@ void ObservationModel::setBoxSize(int opticsGroup, int newBoxSize)
 
 	phaseCorr[opticsGroup].clear();
 	gammaOffset[opticsGroup].clear();
+	if (opticsGroup >= 0 && opticsGroup < (int)gammaOffsetPadded.size())
+		gammaOffsetPadded[opticsGroup].clear();
 
 	// mtfImage can be empty
 	if (mtfImage.size() > 0)
@@ -1412,6 +1417,56 @@ const BufferedImage<RFLOAT>& ObservationModel::getGammaOffset(int optGroup, int 
 	return img;
 }
 
+const BufferedImage<RFLOAT>& ObservationModel::getGammaOffsetPadded(int optGroup, int s)
+{
+	{
+		std::shared_lock<std::shared_mutex> rlock(gammaOffsetCacheMutex.mtx);
+		auto it = gammaOffsetPadded[optGroup].find(s);
+		if (it != gammaOffsetPadded[optGroup].end())
+			return it->second;
+	}
+
+	std::unique_lock<std::shared_mutex> wlock(gammaOffsetCacheMutex.mtx);
+	auto it = gammaOffsetPadded[optGroup].find(s);
+	if (it != gammaOffsetPadded[optGroup].end())
+		return it->second;
+
+	const int sh = s / 2 + 1;
+	BufferedImage<RFLOAT>& img = gammaOffsetPadded[optGroup][s];
+	img = BufferedImage<RFLOAT>(sh, s);
+
+	// Real-space padded CTF box of size s at the same pixel size has frequency spacing 1/(angpix * s)
+	const double as = angpix[optGroup] * static_cast<double>(s);
+	const Matrix2D<RFLOAT>& M = magMatrices[optGroup];
+	const double m00 = M(0,0), m01 = M(0,1), m10 = M(1,0), m11 = M(1,1);
+
+	const size_t ncoeffs = evenZernikeCoeffs[optGroup].size();
+	std::vector<int> m_arr(ncoeffs), n_arr(ncoeffs);
+	for (size_t i = 0; i < ncoeffs; i++)
+	{
+		Zernike::evenIndexToMN((int)i, m_arr[i], n_arr[i]);
+	}
+
+	for (int y = 0; y < s; y++)
+	{
+		const double yy0 = y < sh - 1 ? y / as : (y - s) / as;
+		for (int x = 0; x < sh; x++)
+		{
+			const double xx0 = x / as;
+			const double xx = m00 * xx0 + m01 * yy0;
+			const double yy = m10 * xx0 + m11 * yy0;
+
+			double phase = 0.0;
+			for (size_t i = 0; i < ncoeffs; i++)
+			{
+				phase += evenZernikeCoeffs[optGroup][i] * Zernike::Z_cart(m_arr[i], n_arr[i], xx, yy);
+			}
+			img(x, y) = phase;
+		}
+	}
+	return img;
+}
+
 Matrix2D<RFLOAT> ObservationModel::applyAnisoMag(Matrix2D<RFLOAT> A3D, int opticsGroup)
 {
 	if (hasMagMatrices)
@@ -1583,6 +1638,10 @@ void ObservationModel::saveNew(
 	std::ofstream of;
 	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
 	of.open(tmpfilename);
+	if (!of)
+	{
+		REPORT_ERROR("ObservationModel::save: cannot open temporary file for writing: " + tmpfilename);
+	}
 
 	if (generalMdt.numberOfObjects() > 0)
     {
@@ -1596,8 +1655,20 @@ void ObservationModel::saveNew(
 	particlesMdt.setName(tablename);
 	particlesMdt.write(of);
 
+	of.flush();
 	of.close();
-	std::rename(tmpfilename.c_str(), filename.c_str());
+	if (!of)
+	{
+		const int err = errno;
+		std::remove(tmpfilename.c_str());
+		REPORT_ERROR("ObservationModel::save: failed writing file: " + filename + " (" + std::strerror(err) + ")");
+	}
+	if (std::rename(tmpfilename.c_str(), filename.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(tmpfilename.c_str());
+		REPORT_ERROR("ObservationModel::save: failed renaming " + tmpfilename + " to " + filename + " (" + std::strerror(err) + ")");
+	}
 }
 
 void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, std::string tablename)
@@ -1607,6 +1678,10 @@ void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, s
 	std::ofstream of;
 	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
 	of.open(tmpfilename);
+	if (!of)
+	{
+		REPORT_ERROR("ObservationModel::save: cannot open temporary file for writing: " + tmpfilename);
+	}
 
     if (generalMdt.numberOfObjects() > 0)
     {
@@ -1620,8 +1695,20 @@ void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, s
 	particlesMdt.setName(tablename);
 	particlesMdt.write(of);
 
+	of.flush();
 	of.close();
-	std::rename(tmpfilename.c_str(), filename.c_str());
+	if (!of)
+	{
+		const int err = errno;
+		std::remove(tmpfilename.c_str());
+		REPORT_ERROR("ObservationModel::save: failed writing file: " + filename + " (" + std::strerror(err) + ")");
+	}
+	if (std::rename(tmpfilename.c_str(), filename.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(tmpfilename.c_str());
+		REPORT_ERROR("ObservationModel::save: failed renaming " + tmpfilename + " to " + filename + " (" + std::strerror(err) + ")");
+	}
 }
 
 bool ObservationModel::containsAllColumnsNeededForPrediction(const MetaDataTable& partMdt)

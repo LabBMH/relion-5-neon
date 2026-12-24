@@ -300,8 +300,9 @@ void AlignProgram::performAlignment(
 	/*std::cout << "initial info: \n";
 	alignment.printDebuggingInfo(initial);*/
 
+	int lbfgs_status = LBFGS_SUCCESS;
 	std::vector<double> opt = LBFGS::optimize(
-			initial, alignment, 1, num_iters, 1e-6, 1e-4);
+			initial, alignment, 1, num_iters, 1e-6, 1e-4, &lbfgs_status);
 
 	/*std::cout << "final info: \n";
 	alignment.printDebuggingInfo(opt);*/
@@ -312,9 +313,14 @@ void AlignProgram::performAlignment(
 
 		const int it = alignment.lastIterationNumber;
 
-		if (it >= num_iters)
+		if (lbfgs_status == LBFGSERR_MAXIMUMITERATION || it >= num_iters)
 		{
 			Log::warn("Alignment did not converge after " + ZIO::itoa(it) + " iterations");
+		}
+		else if (lbfgs_status < 0)
+		{
+			Log::warn("Alignment stopped early after " + ZIO::itoa(it) + " iterations with L-BFGS error ("
+					+ ZIO::itoa(lbfgs_status) + "): " + LBFGS::decodeStatus(lbfgs_status));
 		}
 		else
 		{

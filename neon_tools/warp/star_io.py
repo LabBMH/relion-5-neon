@@ -263,6 +263,33 @@ def make_default_optics_block(
     return StarBlock(name="optics", columns=cols, rows=[row], is_list=False)
 
 
+def check_unique_stems(
+    rows: Sequence[dict[str, str]],
+    col: str,
+    context: str = "relion_warp",
+) -> None:
+    """Raise ValueError if two distinct entries resolve to the same flat Warp movie stem."""
+    seen: dict[str, str] = {}
+    dups: list[tuple[str, str, str]] = []
+    for row in rows:
+        val = str(row.get(col, "")).strip()
+        if not val:
+            continue
+        st = movie_stem(val)
+        prev = seen.get(st)
+        if prev is not None and prev != val:
+            dups.append((st, prev, val))
+        else:
+            seen[st] = val
+    if dups:
+        sample = "; ".join(f"'{st}' ({a} vs {b})" for st, a, b in dups[:3])
+        raise ValueError(
+            f"{context}: duplicate micrograph/movie basename(s) across subdirectories would collide "
+            f"in flat Warp metadata ({len(dups)} collision(s), e.g. {sample}). "
+            "Disambiguate filenames or process subdirectories in separate jobs."
+        )
+
+
 def resolve_uniform_warp_optics(
     opt_blk: StarBlock | None,
     data_rows: Sequence[dict[str, str]] | None = None,

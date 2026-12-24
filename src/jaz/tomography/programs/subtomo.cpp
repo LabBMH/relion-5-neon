@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -43,6 +45,8 @@
 #include <mutex>
 #include <queue>
 #include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <thread>
 
 using namespace gravis;
@@ -57,6 +61,62 @@ inline int subtomoOptMode()
 {
 	static const int mode = relion_tomo::parseToggleEnv("RELION_TOMO_SUBTOMO_OPT", 1);
 	return mode;
+}
+
+// Atomic temp+rename MRC/MRCS writer for P3B-04: preserves .mrc/.mrcs suffix so Image::write
+// uses MRC format, never leaves truncated files under final path on crash/SIGKILL/ENOSPC.
+template <typename ImgT>
+void writeAtomicSubtomoImage(const ImgT& img, const std::string& finalPath, double angpix, bool write_float16)
+{
+	static std::atomic<uint64_t> tmp_seq(0);
+	const size_t dot = finalPath.find_last_of('.');
+	const std::string tag = ".tmp." + std::to_string(static_cast<long long>(::getpid()))
+		+ "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+	const std::string tmpPath = (dot != std::string::npos)
+		? (finalPath.substr(0, dot) + tag + finalPath.substr(dot))
+		: (finalPath + tag + ".mrc");
+	try
+	{
+		img.write(tmpPath, angpix, write_float16);
+	}
+	catch (...)
+	{
+		std::remove(tmpPath.c_str());
+		throw;
+	}
+	if (std::rename(tmpPath.c_str(), finalPath.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(tmpPath.c_str());
+		REPORT_ERROR_STR("subtomo: failed to atomically rename '" << tmpPath
+			<< "' to '" << finalPath << "' (" << std::strerror(err) << ")");
+	}
+}
+
+inline bool isNonEmptyMrcFile(const std::string& path)
+{
+	struct stat st{};
+	if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+		return false;
+	// Valid MRC/MRCS must have at least a 1024-byte header and non-empty payload
+	return st.st_size > 1024;
+}
+
+inline bool isSubtomoParticleComplete(
+	const std::string& outData,
+	const std::string& outWeight,
+	const std::string& outCtf,
+	bool do_stack2d,
+	bool do_real_subtomo,
+	bool write_combined)
+{
+	if (!isNonEmptyMrcFile(outData))
+		return false;
+	if (do_real_subtomo)
+		return isNonEmptyMrcFile(outCtf);
+	if (!do_stack2d && write_combined)
+		return isNonEmptyMrcFile(outWeight);
+	return true;
 }
 } // anonymous namespace
 
@@ -2261,8 +2321,9 @@ void SubtomoProgram::processTomograms(
 						const std::string outData = do_stack2d
 							? (filenameRoot + "_stack2d.mrcs")
 							: (filenameRoot + "_data.mrc");
+						const std::string outWeight = do_stack2d ? "" : (filenameRoot + "_weights.mrc");
 
-						if (only_do_unfinished && ZIO::fileExists(outData))
+						if (only_do_unfinished && isSubtomoParticleComplete(outData, outWeight, "", do_stack2d, false, write_combined))
 						{
 							continue;
 						}
@@ -2616,7 +2677,7 @@ void SubtomoProgram::processTomograms(
 
 											write_tasks.emplace_back([part_ptr, out_w, n_vis, outData, px_size, f16]() {
 												const RawImage<float> img_view(out_w, out_w, n_vis, const_cast<float*>(part_ptr));
-												img_view.write(outData, px_size, f16);
+												writeAtomicSubtomoImage(img_view, outData, px_size, f16);
 											});
 										}
 									}
@@ -2663,8 +2724,7 @@ void SubtomoProgram::processTomograms(
 
 												if (do_not_write_any) return;
 
-												dataView.write(outData, binnedPixelSize, write_float16);
-
+												// Write companion weight/CTF files FIRST, commit outData LAST atomically (P3B-04)
 												if (write_combined && c_ptr && m_ptr)
 												{
 													thread_local BufferedImage<float> tl_ctfAndMult;
@@ -2676,18 +2736,20 @@ void SubtomoProgram::processTomograms(
 													}
 													std::memcpy(tl_ctfAndMult.getData(), c_ptr, vol_fs_elems * sizeof(float));
 													std::memcpy(tl_ctfAndMult.getData() + vol_fs_elems, m_ptr, vol_fs_elems * sizeof(float));
-													tl_ctfAndMult.write(outWeight, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(tl_ctfAndMult, outWeight, 1.0 / binnedPixelSize, write_float16);
 												}
 
 												if (write_ctf && c_ptr)
 												{
-													Centering::fftwHalfToHumanFull(ctfView).write(outCTF, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfView), outCTF, 1.0 / binnedPixelSize, write_float16);
 												}
 
 												if (write_multiplicity && m_ptr)
 												{
-													Centering::fftwHalfToHumanFull(multView).write(outMulti, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(multView), outMulti, 1.0 / binnedPixelSize, write_float16);
 												}
+
+												writeAtomicSubtomoImage(dataView, outData, binnedPixelSize, write_float16);
 											});
 										}
 										else
@@ -2748,24 +2810,23 @@ void SubtomoProgram::processTomograms(
 
 												if (do_not_write_any) return;
 
-												dataImgRS.write(outData, binnedPixelSize, write_float16);
-
+												// Write companion files FIRST, commit outData LAST atomically (P3B-04)
 												if (write_combined)
 												{
 													BufferedImage<float> ctfAndMultiplicity(sh3D, s3D, 2 * s3D);
 													ctfAndMultiplicity.getSlabRef(0, s3D).copyFrom(ctfImgFS);
 													ctfAndMultiplicity.getSlabRef(s3D, s3D).copyFrom(multiImageFS);
-													ctfAndMultiplicity.write(outWeight, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(ctfAndMultiplicity, outWeight, 1.0 / binnedPixelSize, write_float16);
 												}
 
 												if (write_ctf)
 												{
-													Centering::fftwHalfToHumanFull(ctfImgFS).write(outCTF, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfImgFS), outCTF, 1.0 / binnedPixelSize, write_float16);
 												}
 
 												if (write_multiplicity)
 												{
-													Centering::fftwHalfToHumanFull(multiImageFS).write(outMulti, 1.0 / binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(multiImageFS), outMulti, 1.0 / binnedPixelSize, write_float16);
 												}
 
 												if (write_normalised)
@@ -2785,8 +2846,8 @@ void SubtomoProgram::processTomograms(
 
 													FFT::inverseFourierTransform(dataImgCorrFS, dataImgDivRS, FFT::Both);
 
-													dataImgDivRS.write(outNrm, binnedPixelSize, write_float16);
-													Centering::fftwHalfToHumanFull(ctfImgFSnrm).write(
+													writeAtomicSubtomoImage(dataImgDivRS, outNrm, binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfImgFSnrm),
 														outWeightNrm, 1.0 / binnedPixelSize, write_float16);
 												}
 
@@ -2808,8 +2869,10 @@ void SubtomoProgram::processTomograms(
 													}
 
 													Reconstruction::taper(dataImgDivRS, taper, do_center, inner_thread_num);
-													dataImgDivRS.write(outDiv, binnedPixelSize, write_float16);
+													writeAtomicSubtomoImage(dataImgDivRS, outDiv, binnedPixelSize, write_float16);
 												}
+
+												writeAtomicSubtomoImage(dataImgRS, outData, binnedPixelSize, write_float16);
 											});
 										}
 									}
@@ -2995,7 +3058,7 @@ void SubtomoProgram::processTomograms(
 							std::string outNrm = filenameRoot + "_data_nrm.mrc";
 							std::string outWeightNrm = filenameRoot + "_CTF2_nrm.mrc";
 
-							if (only_do_unfinished && ZIO::fileExists(outData))
+							if (only_do_unfinished && isSubtomoParticleComplete(outData, outWeight, outCtf, do_stack2d, do_real_subtomo, write_combined))
 							{
 								cpu_done_count.fetch_add(1, std::memory_order_relaxed);
 								continue;
@@ -3042,8 +3105,8 @@ void SubtomoProgram::processTomograms(
 										}
 									}
 
-									real_ws.resultImg.write(outData, tomogram_angpix, write_float16);
-									real_ws.ctfImage.write(outCtf, tomogram_angpix, write_float16);
+									writeAtomicSubtomoImage(real_ws.ctfImage, outCtf, tomogram_angpix, write_float16);
+									writeAtomicSubtomoImage(real_ws.resultImg, outData, tomogram_angpix, write_float16);
 									NewStackHelper::insertSliceZ(real_ws.projImage, proj2d, p);
 								}
 								else
@@ -3053,8 +3116,8 @@ void SubtomoProgram::processTomograms(
 										part_id, recTomo(), tomogram, particleSet, tomogram_angpix, cropSize_tomogram,
 										apply_offsets, sign, realDoseWeights, ctfImage, projImage);
 
-									subtomo.write(outData, tomogram_angpix, write_float16);
-									ctfImage.write(outCtf, tomogram_angpix, write_float16);
+									writeAtomicSubtomoImage(ctfImage, outCtf, tomogram_angpix, write_float16);
+									writeAtomicSubtomoImage(subtomo, outData, tomogram_angpix, write_float16);
 									NewStackHelper::insertSliceZ(projImage, proj2d, p);
 								}
 							}
@@ -3357,7 +3420,7 @@ void SubtomoProgram::processTomograms(
 
 									if (!do_not_write_any)
 									{
-										out_view.write(outData, binnedPixelSize, write_float16);
+										writeAtomicSubtomoImage(out_view, outData, binnedPixelSize, write_float16);
 									}
 								}
 								else
@@ -3432,23 +3495,21 @@ void SubtomoProgram::processTomograms(
 
 									if (!do_not_write_any)
 									{
-										cpu_ws.dataImgRS.write(outData, binnedPixelSize, write_float16);
-
 										if (write_combined)
 										{
 											cpu_ws.ctfAndMultiplicity.getSlabRef(0, s3D).copyFrom(cpu_ws.ctfImgFS);
 											cpu_ws.ctfAndMultiplicity.getSlabRef(s3D, s3D).copyFrom(cpu_ws.multiImageFS);
-											cpu_ws.ctfAndMultiplicity.write(outWeight, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(cpu_ws.ctfAndMultiplicity, outWeight, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_ctf)
 										{
-											Centering::fftwHalfToHumanFull(cpu_ws.ctfImgFS).write(outCTF, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(cpu_ws.ctfImgFS), outCTF, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_multiplicity)
 										{
-											Centering::fftwHalfToHumanFull(cpu_ws.multiImageFS).write(outMulti, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(cpu_ws.multiImageFS), outMulti, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_normalised)
@@ -3462,8 +3523,8 @@ void SubtomoProgram::processTomograms(
 											}
 											FFT::inverseFourierTransform(cpu_ws.dataImgCorrFS, cpu_ws.dataImgDivRS, FFT::Both);
 
-											cpu_ws.dataImgDivRS.write(outNrm, binnedPixelSize, write_float16);
-											Centering::fftwHalfToHumanFull(cpu_ws.ctfImgFSnrm).write(
+											writeAtomicSubtomoImage(cpu_ws.dataImgDivRS, outNrm, binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(cpu_ws.ctfImgFSnrm),
 												outWeightNrm, 1.0 / binnedPixelSize, write_float16);
 										}
 
@@ -3483,8 +3544,10 @@ void SubtomoProgram::processTomograms(
 													0.001, inner_thread_num);
 											}
 											Reconstruction::taper(cpu_ws.dataImgDivRS, taper, do_center, inner_thread_num);
-											cpu_ws.dataImgDivRS.write(outDiv, binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(cpu_ws.dataImgDivRS, outDiv, binnedPixelSize, write_float16);
 										}
+
+										writeAtomicSubtomoImage(cpu_ws.dataImgRS, outData, binnedPixelSize, write_float16);
 									}
 								}
 							}
@@ -3597,7 +3660,7 @@ void SubtomoProgram::processTomograms(
 									BufferedImage<float> cropParticlesRS2 = NewStackHelper::getVisibleSlices(cropParticlesRS, isVisible);
 									if (!do_not_write_any)
 									{
-										cropParticlesRS2.write(outData, binnedPixelSize, write_float16);
+										writeAtomicSubtomoImage(cropParticlesRS2, outData, binnedPixelSize, write_float16);
 									}
 								}
 								else
@@ -3676,24 +3739,22 @@ void SubtomoProgram::processTomograms(
 
 									if (!do_not_write_any)
 									{
-										dataImgRS.write(outData, binnedPixelSize, write_float16);
-
 										if (write_combined)
 										{
 											BufferedImage<float> ctfAndMultiplicity(sh3D, s3D, 2 * s3D);
 											ctfAndMultiplicity.getSlabRef(0, s3D).copyFrom(ctfImgFS);
 											ctfAndMultiplicity.getSlabRef(s3D, s3D).copyFrom(multiImageFS);
-											ctfAndMultiplicity.write(outWeight, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(ctfAndMultiplicity, outWeight, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_ctf)
 										{
-											Centering::fftwHalfToHumanFull(ctfImgFS).write(outCTF, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfImgFS), outCTF, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_multiplicity)
 										{
-											Centering::fftwHalfToHumanFull(multiImageFS).write(outMulti, 1.0 / binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(multiImageFS), outMulti, 1.0 / binnedPixelSize, write_float16);
 										}
 
 										if (write_normalised)
@@ -3712,8 +3773,8 @@ void SubtomoProgram::processTomograms(
 
 											FFT::inverseFourierTransform(dataImgCorrFS, dataImgDivRS, FFT::Both);
 
-											dataImgDivRS.write(outNrm, binnedPixelSize, write_float16);
-											Centering::fftwHalfToHumanFull(ctfImgFSnrm).write(
+											writeAtomicSubtomoImage(dataImgDivRS, outNrm, binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfImgFSnrm),
 												outWeightNrm, 1.0 / binnedPixelSize, write_float16);
 										}
 
@@ -3733,8 +3794,10 @@ void SubtomoProgram::processTomograms(
 											}
 
 											Reconstruction::taper(dataImgDivRS, taper, do_center, inner_thread_num);
-											dataImgDivRS.write(outDiv, binnedPixelSize, write_float16);
+											writeAtomicSubtomoImage(dataImgDivRS, outDiv, binnedPixelSize, write_float16);
 										}
+
+										writeAtomicSubtomoImage(dataImgRS, outData, binnedPixelSize, write_float16);
 									}
 								}
 							}
@@ -3745,7 +3808,7 @@ void SubtomoProgram::processTomograms(
 
 					relion_tomo::checkPendingSelfCheckError();
 
-					if (do_real_subtomo) proj2d.write(outProj, tomogram_angpix, write_float16);
+					if (do_real_subtomo) writeAtomicSubtomoImage(proj2d, outProj, tomogram_angpix, write_float16);
 
 					if (stream_verbosity > 0)
 					{

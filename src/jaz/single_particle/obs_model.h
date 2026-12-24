@@ -46,8 +46,8 @@ class ObservationModel
 			MetaDataTable opticsMdt, generalMdt;
 
 			bool
-				hasEvenZernike, hasOddZernike, hasMagMatrices,
-				hasBoxSizes, hasMultipleMtfs, isTomoStack2D;
+				hasEvenZernike = false, hasOddZernike = false, hasMagMatrices = false,
+				hasBoxSizes = false, hasMultipleMtfs = false, isTomoStack2D = false;
 
 
 
@@ -65,7 +65,7 @@ class ObservationModel
 		// cached aberration effects for a set of given image sizes
 		// e.g.: phaseCorr[opt. group][img. height](x,y)
 		std::vector<std::map<int,BufferedImage<Complex> > > phaseCorr;
-		std::vector<std::map<int,BufferedImage<RFLOAT> > > gammaOffset, mtfImage;
+		std::vector<std::map<int,BufferedImage<RFLOAT> > > gammaOffset, gammaOffsetPadded, mtfImage;
 		std::map<int,BufferedImage<RFLOAT> > avgMtfImage;
 
 		struct CopyableSharedMutex
@@ -148,6 +148,7 @@ class ObservationModel
 		// effect of symmetric aberration (cached)
 		// Nyquist X is positive, Y is negative (non-FFTW!!)
 		const BufferedImage<RFLOAT>& getGammaOffset(int optGroup, int s);
+		const BufferedImage<RFLOAT>& getGammaOffsetPadded(int optGroup, int s);
 
 		Matrix2D<RFLOAT> applyAnisoMag(Matrix2D<RFLOAT> A3D, int opticsGroup);
 

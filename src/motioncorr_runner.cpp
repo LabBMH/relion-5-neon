@@ -5381,10 +5381,26 @@ void MotioncorrRunner::fillDefectMask(MultidimArray<bool> &bBad, FileName fn_def
 		if (!f_defect.is_open())
 			REPORT_ERROR("Failed to open a defect file: " + fn_defect);
 
-		// TODO: error handling !!
-		while (!f_defect.eof()) {
-			int x, y, w, h;
-			f_defect >> x >> y >> w >> h;
+		std::string line;
+		int line_no = 0;
+		while (std::getline(f_defect, line))
+		{
+			line_no++;
+			const size_t hash_pos = line.find('#');
+			if (hash_pos != std::string::npos) line.resize(hash_pos);
+			const size_t slash_pos = line.find("//");
+			if (slash_pos != std::string::npos) line.resize(slash_pos);
+			if (line.find_first_not_of(" \t\r\n") == std::string::npos)
+				continue; // blank or comment-only line
+			std::istringstream iss(line);
+			int x = 0, y = 0, w = 0, h = 0;
+			std::string trailing;
+			if (!(iss >> x >> y >> w >> h) || (iss >> trailing) || w < 0 || h < 0)
+			{
+				f_defect.close();
+				REPORT_ERROR("MotioncorrRunner::fillDefectMask: malformed defect line "
+					+ integerToString(line_no) + " in " + fn_defect + ": '" + line + "'");
+			}
 			for (int iy = y, ylim = y + h; iy < ylim; iy++)
 			{
 				if (iy < 0 || iy >= ny) continue;

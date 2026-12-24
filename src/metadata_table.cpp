@@ -2139,9 +2139,21 @@ void MetaDataTable::write(const FileName &fn_out) const
 		REPORT_ERROR( (std::string)"MetaDataTable::write: cannot write to file: " + fn_out);
 //	fh << "# RELION; version " << g_RELION_VERSION << std::endl;
 	write(fh);
+	fh.flush();
 	fh.close();
+	if (!fh)
+	{
+		const int err = errno;
+		std::remove(fn_tmp.c_str());
+		REPORT_ERROR((std::string)"MetaDataTable::write: failed writing file: " + fn_out + " (" + std::strerror(err) + ")");
+	}
 	// Rename to prevent errors with programs in pipeliner reading in incomplete STAR files
-	std::rename(fn_tmp.c_str(), fn_out.c_str());
+	if (std::rename(fn_tmp.c_str(), fn_out.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(fn_tmp.c_str());
+		REPORT_ERROR((std::string)"MetaDataTable::write: failed renaming " + fn_tmp + " to " + fn_out + " (" + std::strerror(err) + ")");
+	}
 
 }
 
@@ -3300,9 +3312,21 @@ void writeMultipleTablesToStar(std::vector<MetaDataTable> &MDins, FileName fn_ou
         MDins[i].write(fh);
     }
 
+    fh.flush();
     fh.close();
+    if (!fh)
+    {
+        const int err = errno;
+        std::remove(fn_tmp.c_str());
+        REPORT_ERROR((std::string)"writeMultipleTablesToStar: failed writing file: " + fn_out + " (" + std::strerror(err) + ")");
+    }
 
     // Rename to prevent errors with programs in pipeliner reading in incomplete STAR files
-    std::rename(fn_tmp.c_str(), fn_out.c_str());
+    if (std::rename(fn_tmp.c_str(), fn_out.c_str()) != 0)
+    {
+        const int err = errno;
+        std::remove(fn_tmp.c_str());
+        REPORT_ERROR((std::string)"writeMultipleTablesToStar: failed renaming " + fn_tmp + " to " + fn_out + " (" + std::strerror(err) + ")");
+    }
 }
 

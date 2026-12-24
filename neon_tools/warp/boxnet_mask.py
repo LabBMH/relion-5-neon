@@ -32,6 +32,7 @@ from .perf_io import ProgressReporter, TelemetryTracker, check_job_aborted, loca
 from .reporting import write_picking_sweep_pdf
 from .star_io import (
     StarBlock,
+    check_unique_stems,
     get_primary_table,
     make_default_optics_block,
     movie_stem,
@@ -343,6 +344,7 @@ def _write_autopick_outputs(
     create_manual_links: bool = False,
 ) -> tuple[Path, list[int]]:
     """Write standard RELION-5 autopick.star + per-micrograph *_autopick.star files."""
+    check_unique_stems(mic_rows, "_rlnMicrographName", "relion_warp boxnet")
     coords_dir = out_dir / coords_subdir
     coords_dir.mkdir(parents=True, exist_ok=True)
     pair_rows: list[dict[str, str]] = []
@@ -457,6 +459,7 @@ def _run_boxnet3_on_micrographs(
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     # Ensure every micrograph has average/<stem>.mrc symlink and <stem>.xml
+    check_unique_stems(mic_rows, "_rlnMicrographName", "relion_warp boxnet")
     mic_dims: dict[str, tuple[int, int, float]] = {}
     first_angpix = 1.0
     for idx, row in enumerate(mic_rows):
@@ -639,6 +642,7 @@ def _run_boxnet2_on_micrographs(
     negative: bool,
 ) -> tuple[dict[str, dict[str, list[tuple[float, float, float]]]], dict[str, Path], dict[str, float]]:
     """Run Windows Warp 1.0.9 BoxNet2 ONCE per micrograph and sweep all presets on CPU in ms."""
+    check_unique_stems(mic_rows, "_rlnMicrographName", "relion_warp boxnet2")
     mask_dir = warp_meta_dir / "mask_boxnet2"
     mask_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1090,7 +1094,41 @@ def run_mask_filter(args: argparse.Namespace) -> int:
             per_mic_counts: list[int] = []
             new_cf_rows: list[dict[str, str]] = []
 
-            def _filter_one_cf(row: dict[str, str]) -> tuple[dict[str, str], int, int]:
+            # Reject duplicate micrograph stems whenever a flat stem-keyed Warp mask would be applied
+            # ambiguously to two distinct micrographs sharing a basename.
+            masked_rows = [
+                r for r in cf_blk.rows
+                if movie_stem(r.get("_rlnMicrographName", "")) in mask_map
+                or movie_stem(r.get("_rlnMicrographName", "")) in mask_map_2
+            ]
+            if masked_rows:
+                check_unique_stems(masked_rows, "_rlnMicrographName", "relion_warp mask-filter")
+
+            # Compute deterministic, collision-free output paths preserving subdirectory structure
+            # (or disambiguating duplicate coordinate basenames) before launching worker threads.
+            cf_dst_paths: list[Path] = []
+            used_dst_paths: set[Path] = set()
+            for idx_r, row in enumerate(cf_blk.rows):
+                mic_name = row.get("_rlnMicrographName", "")
+                coord_file = Path(row.get("_rlnMicrographCoordinates", ""))
+                if args.in_place:
+                    cf_dst_paths.append(coord_file)
+                    continue
+                rel_no_job = strip_job_prefix(mic_name) if mic_name else ""
+                rel_parent = Path(rel_no_job).parent if rel_no_job else Path("")
+                if rel_parent.is_absolute() or ".." in rel_parent.parts:
+                    rel_parent = Path("")
+                cand = out_coords_dir / rel_parent / coord_file.name
+                if cand in used_dst_paths:
+                    import hashlib
+                    key = f"{mic_name}|{coord_file}|{idx_r}".encode("utf-8", errors="replace")
+                    h8 = hashlib.sha1(key).hexdigest()[:8]
+                    cand = out_coords_dir / rel_parent / f"{coord_file.stem}_{h8}{coord_file.suffix}"
+                used_dst_paths.add(cand)
+                cf_dst_paths.append(cand)
+
+            def _filter_one_cf(item: tuple[dict[str, str], Path]) -> tuple[dict[str, str], int, int]:
+                row, dst_target = item
                 mic_name = row.get("_rlnMicrographName", "")
                 coord_file = Path(row.get("_rlnMicrographCoordinates", ""))
                 stem = movie_stem(mic_name)
@@ -1099,9 +1137,10 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                 cblks = read_star_blocks(coord_file)
                 ctbl = get_primary_table(cblks, ("coordinates", ""))
                 if ctbl is None or not ctbl.rows:
-                    dst_c = out_coords_dir / coord_file.name
-                    shutil.copy2(coord_file, dst_c)
-                    return {"_rlnMicrographName": mic_name, "_rlnMicrographCoordinates": relion_project_relpath(dst_c)}, 0, 0
+                    dst_target.parent.mkdir(parents=True, exist_ok=True)
+                    if dst_target.resolve() != coord_file.resolve():
+                        shutil.copy2(coord_file, dst_target)
+                    return {"_rlnMicrographName": mic_name, "_rlnMicrographCoordinates": relion_project_relpath(dst_target)}, 0, 0
 
                 n_in = len(ctbl.rows)
                 mask_arr, mpct = _get_combined_mask(stem)
@@ -1131,10 +1170,10 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                     )
                     kept_rows = [r for r, k in zip(ctbl.rows, keep) if k]
 
-                dst_c = coord_file if args.in_place else (out_coords_dir / coord_file.name)
-                write_star_blocks(dst_c, [StarBlock(name=ctbl.name or "coordinates", columns=ctbl.columns, rows=kept_rows)])
+                dst_target.parent.mkdir(parents=True, exist_ok=True)
+                write_star_blocks(dst_target, [StarBlock(name=ctbl.name or "coordinates", columns=ctbl.columns, rows=kept_rows)])
                 return (
-                    {"_rlnMicrographName": mic_name, "_rlnMicrographCoordinates": relion_project_relpath(dst_c)},
+                    {"_rlnMicrographName": mic_name, "_rlnMicrographCoordinates": relion_project_relpath(dst_target)},
                     n_in,
                     len(kept_rows),
                 )
@@ -1142,7 +1181,7 @@ def run_mask_filter(args: argparse.Namespace) -> int:
             max_w = max(1, min(8, int(args.workers), len(cf_blk.rows)))
             prog_cf = ProgressReporter("mask-filter", len(cf_blk.rows))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
-                for idx_cf, (new_row, n_in, n_kept) in enumerate(ex.map(_filter_one_cf, cf_blk.rows), start=1):
+                for idx_cf, (new_row, n_in, n_kept) in enumerate(ex.map(_filter_one_cf, zip(cf_blk.rows, cf_dst_paths)), start=1):
                     new_cf_rows.append(new_row)
                     total_in += n_in
                     total_kept += n_kept
@@ -1177,6 +1216,13 @@ def run_mask_filter(args: argparse.Namespace) -> int:
             opt_by_id = {r.get("_rlnOpticsGroup", "1"): r for r in (opt_blk.rows if opt_blk else [])}
 
             # Group particle indices by micrograph stem for fast single-load EDT per micrograph
+            masked_p_rows = [
+                r for r in p_blk.rows
+                if movie_stem(r.get("_rlnMicrographName", "")) in mask_map
+                or movie_stem(r.get("_rlnMicrographName", "")) in mask_map_2
+            ]
+            if masked_p_rows:
+                check_unique_stems(masked_p_rows, "_rlnMicrographName", "relion_warp mask-filter")
             by_stem: dict[str, list[int]] = {}
             for idx, row in enumerate(p_blk.rows):
                 st = movie_stem(row.get("_rlnMicrographName", ""))
@@ -1246,6 +1292,13 @@ def run_mask_filter(args: argparse.Namespace) -> int:
         if m_blk is None:
             raise ValueError(f"Unsupported STAR file for mask-filter: {in_star}")
         opt_blk = blocks.get("optics")
+        masked_m_rows = [
+            r for r in m_blk.rows
+            if movie_stem(r.get("_rlnMicrographName", "")) in mask_map
+            or movie_stem(r.get("_rlnMicrographName", "")) in mask_map_2
+        ]
+        if masked_m_rows:
+            check_unique_stems(masked_m_rows, "_rlnMicrographName", "relion_warp mask-filter")
         kept_mics: list[dict[str, str]] = []
         for row in m_blk.rows:
             st = movie_stem(row.get("_rlnMicrographName", ""))

@@ -57,6 +57,8 @@
 #include <omp.h>
 #include "src/macros.h"
 #include "src/error.h"
+#include <dirent.h>
+#include <sys/file.h>
 #include "src/ml_optimiser.h"
 #include "src/cpu_skip_align_kernels.h"
 #include "src/cpu_refine_kernels.h"
@@ -139,8 +141,136 @@ void globalThreadExpectationSomeParticles(void *self, int thread_id)
     }
 }
 
+namespace {
+static bool removeAutoScratchTree(const std::string &path) noexcept
+{
+	if (path.empty() || path == "/")
+		return false;
+	struct stat st{};
+	if (::lstat(path.c_str(), &st) != 0)
+		return (errno == ENOENT);
+	if (!S_ISDIR(st.st_mode))
+		return (::unlink(path.c_str()) == 0 || errno == ENOENT);
+	DIR *d = ::opendir(path.c_str());
+	if (!d)
+		return (errno == ENOENT);
+	bool ok = true;
+	struct dirent *e = nullptr;
+	while ((e = ::readdir(d)) != nullptr)
+	{
+		if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0)
+			continue;
+		if (!removeAutoScratchTree(path + "/" + e->d_name))
+			ok = false;
+	}
+	::closedir(d);
+	if (::rmdir(path.c_str()) != 0 && errno != ENOENT)
+		ok = false;
+	return ok;
+}
+} // anonymous namespace
+
+void MlOptimiser::sweepStaleAutoScratchDirs(const std::string &root) noexcept
+{
+	if (root.empty())
+		return;
+	DIR *d = ::opendir(root.c_str());
+	if (!d)
+		return;
+	const uid_t my_uid = ::getuid();
+	const time_t now = ::time(nullptr);
+	struct dirent *e = nullptr;
+	while ((e = ::readdir(d)) != nullptr)
+	{
+		const std::string name(e->d_name);
+		if (name.compare(0, 12, "relion_auto_") != 0)
+			continue;
+		const std::string full = root + "/" + name;
+		struct stat st{};
+		if (::lstat(full.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != my_uid)
+			continue;
+		const std::string lock_path = full + "/.relion_auto.lock";
+		int lfd = ::open(lock_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+		if (lfd >= 0)
+		{
+			if (::flock(lfd, LOCK_EX | LOCK_NB) == 0)
+			{
+				(void)removeAutoScratchTree(full);
+			}
+			::close(lfd);
+		}
+		else if (errno == ENOENT && (now - st.st_mtim.tv_sec) >= 60)
+		{
+			// Legacy or crashed-before-lock directory older than 60s
+			(void)removeAutoScratchTree(full);
+		}
+	}
+	::closedir(d);
+}
+
+void MlOptimiser::registerAutoScratchCleanup(bool lock_exclusive) noexcept
+{
+	// Acquire a kernel-managed flock on .relion_auto.lock (LOCK_EX for serial, LOCK_SH for MPI
+	// staging ranks). The kernel automatically releases the lock on SIGTERM/SIGKILL/crash so
+	// sweepStaleAutoScratchDirs() reaps any orphaned directory cleanly without calling non-async-signal-safe
+	// functions (fork/execl) from a signal handler.
+	if (auto_scratch_parent_dir.empty())
+		return;
+	if (auto_scratch_lock_fd < 0)
+	{
+		const std::string lock_path = auto_scratch_parent_dir + "/.relion_auto.lock";
+		int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+		if (fd >= 0)
+		{
+			(void)::flock(fd, (lock_exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+			auto_scratch_lock_fd = fd;
+		}
+	}
+}
+
+void MlOptimiser::cleanupAutoScratch() noexcept
+{
+	const int held_fd = auto_scratch_lock_fd;
+	auto_scratch_lock_fd = -1;
+	if (held_fd >= 0)
+	{
+		::close(held_fd);
+	}
+	if (auto_scratch_parent_dir.empty())
+		return;
+	const std::string dir = auto_scratch_parent_dir;
+	auto_scratch_parent_dir.clear();
+
+	// Non-owning ranks (keep_scratch==true, e.g. !do_parallel_disc_io followers) MUST NOT
+	// unlink .relion_auto.lock or remove files while the staging rank may still be active.
+	if (keep_scratch)
+		return;
+
+	// Last-man-out protocol for multi-rank shared --auto_scratch: acquire exclusive LOCK_EX
+	// on .relion_auto.lock before deleting; if any peer rank on this host still holds LOCK_SH,
+	// leave cleanup to the final exiting rank.
+	const std::string lock_path = dir + "/.relion_auto.lock";
+	int check_fd = ::open(lock_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	if (check_fd >= 0)
+	{
+		if (::flock(check_fd, LOCK_EX | LOCK_NB) == 0)
+		{
+			try { mydata.deleteDataOnScratch(); } catch (...) {}
+			(void)removeAutoScratchTree(dir);
+		}
+		::close(check_fd);
+	}
+	else if (errno == ENOENT && held_fd < 0)
+	{
+		// Serial fallback if lockfile was never created
+		try { mydata.deleteDataOnScratch(); } catch (...) {}
+		(void)removeAutoScratchTree(dir);
+	}
+}
+
 MlOptimiser::~MlOptimiser()
 {
+	cleanupAutoScratch();
 	persistent_async_loader.shutdown();
 	mrcs_fd_cache.clear();
 	teardownGpuBundles();
@@ -2332,15 +2462,16 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         fn_tmp = fn_root2+"_optimiser.star";
         std::ostringstream opt_oss;
         std::ostream *opt_out = nullptr;
+        const FileName fn_opt_stage = fn_tmp + ".tmp";
         if (async_3d_ckpt)
         {
             opt_out = &opt_oss;
         }
         else
         {
-            fh.open((fn_tmp).c_str(), std::ios::out);
+            fh.open((fn_opt_stage).c_str(), std::ios::out);
             if (!fh)
-                REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_tmp);
+                REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_opt_stage);
             opt_out = &fh;
         }
 
@@ -2521,7 +2652,20 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         else
         {
             MD.write(fh);
+            fh.flush();
             fh.close();
+            if (!fh)
+            {
+                const int err = errno;
+                std::remove(fn_opt_stage.c_str());
+                REPORT_ERROR((std::string)"MlOptimiser::write: failed writing file: " + fn_tmp + " (" + std::strerror(err) + ")");
+            }
+            if (std::rename(fn_opt_stage.c_str(), fn_tmp.c_str()) != 0)
+            {
+                const int err = errno;
+                std::remove(fn_opt_stage.c_str());
+                REPORT_ERROR((std::string)"MlOptimiser::write: failed renaming " + fn_opt_stage + " to " + fn_tmp + " (" + std::strerror(err) + ")");
+            }
         }
     }
 
@@ -3557,8 +3701,8 @@ void MlOptimiser::initialiseGeneral(int rank)
         do_parallel_disc_io = true;
     }
 
-    // Tabulated sine and cosine values (for 2D helical segments / 3D helical sub-tomogram averaging with on-the-fly shifts)
-    if ( mydata.is_tomo || mydata.is_3D || ((do_shifts_onthefly) && (do_helical_refine) && (!ignore_helical_symmetry)) )
+    // Tabulated sine and cosine values (needed for all on-the-fly shifts, 3D volumes, and tomograms)
+    if ( mydata.is_tomo || mydata.is_3D || do_shifts_onthefly )
     {
         tab_sin.initialise(100000);
         tab_cos.initialise(100000);
@@ -4085,6 +4229,7 @@ void MlOptimiser::resolveAutoScratchDirectory(int verb)
             }
         }
 #endif
+        sweepStaleAutoScratchDirs(root);
         struct statvfs vfs;
         if (::statvfs(root.c_str(), &vfs) != 0)
             continue;
@@ -4102,6 +4247,7 @@ void MlOptimiser::resolveAutoScratchDirectory(int verb)
         fn_scratch = dir;
         auto_scratch_parent_dir = dir;
         keep_scratch = false;
+        registerAutoScratchCleanup(true);
         if (verb > 0)
         {
             std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"
@@ -5535,16 +5681,13 @@ void MlOptimiser::iterateWrapUp()
     class_bpref_locks.clear();
 
     // Delete volatile space on scratch
-    if (!keep_scratch)
+    if (!auto_scratch_parent_dir.empty())
+    {
+        cleanupAutoScratch();
+    }
+    else if (!keep_scratch)
     {
         mydata.deleteDataOnScratch();
-        if (!auto_scratch_parent_dir.empty())
-            (void)::rmdir(auto_scratch_parent_dir.c_str());
-    }
-    else if (!auto_scratch_parent_dir.empty())
-    {
-        // Safe best-effort cleanup for multi-node leader whose parent dir remained empty
-        (void)::rmdir(auto_scratch_parent_dir.c_str());
     }
 
     relion_cache::printStatsSummary();
