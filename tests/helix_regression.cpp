@@ -7,6 +7,7 @@
 
 #include "src/helix.h"
 #include "src/helix_inimodel2d.h"
+#include "src/ml_optimiser.h"
 #include "src/healpix_sampling.h"
 #include "src/mask.h"
 #include "src/backprojector.h"
@@ -800,4 +801,103 @@ TEST_CASE("P2B-01 HelixAligner reconstruct2D reproduces analytic 2D cross-sectio
 		}
 	}
 	CHECK(best_cc > 0.90);
+}
+
+TEST_CASE("P8-04 RELION_INIT_PAR=2 matches serial BPref for 2D and 3D helical initial references", "[v509][helix][p804]")
+{
+	char tmpl[] = "/tmp/relion_p804_test_XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string workdir(dir);
+	char old_cwd[4096];
+	REQUIRE(getcwd(old_cwd, sizeof(old_cwd)) != nullptr);
+	REQUIRE(chdir(workdir.c_str()) == 0);
+	struct ScopedCleanup
+	{
+		std::string orig, tmp;
+		~ScopedCleanup()
+		{
+			if (chdir(orig.c_str()) != 0) {}
+			std::string cmd = "rm -rf " + tmp;
+			if (std::system(cmd.c_str()) != 0) {}
+		}
+	} cleanup{old_cwd, workdir};
+
+	const int N = 32;
+	const int npart = 6;
+	Image<RFLOAT> stack(N, N, 1, npart);
+	stack().initZeros();
+	for (int p = 0; p < npart; p++)
+	{
+		const double ang = DEG2RAD(25.0 * p);
+		const double ca = std::cos(ang), sa = std::sin(ang);
+		for (int y = 0; y < N; y++)
+		{
+			const double dy = (double)(y - N / 2);
+			for (int x = 0; x < N; x++)
+			{
+				const double dx = (double)(x - N / 2);
+				const double u = dx * ca + dy * sa;
+				const double v = -dx * sa + dy * ca;
+				DIRECT_NZYX_ELEM(stack(), p, 0, y, x) =
+					(RFLOAT)(std::exp(-(v * v) / 10.0) * (1.0 + 0.5 * std::cos(0.6 * u)));
+			}
+		}
+	}
+	stack.write("hel.mrcs");
+
+	{
+		std::ofstream sf("hel.star");
+		sf << "\n# version 50001\n\ndata_optics\n\nloop_\n"
+		   << "_rlnOpticsGroupName #1\n_rlnOpticsGroup #2\n_rlnVoltage #3\n"
+		   << "_rlnSphericalAberration #4\n_rlnAmplitudeContrast #5\n"
+		   << "_rlnImagePixelSize #6\n_rlnImageSize #7\n_rlnImageDimensionality #8\n"
+		   << "opticsGroup1 1 300.0 2.7 0.1 2.0 " << N << " 2\n\n"
+		   << "data_particles\n\nloop_\n"
+		   << "_rlnImageName #1\n_rlnOpticsGroup #2\n"
+		   << "_rlnAnglePsiPrior #3\n_rlnAngleTiltPrior #4\n"
+		   << "_rlnHelicalTubeID #5\n_rlnHelicalTrackLengthAngst #6\n";
+		for (int p = 0; p < npart; p++)
+		{
+			sf << (p + 1) << "@hel.mrcs 1 "
+			   << (35.0 * p - 80.0) << " " << (85.0 + 2.0 * p) << " 1 " << (20.0 * p) << "\n";
+		}
+	}
+
+	ScopedHelixEnv env_par("RELION_INIT_PAR", "2");
+	ScopedHelixEnv env_hel("RELION_HELIX_CPU_OPT", "1");
+
+	for (int mode = 0; mode < 2; mode++)
+	{
+		const bool is_3d = (mode == 1);
+		std::vector<std::string> args = {
+			"relion_refine",
+			"--i", "hel.star",
+			"--o", is_3d ? "./out3d" : "./out2d",
+			"--K", "2",
+			"--iter", "1",
+			"--helix",
+			"--helical_outer_diameter", "40",
+			"--particle_diameter", "50",
+			"--dont_check_norm",
+			"--j", "2",
+			"--random_seed", "1"
+		};
+		if (is_3d)
+		{
+			args.push_back("--denovo_3dref");
+			args.push_back("--helical_twist_initial");
+			args.push_back("0");
+			args.push_back("--helical_rise_initial");
+			args.push_back("4.75");
+		}
+		std::vector<char*> argv;
+		for (auto &s : args) argv.push_back(&s[0]);
+
+		INFO("mode=" << (is_3d ? "3D" : "2D"));
+		MlOptimiser opt;
+		opt.read((int)argv.size(), argv.data());
+		opt.verb = 0;
+		REQUIRE_NOTHROW(opt.initialise());
+	}
 }

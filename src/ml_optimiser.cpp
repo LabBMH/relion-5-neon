@@ -4700,8 +4700,17 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     {
                         RandomStream rng(random_seed, RANDOM_ANGLES, part_id);
                         const RFLOAT rot  = (mymodel.ref_dim == 2) ? 0. : rng.unif() * 360.;
-                        const RFLOAT tilt = (mymodel.ref_dim == 2) ? 0. : rng.unif() * 180.;
-                        const RFLOAT psi  = rng.unif() * 360.;
+                        RFLOAT tilt, psi;
+                        if (is_helical_segment_global)
+                        {
+                            tilt = (mymodel.ref_dim == 2) ? 0. : hel_tilt_prior;
+                            psi  = hel_psi_prior;
+                        }
+                        else
+                        {
+                            tilt = (mymodel.ref_dim == 2) ? 0. : rng.unif() * 180.;
+                            psi  = rng.unif() * 360.;
+                        }
                         chunk_iclass[ci] = (int)(fast_part_sorted_ids[c0 + ci] % mymodel.nr_classes);
                         Euler_angles2matrix(rot, tilt, psi, chunk_A[ci], false);
 
