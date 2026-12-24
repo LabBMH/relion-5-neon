@@ -26,7 +26,7 @@ jobs:
           mkdir build && cd build && \
           cmake -DALTCPU=${{ matrix.altcpu }} -DDoublePrec_CPU=${{ matrix.doubleprec_cpu }} -DCUDA=OFF -DBUILD_TESTS=ON -DFETCH_WEIGHTS=OFF -DPYTHON_EXE_PATH=/usr/bin/python3 -DTORCH_HOME_PATH=/tmp .. && \
           make -j"$(nproc)"
-      - name: Run CTest (Catch2 + MPI + bad-SHM MPI)
+      - name: Run CTest (Catch2 + MPI + bad-SHM MPI + CLI regressions)
         run: |
           cd build && \
           OMPI_MCA_rmaps_base_oversubscribe=1 PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe ctest --output-on-failure --verbose

@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Helical User Guide](HELICAL_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.9`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs as well as CPU-only systems (`-DCUDA=OFF` with 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch), optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.11`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs as well as CPU-only systems (`-DCUDA=OFF` with 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch), optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
 
 ---
 
@@ -111,11 +111,11 @@ make -j$(nproc)
 
 `scripts/install_relion_neon.sh` runs Steps 1 and 2 automatically unless `--skip-verify` is passed. You can also run all three validation steps manually at any time:
 
-### Step 1: Full Catch2 Unit Test Suite (SPA + Cryo-ET / STA)
+### Step 1: Full CTest & Python Validation Suite (SPA + Helical + Cryo-ET / STA)
 ```bash
-./build/bin/tests
+ctest --test-dir build --output-on-failure
 ```
-Expected result on CUDA builds: **`All tests passed (18,490,936 assertions in 70 test cases)`** (covers SPA CPU polishing, helical GPU/CPU regression & Issue `#4` CUDA 11.x guards, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` built-in Catch2 `job.star` checks; full external GUI interop additionally verifies `42/42` Stock RELION 5.1.1 default `job.star` files).
+Expected result on CUDA builds: **`10/10` CTest suites PASS** (`97` Catch2 CPU/GPU test cases across `relion_tests_cpu` [88] and `relion_tests_gpu` [9], `relion_mpi_tests_np2`, `relion_mpi_tests_np2_bad_shm`, and 6 end-to-end CLI regression tests under `tests/cli/`, covering `neon_env` parsing, GPU allocator 8-thread stress, SPA CPU polishing, helical GPU/CPU regressions, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` built-in Catch2 `job.star` checks; full external GUI interop additionally verifies `42/42` Stock RELION 5.1.1 default `job.star` files). On `-DCUDA=OFF` builds, GPU-only tests cleanly skip (`rc=77`). Optional Python tool unit tests (`58/58` across `neon_tools/{tests,topaz/tests,neon_diag/tests,warp/tests}`) can also be run via `python3 -m unittest discover`.
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

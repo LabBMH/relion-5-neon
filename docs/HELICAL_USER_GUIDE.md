@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Technical Overview](TECHNICAL_OVERVIEW.md) | [Issues & Bottlenecks](ISSUES_AND_BOTTLENECKS.md)
 
-This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.0.9`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
+This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.0.11`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), `v5.0.10-v5.0.11` helical hardening (`relion_helix_inimodel2d`, `RELION_INIT_PAR` helical priors, and `relion_particle_symmetry_expand --helix` `z = 0` original-particle retention), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
 
 ---
 
@@ -126,7 +126,7 @@ mpirun --bind-to none -np 3 relion_refine_mpi \
 | `RELION_HELIX_SYM_GPU` | `1` | FP64 GPU real-space & Fourier helical symmetry imposition and local twist/rise search (`0`/`1`/`2`). |
 | `RELION_HELIX_CPU_OPT` | `1` | OpenMP CPU helical masking, symmetry imposition/search, `relion_helix_inimodel2d`, and zero-alloc prior selection (`0`/`1`/`2`). |
 | `RELION_HELIX_STOCK_BUG_COMPAT` | `0` | `0` = fixes for 5 upstream Stock RELION 5.1.1 helical bugs ON (default); `1` = restore exact bug-for-bug Stock 5.1.1 helical behavior. |
-| `RELION_STOCK_PARITY` | `0` | Set `1` to disable all Neon fast paths (including all helical optimizations) for Stock parity debugging. |
+| `RELION_STOCK_PARITY` | `0` | Set `1` to disable all Neon mathematical, kernel, I/O, daemon, and `RELION_ALLOC_OPT` allocator optimizations (including all helical optimizations) for Stock parity debugging (`RELION_HELIX_STOCK_BUG_COMPAT` and `RELION_STATIC_GPU_ALLOC` are controlled independently). |
 
 To validate a new helical dataset before a full production run, test 1-2 iterations on a small subset with live self-checks enabled:
 ```bash

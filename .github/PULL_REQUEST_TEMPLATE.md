@@ -9,7 +9,7 @@ Concise description of the change, affected subsystem(s), and motivation.
 - [ ] Gold-Standard half-set isolation verified
 - [ ] Exposes `RELION_*=0|1|2` toggle (with `=2` live self-check passing)
 - [ ] Zero `--free_gpu_memory` required; verified VRAM/RAM safety on 11-24 GiB GPUs
-- [ ] Catch2 unit tests pass (`./bin/tests`)
+- [ ] CTest suite passes (`ctest --output-on-failure`)
 - [ ] No private hostnames, local paths, or unpublished datasets included
 - [ ] GPL-2.0-or-later compatibility preserved for all core binaries
 

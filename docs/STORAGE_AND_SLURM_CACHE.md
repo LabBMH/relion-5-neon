@@ -32,7 +32,7 @@ RELION-5 Neon `v5.0.4` solves all three limitations with a **source-mirrored per
 
 | Environment Variable | Default | Purpose |
 |---|---|---|
-| `RELION_LOCAL_CACHE` | `1` (active when `RELION_LOCAL_CACHE_DIR` is set) | `0` = off (legacy behavior), `1` = on (default when cache dir configured), `2` = live byte-exact self-check comparing cached chunks against source NFS reads |
+| `RELION_LOCAL_CACHE` | `1` (active when `RELION_LOCAL_CACHE_DIR` is set) | `0` = off (legacy behavior), `1` = on (default when cache dir configured; forced `0` under `RELION_STOCK_PARITY=1`), `2` = live byte-exact self-check comparing cached chunks against source NFS reads |
 | `RELION_LOCAL_CACHE_DIR` | unset (inactive unless set) | Absolute path to persistent local NVMe cache directory (e.g., `/local/nvme/relion_cache`) |
 | `RELION_LOCAL_CACHE_GB` | `50%` of filesystem up to `500 GiB` (min `10 GiB`, capped at `85%` of filesystem) | Maximum persistent cache size in GiB before LRU eviction |
 | `RELION_LOCAL_CACHE_MIN_FREE_GB` | `100` GiB (`10%` of filesystem on drives `< 300 GiB`) | Minimum free space (GiB) preserved on the local NVMe volume |
