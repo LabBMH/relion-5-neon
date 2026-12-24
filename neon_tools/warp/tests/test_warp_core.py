@@ -408,6 +408,54 @@ class TestWarpCore(unittest.TestCase):
                         f"Polishing gain mismatch for {tag} rot={rot} flip={flip}",
                     )
 
+    def test_stage_gain_corrected_movie_streaming_tiff_gain_and_eer(self) -> None:
+        import mrcfile
+        import numpy as np
+        import tifffile
+        from warp.perf_io import stage_gain_corrected_movie_streaming
+
+        rng = np.random.default_rng(23)
+        # Movie and gain in RELION/MRC bottom-up orientation
+        movie_mrc = rng.integers(1, 9, (4, 16, 24)).astype(np.float32)
+        gain_mrc = np.ones((16, 24), dtype=np.float32)
+        gain_mrc[2:5, 3:8] = 2.0
+        gain_mrc[11:14, 15:20] = 0.5
+        want = (movie_mrc * gain_mrc).astype(np.float16)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mov_mrc_p = root / "mov.mrc"
+            mov_tif_p = root / "mov.tif"
+            mov_eer_p = root / "mov.eer"
+            g_mrc_p = root / "g.mrc"
+            g_tif_p = root / "g.tif"
+            g_falcon_p = root / "g.gain"
+
+            with mrcfile.new(str(mov_mrc_p), overwrite=True) as fh:
+                fh.set_data(movie_mrc.astype(np.int16))
+            # On-disk TIFF stores rows top-down
+            tifffile.imwrite(str(mov_tif_p), movie_mrc[:, ::-1, :].astype(np.uint8), photometric="minisblack")
+            mov_eer_p.write_bytes(b"EER_DUMMY")
+            with mrcfile.new(str(g_mrc_p), overwrite=True) as fh:
+                fh.set_data(gain_mrc)
+            tifffile.imwrite(str(g_tif_p), gain_mrc[::-1, :].copy(), photometric="minisblack")
+            tifffile.imwrite(str(g_falcon_p), gain_mrc[::-1, :].copy(), photometric="minisblack")
+
+            for m_tag, m_path in (("mrc", mov_mrc_p), ("tif", mov_tif_p)):
+                for g_tag, g_path in (("mrc", g_mrc_p), ("tif", g_tif_p), ("gain", g_falcon_p)):
+                    dst = root / f"staged_{m_tag}_{g_tag}.mrc"
+                    nx, ny, nf = stage_gain_corrected_movie_streaming(m_path, g_path, dst)
+                    self.assertEqual((nx, ny, nf), (24, 16, 4))
+                    with mrcfile.open(str(dst), permissive=True) as fh:
+                        got = np.asarray(fh.data, dtype=np.float16)
+                    self.assertTrue(
+                        np.allclose(got, want, atol=1e-2),
+                        f"Staged movie mismatch for movie={m_tag}, gain={g_tag}",
+                    )
+
+            with self.assertRaisesRegex(ValueError, "EER"):
+                stage_gain_corrected_movie_streaming(mov_eer_p, g_mrc_p, root / "staged_eer.mrc")
+
 
 if __name__ == "__main__":
     unittest.main()

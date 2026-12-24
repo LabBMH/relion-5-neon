@@ -543,35 +543,32 @@ def stage_gain_corrected_movie_streaming(
     """
     import mrcfile  # type: ignore
 
-    # Load gain image
-    ext = gain_path.suffix.lower()
-    if ext in (".mrc", ".mrcs", ".gain"):
-        with mrcfile.open(gain_path, permissive=True) as gfh:
-            gain = np.asarray(gfh.data, dtype=np.float32)
-            if gain.ndim == 3:
-                gain = gain[0]
-    else:
-        import tifffile  # type: ignore
+    m_ext = raw_movie.suffix.lower()
+    if m_ext in (".eer", ".ecc"):
+        raise ValueError(
+            f"Streaming MRC gain staging does not support EER/ECC movie '{raw_movie}'; "
+            "pass EER movies directly to WarpTools >= v2.0.0dev42."
+        )
 
-        gain = np.asarray(tifffile.imread(str(gain_path)), dtype=np.float32)
-        if gain.ndim == 3:
-            gain = gain[0]
+    # Load gain image in RELION/MRC bottom-up orientation (handles MRC, TIFF, and Falcon .gain TIFF)
+    gain = load_gain_as_mrc_orientation(gain_path)
 
-    # Match RELION/MotionCor2 orientation transforms (ImageOp::rotate90 = np.rot90(k=-1))
+    # Apply orientation transforms:
+    # - Warp convention (gain_transpose=True, gain_rot_90=0): flipX -> flipY -> transpose
+    # - RELION convention (gain_transpose=False): rot90(k=-gain_rot_90) -> flipX/flipY
     if gain_rot_90 % 4:
         gain = np.rot90(gain, k=-(gain_rot_90 % 4))
-    if gain_transpose:
-        gain = gain.T
     if gain_flip_x:
         gain = np.fliplr(gain)
     if gain_flip_y:
         gain = np.flipud(gain)
+    if gain_transpose:
+        gain = gain.T
     gain = np.ascontiguousarray(gain, dtype=np.float32)
 
-    m_ext = raw_movie.suffix.lower()
     dst_movie.parent.mkdir(parents=True, exist_ok=True)
 
-    if m_ext in (".tif", ".tiff"):
+    if is_tiff_file(raw_movie):
         import tifffile  # type: ignore
 
         with tifffile.TiffFile(str(raw_movie)) as tf:
@@ -583,7 +580,8 @@ def stage_gain_corrected_movie_streaming(
             with mrcfile.new_mmap(str(dst_movie), shape=(n_frames, ny, nx), mrc_mode=12, overwrite=True) as out:
                 out.voxel_size = (pixel_size, pixel_size, pixel_size)
                 for z in range(n_frames):
-                    frame = tf.pages[z].asarray().astype(np.float32, copy=False)
+                    # Flip TIFF rows vertically to match RELION/MRC bottom-up convention before gain multiplication
+                    frame = np.flipud(tf.pages[z].asarray()).astype(np.float32, copy=False)
                     out.data[z] = (frame * gain).astype(np.float16)
             return nx, ny, n_frames
 
