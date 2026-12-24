@@ -577,7 +577,7 @@ combine_2d_desc_kernel(
 	{
 		for (int off = 16; off > 0; off >>= 1)
 			key = fminf(key, __shfl_down_sync(0xffffffffu, key, off));
-		if ((threadIdx.x & 31) == 0)
+		if ((threadIdx.x & 31) == 0 && !isnan(key))
 			atomicMin(&d_ubound[b], a2::fkey(key));
 	}
 }
@@ -820,7 +820,7 @@ combine_2d_batched_kernel(
 	{
 		for (int off = 16; off > 0; off >>= 1)
 			key = fminf(key, __shfl_down_sync(0xffffffffu, key, off));
-		if ((threadIdx.x & 31) == 0)
+		if ((threadIdx.x & 31) == 0 && !isnan(key))
 			atomicMin(&d_ubound[b], a2::fkey(key));
 	}
 }

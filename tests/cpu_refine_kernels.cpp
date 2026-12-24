@@ -583,3 +583,21 @@ TEST_CASE("W3A/W6: zero-reference CC denominator stays finite (no 0*inf NaN)", "
 		CHECK(diff2 == 0.0);
 	}
 }
+
+TEST_CASE("P2A-01 clampNonNegativeDiff2 never turns NaN or -inf into best score 0", "[v509][p2a01][cpu]")
+{
+	const double qnan = std::numeric_limits<double>::quiet_NaN();
+	const double pinf = std::numeric_limits<double>::infinity();
+	const double ninf = -std::numeric_limits<double>::infinity();
+
+	CHECK(cpu_refine::clampNonNegativeDiff2(1.25) == Approx(1.25));
+	CHECK(cpu_refine::clampNonNegativeDiff2(0.0) == 0.0);
+	CHECK(cpu_refine::clampNonNegativeDiff2(-0.0) == 0.0);
+	CHECK(cpu_refine::clampNonNegativeDiff2(-1e-14) == 0.0);
+	CHECK(cpu_refine::clampNonNegativeDiff2(-5.0) == 0.0);
+
+	CHECK(std::isnan(cpu_refine::clampNonNegativeDiff2(qnan)));
+	CHECK(std::isinf(cpu_refine::clampNonNegativeDiff2(pinf)));
+	CHECK(cpu_refine::clampNonNegativeDiff2(pinf) > 0.0);
+	CHECK(std::isnan(cpu_refine::clampNonNegativeDiff2(ninf)));
+}

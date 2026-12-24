@@ -43,6 +43,16 @@ inline int alignDiff2Mode() { return cpu_sa::readEnvMode("RELION_CPU_ALIGN_DIFF2
 inline int alignWsumMode()  { return cpu_sa::readEnvMode("RELION_CPU_ALIGN_WSUM", 1); }
 inline int hybridBpMode()   { return cpu_sa::readEnvMode("RELION_CPU_HYBRID_BP", 1); }
 inline int weightOptMode()  { return cpu_sa::readEnvMode("RELION_CPU_WEIGHT_OPT", 1); }
+
+// Clamp tiny negative floating-point cancellation noise in squared differences to 0.0
+// while strictly preserving NaN / +inf (and mapping -inf to NaN, never 0.0) so corrupt
+// particle pixels cannot masquerade as a perfect diff2 == 0 match (P2A-01).
+inline double clampNonNegativeDiff2(double d2)
+{
+	if (!std::isfinite(d2))
+		return (d2 > 0.0) ? d2 : std::numeric_limits<double>::quiet_NaN();
+	return (d2 > 0.0) ? d2 : 0.0;
+}
 inline int mstepOptMode()   { return cpu_sa::readEnvMode("RELION_CPU_MSTEP_OPT", 1); }
 
 // Exact analytic 2x2 inverse scaled by `scale`: Ainv = scale * A^{-1}

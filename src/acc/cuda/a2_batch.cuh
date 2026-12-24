@@ -399,7 +399,7 @@ __global__ void combine_kernel(const XFLOAT *__restrict__ X, const XFLOAT *__res
 	if (ubound != nullptr)
 	{
 		for (int off = 16; off > 0; off >>= 1) key = fminf(key, __shfl_down_sync(0xffffffffu, key, off));
-		if ((threadIdx.x & 31) == 0) atomicMin(&ubound[b], fkey(key));
+		if ((threadIdx.x & 31) == 0 && !isnan(key)) atomicMin(&ubound[b], fkey(key));
 	}
 }
 

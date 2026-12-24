@@ -13066,7 +13066,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                     if (do_pps_exp_laplace && tau > 0.0)
                                         delta_E += 0.5 * std::log((pps_AA + tau) / tau);
                                     const double total_val = 0.5 * (pps_XX + (double)exp_highres_Xi2_img[img_id]) + delta_E;
-                                    diff2 = (RFLOAT)(total_val > 0.0 ? total_val : 0.0);
+                                    diff2 = (RFLOAT)cpu_refine::clampNonNegativeDiff2(total_val);
                                     if (pps_xa_out != NULL && pps_aa_out != NULL)
                                     {
                                         (*pps_xa_out)[(size_t)ihidden_over] = pps_XA;
@@ -13077,7 +13077,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                 else
                                 {
                                     const double d2 = r_norm + img_norm[(size_t)tr] - dot_val;
-                                    diff2 = (RFLOAT)((d2 > 0.0) ? d2 : 0.0);
+                                    diff2 = (RFLOAT)cpu_refine::clampNonNegativeDiff2(d2);
                                 }
 
                                 if (fabs(DIRECT_A1D_ELEM(exp_Mweight, ihidden_over) + 999.) < 0.001)
@@ -13613,7 +13613,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                                 if (do_pps_exp_laplace && tau > 0.0)
                                                     delta_E += 0.5 * std::log((pps_AA + tau) / tau);
                                                 const double total_val = 0.5 * (pps_XX + (double)exp_highres_Xi2_img[img_id]) + delta_E;
-                                                diff2 = (RFLOAT)(total_val > 0.0 ? total_val : 0.0);
+                                                diff2 = (RFLOAT)cpu_refine::clampNonNegativeDiff2(total_val);
                                                 if (pps_xa_out != NULL && pps_aa_out != NULL)
                                                 {
                                                     (*pps_xa_out)[(size_t)ihidden_over] = pps_XA;
@@ -14339,7 +14339,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
 // On a Mac, the isnan function does not compile. Just uncomment the define statement, as this is merely a debugging statement
 //#define MAC_OSX
 #ifndef MAC_OSX
-    if (exp_thisimage_sumweight == 0. || std::isnan(exp_thisimage_sumweight))
+    if (exp_thisimage_sumweight == 0. || !std::isfinite(exp_thisimage_sumweight))
     {
         std::cerr << " exp_thisimage_sumweight= " << exp_thisimage_sumweight << std::endl;
         Image<RFLOAT> It;
