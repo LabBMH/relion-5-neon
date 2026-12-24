@@ -1308,7 +1308,9 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	int motioncor2_section = parser.addSection("MOTIONCOR2 options");
 	do_motioncor2 = parser.checkOption("--use_motioncor2", "Use Shawn Zheng's MOTIONCOR2.");
 	fn_motioncor2_exe = parser.getOption("--motioncor2_exe","Location of MOTIONCOR2 executable (or through RELION_MOTIONCOR2_EXECUTABLE environment variable)","");
-	bin_factor =  textToFloat(parser.getOption("--bin_factor", "Binning factor (can be non-integer)", "1"));
+	bin_factor =  textToFloat(parser.getOption("--bin_factor", "Binning factor (can be non-integer, must be >= 1.0)", "1"));
+	if (!std::isfinite(bin_factor) || bin_factor < 1.0)
+		REPORT_ERROR("ERROR: --bin_factor must be a finite number >= 1.0 (got " + std::to_string(bin_factor) + ").");
 	bfactor =  textToFloat(parser.getOption("--bfactor", "B-factor (in pix^2) that will be used inside MOTIONCOR2", "150"));
 	fn_gain_reference = parser.getOption("--gainref","Location of MRC file with the gain reference to be applied","");
 	gain_rotation = textToInteger(parser.getOption("--gain_rot", "Rotate the gain reference this number times 90 degrees clock-wise (in relion_display). This is same as MotionCor2's RotGain. 0, 1, 2 or 3", "0"));
@@ -3665,6 +3667,8 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 		fftwf_plan plan_r2c = relion_fftw::AlignedFloatPlanCache2D::getUnalignedR2C(ny_raw, nx_raw);
 		const int nfx_raw = nx_raw / 2 + 1;
 		const int nfx_work = nx / 2 + 1;
+		if (early_binning && (ny > ny_raw || nfx_work > nfx_raw))
+			REPORT_ERROR("ERROR: Fourier binning target dimensions exceed raw movie dimensions (bin_factor must be >= 1.0).");
 		const size_t full_f_elems = static_cast<size_t>(ny_raw) * static_cast<size_t>(nfx_raw);
 		const size_t full_f_bytes = full_f_elems * sizeof(fftwf_complex);
 

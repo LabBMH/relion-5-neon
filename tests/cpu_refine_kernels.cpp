@@ -6,6 +6,7 @@
 #include "catch2/catch.hpp"
 #include "src/cpu_refine_kernels.h"
 #include "src/ml_optimiser.h"
+#include "src/motioncorr_runner.h"
 #include "src/backprojector.h"
 #include "src/projector.h"
 #include "src/euler.h"
@@ -637,4 +638,42 @@ TEST_CASE("P8-01 --always_cc is refused cleanly with guidance toward --firstiter
 	}
 	INFO("Caught message: " << msg);
 	CHECK(threw_expected);
+}
+
+TEST_CASE("P8-02 MotioncorrRunner rejects invalid bin_factor < 1.0 and accepts >= 1.0", "[v509][p802]")
+{
+	for (const char *bad : {"0.5", "0.9", "0.995", "0", "-1"})
+	{
+		std::vector<std::string> args = {
+			"relion_run_motioncorr",
+			"--i", "dummy.star",
+			"--o", "./mc_out/",
+			"--use_own",
+			"--bin_factor", bad
+		};
+		std::vector<char*> argv;
+		for (auto &s : args) argv.push_back(&s[0]);
+
+		MotioncorrRunner runner;
+		INFO("bad bin_factor=" << bad);
+		REQUIRE_THROWS_AS(runner.read((int)argv.size(), argv.data()), RelionError);
+	}
+
+	for (const char *good : {"1.0", "1.5"})
+	{
+		std::vector<std::string> args = {
+			"relion_run_motioncorr",
+			"--i", "dummy.star",
+			"--o", "./mc_out/",
+			"--use_own",
+			"--bin_factor", good
+		};
+		std::vector<char*> argv;
+		for (auto &s : args) argv.push_back(&s[0]);
+
+		MotioncorrRunner runner;
+		INFO("good bin_factor=" << good);
+		REQUIRE_NOTHROW(runner.read((int)argv.size(), argv.data()));
+		CHECK(runner.bin_factor == Approx(std::stod(good)));
+	}
 }

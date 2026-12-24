@@ -483,6 +483,7 @@ __global__ void k_scaleAndCropR2C(
 {
 	const int b = static_cast<int>(blockIdx.y);
 	if (b >= B) return;
+	if (ny_dst > ny_src || nfx_dst > nfx_src) return;
 
 	const size_t n_dst = static_cast<size_t>(ny_dst) * static_cast<size_t>(nfx_dst);
 	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -492,6 +493,7 @@ __global__ void k_scaleAndCropR2C(
 	const int x = static_cast<int>(idx - static_cast<size_t>(y) * static_cast<size_t>(nfx_dst));
 	const int half_ny_dst = ny_dst / 2;
 	const int src_y = (y < half_ny_dst) ? y : (ny_src - ny_dst + y);
+	if (src_y < 0 || src_y >= ny_src || x >= nfx_src) return;
 
 	const cufftComplex v = d_src[(static_cast<size_t>(b) * static_cast<size_t>(ny_src) + static_cast<size_t>(src_y)) * static_cast<size_t>(nfx_src) + static_cast<size_t>(x)];
 	cufftComplex out;
@@ -3022,6 +3024,8 @@ struct CudaMotionCorrEngine::Impl
 		const float scale = static_cast<float>(raw_elems);
 		if (early_binning)
 		{
+			if (ny > ny_raw || nfx > nfx_raw)
+				return false;
 			if (!execRawR2C(cnt, d_ibuf_cur, d_Fbuf))
 				return false;
 			const size_t work_plane = static_cast<size_t>(ny) * static_cast<size_t>(nfx);
