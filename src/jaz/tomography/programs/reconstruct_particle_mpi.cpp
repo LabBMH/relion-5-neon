@@ -37,6 +37,8 @@ void ReconstructParticleProgramMpi::readParameters(int argc, char *argv[])
 	node = new MpiNode(argc, argv);
 	rank = node->rank;
 	nodeCount = node->size;
+	checkpoint_mpi_rank = rank;
+	checkpoint_mpi_size = nodeCount;
 
 	// Don't put any output to screen for mpi followers
 	verb = (node->isLeader()) ? 1 : 0;
@@ -406,7 +408,7 @@ void ReconstructParticleProgramMpi::run()
 	if (node->rank == 0)
 	{
 		// Delete temporary files (or try to; no error checking intentional)
-		if (system(("rm -rf "+ tmpOutRootBase + "*.mrc").c_str()))
+		if (system(("rm -rf " + tmpOutRootBase + "*.mrc " + tmpOutRootBase + "*.meta").c_str()))
 			std::cerr << "WARNING: deleting temporary files in folder " << tmpOutRootBase <<
 			" failed." << std::endl;
 	}

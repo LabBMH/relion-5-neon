@@ -901,3 +901,51 @@ TEST_CASE("P8-04 RELION_INIT_PAR=2 matches serial BPref for 2D and 3D helical in
 		REQUIRE_NOTHROW(opt.initialise());
 	}
 }
+
+TEST_CASE("P2B-04 resetHelicalAxialOffset resets XX in 2D and ZZ in 3D/tomo", "[v5011][helix][p2b04]")
+{
+	ScopedHelixEnv compat_off("RELION_HELIX_STOCK_BUG_COMPAT", "0");
+
+	// 2D helical coordinates: (r_axial, p_perp) -> reset XX only
+	Matrix1D<RFLOAT> h2(2);
+	XX(h2) = 3.5;
+	YY(h2) = -2.25;
+	resetHelicalAxialOffset(h2);
+	CHECK(XX(h2) == Approx(0.0).margin(1e-12));
+	CHECK(YY(h2) == Approx(-2.25).margin(1e-12));
+
+	// 3D / tomography helical coordinates: (p1_perp, p2_perp, z_axial) -> reset ZZ only
+	Matrix1D<RFLOAT> h3(3);
+	XX(h3) = 2.0;
+	YY(h3) = -1.5;
+	ZZ(h3) = 4.25;
+	resetHelicalAxialOffset(h3);
+	CHECK(XX(h3) == Approx(2.0).margin(1e-12));
+	CHECK(YY(h3) == Approx(-1.5).margin(1e-12));
+	CHECK(ZZ(h3) == Approx(0.0).margin(1e-12));
+
+	// Round-trip via transformCartesianAndHelicalCoords preserves perpendicular offset and zeroes axial Z
+	const RFLOAT rot_deg = 37.0, tilt_deg = 68.0, psi_deg = -42.0;
+	Matrix1D<RFLOAT> orig_h(3), cart(3), back_h(3), cart_after(3), check_h(3);
+	XX(orig_h) = 2.5;
+	YY(orig_h) = -1.75;
+	ZZ(orig_h) = 5.0;
+	transformCartesianAndHelicalCoords(orig_h, cart, rot_deg, tilt_deg, psi_deg, HELICAL_TO_CART_COORDS);
+	transformCartesianAndHelicalCoords(cart, back_h, rot_deg, tilt_deg, psi_deg, CART_TO_HELICAL_COORDS);
+	resetHelicalAxialOffset(back_h);
+	transformCartesianAndHelicalCoords(back_h, cart_after, rot_deg, tilt_deg, psi_deg, HELICAL_TO_CART_COORDS);
+	transformCartesianAndHelicalCoords(cart_after, check_h, rot_deg, tilt_deg, psi_deg, CART_TO_HELICAL_COORDS);
+	CHECK(XX(check_h) == Approx(2.5).margin(1e-5));
+	CHECK(YY(check_h) == Approx(-1.75).margin(1e-5));
+	CHECK(ZZ(check_h) == Approx(0.0).margin(1e-5));
+
+	// Explicit stock-bug compat restores legacy XX reset for 3D
+	ScopedHelixEnv compat_on("RELION_HELIX_STOCK_BUG_COMPAT", "1");
+	Matrix1D<RFLOAT> h3_compat(3);
+	XX(h3_compat) = 2.0;
+	YY(h3_compat) = -1.5;
+	ZZ(h3_compat) = 4.25;
+	resetHelicalAxialOffset(h3_compat);
+	CHECK(XX(h3_compat) == Approx(0.0).margin(1e-12));
+	CHECK(ZZ(h3_compat) == Approx(4.25).margin(1e-12));
+}

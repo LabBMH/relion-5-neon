@@ -17,6 +17,9 @@
 #include "src/jaz/cuda/tomo_align_gpu.h"
 #include "src/jaz/tomography/extraction.h"
 #include "src/jaz/tomography/motion/modular_alignment/GP_motion_model.h"
+#include "src/jaz/tomography/motion/modular_alignment/modular_alignment.h"
+#include "src/jaz/tomography/motion/modular_alignment/no_2D_deformation_model.h"
+#include "src/jaz/tomography/motion/modular_alignment/no_motion_model.h"
 #include "src/jaz/tomography/motion/modular_alignment/spline_2D_deformation_model.h"
 #include "src/jaz/tomography/particle_set.h"
 #include "src/jaz/tomography/tomo_mpi_balance.h"
@@ -1213,6 +1216,94 @@ TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_m
 			CHECK(ok);
 			REQUIRE_FALSE(cmds.empty());
 			CHECK(cmds[0].find(nr_mpi > 1 ? "relion_refine_pps_exp_mpi" : "relion_refine_pps_exp") != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE("P3A-01 ModularAlignment maxRange and CC peak location match across paddingFactor 1, 2, 4", "[tomo][v5011][p3a01]")
+{
+	unsetenv("RELION_TOMO_STOCK_BUG_COMPAT");
+	const int R = 8;
+	const int fc = 3;
+	const double true_dx = 2.25;
+	const double true_dy = -1.75;
+
+	Tomogram tomo;
+	tomo.frameCount = fc;
+	tomo.optics.pixelSize = 2.7;
+	tomo.centre = gravis::d3Vector(50.0, 50.0, 25.0);
+	tomo.imageSize = gravis::i2Vector(100, 100);
+	tomo.hasDeformations = false;
+	tomo.frameSequence = {0, 1, 2};
+	tomo.projectionMatrices.resize(fc);
+	for (int f = 0; f < fc; f++)
+	{
+		tomo.projectionMatrices[f].loadIdentity();
+	}
+
+	ParticleSet pset;
+	pset.hasMotion = false;
+	pset.optTable.setName("optics");
+	pset.optTable.addObject();
+	pset.optTable.setValue(EMDL_IMAGE_OPTICS_GROUP, 1);
+	pset.optTable.setValue(EMDL_IMAGE_OPTICS_GROUP_NAME, std::string("opticsGroup1"));
+	pset.optTable.setValue(EMDL_TOMO_TILT_SERIES_PIXEL_SIZE, 2.7);
+	pset.partTable.setName("particles");
+	pset.partTable.addObject();
+	pset.partTable.setValue(EMDL_TOMO_NAME, std::string("TS_01"));
+	pset.partTable.setValue(EMDL_IMAGE_COORD_X, 50.0);
+	pset.partTable.setValue(EMDL_IMAGE_COORD_Y, 50.0);
+	pset.partTable.setValue(EMDL_IMAGE_COORD_Z, 25.0);
+	pset.partTable.setValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, 0.0);
+	pset.partTable.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, 0.0);
+	pset.partTable.setValue(EMDL_ORIENT_ORIGIN_Z_ANGSTROM, 0.0);
+	pset.partTable.setValue(EMDL_ORIENT_ROT, 0.0);
+	pset.partTable.setValue(EMDL_ORIENT_TILT, 0.0);
+	pset.partTable.setValue(EMDL_ORIENT_PSI, 0.0);
+	pset.partTable.setValue(EMDL_IMAGE_OPTICS_GROUP, 1);
+
+	std::vector<ParticleIndex> pindices = {ParticleIndex(0)};
+	NoMotionModel motModel;
+	No2DDeformationModel defModel;
+	ModularAlignmentSettings settings;
+	settings.constParticles = true;
+	settings.constAngles = true;
+	settings.constShifts = false;
+	settings.perFrame2DDeformation = false;
+	settings.deformationRegulariser = 0.0;
+	settings.rangeRegulariser = 0.0;
+
+	for (double pad : {1.0, 2.0, 4.0})
+	{
+		const int diam = static_cast<int>(2.0 * R * pad) + 6;
+		std::vector<BufferedImage<double>> CCs(1, BufferedImage<double>(diam, diam, fc));
+		for (int f = 0; f < fc; f++)
+		{
+			const double cx = (true_dx + R) * pad + 3.0;
+			const double cy = (true_dy + R) * pad + 3.0;
+			for (int y = 0; y < diam; y++)
+			for (int x = 0; x < diam; x++)
+			{
+				const double ux = (x - cx) / pad;
+				const double uy = (y - cy) / pad;
+				CCs[0](x, y, f) = std::exp(-0.5 * (ux * ux + uy * uy) / 2.25);
+			}
+		}
+
+		ModularAlignment<NoMotionModel, No2DDeformationModel> align(
+			CCs, pset, pindices, motModel, defModel,
+			settings, tomo, pad, 0, 1, false, 0, fc - 1);
+
+		INFO("paddingFactor=" << pad);
+		CHECK(align.maxRange == R);
+
+		std::vector<double> x0(align.getParamCount(), 0.0);
+		std::vector<double> sol = LBFGS::optimize(x0, align, 0, 100, 1e-8, 1e-10);
+		REQUIRE(sol.size() >= static_cast<size_t>(2 * fc));
+		for (int f = 0; f < fc; f++)
+		{
+			CHECK(sol[2 * f + 0] == Approx(true_dx).margin(0.10));
+			CHECK(sol[2 * f + 1] == Approx(true_dy).margin(0.10));
 		}
 	}
 }

@@ -986,7 +986,7 @@ void getFourierTransformsAndCtfs(long int part_id,
             bool do_local_angular_searches = (do_auto_refine_local_searches) || (do_classification_local_searches);
             if (!do_local_angular_searches)
             {
-                XX(my_old_offset_helix_coords) = 0.;
+                resetHelicalAxialOffset(my_old_offset_helix_coords);
             }
         }
         // TODO: Now re-calculate the my_old_offset in the real (or image) system of coordinate (rotate -psi angle)

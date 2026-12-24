@@ -331,7 +331,9 @@ ModularAlignment<MotionModel, DeformationModel2D>::ModularAlignment(
 	pc(partIndices.size()),
 	mpc(motionModel.getParameterCount()),
 	dc(deformationModel2D.getParameterCount()),
-	maxRange(CCs[0].xdim / (2 * paddingFactor) - 3), // CCs are padded by 3 pixels
+	maxRange(relion_tomo::stockBugCompat()
+		? static_cast<int>(CCs[0].xdim / (2 * paddingFactor) - 3)
+		: static_cast<int>(std::lround((CCs[0].xdim - 6) / (2.0 * paddingFactor)))), // CCs are padded by 3 pixels on each side
 	firstFrame(firstFrame),
 	lastFrame(lastFrame),
 	lastIterationNumber(0)

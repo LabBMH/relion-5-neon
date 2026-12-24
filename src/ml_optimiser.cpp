@@ -11237,7 +11237,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
             bool do_local_angular_searches = (do_auto_refine_local_searches) || (do_classification_local_searches);
             if (!do_local_angular_searches)
             {
-                XX(my_old_offset_helix_coords) = 0.;
+                resetHelicalAxialOffset(my_old_offset_helix_coords);
             }
         }
 #ifdef DEBUG_HELICAL_ORIENTATIONAL_SEARCH
@@ -12434,7 +12434,10 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
                         RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
                         RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
                         RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
-                        transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg, mymodel.data_dim, HELICAL_TO_CART_COORDS);
+                        const int helix_shift_dim = relionHelixStockBugCompat()
+                            ? mymodel.data_dim
+                            : ((mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2);
+                        transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg, helix_shift_dim, HELICAL_TO_CART_COORDS);
                     }
 
                     // For subtomo: convert 3D shifts in the tomogram to 2D shifts in the tilt series images
@@ -13532,11 +13535,14 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                                     RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
                                                     RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
                                                     RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                                                    const int helix_shift_dim = relionHelixStockBugCompat()
+                                                        ? mymodel.data_dim
+                                                        : ((mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2);
                                                     transformCartesianAndHelicalCoords(
                                                                 xshift, yshift, zshift,
                                                                 xshift, yshift, zshift,
                                                                 rot_deg, tilt_deg, psi_deg,
-                                                                mymodel.data_dim,
+                                                                helix_shift_dim,
                                                                 HELICAL_TO_CART_COORDS);
                                                 }
 
@@ -15362,11 +15368,14 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                                     RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
                                                     RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
                                                     RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                                                    const int helix_shift_dim = relionHelixStockBugCompat()
+                                                        ? mymodel.data_dim
+                                                        : ((mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2);
                                                     transformCartesianAndHelicalCoords(
                                                                 xshift, yshift, zshift,
                                                                 xshift, yshift, zshift,
                                                                 rot_deg, tilt_deg, psi_deg,
-                                                                mymodel.data_dim,
+                                                                helix_shift_dim,
                                                                 HELICAL_TO_CART_COORDS);
                                                 }
 

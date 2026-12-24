@@ -44,6 +44,19 @@ inline bool relionHelixStockBugCompat()
 	return (env != NULL && env[0] != '\0' && std::atoi(env) != 0);
 }
 
+// Reset the offset component along the helical axis:
+// - 2D helical coordinates are (r_axial, p_perp) -> reset XX.
+// - 3D / tomography helical coordinates are (p1_perp, p2_perp, z_axial) -> reset ZZ.
+inline void resetHelicalAxialOffset(Matrix1D<RFLOAT> &helix_coords)
+{
+	if (helix_coords.size() != 2 && helix_coords.size() != 3)
+		REPORT_ERROR("helix.h::resetHelicalAxialOffset(): Vector of helical coordinates should have 2 or 3 values!");
+	if (!relionHelixStockBugCompat() && helix_coords.size() == 3)
+		ZZ(helix_coords) = 0.;
+	else
+		XX(helix_coords) = 0.;
+}
+
 #define CART_TO_HELICAL_COORDS true
 #define HELICAL_TO_CART_COORDS false
 #define RELION_STAR_FORMAT 0

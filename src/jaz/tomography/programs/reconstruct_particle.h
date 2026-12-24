@@ -42,6 +42,7 @@ class ReconstructParticleProgram
 
 			std::string gpu_ids;
 			int gpu_device_id;
+			int checkpoint_mpi_rank, checkpoint_mpi_size;
 
 			int boxSize, cropSize, num_threads, outer_threads, inner_threads, max_mem_GB;
 

@@ -138,6 +138,130 @@ size_t queryHostMemAvailableBytes()
 	return 0;
 }
 
+struct BackupCheckpointMeta
+{
+	int mpi_rank = 0;
+	int mpi_size = 1;
+	int box_size = 0;
+	double binning = 1.0;
+	int halfmax = 1;
+	bool do_ctf = true;
+	bool do_whiten = false;
+	std::vector<std::string> tomo_names;
+};
+
+void writeCheckpointMetaAtomic(const std::string& metaPath, const BackupCheckpointMeta& meta)
+{
+	const std::string tmpPath = metaPath + ".tmp";
+	std::ofstream ofs(tmpPath);
+	if (!ofs)
+	{
+		REPORT_ERROR_STR("reconstruct_particle: failed to open checkpoint metadata '" << tmpPath << "'");
+	}
+	ofs.precision(17);
+	ofs << "version 1\n"
+	    << "mpi_size " << meta.mpi_size << "\n"
+	    << "mpi_rank " << meta.mpi_rank << "\n"
+	    << "box_size " << meta.box_size << "\n"
+	    << "binning " << meta.binning << "\n"
+	    << "halfmax " << meta.halfmax << "\n"
+	    << "do_ctf " << (meta.do_ctf ? 1 : 0) << "\n"
+	    << "do_whiten " << (meta.do_whiten ? 1 : 0) << "\n"
+	    << "tomo_count " << meta.tomo_names.size() << "\n";
+	for (const auto& name : meta.tomo_names)
+	{
+		ofs << "tomo " << name << "\n";
+	}
+	ofs.flush();
+	ofs.close();
+	if (!ofs)
+	{
+		const int err = errno;
+		std::remove(tmpPath.c_str());
+		REPORT_ERROR_STR("reconstruct_particle: failed to write checkpoint metadata '"
+				<< tmpPath << "' (errno=" << err << ")");
+	}
+	if (std::rename(tmpPath.c_str(), metaPath.c_str()) != 0)
+	{
+		const int err = errno;
+		std::remove(tmpPath.c_str());
+		REPORT_ERROR_STR("reconstruct_particle: failed to rename checkpoint metadata '"
+				<< tmpPath << "' to '" << metaPath << "' (errno=" << err << ")");
+	}
+}
+
+void validateCheckpointMetaOrError(
+		const std::string& tmpOutRootTT,
+		const BackupCheckpointMeta& expected)
+{
+	const std::string metaPath = tmpOutRootTT + ".meta";
+	if (!ZIO::fileExists(metaPath))
+	{
+		REPORT_ERROR_STR(
+			"reconstruct_particle: checkpoint '" << tmpOutRootTT
+			<< "' is missing metadata file '" << metaPath
+			<< "'. Cannot safely verify MPI rank count or tomogram assignment for --only_do_unfinished; "
+			<< "remove temp/ and re-run cleanly.");
+	}
+	std::ifstream ifs(metaPath);
+	if (!ifs)
+	{
+		REPORT_ERROR_STR("reconstruct_particle: cannot read checkpoint metadata '" << metaPath << "'");
+	}
+	int version = -1, mpi_size = -1, mpi_rank = -1, box_size = -1, halfmax = -1, do_ctf_i = -1, do_whiten_i = -1;
+	double binning = -1.0;
+	size_t tomo_count = 0;
+	bool saw_tomo_count = false;
+	std::vector<std::string> tomo_names;
+	std::string line;
+	while (std::getline(ifs, line))
+	{
+		if (line.empty()) continue;
+		std::istringstream iss(line);
+		std::string key;
+		if (!(iss >> key)) continue;
+		if (key == "version") iss >> version;
+		else if (key == "mpi_size") iss >> mpi_size;
+		else if (key == "mpi_rank") iss >> mpi_rank;
+		else if (key == "box_size") iss >> box_size;
+		else if (key == "binning") iss >> binning;
+		else if (key == "halfmax") iss >> halfmax;
+		else if (key == "do_ctf") iss >> do_ctf_i;
+		else if (key == "do_whiten") iss >> do_whiten_i;
+		else if (key == "tomo_count") { iss >> tomo_count; saw_tomo_count = true; }
+		else if (key == "tomo")
+		{
+			std::string tname;
+			std::getline(iss >> std::ws, tname);
+			tomo_names.push_back(tname);
+		}
+	}
+	const bool ok =
+		(version == 1) &&
+		(mpi_size == expected.mpi_size) &&
+		(mpi_rank == expected.mpi_rank) &&
+		(box_size == expected.box_size) &&
+		(std::fabs(binning - expected.binning) <= 1e-9 * std::max(1.0, std::fabs(expected.binning))) &&
+		(halfmax == expected.halfmax) &&
+		(do_ctf_i == (expected.do_ctf ? 1 : 0)) &&
+		(do_whiten_i == (expected.do_whiten ? 1 : 0)) &&
+		saw_tomo_count &&
+		(tomo_count == expected.tomo_names.size()) &&
+		(tomo_names == expected.tomo_names);
+	if (!ok)
+	{
+		REPORT_ERROR_STR(
+			"reconstruct_particle: --only_do_unfinished checkpoint '" << tmpOutRootTT
+			<< "' does not match current run parameters (checkpoint: mpi_size=" << mpi_size
+			<< ", mpi_rank=" << mpi_rank << ", box=" << box_size << ", bin=" << binning
+			<< ", tomos=" << tomo_names.size()
+			<< "; current: mpi_size=" << expected.mpi_size
+			<< ", mpi_rank=" << expected.mpi_rank << ", box=" << expected.box_size
+			<< ", bin=" << expected.binning << ", tomos=" << expected.tomo_names.size()
+			<< "). Resume with the same MPI rank count and parameters, or remove temp/ to start fresh.");
+	}
+}
+
 void writeBackupCheckpoint(
 		const std::string& tmpOutRoot,
 		int tt,
@@ -145,6 +269,7 @@ void writeBackupCheckpoint(
 		int halfmax,
 		int s,
 		int sh,
+		const BackupCheckpointMeta& meta,
 		const std::vector<BufferedImage<dComplex>>& dataBuf,
 		const std::vector<BufferedImage<double>>& ctfBuf)
 {
@@ -168,8 +293,9 @@ void writeBackupCheckpoint(
 		}
 	};
 
-	// Write all CTF weight files FIRST so _data_half{halfmax-1}.mrc commits LAST
-	// (matching --only_do_unfinished completion check).
+	// Write metadata sidecar and all CTF weight files FIRST so _data_half{halfmax-1}.mrc
+	// commits LAST (matching --only_do_unfinished completion check).
+	writeCheckpointMetaAtomic(tmpOutRootTT + ".meta", meta);
 	for (int half = 0; half < halfmax; half++)
 	{
 		writeAtomicMrc(ctfBuf[half], tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc");
@@ -193,6 +319,7 @@ void writeBackupCheckpoint(
 	if (ttPrev > -1)
 	{
 		const std::string prevRoot = tmpOutRoot + ZIO::itoa(ttPrev);
+		std::remove((prevRoot + ".meta").c_str());
 		for (int half = 0; half < halfmax; half++)
 		{
 			std::remove((prevRoot + "_ctf_half" + ZIO::itoa(half) + ".mrc").c_str());
@@ -205,7 +332,8 @@ void writeBackupCheckpoint(
 
 
 ReconstructParticleProgram::ReconstructParticleProgram()
-: run_from_MPI(false), do_gpu(false), gpu_device_id(-1)
+: run_from_MPI(false), do_gpu(false), gpu_device_id(-1),
+  checkpoint_mpi_rank(0), checkpoint_mpi_size(1)
 {
 
 }
@@ -444,7 +572,7 @@ void ReconstructParticleProgram::run()
 
 	// Delete temporary files
 	// No error checking - do not bother the user if it fails
-	if (system(("rm -rf "+ tmpOutRoot + "*.mrc").c_str()))
+	if (system(("rm -rf " + tmpOutRoot + "*.mrc " + tmpOutRoot + "*.meta").c_str()))
 	{
 		Log::warn("Deleting temporary files in folder "+tmpOutRoot+" failed.");
 	}
@@ -518,10 +646,32 @@ void ReconstructParticleProgram::processTomograms(
 
 			std::string tmpOutRootTT = tmpOutRoot + ZIO::itoa(ttIni-1);
 
+			BackupCheckpointMeta expectedMeta;
+			expectedMeta.mpi_rank = checkpoint_mpi_rank;
+			expectedMeta.mpi_size = checkpoint_mpi_size;
+			expectedMeta.box_size = s;
+			expectedMeta.binning = binning;
+			expectedMeta.halfmax = halfmax;
+			expectedMeta.do_ctf = do_ctf;
+			expectedMeta.do_whiten = do_whiten;
+			expectedMeta.tomo_names.reserve(static_cast<size_t>(ttIni));
+			for (int k = 0; k < ttIni; k++)
+			{
+				expectedMeta.tomo_names.push_back(tomoSet.getTomogramName(tomoIndices[k]));
+			}
+			validateCheckpointMetaOrError(tmpOutRootTT, expectedMeta);
+
 			for (int half = 0; half < halfmax; half++)
 			{
-				tmpDataImg[half].read(tmpOutRootTT + "_data_half" + ZIO::itoa(half) + ".mrc");
-				ctfImgFS[half].read(tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc");
+				const std::string dataPath = tmpOutRootTT + "_data_half" + ZIO::itoa(half) + ".mrc";
+				const std::string ctfPath = tmpOutRootTT + "_ctf_half" + ZIO::itoa(half) + ".mrc";
+				if (!ZIO::fileExists(dataPath) || !ZIO::fileExists(ctfPath))
+				{
+					REPORT_ERROR_STR("reconstruct_particle: incomplete checkpoint at '" << tmpOutRootTT
+							<< "' (missing '" << (!ZIO::fileExists(dataPath) ? dataPath : ctfPath) << "')");
+				}
+				tmpDataImg[half].read(dataPath);
+				ctfImgFS[half].read(ctfPath);
 
 				for (int z = 0; z < s;  z++)
 				for (int y = 0; y < s;  y++)
@@ -644,6 +794,10 @@ void ReconstructParticleProgram::processTomograms(
 				for (int i = 0; i < eff_outer; i++)
 				{
 					weightStack[i].fill(1.f);
+					if (do_whiten)
+					{
+						weightStack[i] *= noiseWeights;
+					}
 				}
 			}
 
@@ -730,7 +884,10 @@ void ReconstructParticleProgram::processTomograms(
 				if (do_whiten)
 				{
 					particleStack[th] *= noiseWeights;
-					weightStack[th] *= noiseWeights;
+					if (do_ctf)
+					{
+						weightStack[th] *= noiseWeights;
+					}
 				}
 
 				for (int f = 0; f < fc; f++)
@@ -982,15 +1139,29 @@ void ReconstructParticleProgram::processTomograms(
 					std::memcpy(backup_ctf_buf_[half].data, ctfImgFS[half].data, half_voxels * sizeof(double));
 				}
 
+				BackupCheckpointMeta metaCopy;
+				metaCopy.mpi_rank = checkpoint_mpi_rank;
+				metaCopy.mpi_size = checkpoint_mpi_size;
+				metaCopy.box_size = s;
+				metaCopy.binning = binning;
+				metaCopy.halfmax = halfmax;
+				metaCopy.do_ctf = do_ctf;
+				metaCopy.do_whiten = do_whiten;
+				metaCopy.tomo_names.reserve(static_cast<size_t>(tt + 1));
+				for (int k = 0; k <= tt; k++)
+				{
+					metaCopy.tomo_names.push_back(tomoSet.getTomogramName(tomoIndices[k]));
+				}
+
 				const std::string rootCopy = tmpOutRoot;
 				const int ttCopy = tt;
 				const int ttPrevCopy = ttPrevious;
 				backup_exception_ = nullptr;
-				backup_thread_ = std::thread([this, rootCopy, ttCopy, ttPrevCopy, halfmax, s, sh]() {
+				backup_thread_ = std::thread([this, rootCopy, ttCopy, ttPrevCopy, halfmax, s, sh, metaCopy]() {
 					try
 					{
 						writeBackupCheckpoint(rootCopy, ttCopy, ttPrevCopy, halfmax, s, sh,
-								backup_data_buf_, backup_ctf_buf_);
+								metaCopy, backup_data_buf_, backup_ctf_buf_);
 					}
 					catch (...)
 					{
@@ -1005,7 +1176,20 @@ void ReconstructParticleProgram::processTomograms(
 					std::vector<BufferedImage<dComplex>>().swap(backup_data_buf_);
 					std::vector<BufferedImage<double>>().swap(backup_ctf_buf_);
 				}
-				writeBackupCheckpoint(tmpOutRoot, tt, ttPrevious, halfmax, s, sh, dataImgFS, ctfImgFS);
+				BackupCheckpointMeta metaSync;
+				metaSync.mpi_rank = checkpoint_mpi_rank;
+				metaSync.mpi_size = checkpoint_mpi_size;
+				metaSync.box_size = s;
+				metaSync.binning = binning;
+				metaSync.halfmax = halfmax;
+				metaSync.do_ctf = do_ctf;
+				metaSync.do_whiten = do_whiten;
+				metaSync.tomo_names.reserve(static_cast<size_t>(tt + 1));
+				for (int k = 0; k <= tt; k++)
+				{
+					metaSync.tomo_names.push_back(tomoSet.getTomogramName(tomoIndices[k]));
+				}
+				writeBackupCheckpoint(tmpOutRoot, tt, ttPrevious, halfmax, s, sh, metaSync, dataImgFS, ctfImgFS);
 			}
 
 			ttPrevious = tt;

@@ -6253,6 +6253,36 @@ void MlOptimiserMpi::maximization()
 
 					// Now all followers have all relevant reconstructions to continue
 				}
+				else
+				{
+					// Final joined iteration (do_split_random_halves && do_join_random_halves):
+					// each body/class was reconstructed by half-1 owner rank
+					// 2 * (ith_recons % ((node->size - 1) / 2)) + 1. Broadcast final joined maps
+					// and model spectra across all followers so rank 1 writes fresh maps for every body.
+					if (!node->isLeader())
+					{
+						int reconstruct_rank = 2 * (ith_recons % ((node->size - 1) / 2)) + 1;
+						int follower_root = reconstruct_rank - 1;
+						node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.Iref[ith_recons]),
+								MULTIDIM_SIZE(mymodel.Iref[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+						if (do_grad)
+						{
+							node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.Igrad1[ith_recons]),
+									2 * MULTIDIM_SIZE(mymodel.Igrad1[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+							node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.Igrad2[ith_recons]),
+									2 * MULTIDIM_SIZE(mymodel.Igrad2[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+						}
+						node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.tau2_class[ith_recons]),
+								MULTIDIM_SIZE(mymodel.tau2_class[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+						node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.data_vs_prior_class[ith_recons]),
+								MULTIDIM_SIZE(mymodel.data_vs_prior_class[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+						node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.fourier_coverage_class[ith_recons]),
+								MULTIDIM_SIZE(mymodel.fourier_coverage_class[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+						node->relion_MPI_Bcast(MULTIDIM_ARRAY(mymodel.sigma2_class[ith_recons]),
+								MULTIDIM_SIZE(mymodel.sigma2_class[ith_recons]), MY_MPI_DOUBLE, follower_root, node->followerC);
+					}
+					MPI_Barrier(MPI_COMM_WORLD);
+				}
 			}
 			else
 			{

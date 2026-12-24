@@ -499,9 +499,9 @@ void FlexAnalyser::make3DModelOneParticle(long int part_id, long int imgno, std:
 					ip[n] /= sp[n];
 			}
 		}
-		// Write the image to disk
+		// Write the image to disk (use global 1-based part_id so MPI ranks never collide)
 		FileName fn_img;
-		fn_img.compose(fn_out+"_part", imgno+1,"mrc");
+		fn_img.compose(fn_out+"_part", part_id+1,"mrc");
 		img.setSamplingRateInHeader(model.pixel_size);
 		img.write(fn_img);
 
