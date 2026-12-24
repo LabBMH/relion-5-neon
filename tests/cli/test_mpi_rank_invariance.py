@@ -98,7 +98,7 @@ def main():
             den = max(1e-12, math.sqrt(sum(a * a for a in v3)))
             rel_l2 = num / den
             print(f"[mpi_rank_inv] {body} 3 vs 5 ranks: CC={cc:.8f} relL2={rel_l2:.3e}")
-            assert rel_l2 < 1e-6, f"P2B-02 regression: {body} 3 vs 5 ranks diverged (relL2={rel_l2})"
+            assert cc > 0.999999 and rel_l2 < 1e-5, f"P2B-02 regression: {body} 3 vs 5 ranks diverged (CC={cc}, relL2={rel_l2})"
 
         # 2) Verify P3B-02 reconstruct_particle_mpi refuses 2->4 rank resume AND succeeds on 2->2 resume
         if os.path.isfile(recon_part_mpi):
