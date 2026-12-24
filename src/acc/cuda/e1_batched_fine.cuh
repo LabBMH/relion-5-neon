@@ -996,7 +996,7 @@ struct ScopedAlloc
 		: alloc(al), stream_(stream)
 	{
 		if (al && bytes > 0)
-			a = al->alloc(bytes, stream, true);
+			a = al->allocScratch(bytes, stream);
 	}
 	ScopedAlloc(const ScopedAlloc &) = delete;
 	ScopedAlloc &operator=(const ScopedAlloc &) = delete;
@@ -1005,7 +1005,7 @@ struct ScopedAlloc
 	void reset()
 	{
 		if (alloc && a)
-			alloc->freeWhenReady(a, stream_);
+			alloc->freeScratch(a, stream_, false);
 		a = nullptr;
 	}
 	unsigned char *ptr() const { return a ? a->getPtr() : nullptr; }
@@ -2141,7 +2141,7 @@ public:
 			return false;
 		const size_t aligned_slot = (bytes_per_slot + 255ul) & ~size_t(255);
 		const size_t tot = aligned_slot * (size_t)num_slots;
-		dev_alloc_ = alloc->alloc(tot, stream, true);
+		dev_alloc_ = alloc->allocScratch(tot, stream);
 		if (!dev_alloc_)
 			return false;
 		alloc_       = alloc;
@@ -2161,7 +2161,7 @@ public:
 		if (!alloc || total_bytes == 0 || num_slots <= 0)
 			return false;
 		const size_t aligned_tot = (total_bytes + 255ul) & ~size_t(255);
-		dev_alloc_ = alloc->alloc(aligned_tot, stream, true);
+		dev_alloc_ = alloc->allocScratch(aligned_tot, stream);
 		if (!dev_alloc_)
 			return false;
 		alloc_       = alloc;
@@ -2176,7 +2176,7 @@ public:
 	void release()
 	{
 		if (dev_alloc_ && alloc_)
-			alloc_->freeWhenReady(dev_alloc_, stream_);
+			alloc_->freeScratch(dev_alloc_, stream_, false);
 		dev_alloc_   = nullptr;
 		alloc_       = nullptr;
 		num_slots_   = 0;

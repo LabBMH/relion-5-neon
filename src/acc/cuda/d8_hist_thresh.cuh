@@ -499,7 +499,7 @@ inline bool computeMinOnly(AccPtr<float> &weights, float &out_min)
 	if (!sc.h_min)
 		return false;
 
-	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->alloc(sizeof(D8MinGlobal), stream, true);
+	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->allocScratch(sizeof(D8MinGlobal), stream);
 	D8MinGlobal *d_min = reinterpret_cast<D8MinGlobal *>(alloc->getPtr());
 	D8MinGlobal init_val;
 	init_val.minv = std::numeric_limits<float>::infinity();
@@ -510,7 +510,7 @@ inline bool computeMinOnly(AccPtr<float> &weights, float &out_min)
 	d8_min_kernel<<<grid, kThreads, 0, stream>>>(~weights, n, d_min);
 	cudaMemcpyAsync(sc.h_min, d_min, sizeof(D8MinGlobal), cudaMemcpyDeviceToHost, stream);
 	cudaStreamSynchronize(stream);
-	weights.getAllocator()->free(alloc);
+	weights.getAllocator()->freeScratch(alloc, stream, true);
 
 	if (sc.h_min->nonfinite || !std::isfinite(sc.h_min->minv))
 		return false;
@@ -549,7 +549,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 
 	const uint32_t grid = (uint32_t)std::min<size_t>((size_t)kMaxBlocks, (n + kThreads - 1) / kThreads);
 	const size_t dev_bytes = sizeof(D8Pass1Global) + sizeof(D8SubGlobal);
-	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->alloc(dev_bytes, stream, true);
+	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->allocScratch(dev_bytes, stream);
 	D8Pass1Global *d_p1 = reinterpret_cast<D8Pass1Global *>(alloc->getPtr());
 	D8SubGlobal *d_sub = reinterpret_cast<D8SubGlobal *>(reinterpret_cast<char *>(alloc->getPtr()) + sizeof(D8Pass1Global));
 
@@ -560,7 +560,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 
 	if (sc.h_p1->nonfinite != 0u)
 	{
-		weights.getAllocator()->free(alloc);
+		weights.getAllocator()->freeScratch(alloc, stream, true);
 		return res;
 	}
 
@@ -600,7 +600,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 
 	if ((filter_gt_zero && pos_count == 0) || (!filter_gt_zero && total_sum == 0.0))
 	{
-		weights.getAllocator()->free(alloc);
+		weights.getAllocator()->freeScratch(alloc, stream, true);
 		res.ok = true;
 		return res;
 	}
@@ -622,7 +622,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 			res.significant_weight = (!filter_gt_zero && res.zero_count > 0)
 				? 0.0f
 				: uintBitsToFloat(sc.h_p1->minb[first_pos_bin]);
-			weights.getAllocator()->free(alloc);
+			weights.getAllocator()->freeScratch(alloc, stream, true);
 			res.ok = true;
 			return res;
 		}
@@ -634,7 +634,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 		res.threshold_idx = min_idx_cap;
 		res.nr_significant = res.filtered_size - min_idx_cap;
 		res.significant_weight = 0.0f;
-		weights.getAllocator()->free(alloc);
+		weights.getAllocator()->freeScratch(alloc, stream, true);
 		res.ok = true;
 		return res;
 	}
@@ -691,7 +691,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 	if (b_star < 0)
 	{
 		// Defensive fallback (should not occur for finite positive weights)
-		weights.getAllocator()->free(alloc);
+		weights.getAllocator()->freeScratch(alloc, stream, true);
 		return res;
 	}
 
@@ -704,7 +704,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 		res.threshold_idx = cum_cnt;
 		res.nr_significant = res.filtered_size - res.threshold_idx;
 		res.significant_weight = uintBitsToFloat(sc.h_p1->minb[b_star]);
-		weights.getAllocator()->free(alloc);
+		weights.getAllocator()->freeScratch(alloc, stream, true);
 		res.ok = true;
 		return res;
 	}
@@ -746,7 +746,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 		}
 		if (sb_star < 0)
 		{
-			weights.getAllocator()->free(alloc);
+			weights.getAllocator()->freeScratch(alloc, stream, true);
 			return res;
 		}
 		// Check if min_idx_cap forces advancing past sb_star
@@ -770,7 +770,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 			}
 			if (next_sb < 0)
 			{
-				weights.getAllocator()->free(alloc);
+				weights.getAllocator()->freeScratch(alloc, stream, true);
 				return res;
 			}
 			sb_star = next_sb;
@@ -803,7 +803,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 			res.threshold_idx = cum_cnt + idx_in_bin;
 			res.nr_significant = res.filtered_size - res.threshold_idx;
 			res.significant_weight = uintBitsToFloat(final_bits);
-			weights.getAllocator()->free(alloc);
+			weights.getAllocator()->freeScratch(alloc, stream, true);
 			res.ok = true;
 			return res;
 		}
@@ -812,7 +812,7 @@ inline D8Result computeThresholdAndArgMaxLegacy(
 		prefix_val |= ((uint32_t)sb_star) << sh;
 	}
 
-	weights.getAllocator()->free(alloc);
+	weights.getAllocator()->freeScratch(alloc, stream, true);
 	return res;
 }
 
@@ -1526,7 +1526,7 @@ inline D8Result computeThresholdAndArgMaxChained(
 	const size_t off_state = (off_sub + sizeof(D8SubChainedGlobal)   + 15ul) & ~size_t(15);
 	const size_t dev_bytes = off_state + sizeof(D8DeviceState);
 
-	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->alloc(dev_bytes, stream, true);
+	CudaCustomAllocator::Alloc *alloc = weights.getAllocator()->allocScratch(dev_bytes, stream);
 	char *base = reinterpret_cast<char *>(alloc->getPtr());
 	D8Pass1ChainedGlobal *d_p1    = reinterpret_cast<D8Pass1ChainedGlobal *>(base + off_p1);
 	D8SubChainedGlobal   *d_sub   = reinterpret_cast<D8SubChainedGlobal *>(base + off_sub);
@@ -1548,13 +1548,14 @@ inline D8Result computeThresholdAndArgMaxChained(
 		ce = cudaMemcpyAsync(sc.h_state, d_state, sizeof(D8DeviceState), cudaMemcpyDeviceToHost, stream);
 	if (ce == cudaSuccess)
 		ce = cudaStreamSynchronize(stream);
-	weights.getAllocator()->free(alloc);
 	if (ce != cudaSuccess)
 	{
 		cudaStreamSynchronize(stream);
 		cudaGetLastError();
+		weights.getAllocator()->freeScratch(alloc, stream, false);
 		return res;
 	}
+	weights.getAllocator()->freeScratch(alloc, stream, true);
 
 	const D8DeviceState &st = *sc.h_state;
 	res.ok                 = (st.ok != 0u);

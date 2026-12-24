@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -70,7 +71,16 @@ class CudaCustomAllocator
 	const static unsigned GUARD_SIZE = 4;
 	const static BYTE GUARD_VALUE = 145;
 	const static int ALLOC_RETRY = 500;
-	const static size_t MAX_POOLED_EVENTS = 256;
+	const static size_t MAX_POOLED_EVENTS = 512;
+	const static size_t NUM_FREE_BUCKETS = 48;
+	const static size_t MAX_ALLOC_NODE_POOL = 4096;
+	const static size_t H8_MAX_PER_CLASS = 16;
+	const static size_t H8_MAX_ENTRIES = 512;
+
+	static inline bool allocOptEnabled()
+	{
+		return NEON_ENV_CACHED_FLAG("RELION_ALLOC_OPT", true);
+	}
 
 	// 3-tier dynamic GPU slab pool thresholds
 	const static size_t POOL_SMALL_MAX = ((size_t)4 << 20);    // < 4 MiB  -> splittable small slabs (16 -> 32 -> 64 MiB)
@@ -237,6 +247,8 @@ public:
 
 	private:
 		Alloc *prev, *next;
+		Alloc *freePrev, *freeNext;
+		int freeBucket;
 		Slab *ownerSlab;
 		BYTE *ptr;
 		size_t size;
@@ -244,6 +256,8 @@ public:
 		cudaEvent_t readyEvent; //Event record used for auto free
 		bool freeWhenReady;
 		bool inPendingList;
+		bool inSweep;
+		bool forceFreeAfterSweep;
 		cudaStream_t ownerStream;
 		std::thread::id ownerThread;
 		size_t h8cls;
@@ -260,6 +274,8 @@ public:
 
 		Alloc():
 			prev(NULL), next(NULL),
+			freePrev(NULL), freeNext(NULL),
+			freeBucket(-1),
 			ownerSlab(NULL),
 			ptr(NULL),
 			size(0),
@@ -267,6 +283,8 @@ public:
 			readyEvent(0),
 			freeWhenReady(false),
 			inPendingList(false),
+			inSweep(false),
+			forceFreeAfterSweep(false),
 			ownerStream(0),
 			ownerThread(),
 			h8cls(0),
@@ -276,6 +294,34 @@ public:
 			, guardPtr(NULL), guardCount(0), backtraceSize(0)
 #endif
 		{}
+
+		void resetForReuse()
+		{
+			prev = NULL;
+			next = NULL;
+			freePrev = NULL;
+			freeNext = NULL;
+			freeBucket = -1;
+			ownerSlab = NULL;
+			ptr = NULL;
+			size = 0;
+			free = false;
+			readyEvent = 0;
+			freeWhenReady = false;
+			inPendingList = false;
+			inSweep = false;
+			forceFreeAfterSweep = false;
+			ownerStream = 0;
+			ownerThread = std::thread::id();
+			h8cls = 0;
+			h8tid = NULL;
+			h8stale = false;
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+			guardPtr = NULL;
+			guardCount = 0;
+			backtraceSize = 0;
+#endif
+		}
 
 		~Alloc()
 		{
@@ -379,18 +425,36 @@ private:
 
 	// Lock ordering invariant: growMutex MUST ALWAYS be acquired BEFORE mutex.
 	// hostMutex is strictly independent and never nested with growMutex or mutex.
-	omp_lock_t growMutex;
-	omp_lock_t mutex;
+	// eventPoolMutex is a strict leaf lock (never nests any other lock, never held across CUDA API calls).
+	struct MutexGuard
+	{
+		std::unique_lock<std::mutex> lk;
+		explicit MutexGuard(std::mutex *m) : lk(*m) {}
+	};
+
+	std::mutex growMutex;
+	std::mutex mutex;
+	std::condition_variable sweepCv;
+	bool deviceSweepInProgress;
 	std::vector<Alloc*> pendingFrees;
-	std::vector<cudaEvent_t> eventPool;
 	std::vector<cudaEvent_t> deferredEvents;
 	int syncingWaiters;
 
+	// O(1) intrusive segregated free lists per PoolClass + recycled Alloc node pool (guarded by mutex)
+	Alloc *freeLists[4][NUM_FREE_BUCKETS];
+	uint64_t freeMask[4];
+	std::vector<Alloc*> allocNodePool;
+
+	// Leaf-locked shared CUDA event pool (guarded ONLY by eventPoolMutex, never held during CUDA API calls)
+	std::mutex eventPoolMutex;
+	std::vector<cudaEvent_t> eventPool;
+
 	// Separate lock and pools for pinned host memory (NEVER recycled until cudaEventQuery == cudaSuccess)
-	omp_lock_t hostMutex;
+	std::mutex hostMutex;
+	std::condition_variable hostSweepCv;
+	bool hostSweepInProgress;
 	std::vector<void*> hostFreeBuckets[HOST_POOL_NUM_BUCKETS];
 	std::vector<HostPendingFree> hostPendingFrees;
-	std::vector<cudaEvent_t> hostEventPool;
 	size_t hostPoolBytes;
 
 	// H8 lazy pending-free polling + H8-S2 per-thread lock-free stream-ordered cache
@@ -441,6 +505,8 @@ private:
 	std::vector<H8TCache*> h8RegisteredCaches;
 
 	// Caller holds _h8GlobalRegMutex() and NEITHER growMutex NOR mutex.
+	// Holding _h8GlobalRegMutex() prevents concurrent resize()/enableDynamicMode()/dtor from calling _clear()
+	// and deleting Alloc* nodes while we record events outside mutex.
 	void _h8ReturnEntriesLocked(std::vector<H8TCEntry> &entries, unsigned long long entryGen)
 	{
 		if (entries.empty())
@@ -452,8 +518,89 @@ private:
 			return;
 		}
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
+		const std::thread::id selfTid = std::this_thread::get_id();
+		if (allocOptEnabled())
 		{
-			Lock ml(&mutex);
+			struct PreparedEntry
+			{
+				Alloc *a;
+				cudaStream_t stream;
+				cudaEvent_t ev;
+				bool recorded;
+				bool newlyAcquired;
+			};
+			std::vector<PreparedEntry> prep;
+			prep.reserve(entries.size());
+			std::vector<cudaEvent_t> acquiredEvents;
+			acquiredEvents.reserve(entries.size());
+			try
+			{
+				// Record all stale/missing events OUTSIDE mutex into local handles; never mutate Alloc* fields unlocked.
+				for (size_t i = 0; i < entries.size(); i++)
+				{
+					Alloc *a = entries[i].a;
+					if (a == NULL || a->free) continue;
+					PreparedEntry pe;
+					pe.a = a;
+					pe.stream = entries[i].stream;
+					pe.ev = a->readyEvent;
+					pe.recorded = false;
+					pe.newlyAcquired = false;
+					if (pe.ev == 0 || a->h8stale)
+					{
+						if (pe.ev == 0)
+						{
+							pe.ev = _acquireEvent();
+							pe.newlyAcquired = true;
+							acquiredEvents.push_back(pe.ev);
+						}
+						DEBUG_HANDLE_ERROR(h7s7EventRecord(pe.ev, pe.stream));
+						pe.recorded = true;
+					}
+					prep.push_back(pe);
+				}
+			}
+			catch (...)
+			{
+				// Release any newly acquired events that were not yet published to Alloc::readyEvent
+				_releaseEventBatchOutOfLock(acquiredEvents);
+				entries.clear();
+				throw;
+			}
+			std::vector<cudaEvent_t> unusedNewEvents;
+			{
+				MutexGuard ml(&mutex);
+				const bool genMatch = (h8gen.load(std::memory_order_relaxed) == myGen);
+				for (size_t i = 0; i < prep.size(); i++)
+				{
+					Alloc *a = prep[i].a;
+					if (!genMatch || a == NULL || a->free)
+					{
+						if (prep[i].newlyAcquired)
+							unusedNewEvents.push_back(prep[i].ev);
+						continue;
+					}
+					if (prep[i].recorded)
+					{
+						a->readyEvent = prep[i].ev;
+						a->h8stale = false;
+					}
+					a->ownerStream = prep[i].stream;
+					a->ownerThread = selfTid;
+					a->freeWhenReady = true;
+					if (!a->inPendingList && !a->inSweep)
+					{
+						a->inPendingList = true;
+						pendingFrees.push_back(a);
+					}
+				}
+			}
+			if (!unusedNewEvents.empty())
+				_releaseEventBatchOutOfLock(unusedNewEvents);
+		}
+		else
+		{
+			MutexGuard ml(&mutex);
 			if (h8gen.load(std::memory_order_relaxed) == myGen)
 			{
 				for (size_t i = 0; i < entries.size(); i++)
@@ -468,9 +615,9 @@ private:
 						a->h8stale = false;
 					}
 					a->ownerStream = entries[i].stream;
-					a->ownerThread = std::this_thread::get_id();
+					a->ownerThread = selfTid;
 					a->freeWhenReady = true;
-					if (!a->inPendingList)
+					if (!a->inPendingList && !a->inSweep)
 					{
 						a->inPendingList = true;
 						pendingFrees.push_back(a);
@@ -601,7 +748,9 @@ private:
 
 	static inline bool _sameStream(cudaStream_t a, cudaStream_t b)
 	{
-		return (a == b) || (_isPerThreadStream(a) && _isPerThreadStream(b));
+		// Avoid ODR/stream aliasing between .cu (0 == cudaStreamPerThread) and .cpp (0 == legacy default stream)
+		// by requiring an explicit non-null matching stream handle (cudaStreamPerThread is 0x2 != 0).
+		return (a != (cudaStream_t)0 && a == b);
 	}
 
 	static inline H8TCache &_h8Mine()
@@ -616,7 +765,7 @@ private:
 	}
 
 	// Flush calling thread's cached blocks back to pendingFrees.
-	// LOCK CONTRACT: Caller MUST hold NEITHER growMutex NOR mutex.
+	// LOCK CONTRACT: Caller MUST hold NEITHER _h8GlobalRegMutex() NOR growMutex NOR mutex.
 	void _h8FlushMine(H8TCache &tc)
 	{
 		if (tc.owner.load(std::memory_order_acquire) != this)
@@ -636,35 +785,16 @@ private:
 		}
 		if (tc.v.empty())
 			return;
-		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
+		std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
+		if (tc.owner.load(std::memory_order_acquire) != this)
 		{
-			Lock ml(&mutex);
-			if (h8gen.load(std::memory_order_relaxed) == myGen)
-			{
-				for (size_t i = 0; i < tc.v.size(); i++)
-				{
-					Alloc *a = tc.v[i].a;
-					if (a == NULL || a->free) continue;
-					if (a->readyEvent == 0 || a->h8stale)
-					{
-						if (a->readyEvent == 0)
-							a->readyEvent = _acquireEvent();
-						DEBUG_HANDLE_ERROR(h7s7EventRecord(a->readyEvent, tc.v[i].stream));
-						a->h8stale = false;
-					}
-					a->ownerStream = tc.v[i].stream;
-					a->ownerThread = std::this_thread::get_id();
-					a->freeWhenReady = true;
-					if (!a->inPendingList)
-					{
-						a->inPendingList = true;
-						pendingFrees.push_back(a);
-					}
-				}
-			}
+			tc.v.clear();
+			tc.bytes = 0;
+			return;
 		}
-		tc.v.clear();
+		_h8ReturnEntriesLocked(tc.v, tc.gen);
 		tc.bytes = 0;
+		tc.gen = h8gen.load(std::memory_order_acquire);
 	}
 
 	inline void _h8CheckFlush(H8TCache &tc)
@@ -722,11 +852,7 @@ private:
 
 	static inline bool _isPerThreadStream(cudaStream_t s)
 	{
-#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
-		return (s == (cudaStream_t)0 || s == cudaStreamPerThread);
-#else
 		return (s == cudaStreamPerThread);
-#endif
 	}
 
 	static inline bool _sameStreamAndThread(cudaStream_t aStream, std::thread::id aThread,
@@ -734,51 +860,206 @@ private:
 	{
 		if (aThread != bThread)
 			return false;
-		if (_isPerThreadStream(bStream))
-			return _isPerThreadStream(aStream);
-		return (aStream == bStream);
+		return (aStream != (cudaStream_t)0 && aStream == bStream);
 	}
 
+	// Leaf-locked event pool: NEVER holds mutex, hostMutex, or eventPoolMutex during CUDA API calls.
 	cudaEvent_t _acquireEvent()
 	{
-		if (!eventPool.empty())
 		{
-			cudaEvent_t ev = eventPool.back();
-			eventPool.pop_back();
-			return ev;
+			std::lock_guard<std::mutex> el(eventPoolMutex);
+			if (!eventPool.empty())
+			{
+				cudaEvent_t ev = eventPool.back();
+				eventPool.pop_back();
+				return ev;
+			}
 		}
 		cudaEvent_t ev = 0;
 		DEBUG_HANDLE_ERROR(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
 		return ev;
 	}
 
+	// Return an event to eventPool outside mutex/hostMutex; destroys overflow outside all locks.
+	void _releaseEventOutOfLock(cudaEvent_t ev)
+	{
+		if (ev == 0)
+			return;
+		bool pooled = false;
+		{
+			std::lock_guard<std::mutex> el(eventPoolMutex);
+			if (eventPool.size() < MAX_POOLED_EVENTS)
+			{
+				eventPool.push_back(ev);
+				pooled = true;
+			}
+		}
+		if (!pooled)
+			DEBUG_HANDLE_ERROR(cudaEventDestroy(ev));
+	}
+
+	void _releaseEventBatchOutOfLock(std::vector<cudaEvent_t> &evs)
+	{
+		if (evs.empty())
+			return;
+		std::vector<cudaEvent_t> toDestroy;
+		{
+			std::lock_guard<std::mutex> el(eventPoolMutex);
+			for (size_t i = 0; i < evs.size(); i++)
+			{
+				if (evs[i] == 0) continue;
+				if (eventPool.size() < MAX_POOLED_EVENTS)
+					eventPool.push_back(evs[i]);
+				else
+					toDestroy.push_back(evs[i]);
+			}
+		}
+		for (size_t i = 0; i < toDestroy.size(); i++)
+			DEBUG_HANDLE_ERROR(cudaEventDestroy(toDestroy[i]));
+		evs.clear();
+	}
+
+	// Caller holds mutex. Never calls cudaEventDestroy while holding mutex!
 	void _releaseEvent(cudaEvent_t ev)
 	{
 		if (ev == 0)
 			return;
 		if (syncingWaiters > 0)
 		{
-			// Do not hand this event back to active recorders while another thread may be in cudaEventSynchronize(ev)
+			// Do not hand this event back to active recorders while another thread may be in cudaEventSynchronize/Query(ev)
 			deferredEvents.push_back(ev);
 			return;
 		}
-		if (eventPool.size() < MAX_POOLED_EVENTS)
-			eventPool.push_back(ev);
-		else
-			DEBUG_HANDLE_ERROR(cudaEventDestroy(ev));
+		bool pooled = false;
+		{
+			std::lock_guard<std::mutex> el(eventPoolMutex);
+			if (eventPool.size() < MAX_POOLED_EVENTS)
+			{
+				eventPool.push_back(ev);
+				pooled = true;
+			}
+		}
+		if (!pooled)
+			deferredEvents.push_back(ev);
 	}
 
-	void _drainDeferredEvents()
+	// Caller holds mutex; moves deferred events into `outDestroy` if pool is full so caller destroys outside mutex.
+	void _drainDeferredEventsLocked(std::vector<cudaEvent_t> &outDestroy)
 	{
+		if (deferredEvents.empty())
+			return;
+		std::lock_guard<std::mutex> el(eventPoolMutex);
 		while (!deferredEvents.empty())
 		{
 			cudaEvent_t ev = deferredEvents.back();
 			deferredEvents.pop_back();
+			if (ev == 0) continue;
 			if (eventPool.size() < MAX_POOLED_EVENTS)
 				eventPool.push_back(ev);
 			else
-				DEBUG_HANDLE_ERROR(cudaEventDestroy(ev));
+				outDestroy.push_back(ev);
 		}
+	}
+
+	void _drainDeferredEvents()
+	{
+		std::vector<cudaEvent_t> toDestroy;
+		_drainDeferredEventsLocked(toDestroy);
+		for (size_t i = 0; i < toDestroy.size(); i++)
+			DEBUG_HANDLE_ERROR(cudaEventDestroy(toDestroy[i]));
+	}
+
+	// O(1) Alloc node freelist (caller holds mutex)
+	Alloc *_acquireAllocNode()
+	{
+		if (!allocNodePool.empty())
+		{
+			Alloc *a = allocNodePool.back();
+			allocNodePool.pop_back();
+			a->resetForReuse();
+			return a;
+		}
+		return new Alloc();
+	}
+
+	void _releaseAllocNode(Alloc *a)
+	{
+		if (a == NULL)
+			return;
+		if (a->readyEvent != 0)
+		{
+			_releaseEvent(a->readyEvent);
+			a->readyEvent = 0;
+		}
+		if (allocNodePool.size() < MAX_ALLOC_NODE_POOL)
+		{
+			a->resetForReuse();
+			try
+			{
+				allocNodePool.push_back(a);
+			}
+			catch (...)
+			{
+				delete a;
+			}
+		}
+		else
+		{
+			delete a;
+		}
+	}
+
+	// Monotone segregated free-list bucket index in [0, NUM_FREE_BUCKETS-1]
+	// Buckets 0..15: exact 256-byte linear classes (256 B .. 4096 B)
+	// Buckets 16..47: 2 sub-bins per power of 2 (> 4 KiB .. >= 256 MiB)
+	static inline int _freeBucketForSize(size_t sz)
+	{
+		if (sz <= 4096)
+		{
+			const size_t b = (sz > 0) ? ((sz - 1) >> 8) : 0;
+			return (int)((b < 16) ? b : 15);
+		}
+		const int msb = 63 - __builtin_clzll((unsigned long long)sz); // >= 12
+		const int sub = (int)((sz >> (msb - 1)) & 1ULL);
+		int b = 16 + (msb - 12) * 2 + sub;
+		if (b >= (int)NUM_FREE_BUCKETS)
+			b = (int)NUM_FREE_BUCKETS - 1;
+		return b;
+	}
+
+	inline void _freeListInsert(Alloc *a)
+	{
+		if (!cache || a == NULL || !a->free || a->ownerSlab == NULL)
+			return;
+		const int cls = (int)a->ownerSlab->poolClass;
+		const int b = _freeBucketForSize(a->size);
+		a->freeBucket = b;
+		a->freePrev = NULL;
+		Alloc *head = freeLists[cls][b];
+		a->freeNext = head;
+		if (head != NULL)
+			head->freePrev = a;
+		freeLists[cls][b] = a;
+		freeMask[cls] |= (1ULL << b);
+	}
+
+	inline void _freeListRemove(Alloc *a)
+	{
+		if (a == NULL || a->freeBucket < 0 || a->ownerSlab == NULL)
+			return;
+		const int cls = (int)a->ownerSlab->poolClass;
+		const int b = a->freeBucket;
+		if (a->freePrev != NULL)
+			a->freePrev->freeNext = a->freeNext;
+		else
+			freeLists[cls][b] = a->freeNext;
+		if (a->freeNext != NULL)
+			a->freeNext->freePrev = a->freePrev;
+		if (freeLists[cls][b] == NULL)
+			freeMask[cls] &= ~(1ULL << b);
+		a->freePrev = NULL;
+		a->freeNext = NULL;
+		a->freeBucket = -1;
 	}
 
 	void _removeFromPending(Alloc *a)
@@ -808,50 +1089,70 @@ private:
 		return POOL_HUGE;
 	}
 
-	// Best-fit free search within matching pool tier (caller holds mutex)
+	// O(1) segregated-list best-fit free search within matching pool tier (caller holds mutex)
 	Alloc *_findBestFitFree(size_t size)
 	{
 		const PoolClass targetClass = _poolClassForSize(size);
+		const int cls = (int)targetClass;
+		const uint64_t maskAll = freeMask[cls];
+		if (maskAll == 0ULL)
+			return NULL;
+
+		const int b0 = _freeBucketForSize(size);
+		const size_t maxReuse = (targetClass == POOL_HUGE)
+			? ((size <= SIZE_MAX / 5) ? ((size * 5) / 2) : SIZE_MAX)
+			: SIZE_MAX;
+
+		// 1) Check exact bucket b0 first (bounded scan for tight best-fit)
 		Alloc *best = NULL;
 		size_t bestSize = (size_t)-1;
-
-		if (targetClass == POOL_HUGE)
+		if (maskAll & (1ULL << b0))
 		{
-			// Standalone huge block: wide reuse up to 2.5x to prevent oscillation thrashing
-			const size_t maxReuse = (size <= SIZE_MAX / 5) ? ((size * 5) / 2) : SIZE_MAX;
-			for (size_t s = 0; s < slabs.size(); s++)
+			int scanned = 0;
+			for (Alloc *a = freeLists[cls][b0]; a != NULL; a = a->freeNext)
 			{
-				Slab *slab = slabs[s];
-				if (slab->poolClass != POOL_HUGE || slab->activeAllocs != 0)
-					continue;
-				Alloc *a = slab->first;
-				if (a != NULL && a->free && a->size >= size && a->size <= maxReuse && a->size < bestSize)
+				if (a->size >= size && a->size <= maxReuse && a->size < bestSize)
 				{
 					best = a;
 					bestSize = a->size;
 					if (bestSize == size)
 						return best;
 				}
+				if (++scanned >= 64 && best != NULL)
+					return best;
 			}
-			return best;
+			if (best != NULL)
+				return best;
 		}
 
-		for (size_t s = 0; s < slabs.size(); s++)
+		// 2) Single-instruction bitmask search for smallest non-empty bucket strictly > b0
+		if (b0 + 1 < (int)NUM_FREE_BUCKETS)
 		{
-			Slab *slab = slabs[s];
-			if (slab->poolClass != targetClass || slab->freeBytes < size)
-				continue;
-			Alloc *a = slab->first;
-			while (a != NULL)
+			uint64_t hiMask = maskAll & (~0ULL << (b0 + 1));
+			while (hiMask != 0ULL)
 			{
-				if (a->free && a->size >= size && a->size < bestSize)
+				const int b = __builtin_ctzll(hiMask);
+				hiMask &= (hiMask - 1ULL);
+				int scanned = 0;
+				for (Alloc *a = freeLists[cls][b]; a != NULL; a = a->freeNext)
 				{
-					best = a;
-					bestSize = a->size;
-					if (bestSize == size)
+					if (a->size >= size && a->size <= maxReuse && a->size < bestSize)
+					{
+						best = a;
+						bestSize = a->size;
+					}
+					if (++scanned >= 16 && best != NULL)
 						return best;
 				}
-				a = a->next;
+				if (best != NULL)
+					return best;
+				if (targetClass == POOL_HUGE)
+				{
+					// Buckets are monotone; if minimum block in bucket b already exceeded maxReuse, stop
+					Alloc *head = freeLists[cls][b];
+					if (head != NULL && head->size > maxReuse)
+						break;
+				}
 			}
 		}
 		return best;
@@ -861,10 +1162,11 @@ private:
 	Alloc *_carveFromFreeAlloc(Alloc *curAlloc, size_t size)
 	{
 		Slab *slab = curAlloc->ownerSlab;
-		slab->lastUsedEpoch = ++allocEpoch;
 
 		if (curAlloc->size == size || slab->poolClass == POOL_HUGE)
 		{
+			_freeListRemove(curAlloc);
+			slab->lastUsedEpoch = ++allocEpoch;
 			curAlloc->free = false;
 			curAlloc->h8cls = 0;
 			curAlloc->h8tid = NULL;
@@ -874,7 +1176,11 @@ private:
 			return curAlloc;
 		}
 
-		Alloc *newAlloc = new Alloc();
+		// Acquire new node BEFORE removing curAlloc from freeLists so std::bad_alloc leaves freeLists intact
+		Alloc *newAlloc = _acquireAllocNode();
+		_freeListRemove(curAlloc);
+		slab->lastUsedEpoch = ++allocEpoch;
+
 		newAlloc->ownerSlab = slab;
 		newAlloc->ptr = curAlloc->ptr;
 		newAlloc->size = size;
@@ -890,6 +1196,9 @@ private:
 		newAlloc->prev = curAlloc->prev;
 		newAlloc->next = curAlloc;
 		curAlloc->prev = newAlloc;
+
+		// Re-insert shrunken free remainder into its new segregated bucket
+		_freeListInsert(curAlloc);
 
 		slab->activeAllocs++;
 		slab->freeBytes -= size;
@@ -1084,6 +1393,9 @@ private:
 				break;
 			const size_t idx = idleIdx[k];
 			Slab *slab = slabs[idx];
+			// Remove all free nodes of this idle slab from segregated free lists BEFORE detaching
+			for (Alloc *fa = slab->first; fa != NULL; fa = fa->next)
+				_freeListRemove(fa);
 			removeMask[idx] = true;
 			curIdle -= slab->totalBytes;
 			if (totalSize >= slab->totalBytes)
@@ -1367,10 +1679,12 @@ private:
 			// Previous neighbor is free, concatenate strictly within this slab
 			if (a->prev != NULL && a->prev->free)
 			{
-				a->size += a->prev->size;
-				a->ptr = a->prev->ptr;
+				Alloc *prevNode = a->prev;
+				_freeListRemove(prevNode);
+				a->size += prevNode->size;
+				a->ptr = prevNode->ptr;
 
-				Alloc *ppL = a->prev->prev;
+				Alloc *ppL = prevNode->prev;
 				if (ppL == NULL)
 				{
 					if (slab != NULL)
@@ -1379,21 +1693,25 @@ private:
 				else
 					ppL->next = a;
 
-				delete a->prev;
+				_releaseAllocNode(prevNode);
 				a->prev = ppL;
 			}
 
 			// Next neighbor is free, concatenate strictly within this slab
 			if (a->next != NULL && a->next->free)
 			{
-				a->size += a->next->size;
+				Alloc *nextNode = a->next;
+				_freeListRemove(nextNode);
+				a->size += nextNode->size;
 
-				Alloc *nnL = a->next->next;
+				Alloc *nnL = nextNode->next;
 				if (nnL != NULL)
 					nnL->prev = a;
-				delete a->next;
+				_releaseAllocNode(nextNode);
 				a->next = nnL;
 			}
+
+			_freeListInsert(a);
 		}
 		else
 		{
@@ -1453,6 +1771,7 @@ private:
 			cache = true;
 			dynamicMode.store(false, std::memory_order_release);
 			first = NULL;
+			_freeListInsert(root);
 		}
 		else
 		{
@@ -1470,6 +1789,12 @@ private:
 	void _clear()
 	{
 		pendingFrees.clear();
+		for (int c = 0; c < 4; c++)
+		{
+			freeMask[c] = 0ULL;
+			for (size_t b = 0; b < NUM_FREE_BUCKETS; b++)
+				freeLists[c][b] = NULL;
+		}
 
 		// Free all slabs (MODE_STATIC_SLAB & MODE_DYNAMIC_POOL)
 		for (size_t s = 0; s < slabs.size(); s++)
@@ -1531,31 +1856,9 @@ private:
 		return b;
 	}
 
-	cudaEvent_t _acquireHostEvent()
-	{
-		if (!hostEventPool.empty())
-		{
-			cudaEvent_t ev = hostEventPool.back();
-			hostEventPool.pop_back();
-			return ev;
-		}
-		cudaEvent_t ev = 0;
-		DEBUG_HANDLE_ERROR(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-		return ev;
-	}
-
-	void _releaseHostEvent(cudaEvent_t ev)
-	{
-		if (ev == 0)
-			return;
-		if (hostEventPool.size() < MAX_POOLED_EVENTS)
-			hostEventPool.push_back(ev);
-		else
-			DEBUG_HANDLE_ERROR(cudaEventDestroy(ev));
-	}
-
 	void _reclaimReadyHostAllocs()
 	{
+		std::vector<cudaEvent_t> released;
 		size_t write_idx = 0;
 		for (size_t i = 0; i < hostPendingFrees.size(); i++)
 		{
@@ -1563,7 +1866,7 @@ private:
 			cudaError_t e = cudaEventQuery(hpf.ev);
 			if (e == cudaSuccess)
 			{
-				_releaseHostEvent(hpf.ev);
+				released.push_back(hpf.ev);
 				hostFreeBuckets[hpf.bucketIdx].push_back(hpf.ptr);
 			}
 			else if (e == cudaErrorNotReady)
@@ -1576,10 +1879,12 @@ private:
 				for (size_t rem = i; rem < hostPendingFrees.size(); rem++)
 					hostPendingFrees[write_idx++] = hostPendingFrees[rem];
 				hostPendingFrees.resize(write_idx);
+				_releaseEventBatchOutOfLock(released);
 				HandleError(e, __FILE__, __LINE__);
 			}
 		}
 		hostPendingFrees.resize(write_idx);
+		_releaseEventBatchOutOfLock(released);
 	}
 
 	void _clearHostPool()
@@ -1601,9 +1906,6 @@ private:
 				cudaFreeHost(hostFreeBuckets[b][i]);
 			hostFreeBuckets[b].clear();
 		}
-		for (size_t i = 0; i < hostEventPool.size(); i++)
-			cudaEventDestroy(hostEventPool[i]);
-		hostEventPool.clear();
 		hostPoolBytes = 0;
 	}
 
@@ -1628,7 +1930,9 @@ public:
 		medSlabCount(0),
 		allocEpoch(0),
 		localSeenPressureEpoch(0),
+		deviceSweepInProgress(false),
 		syncingWaiters(0),
+		hostSweepInProgress(false),
 		hostPoolBytes(0),
 		h8Lazy(neon_env::flag("RELION_H8_LAZY", true)),
 		h8PollEvery((unsigned)neon_env::intVal("RELION_H8_POLL_EVERY", 16, 1, 1000000, false)),
@@ -1636,18 +1940,21 @@ public:
 		h8gen(_nextH8Gen()),
 		h8flushEpoch(0)
 	{
+		for (int c = 0; c < 4; c++)
+		{
+			freeMask[c] = 0ULL;
+			for (size_t b = 0; b < NUM_FREE_BUCKETS; b++)
+				freeLists[c][b] = NULL;
+		}
+		eventPool.reserve(MAX_POOLED_EVENTS);
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
 		_setupStatic();
-
-		omp_init_lock(&growMutex);
-		omp_init_lock(&mutex);
-		omp_init_lock(&hostMutex);
 	}
 
 	void setDeviceId(int devId)
 	{
-		Lock gl(&growMutex);
-		Lock ml(&mutex);
+		MutexGuard gl(&growMutex);
+		MutexGuard ml(&mutex);
 		deviceId.store(devId, std::memory_order_relaxed);
 	}
 
@@ -1706,7 +2013,7 @@ public:
 			size_t curPoolFree = 0;
 			int shares = 1;
 			{
-				Lock ml(&mutex);
+				MutexGuard ml(&mutex);
 				curPoolFree = _getTotalFreeSpace();
 				shares = (deviceShares > 0) ? deviceShares : 1;
 			}
@@ -1729,8 +2036,10 @@ public:
 	void resize(size_t size)
 	{
 		_h8FlushMine(_h8Mine());
-		Lock gl(&growMutex);
-		Lock ml(&mutex);
+		std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
+		ScopedUnlockableLock gl(&growMutex);
+		ScopedUnlockableLock ml(&mutex);
+		_waitDeviceSweepDone(ml);
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
 		dynamicMode.store(false, std::memory_order_release);
 		h8gen.store(_nextH8Gen(), std::memory_order_release);
@@ -1746,8 +2055,10 @@ public:
 	void enableDynamicMode(int devId, size_t softBudget, size_t reserve, int shares = 1, bool hardRes = false, size_t hardFloor = 0, int nrThreads = 1)
 	{
 		_h8FlushMine(_h8Mine());
-		Lock gl(&growMutex);
-		Lock ml(&mutex);
+		std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
+		ScopedUnlockableLock gl(&growMutex);
+		ScopedUnlockableLock ml(&mutex);
+		_waitDeviceSweepDone(ml);
 		dynamicMode.store(false, std::memory_order_release);
 		h8gen.store(_nextH8Gen(), std::memory_order_release);
 		deviceId.store(devId, std::memory_order_relaxed);
@@ -1785,17 +2096,304 @@ public:
 
 	struct ScopedUnlockableLock
 	{
-		omp_lock_t *lk;
-		bool owned;
-		explicit ScopedUnlockableLock(omp_lock_t *l, bool deferLock = false) : lk(l), owned(!deferLock)
-		{
-			if (!deferLock)
-				omp_set_lock(lk);
-		}
-		void unlock() { if (owned) { omp_unset_lock(lk); owned = false; } }
-		void lock() { if (!owned) { omp_set_lock(lk); owned = true; } }
-		~ScopedUnlockableLock() { if (owned) omp_unset_lock(lk); }
+		std::unique_lock<std::mutex> lk;
+		explicit ScopedUnlockableLock(std::mutex *l, bool deferLock = false)
+			: lk(deferLock ? std::unique_lock<std::mutex>(*l, std::defer_lock)
+			               : std::unique_lock<std::mutex>(*l))
+		{}
+		void unlock() { if (lk.owns_lock()) lk.unlock(); }
+		void lock() { if (!lk.owns_lock()) lk.lock(); }
 	};
+
+	// Caller holds mutex via ml. Waits until any in-flight out-of-lock pendingFrees sweep finishes.
+	void _waitDeviceSweepDone(ScopedUnlockableLock &ml)
+	{
+		while (deviceSweepInProgress)
+			sweepCv.wait(ml.lk);
+	}
+
+	// Single-sweeper out-of-lock cudaEventQuery over pendingFrees.
+	// Snapshots {Alloc*, cudaEvent_t} under mutex so the unlocked loop NEVER dereferences Alloc* and
+	// performs ZERO heap allocations; RAII rollback guard guarantees sweep flags/CV never deadlock on throw.
+	// Caller holds mutex via ml (and MUST NOT hold growMutex). Returns with ml locked.
+	bool _freeReadyAllocsOutOfLock(ScopedUnlockableLock &ml)
+	{
+		if (deviceSweepInProgress)
+		{
+			while (deviceSweepInProgress)
+				sweepCv.wait(ml.lk);
+			return true;
+		}
+		if (pendingFrees.empty())
+			return false;
+
+		struct SweepItem
+		{
+			Alloc *a;
+			cudaEvent_t ev;
+		};
+
+		// Pre-allocate before mutating any shared state so std::bad_alloc cannot leave sweep active
+		std::vector<SweepItem> items;
+		items.reserve(pendingFrees.size());
+		std::vector<uint8_t> itemState; // 0 = notReady, 1 = ready, 2 = committed
+		itemState.reserve(pendingFrees.size());
+
+		size_t keepIdx = 0;
+		for (size_t i = 0; i < pendingFrees.size(); i++)
+		{
+			Alloc *curr = pendingFrees[i];
+			if (curr == NULL)
+				continue;
+			if (curr->free || !curr->freeWhenReady)
+			{
+				curr->inPendingList = false;
+				continue;
+			}
+			if (curr->readyEvent == 0)
+			{
+				pendingFrees[keepIdx++] = curr;
+				continue;
+			}
+			curr->inSweep = true;
+			curr->forceFreeAfterSweep = false;
+			SweepItem si;
+			si.a = curr;
+			si.ev = curr->readyEvent;
+			items.push_back(si);
+			itemState.push_back(0);
+		}
+		pendingFrees.resize(keepIdx);
+
+		if (items.empty())
+			return false;
+
+		deviceSweepInProgress = true;
+		syncingWaiters++;
+
+		struct DeviceSweepRollback
+		{
+			CudaCustomAllocator *self;
+			ScopedUnlockableLock &lk;
+			std::vector<SweepItem> &items;
+			std::vector<uint8_t> &state;
+			bool committed;
+			DeviceSweepRollback(CudaCustomAllocator *s, ScopedUnlockableLock &l,
+			                    std::vector<SweepItem> &it, std::vector<uint8_t> &st)
+				: self(s), lk(l), items(it), state(st), committed(false) {}
+			~DeviceSweepRollback()
+			{
+				if (committed)
+					return;
+				lk.lock();
+				for (size_t i = 0; i < items.size(); i++)
+				{
+					if (state[i] == 2)
+						continue;
+					Alloc *curr = items[i].a;
+					if (curr == NULL)
+						continue;
+					curr->inSweep = false;
+					if (curr->forceFreeAfterSweep)
+					{
+						curr->forceFreeAfterSweep = false;
+						curr->inPendingList = false;
+						try { self->_free(curr); } catch (...) {}
+					}
+					else if (curr->free || !curr->freeWhenReady)
+					{
+						curr->inPendingList = false;
+					}
+					else
+					{
+						curr->inPendingList = true;
+						try { self->pendingFrees.push_back(curr); } catch (...) { curr->inPendingList = false; }
+					}
+				}
+				self->syncingWaiters--;
+				self->deviceSweepInProgress = false;
+				self->sweepCv.notify_all();
+			}
+		};
+
+		DeviceSweepRollback rollback(this, ml, items, itemState);
+		ml.unlock();
+
+		// Unlocked loop: ONLY queries snapshotted cudaEvent_t handles, zero Alloc* dereferences, zero allocations.
+		cudaError_t firstErr = cudaSuccess;
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			cudaError_t e = cudaEventQuery(items[i].ev);
+			if (e == cudaSuccess)
+			{
+				itemState[i] = 1;
+			}
+			else if (e != cudaErrorNotReady)
+			{
+				firstErr = e;
+				break;
+			}
+		}
+
+		std::vector<cudaEvent_t> toDestroy;
+		ml.lock();
+		bool somethingFreed = false;
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			Alloc *curr = items[i].a;
+			curr->inSweep = false;
+			if (itemState[i] == 1 || curr->forceFreeAfterSweep)
+			{
+				curr->forceFreeAfterSweep = false;
+				curr->inPendingList = false;
+				itemState[i] = 2;
+				_free(curr);
+				somethingFreed = true;
+			}
+			else if (curr->free || !curr->freeWhenReady)
+			{
+				curr->inPendingList = false;
+				itemState[i] = 2;
+			}
+			else
+			{
+				curr->inPendingList = true;
+				pendingFrees.push_back(curr);
+				itemState[i] = 2;
+			}
+		}
+		syncingWaiters--;
+		if (syncingWaiters == 0)
+			_drainDeferredEventsLocked(toDestroy);
+		deviceSweepInProgress = false;
+		rollback.committed = true;
+		sweepCv.notify_all();
+
+		if (!toDestroy.empty())
+		{
+			struct RelockOnExit
+			{
+				ScopedUnlockableLock &lk;
+				explicit RelockOnExit(ScopedUnlockableLock &l) : lk(l) {}
+				~RelockOnExit() { lk.lock(); }
+			};
+			ml.unlock();
+			RelockOnExit relock(ml);
+			for (size_t i = 0; i < toDestroy.size(); i++)
+				DEBUG_HANDLE_ERROR(cudaEventDestroy(toDestroy[i]));
+		}
+		if (firstErr != cudaSuccess)
+		{
+			_printState();
+			HandleError(firstErr, __FILE__, __LINE__);
+		}
+		return somethingFreed;
+	}
+
+	// Single-sweeper out-of-lock cudaEventQuery over hostPendingFrees.
+	// Pre-allocates state before mutating hostPendingFrees, uses RAII rollback guard, and releases events
+	// AFTER clearing hostSweepInProgress and notifying hostSweepCv.
+	// Caller holds hostMutex via hml. Returns with hml locked.
+	void _reclaimReadyHostAllocsOutOfLock(ScopedUnlockableLock &hml)
+	{
+		if (hostSweepInProgress)
+		{
+			while (hostSweepInProgress)
+				hostSweepCv.wait(hml.lk);
+			return;
+		}
+		if (hostPendingFrees.empty())
+			return;
+
+		// Pre-allocate before mutating shared state so std::bad_alloc cannot strand hostSweepInProgress
+		std::vector<uint8_t> itemState(hostPendingFrees.size(), 0); // 0 = notReady, 1 = ready, 2 = committed
+		std::vector<cudaEvent_t> released;
+		released.reserve(hostPendingFrees.size());
+
+		hostSweepInProgress = true;
+		std::vector<HostPendingFree> batch;
+		batch.swap(hostPendingFrees);
+
+		struct HostSweepRollback
+		{
+			CudaCustomAllocator *self;
+			ScopedUnlockableLock &lk;
+			std::vector<HostPendingFree> &batch;
+			std::vector<uint8_t> &state;
+			bool committed;
+			HostSweepRollback(CudaCustomAllocator *s, ScopedUnlockableLock &l,
+			                  std::vector<HostPendingFree> &b, std::vector<uint8_t> &st)
+				: self(s), lk(l), batch(b), state(st), committed(false) {}
+			~HostSweepRollback()
+			{
+				if (committed)
+					return;
+				lk.lock();
+				for (size_t i = 0; i < batch.size(); i++)
+				{
+					if (state[i] == 2)
+						continue;
+					try { self->hostPendingFrees.push_back(batch[i]); } catch (...) {}
+				}
+				self->hostSweepInProgress = false;
+				self->hostSweepCv.notify_all();
+			}
+		};
+
+		HostSweepRollback rollback(this, hml, batch, itemState);
+		hml.unlock();
+
+		// Unlocked loop: zero heap allocations, zero throwing calls
+		cudaError_t firstErr = cudaSuccess;
+		for (size_t i = 0; i < batch.size(); i++)
+		{
+			cudaError_t e = cudaEventQuery(batch[i].ev);
+			if (e == cudaSuccess)
+			{
+				itemState[i] = 1;
+			}
+			else if (e != cudaErrorNotReady)
+			{
+				firstErr = e;
+				break;
+			}
+		}
+
+		hml.lock();
+		for (size_t i = 0; i < batch.size(); i++)
+		{
+			if (itemState[i] == 1)
+			{
+				hostFreeBuckets[batch[i].bucketIdx].push_back(batch[i].ptr);
+				released.push_back(batch[i].ev);
+				itemState[i] = 2;
+			}
+			else
+			{
+				hostPendingFrees.push_back(batch[i]);
+				itemState[i] = 2;
+			}
+		}
+		hostSweepInProgress = false;
+		rollback.committed = true;
+		hostSweepCv.notify_all();
+
+		if (!released.empty())
+		{
+			struct RelockOnExit
+			{
+				ScopedUnlockableLock &lk;
+				explicit RelockOnExit(ScopedUnlockableLock &l) : lk(l) {}
+				~RelockOnExit() { lk.lock(); }
+			};
+			hml.unlock();
+			RelockOnExit relock(hml);
+			_releaseEventBatchOutOfLock(released);
+		}
+
+		if (firstErr != cudaSuccess)
+			HandleError(firstErr, __FILE__, __LINE__);
+	}
 
 	struct SyncWaiterGuard
 	{
@@ -1844,6 +2442,7 @@ public:
 			uint64_t latest = pressureShm.current();
 			uint64_t nextEpoch = (observedEpoch > latest) ? observedEpoch : latest;
 			localSeenPressureEpoch.store(nextEpoch, std::memory_order_relaxed);
+			_waitDeviceSweepDone(ml);
 			_freeReadyAllocs();
 			_detachIdleSlabs(detached, /*shedAll=*/true);
 		}
@@ -1857,7 +2456,7 @@ public:
 
 	size_t getTotalSize()
 	{
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		return totalSize;
 	}
 
@@ -1881,6 +2480,7 @@ public:
 
 		ScopedUnlockableLock gl(&growMutex, /*deferLock=*/true);
 		ScopedUnlockableLock ml(&mutex);
+		_waitDeviceSweepDone(ml);
 		_freeReadyAllocs();
 
 		auto _initMemGuard = [&](Alloc *out) -> Alloc*
@@ -1934,6 +2534,7 @@ public:
 		ml.unlock();
 		gl.lock();
 		ml.lock();
+		_waitDeviceSweepDone(ml);
 		_freeReadyAllocs();
 		curAlloc = _findBestFitFree(size);
 		const size_t curTotalPool = totalSize;
@@ -2024,6 +2625,7 @@ public:
 			{
 				std::vector<Slab*> detached;
 				ml.lock();
+				_waitDeviceSweepDone(ml);
 				_freeReadyAllocs();
 				curAlloc = _findBestFitFree(size);
 				if (curAlloc != NULL)
@@ -2071,12 +2673,24 @@ public:
 			cudaGetLastError();
 			return NULL;
 		}
-		Slab *slab = new Slab();
+		Slab *slab = NULL;
+		Alloc *root = NULL;
+		try
+		{
+			slab = new Slab();
+			root = new Alloc();
+		}
+		catch (...)
+		{
+			delete root;
+			delete slab;
+			cudaFree(rawPtr);
+			throw;
+		}
 		slab->poolClass = pcls;
 		slab->base = rawPtr;
 		slab->totalBytes = allocBytes;
 		slab->freeBytes = allocBytes;
-		Alloc *root = new Alloc();
 		root->ownerSlab = slab;
 		root->ptr = rawPtr;
 		root->size = allocBytes;
@@ -2085,10 +2699,22 @@ public:
 
 		ml.lock();
 		slab->lastUsedEpoch = ++allocEpoch;
-		slabs.push_back(slab);
+		try
+		{
+			slabs.push_back(slab);
+		}
+		catch (...)
+		{
+			ml.unlock();
+			delete root;
+			delete slab;
+			cudaFree(rawPtr);
+			throw;
+		}
 		totalSize += allocBytes;
 		if (pcls == POOL_SMALL) smallSlabCount++;
 		else if (pcls == POOL_MED) medSlabCount++;
+		_freeListInsert(root);
 		Alloc *out = _initMemGuard(_carveFromFreeAlloc(root, size));
 		return out;
 	}
@@ -2109,7 +2735,8 @@ public:
 		size_t poolFree = 0, largestFree = 0, curTotalPool = 0;
 		bool dyn = false;
 		{
-			Lock ml(&mutex);
+			ScopedUnlockableLock ml(&mutex);
+			_waitDeviceSweepDone(ml);
 			_freeReadyAllocs();
 			poolFree = _getTotalFreeSpace();
 			largestFree = _getLargestContinuousFreeSpace();
@@ -2205,6 +2832,52 @@ public:
 		}
 		H8TCache &tc = _h8Mine();
 		_h8CheckFlush(tc);
+		if (allocOptEnabled())
+		{
+			if (a->h8cls > maxBytes)
+			{
+				freeWhenReady(a, stream);
+				return;
+			}
+			// Bucketed evicting thread-local cache (prevents small 512 B blocks from starving all other size classes)
+			size_t clsCount = 0;
+			for (size_t i = 0; i < tc.v.size(); i++)
+			{
+				if (tc.v[i].cls == a->h8cls)
+					clsCount++;
+			}
+			if (clsCount >= H8_MAX_PER_CLASS)
+			{
+				freeWhenReady(a, stream);
+				return;
+			}
+			// Evict oldest entries from OTHER size classes if byte budget or total entry cap is exceeded;
+			// CRITICAL: evicted victims MUST record on victim.stream, NEVER on caller's stream!
+			std::vector<H8TCEntry> evicted;
+			while (!tc.v.empty() && (tc.v.size() >= H8_MAX_ENTRIES || tc.bytes + a->h8cls > maxBytes))
+			{
+				H8TCEntry victim = tc.v.front();
+				tc.v.erase(tc.v.begin());
+				tc.bytes -= victim.cls;
+				evicted.push_back(victim);
+			}
+			if (tc.v.size() < H8_MAX_ENTRIES && tc.bytes + a->h8cls <= maxBytes)
+			{
+				H8TCEntry e;
+				e.a = a;
+				e.stream = stream;
+				e.cls = a->h8cls;
+				tc.v.push_back(e);
+				tc.bytes += e.cls;
+				for (size_t i = 0; i < evicted.size(); i++)
+					freeWhenReady(evicted[i].a, evicted[i].stream);
+				return;
+			}
+			for (size_t i = 0; i < evicted.size(); i++)
+				freeWhenReady(evicted[i].a, evicted[i].stream);
+			freeWhenReady(a, stream);
+			return;
+		}
 		if (tc.v.size() < 256 && tc.bytes + a->h8cls <= maxBytes)
 		{
 			H8TCEntry e;
@@ -2215,14 +2888,30 @@ public:
 			tc.bytes += e.cls;
 			return;
 		}
-		if (a->h8stale && a->readyEvent != 0)
-		{
-			ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-			Lock ml(&mutex);
-			DEBUG_HANDLE_ERROR(h7s7EventRecord(a->readyEvent, stream));
-			a->h8stale = false;
-		}
 		freeWhenReady(a, stream);
+	}
+
+	// Unified scratch helpers for E1 / CUB / D8 / D10: route through H8TCache when RELION_ALLOC_OPT=1
+	inline Alloc* allocScratch(size_t requestedSize, cudaStream_t stream = cudaStreamPerThread)
+	{
+		if (allocOptEnabled())
+			return allocCached(requestedSize, stream);
+		return alloc(requestedSize, stream, true);
+	}
+
+	inline void freeScratch(Alloc *a, cudaStream_t stream = cudaStreamPerThread, bool streamSynced = false)
+	{
+		if (a == NULL)
+			return;
+		if (allocOptEnabled())
+		{
+			deferFreeCached(a, stream);
+			return;
+		}
+		if (streamSynced)
+			free(a);
+		else
+			freeWhenReady(a, stream);
 	}
 
 	// Ultra-low-overhead (~1 ns relaxed atomic load) cross-process pressure poll.
@@ -2262,11 +2951,15 @@ public:
 		ScopedUnlockableLock gl(&growMutex, /*deferLock=*/true);
 		ScopedUnlockableLock ml(&mutex);
 
+		const bool optOn = allocOptEnabled();
 		bool polled = false;
-		if (!h8Lazy || ((++h8Calls) % h8PollEvery) == 0)
+		if (!optOn)
 		{
-			_freeReadyAllocs();
-			polled = true;
+			if (!h8Lazy || ((++h8Calls) % h8PollEvery) == 0)
+			{
+				_freeReadyAllocs();
+				polled = true;
+			}
 		}
 
 #ifdef DUMP_CUSTOM_ALLOCATOR_ACTIVITY
@@ -2282,7 +2975,10 @@ public:
 			Alloc *curAlloc = _findBestFitFree(size);
 			if (curAlloc == NULL && !polled)
 			{
-				_freeReadyAllocs();
+				if (optOn)
+					_freeReadyAllocsOutOfLock(ml);
+				else
+					_freeReadyAllocs();
 				polled = true;
 				curAlloc = _findBestFitFree(size);
 			}
@@ -2302,6 +2998,7 @@ public:
 				ml.unlock();
 				_h8FlushMine(_h8Mine());
 				ml.lock();
+				_waitDeviceSweepDone(ml);
 				_freeReadyAllocs();
 				curAlloc = _findBestFitFree(size);
 			}
@@ -2313,6 +3010,7 @@ public:
 #endif
 				for (int i = 0; i <= ALLOC_RETRY; i++)
 				{
+					_waitDeviceSweepDone(ml);
 					std::vector<cudaEvent_t> waitEvents;
 					waitEvents.reserve(pendingFrees.size());
 					for (size_t p = 0; p < pendingFrees.size(); p++)
@@ -2370,7 +3068,10 @@ public:
 			Alloc *curAlloc = _findBestFitFree(size);
 			if (curAlloc == NULL && !polled)
 			{
-				_freeReadyAllocs();
+				if (optOn)
+					_freeReadyAllocsOutOfLock(ml);
+				else
+					_freeReadyAllocs();
 				polled = true;
 				curAlloc = _findBestFitFree(size);
 			}
@@ -2406,6 +3107,7 @@ public:
 					gl.lock();
 					ml.lock();
 
+					_waitDeviceSweepDone(ml);
 					_freeReadyAllocs();
 					curAlloc = _findBestFitFree(size);
 					if (curAlloc != NULL)
@@ -2628,6 +3330,7 @@ public:
 								smallSlabCount++;
 							else if (pcls == POOL_MED)
 								medSlabCount++;
+							_freeListInsert(root);
 							newAlloc = _carveFromFreeAlloc(root, size);
 							ml.unlock();
 							gl.unlock();
@@ -2654,6 +3357,7 @@ public:
 					// Release growMutex BEFORE sleeping/syncing so sibling threads can proceed and free
 					gl.unlock();
 					ml.lock();
+					_waitDeviceSweepDone(ml);
 
 					std::vector<cudaEvent_t> waitEvents;
 					waitEvents.reserve(pendingFrees.size());
@@ -2762,7 +3466,10 @@ public:
 
 	~CudaCustomAllocator()
 	{
+		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
 		{
+			// Hold _h8GlobalRegMutex() across owner detachment, h8gen bump, and _clear() so no
+			// concurrent _h8FlushMine() or ~H8TCache() can dereference Alloc* during teardown.
 			std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
 			for (size_t i = 0; i < h8RegisteredCaches.size(); i++)
 			{
@@ -2771,27 +3478,30 @@ public:
 				c->owner.store(NULL, std::memory_order_release);
 			}
 			h8RegisteredCaches.clear();
-		}
-		h8gen.store(_nextH8Gen(), std::memory_order_release);
-		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		{
-			Lock gl(&growMutex);
-			Lock ml(&mutex);
+			h8gen.store(_nextH8Gen(), std::memory_order_release);
+			ScopedUnlockableLock gl(&growMutex);
+			ScopedUnlockableLock ml(&mutex);
+			_waitDeviceSweepDone(ml);
 			dynamicMode.store(false, std::memory_order_release);
 			_clear();
 			_drainDeferredEvents();
-			for (size_t i = 0; i < eventPool.size(); i++)
-				cudaEventDestroy(eventPool[i]);
-			eventPool.clear();
+			for (size_t i = 0; i < allocNodePool.size(); i++)
+				delete allocNodePool[i];
+			allocNodePool.clear();
 			pressureShm.detach();
 		}
 		{
-			Lock hml(&hostMutex);
+			ScopedUnlockableLock hml(&hostMutex);
+			while (hostSweepInProgress)
+				hostSweepCv.wait(hml.lk);
 			_clearHostPool();
 		}
-		omp_destroy_lock(&growMutex);
-		omp_destroy_lock(&mutex);
-		omp_destroy_lock(&hostMutex);
+		{
+			std::lock_guard<std::mutex> el(eventPoolMutex);
+			for (size_t i = 0; i < eventPool.size(); i++)
+				cudaEventDestroy(eventPool[i]);
+			eventPool.clear();
+		}
 	}
 
 	//Thread-safe wrapper functions
@@ -2801,7 +3511,31 @@ public:
 		if (a == NULL)
 			return;
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		Lock ml(&mutex);
+		if (allocOptEnabled())
+		{
+			const std::thread::id selfTid = std::this_thread::get_id();
+			cudaEvent_t ev = a->readyEvent;
+			bool newlyAcquired = false;
+			if (ev == 0)
+			{
+				ev = _acquireEvent();
+				newlyAcquired = true;
+			}
+			cudaError_t recErr = h7s7EventRecord(ev, stream);
+			if (recErr != cudaSuccess)
+			{
+				if (newlyAcquired)
+					_releaseEventOutOfLock(ev);
+				HandleError(recErr, __FILE__, __LINE__);
+			}
+			MutexGuard ml(&mutex);
+			a->readyEvent = ev;
+			a->h8stale = false;
+			a->ownerStream = stream;
+			a->ownerThread = selfTid;
+			return;
+		}
+		MutexGuard ml(&mutex);
 		if (a->readyEvent == 0)
 			a->readyEvent = _acquireEvent();
 		DEBUG_HANDLE_ERROR(h7s7EventRecord(a->readyEvent, stream));
@@ -2815,8 +3549,55 @@ public:
 		if (a == NULL)
 			return;
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
+		if (allocOptEnabled())
 		{
-			Lock ml(&mutex);
+			if (a->free)
+				return;
+			const std::thread::id selfTid = std::this_thread::get_id();
+			cudaEvent_t ev = a->readyEvent;
+			const bool needRecord = (ev == 0 || a->h8stale);
+			bool newlyAcquired = false;
+			if (needRecord)
+			{
+				if (ev == 0)
+				{
+					ev = _acquireEvent();
+					newlyAcquired = true;
+				}
+				cudaError_t recErr = h7s7EventRecord(ev, stream);
+				if (recErr != cudaSuccess)
+				{
+					if (newlyAcquired)
+						_releaseEventOutOfLock(ev);
+					HandleError(recErr, __FILE__, __LINE__);
+				}
+			}
+			{
+				MutexGuard ml(&mutex);
+				if (a->free)
+				{
+					if (newlyAcquired)
+						_releaseEvent(ev);
+					return;
+				}
+				if (needRecord)
+				{
+					a->readyEvent = ev;
+					a->h8stale = false;
+					a->ownerStream = stream;
+					a->ownerThread = selfTid;
+				}
+				a->freeWhenReady = true;
+				if (!a->inPendingList && !a->inSweep)
+				{
+					a->inPendingList = true;
+					pendingFrees.push_back(a);
+				}
+			}
+		}
+		else
+		{
+			MutexGuard ml(&mutex);
 			if (a->free)
 				return;
 			if (a->readyEvent == 0 || a->h8stale)
@@ -2829,7 +3610,7 @@ public:
 				a->ownerThread = std::this_thread::get_id();
 			}
 			a->freeWhenReady = true;
-			if (!a->inPendingList)
+			if (!a->inPendingList && !a->inSweep)
 			{
 				a->inPendingList = true;
 				pendingFrees.push_back(a);
@@ -2849,10 +3630,25 @@ public:
 		if (a == NULL)
 			return;
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
+		std::vector<cudaEvent_t> toDestroy;
 		{
-			Lock ml(&mutex);
-			_free(a);
+			ScopedUnlockableLock ml(&mutex);
+			if (a->inSweep)
+			{
+				// Sweeper currently owns `a` out-of-lock; request unconditional _free(a) when sweep commits
+				// and wait for completion without dereferencing `a` again.
+				a->forceFreeAfterSweep = true;
+				_waitDeviceSweepDone(ml);
+			}
+			else
+			{
+				_free(a);
+			}
+			if (syncingWaiters == 0 && !deferredEvents.empty())
+				_drainDeferredEventsLocked(toDestroy);
 		}
+		for (size_t i = 0; i < toDestroy.size(); i++)
+			DEBUG_HANDLE_ERROR(cudaEventDestroy(toDestroy[i]));
 		if (dynamicMode.load(std::memory_order_acquire))
 		{
 			uint64_t cur = pressureShm.current();
@@ -2874,15 +3670,40 @@ public:
 		const size_t b = _hostBucketIndex(bytes, bucketBytes);
 
 		ScopedUnlockableLock hml(&hostMutex);
-		_reclaimReadyHostAllocs();
-
-		if (!hostFreeBuckets[b].empty())
+		if (allocOptEnabled())
 		{
-			void *p = hostFreeBuckets[b].back();
-			hostFreeBuckets[b].pop_back();
-			isPinned = true;
-			allocBytes = bucketBytes;
-			return p;
+			if (!hostFreeBuckets[b].empty())
+			{
+				void *p = hostFreeBuckets[b].back();
+				hostFreeBuckets[b].pop_back();
+				isPinned = true;
+				allocBytes = bucketBytes;
+				return p;
+			}
+			if (!hostPendingFrees.empty() || hostSweepInProgress)
+			{
+				_reclaimReadyHostAllocsOutOfLock(hml);
+				if (!hostFreeBuckets[b].empty())
+				{
+					void *p = hostFreeBuckets[b].back();
+					hostFreeBuckets[b].pop_back();
+					isPinned = true;
+					allocBytes = bucketBytes;
+					return p;
+				}
+			}
+		}
+		else
+		{
+			_reclaimReadyHostAllocs();
+			if (!hostFreeBuckets[b].empty())
+			{
+				void *p = hostFreeBuckets[b].back();
+				hostFreeBuckets[b].pop_back();
+				isPinned = true;
+				allocBytes = bucketBytes;
+				return p;
+			}
 		}
 
 		if (hostPoolBytes + bucketBytes > HOST_POOL_MAX_TOTAL)
@@ -2916,8 +3737,21 @@ public:
 		size_t bucketBytes = 0;
 		const size_t b = _hostBucketIndex(allocBytes, bucketBytes);
 
-		Lock hml(&hostMutex);
-		cudaEvent_t ev = _acquireHostEvent();
+		if (allocOptEnabled())
+		{
+			cudaEvent_t ev = _acquireEvent();
+			DEBUG_HANDLE_ERROR(h7s7EventRecord(ev, stream));
+			HostPendingFree hpf;
+			hpf.ptr = ptr;
+			hpf.bucketIdx = b;
+			hpf.ev = ev;
+			MutexGuard hml(&hostMutex);
+			hostPendingFrees.push_back(hpf);
+			return;
+		}
+
+		MutexGuard hml(&hostMutex);
+		cudaEvent_t ev = _acquireEvent();
 		DEBUG_HANDLE_ERROR(h7s7EventRecord(ev, stream));
 		HostPendingFree hpf;
 		hpf.ptr = ptr;
@@ -2930,7 +3764,8 @@ public:
 	{
 		_h8FlushMine(_h8Mine());
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		Lock ml(&mutex);
+		ScopedUnlockableLock ml(&mutex);
+		_waitDeviceSweepDone(ml);
 		_syncReadyEvents();
 	}
 
@@ -2938,39 +3773,45 @@ public:
 	{
 		_h8FlushMine(_h8Mine());
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		Lock ml(&mutex);
-		_freeReadyAllocs();
+		ScopedUnlockableLock ml(&mutex);
+		if (allocOptEnabled())
+			_freeReadyAllocsOutOfLock(ml);
+		else
+		{
+			_waitDeviceSweepDone(ml);
+			_freeReadyAllocs();
+		}
 	}
 
 	size_t getTotalFreeSpace()
 	{
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		return _getTotalFreeSpace();
 	}
 
 	size_t getTotalUsedSpace()
 	{
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		return _getTotalUsedSpace();
 	}
 
 	size_t getNumberOfAllocs()
 	{
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		return _getNumberOfAllocs();
 	}
 
 	size_t getLargestContinuousFreeSpace()
 	{
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		return _getLargestContinuousFreeSpace();
 	}
 
 	void printState()
 	{
-		Lock ml(&mutex);
+		MutexGuard ml(&mutex);
 		_printState();
 	}
 };

@@ -28,6 +28,7 @@
 #include "src/jaz/cuda/tomo_align_gpu.h"
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>
+#include "src/acc/cuda/custom_allocator.cuh"
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
 #include "src/acc/cuda/cuda_motion_refine.h"
@@ -729,6 +730,231 @@ TEST_CASE("P1B-01 skip_align wavg_bp warp reduction matches sigma2 sum for all n
 			CHECK(std::fabs(xa_gpu - xa_ref) / std::max(1.0, std::fabs(xa_ref)) < 1e-5);
 			CHECK(std::fabs(aa_gpu - aa_ref) / std::max(1.0, std::fabs(aa_ref)) < 1e-5);
 		}
+	}
+}
+
+TEST_CASE("Wave4 CudaCustomAllocator 8-thread multi-stream stress & cross-stream sentinel integrity", "[v5011][alloc][gpu]")
+{
+	REQUIRE(hasUsableCudaDeviceW5());
+	REQUIRE(cudaSetDevice(0) == cudaSuccess);
+
+	struct LocalAllocEnv {
+		std::string name;
+		bool had = false;
+		std::string old;
+		LocalAllocEnv(const char *n, const char *v) : name(n) {
+			if (const char *c = std::getenv(n)) { had = true; old = c; }
+			if (v) setenv(n, v, 1); else unsetenv(n);
+			neon_env::invalidateCache();
+		}
+		~LocalAllocEnv() {
+			if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
+			neon_env::invalidateCache();
+		}
+	};
+
+	// Verify RELION_STOCK_PARITY=1 disables RELION_ALLOC_OPT cleanly
+	{
+		LocalAllocEnv sp("RELION_STOCK_PARITY", "1");
+		LocalAllocEnv ao("RELION_ALLOC_OPT", "1");
+		CHECK(!neon_env::flag("RELION_ALLOC_OPT", true));
+	}
+
+	for (int opt_mode : {1, 0})
+	{
+		LocalAllocEnv sp("RELION_STOCK_PARITY", nullptr);
+		LocalAllocEnv ao("RELION_ALLOC_OPT", opt_mode ? "1" : "0");
+
+		CudaCustomAllocator alloc(0, 256, 0);
+		alloc.enableDynamicMode(0, 0, (size_t)256 << 20, 1, false, 0, 8);
+
+		constexpr int kThreads = 8;
+		constexpr int kIters = 150;
+		const size_t sizes[] = {512, 512, 1024, 4096, 16384, 65536, 262144, 1048576};
+		constexpr int kNumSizes = (int)(sizeof(sizes) / sizeof(sizes[0]));
+
+		std::atomic<int> corrupt_count{0};
+		std::atomic<int> cuda_err_count{0};
+
+		std::vector<std::thread> workers;
+		workers.reserve(kThreads);
+		for (int t = 0; t < kThreads; t++)
+		{
+			workers.emplace_back([&, t]() {
+				if (cudaSetDevice(0) != cudaSuccess) { cuda_err_count.fetch_add(1); return; }
+				cudaStream_t st[2];
+				if (cudaStreamCreateWithFlags(&st[0], cudaStreamNonBlocking) != cudaSuccess ||
+				    cudaStreamCreateWithFlags(&st[1], cudaStreamNonBlocking) != cudaSuccess)
+				{
+					cuda_err_count.fetch_add(1);
+					return;
+				}
+				struct PendingCheck {
+					void *hptr = nullptr;
+					size_t hbytes = 0;
+					bool pinned = false;
+					size_t checkBytes = 0;
+					unsigned char sentinel = 0;
+					cudaStream_t stream = 0;
+				};
+				std::vector<PendingCheck> checks;
+				checks.reserve(4);
+
+				for (int it = 0; it < kIters; it++)
+				{
+					const int sid = (it + t) & 1;
+					const size_t sz = sizes[(it * 3 + t) % kNumSizes];
+					const unsigned char sentinel = (unsigned char)(((t + 1) * 29 + it * 7 + sid * 3) & 0xFF);
+
+					CudaCustomAllocator::Alloc *a = (it % 3 == 0)
+						? alloc.allocScratch(sz, st[sid])
+						: alloc.allocCached(sz, st[sid]);
+					if (a == NULL || a->getPtr() == NULL)
+					{
+						cuda_err_count.fetch_add(1);
+						break;
+					}
+					if (cudaMemsetAsync(a->getPtr(), (int)sentinel, sz, st[sid]) != cudaSuccess)
+					{
+						cuda_err_count.fetch_add(1);
+						alloc.free(a);
+						break;
+					}
+
+					if ((it & 3) == 0)
+					{
+						bool isPin = false;
+						size_t hAllocBytes = 0;
+						const size_t csz = std::min<size_t>(sz, 16384);
+						void *hp = alloc.hostAlloc(csz, isPin, hAllocBytes);
+						if (hp != NULL && isPin)
+						{
+							if (cudaMemcpyAsync(hp, a->getPtr(), csz, cudaMemcpyDeviceToHost, st[sid]) != cudaSuccess)
+							{
+								cuda_err_count.fetch_add(1);
+								alloc.hostFreeWhenReady(hp, hAllocBytes, st[sid]);
+							}
+							else
+							{
+								checks.push_back({hp, hAllocBytes, isPin, csz, sentinel, st[sid]});
+							}
+						}
+					}
+
+					if (it % 3 == 0)
+						alloc.freeScratch(a, st[sid], false);
+					else
+						alloc.deferFreeCached(a, st[sid]);
+
+					if (checks.size() >= 4)
+					{
+						for (const auto &c : checks)
+						{
+							if (cudaStreamSynchronize(c.stream) != cudaSuccess)
+								cuda_err_count.fetch_add(1);
+							const unsigned char *bytes = reinterpret_cast<const unsigned char*>(c.hptr);
+							if (bytes[0] != c.sentinel || bytes[c.checkBytes / 2] != c.sentinel || bytes[c.checkBytes - 1] != c.sentinel)
+								corrupt_count.fetch_add(1);
+							alloc.hostFreeWhenReady(c.hptr, c.hbytes, c.stream);
+						}
+						checks.clear();
+					}
+				}
+
+				for (const auto &c : checks)
+				{
+					if (cudaStreamSynchronize(c.stream) != cudaSuccess)
+						cuda_err_count.fetch_add(1);
+					const unsigned char *bytes = reinterpret_cast<const unsigned char*>(c.hptr);
+					if (bytes[0] != c.sentinel || bytes[c.checkBytes / 2] != c.sentinel || bytes[c.checkBytes - 1] != c.sentinel)
+						corrupt_count.fetch_add(1);
+					alloc.hostFreeWhenReady(c.hptr, c.hbytes, c.stream);
+				}
+				alloc.flushThreadCache();
+				cudaStreamSynchronize(st[0]);
+				cudaStreamSynchronize(st[1]);
+				cudaStreamDestroy(st[0]);
+				cudaStreamDestroy(st[1]);
+			});
+		}
+		for (auto &w : workers)
+			w.join();
+
+		alloc.syncReadyEvents();
+		alloc.freeReadyAllocs();
+
+		INFO("opt_mode=" << opt_mode << " corrupt=" << corrupt_count.load() << " cuda_err=" << cuda_err_count.load()
+		     << " remaining_allocs=" << alloc.getNumberOfAllocs());
+		CHECK(cuda_err_count.load() == 0);
+		CHECK(corrupt_count.load() == 0);
+		CHECK(alloc.getNumberOfAllocs() == 0);
+	}
+
+	// Regression test for Wave 4 P0 #1 (free(a) racing out-of-lock sweep) & P0 #2 (concurrent resize/flush)
+	{
+		LocalAllocEnv sp("RELION_STOCK_PARITY", nullptr);
+		LocalAllocEnv ao("RELION_ALLOC_OPT", "1");
+
+		CudaCustomAllocator alloc(0, 256, 0);
+		alloc.enableDynamicMode(0, 0, (size_t)256 << 20, 1, false, 0, 4);
+
+		// 1) Hammer free(a) concurrently with freeReadyAllocs() out-of-lock sweep
+		std::atomic<bool> stopSweep{false};
+		std::thread sweeper([&]() {
+			cudaSetDevice(0);
+			while (!stopSweep.load(std::memory_order_relaxed))
+				alloc.freeReadyAllocs();
+		});
+		cudaStream_t st = 0;
+		REQUIRE(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+		for (int i = 0; i < 200; i++)
+		{
+			CudaCustomAllocator::Alloc *a = alloc.alloc(4096, st, false);
+			REQUIRE(a != NULL);
+			REQUIRE(cudaMemsetAsync(a->getPtr(), 0x5A, 4096, st) == cudaSuccess);
+			alloc.freeWhenReady(a, st);
+			// Synchronize stream and immediately call explicit free(a) while sweeper may have `a` in-flight
+			REQUIRE(cudaStreamSynchronize(st) == cudaSuccess);
+			alloc.free(a);
+		}
+		stopSweep.store(true, std::memory_order_relaxed);
+		sweeper.join();
+		alloc.syncReadyEvents();
+		alloc.freeReadyAllocs();
+		CHECK(alloc.getNumberOfAllocs() == 0);
+
+		// 2) Concurrent flushThreadCache() / ~H8TCache() thread-exit racing resize()/enableDynamicMode()
+		for (int i = 0; i < 10; i++)
+		{
+			cudaStream_t wst = 0;
+			REQUIRE(cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking) == cudaSuccess);
+			std::atomic<bool> cachedReady{false};
+			std::atomic<bool> goRace{false};
+			std::thread worker([&, i, wst]() {
+				cudaSetDevice(0);
+				CudaCustomAllocator::Alloc *a = alloc.allocCached(4096, wst);
+				if (a != NULL)
+					alloc.deferFreeCached(a, wst);
+				cudaStreamSynchronize(wst);
+				cachedReady.store(true, std::memory_order_release);
+				while (!goRace.load(std::memory_order_acquire))
+					std::this_thread::yield();
+				if (i & 1)
+					alloc.flushThreadCache();
+				// On even iterations, thread exits directly, triggering ~H8TCache() -> _h8ReturnEntriesLocked()
+			});
+			while (!cachedReady.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			goRace.store(true, std::memory_order_release);
+			alloc.resize((size_t)16 << 20);
+			alloc.enableDynamicMode(0, 0, (size_t)256 << 20, 1, false, 0, 4);
+			worker.join();
+			REQUIRE(cudaStreamDestroy(wst) == cudaSuccess);
+		}
+		REQUIRE(cudaStreamDestroy(st) == cudaSuccess);
+		alloc.syncReadyEvents();
+		alloc.freeReadyAllocs();
+		CHECK(alloc.getNumberOfAllocs() == 0);
 	}
 }
 #endif

@@ -390,7 +390,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	const size_t meta_bytes = sizeof(ClassSlice) * (size_t)n_slices +
 	                          sizeof(size_t) * ((size_t)n_slices + 1) +
 	                          sizeof(D10MinState) + sizeof(uint32_t) + 64;
-	CudaCustomAllocator::Alloc *meta_a = alloc->alloc(meta_bytes, stream, true);
+	CudaCustomAllocator::Alloc *meta_a = alloc->allocScratch(meta_bytes, stream);
 	char *p = reinterpret_cast<char *>(meta_a->getPtr());
 	ClassSlice *d_slices = reinterpret_cast<ClassSlice *>(p);
 	p += ((sizeof(ClassSlice) * (size_t)n_slices + 15) & ~size_t(15));
@@ -419,7 +419,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 
 	if (sc.h_min->nonfinite || !sc.h_min->valid_any || !std::isfinite(sc.h_min->min_diff2) || !std::isfinite(sc.h_min->best_e))
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 	res.min_diff2 = sc.h_min->min_diff2;
@@ -444,7 +444,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	const uint32_t cand_cnt = *sc.h_cnt;
 	if (cand_cnt == 0u || cand_cnt > cap)
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -452,7 +452,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	d8hist::D8Result d8 = d8hist::computeThresholdAndArgMaxLegacy(d_cand_w, /*filter_gt_zero=*/true, adaptive_fraction, maximum_significants);
 	if (!d8.ok || d8.filtered_size == 0 || d8.nr_significant == 0)
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -460,7 +460,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	const double omitted_max_mass = (double)(total_n - (size_t)cand_cnt) * std::exp(50.0 - (double)win_W);
 	if (omitted_max_mass >= 0.01 * (1.0 - adaptive_fraction) * d8.sum_weight)
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -480,14 +480,14 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	const uint32_t sig_cnt = *sc.h_cnt;
 	if (sig_cnt == 0u)
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
 	res.sig_pairs.resize((size_t)sig_cnt);
 	cudaMemcpyAsync(res.sig_pairs.data(), ~d_sig, sizeof(CandPair) * (size_t)sig_cnt, cudaMemcpyDeviceToHost, stream);
 	cudaStreamSynchronize(stream);
-	alloc->free(meta_a);
+	alloc->freeScratch(meta_a, stream, true);
 
 	std::sort(res.sig_pairs.begin(), res.sig_pairs.end());
 
@@ -724,7 +724,7 @@ inline SparseCoarseResult runCoarseSparseChained(
 	const size_t off_sub    = (off_p1     + sizeof(d8hist::D8Pass1ChainedGlobal) + 15ul) & ~size_t(15);
 	const size_t meta_bytes = off_sub     + sizeof(d8hist::D8SubChainedGlobal) + 16ul;
 
-	CudaCustomAllocator::Alloc *meta_a = alloc->alloc(meta_bytes, stream, true);
+	CudaCustomAllocator::Alloc *meta_a = alloc->allocScratch(meta_bytes, stream);
 	char *base = reinterpret_cast<char *>(meta_a->getPtr());
 	ClassSlice                   *d_slices = reinterpret_cast<ClassSlice *>(base + off_slices);
 	size_t                       *d_offs   = reinterpret_cast<size_t *>(base + off_offs);
@@ -750,7 +750,7 @@ inline SparseCoarseResult runCoarseSparseChained(
 	{
 		cudaStreamSynchronize(stream);
 		cudaGetLastError();
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -786,7 +786,7 @@ inline SparseCoarseResult runCoarseSparseChained(
 	{
 		cudaStreamSynchronize(stream);
 		cudaGetLastError();
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -797,7 +797,7 @@ inline SparseCoarseResult runCoarseSparseChained(
 	    h.d8.ok == 0u || h.d8.filtered_size == 0ULL || h.d8.nr_significant == 0ULL ||
 	    h.tail_guard_ok == 0u || h.sig_cnt == 0u || h.sig_cnt > cap)
 	{
-		alloc->free(meta_a);
+		alloc->freeScratch(meta_a, stream, true);
 		return res;
 	}
 
@@ -806,7 +806,7 @@ inline SparseCoarseResult runCoarseSparseChained(
 	ce = cudaMemcpyAsync(res.sig_pairs.data(), ~d_sig, sizeof(CandPair) * (size_t)h.sig_cnt, cudaMemcpyDeviceToHost, stream);
 	if (ce == cudaSuccess)
 		ce = cudaStreamSynchronize(stream);
-	alloc->free(meta_a);
+	alloc->freeScratch(meta_a, stream, true);
 	if (ce != cudaSuccess)
 	{
 		cudaStreamSynchronize(stream);

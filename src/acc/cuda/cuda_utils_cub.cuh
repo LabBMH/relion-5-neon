@@ -46,14 +46,14 @@ if (ptr.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, ptr.getStream(), true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, ptr.getStream());
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::ArgMax( alloc->getPtr(), temp_storage_size, ~ptr, ~max_pair, ptr.getSize(), ptr.getStream()));
 
 	max_pair.cpToHost();
 	ptr.streamSync();
 
-	ptr.getAllocator()->free(alloc);
+	ptr.getAllocator()->freeScratch(alloc, ptr.getStream(), true);
 
 	std::pair<int, T> pair;
 	pair.first = max_pair[0].key;
@@ -82,14 +82,14 @@ if (ptr.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, ptr.getStream(), true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, ptr.getStream());
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::ArgMin( alloc->getPtr(), temp_storage_size, ~ptr, ~min_pair, ptr.getSize(), ptr.getStream()));
 
 	min_pair.cpToHost();
 	ptr.streamSync();
 
-	ptr.getAllocator()->free(alloc);
+	ptr.getAllocator()->freeScratch(alloc, ptr.getStream(), true);
 
 	std::pair<int, T> pair;
 	pair.first = min_pair[0].key;
@@ -118,14 +118,14 @@ if (ptr.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, ptr.getStream(), true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, ptr.getStream());
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::Max( alloc->getPtr(), temp_storage_size, ~ptr, ~max_val, ptr.getSize(), ptr.getStream()));
 
 	max_val.cpToHost();
 	ptr.streamSync();
 
-	ptr.getAllocator()->free(alloc);
+	ptr.getAllocator()->freeScratch(alloc, ptr.getStream(), true);
 
 	return max_val[0];
 }
@@ -141,12 +141,12 @@ static void getMaxOnDeviceAsync(AccPtr<T> &ptr, T *d_out, T *h_out)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, stream, true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, stream);
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::Max( alloc->getPtr(), temp_storage_size, ~ptr, d_out, ptr.getSize(), stream));
 	cudaCpyDeviceToHost<T>(d_out, h_out, 1, stream);
 
-	ptr.getAllocator()->freeWhenReady(alloc, stream);
+	ptr.getAllocator()->freeScratch(alloc, stream, false);
 }
 
 template <typename T>
@@ -169,14 +169,14 @@ if (ptr.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, ptr.getStream(), true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, ptr.getStream());
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::Min( alloc->getPtr(), temp_storage_size, ~ptr, ~min_val, ptr.getSize(), ptr.getStream()));
 
 	min_val.cpToHost();
 	ptr.streamSync();
 
-	ptr.getAllocator()->free(alloc);
+	ptr.getAllocator()->freeScratch(alloc, ptr.getStream(), true);
 
 	return min_val[0];
 }
@@ -201,14 +201,14 @@ if (ptr.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->alloc(temp_storage_size, ptr.getStream(), true);
+	CudaCustomAllocator::Alloc* alloc = ptr.getAllocator()->allocScratch(temp_storage_size, ptr.getStream());
 
 	DEBUG_HANDLE_ERROR(cub::DeviceReduce::Sum( alloc->getPtr(), temp_storage_size, ~ptr, ~val, ptr.getSize(), ptr.getStream()));
 
 	val.cpToHost();
 	ptr.streamSync();
 
-	ptr.getAllocator()->free(alloc);
+	ptr.getAllocator()->freeScratch(alloc, ptr.getStream(), true);
 
 	return val[0];
 }
@@ -233,11 +233,11 @@ if (in.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->alloc(temp_storage_size, stream, true);
+	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->allocScratch(temp_storage_size, stream);
 
 	DEBUG_HANDLE_ERROR(cub::DeviceRadixSort::SortKeys( alloc->getPtr(), temp_storage_size, ~in, ~out, in.getSize(), 0, sizeof(T) * 8, stream));
 
-	in.getAllocator()->freeWhenReady(alloc, stream);
+	in.getAllocator()->freeScratch(alloc, stream, false);
 }
 
 template <typename T>
@@ -260,11 +260,11 @@ if (in.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->alloc(temp_storage_size, stream, true);
+	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->allocScratch(temp_storage_size, stream);
 
 	DEBUG_HANDLE_ERROR(cub::DeviceRadixSort::SortKeysDescending( alloc->getPtr(), temp_storage_size, ~in, ~out, in.getSize(), 0, sizeof(T) * 8, stream));
 
-	in.getAllocator()->freeWhenReady(alloc, stream);
+	in.getAllocator()->freeScratch(alloc, stream, false);
 
 }
 
@@ -333,14 +333,14 @@ if (in.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->alloc(temp_storage_size, stream, true);
+	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->allocScratch(temp_storage_size, stream);
 
 	DEBUG_HANDLE_ERROR(cub::DeviceSelect::If(alloc->getPtr(), temp_storage_size, ~in, ~out, ~num_selected_out, in.getSize(), select_op, stream));
 
 	num_selected_out.cpToHost();
 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
 
-	in.getAllocator()->free(alloc);
+	in.getAllocator()->freeScratch(alloc, stream, true);
 	return num_selected_out[0];
 }
 
@@ -364,11 +364,11 @@ if (in.getAllocator() == NULL)
 	if(temp_storage_size==0)
 		temp_storage_size=1;
 
-	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->alloc(temp_storage_size, stream, true);
+	CudaCustomAllocator::Alloc* alloc = in.getAllocator()->allocScratch(temp_storage_size, stream);
 
 	DEBUG_HANDLE_ERROR(cub::DeviceScan::InclusiveSum( alloc->getPtr(), temp_storage_size, ~in, ~out, in.getSize(), stream));
 
-	in.getAllocator()->freeWhenReady(alloc, stream);
+	in.getAllocator()->freeScratch(alloc, stream, false);
 }
 
 } // namespace CudaKernels
