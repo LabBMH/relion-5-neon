@@ -542,6 +542,7 @@ d8_pass1_batched_kernel(
 	if (local_z > 0u) atomicAdd(&s_zcnt, local_z);
 	if (local_nf > 0u) atomicOr(&s_nonfinite, 1u);
 
+	__syncthreads();
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
 	for (int off = 16; off > 0; off >>= 1)

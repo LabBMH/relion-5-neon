@@ -331,7 +331,8 @@ d8_pass1_kernel(const float * __restrict__ weights, size_t n, D8Pass1Global *g)
 	if (local_z > 0u) atomicAdd(&s_zcnt, local_z);
 	if (local_nf > 0u) atomicOr(&s_nonfinite, 1u);
 
-	// Warp & block ArgMax reduction (lowest-index tie-break)
+	// Warp & block ArgMax reduction (lowest-index tie-break); reconverge after divergent atomics.
+	__syncthreads();
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
 	for (int off = 16; off > 0; off >>= 1)
@@ -995,6 +996,7 @@ d8_pass1_chained_kernel(
 	if (local_z > 0u) atomicAdd(&s_zcnt, local_z);
 	if (local_nf > 0u) atomicOr(&s_nonfinite, 1u);
 
+	__syncthreads();
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
 	for (int off = 16; off > 0; off >>= 1)

@@ -3419,3 +3419,154 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 	} // end og_groups
 }
 
+bool cudaSkipAlignTestWavgBpReduction(
+	int ref_dim,
+	int box_size,
+	int nr_shells,
+	double &out_sum_sigma2,
+	double &out_norm_corr,
+	double &out_xa,
+	double &out_aa,
+	double &ref_norm_corr,
+	double &ref_xa,
+	double &ref_aa)
+{
+	int dev_count = 0;
+	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+		return false;
+	if (cudaSetDevice(0) != cudaSuccess)
+		return false;
+
+	const int imgX = box_size / 2 + 1;
+	const int imgY = box_size;
+	const int imgSize = imgX * imgY;
+
+	// Build a constant non-zero 2D/3D AccProjector covering all in-bound (x, y) pixels so ref_r/ref_i are exact (0.25, -0.125).
+	const int pX = imgX + 4, pY = imgY + 4, pZ = (ref_dim == 3) ? 4 : 1;
+	const size_t pN = (size_t)pX * (size_t)pY * (size_t)pZ;
+	std::vector<XFLOAT> h_preal(pN, (XFLOAT)0.25), h_pimag(pN, (XFLOAT)-0.125);
+	AccProjector acc_proj;
+	acc_proj.setMdlDim(pX, pY, pZ, -(imgY / 2 + 2), (ref_dim == 3) ? -2 : 0, imgX + 1, 1);
+	acc_proj.initMdl(h_preal.data(), h_pimag.data());
+	AccProjectorKernel pk = AccProjectorKernel::makeKernel(
+		acc_proj, imgX, imgY, 1, imgX + 1);
+
+	const int n_eulers = 6;
+	std::vector<XFLOAT> h_eulers(n_eulers, (XFLOAT)0);
+	// skip_align kernels pack 6-element Euler rows: [e0, e1, e3, e4, e6, e7]
+	h_eulers[0] = (XFLOAT)1;
+	h_eulers[3] = (XFLOAT)1;
+	std::vector<XFLOAT> h_imgr(imgSize), h_imgi(imgSize), h_inv(imgSize, (XFLOAT)0);
+	std::vector<int> h_mresol(imgSize);
+	std::vector<char> h_dvp(nr_shells, (char)1);
+	XFLOAT h_nw = (XFLOAT)1;
+
+	ref_norm_corr = 0.0;
+	ref_xa = 0.0;
+	ref_aa = 0.0;
+	for (int n = 0; n < imgSize; n++)
+	{
+		const int y_idx = n / imgX;
+		const int x = n - y_idx * imgX;
+		const int y = (y_idx < imgX) ? y_idx : (y_idx - imgY);
+		const int s = n % nr_shells;
+		h_mresol[n] = s;
+		// Keep x*x + y*y > 1 so projector returns 0 outside maxR=1, giving exact deterministic ref=0 except inside r<=1
+		// Wait: inside r<=1 sample returns (0.25, -0.125) everywhere since constant texture!
+		h_imgr[n] = (XFLOAT)(0.1 + 0.01 * (n % 29));
+		h_imgi[n] = (XFLOAT)(-0.05 + 0.01 * (n % 17));
+		double rr = 0.0, ri = 0.0;
+		const int r_max_out_2 = (imgX - 1) * (imgX - 1);
+		if (x * x + y * y <= r_max_out_2)
+		{
+			rr = 0.25;
+			ri = -0.125;
+		}
+		const double dr = rr - (double)h_imgr[n];
+		const double di = ri - (double)h_imgi[n];
+		ref_norm_corr += (dr * dr + di * di);
+		ref_xa += rr * (double)h_imgr[n] + ri * (double)h_imgi[n];
+		ref_aa += rr * rr + ri * ri;
+	}
+
+	AccProjectorKernel *d_projs = nullptr;
+	XFLOAT *d_eulers = nullptr, *d_imgr = nullptr, *d_imgi = nullptr, *d_inv = nullptr, *d_nw = nullptr;
+	int *d_mresol = nullptr;
+	char *d_dvp = nullptr;
+	double *d_wsum_sigma2 = nullptr, *d_norm_corr = nullptr, *d_XA = nullptr, *d_AA = nullptr;
+
+	auto cleanup = [&]() {
+		cudaFree(d_projs); cudaFree(d_eulers); cudaFree(d_imgr); cudaFree(d_imgi);
+		cudaFree(d_inv); cudaFree(d_nw); cudaFree(d_mresol); cudaFree(d_dvp);
+		cudaFree(d_wsum_sigma2); cudaFree(d_norm_corr); cudaFree(d_XA); cudaFree(d_AA);
+		acc_proj.clear();
+	};
+
+	if (cudaMalloc(&d_projs, sizeof(AccProjectorKernel)) != cudaSuccess ||
+	    cudaMalloc(&d_eulers, n_eulers * sizeof(XFLOAT)) != cudaSuccess ||
+	    cudaMalloc(&d_imgr, imgSize * sizeof(XFLOAT)) != cudaSuccess ||
+	    cudaMalloc(&d_imgi, imgSize * sizeof(XFLOAT)) != cudaSuccess ||
+	    cudaMalloc(&d_inv, imgSize * sizeof(XFLOAT)) != cudaSuccess ||
+	    cudaMalloc(&d_nw, sizeof(XFLOAT)) != cudaSuccess ||
+	    cudaMalloc(&d_mresol, imgSize * sizeof(int)) != cudaSuccess ||
+	    cudaMalloc(&d_dvp, nr_shells * sizeof(char)) != cudaSuccess ||
+	    cudaMalloc(&d_wsum_sigma2, nr_shells * sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_norm_corr, sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_XA, sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_AA, sizeof(double)) != cudaSuccess)
+	{
+		cleanup();
+		return false;
+	}
+
+	cudaMemcpy(d_projs, &pk, sizeof(AccProjectorKernel), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_eulers, h_eulers.data(), n_eulers * sizeof(XFLOAT), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_imgr, h_imgr.data(), imgSize * sizeof(XFLOAT), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_imgi, h_imgi.data(), imgSize * sizeof(XFLOAT), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_inv, h_inv.data(), imgSize * sizeof(XFLOAT), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_nw, &h_nw, sizeof(XFLOAT), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_mresol, h_mresol.data(), imgSize * sizeof(int), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_dvp, h_dvp.data(), nr_shells * sizeof(char), cudaMemcpyHostToDevice);
+	cudaMemset(d_wsum_sigma2, 0, nr_shells * sizeof(double));
+	cudaMemset(d_norm_corr, 0, sizeof(double));
+	cudaMemset(d_XA, 0, sizeof(double));
+	cudaMemset(d_AA, 0, sizeof(double));
+
+	if (ref_dim == 3)
+	{
+		cuda_kernel_skip_align_wavg_bp<<<dim3(1, 1), SKIP_ALIGN_BLOCK_SIZE>>>(
+			d_projs, nullptr, d_eulers,
+			d_imgr, d_imgi, d_imgr, d_imgi,
+			nullptr, d_inv, d_mresol, nullptr, d_nw, d_dvp,
+			d_wsum_sigma2, d_norm_corr, d_XA, d_AA,
+			(XFLOAT)0, imgX, imgY, imgSize, nr_shells, 1,
+			false, false, false, false);
+	}
+	else
+	{
+		cuda_kernel_skip_align_wavg_bp_2d<<<dim3(1, 1), SKIP_ALIGN_BLOCK_SIZE>>>(
+			d_projs, nullptr, d_eulers,
+			d_imgr, d_imgi, d_imgr, d_imgi,
+			nullptr, d_inv, d_mresol, nullptr, d_nw, d_dvp,
+			d_wsum_sigma2, d_norm_corr, d_XA, d_AA,
+			(XFLOAT)0, imgX, imgY, imgSize, nr_shells, 1,
+			false, false, false, false);
+	}
+	const cudaError_t err = cudaDeviceSynchronize();
+	if (err != cudaSuccess)
+	{
+		cleanup();
+		return false;
+	}
+
+	std::vector<double> h_sigma2(nr_shells, 0.0);
+	cudaMemcpy(h_sigma2.data(), d_wsum_sigma2, nr_shells * sizeof(double), cudaMemcpyDeviceToHost);
+	cudaMemcpy(&out_norm_corr, d_norm_corr, sizeof(double), cudaMemcpyDeviceToHost);
+	cudaMemcpy(&out_xa, d_XA, sizeof(double), cudaMemcpyDeviceToHost);
+	cudaMemcpy(&out_aa, d_AA, sizeof(double), cudaMemcpyDeviceToHost);
+	out_sum_sigma2 = 0.0;
+	for (double v : h_sigma2) out_sum_sigma2 += v;
+	cleanup();
+	return true;
+}
+

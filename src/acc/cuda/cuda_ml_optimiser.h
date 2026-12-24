@@ -327,4 +327,17 @@ public:
 
 void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_first_part_id, long int my_last_part_id);
 
+// Unit-test entry point verifying 3D and 2D skip_align wavg_bp warp reductions across arbitrary nr_shells (P1B-01).
+bool cudaSkipAlignTestWavgBpReduction(
+	int ref_dim,
+	int box_size,
+	int nr_shells,
+	double &out_sum_sigma2,
+	double &out_norm_corr,
+	double &out_xa,
+	double &out_aa,
+	double &ref_norm_corr,
+	double &ref_xa,
+	double &ref_aa);
+
 #endif

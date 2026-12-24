@@ -31,6 +31,7 @@
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
 #include "src/acc/cuda/cuda_motion_refine.h"
+#include "src/acc/cuda/cuda_ml_optimiser.h"
 #endif
 
 TEST_CASE("Wave5 AutoPick LoG job.star GPU command generation", "[v509][w5]")
@@ -701,5 +702,32 @@ TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64
 	}
 	cudaMotionPass1Destroy(ctx);
 	CHECK(max_rel < 1e-10);
+}
+
+TEST_CASE("P1B-01 skip_align wavg_bp warp reduction matches sigma2 sum for all nr_shells", "[v509][p1b01][gpu]")
+{
+	int dev_count = 0;
+	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+		return;
+
+	for (int ref_dim : {2, 3})
+	{
+		for (int nr_shells : {27, 32, 33, 52, 64, 65, 129, 520})
+		{
+			const int box = (nr_shells > 128) ? 64 : ((nr_shells - 1) * 2 > 16 ? (nr_shells - 1) * 2 : 32);
+			double sum_s2 = 0.0, norm_gpu = 0.0, xa_gpu = 0.0, aa_gpu = 0.0;
+			double norm_ref = 0.0, xa_ref = 0.0, aa_ref = 0.0;
+			REQUIRE(cudaSkipAlignTestWavgBpReduction(
+				ref_dim, box, nr_shells,
+				sum_s2, norm_gpu, xa_gpu, aa_gpu,
+				norm_ref, xa_ref, aa_ref));
+			INFO("ref_dim=" << ref_dim << " nr_shells=" << nr_shells
+			     << " sum_s2=" << sum_s2 << " norm_gpu=" << norm_gpu << " norm_ref=" << norm_ref);
+			CHECK(std::fabs(norm_gpu - sum_s2) / std::max(1.0, std::fabs(sum_s2)) < 1e-11);
+			CHECK(std::fabs(norm_gpu - norm_ref) / std::max(1.0, std::fabs(norm_ref)) < 1e-5);
+			CHECK(std::fabs(xa_gpu - xa_ref) / std::max(1.0, std::fabs(xa_ref)) < 1e-5);
+			CHECK(std::fabs(aa_gpu - aa_ref) / std::max(1.0, std::fabs(aa_ref)) < 1e-5);
+		}
+	}
 }
 #endif

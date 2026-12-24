@@ -73,6 +73,7 @@ struct SkipAlignPrepMeta
 
 __device__ __forceinline__ double skip_align_warp_reduce_sum(double v)
 {
+	__syncwarp(0xffffffffu);
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1)
 		v += __shfl_down_sync(0xffffffffu, v, offset);
@@ -567,6 +568,7 @@ __global__ void cuda_kernel_skip_align_diff2(
 		acc += (dr * dr + di * di) * 0.5 * (double)invs2;
 	}
 
+	__syncthreads();
 	acc = skip_align_warp_reduce_sum(acc);
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
@@ -835,6 +837,8 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 				skip_align_atomic_add_double(&d_wsum_sigma2[s], v);
 		}
 	}
+	// P1B-01: Reconverge all warps after divergent shell-flush / pixel loop before full-mask warp shuffles.
+	__syncthreads();
 
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
@@ -965,6 +969,7 @@ __global__ void cuda_kernel_skip_align_diff2_2d(
 		acc += (dr * dr + di * di) * 0.5 * (double)invs2;
 	}
 
+	__syncthreads();
 	acc = skip_align_warp_reduce_sum(acc);
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
@@ -1191,6 +1196,8 @@ __global__ void cuda_kernel_skip_align_wavg_bp_2d(
 				skip_align_atomic_add_double(&d_wsum_sigma2[s], v);
 		}
 	}
+	// P1B-01: Reconverge all warps after divergent shell-flush / pixel loop before full-mask warp shuffles.
+	__syncthreads();
 
 	const int lane = tid & 31;
 	const int warp = tid >> 5;
