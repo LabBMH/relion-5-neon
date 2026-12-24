@@ -238,7 +238,6 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 	CHECK(getPreprocessMpiBalanceMode() == 0);
 	CHECK(relionSubtractOptMode() == 0);
 	CHECK(relionSubtractMpiBalanceMode() == 0);
-	CHECK(cudaReconBpSlabMode() == 0);
 	CHECK(getCtfGpuOptMode() == 0);
 	CHECK(accUseOrigWavgKernel() == true);
 	CHECK(accUseOrigBackprojectKernel() == true);
@@ -246,6 +245,7 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 	CHECK(e2::extendedMode() == 0);
 	CHECK(e2::e1MaxStandaloneP(-1) == 14000L);
 #ifdef _CUDA_ENABLED
+	CHECK(cudaReconBpSlabMode() == 0);
 	CHECK(tomoRefineOptMode() == 0);
 	CHECK(bpCompactMode() == 0);
 #endif
