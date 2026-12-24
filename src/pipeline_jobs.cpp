@@ -18,6 +18,39 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/pipeline_jobs.h"
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace
+{
+bool isExecutableInPath(const std::string &exe)
+{
+	if (exe.empty())
+		return false;
+	const char *path_env = std::getenv("PATH");
+	if (path_env == NULL)
+		return false;
+	std::string path_str(path_env);
+	size_t start = 0;
+	while (true)
+	{
+		size_t sep = path_str.find(':', start);
+		std::string dir = (sep == std::string::npos)
+			? path_str.substr(start)
+			: path_str.substr(start, sep - start);
+		if (dir.empty())
+			dir = ".";
+		std::string cand = dir + "/" + exe;
+		struct stat st;
+		if (stat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(cand.c_str(), X_OK) == 0)
+			return true;
+		if (sep == std::string::npos)
+			break;
+		start = sep + 1;
+	}
+	return false;
+}
+} // namespace
 
 std::vector<Node> getOutputNodesRefine(std::string outputname, std::string jobtype, int iter, int K, int dim, int nr_bodies, bool _is_tomo)
 {
@@ -5505,7 +5538,7 @@ This will affect the time it takes between the progress-bar in the expectation s
 	if (!is_tomo)
 	{
 		joboptions["do_neon_pps"] = JobOption("Per-particle intensity scaling (Neon)?", false, "Enable RELION-5 Neon Version B per-particle intensity scaling (_rlnCtfScalefactor) with Empirical-Bayes Gaussian prior regularization. Especially beneficial for tilted, mixed-ice, or variable-contrast SPA datasets.");
-		joboptions["neon_pps_mode"] = JobOption("Per-particle scale mode:", job_neon_pps_mode_options, 0, "Lagged-EM (Recommended): updates per-particle scales at each M-step using exact GPU/CPU reduction in standard relion_refine[_mpi].\nDeep Joint (experimental): selects relion_refine_pps_exp[_mpi] which profiles optimal per-particle scale directly inside the E-step likelihood kernel.");
+		joboptions["neon_pps_mode"] = JobOption("Per-particle scale mode:", job_neon_pps_mode_options, 0, "Lagged-EM (Recommended): updates per-particle scales at each M-step using exact GPU/CPU reduction in standard relion_refine[_mpi].\nDeep Joint (experimental): selects relion_refine_pps_exp[_mpi] (requires building RELION with -DBUILD_PPS_EXP=ON) which profiles optimal per-particle scale directly inside the E-step likelihood kernel.");
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (default 4.0; 0 = pure ML).");
 		joboptions["neon_pps_start_iter"] = JobOption("Scale start iteration:", std::string("2"), "First iteration at which per-particle scales are updated (default 2).");
 		joboptions["neon_pps_freeze_iter"] = JobOption("Freeze scale after iter (-1=never):", std::string("-1"), "Per-Particle Scale (PPS): Field 1 = prior precision (default 4.0); Field 2 = start iteration (default 2); Field 3 = freeze scale after iteration (-1 = update throughout refinement).");
@@ -5540,11 +5573,24 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 	    joboptions.find("neon_pps_mode") != joboptions.end() &&
 	    joboptions["neon_pps_mode"].getString() == job_neon_pps_mode_options[1]);
 
-	if (joboptions["nr_mpi"].getNumber(error_message) > 1)
-		command = use_deep_pps ? "`which relion_refine_pps_exp_mpi`" : "`which relion_refine_mpi`";
-	else
-		command = use_deep_pps ? "`which relion_refine_pps_exp`" : "`which relion_refine`";
+	const bool is_mpi_job = (joboptions["nr_mpi"].getNumber(error_message) > 1);
 	if (error_message != "") return false;
+	if (use_deep_pps)
+	{
+		const std::string pps_bin = is_mpi_job ? "relion_refine_pps_exp_mpi" : "relion_refine_pps_exp";
+		if (!isExecutableInPath(pps_bin))
+		{
+			error_message = "ERROR: Deep Joint per-particle scaling requires '" + pps_bin +
+			                "' on PATH, which is not built by default. Rebuild RELION with -DBUILD_PPS_EXP=ON "
+			                "or select 'Lagged-EM (Recommended)' for Per-particle scale mode.";
+			return false;
+		}
+		command = "`which " + pps_bin + "`";
+	}
+	else
+	{
+		command = is_mpi_job ? "`which relion_refine_mpi`" : "`which relion_refine`";
+	}
 
 	FileName fn_run = "run";
 	if (is_continue)

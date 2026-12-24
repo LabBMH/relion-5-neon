@@ -1130,3 +1130,89 @@ TEST_CASE("STA v5.0.7 Wave 2 large-N LBFGS determinism and toggle parity", "[tom
 	REQUIRE(relion_tomo::tomoAlignGpuOptMode() == 0);
 	unsetenv("RELION_STOCK_PARITY");
 }
+
+TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_mpi]", "[v509][p603]")
+{
+	struct ScopedPathEnv
+	{
+		bool had = false;
+		std::string old;
+		explicit ScopedPathEnv(const std::string &val)
+		{
+			const char *p = std::getenv("PATH");
+			if (p != nullptr) { had = true; old = p; }
+			setenv("PATH", val.c_str(), 1);
+		}
+		~ScopedPathEnv()
+		{
+			if (had) setenv("PATH", old.c_str(), 1);
+			else unsetenv("PATH");
+		}
+	};
+
+	TempDirGuard empty_bin("/tmp/relion_p603_empty_" + std::to_string(getpid()));
+	TempDirGuard stub_bin("/tmp/relion_p603_stub_" + std::to_string(getpid()));
+
+	auto makeJob = [&](const std::string &pps_mode, int nr_mpi) {
+		RelionJob job;
+		job.setTomo(false);
+		job.initialise(PROC_3DAUTO);
+		job.joboptions["fn_img"].value = "particles.star";
+		job.joboptions["fn_ref"].value = "ref.mrc";
+		job.joboptions["particle_diameter"].value = "200";
+		job.joboptions["do_neon_pps"].value = "Yes";
+		job.joboptions["neon_pps_mode"].value = pps_mode;
+		job.joboptions["nr_mpi"].value = std::to_string(nr_mpi);
+		return job;
+	};
+
+	// 1. Missing binary on PATH -> Deep Joint MUST return false with clear BUILD_PPS_EXP guidance
+	{
+		ScopedPathEnv path_guard(empty_bin.path);
+		for (int nr_mpi : {1, 3})
+		{
+			RelionJob job = makeJob(job_neon_pps_mode_options[1], nr_mpi);
+			std::string outname = "Refine3D/job001/", final_cmd, err;
+			std::vector<std::string> cmds;
+			const bool ok = job.getCommands(outname, cmds, final_cmd, false, 1, err);
+			INFO("nr_mpi=" << nr_mpi << " err=" << err);
+			CHECK_FALSE(ok);
+			CHECK(err.find("BUILD_PPS_EXP") != std::string::npos);
+			CHECK(err.find(nr_mpi > 1 ? "relion_refine_pps_exp_mpi" : "relion_refine_pps_exp") != std::string::npos);
+		}
+
+		// Lagged-EM (default) MUST still succeed even without experimental binary on PATH
+		{
+			RelionJob job = makeJob(job_neon_pps_mode_options[0], 1);
+			std::string outname = "Refine3D/job002/", final_cmd, err;
+			std::vector<std::string> cmds;
+			const bool ok = job.getCommands(outname, cmds, final_cmd, false, 2, err);
+			INFO("Lagged-EM err=" << err);
+			CHECK(ok);
+		}
+	}
+
+	// 2. Executable stubs present on PATH -> Deep Joint MUST succeed for both serial & MPI
+	for (const char *name : {"relion_refine_pps_exp", "relion_refine_pps_exp_mpi"})
+	{
+		const std::string p = stub_bin.path + "/" + name;
+		std::ofstream ofs(p);
+		ofs << "#!/bin/sh\nexit 0\n";
+		ofs.close();
+		REQUIRE(chmod(p.c_str(), 0755) == 0);
+	}
+	{
+		ScopedPathEnv path_guard(stub_bin.path);
+		for (int nr_mpi : {1, 3})
+		{
+			RelionJob job = makeJob(job_neon_pps_mode_options[1], nr_mpi);
+			std::string outname = "Refine3D/job003/", final_cmd, err;
+			std::vector<std::string> cmds;
+			const bool ok = job.getCommands(outname, cmds, final_cmd, false, 3, err);
+			INFO("nr_mpi=" << nr_mpi << " err=" << err);
+			CHECK(ok);
+			REQUIRE_FALSE(cmds.empty());
+			CHECK(cmds[0].find(nr_mpi > 1 ? "relion_refine_pps_exp_mpi" : "relion_refine_pps_exp") != std::string::npos);
+		}
+	}
+}
