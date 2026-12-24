@@ -296,6 +296,7 @@ d10_find_min_e_batched_kernel(
 		}
 	}
 
+	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
 		const float od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
@@ -2001,6 +2002,7 @@ static __global__ void e1_batched_min_kernel(
 		const float v = p[i];
 		if (v < best) best = v;
 	}
+	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
 		const float o = __shfl_down_sync(0xffffffffu, best, off);

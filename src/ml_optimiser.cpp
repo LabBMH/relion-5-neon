@@ -100,19 +100,16 @@
 //                   = 2          : parallel + live bit-exact/1e-12 verification against serial path
 static int getInitParMode()
 {
-    static const int mode = []() {
-        const char *sp = std::getenv("RELION_STOCK_PARITY");
-        if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-            return 0;
-        const char *e = std::getenv("RELION_INIT_PAR");
-        if (e == nullptr || e[0] == '\0')
-            return 1;
-        int v = std::atoi(e);
-        if (v < 0) v = 0;
-        if (v > 2) v = 2;
-        return v;
-    }();
-    return mode;
+    const char *sp = std::getenv("RELION_STOCK_PARITY");
+    if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+        return 0;
+    const char *e = std::getenv("RELION_INIT_PAR");
+    if (e == nullptr || e[0] == '\0')
+        return 1;
+    int v = std::atoi(e);
+    if (v < 0) v = 0;
+    if (v > 2) v = 2;
+    return v;
 }
 
 //Some global threads management variables

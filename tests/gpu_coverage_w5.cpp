@@ -497,8 +497,9 @@ TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy par
 
 TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest", "[v509][p1a02][gpu]")
 {
-	int dev_count = 0;
-	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+	if (sizeof(RFLOAT) != sizeof(double))
+		return;
+	if (!hasUsableCudaDeviceW5())
 		return;
 
 	const int K = 2;
@@ -555,8 +556,7 @@ TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest",
 
 TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64 particles", "[v509][p4a01][gpu]")
 {
-	int dev_count = 0;
-	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+	if (!hasUsableCudaDeviceW5())
 		return;
 
 	const int s = 64;
@@ -701,13 +701,13 @@ TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64
 		}
 	}
 	cudaMotionPass1Destroy(ctx);
-	CHECK(max_rel < 1e-10);
+	const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 1e-5;
+	CHECK(max_rel < tol);
 }
 
 TEST_CASE("P1B-01 skip_align wavg_bp warp reduction matches sigma2 sum for all nr_shells", "[v509][p1b01][gpu]")
 {
-	int dev_count = 0;
-	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+	if (!hasUsableCudaDeviceW5())
 		return;
 
 	for (int ref_dim : {2, 3})

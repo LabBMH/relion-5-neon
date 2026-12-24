@@ -239,6 +239,7 @@ d10_find_min_e_kernel(
 		}
 	}
 
+	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
 		const float od2 = __shfl_down_sync(0xffffffffu, my_d2, off);

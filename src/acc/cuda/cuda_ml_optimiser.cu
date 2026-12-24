@@ -2684,7 +2684,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								sorted_weights.push_back(w);
 						}
 
-						if (sum_weight == 0. || std::isnan(sum_weight) || sorted_weights.empty())
+						if (sum_weight == 0. || !std::isfinite(sum_weight) || sorted_weights.empty())
 						{
 							std::cerr << " part_id= " << part.part_id
 							          << " exp_thisimage_sumweight= " << sum_weight
@@ -3471,8 +3471,7 @@ bool cudaSkipAlignTestWavgBpReduction(
 		const int y = (y_idx < imgX) ? y_idx : (y_idx - imgY);
 		const int s = n % nr_shells;
 		h_mresol[n] = s;
-		// Keep x*x + y*y > 1 so projector returns 0 outside maxR=1, giving exact deterministic ref=0 except inside r<=1
-		// Wait: inside r<=1 sample returns (0.25, -0.125) everywhere since constant texture!
+		// Constant projector texture returns exact (0.25, -0.125) inside r_max_out_2, 0 outside.
 		h_imgr[n] = (XFLOAT)(0.1 + 0.01 * (n % 29));
 		h_imgi[n] = (XFLOAT)(-0.05 + 0.01 * (n % 17));
 		double rr = 0.0, ri = 0.0;

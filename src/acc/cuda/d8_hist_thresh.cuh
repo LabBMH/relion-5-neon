@@ -470,6 +470,7 @@ static __global__ void d8_min_kernel(const float * __restrict__ weights, size_t 
 		if (!isfinite(w) || w < 0.0f) nf = 1u;
 		else if (w < mv) mv = w;
 	}
+	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
 		const float ov = __shfl_down_sync(0xffffffffu, mv, off);
