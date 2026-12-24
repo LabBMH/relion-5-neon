@@ -960,13 +960,7 @@ TEST_CASE("Wave4 CudaCustomAllocator 8-thread multi-stream stress & cross-stream
 
 TEST_CASE("D10/E1 multi-tilt cryo-ET FP64 best_e and dense weights_exponent_coarse avoid FP32 cancellation", "[gpu][d10][multitilt]")
 {
-	int devCount = 0;
-	if (cudaGetDeviceCount(&devCount) != cudaSuccess || devCount <= 0)
-	{
-		cudaGetLastError();
-		WARN("Skipping GPU D10 multi-tilt FP64 precision test (no CUDA device available)");
-		return;
-	}
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	std::string err;
 	// SPA scale (d2 ~ 100)
