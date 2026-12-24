@@ -5,6 +5,7 @@
 
 #include "catch2/catch.hpp"
 #include "src/cpu_refine_kernels.h"
+#include "src/ml_optimiser.h"
 #include "src/backprojector.h"
 #include "src/projector.h"
 #include "src/euler.h"
@@ -600,4 +601,40 @@ TEST_CASE("P2A-01 clampNonNegativeDiff2 never turns NaN or -inf into best score 
 	CHECK(std::isinf(cpu_refine::clampNonNegativeDiff2(pinf)));
 	CHECK(cpu_refine::clampNonNegativeDiff2(pinf) > 0.0);
 	CHECK(std::isnan(cpu_refine::clampNonNegativeDiff2(ninf)));
+}
+
+TEST_CASE("P8-01 --always_cc is refused cleanly with guidance toward --firstiter_cc", "[v509][p801]")
+{
+	std::vector<std::string> args = {
+		"relion_refine",
+		"--i", "nonexistent_particles.star",
+		"--o", "./run",
+		"--K", "2",
+		"--iter", "1",
+		"--always_cc"
+	};
+	std::vector<char*> argv;
+	for (auto &s : args) argv.push_back(&s[0]);
+
+	MlOptimiser opt;
+	opt.read((int)argv.size(), argv.data());
+	opt.verb = 0;
+
+	bool threw_expected = false;
+	std::string msg;
+	try
+	{
+		opt.initialiseGeneral(0);
+	}
+	catch (const RelionError &e)
+	{
+		msg = e.msg;
+		if (msg.find("--always_cc") != std::string::npos &&
+		    msg.find("--firstiter_cc") != std::string::npos)
+		{
+			threw_expected = true;
+		}
+	}
+	INFO("Caught message: " << msg);
+	CHECK(threw_expected);
 }

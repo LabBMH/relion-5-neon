@@ -1827,7 +1827,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     strict_highres_exp = textToFloat(parser.getOption("--strict_highres_exp", "High resolution limit (in Angstrom) to restrict probability calculations in the expectation step", "-1"));
     strict_lowres_exp = textToFloat(parser.getOption("--strict_lowres_exp", "Low resolution limit (in Angstrom) to restrict probability calculations in the expectation step", "-1"));
     dont_raise_norm_error = parser.checkOption("--dont_check_norm", "Skip the check whether the images are normalised correctly");
-    do_always_cc  = parser.checkOption("--always_cc", "Perform CC-calculation in all iterations (useful for faster denovo model generation?)");
+    do_always_cc  = parser.checkOption("--always_cc", "Unsupported legacy option (refused at runtime; use --firstiter_cc instead)");
     do_phase_random_fsc = parser.checkOption("--solvent_correct_fsc", "Correct FSC curve for the effects of the solvent mask?");
     do_skip_maximization = parser.checkOption("--skip_maximize", "Skip maximization step (only write out data.star file)?");
     failsafe_threshold = textToInteger(parser.getOption("--failsafe_threshold", "Maximum number of particles permitted to be handled by fail-safe mode, due to zero sum of weights, before exiting with an error (GPU only).", "40"));
@@ -3085,6 +3085,9 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (!exists(fn_dir))
         REPORT_ERROR("ERROR: output directory does not exist!");
 
+    if (do_always_cc)
+        REPORT_ERROR("ERROR: --always_cc is not supported (it skips initial noise-spectrum estimation and produces invalid/NaN maps). Use --firstiter_cc instead.");
+
     if (blush_model != "")
         blush_args += std::string(" -m " + blush_model);
 
@@ -3137,10 +3140,6 @@ void MlOptimiser::initialiseGeneral(int rank)
                       << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
         }
     }
-
-    if (do_always_cc)
-        do_calculate_initial_sigma_noise = false;
-
 
     if (do_shifts_onthefly && (do_gpu || do_sycl || do_cpu))
     {
