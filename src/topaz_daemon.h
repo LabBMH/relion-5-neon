@@ -77,7 +77,7 @@ private:
 			std::string &resp_hdr,
 			std::vector<unsigned char> *bin_out,
 			std::string &err_out);
-	bool ping();
+	bool ping(bool require_extra_args_v2 = false, bool *incompatible_out = NULL);
 
 	bool active;
 	pid_t child_pid;

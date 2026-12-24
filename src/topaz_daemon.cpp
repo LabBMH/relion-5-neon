@@ -365,7 +365,8 @@ bool TopazDaemonClient::start(
 		argv_str.push_back("--ranks-on-gpu");
 		argv_str.push_back(std::to_string(ranks_on_gpu));
 	}
-	if (!extra_args.empty())
+	const bool has_extra_args = (extra_args.find_first_not_of(" \t\r\n") != std::string::npos);
+	if (has_extra_args)
 	{
 		argv_str.push_back("--extra-args");
 		argv_str.push_back(extra_args);
@@ -415,6 +416,7 @@ bool TopazDaemonClient::start(
 	// Wait up to 60s for Python/PyTorch/Numba/model preload warmup
 	const int max_polls = 1200;
 	bool ready = false;
+	bool incompatible = false;
 	for (int i = 0; i < max_polls; i++)
 	{
 		int status = 0;
@@ -424,19 +426,35 @@ bool TopazDaemonClient::start(
 			child_pid = -1;
 			break;
 		}
-		if (access(sock_path.c_str(), F_OK) == 0 && ping())
+		if (access(sock_path.c_str(), F_OK) == 0)
 		{
-			ready = true;
-			break;
+			if (ping(has_extra_args, &incompatible))
+			{
+				ready = true;
+				break;
+			}
+			if (incompatible)
+				break;
 		}
 		usleep(50000); // 50 ms
 	}
 
 	if (!ready)
 	{
+		if (incompatible && !sock_path.empty())
+		{
+			std::string r, e;
+			sendRequest("{\"cmd\":\"shutdown\"}\n", r, NULL, e);
+		}
 		if (verb > 0)
-			std::cerr << " WARNING: Persistent Topaz daemon failed to start on device " << device_id
-			          << "; falling back to per-micrograph Topaz invocation." << std::endl;
+		{
+			if (incompatible)
+				std::cerr << " WARNING: Installed Topaz daemon does not advertise extra_args_v2 support for --topaz_args;"
+				          << " falling back to per-micrograph Topaz invocation." << std::endl;
+			else
+				std::cerr << " WARNING: Persistent Topaz daemon failed to start on device " << device_id
+				          << "; falling back to per-micrograph Topaz invocation." << std::endl;
+		}
 		shutdown();
 		return false;
 	}
@@ -626,12 +644,28 @@ bool TopazDaemonClient::sendRequest(
 	return true;
 }
 
-bool TopazDaemonClient::ping()
+bool TopazDaemonClient::ping(bool require_extra_args_v2, bool *incompatible_out)
 {
+	if (incompatible_out != NULL)
+		*incompatible_out = false;
 	std::string resp, err;
 	if (!sendRequest("{\"cmd\":\"ping\"}\n", resp, NULL, err))
 		return false;
-	return responseIsOk(resp, err);
+	if (!responseIsOk(resp, err))
+		return false;
+	if (require_extra_args_v2)
+	{
+		const bool has_v2 =
+			(resp.find("\"extra_args_v2\":true") != std::string::npos ||
+			 resp.find("\"extra_args_v2\": true") != std::string::npos);
+		if (!has_v2)
+		{
+			if (incompatible_out != NULL)
+				*incompatible_out = true;
+			return false;
+		}
+	}
+	return true;
 }
 
 bool TopazDaemonClient::extractFromBuffer(
