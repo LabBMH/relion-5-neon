@@ -920,11 +920,6 @@ message(STATUS "CMAKE_CXX_FLAGS : ${CMAKE_CXX_FLAGS}")
 #message(STATUS "CUDA::cudart includes: ${CUDART_INC}")
 
 # -----------------------------------------------------------------------------TESTS--
-# Include testing flag(s) as precomiler
-# definitions and include test directives
-#enable_testing()
-#include(${CMAKE_SOURCE_DIR}/tests/RelionTests.cmake)
-
 option(BUILD_TESTS "Build and configure tests" OFF)
 if(BUILD_TESTS)
     include(CTest)

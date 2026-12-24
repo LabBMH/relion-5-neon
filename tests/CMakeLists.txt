@@ -38,6 +38,7 @@ if (OPENMP_FOUND)
 endif()
 
 add_test(NAME relion_tests COMMAND tests)
+set_tests_properties(relion_tests PROPERTIES TIMEOUT 300)
 
 if (MPI_FOUND)
 	add_executable(relion_mpi_tests mpi_regression_tests.cpp)
@@ -56,5 +57,12 @@ if (MPI_FOUND)
 	if (MPIEXEC_EXECUTABLE)
 		add_test(NAME relion_mpi_tests_np2
 			COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:relion_mpi_tests>)
+		set_tests_properties(relion_mpi_tests_np2 PROPERTIES TIMEOUT 60)
+
+		add_test(NAME relion_mpi_tests_np2_bad_shm
+			COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:relion_mpi_tests> --bad-shm-only)
+		set_tests_properties(relion_mpi_tests_np2_bad_shm PROPERTIES
+			TIMEOUT 30
+			ENVIRONMENT "OMPI_MCA_osc_sm_backing_directory=/nonexistent")
 	endif()
 endif()
