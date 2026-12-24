@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
+#include "src/acc/cuda/cuda_motion_refine.h"
 #endif
 
 TEST_CASE("Wave5 AutoPick LoG job.star GPU command generation", "[v509][w5]")
@@ -549,5 +550,156 @@ TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest",
 	CHECK(readback[0][0] == Approx(7.50).margin(1e-12));
 	CHECK(readback[1][ref_elems - 1] == Approx(7.50).margin(1e-12));
 	st.release();
+}
+
+TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64 particles", "[v509][p4a01][gpu]")
+{
+	int dev_count = 0;
+	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+		return;
+
+	const int s = 64;
+	const int sh = s / 2 + 1;
+	const int sqMg = 64;
+	const int fc = 12;
+	const int pc = 192; // > 64 (3 batches of 64)
+	const int vol_x = sh, vol_y = s, vol_z = s;
+	const size_t vol_elems = (size_t)vol_x * vol_y * vol_z;
+
+	std::mt19937 rng(42);
+	std::uniform_real_distribution<double> dist(-1.0, 1.0);
+	std::vector<Complex> proj0(vol_elems), proj1(vol_elems);
+	for (size_t i = 0; i < vol_elems; i++)
+	{
+		proj0[i] = Complex(dist(rng), dist(rng));
+		proj1[i] = Complex(dist(rng), dist(rng));
+	}
+
+	CudaMotionPass1Config cfg{};
+	cfg.gpu_dev_id = 0;
+	cfg.min_free_bytes = 0;
+	cfg.sqMg = sqMg;
+	cfg.box_size = s;
+	cfg.cc_size = s;
+	cfg.fc = fc;
+	cfg.vol_xdim = vol_x;
+	cfg.vol_ydim = vol_y;
+	cfg.vol_zdim = vol_z;
+	cfg.vol_start_y = -(s / 2);
+	cfg.vol_start_z = -(s / 2);
+	cfg.r_max_ref_2 = (s / 2 - 2) * (s / 2 - 2);
+
+	CudaMotionOpticsHost opt{};
+	opt.gamma_offset = nullptr;
+	opt.phase_corr = nullptr;
+	opt.mtf_img = nullptr;
+	opt.has_mag = 0;
+	opt.m00 = 1.0; opt.m01 = 0.0; opt.m10 = 0.0; opt.m11 = 1.0;
+
+	int batch_p = 0;
+	std::string fail_reason;
+	CudaMotionPass1Context *ctx = cudaMotionPass1Create(
+		cfg, proj0.data(), proj1.data(), &opt, 1, batch_p, fail_reason);
+	REQUIRE(ctx != nullptr);
+	REQUIRE(batch_p <= 64);
+
+	// Distinct per-particle parameters across batches 0 (0..63), 1 (64..127), 2 (128..191)
+	std::vector<CudaMotionParticleParams> params((size_t)pc);
+	for (int p = 0; p < pc; p++)
+	{
+		const double ang = 0.07 * (double)p;
+		const double c = std::cos(ang), sn = std::sin(ang);
+		auto &pr = params[(size_t)p];
+		std::memset(&pr, 0, sizeof(pr));
+		pr.a00 = c;   pr.a01 = -sn;
+		pr.a10 = sn;  pr.a11 = c;
+		pr.a20 = 0.0; pr.a21 = 0.0;
+		pr.twopi_xshift = 0.05 * (double)(p % 17);
+		pr.twopi_yshift = -0.04 * (double)(p % 13);
+		pr.has_shift = 1;
+		pr.half_idx = (p / 64) % 2; // flips half-map between batch 0, 1, 2!
+		pr.og_idx = 0;
+		pr.ctf_corrected = 1;
+		pr.ctf_premultiplied = 0;
+		pr.K1_Axx = 1e4 + 50.0 * p;
+		pr.K1_2Axy = 0.0;
+		pr.K1_Ayy = 1e4 + 50.0 * p;
+		pr.K2 = 0.0;
+		pr.gamma_const = 0.0;
+		pr.K4 = -0.07;
+		pr.scale = 1.0 + 0.01 * (p % 10);
+		pr.dose = 1.0;
+		pr.inv_s_angpix = 1.0 / (double)s;
+	}
+	std::vector<double> tracks((size_t)pc * fc * 2, 0.0);
+	for (size_t i = 0; i < tracks.size(); i++)
+		tracks[i] = 0.2 * dist(rng);
+
+	std::vector<float> patches((size_t)pc * fc * sqMg * sqMg);
+	for (size_t i = 0; i < patches.size(); i++)
+		patches[i] = (float)dist(rng);
+
+	const size_t n2d = (size_t)s * sh;
+	const size_t fcc_elems = (size_t)fc * sh;
+	std::vector<Complex> host_movie((size_t)pc * fc * n2d);
+	std::vector<double> fcc_cc_host(fcc_elems, 0.0), fcc_w0_host(fcc_elems, 0.0), fcc_w1_host(fcc_elems, 0.0);
+	std::vector<double> fcc_cc_vram(fcc_elems, 0.0), fcc_w0_vram(fcc_elems, 0.0), fcc_w1_vram(fcc_elems, 0.0);
+
+	// Reference run: force_host_movie = true (syncs per frame, no h_params_pin race)
+	bool use_vram = true;
+	REQUIRE(cudaMotionPass1BeginMicrograph(ctx, pc, fc, /*force_host_movie=*/true, use_vram));
+	REQUIRE(!use_vram);
+	for (int f = 0; f < fc; f++)
+	{
+		for (int p0 = 0; p0 < pc; p0 += batch_p)
+		{
+			const int n_p = std::min(batch_p, pc - p0);
+			float *dst = cudaMotionPass1AcquirePatchBuf(ctx);
+			for (int b = 0; b < n_p; b++)
+				std::memcpy(dst + (size_t)b * sqMg * sqMg,
+				            patches.data() + ((size_t)(p0 + b) * fc + f) * sqMg * sqMg,
+				            (size_t)sqMg * sqMg * sizeof(float));
+			REQUIRE(cudaMotionPass1Stage1aBatch(ctx, f, p0, n_p, host_movie.data()));
+		}
+	}
+	REQUIRE(cudaMotionPass1FinishStage1a(ctx, /*no_whitening=*/false, nullptr, nullptr));
+	REQUIRE(cudaMotionPass1RunStage1d(ctx, params.data(), tracks.data(), 1.0, sh, false,
+	                                  host_movie.data(), fcc_cc_host.data(), fcc_w0_host.data(), fcc_w1_host.data()));
+
+	// Test run: use_vram = true (repeat 5 times to catch async DMA race deterministically)
+	REQUIRE(cudaMotionPass1BeginMicrograph(ctx, pc, fc, /*force_host_movie=*/false, use_vram));
+	REQUIRE(use_vram);
+	for (int f = 0; f < fc; f++)
+	{
+		for (int p0 = 0; p0 < pc; p0 += batch_p)
+		{
+			const int n_p = std::min(batch_p, pc - p0);
+			float *dst = cudaMotionPass1AcquirePatchBuf(ctx);
+			for (int b = 0; b < n_p; b++)
+				std::memcpy(dst + (size_t)b * sqMg * sqMg,
+				            patches.data() + ((size_t)(p0 + b) * fc + f) * sqMg * sqMg,
+				            (size_t)sqMg * sqMg * sizeof(float));
+			REQUIRE(cudaMotionPass1Stage1aBatch(ctx, f, p0, n_p, nullptr));
+		}
+	}
+	REQUIRE(cudaMotionPass1FinishStage1a(ctx, /*no_whitening=*/false, nullptr, nullptr));
+
+	double max_rel = 0.0;
+	for (int rep = 0; rep < 5; rep++)
+	{
+		REQUIRE(cudaMotionPass1RunStage1d(ctx, params.data(), tracks.data(), 1.0, sh, false,
+		                                  nullptr, fcc_cc_vram.data(), fcc_w0_vram.data(), fcc_w1_vram.data()));
+		for (size_t i = 0; i < fcc_elems; i++)
+		{
+			const double denom = std::max(1e-12, std::fabs(fcc_cc_host[i]));
+			max_rel = std::max(max_rel, std::fabs(fcc_cc_vram[i] - fcc_cc_host[i]) / denom);
+			const double d0 = std::max(1e-12, std::fabs(fcc_w0_host[i]));
+			max_rel = std::max(max_rel, std::fabs(fcc_w0_vram[i] - fcc_w0_host[i]) / d0);
+			const double d1 = std::max(1e-12, std::fabs(fcc_w1_host[i]));
+			max_rel = std::max(max_rel, std::fabs(fcc_w1_vram[i] - fcc_w1_host[i]) / d1);
+		}
+	}
+	cudaMotionPass1Destroy(ctx);
+	CHECK(max_rel < 1e-10);
 }
 #endif

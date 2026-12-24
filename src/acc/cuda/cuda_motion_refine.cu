@@ -2500,6 +2500,9 @@ bool cudaMotionPass1RunStage1d(
 
 	for (int p0 = 0; p0 < pc; p0 += ctx->batch_p)
 	{
+		// P4A-01: Wait for prior batch's async H2D copy from ctx->h_params_pin before overwriting it.
+		if (p0 > 0 && use_vram && cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+			return false;
 		const int n_p = std::min(ctx->batch_p, pc - p0);
 		std::memcpy(ctx->h_params_pin, h_params_opp + p0, static_cast<size_t>(n_p) * sizeof(CudaMotionParticleParams));
 		if (cudaMemcpyAsync(ctx->d_params, ctx->h_params_pin,
