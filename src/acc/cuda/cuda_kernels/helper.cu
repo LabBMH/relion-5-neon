@@ -63,7 +63,7 @@ __global__ void cuda_kernel_exponentiate_weights_fine(
 				g_weights[pos + itrans] = -99e99;
 			return;
 		}
-		const XFLOAT pdf_orient_plus_min = g_pdf_orientation[ix] + min_diff2;
+		const XFLOAT pdf_orient = g_pdf_orientation[ix];
 
 		for (int itrans = 0; itrans < in; itrans++)
 		{
@@ -73,7 +73,9 @@ __global__ void cuda_kernel_exponentiate_weights_fine(
 			if (w < min_diff2 || g_pdf_offset_zeros[c_itrans])
 				g_weights[pos + itrans] = -99e99; // large negative number
 			else
-				g_weights[pos + itrans] = pdf_orient_plus_min + g_pdf_offset[c_itrans] - w;
+				// Subtract w from min_diff2 first (Sterbenz-exact near min_diff2) to avoid FP32
+				// cancellation against O(1e5..1e6) multi-tilt cryo-ET diff2 values.
+				g_weights[pos + itrans] = (min_diff2 - w) + (pdf_orient + g_pdf_offset[c_itrans]);
 		}
 	}
 }

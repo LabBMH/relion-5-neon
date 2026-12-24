@@ -3564,3 +3564,306 @@ bool cudaSkipAlignTestWavgBpReduction(
 	return true;
 }
 
+bool cudaD10TestMultiTiltFp64Precision(
+	size_t n_ori,
+	size_t n_trans,
+	float d2_base,
+	std::string &out_err)
+{
+	out_err.clear();
+#ifdef ACC_DOUBLE_PRECISION
+	(void)n_ori; (void)n_trans; (void)d2_base;
+	return true;
+#else
+	int ndev = 0;
+	if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0)
+	{
+		cudaGetLastError();
+		out_err = "no CUDA device";
+		return false;
+	}
+	if (cudaSetDevice(0) != cudaSuccess)
+	{
+		out_err = "cudaSetDevice(0) failed";
+		return false;
+	}
+
+	const size_t total_n = n_ori * n_trans;
+	if (total_n < 16)
+	{
+		out_err = "total_n too small";
+		return false;
+	}
+
+	// Deterministic synthetic multi-tilt cryo-ET diff2 + non-uniform log-priors.
+	// With d2_base = 2.5e5..5e6, 1 ULP of FP32 is 0.0156..0.5, so any FP32 addition of
+	// O(1..10) log-priors directly onto d2 loses 6..11 fractional bits and corrupts weights.
+	std::vector<unsigned long> h_ioc(n_ori);
+	std::vector<float> h_d2(total_n);
+	std::vector<float> h_po(n_ori), h_pf(n_trans);
+	std::vector<char>  h_poz(n_ori, 0), h_pfz(n_trans, 0);
+
+	auto hash01 = [](uint64_t k) -> double {
+		k ^= k >> 33; k *= 0xff51afd7ed558ccdULL;
+		k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL;
+		k ^= k >> 33;
+		return (double)(k & 0xffffffffULL) / 4294967296.0;
+	};
+
+	for (size_t o = 0; o < n_ori; o++)
+	{
+		h_ioc[o] = (unsigned long)o;
+		h_poz[o] = (o % 37 == 3) ? 1 : 0;
+		// Smooth log-prior in [-8.5, -0.05] with fine sub-ULP fractional variations
+		h_po[o] = (float)(-0.05 - 8.45 * hash01(10007ULL + o));
+	}
+	for (size_t t = 0; t < n_trans; t++)
+	{
+		h_pfz[t] = (t == n_trans - 1 && n_trans > 4) ? 1 : 0;
+		h_pf[t] = (float)(-0.02 - 4.98 * hash01(20011ULL + t));
+	}
+	for (size_t o = 0; o < n_ori; o++)
+	{
+		for (size_t t = 0; t < n_trans; t++)
+		{
+			const size_t idx = o * n_trans + t;
+			// Concentrate ~8% of samples within [0, 22] of d2_base and rest further out
+			const double u = hash01(30013ULL + idx);
+			const double delta = (u < 0.08) ? (22.0 * (u / 0.08)) : (22.0 + 45.0 * u);
+			h_d2[idx] = d2_base + (float)delta;
+		}
+	}
+	// Guarantee a unique best candidate with non-trivial sub-ULP priors
+	h_poz[0] = 0; h_pfz[0] = 0;
+	h_po[0] = -1.234567f;
+	h_pf[0] = -0.654321f;
+	h_d2[0] = d2_base;
+
+	// 1. Exact CPU FP64 ground truth
+	double ref_min_d2 = std::numeric_limits<double>::infinity();
+	double ref_best_e = std::numeric_limits<double>::infinity();
+	for (size_t o = 0; o < n_ori; o++)
+	{
+		for (size_t t = 0; t < n_trans; t++)
+		{
+			const double d2 = (double)h_d2[o * n_trans + t];
+			if (d2 < ref_min_d2) ref_min_d2 = d2;
+			if (!h_poz[o] && !h_pfz[t])
+			{
+				const double e = d2 - (double)h_po[o] - (double)h_pf[t];
+				if (e < ref_best_e) ref_best_e = e;
+			}
+		}
+	}
+	const double adaptive_fraction = 0.999;
+	std::vector<std::pair<double, d10cand::CandPair>> ref_w;
+	double ref_sw = 0.0;
+	for (size_t o = 0; o < n_ori; o++)
+	{
+		for (size_t t = 0; t < n_trans; t++)
+		{
+			if (!h_poz[o] && !h_pfz[t])
+			{
+				const double e = (double)h_d2[o * n_trans + t] - (double)h_po[o] - (double)h_pf[t];
+				const double a = 50.0 - (e - ref_best_e);
+				const double w = (a < -88.0) ? 0.0 : std::exp(a);
+				if (w > 0.0)
+				{
+					ref_sw += w;
+					ref_w.push_back({w, {(uint32_t)o, (uint32_t)t}});
+				}
+			}
+		}
+	}
+	std::sort(ref_w.begin(), ref_w.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+	double acc = 0.0;
+	double ref_sig_w = 0.0;
+	for (size_t i = 0; i < ref_w.size(); i++)
+	{
+		acc += ref_w[i].first;
+		ref_sig_w = ref_w[i].first;
+		if (acc >= adaptive_fraction * ref_sw)
+			break;
+	}
+	std::vector<d10cand::CandPair> ref_sig;
+	for (const auto &kv : ref_w)
+		if (kv.first >= ref_sig_w)
+			ref_sig.push_back(kv.second);
+	std::sort(ref_sig.begin(), ref_sig.end());
+
+	// 2. Allocate device buffers via CudaCustomAllocator + AccPtrFactory (256-byte aligned, matching RELION)
+	CudaCustomAllocator alloc((size_t)64 << 20, 256, 0);
+	cudaStream_t stream = 0;
+	if (cudaStreamCreate(&stream) != cudaSuccess)
+	{
+		out_err = "cudaStreamCreate failed";
+		return false;
+	}
+
+	d10cand::SparseCoarseResult res_leg, res_chn;
+#if A2_COMPILED
+	double e1_best_e0 = 0.0, e1_best_e1 = 0.0;
+	double e1_sw = 0.0;
+	bool e1_cnt_ok = false;
+#endif
+	double dense_sw = 0.0;
+	cudaError_t ce = cudaSuccess;
+	{
+		AccPtrFactory pf(&alloc, stream);
+
+		AccPtr<unsigned long> d_ioc = pf.make<unsigned long>(n_ori);
+		AccPtr<float> d_d2 = pf.make<float>(total_n);
+		AccPtr<float> d_po = pf.make<float>(n_ori);
+		AccPtr<bool>  d_poz = pf.make<bool>(n_ori);
+		AccPtr<float> d_pf = pf.make<float>(n_trans);
+		AccPtr<bool>  d_pfz = pf.make<bool>(n_trans);
+		d_ioc.allAlloc(); d_d2.allAlloc(); d_po.allAlloc(); d_poz.allAlloc(); d_pf.allAlloc(); d_pfz.allAlloc();
+		for (size_t o = 0; o < n_ori; o++) { d_ioc[o] = h_ioc[o]; d_po[o] = h_po[o]; d_poz[o] = (h_poz[o] != 0); }
+		for (size_t t = 0; t < n_trans; t++) { d_pf[t] = h_pf[t]; d_pfz[t] = (h_pfz[t] != 0); }
+		std::memcpy(d_d2.getHostPtr(), h_d2.data(), total_n * sizeof(float));
+		d_ioc.cpToDevice(); d_d2.cpToDevice(); d_po.cpToDevice(); d_poz.cpToDevice(); d_pf.cpToDevice(); d_pfz.cpToDevice();
+		cudaStreamSynchronize(stream);
+
+		std::vector<d10cand::ClassSlice> slices(1);
+		slices[0].d_iorientclasses = ~d_ioc;
+		slices[0].d_allWeights = ~d_d2;
+		slices[0].ori_num = n_ori;
+		slices[0].iclass = 0;
+
+		// 2a. Legacy D10
+		res_leg = d10cand::runCoarseSparseLegacy(
+			slices, n_ori, 1, n_trans, 0, d_po, d_poz, d_pf, d_pfz, adaptive_fraction, -1, pf);
+		// 2b. Chained D10
+		res_chn = d10cand::runCoarseSparseChained(
+			slices, n_ori, 1, n_trans, 0, d_po, d_poz, d_pf, d_pfz, adaptive_fraction, -1, pf);
+
+#if A2_COMPILED
+		// 2c. Batched E1 D10 kernels (B=2 identical members)
+		const int B = 2;
+		std::vector<d10cand::ClassSlice> b_slices(B, slices[0]);
+		std::vector<size_t> b_offs(B, 0);
+		const uint32_t cap = (uint32_t)total_n;
+		std::vector<e1::BatchedD10Desc> b_descs(B);
+		for (int b = 0; b < B; b++)
+		{
+			b_descs[b].slice_off = (uint32_t)b;
+			b_descs[b].n_slices = 1u;
+			b_descs[b].total_n = total_n;
+			b_descs[b].nr_trans = n_trans;
+			b_descs[b].ori_base = 0;
+			b_descs[b].iclass_min = 0;
+			b_descs[b].pdf_ori = ~d_po;
+			b_descs[b].pdf_ori_zero = ~d_poz;
+			b_descs[b].pdf_off = ~d_pf;
+			b_descs[b].pdf_off_zero = ~d_pfz;
+			b_descs[b].cand_off = (uint32_t)b * cap;
+			b_descs[b].cand_cap = cap;
+		}
+		AccPtr<d10cand::ClassSlice> d_bsl = pf.make<d10cand::ClassSlice>(B);
+		AccPtr<size_t> d_boff = pf.make<size_t>(B);
+		AccPtr<e1::BatchedD10Desc> d_bdesc = pf.make<e1::BatchedD10Desc>(B);
+		AccPtr<d10cand::D10MinState> d_bmin = pf.make<d10cand::D10MinState>(B);
+		AccPtr<uint32_t> d_bcnt = pf.make<uint32_t>(B);
+		AccPtr<d8hist::D8Pass1Global> d_bp1 = pf.make<d8hist::D8Pass1Global>(B);
+		AccPtr<d10cand::CandPair> d_bcands = pf.make<d10cand::CandPair>((size_t)B * cap);
+		AccPtr<float> d_bcw = pf.make<float>((size_t)B * cap);
+		d_bsl.allAlloc(); d_boff.allAlloc(); d_bdesc.allAlloc(); d_bmin.allAlloc(); d_bcnt.allAlloc();
+		d_bp1.deviceAlloc(); d_bcands.deviceAlloc(); d_bcw.allAlloc();
+		std::memcpy(d_bsl.getHostPtr(), b_slices.data(), sizeof(d10cand::ClassSlice) * B);
+		std::memcpy(d_boff.getHostPtr(), b_offs.data(), sizeof(size_t) * B);
+		std::memcpy(d_bdesc.getHostPtr(), b_descs.data(), sizeof(e1::BatchedD10Desc) * B);
+		d_bsl.cpToDevice(); d_boff.cpToDevice(); d_bdesc.cpToDevice();
+		const int grid = (int)std::min<size_t>(64, (total_n + e1::kE1Threads - 1) / e1::kE1Threads);
+		e1::e1_init_coarse_batched_kernel<<<B, e1::kE1Threads, 0, stream>>>(~d_bmin, ~d_bcnt, ~d_bp1, 1);
+		e1::d10_find_min_e_batched_kernel<<<dim3(grid, B), e1::kE1Threads, 0, stream>>>(~d_bsl, ~d_boff, ~d_bdesc, ~d_bmin);
+		e1::d10_extract_cands_batched_kernel<<<dim3(grid, B), e1::kE1Threads, 0, stream>>>(~d_bsl, ~d_boff, ~d_bdesc, ~d_bmin, 40.0f, ~d_bcnt, ~d_bcands, ~d_bcw);
+		d_bmin.cpToHost(); d_bcnt.cpToHost(); d_bcw.cpToHost();
+		cudaStreamSynchronize(stream);
+		e1_best_e0 = d_bmin[0].best_e;
+		e1_best_e1 = d_bmin[1].best_e;
+		e1_cnt_ok = (d_bcnt[0] > 0u && d_bcnt[0] <= cap && d_bcnt[1] == d_bcnt[0]);
+		if (e1_cnt_ok)
+		{
+			for (uint32_t i = 0; i < d_bcnt[0]; i++)
+				e1_sw += (double)d_bcw[i];
+		}
+#endif
+
+		// 2d. Dense cuda_kernel_weights_exponent_coarse + cuda_kernel_exponentiate_from_dmax
+		AccPtr<float> d_dense = pf.make<float>(total_n);
+		AccPtr<float> d_wmax = pf.make<float>(1);
+		d_dense.allAlloc(); d_wmax.deviceAlloc();
+		std::memcpy(d_dense.getHostPtr(), h_d2.data(), total_n * sizeof(float));
+		d_dense.cpToDevice();
+		const unsigned dense_blocks = (unsigned)((total_n + BLOCK_SIZE - 1) / BLOCK_SIZE);
+		cuda_kernel_weights_exponent_coarse<float><<<dense_blocks, BLOCK_SIZE, 0, stream>>>(
+			~d_po, ~d_poz, ~d_pf, ~d_pfz, ~d_dense, (float)ref_min_d2, (int)n_ori, (int)n_trans, total_n);
+		cudaLaunchReduceMaxOnDevice<float>(~d_dense, total_n, ~d_wmax, pf, stream);
+		cuda_kernel_exponentiate_from_dmax<float><<<dense_blocks, BLOCK_SIZE, 0, stream>>>(
+			~d_dense, ~d_wmax, 50.0f, total_n);
+		d_dense.cpToHost();
+		cudaStreamSynchronize(stream);
+
+		for (size_t i = 0; i < total_n; i++)
+			if (d_dense[i] > 0.0f) dense_sw += (double)d_dense[i];
+
+		ce = cudaGetLastError();
+	}
+	cudaStreamSynchronize(stream);
+	alloc.syncReadyEvents();
+	alloc.freeReadyAllocs();
+	cudaStreamDestroy(stream);
+	if (ce != cudaSuccess)
+	{
+		out_err = std::string("CUDA error: ") + cudaGetErrorString(ce);
+		return false;
+	}
+
+	auto relErr = [](double a, double b) { return std::fabs(a - b) / std::max(1.0, std::fabs(b)); };
+
+	if (!res_leg.ok || !res_chn.ok)
+	{
+		out_err = "D10 legacy or chained returned ok=false";
+		return false;
+	}
+	if (res_leg.sig_pairs != res_chn.sig_pairs)
+	{
+		out_err = "D10 legacy vs chained sig_pairs mismatch";
+		return false;
+	}
+#if A2_COMPILED
+	if (!e1_cnt_ok)
+	{
+		out_err = "E1 batched candidate count invalid or member mismatch";
+		return false;
+	}
+	if (std::fabs(e1_best_e0 - ref_best_e) > 1e-9 || std::fabs(e1_best_e1 - ref_best_e) > 1e-9)
+	{
+		out_err = "E1 batched best_e differs from FP64 reference";
+		return false;
+	}
+	const double e1_rel    = relErr(e1_sw, ref_sw);
+#else
+	const double e1_rel    = 0.0;
+#endif
+	const double leg_rel   = relErr(res_leg.sum_weight, ref_sw);
+	const double chn_rel   = relErr(res_chn.sum_weight, ref_sw);
+	const double dense_rel = relErr(dense_sw, ref_sw);
+	if (leg_rel > 1e-5 || chn_rel > 1e-5 || e1_rel > 1e-5 || dense_rel > 1e-5)
+	{
+		out_err = "sum_weight rel_err exceeded 1e-5 (leg=" + std::to_string(leg_rel) +
+		          ", chn=" + std::to_string(chn_rel) + ", e1=" + std::to_string(e1_rel) +
+		          ", dense=" + std::to_string(dense_rel) + ")";
+		return false;
+	}
+	if (res_leg.sig_pairs != ref_sig)
+	{
+		out_err = "D10 sig_pairs (" + std::to_string(res_leg.sig_pairs.size()) +
+		          ") != FP64 reference (" + std::to_string(ref_sig.size()) + ")";
+		return false;
+	}
+	return true;
+#endif
+}
+
+

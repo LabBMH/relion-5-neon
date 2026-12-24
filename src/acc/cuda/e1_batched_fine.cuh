@@ -154,10 +154,11 @@ e1_init_coarse_batched_kernel(
 	}
 	if (tid == 0)
 	{
+		d_min[b].best_e    = (double)INFINITY;
 		d_min[b].min_diff2 = INFINITY;
-		d_min[b].best_e    = INFINITY;
 		d_min[b].valid_any = 0u;
 		d_min[b].nonfinite = 0u;
+		d_min[b].pad       = 0u;
 		d_cand_cnt[b]      = 0u;
 		g->zcnt            = 0u;
 		g->nonfinite       = 0u;
@@ -227,8 +228,8 @@ d10_find_min_e_batched_kernel(
 	    (size_t)blockIdx.x * (size_t)kE1Threads >= desc.total_n)
 		return;
 
-	__shared__ float s_min_d2[kE1Threads / 32];
-	__shared__ float s_min_e[kE1Threads / 32];
+	__shared__ float  s_min_d2[kE1Threads / 32];
+	__shared__ double s_min_e[kE1Threads / 32];
 	__shared__ uint32_t s_valid;
 	__shared__ uint32_t s_nf;
 
@@ -236,8 +237,8 @@ d10_find_min_e_batched_kernel(
 	if (tid == 0) { s_valid = 0u; s_nf = 0u; }
 	__syncthreads();
 
-	float my_d2 = INFINITY;
-	float my_e  = INFINITY;
+	float  my_d2 = INFINITY;
+	double my_e  = (double)INFINITY;
 	uint32_t my_valid = 0u;
 	uint32_t my_nf    = 0u;
 
@@ -275,7 +276,7 @@ d10_find_min_e_batched_kernel(
 		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
 		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
 		{
-			const float e = d2 - pdf_ori[ori_idx] - pdf_off[off_idx];
+			const double e = (double)d2 - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
 			if (isfinite(e))
 			{
 				if (e < my_e) my_e = e;
@@ -289,8 +290,8 @@ d10_find_min_e_batched_kernel(
 	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
-		const float od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
-		const float oe  = __shfl_down_sync(0xffffffffu, my_e, off);
+		const float  od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
+		const double oe  = __shfl_down_sync(0xffffffffu, my_e, off);
 		if (od2 < my_d2) my_d2 = od2;
 		if (oe  < my_e)  my_e  = oe;
 	}
@@ -305,14 +306,15 @@ d10_find_min_e_batched_kernel(
 
 	if (tid == 0)
 	{
-		float bd2 = s_min_d2[0], be = s_min_e[0];
+		float  bd2 = s_min_d2[0];
+		double be  = s_min_e[0];
 		for (int w = 1; w < kE1Threads / 32; w++)
 		{
 			if (s_min_d2[w] < bd2) bd2 = s_min_d2[w];
 			if (s_min_e[w]  < be)  be  = s_min_e[w];
 		}
 		if (isfinite(bd2)) d10cand::atomicMinFloat(&d_min[b].min_diff2, bd2);
-		if (isfinite(be))  d10cand::atomicMinFloat(&d_min[b].best_e, be);
+		if (isfinite(be))  d10cand::atomicMinDouble(&d_min[b].best_e, be);
 		if (s_valid) atomicOr(&d_min[b].valid_any, 1u);
 		if (s_nf)    atomicOr(&d_min[b].nonfinite, 1u);
 	}
@@ -342,7 +344,7 @@ d10_extract_cands_batched_kernel(
 	    (size_t)blockIdx.x * (size_t)kE1Threads >= desc.total_n)
 		return;
 
-	const float best_e = ms.best_e;
+	const double best_e = ms.best_e;
 	const int n_slices = (int)desc.n_slices;
 	const uint32_t soff = desc.slice_off;
 	const size_t total_n = desc.total_n;
@@ -375,11 +377,11 @@ d10_extract_cands_batched_kernel(
 		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
 		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
 		{
-			const float e = sl.d_allWeights[loc] - pdf_ori[ori_idx] - pdf_off[off_idx];
-			const float de = e - best_e;
-			if (de <= win_W)
+			const double e = (double)sl.d_allWeights[loc] - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
+			const double de = e - best_e;
+			if (de <= (double)win_W)
 			{
-				const float a = 50.0f - de;
+				const float a = (float)(50.0 - de);
 				const float w = (a < -88.0f) ? 0.0f : expf(a);
 				if (w > 0.0f)
 				{

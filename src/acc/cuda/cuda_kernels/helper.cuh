@@ -40,7 +40,9 @@ __global__ void cuda_kernel_weights_exponent_coarse(
 		if (diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
 			g_weights[idx] = -99e99; // large negative number
 		else
-			g_weights[idx] = g_pdf_orientation[iorient] + g_pdf_offset[itrans] + g_min_diff2 - diff2;
+			// Subtract diff2 from g_min_diff2 first (exact by Sterbenz's lemma near min_diff2) so
+			// O(10) log-priors are not truncated against O(1e5) multi-tilt cryo-ET diff2 values in FP32.
+			g_weights[idx] = (g_min_diff2 - diff2) + (g_pdf_orientation[iorient] + g_pdf_offset[itrans]);
 	}
 }
 

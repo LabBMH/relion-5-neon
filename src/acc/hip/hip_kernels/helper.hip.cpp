@@ -75,7 +75,7 @@ __global__ void hip_kernel_exponentiate_weights_fine(
 			if( g_weights[pos+itrans] < min_diff2 || g_pdf_orientation_zeros[ix] || g_pdf_offset_zeros[c_itrans])
 				g_weights[pos+itrans] = -99e99; //large negative number
 			else
-				g_weights[pos+itrans] = g_pdf_orientation[ix] + g_pdf_offset[c_itrans] + min_diff2 - g_weights[pos+itrans];
+				g_weights[pos+itrans] = (min_diff2 - g_weights[pos+itrans]) + (g_pdf_orientation[ix] + g_pdf_offset[c_itrans]);
 		}
 	}
 }

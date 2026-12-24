@@ -72,10 +72,11 @@ struct CandPair
 
 struct D10MinState
 {
+	double   best_e;     // FP64 avoids catastrophic cancellation when d2 ~ 1e5 (multi-tilt cryo-ET)
 	float    min_diff2;
-	float    best_e;
 	uint32_t valid_any;
 	uint32_t nonfinite;
+	uint32_t pad;
 };
 
 struct D10ChainHeader
@@ -170,6 +171,18 @@ __device__ __forceinline__ void atomicMinFloat(float *addr, float val)
 	} while (assumed != old);
 }
 
+__device__ __forceinline__ void atomicMinDouble(double *addr, double val)
+{
+	unsigned long long *addr_as_ull = reinterpret_cast<unsigned long long *>(addr);
+	unsigned long long old = *addr_as_ull, assumed;
+	do {
+		assumed = old;
+		if (!(__longlong_as_double((long long)assumed) > val))
+			break;
+		old = atomicCAS(addr_as_ull, assumed, (unsigned long long)__double_as_longlong(val));
+	} while (assumed != old);
+}
+
 static __global__ void __launch_bounds__(kD10Threads)
 d10_find_min_e_kernel(
 	const ClassSlice * __restrict__ slices,
@@ -185,8 +198,8 @@ d10_find_min_e_kernel(
 	const bool  * __restrict__ pdf_off_zero,
 	D10MinState *out)
 {
-	__shared__ float s_min_d2[kD10Threads / 32];
-	__shared__ float s_min_e[kD10Threads / 32];
+	__shared__ float  s_min_d2[kD10Threads / 32];
+	__shared__ double s_min_e[kD10Threads / 32];
 	__shared__ uint32_t s_valid;
 	__shared__ uint32_t s_nf;
 
@@ -194,8 +207,8 @@ d10_find_min_e_kernel(
 	if (tid == 0) { s_valid = 0u; s_nf = 0u; }
 	__syncthreads();
 
-	float my_d2 = INFINITY;
-	float my_e  = INFINITY;
+	float  my_d2 = INFINITY;
+	double my_e  = (double)INFINITY;
 	uint32_t my_valid = 0u;
 	uint32_t my_nf = 0u;
 
@@ -224,8 +237,9 @@ d10_find_min_e_kernel(
 		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
 		{
 			// pdf_ori / pdf_off store log(prior) (non-positive), matching weights_exponent_coarse:
-			// diff2 - min_diff2 - log(pdf_ori) - log(pdf_off) = e - min_diff2
-			const float e = d2 - pdf_ori[ori_idx] - pdf_off[off_idx];
+			// diff2 - min_diff2 - log(pdf_ori) - log(pdf_off) = e - min_diff2.
+			// Evaluate in FP64 so O(10) log-priors are not truncated against O(1e5) multi-tilt d2.
+			const double e = (double)d2 - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
 			if (isfinite(e))
 			{
 				if (e < my_e) my_e = e;
@@ -239,8 +253,8 @@ d10_find_min_e_kernel(
 	__syncwarp(0xffffffffu);
 	for (int off = 16; off > 0; off >>= 1)
 	{
-		const float od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
-		const float oe  = __shfl_down_sync(0xffffffffu, my_e, off);
+		const float  od2 = __shfl_down_sync(0xffffffffu, my_d2, off);
+		const double oe  = __shfl_down_sync(0xffffffffu, my_e, off);
 		if (od2 < my_d2) my_d2 = od2;
 		if (oe  < my_e)  my_e  = oe;
 	}
@@ -255,14 +269,15 @@ d10_find_min_e_kernel(
 
 	if (tid == 0)
 	{
-		float bd2 = s_min_d2[0], be = s_min_e[0];
+		float  bd2 = s_min_d2[0];
+		double be  = s_min_e[0];
 		for (int w = 1; w < kD10Threads / 32; w++)
 		{
 			if (s_min_d2[w] < bd2) bd2 = s_min_d2[w];
 			if (s_min_e[w]  < be)  be  = s_min_e[w];
 		}
 		if (isfinite(bd2)) atomicMinFloat(&out->min_diff2, bd2);
-		if (isfinite(be))  atomicMinFloat(&out->best_e, be);
+		if (isfinite(be))  atomicMinDouble(&out->best_e, be);
 		if (s_valid) atomicOr(&out->valid_any, 1u);
 		if (s_nf)    atomicOr(&out->nonfinite, 1u);
 	}
@@ -281,7 +296,7 @@ d10_extract_cands_kernel(
 	const bool  * __restrict__ pdf_ori_zero,
 	const float * __restrict__ pdf_off,
 	const bool  * __restrict__ pdf_off_zero,
-	float best_e,
+	double best_e,
 	float win_W,
 	uint32_t cap,
 	uint32_t *d_cand_cnt,
@@ -307,11 +322,11 @@ d10_extract_cands_kernel(
 		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
 		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
 		{
-			const float e = sl.d_allWeights[loc] - pdf_ori[ori_idx] - pdf_off[off_idx];
-			const float de = e - best_e;
-			if (de <= win_W)
+			const double e = (double)sl.d_allWeights[loc] - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
+			const double de = e - best_e;
+			if (de <= (double)win_W)
 			{
-				const float a = 50.0f - de;
+				const float a = (float)(50.0 - de);
 				const float w = (a < -88.0f) ? 0.0f : expf(a);
 				if (w > 0.0f)
 				{
@@ -401,10 +416,11 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 	uint32_t *d_cnt = reinterpret_cast<uint32_t *>(p);
 
 	D10MinState init_min;
+	init_min.best_e = std::numeric_limits<double>::infinity();
 	init_min.min_diff2 = std::numeric_limits<float>::infinity();
-	init_min.best_e = std::numeric_limits<float>::infinity();
 	init_min.valid_any = 0u;
 	init_min.nonfinite = 0u;
+	init_min.pad = 0u;
 
 	cudaMemcpyAsync(d_slices, h_slices.data(), sizeof(ClassSlice) * (size_t)n_slices, cudaMemcpyHostToDevice, stream);
 	cudaMemcpyAsync(d_offs, h_offs.data(), sizeof(size_t) * ((size_t)n_slices + 1), cudaMemcpyHostToDevice, stream);
@@ -423,7 +439,7 @@ inline SparseCoarseResult runCoarseSparseLegacy(
 		return res;
 	}
 	res.min_diff2 = sc.h_min->min_diff2;
-	const float best_e = sc.h_min->best_e;
+	const double best_e = sc.h_min->best_e;
 
 	// Compact candidate buffer cap (auto-fallback to dense if a flat early iteration exceeds cap)
 	const uint32_t cap = (uint32_t)std::min<size_t>(total_n, std::max<size_t>(65536ul, total_n / 8ul));
@@ -525,10 +541,11 @@ static __global__ void d10_chain_init_kernel(
 		p1->nblocks   = p1_nblocks;
 		p1->pad       = 0u;
 
+		hdr->min_state.best_e    = (double)INFINITY;
 		hdr->min_state.min_diff2 = INFINITY;
-		hdr->min_state.best_e    = INFINITY;
 		hdr->min_state.valid_any = 0u;
 		hdr->min_state.nonfinite = 0u;
+		hdr->min_state.pad       = 0u;
 		hdr->cand_cnt            = 0u;
 		hdr->sig_cnt             = 0u;
 		hdr->best_pair.iorientclass = 0u;
@@ -591,7 +608,7 @@ d10_extract_cands_chained_kernel(
 	    !isfinite(ms.min_diff2) || !isfinite(ms.best_e))
 		return;
 
-	const float best_e = ms.best_e;
+	const double best_e = ms.best_e;
 	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
 	for (size_t g = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)threadIdx.x; g < total_n; g += stride)
 	{
@@ -611,11 +628,11 @@ d10_extract_cands_chained_kernel(
 		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
 		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
 		{
-			const float e = sl.d_allWeights[loc] - pdf_ori[ori_idx] - pdf_off[off_idx];
-			const float de = e - best_e;
-			if (de <= win_W)
+			const double e = (double)sl.d_allWeights[loc] - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
+			const double de = e - best_e;
+			if (de <= (double)win_W)
 			{
-				const float a = 50.0f - de;
+				const float a = (float)(50.0 - de);
 				const float w = (a < -88.0f) ? 0.0f : expf(a);
 				if (w > 0.0f)
 				{

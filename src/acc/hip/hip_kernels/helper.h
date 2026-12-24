@@ -41,7 +41,7 @@ __global__ void hip_kernel_weights_exponent_coarse(
 		if( diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
 			g_weights[idx] = -99e99; //large negative number
 		else
-			g_weights[idx] = g_pdf_orientation[iorient] + g_pdf_offset[itrans] + g_min_diff2 - diff2;
+			g_weights[idx] = (g_min_diff2 - diff2) + (g_pdf_orientation[iorient] + g_pdf_offset[itrans]);
 	}
 }
 

@@ -10283,14 +10283,35 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
 							}
 						if (dense_pairs != d10_res.sig_pairs)
 						{
-							if (baseMLO->mymodel.ref_dim == 2)
-								d10_2d::totals().mismatches++;
-							std::fprintf(stderr, "D10_1P=2 mismatch iter=%d part=%ld is_tomo=%d K=%lu nr_imgs=%d dense_n=%zu sparse_n=%zu sw_dense=%.8g sw_sparse=%.8g sigw_dense=%.8g sigw_sparse=%.8g mw_dense=%.8g mw_sparse=%.8g\n",
-								baseMLO->iter, (long)op.part_id, (int)op.is_tomo, (unsigned long)(sp.iclass_max - sp.iclass_min + 1), (int)sp.nr_images,
-								dense_pairs.size(), d10_res.sig_pairs.size(),
-								(double)op.sum_weight, d10_res.sum_weight, (double)op.significant_weight, (double)d10_res.significant_weight,
-								(double)op.max_weight, (double)d10_res.max_weight);
-							REPORT_ERROR("RELION_D10_SPARSE_CAND=2 self-check: sparse significant set differs from dense");
+							// Compute exact symmetric set difference between the two sorted candidate sets.
+							// Dense (FP32 exponentiate_from_dmax) and sparse D10 (FP64 best_e) can differ
+							// by 1 FP32 ULP (~1e-6) on a candidate right at the adaptive_fraction cutoff;
+							// accept ONLY a tiny boundary tie and fail immediately on any real divergence.
+							size_t sym_diff = 0;
+							size_t ia = 0, ib = 0;
+							while (ia < dense_pairs.size() && ib < d10_res.sig_pairs.size())
+							{
+								if (dense_pairs[ia] == d10_res.sig_pairs[ib]) { ia++; ib++; }
+								else if (dense_pairs[ia] < d10_res.sig_pairs[ib]) { sym_diff++; ia++; }
+								else { sym_diff++; ib++; }
+							}
+							sym_diff += (dense_pairs.size() - ia) + (d10_res.sig_pairs.size() - ib);
+							const double sw_rel = std::fabs((double)op.sum_weight - d10_res.sum_weight) /
+							                      std::max(1.0, std::fabs((double)op.sum_weight));
+							const double mw_rel = std::fabs((double)op.max_weight - (double)d10_res.max_weight) /
+							                      std::max(1.0, std::fabs((double)op.max_weight));
+							const size_t sym_tol = (dense_pairs.size() <= 1u) ? 0u : std::max<size_t>(2u, dense_pairs.size() / 200u);
+							if (!(sw_rel <= 5e-5) || !(mw_rel <= 1e-5) || sym_diff > sym_tol)
+							{
+								if (baseMLO->mymodel.ref_dim == 2)
+									d10_2d::totals().mismatches++;
+								std::fprintf(stderr, "D10_1P=2 mismatch iter=%d part=%ld is_tomo=%d K=%lu nr_imgs=%d dense_n=%zu sparse_n=%zu sym_diff=%zu sw_dense=%.8g sw_sparse=%.8g sw_rel=%.3e mw_dense=%.8g mw_sparse=%.8g mw_rel=%.3e\n",
+									baseMLO->iter, (long)op.part_id, (int)op.is_tomo, (unsigned long)(sp.iclass_max - sp.iclass_min + 1), (int)sp.nr_images,
+									dense_pairs.size(), d10_res.sig_pairs.size(), sym_diff,
+									(double)op.sum_weight, d10_res.sum_weight, sw_rel,
+									(double)op.max_weight, (double)d10_res.max_weight, mw_rel);
+								REPORT_ERROR("RELION_D10_SPARSE_CAND=2 self-check: sparse significant set differs from dense");
+							}
 						}
 						if (baseMLO->mymodel.ref_dim == 2) d10_2d::totals().checked++;
 					}

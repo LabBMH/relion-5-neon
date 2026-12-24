@@ -340,4 +340,13 @@ bool cudaSkipAlignTestWavgBpReduction(
 	double &ref_xa,
 	double &ref_aa);
 
+// Unit-test entry point verifying D10 (legacy & chained), E1 batched D10, and dense
+// cuda_kernel_weights_exponent_coarse preserve FP64 precision without FP32 catastrophic
+// cancellation when d2 is large (e.g., 2.5e5..5e6 in multi-tilt cryo-ET).
+bool cudaD10TestMultiTiltFp64Precision(
+	size_t n_ori,
+	size_t n_trans,
+	float d2_base,
+	std::string &out_err);
+
 #endif

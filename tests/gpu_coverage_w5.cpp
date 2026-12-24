@@ -957,4 +957,31 @@ TEST_CASE("Wave4 CudaCustomAllocator 8-thread multi-stream stress & cross-stream
 		CHECK(alloc.getNumberOfAllocs() == 0);
 	}
 }
+
+TEST_CASE("D10/E1 multi-tilt cryo-ET FP64 best_e and dense weights_exponent_coarse avoid FP32 cancellation", "[gpu][d10][multitilt]")
+{
+	int devCount = 0;
+	if (cudaGetDeviceCount(&devCount) != cudaSuccess || devCount <= 0)
+	{
+		cudaGetLastError();
+		WARN("Skipping GPU D10 multi-tilt FP64 precision test (no CUDA device available)");
+		return;
+	}
+
+	std::string err;
+	// SPA scale (d2 ~ 100)
+	INFO("d2_base=100.0f");
+	REQUIRE(cudaD10TestMultiTiltFp64Precision(1024, 25, 100.0f, err));
+	CHECK(err.empty());
+
+	// 17-41 tilt cryo-ET scale (d2 ~ 2.5e5, where FP32 ULP is 0.015625)
+	INFO("d2_base=250000.0f");
+	REQUIRE(cudaD10TestMultiTiltFp64Precision(2048, 25, 250000.0f, err));
+	CHECK(err.empty());
+
+	// Extreme 61-tilt cryo-ET scale (d2 ~ 5.0e6, where FP32 ULP is 0.5)
+	INFO("d2_base=5000000.0f");
+	REQUIRE(cudaD10TestMultiTiltFp64Precision(2048, 25, 5000000.0f, err));
+	CHECK(err.empty());
+}
 #endif
