@@ -546,6 +546,11 @@ void MlOptimiserMpi::initialise()
 			{
 				node->relion_MPI_Recv(&deviceAffinity, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD, status);
 
+				if (deviceAffinity < 0 || deviceAffinity >= devCount)
+					REPORT_ERROR("ERROR: Invalid GPU device ID " + integerToString(deviceAffinity) +
+					             " on rank " + integerToString(node->rank) +
+					             " (found " + integerToString(devCount) + " devices).");
+
 				//Only make a new bundle of not existing on device
 				int bundleId(-1);
 
@@ -559,7 +564,8 @@ void MlOptimiserMpi::initialise()
 					gpuDevices.push_back(deviceAffinity);
 					gpuDeviceShares.push_back(1);
 				}
-				HANDLE_ERROR(accGPUSetDevice(deviceAffinity));
+				// Defer accGPUSetDevice() until after initialiseGeneral() confirms GPU eligibility
+				// so CPU fallbacks (e.g., --skip_align / --skip_rotate) never create an idle ~384 MiB CUDA context.
 				gpuOptimiserDeviceMap.push_back(bundleId);
 			}
 		}
@@ -664,69 +670,9 @@ void MlOptimiserMpi::initialise()
 		}
 		MPI_Barrier(MPI_COMM_WORLD);
 
-		if(do_auto_refine)
-		{
-			if (!node->isLeader())
-			{
-				unsigned long long boxLim (10000);
-				for (int i = 0; i < gpuDevices.size(); i ++)
-				{
-					MlDeviceBundle b(this);
-					b.setDevice(gpuDevices[i]);
-					unsigned long long t = b.checkFixedSizedObjects(gpuDeviceShares[i]);
-					boxLim = ((t < boxLim) ? t : boxLim );
-				}
-				node->relion_MPI_Send(&boxLim, 1, MPI_UNSIGNED_LONG_LONG, 0, MPITAG_INT, MPI_COMM_WORLD);
-			}
-			else
-			{
-				unsigned long long boxLim, LowBoxLim(10000);
-				for(int follower = 1; follower < node->size; follower++)
-				{
-					node->relion_MPI_Recv(&boxLim, 1, MPI_UNSIGNED_LONG_LONG, follower, MPITAG_INT, MPI_COMM_WORLD, status);
-					LowBoxLim = (boxLim < LowBoxLim ? boxLim : LowBoxLim );
-				}
-
-				int t_ori_size = 0;
-				if (fn_tomo == "" && fn_motion == "")
-				{
-					MetaDataTable MDopt;
-					MDopt.read(fn_data, "optics");
-					if (MDopt.numberOfObjects() > 0)
-						MDopt.getValue(EMDL_IMAGE_SIZE, t_ori_size, 0);
-				}
-				if (t_ori_size <= 0)
-				{
-					Experiment temp;
-					temp.read(fn_data, fn_tomo, fn_motion, true, true);
-					t_ori_size = temp.getOpticsImageSize(0);
-				}
-
-				if(LowBoxLim < t_ori_size)
-				{
-					anticipate_oom = true;
-					std::cerr << "\n\n                         ***WARNING***\n\nWith the current settings and hardware, you will be able to \n\
-use an estimated image-size of " << LowBoxLim << " pixels during the last iteration...\n\n\
-...but your input box-size (image_size) is however " << t_ori_size << ". This means that \n\
-you will likely run out of memory on the GPU(s), and will have to then re-start \n\
-from the last completed iteration (i.e. continue from it) *without* the use of GPUs.\n " << std::endl;
-
-					if(is_split)
-					{
-						std::cerr << "You are also splitting at least one GPU between two or more mpi-followers, which \n\
-might be the limiting factor, since each mpi-follower that shares a GPU increases the \n\
-use of memory. In this case we recommend running a single mpi-follower per GPU, which \n\
-will still yield good performance and possibly a more stable execution. \n" << std::endl;
-					}
-#ifdef ACC_DOUBLE_PRECISION
-					int sLowBoxLim = (int)((float)LowBoxLim*pow(2,1.0/3.0));
-					std::cerr << "You are also using double precison on the GPU. If you were using single precision\n\
-(which in all tested cases is perfectly fine), then you could use an box-size of ~"  << sLowBoxLim << "." << std::endl;
-#endif
-					std::cerr << std::endl << std::endl;
-				}
-			}
-		}
+		// Defer auto-refine checkFixedSizedObjects() + accGPUSetDevice() until after initialiseGeneral()
+		// confirms do_gpu so CPU fallbacks never initialize an idle CUDA primary context.
+		has_cuda_gpu_devices = !gpuDevices.empty();
 		mymodel.do_gpu = do_gpu;
 		mymodel.gpu_device_id = (!node->isLeader() && do_gpu && !gpuDevices.empty())
 				? gpuDevices[(size_t)(node->rank - 1) % gpuDevices.size()]
@@ -992,6 +938,83 @@ will still yield good performance and possibly a more stable execution. \n" << s
 	relionInitCpuThreading(nr_threads);
 
 	MlOptimiser::initialiseGeneral(node->rank);
+
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+	// Ensure rank-consistent do_gpu agreement (e.g. if per-node env vars differ), then bind CUDA
+	// devices and run the deferred auto-refine box-size check only when GPU execution is actually active.
+	{
+		int local_do_gpu = do_gpu ? 1 : 0;
+		int global_do_gpu = 0;
+		MPI_Allreduce(&local_do_gpu, &global_do_gpu, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+		if (!global_do_gpu && do_gpu)
+		{
+			if (node->isLeader())
+				std::cerr << "WARNING: At least one MPI rank disabled GPU acceleration (e.g. mismatched environment variables); continuing on CPU across all ranks." << std::endl;
+			do_gpu = false;
+			do_gpu_skip_align = false;
+			mymodel.do_gpu = false;
+			mymodel.gpu_device_id = -1;
+		}
+		if (do_gpu)
+		{
+			if (!node->isLeader())
+			{
+				for (size_t gi = 0; gi < gpuDevices.size(); gi++)
+					HANDLE_ERROR(accGPUSetDevice(gpuDevices[gi]));
+			}
+			if (do_auto_refine)
+			{
+				MPI_Status status;
+				if (!node->isLeader())
+				{
+					unsigned long long boxLim (10000);
+					for (int i = 0; i < gpuDevices.size(); i ++)
+					{
+						MlDeviceBundle b(this);
+						b.setDevice(gpuDevices[i]);
+						unsigned long long t = b.checkFixedSizedObjects(gpuDeviceShares[i]);
+						boxLim = ((t < boxLim) ? t : boxLim );
+					}
+					node->relion_MPI_Send(&boxLim, 1, MPI_UNSIGNED_LONG_LONG, 0, MPITAG_INT, MPI_COMM_WORLD);
+				}
+				else
+				{
+					unsigned long long boxLim, LowBoxLim(10000);
+					for(int follower = 1; follower < node->size; follower++)
+					{
+						node->relion_MPI_Recv(&boxLim, 1, MPI_UNSIGNED_LONG_LONG, follower, MPITAG_INT, MPI_COMM_WORLD, status);
+						LowBoxLim = (boxLim < LowBoxLim ? boxLim : LowBoxLim );
+					}
+
+					const int t_ori_size = mymodel.ori_size;
+					if (t_ori_size > 0 && LowBoxLim < (unsigned long long)t_ori_size)
+					{
+						anticipate_oom = true;
+						std::cerr << "\n\n                         ***WARNING***\n\nWith the current settings and hardware, you will be able to \n\
+use an estimated image-size of " << LowBoxLim << " pixels during the last iteration...\n\n\
+...but your input box-size (image_size) is however " << t_ori_size << ". This means that \n\
+you will likely run out of memory on the GPU(s), and will have to then re-start \n\
+from the last completed iteration (i.e. continue from it) *without* the use of GPUs.\n " << std::endl;
+
+						if(is_split)
+						{
+							std::cerr << "You are also splitting at least one GPU between two or more mpi-followers, which \n\
+might be the limiting factor, since each mpi-follower that shares a GPU increases the \n\
+use of memory. In this case we recommend running a single mpi-follower per GPU, which \n\
+will still yield good performance and possibly a more stable execution. \n" << std::endl;
+						}
+#ifdef ACC_DOUBLE_PRECISION
+						int sLowBoxLim = (int)((float)LowBoxLim*pow(2,1.0/3.0));
+						std::cerr << "You are also using double precison on the GPU. If you were using single precision\n\
+(which in all tested cases is perfectly fine), then you could use an box-size of ~"  << sLowBoxLim << "." << std::endl;
+#endif
+						std::cerr << std::endl << std::endl;
+					}
+				}
+			}
+		}
+	}
+#endif
 
 	// Gold-Standard-pure --continue --scale absorption into per-particle _rlnCtfScalefactor
 	if (do_per_particle_scale && iter > 0 && do_scale_correction && !do_reset_per_particle_scale)

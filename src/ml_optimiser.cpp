@@ -2812,6 +2812,9 @@ void MlOptimiser::initialise()
             }
 
 
+            if (dev_id < 0 || dev_id >= devCount)
+                REPORT_ERROR("ERROR: Invalid GPU device ID " + integerToString(dev_id) + " (found " + integerToString(devCount) + " devices).");
+
             std::cout << " Thread " << i << " mapped to device " << dev_id << std::endl;
 
             //Only make a new bundle of not existing on device
@@ -2829,8 +2832,9 @@ void MlOptimiser::initialise()
 
             gpuOptimiserDeviceMap.push_back(bundleId);
         }
-        if (!gpuDevices.empty())
-            HANDLE_ERROR(accGPUSetDevice(gpuDevices[0]));
+        has_cuda_gpu_devices = !gpuDevices.empty();
+        // Defer accGPUSetDevice() until after initialiseGeneral() confirms GPU eligibility,
+        // avoiding an idle ~384 MiB CUDA primary context when --skip_align/--skip_rotate falls back to CPU.
         mymodel.do_gpu = do_gpu;
         mymodel.gpu_device_id = !gpuDevices.empty() ? gpuDevices[0] : -1;
         mymodel.free_gpu_memory_bytes = requested_free_gpu_memory;
@@ -2956,6 +2960,11 @@ void MlOptimiser::initialise()
     relionInitCpuThreading(nr_threads);
 
     initialiseGeneral();
+
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+    if (do_gpu && !gpuDevices.empty())
+        HANDLE_ERROR(accGPUSetDevice(gpuDevices[0]));
+#endif
 
     // Serial --continue --scale absorption into per-particle _rlnCtfScalefactor
     if (do_per_particle_scale && iter > 0 && do_scale_correction && !do_reset_per_particle_scale)
@@ -3266,13 +3275,21 @@ void MlOptimiser::initialiseGeneral(int rank)
         else
 #endif
         {
+            const bool had_accel = (do_gpu || do_sycl || do_cpu);
+            const bool was_skip_rotate = do_skip_rotate;
             do_gpu = false;
             do_sycl = false;
             do_cpu = false;
             mymodel.do_gpu = false;
+            mymodel.gpu_device_id = -1;
 
-            std::cerr << "WARNING: you cannot use accelerators (like the GPU) when skipping alignments." << std::endl
-                      << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
+            if (had_accel && rank == 0)
+            {
+                std::cerr << "WARNING: GPU/accelerator execution is not applicable when "
+                          << (was_skip_rotate ? "using --skip_rotate" : "skipping alignments with this accelerator backend")
+                          << "." << std::endl
+                          << "Will continue on CPU (no GPU context allocated) and maintain GPU settings for external tasks (like Blush or external reconstruction)." << std::endl;
+            }
         }
     }
 
@@ -3812,7 +3829,9 @@ void MlOptimiser::initialiseGeneral(int rank)
         const bool helical_skip_ok = (!is_helical_seg || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat()));
         const int skip_align_ext_mode = neon_env::mode("RELION_SKIP_ALIGN_EXT", 1, 2);
         const bool strict_highres_ok = (strict_highres_exp <= 0. || skip_align_ext_mode > 0);
+        const bool stock_parity_off = !neon_env::stockParity();
         const bool gpu_skip_align_eligible =
+            stock_parity_off &&
             do_skip_align && !do_skip_rotate &&
             (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
             !mydata.is_tomo && mymodel.nr_bodies == 1 &&
@@ -3822,12 +3841,35 @@ void MlOptimiser::initialiseGeneral(int rank)
             !do_always_cc && strict_highres_ok;
         if (!gpu_skip_align_eligible)
         {
+            std::vector<std::string> reasons;
+            if (!stock_parity_off) reasons.push_back("RELION_STOCK_PARITY=1");
+            if (mydata.is_tomo) reasons.push_back("Cryo-ET / tomography (--ios / --tomograms)");
+            if (mymodel.data_dim != 2) reasons.push_back("3D subtomogram volumes (data_dim=" + integerToString(mymodel.data_dim) + ")");
+            if (mymodel.ref_dim != 2 && mymodel.ref_dim != 3) reasons.push_back("unsupported ref_dim=" + integerToString(mymodel.ref_dim));
+            if (mymodel.nr_bodies != 1) reasons.push_back("multi-body refinement (nr_bodies=" + integerToString(mymodel.nr_bodies) + ")");
+            if (!helical_skip_ok) reasons.push_back("helical GPU --skip_align disabled by env");
+            if (gradient_refine) reasons.push_back("--grad (VDAM)");
+            if (do_som) reasons.push_back("--som");
+            if (!do_map) reasons.push_back("--no_map");
+            if (do_skip_maximization) reasons.push_back("--skip_maximize");
+            if (mymodel.interpolator != TRILINEAR) reasons.push_back("non-trilinear interpolation (--NN)");
+            if (do_always_cc) reasons.push_back("--always_cc");
+            if (!strict_highres_ok) reasons.push_back("--strict_highres_exp with RELION_SKIP_ALIGN_EXT=0");
+            std::string reason_str;
+            for (size_t ri = 0; ri < reasons.size(); ri++)
+            {
+                if (ri > 0) reason_str += "; ";
+                reason_str += reasons[ri];
+            }
+
             do_gpu_skip_align = false;
             do_gpu = false;
             mymodel.do_gpu = false;
+            mymodel.gpu_device_id = -1;
             if (rank == 0)
-                std::cerr << "WARNING: GPU acceleration for --skip_align is not applicable to this configuration." << std::endl
-                          << "Will continue without accelerators and maintain setting for external tasks (like Blush regularization)." << std::endl;
+                std::cerr << "WARNING: GPU acceleration for --skip_align is not applicable to this configuration"
+                          << (reason_str.empty() ? "." : (" (" + reason_str + ").")) << std::endl
+                          << "Will continue on CPU (no GPU context allocated) and maintain GPU settings for external tasks (like Blush or external reconstruction)." << std::endl;
         }
         else if (rank == 0 && verb > 0)
         {
@@ -4117,7 +4159,7 @@ void MlOptimiser::initialiseWorkLoad()
 
 std::string MlOptimiser::formatExternalGpuSpec() const
 {
-    if (!do_gpu || gpuDevices.empty())
+    if (!has_cuda_gpu_devices || gpuDevices.empty())
         return "";
     std::string spec;
     for (size_t i = 0; i < gpuDevices.size(); i++)

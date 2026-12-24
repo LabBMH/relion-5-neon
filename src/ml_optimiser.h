@@ -491,6 +491,7 @@ public:
 	// Use gpu resources?
 	bool do_gpu;
 	bool do_gpu_skip_align = false;
+	bool has_cuda_gpu_devices = false;
 	bool bpref_needs_overwrite = false;
 	bool anticipate_oom;
 
