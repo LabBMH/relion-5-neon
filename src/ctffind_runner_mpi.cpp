@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ctffind_runner_mpi.h"
+#include "src/mpi_shm_util.h"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -253,30 +254,46 @@ void CtffindRunnerMpi::run()
 		MPI_Comm_rank(shm_comm, &local_rank);
 		MPI_Comm_size(shm_comm, &local_size);
 
-		const bool single_node_dynamic = (local_size == node->size);
+		const bool shm_ready           = relion_mpi::canAllocateSharedWindow(shm_comm, sizeof(CtffindShmSharedState));
+		const bool single_node_dynamic = (local_size == node->size) && shm_ready;
 		const int  io_slots            = getCtffindIoThreads();
 
 		MPI_Win shm_win = MPI_WIN_NULL;
 		void   *shm_ptr = NULL;
-		MPI_Aint alloc_bytes = (local_rank == 0) ? (MPI_Aint)sizeof(CtffindShmSharedState) : (MPI_Aint)0;
-		MPI_Win_allocate_shared(alloc_bytes, (int)sizeof(long int), MPI_INFO_NULL, shm_comm, &shm_ptr, &shm_win);
-
+		CtffindShmSharedState local_shm_state;
 		CtffindShmSharedState *shm = NULL;
-		if (local_rank == 0)
+
+		if (shm_ready)
 		{
-			shm = new (shm_ptr) CtffindShmSharedState();
-			shm->next_mic.store(0, std::memory_order_relaxed);
-			shm->completed_mics.store(0, std::memory_order_relaxed);
-			shm->abort_flag.store(0, std::memory_order_relaxed);
-			sem_init(&shm->io_sem, 1 /* pshared */, (unsigned int)io_slots);
+			MPI_Aint alloc_bytes = (local_rank == 0) ? (MPI_Aint)sizeof(CtffindShmSharedState) : (MPI_Aint)0;
+			if (MPI_Win_allocate_shared(alloc_bytes, (int)sizeof(long int), MPI_INFO_NULL, shm_comm, &shm_ptr, &shm_win) != MPI_SUCCESS
+				|| shm_win == MPI_WIN_NULL)
+				REPORT_ERROR("CtffindRunnerMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
+
+			if (local_rank == 0)
+			{
+				shm = new (shm_ptr) CtffindShmSharedState();
+				shm->next_mic.store(0, std::memory_order_relaxed);
+				shm->completed_mics.store(0, std::memory_order_relaxed);
+				shm->abort_flag.store(0, std::memory_order_relaxed);
+				sem_init(&shm->io_sem, 1 /* pshared */, (unsigned int)io_slots);
+			}
+			else
+			{
+				MPI_Aint qsize = 0;
+				int qdisp = 0;
+				void *baseptr = NULL;
+				MPI_Win_shared_query(shm_win, 0, &qsize, &qdisp, &baseptr);
+				shm = reinterpret_cast<CtffindShmSharedState*>(baseptr);
+			}
 		}
 		else
 		{
-			MPI_Aint qsize = 0;
-			int qdisp = 0;
-			void *baseptr = NULL;
-			MPI_Win_shared_query(shm_win, 0, &qsize, &qdisp, &baseptr);
-			shm = reinterpret_cast<CtffindShmSharedState*>(baseptr);
+			shm = &local_shm_state;
+			shm->next_mic.store(0, std::memory_order_relaxed);
+			shm->completed_mics.store(0, std::memory_order_relaxed);
+			shm->abort_flag.store(0, std::memory_order_relaxed);
+			sem_init(&shm->io_sem, 0 /* process-local */, (unsigned int)io_slots);
 		}
 		MPI_Barrier(shm_comm);
 
@@ -455,12 +472,18 @@ void CtffindRunnerMpi::run()
 		}
 
 		MPI_Barrier(shm_comm);
-		const int abort_val = shm->abort_flag.load(std::memory_order_acquire);
-		if (local_rank == 0)
+		int abort_val = shm->abort_flag.load(std::memory_order_acquire);
+		if (shm_win != MPI_WIN_NULL)
 		{
+			if (local_rank == 0)
+				sem_destroy(&shm->io_sem);
+			MPI_Win_free(&shm_win);
+		}
+		else
+		{
+			MPI_Allreduce(MPI_IN_PLACE, &abort_val, 1, MPI_INT, MPI_MAX, shm_comm);
 			sem_destroy(&shm->io_sem);
 		}
-		MPI_Win_free(&shm_win);
 		MPI_Comm_free(&shm_comm);
 
 		if (rank_ex)

@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/preprocessing_mpi.h"
+#include "src/mpi_shm_util.h"
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -180,16 +181,17 @@ void PreprocessingMpi::runExtractParticles()
 			int all_intra_ok = 0;
 			MPI_Allreduce(&local_intra_ok, &all_intra_ok, 1, MPI_INT, MPI_MIN, comm_guard.comm);
 
-			if (all_intra_ok == 1)
+			if (all_intra_ok == 1 && relion_mpi::canAllocateSharedWindow(shm_guard.shm_comm, sizeof(uint64_t)))
 			{
 				const MPI_Aint win_sz = (shm_rank == 0) ? static_cast<MPI_Aint>(sizeof(uint64_t)) : 0;
 				void *baseptr = NULL;
 				int win_rc = MPI_Win_allocate_shared(
 					win_sz, static_cast<int>(sizeof(uint64_t)), MPI_INFO_NULL,
 					shm_guard.shm_comm, &baseptr, &shm_guard.shm_win);
+				if (win_rc != MPI_SUCCESS || shm_guard.shm_win == MPI_WIN_NULL)
+					REPORT_ERROR("PreprocessingMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
 				uint64_t *counter_ptr = NULL;
 				int local_win_ok = 0;
-				if (win_rc == MPI_SUCCESS && shm_guard.shm_win != MPI_WIN_NULL)
 				{
 					MPI_Aint q_sz = 0;
 					int q_disp = 0;

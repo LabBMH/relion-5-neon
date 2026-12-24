@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/align_tiltseries_runner_mpi.h"
+#include "src/mpi_shm_util.h"
 #include "src/jaz/tomography/tomo_neon_opt.h"
 #include <atomic>
 #include <exception>
@@ -95,17 +96,20 @@ void AlignTiltseriesRunnerMpi::run()
 
             void *shm_ptr = NULL;
             MPI_Aint alloc_bytes = (local_rank == 0) ? static_cast<MPI_Aint>(sizeof(AlignTiltseriesShmState)) : static_cast<MPI_Aint>(0);
-            int local_win_ok = 0;
-            if (MPI_Win_allocate_shared(alloc_bytes, static_cast<int>(sizeof(long int)), MPI_INFO_NULL,
-                                        shm_guard.comm, &shm_ptr, &shm_guard.win) == MPI_SUCCESS
-                && shm_guard.win != MPI_WIN_NULL)
-            {
-                local_win_ok = 1;
-            }
-
-            // Ensure all ranks in shm_comm created the window before querying or calling collective MPI_Win_free.
             int all_win_ok = 0;
-            MPI_Allreduce(&local_win_ok, &all_win_ok, 1, MPI_INT, MPI_MIN, shm_guard.comm);
+            if (relion_mpi::canAllocateSharedWindow(shm_guard.comm, sizeof(AlignTiltseriesShmState)))
+            {
+                if (MPI_Win_allocate_shared(alloc_bytes, static_cast<int>(sizeof(long int)), MPI_INFO_NULL,
+                                            shm_guard.comm, &shm_ptr, &shm_guard.win) == MPI_SUCCESS
+                    && shm_guard.win != MPI_WIN_NULL)
+                {
+                    all_win_ok = 1;
+                }
+                else
+                {
+                    REPORT_ERROR("AlignTiltseriesRunnerMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
+                }
+            }
             if (all_win_ok == 1)
             {
                 if (local_rank == 0)

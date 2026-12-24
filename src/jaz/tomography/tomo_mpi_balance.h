@@ -4,6 +4,7 @@
 #define RELION_TOMO_MPI_BALANCE_H
 
 #include <mpi.h>
+#include <src/mpi_shm_util.h>
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -225,6 +226,17 @@ class TomoMpiWorkQueue
 				}
 			}
 
+			// Pre-flight probe shared-memory backing storage before MPI_Win_allocate_shared;
+			// fall back cleanly to deterministic intra-node strided partitioning if unavailable.
+			if (!relion_mpi::canAllocateSharedWindow(shm_comm_, sizeof(int)))
+			{
+				use_static_fallback_ = true;
+				static_next_idx_ = shm_rank_;
+				counter_ptr_ = nullptr;
+				MPI_Barrier(shm_comm_);
+				return;
+			}
+
 			// Allocate a 1-int shared counter on shm_rank == 0 and query its pointer on all intra-node ranks.
 			int* local_ptr = nullptr;
 			const MPI_Aint local_bytes = (shm_rank_ == 0)
@@ -284,7 +296,26 @@ class TomoMpiWorkQueue
 		// while work remains; returns false immediately once exhausted (including when empty).
 		bool next(int& out_item_id, int* out_queue_idx = nullptr)
 		{
-			if (counter_ptr_ == nullptr || node_items_.empty())
+			if (node_items_.empty())
+			{
+				return false;
+			}
+			if (use_static_fallback_)
+			{
+				if (static_next_idx_ < 0 || static_cast<size_t>(static_next_idx_) >= node_items_.size())
+				{
+					return false;
+				}
+				const int idx = static_next_idx_;
+				static_next_idx_ += shm_size_;
+				out_item_id = node_items_[static_cast<size_t>(idx)].id;
+				if (out_queue_idx != nullptr)
+				{
+					*out_queue_idx = idx;
+				}
+				return true;
+			}
+			if (counter_ptr_ == nullptr)
 			{
 				return false;
 			}
@@ -332,6 +363,8 @@ class TomoMpiWorkQueue
 		MPI_Comm shm_comm_;
 		MPI_Win win_;
 		int* counter_ptr_;
+		bool use_static_fallback_ = false;
+		int static_next_idx_ = 0;
 		int world_rank_;
 		int world_size_;
 		int shm_rank_;

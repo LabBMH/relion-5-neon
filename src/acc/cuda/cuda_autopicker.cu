@@ -32,6 +32,7 @@
 
 #include "src/macros.h"
 #include "src/error.h"
+#include "src/mpi_shm_util.h"
 
 #ifdef CUDA_FORCESTL
 #include "src/acc/cuda/cuda_utils_stl.cuh"
@@ -89,11 +90,13 @@ public:
 		{
 			MPI_Comm_rank(shm_comm_, &local_rank_);
 			MPI_Comm_size(shm_comm_, &local_size_);
-			if (local_size_ == node_->size)
+			if (local_size_ == node_->size &&
+			    relion_mpi::canAllocateSharedWindow(shm_comm_, sizeof(std::atomic<int64_t>)))
 			{
 				void *base_ptr = NULL;
 				MPI_Aint sz = (local_rank_ == 0) ? (MPI_Aint)sizeof(std::atomic<int64_t>) : 0;
-				if (MPI_Win_allocate_shared(sz, (int)sizeof(int64_t), MPI_INFO_NULL, shm_comm_, &base_ptr, &win_) == MPI_SUCCESS)
+				if (MPI_Win_allocate_shared(sz, (int)sizeof(int64_t), MPI_INFO_NULL, shm_comm_, &base_ptr, &win_) != MPI_SUCCESS)
+					REPORT_ERROR("CudaPickWorkCounter: MPI_Win_allocate_shared failed after pre-flight probe.");
 				{
 					int disp_unit = 0;
 					MPI_Aint qsz = 0;

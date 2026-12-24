@@ -17,6 +17,9 @@
 #include <src/jaz/single_particle/motion/motion_estimator.h>
 #include <src/jaz/single_particle/motion/frame_recombiner.h>
 #include <src/jaz/tomography/tomo_mpi_balance.h>
+#include <src/mpi_shm_util.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace
 {
@@ -225,6 +228,107 @@ void testGpuConsensusAllreduce(int rank, int size)
 		MPI_CHECK(all_ok == 1);
 }
 
+// Test 5 (P3B-12): Pre-flight SHM probe and clean non-SHM fallback when osc_sm_backing_directory is unusable
+void testMpiShmPreFlightProbe(int rank, int size, bool bad_shm_env_active)
+{
+	MPI_Comm shm_comm = MPI_COMM_NULL;
+	MPI_CHECK(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &shm_comm) == MPI_SUCCESS);
+	MPI_CHECK(shm_comm != MPI_COMM_NULL);
+
+	if (bad_shm_env_active)
+	{
+		// Running under `mpirun --mca osc_sm_backing_directory /nonexistent`:
+		// pre-flight probe MUST return false and TomoMpiWorkQueue MUST complete via static fallback without hanging!
+		MPI_CHECK(!relion_mpi::canAllocateSharedWindow(shm_comm, 4096));
+		std::vector<relion_tomo::WeightedWorkItem> items;
+		std::vector<int> expected;
+		for (int i = 0; i < size * 3 + 1; i++)
+		{
+			items.push_back(relion_tomo::WeightedWorkItem{i, static_cast<uint64_t>(50 + i * 7)});
+			expected.push_back(i);
+		}
+		std::vector<int> processed;
+		{
+			relion_tomo::TomoMpiWorkQueue q(items, MPI_COMM_WORLD);
+			int id = -1;
+			while (q.next(id))
+				processed.push_back(id);
+			q.close(true);
+		}
+		relion_tomo::verifyMpiTodoExactOnce(
+			expected, processed, static_cast<int>(items.size()), "relion_mpi_tests_bad_shm", MPI_COMM_WORLD, false);
+		MPI_Comm_free(&shm_comm);
+		return;
+	}
+
+	// Normal mode: default backing dir (/dev/shm or /tmp) should pass
+	MPI_CHECK(relion_mpi::canAllocateSharedWindow(shm_comm, 4096));
+
+	const char *prev_osc = std::getenv("OMPI_MCA_osc_sm_backing_directory");
+	const bool had_osc = (prev_osc != nullptr);
+	const std::string saved_osc = had_osc ? std::string(prev_osc) : std::string();
+
+	// 1. Nonexistent backing directory -> probe returns false, TomoMpiWorkQueue falls back cleanly
+	setenv("OMPI_MCA_osc_sm_backing_directory", "/nonexistent_relion_shm_probe_dir", 1);
+	MPI_CHECK(!relion_mpi::canAllocateSharedWindow(shm_comm, 4096));
+	{
+		std::vector<relion_tomo::WeightedWorkItem> items;
+		std::vector<int> expected;
+		for (int i = 0; i < size * 2 + 1; i++)
+		{
+			items.push_back(relion_tomo::WeightedWorkItem{i, static_cast<uint64_t>(100 - i)});
+			expected.push_back(i);
+		}
+		std::vector<int> processed;
+		relion_tomo::TomoMpiWorkQueue q(items, MPI_COMM_WORLD);
+		int id = -1;
+		while (q.next(id))
+			processed.push_back(id);
+		q.close(true);
+		relion_tomo::verifyMpiTodoExactOnce(
+			expected, processed, static_cast<int>(items.size()), "relion_mpi_tests_nonexistent_shm", MPI_COMM_WORLD, false);
+	}
+
+	// 2. Read-only (0555) directory -> probe returns false on non-root (skip check if euid==0)
+	std::string ro_dir;
+	if (rank == 0)
+	{
+		char tmpl[] = "/tmp/relion_shm_ro_XXXXXX";
+		char *d = mkdtemp(tmpl);
+		MPI_CHECK(d != nullptr);
+		ro_dir = d;
+		MPI_CHECK(chmod(ro_dir.c_str(), 0555) == 0);
+	}
+	int len = static_cast<int>(ro_dir.size());
+	MPI_Bcast(&len, 1, MPI_INT, 0, MPI_COMM_WORLD);
+	if (rank != 0) ro_dir.resize(static_cast<size_t>(len));
+	MPI_Bcast(&ro_dir[0], len, MPI_CHAR, 0, MPI_COMM_WORLD);
+	MPI_Barrier(MPI_COMM_WORLD);
+
+	if (geteuid() != 0)
+	{
+		setenv("OMPI_MCA_osc_sm_backing_directory", ro_dir.c_str(), 1);
+		MPI_CHECK(!relion_mpi::canAllocateSharedWindow(shm_comm, 4096));
+	}
+	MPI_Barrier(MPI_COMM_WORLD);
+	if (rank == 0)
+	{
+		chmod(ro_dir.c_str(), 0700);
+		rmdir(ro_dir.c_str());
+	}
+
+	// Restore osc_sm env
+	if (had_osc) setenv("OMPI_MCA_osc_sm_backing_directory", saved_osc.c_str(), 1);
+	else unsetenv("OMPI_MCA_osc_sm_backing_directory");
+
+	// 3. RELION_MPI_SHM_DISABLE=1 -> probe returns false
+	setenv("RELION_MPI_SHM_DISABLE", "1", 1);
+	MPI_CHECK(!relion_mpi::canAllocateSharedWindow(shm_comm, 4096));
+	unsetenv("RELION_MPI_SHM_DISABLE");
+
+	MPI_Comm_free(&shm_comm);
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv)
@@ -234,17 +338,39 @@ int main(int argc, char** argv)
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 	MPI_Comm_size(MPI_COMM_WORLD, &size);
 
+	bool bad_shm_only = false;
+	for (int i = 1; i < argc; i++)
+	{
+		if (std::string(argv[i]) == "--bad-shm-only")
+			bad_shm_only = true;
+	}
+
+	if (bad_shm_only)
+	{
+		testMpiShmPreFlightProbe(rank, size, true);
+		MPI_Barrier(MPI_COMM_WORLD);
+		if (rank == 0)
+		{
+			std::cout << "[PASS] relion_mpi_tests --bad-shm-only (" << size
+			          << " MPI ranks): preflight_probe_and_static_fallback" << std::endl;
+		}
+		MPI_Finalize();
+		return 0;
+	}
+
 	testPolishSummaryReduction(rank, size);
 	testTomoMpiWorkQueueNormal(rank, size);
 	testTomoMpiWorkQueueExceptionUnwind(rank, size);
 	testGpuConsensusAllreduce(rank, size);
+	testMpiShmPreFlightProbe(rank, size, false);
 
 	MPI_Barrier(MPI_COMM_WORLD);
 	if (rank == 0)
 	{
 		std::cout << "[PASS] relion_mpi_tests (" << size << " MPI ranks): "
 		          << "polish_summary_reduce, tomo_work_queue_normal, "
-		          << "tomo_work_queue_unwind_no_deadlock, gpu_consensus_allreduce"
+		          << "tomo_work_queue_unwind_no_deadlock, gpu_consensus_allreduce, "
+		          << "mpi_shm_preflight_probe"
 		          << std::endl;
 	}
 	MPI_Finalize();

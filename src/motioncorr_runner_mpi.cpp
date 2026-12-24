@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/motioncorr_runner_mpi.h"
+#include "src/mpi_shm_util.h"
 #include <src/jaz/single_particle/movie_loader.h> // includes src/renderEER.h (unguarded)
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_motioncorr.h"
@@ -204,7 +205,10 @@ void MotioncorrRunnerMpi::run()
 	MPI_Barrier(MPI_COMM_WORLD); // wait for the leader to write the gain reference
 
 	const int64_t total_mics = static_cast<int64_t>(fn_micrographs.size());
-	const bool use_shm_stealing = (shm_size == node->size);
+	const size_t hdr_bytes = sizeof(ShmWorkStateHeader);
+	const size_t total_shm_bytes = hdr_bytes + static_cast<size_t>(shm_size) * sizeof(int);
+	const bool shm_ready = relion_mpi::canAllocateSharedWindow(shm_comm, total_shm_bytes);
+	const bool use_shm_stealing = (shm_size == node->size) && shm_ready;
 
 	int barstep = 1;
 	int64_t progress_total = use_shm_stealing
@@ -223,35 +227,40 @@ void MotioncorrRunnerMpi::run()
 		barstep = XMIPP_MAX(1, progress_total / 60);
 	}
 
-	// Allocate intra-node shared-memory window on shm_comm:
+	// Allocate intra-node shared-memory window on shm_comm when backing storage is available:
 	//  - Single-node (shm_size == world_size): holds atomic<int64_t> dynamic counter + gpu_alloc_counters[shm_size]
 	//  - Multi-node (shm_size < world_size): holds gpu_alloc_counters[shm_size] for per-node GPU sharing
 	MPI_Win shm_win = MPI_WIN_NULL;
 	void *local_ptr = NULL;
 	void *base_ptr = NULL;
-	const size_t hdr_bytes = sizeof(ShmWorkStateHeader);
-	const size_t total_shm_bytes = hdr_bytes + static_cast<size_t>(shm_size) * sizeof(int);
-	const MPI_Aint alloc_bytes = (shm_rank == 0) ? static_cast<MPI_Aint>(total_shm_bytes) : 0;
+	std::atomic<int64_t> *shared_counter = NULL;
+	int *gpu_alloc_counters = NULL;
 
-	MPI_Win_allocate_shared(alloc_bytes, 1, MPI_INFO_NULL, shm_comm, &local_ptr, &shm_win);
-	MPI_Aint qsize = 0;
-	int qdisp = 1;
-	MPI_Win_shared_query(shm_win, 0, &qsize, &qdisp, &base_ptr);
-
-	if (shm_rank == 0)
+	if (shm_ready)
 	{
-		new (base_ptr) ShmWorkStateHeader();
-		reinterpret_cast<ShmWorkStateHeader*>(base_ptr)->next_imic.store(0, std::memory_order_relaxed);
-		int *cnts = reinterpret_cast<int*>(static_cast<char*>(base_ptr) + hdr_bytes);
-		for (int r = 0; r < shm_size; r++)
-			cnts[r] = 0;
+		const MPI_Aint alloc_bytes = (shm_rank == 0) ? static_cast<MPI_Aint>(total_shm_bytes) : 0;
+		if (MPI_Win_allocate_shared(alloc_bytes, 1, MPI_INFO_NULL, shm_comm, &local_ptr, &shm_win) != MPI_SUCCESS
+		    || shm_win == MPI_WIN_NULL)
+			REPORT_ERROR("MotioncorrRunnerMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
+		MPI_Aint qsize = 0;
+		int qdisp = 1;
+		MPI_Win_shared_query(shm_win, 0, &qsize, &qdisp, &base_ptr);
+
+		if (shm_rank == 0)
+		{
+			new (base_ptr) ShmWorkStateHeader();
+			reinterpret_cast<ShmWorkStateHeader*>(base_ptr)->next_imic.store(0, std::memory_order_relaxed);
+			int *cnts = reinterpret_cast<int*>(static_cast<char*>(base_ptr) + hdr_bytes);
+			for (int r = 0; r < shm_size; r++)
+				cnts[r] = 0;
+		}
+		MPI_Barrier(shm_comm);
+
+		shared_counter = &(reinterpret_cast<ShmWorkStateHeader*>(base_ptr)->next_imic);
+		gpu_alloc_counters = reinterpret_cast<int*>(static_cast<char*>(base_ptr) + hdr_bytes);
 	}
-	MPI_Barrier(shm_comm);
 
-	std::atomic<int64_t> *shared_counter = &(reinterpret_cast<ShmWorkStateHeader*>(base_ptr)->next_imic);
-	int *gpu_alloc_counters = reinterpret_cast<int*>(static_cast<char*>(base_ptr) + hdr_bytes);
-
-	if (do_gpu_own && gpu_dev_id >= 0)
+	if (do_gpu_own && gpu_dev_id >= 0 && gpu_alloc_counters != NULL)
 		shared_gpu_alloc_counter = &gpu_alloc_counters[my_gpu_group_idx];
 	else
 		shared_gpu_alloc_counter = NULL;
