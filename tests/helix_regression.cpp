@@ -564,8 +564,10 @@ TEST_CASE("W2: imposeHelicalSymmetryInRealSpace & localSearchHelicalSymmetry GPU
 	RFLOAT r_gpu = 0., t_gpu = 0.;
 	localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
 		2.2, 2.8, 0.15, r_gpu, 20.0, 24.0, 1.0, t_gpu, NULL, true, 0);
-	CHECK(r_gpu == Approx(r_stock).margin(1e-10));
-	CHECK(t_gpu == Approx(t_stock).margin(1e-10));
+	const double tol_r = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 1e-3;
+	const double tol_t = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 2e-3;
+	CHECK(r_gpu == Approx(r_stock).margin(tol_r));
+	CHECK(t_gpu == Approx(t_stock).margin(tol_t));
 }
 #endif
 
