@@ -37,6 +37,7 @@ from .star_io import (
     movie_stem,
     read_star_blocks,
     relion_project_relpath,
+    resolve_uniform_warp_optics,
     write_output_nodes_star,
     write_star_blocks,
 )
@@ -188,7 +189,13 @@ def run_extract(args: argparse.Namespace) -> int:
             raise ValueError(f"Duplicate micrograph stem '{st}' in {in_mics}")
         mic_by_stem[st] = r
     opt_by_id = {r.get("_rlnOpticsGroup", "1"): r for r in (mic_opt.rows if mic_opt else [])}
-    first_opt = mic_opt.rows[0] if (mic_opt and mic_opt.rows) else {}
+    first_opt = resolve_uniform_warp_optics(
+        mic_opt,
+        mic_tbl.rows,
+        pixel_keys=("_rlnMicrographOriginalPixelSize", "_rlnMicrographPixelSize"),
+        check_ctf_params=False,
+        context="relion_warp extract",
+    )
     orig_px = float(first_opt.get("_rlnMicrographOriginalPixelSize") or first_opt.get("_rlnMicrographPixelSize") or 1.0)
     mic_px = float(first_opt.get("_rlnMicrographPixelSize") or orig_px)
 

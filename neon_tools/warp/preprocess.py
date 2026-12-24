@@ -49,6 +49,7 @@ from .star_io import (
     movie_stem,
     read_star_blocks,
     relion_project_relpath,
+    resolve_uniform_warp_optics,
     write_output_nodes_star,
     write_star_blocks,
 )
@@ -342,7 +343,13 @@ def run_preprocess(args: argparse.Namespace) -> int:
     if mov_blk is None or not mov_blk.rows:
         raise ValueError(f"No movies found in {in_movies}")
 
-    o0 = opt_blk.rows[0] if (opt_blk and opt_blk.rows) else {}
+    o0 = resolve_uniform_warp_optics(
+        opt_blk,
+        mov_blk.rows,
+        pixel_keys=("_rlnMicrographOriginalPixelSize",),
+        check_ctf_params=True,
+        context="relion_warp preprocess",
+    )
     orig_px = float(o0.get("_rlnMicrographOriginalPixelSize", "1.0") or 1.0)
     voltage = float(o0.get("_rlnVoltage", "300.0") or 300.0)
     cs = float(o0.get("_rlnSphericalAberration", "2.7") or 2.7)

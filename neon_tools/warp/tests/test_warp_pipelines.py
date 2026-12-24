@@ -666,6 +666,107 @@ class TestWarpPipelines(unittest.TestCase):
                 self.assertTrue(lnk.is_symlink())
                 self.assertEqual(lnk.resolve(), (nas / f"mov_{i}.tif").resolve())
 
+    def test_multi_optics_validation_uniform_heterogeneous_and_unreferenced(self) -> None:
+        from unittest import mock
+        from warp import motion_ctf as mc_mod
+        from warp import preprocess as pp_mod
+        from warp import extract as ex_mod
+        from warp.env_probe import GpuDeviceInfo, WarpCapabilities
+        from warp.star_io import resolve_uniform_warp_optics
+
+        def _make_optics(rows: list[dict[str, str]]) -> StarBlock:
+            cols = [
+                "_rlnOpticsGroupName",
+                "_rlnOpticsGroup",
+                "_rlnMicrographOriginalPixelSize",
+                "_rlnMicrographPixelSize",
+                "_rlnVoltage",
+                "_rlnSphericalAberration",
+                "_rlnAmplitudeContrast",
+            ]
+            return StarBlock(name="optics", columns=cols, rows=rows)
+
+        # 1) Homogeneous EPU AFIS multi-optics (same angpix/voltage/Cs/Q0) -> ALLOWED
+        afis_opt = _make_optics([
+            {"_rlnOpticsGroupName": "AFIS_1", "_rlnOpticsGroup": "1", "_rlnMicrographOriginalPixelSize": "0.885", "_rlnMicrographPixelSize": "0.885", "_rlnVoltage": "300.0", "_rlnSphericalAberration": "2.7", "_rlnAmplitudeContrast": "0.1"},
+            {"_rlnOpticsGroupName": "AFIS_2", "_rlnOpticsGroup": "2", "_rlnMicrographOriginalPixelSize": "0.885", "_rlnMicrographPixelSize": "0.885", "_rlnVoltage": "300.0", "_rlnSphericalAberration": "2.7", "_rlnAmplitudeContrast": "0.1"},
+        ])
+        rows_both = [{"_rlnOpticsGroup": "1"}, {"_rlnOpticsGroup": "2"}]
+        res = resolve_uniform_warp_optics(afis_opt, rows_both)
+        self.assertEqual(float(res["_rlnMicrographOriginalPixelSize"]), 0.885)
+
+        # 2) Unreferenced heterogeneous group (group 1 is 2.0 A/px but only group 2 at 0.885 is referenced) -> ALLOWED, returns group 2
+        mixed_opt = _make_optics([
+            {"_rlnOpticsGroupName": "og1", "_rlnOpticsGroup": "1", "_rlnMicrographOriginalPixelSize": "2.000", "_rlnMicrographPixelSize": "2.000", "_rlnVoltage": "200.0", "_rlnSphericalAberration": "1.4", "_rlnAmplitudeContrast": "0.1"},
+            {"_rlnOpticsGroupName": "og2", "_rlnOpticsGroup": "2", "_rlnMicrographOriginalPixelSize": "0.885", "_rlnMicrographPixelSize": "0.885", "_rlnVoltage": "300.0", "_rlnSphericalAberration": "2.7", "_rlnAmplitudeContrast": "0.1"},
+        ])
+        res_subset = resolve_uniform_warp_optics(mixed_opt, [{"_rlnOpticsGroup": "2"}])
+        self.assertEqual(res_subset["_rlnOpticsGroup"], "2")
+        self.assertAlmostEqual(float(res_subset["_rlnMicrographOriginalPixelSize"]), 0.885)
+
+        # 3) Heterogeneous referenced optics groups -> REFUSED with clear ValueError
+        with self.assertRaisesRegex(ValueError, "uniform"):
+            resolve_uniform_warp_optics(mixed_opt, rows_both)
+
+        # 4) Missing referenced optics group ID -> REFUSED
+        with self.assertRaisesRegex(ValueError, "absent"):
+            resolve_uniform_warp_optics(mixed_opt, [{"_rlnOpticsGroup": "99"}])
+
+        # 5) End-to-end entry-point refusal for motion-ctf, preprocess, and extract on mixed-optics STAR
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            movies_star = root / "movies_2og.star"
+            mics_star = root / "mics_2og.star"
+            write_star_blocks(
+                movies_star,
+                [
+                    mixed_opt,
+                    StarBlock(
+                        name="movies",
+                        columns=["_rlnMicrographMovieName", "_rlnOpticsGroup"],
+                        rows=[
+                            {"_rlnMicrographMovieName": "Movies/a.tif", "_rlnOpticsGroup": "1"},
+                            {"_rlnMicrographMovieName": "Movies/b.tif", "_rlnOpticsGroup": "2"},
+                        ],
+                    ),
+                ],
+            )
+            write_star_blocks(
+                mics_star,
+                [
+                    mixed_opt,
+                    StarBlock(
+                        name="micrographs",
+                        columns=["_rlnMicrographName", "_rlnOpticsGroup"],
+                        rows=[
+                            {"_rlnMicrographName": "Movies/a.mrc", "_rlnOpticsGroup": "1"},
+                            {"_rlnMicrographName": "Movies/b.mrc", "_rlnOpticsGroup": "2"},
+                        ],
+                    ),
+                ],
+            )
+            from warp.__main__ import build_parser
+
+            parser = build_parser()
+            fake_caps = WarpCapabilities(
+                warp_tools="/fake/WarpTools",
+                native_accel_ok=True,
+                gpus=[GpuDeviceInfo(0, 0, "FakeGPU", 24000, 20000)],
+            )
+            with mock.patch.object(mc_mod, "probe_warp_environment", return_value=fake_caps), \
+                 mock.patch.object(mc_mod, "ensure_warp_runtime_ready", return_value=None):
+                mc_args = parser.parse_args(["motion-ctf", "--i", str(movies_star), "--o", str(root / "mc_out")])
+                with self.assertRaisesRegex(ValueError, "uniform"):
+                    mc_mod.run_motion_ctf(mc_args)
+            with mock.patch.object(pp_mod, "probe_warp_environment", return_value=fake_caps), \
+                 mock.patch.object(pp_mod, "ensure_warp_runtime_ready", return_value=None):
+                pp_args = parser.parse_args(["preprocess", "--i", str(movies_star), "--o", str(root / "pp_out")])
+                with self.assertRaisesRegex(ValueError, "uniform"):
+                    pp_mod.run_preprocess(pp_args)
+            ex_args = parser.parse_args(["extract", "--i", str(mics_star), "--o", str(root / "ex_out"), "--box-size", "64"])
+            with self.assertRaisesRegex(ValueError, "uniform"):
+                ex_mod.run_extract(ex_args)
+
 
 if __name__ == "__main__":
     unittest.main()

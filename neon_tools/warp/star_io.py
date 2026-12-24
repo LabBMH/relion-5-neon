@@ -263,6 +263,101 @@ def make_default_optics_block(
     return StarBlock(name="optics", columns=cols, rows=[row], is_list=False)
 
 
+def resolve_uniform_warp_optics(
+    opt_blk: StarBlock | None,
+    data_rows: Sequence[dict[str, str]] | None = None,
+    *,
+    pixel_keys: Sequence[str] = ("_rlnMicrographOriginalPixelSize", "_rlnMicrographPixelSize"),
+    check_ctf_params: bool = True,
+    context: str = "relion_warp",
+) -> dict[str, str]:
+    """Validate that all referenced optics groups share uniform pixel size / CTF parameters.
+
+    WarpTools accepts a single global pixel size and CTF acquisition tuple per `.settings`
+    invocation. Homogeneous multi-optics groups (e.g. EPU AFIS beam-shift groups sharing
+    identical pixel size, voltage, Cs, and amplitude contrast) and unreferenced optics
+    groups (e.g. after subset selection) are allowed and preserved in output STAR tables;
+    genuinely heterogeneous referenced optics groups raise ValueError instead of silently
+    applying `data_optics` row 0 to every micrograph.
+    """
+    if opt_blk is None or not opt_blk.rows:
+        return {}
+
+    by_id: dict[str, dict[str, str]] = {}
+    for idx, row in enumerate(opt_blk.rows, start=1):
+        og = str(row.get("_rlnOpticsGroup", str(idx))).strip() or str(idx)
+        by_id[og] = row
+
+    active_rows: list[dict[str, str]]
+    if data_rows:
+        used_ids = {
+            str(r.get("_rlnOpticsGroup", "")).strip()
+            for r in data_rows
+            if str(r.get("_rlnOpticsGroup", "")).strip()
+        }
+        if used_ids:
+            missing = sorted(uid for uid in used_ids if uid not in by_id)
+            if missing:
+                raise ValueError(
+                    f"{context}: input table references optics group(s) {missing} absent from data_optics."
+                )
+            active_rows = [
+                r
+                for idx, r in enumerate(opt_blk.rows, start=1)
+                if (str(r.get("_rlnOpticsGroup", str(idx))).strip() or str(idx)) in used_ids
+            ]
+        else:
+            active_rows = list(opt_blk.rows)
+    else:
+        active_rows = list(opt_blk.rows)
+
+    if not active_rows:
+        return dict(opt_blk.rows[0])
+
+    ref = active_rows[0]
+    if len(active_rows) == 1:
+        return ref
+
+    check_specs: list[tuple[str, float]] = [(k, 1e-4) for k in pixel_keys]
+    if check_ctf_params:
+        check_specs.extend(
+            [
+                ("_rlnVoltage", 1e-3),
+                ("_rlnSphericalAberration", 1e-3),
+                ("_rlnAmplitudeContrast", 1e-4),
+            ]
+        )
+
+    def _opt_float(row: dict[str, str], key: str) -> float | None:
+        raw = row.get(key)
+        if raw is None or str(raw).strip() == "":
+            return None
+        return float(raw)
+
+    ref_id = str(ref.get("_rlnOpticsGroup", "1")).strip() or "1"
+    for row in active_rows[1:]:
+        og_id = str(row.get("_rlnOpticsGroup", "?")).strip() or "?"
+        diffs: list[str] = []
+        for key, rel_tol in check_specs:
+            v0 = _opt_float(ref, key)
+            v1 = _opt_float(row, key)
+            if v0 is None and v1 is None:
+                continue
+            if v0 is None or v1 is None:
+                diffs.append(f"{key} ({v0} vs {v1})")
+                continue
+            if abs(v1 - v0) > max(1e-5, rel_tol * max(abs(v0), abs(v1))):
+                diffs.append(f"{key} ({v0:g} vs {v1:g})")
+        if diffs:
+            raise ValueError(
+                f"{context} requires uniform pixel size and acquisition parameters across all "
+                f"referenced optics groups in a single run, but optics group {og_id} differs from "
+                f"group {ref_id} on {', '.join(diffs)}. Split heterogeneous optics groups into "
+                "separate jobs (homogeneous EPU AFIS multi-optics groups are supported)."
+            )
+    return ref
+
+
 def write_polishing_micrograph_star(
     dst_star: str | Path,
     *,

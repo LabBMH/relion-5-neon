@@ -20,6 +20,7 @@ from .star_io import (
     movie_stem,
     read_star_blocks,
     relion_project_relpath,
+    resolve_uniform_warp_optics,
     write_output_nodes_star,
     write_polishing_micrograph_star,
     write_star_blocks,
@@ -223,8 +224,15 @@ def run_import_polish(args: argparse.Namespace) -> int:
         img_px = mic_px
         img_sz = 0
         if p_opt and p_opt.rows:
-            img_px = float(p_opt.rows[0].get("_rlnImagePixelSize", img_px) or img_px)
-            img_sz = int(float(p_opt.rows[0].get("_rlnImageSize", "0") or 0))
+            p_o0 = resolve_uniform_warp_optics(
+                p_opt,
+                p_tbl.rows,
+                pixel_keys=("_rlnImagePixelSize", "_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize"),
+                check_ctf_params=False,
+                context="relion_warp import-polish",
+            )
+            img_px = float(p_o0.get("_rlnImagePixelSize", img_px) or img_px)
+            img_sz = int(float(p_o0.get("_rlnImageSize", "0") or 0))
         elif p_tbl.rows[0].get("_rlnDetectorPixelSize") and p_tbl.rows[0].get("_rlnMagnification"):
             dp = float(p_tbl.rows[0]["_rlnDetectorPixelSize"])
             mag = float(p_tbl.rows[0]["_rlnMagnification"])

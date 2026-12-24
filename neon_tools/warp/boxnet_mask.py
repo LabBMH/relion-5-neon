@@ -37,6 +37,7 @@ from .star_io import (
     movie_stem,
     read_star_blocks,
     relion_project_relpath,
+    resolve_uniform_warp_optics,
     strip_job_prefix,
     write_output_nodes_star,
     write_star_blocks,
@@ -468,6 +469,12 @@ def _run_boxnet3_on_micrographs(
         nx, ny, mrc_apix = _probe_mrc_dims_angpix(mic_path, apix)
         if idx == 0:
             first_angpix = apix
+        elif abs(apix - first_angpix) > max(1e-5, 1e-4 * max(abs(apix), abs(first_angpix))):
+            raise ValueError(
+                f"relion_warp boxnet requires uniform micrograph pixel size across all micrographs "
+                f"in a single run, but '{stem}' has {apix:g} A/px vs {first_angpix:g} A/px. "
+                "Split heterogeneous optics groups into separate jobs."
+            )
         mic_dims[stem] = (nx, ny, apix)
 
         link_avg = avg_dir / f"{stem}.mrc"
@@ -1055,7 +1062,14 @@ def run_mask_filter(args: argparse.Namespace) -> int:
                 nx, ny, _ = _probe_mrc_dims_angpix(Path(mn), ap)
                 mic_dims_map[st] = (nx, ny)
     if "optics" in blocks and blocks["optics"].rows:
-        o0 = blocks["optics"].rows[0]
+        primary_tbl = get_primary_table(blocks, ("particles", "coordinate_files", "micrographs", ""))
+        o0 = resolve_uniform_warp_optics(
+            blocks["optics"],
+            primary_tbl.rows if primary_tbl else None,
+            pixel_keys=("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize", "_rlnImagePixelSize"),
+            check_ctf_params=False,
+            context="relion_warp mask-filter",
+        )
         for k in ("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize", "_rlnImagePixelSize"):
             if o0.get(k):
                 default_angpix = float(o0[k])
