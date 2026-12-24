@@ -333,6 +333,42 @@ class TestWarpCore(unittest.TestCase):
             rel = relion_project_relpath(mic_link, project_root=root)
             self.assertEqual(rel, "MotionCorr/job001/Movies/mic01.mrc")
 
+    def test_relion_gain_flags_to_warp_all_12_combinations(self) -> None:
+        import numpy as np
+        from warp.motion_ctf import _relion_gain_flags_to_warp
+
+        rng = np.random.default_rng(7)
+        gain = rng.uniform(0.5, 1.5, (6, 8)).astype(np.float32)
+
+        def _relion_orient(arr: np.ndarray, rot: int, flip: int) -> np.ndarray:
+            out = np.rot90(arr, k=-(rot % 4)) if (rot % 4) else arr.copy()
+            if flip == 1:
+                out = out[::-1, :]
+            elif flip == 2:
+                out = out[:, ::-1]
+            return out
+
+        def _warp_orient(arr: np.ndarray, fx: bool, fy: bool, transpose: bool) -> np.ndarray:
+            out = arr.copy()
+            if fx:
+                out = out[:, ::-1]
+            if fy:
+                out = out[::-1, :]
+            if transpose:
+                out = out.T
+            return out
+
+        for rot in range(4):
+            for flip in range(3):
+                fx, fy, transpose = _relion_gain_flags_to_warp(rot, flip)
+                expected = _relion_orient(gain, rot, flip)
+                got = _warp_orient(gain, fx, fy, transpose)
+                self.assertEqual(got.shape, expected.shape, f"rot={rot} flip={flip}")
+                self.assertTrue(
+                    np.array_equal(got, expected),
+                    f"Mismatch for rot={rot} flip={flip} -> (fx={fx}, fy={fy}, t={transpose})",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

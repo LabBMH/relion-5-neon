@@ -68,10 +68,15 @@ def _relion_gain_flags_to_warp(gain_rot: int, gain_flip: int) -> tuple[bool, boo
     """Translate RELION --gain_rot (0..3) / --gain_flip (0=none, 1=upside-down/Y, 2=left-right/X)
     into Warp (gain_flip_x, gain_flip_y, gain_transpose).
 
-    Matches src/jaz/single_particle/img_proc/image_op.h:
-      rotate90  (gain_rot=1): dest[x, H-1-y] = src[y, x] -> transpose + flip_x
-      rotate180 (gain_rot=2): flip_x + flip_y
-      rotate270 (gain_rot=3): dest[W-1-x, y] = src[y, x] -> transpose + flip_y
+    RELION (src/motioncorr_runner.cpp:1735-1767) applies rotation FIRST, then flip:
+      rotate90  (gain_rot=1): dest[x, H-1-y] = src[y, x]
+      rotate180 (gain_rot=2): dest[H-1-y, W-1-x] = src[y, x]
+      rotate270 (gain_rot=3): dest[W-1-x, y] = src[y, x]
+    Warp (LoadAndPrepareGainReference) applies flip_x, then flip_y, then transpose.
+    Because flip_Y(A.T) = flip_X(A).T and flip_X(A.T) = flip_Y(A).T, pulling RELION's
+    post-rotation flip across the transpose swaps flip_x and flip_y:
+      rot=1: transpose(flip_y(src)) = dest -> (fx=flip_y, fy=not flip_x, T=True)
+      rot=3: transpose(flip_x(src)) = dest -> (fx=not flip_y, fy=flip_x, T=True)
     """
     rot = int(gain_rot) % 4
     flip_x = gain_flip == 2
@@ -79,13 +84,13 @@ def _relion_gain_flags_to_warp(gain_rot: int, gain_flip: int) -> tuple[bool, boo
     transpose = False
     if rot == 1:
         transpose = True
-        flip_x = not flip_x
+        flip_x, flip_y = flip_y, not flip_x
     elif rot == 2:
         flip_x = not flip_x
         flip_y = not flip_y
     elif rot == 3:
         transpose = True
-        flip_y = not flip_y
+        flip_x, flip_y = not flip_y, flip_x
     return flip_x, flip_y, transpose
 
 
