@@ -492,4 +492,62 @@ TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy par
 		CHECK(max_fd_err < 1e-6);
 	}
 }
+
+TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest", "[v509][p1a02][gpu]")
+{
+	int dev_count = 0;
+	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+		return;
+
+	const int K = 2;
+	const int ori = 16;
+	const int ig_z = 16, ig_y = 16, ig_x = 9;
+	const size_t ref_elems = (size_t)ori * ori * ori;
+	const size_t ig_elems  = (size_t)ig_z * ig_y * ig_x;
+
+	std::vector<std::vector<RFLOAT>> iref_v1(K, std::vector<RFLOAT>(ref_elems, 1.25));
+	std::vector<std::vector<RFLOAT>> iref_v2(K, std::vector<RFLOAT>(ref_elems, 7.50));
+	std::vector<std::vector<Complex>> ig1(2 * K, std::vector<Complex>(ig_elems, Complex(0.0, 0.0)));
+	std::vector<std::vector<Complex>> ig2(K, std::vector<Complex>(ig_elems, Complex(1.0, 0.0)));
+
+	std::vector<const RFLOAT*> h_iref_v1(K), h_iref_v2(K);
+	std::vector<const Complex*> h_ig1(2 * K), h_ig2(K);
+	for (int c = 0; c < K; c++)
+	{
+		h_iref_v1[c] = iref_v1[c].data();
+		h_iref_v2[c] = iref_v2[c].data();
+		h_ig2[c] = ig2[c].data();
+	}
+	for (int j = 0; j < 2 * K; j++)
+		h_ig1[j] = ig1[j].data();
+
+	vdam_mstep::VdamGpuState st;
+	REQUIRE(st.ensureInitializedFromHost(
+		/*ref_dim=*/3, K, /*pseudo_halfsets=*/true, ori, ig_z, ig_y, ig_x,
+		{0}, h_iref_v1, h_ig1, h_ig2, /*min_free_bytes=*/0));
+	REQUIRE(st.isActive());
+	REQUIRE(!st.isDirtyHost());
+
+	// Trigger an ingest failure while host is clean (e.g. empty/mismatched backproj views)
+	std::vector<vdam_mstep::BackprojDeviceView> bad_views;
+	vdam_mstep::BackprojDeviceView bv;
+	bv.device_id = 0; // empty d_real/d_imag/d_weight -> guaranteed ingest failure
+	bad_views.push_back(bv);
+	REQUIRE(!st.ingestBackprojectorsFromGpu(bad_views, ori, ig_z, ig_y, ig_x, -ig_z / 2, -ig_y / 2));
+
+	// Invariant (P1A-02): a failed ingest while !isDirtyHost() MUST NOT leave stale GPU Iref_v1 active!
+	CHECK(!st.isActive());
+
+	// Host M-step now updates Iref from v1 -> v2; next iter calls ensureInitializedFromHost(v2)
+	REQUIRE(st.ensureInitializedFromHost(
+		/*ref_dim=*/3, K, /*pseudo_halfsets=*/true, ori, ig_z, ig_y, ig_x,
+		{0}, h_iref_v2, h_ig1, h_ig2, /*min_free_bytes=*/0));
+	std::vector<std::vector<RFLOAT>> readback(K, std::vector<RFLOAT>(ref_elems, 0.0));
+	std::vector<RFLOAT*> h_out(K);
+	for (int c = 0; c < K; c++) h_out[c] = readback[c].data();
+	REQUIRE(st.syncToHost(h_out));
+	CHECK(readback[0][0] == Approx(7.50).margin(1e-12));
+	CHECK(readback[1][ref_elems - 1] == Approx(7.50).margin(1e-12));
+	st.release();
+}
 #endif

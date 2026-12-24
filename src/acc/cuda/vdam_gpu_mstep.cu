@@ -3570,7 +3570,22 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
     int bp_z, int bp_y, int bp_x,
     int bp_zinit, int bp_yinit)
 {
-    if (!impl_->active || bundles.empty() || pad_size <= 0 || bp_z <= 0 || bp_y <= 0 || bp_x <= 0)
+    if (!impl_->active)
+        return false;
+    // P1A-02 defense-in-depth: if ingest fails while host already holds the latest
+    // Iref/Igrad1/Igrad2 (!dirty_host), release GPU state immediately so subsequent
+    // host M-step updates cannot be shadowed by stale GPU buffers. When dirty_host
+    // is true, leave release to the caller so it can syncToHost() first.
+    struct CleanFailRelease {
+        Impl *impl;
+        bool committed = false;
+        ~CleanFailRelease() {
+            if (!committed && impl && impl->active && !impl->dirty_host)
+                impl->release();
+        }
+    } fail_guard{impl_};
+
+    if (bundles.empty() || pad_size <= 0 || bp_z <= 0 || bp_y <= 0 || bp_x <= 0)
         return false;
 
     const int K = impl_->nr_classes;
@@ -4123,6 +4138,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
     impl_->bp_z = bp_z; impl_->bp_y = bp_y; impl_->bp_x = bp_x;
     impl_->bp_zinit = bp_zinit; impl_->bp_yinit = bp_yinit;
     impl_->has_ingested_bp = true;
+    fail_guard.committed = true;
     return true;
 }
 

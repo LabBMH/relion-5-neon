@@ -6796,11 +6796,15 @@ void MlOptimiser::expectation()
                 }
             }
         }
-        // Invariant: if GPU-resident M-step will NOT run this iteration, flush any dirty GPU state to host immediately
-        // so host maximization()/symmetriseReconstructions() NEVER sees stale Iref/Igrad1/Igrad2!
+        // Invariant: if GPU-resident M-step will NOT run this iteration, release any active GPU state
+        // (syncing dirty GPU state to host first) so host maximization() and next-iteration projector
+        // uploads NEVER see stale Iref/Igrad1/Igrad2 (P1A-02).
         if (!vdam_gpu_mstep_ingested_this_iter && vdam_gpu_state != NULL &&
-            static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state)->isDirtyHost())
+            static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state)->isActive())
         {
+            if (verb > 0)
+                std::cerr << "WARNING: GPU-resident VDAM backprojector ingest did not complete at iter " << iter
+                          << "; releasing GPU VDAM state and falling back to host M-step." << std::endl;
             releaseVdamGpuState(/*sync_first=*/true);
         }
 #endif
