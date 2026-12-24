@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "RELION-5 Neon: Performance-Optimized Fork of RELION 5.1.1"
 message: "If you use RELION-5 Neon in your research, please cite upstream RELION, any companion tools used in your workflow, and this repository."
 type: software
-version: "5.0.9"
-date-released: "2026-12-23"
+version: "5.0.10"
+date-released: "2026-12-24"
 license: GPL-2.0-or-later
 repository-code: "https://github.com/LabBMH/relion-5-neon"
 identifiers:
