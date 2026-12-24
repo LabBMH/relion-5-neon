@@ -6,6 +6,7 @@
  * relion_ctf_refine & relion_ctf_refine_mpi (Tier 2).
  *
  ***************************************************************************/
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_ctf_refine.h"
 
 #ifdef _CUDA_ENABLED
@@ -2904,11 +2905,7 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 	const int host_thr = std::max(1, cfg.nr_omp_threads);
 	bool allow_gpu_lbfgs = (fp64_ratio <= 4) ||
 	                       ((getCtfRegFastMode() >= 1 || opt_mode >= 1) && sm_count >= 40 && sm_count >= host_thr * 2);
-	if (const char *env_lbfgs = std::getenv("RELION_CTF_GPU_LBFGS"))
-	{
-		if (env_lbfgs[0] != '\0')
-			allow_gpu_lbfgs = (std::atoi(env_lbfgs) != 0);
-	}
+	allow_gpu_lbfgs = neon_env::flag("RELION_CTF_GPU_LBFGS", allow_gpu_lbfgs);
 	const bool want_folded = (opt_mode >= 1) && (cfg.defocus_bf_kf_fixed != 0);
 	const bool want_gamma0 = want_folded && (cfg.defocus_only != 0);
 

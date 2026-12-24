@@ -121,12 +121,9 @@ static bool hasUsableCudaDeviceW5()
 	return true;
 }
 
-TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 O I1", "[v509][w5]")
+TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 O I1", "[v509][w5][gpu]")
 {
-	if (!hasUsableCudaDeviceW5())
-		return;
-	if (sizeof(RFLOAT) != sizeof(double))
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	const std::vector<std::string> syms = {"C2", "D2", "D7", "O", "I1"};
 	const int ori_size = 24;
@@ -169,6 +166,15 @@ TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 
 		const size_t n = (size_t)bx * (size_t)by * (size_t)bz;
 		const int rmax2 = ROUND(bp_gpu.r_max * bp_gpu.padding_factor) * ROUND(bp_gpu.r_max * bp_gpu.padding_factor);
 
+		std::vector<double2> h_data(n);
+		std::vector<double> h_weight(n);
+		for (size_t i = 0; i < n; i++)
+		{
+			h_data[i].x = (double)MULTIDIM_ARRAY(bp_gpu.data)[i].real;
+			h_data[i].y = (double)MULTIDIM_ARRAY(bp_gpu.data)[i].imag;
+			h_weight[i] = (double)MULTIDIM_ARRAY(bp_gpu.weight)[i];
+		}
+
 		double2 *d_data = nullptr, *d_sdata = nullptr;
 		double *d_weight = nullptr, *d_sweight = nullptr, *d_R = nullptr;
 		int *d_err = nullptr;
@@ -179,8 +185,8 @@ TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 
 		REQUIRE(cudaMalloc(&d_sweight, n * sizeof(double)) == cudaSuccess);
 		REQUIRE(cudaMalloc(&d_R, h_R.size() * sizeof(double)) == cudaSuccess);
 		REQUIRE(cudaMalloc(&d_err, sizeof(int)) == cudaSuccess);
-		REQUIRE(cudaMemcpy(d_data, MULTIDIM_ARRAY(bp_gpu.data), n * sizeof(double2), cudaMemcpyHostToDevice) == cudaSuccess);
-		REQUIRE(cudaMemcpy(d_weight, MULTIDIM_ARRAY(bp_gpu.weight), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess);
+		REQUIRE(cudaMemcpy(d_data, h_data.data(), n * sizeof(double2), cudaMemcpyHostToDevice) == cudaSuccess);
+		REQUIRE(cudaMemcpy(d_weight, h_weight.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess);
 		REQUIRE(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess);
 		REQUIRE(cudaMemset(d_err, 0, sizeof(int)) == cudaSuccess);
 
@@ -192,8 +198,8 @@ TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 
 		int h_err = -1;
 		REQUIRE(cudaMemcpy(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess);
 		REQUIRE(h_err == 0);
-		REQUIRE(cudaMemcpy(MULTIDIM_ARRAY(bp_gpu.data), d_sdata, n * sizeof(double2), cudaMemcpyDeviceToHost) == cudaSuccess);
-		REQUIRE(cudaMemcpy(MULTIDIM_ARRAY(bp_gpu.weight), d_sweight, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+		REQUIRE(cudaMemcpy(h_data.data(), d_sdata, n * sizeof(double2), cudaMemcpyDeviceToHost) == cudaSuccess);
+		REQUIRE(cudaMemcpy(h_weight.data(), d_sweight, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
 
 		cudaFree(d_err);
 		cudaFree(d_R);
@@ -202,29 +208,28 @@ TEST_CASE("Wave5 Device-resident 3D point-group symmetry parity across C2 D2 D7 
 		cudaFree(d_sdata);
 		cudaFree(d_data);
 
+		const double sym_tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-5;
 		double max_d = 0.0, ref_d = 1e-12, max_w = 0.0, ref_w = 1e-12;
 		for (size_t i = 0; i < n; i++)
 		{
 			const Complex &cd = MULTIDIM_ARRAY(bp_cpu.data)[i];
-			const Complex &gd = MULTIDIM_ARRAY(bp_gpu.data)[i];
-			const double dd = std::hypot((double)cd.real - (double)gd.real, (double)cd.imag - (double)gd.imag);
+			const double dd = std::hypot((double)cd.real - h_data[i].x, (double)cd.imag - h_data[i].y);
 			const double rd = std::hypot((double)cd.real, (double)cd.imag);
 			if (dd > max_d) max_d = dd;
 			if (rd > ref_d) ref_d = rd;
-			const double dw = std::fabs((double)MULTIDIM_ARRAY(bp_cpu.weight)[i] - (double)MULTIDIM_ARRAY(bp_gpu.weight)[i]);
+			const double dw = std::fabs((double)MULTIDIM_ARRAY(bp_cpu.weight)[i] - h_weight[i]);
 			const double rw = std::fabs((double)MULTIDIM_ARRAY(bp_cpu.weight)[i]);
 			if (dw > max_w) max_w = dw;
 			if (rw > ref_w) ref_w = rw;
 		}
-		CHECK(max_d / ref_d < 1e-12);
-		CHECK(max_w / ref_w < 1e-12);
+		CHECK(max_d / ref_d < sym_tol);
+		CHECK(max_w / ref_w < sym_tol);
 	}
 }
 
-TEST_CASE("Wave5 AutoPick LoG GPU vs CPU FFTW3 parity (with and without CTF)", "[v509][w5]")
+TEST_CASE("Wave5 AutoPick LoG GPU vs CPU FFTW3 parity (with and without CTF)", "[v509][w5][gpu]")
 {
-	if (!hasUsableCudaDeviceW5())
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	const int mic_size = 256;
 	const int work_size = 128;
@@ -333,16 +338,14 @@ TEST_CASE("Wave5 AutoPick LoG GPU vs CPU FFTW3 parity (with and without CTF)", "
 	}
 }
 
-TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy parity vs CPU", "[v509][w5]")
+TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy parity vs CPU", "[v509][w5][gpu]")
 {
-	if (!hasUsableCudaDeviceW5())
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	const int pc = 24;
 	const int fc = 5;
 	const int diam = 21;
 	const int maxRange = 6;
-	const double paddingFactor = 1.0;
 
 	Deformation2D::Parameters defParams;
 	defParams.grid_width = 3;
@@ -393,6 +396,7 @@ TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy par
 		}
 	}
 
+	for (double paddingFactor : {1.0, 2.0})
 	for (int per_frame = 0; per_frame <= 1; per_frame++)
 	{
 		relion_tomo::AlignGpuLbfgsConfig cfg;
@@ -495,12 +499,10 @@ TEST_CASE("Wave5 TomoAlign GPU Fourier 2D deformation specialized and legacy par
 	}
 }
 
+#ifndef RELION_SINGLE_PRECISION
 TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest", "[v509][p1a02][gpu]")
 {
-	if (sizeof(RFLOAT) != sizeof(double))
-		return;
-	if (!hasUsableCudaDeviceW5())
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	const int K = 2;
 	const int ori = 16;
@@ -553,11 +555,11 @@ TEST_CASE("P1A-02 VdamGpuState releases stale clean GPU state on failed ingest",
 	CHECK(readback[1][ref_elems - 1] == Approx(7.50).margin(1e-12));
 	st.release();
 }
+#endif
 
 TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64 particles", "[v509][p4a01][gpu]")
 {
-	if (!hasUsableCudaDeviceW5())
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	const int s = 64;
 	const int sh = s / 2 + 1;
@@ -707,8 +709,7 @@ TEST_CASE("P4A-01 GPU polishing Stage1d has no h_params_pin staging race for >64
 
 TEST_CASE("P1B-01 skip_align wavg_bp warp reduction matches sigma2 sum for all nr_shells", "[v509][p1b01][gpu]")
 {
-	if (!hasUsableCudaDeviceW5())
-		return;
+	REQUIRE(hasUsableCudaDeviceW5());
 
 	for (int ref_dim : {2, 3})
 	{

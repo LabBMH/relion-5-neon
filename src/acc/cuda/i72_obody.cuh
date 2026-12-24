@@ -26,14 +26,14 @@
 #include <cstdlib>
 #include <mutex>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace i72g
 {
 
 inline int mode()
 {
-	static const int m = [] { const char *e = std::getenv("RELION_I72_GPU"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
-	return m;
+	return neon_env::mode("RELION_I72_GPU", 1, 2);
 }
 
 const int MAXB = 15;   // other bodies per target handled on the GPU; more falls back to the host
@@ -256,8 +256,7 @@ inline void debugOne(Body b, int Y, int X, const double *host, cudaStream_t s)
 // (runs/I72/g2-r4: U7 +0.55 s, U1 -0.15 s against G1 only), so it is not a default there; FP64-strong devices unmeasured.
 inline int devMode()
 {
-	static const int m = [] { const char *e = std::getenv("RELION_I72_DEV"); return (e != NULL && *e) ? std::atoi(e) : 0; }();
-	return m;
+	return neon_env::mode("RELION_I72_DEV", 0, 2);
 }
 
 #define I72_PI 3.14159265358979323846

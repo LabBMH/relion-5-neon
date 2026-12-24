@@ -6,6 +6,7 @@
  * stack operations (relion_preprocess / relion_preprocess_mpi).
  *
  ***************************************************************************/
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_preprocess.h"
 
 #ifdef _CUDA_ENABLED
@@ -36,31 +37,17 @@ constexpr double kPi = 3.14159265358979323846264338327950288;
 
 inline bool isStockParityEnvSet()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+	return neon_env::stockParity();
 }
 
 inline bool isGpuPreprocessDisabled()
 {
-	if (isStockParityEnvSet())
-		return true;
-	const char *env = std::getenv("RELION_NO_GPU_PREPROCESS");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_PREPROCESS");
 }
 
 inline int getCudaPreprocessOptMode()
 {
-	if (isStockParityEnvSet())
-		return 0;
-	const char *env = std::getenv("RELION_PREPROCESS_OPT");
-	if (env == NULL || env[0] == '\0')
-		return 1;
-	int v = std::atoi(env);
-	if (v < 0) return 0;
-	if (v > 2) return 2;
-	return v;
+	return neon_env::mode("RELION_PREPROCESS_OPT", 1, 2);
 }
 
 struct DustEventCompact

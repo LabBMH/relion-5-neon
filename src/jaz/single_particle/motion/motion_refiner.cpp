@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "motion_refiner.h"
+#include "src/neon_env.h"
 
 #include <src/mpi.h>
 #include <src/jaz/optimization/lbfgs.h>
@@ -62,10 +63,7 @@ inline bool isMotionRefinerMpiActive()
 
 inline bool isNoGpuMotionEnvSet()
 {
-	const char *env = std::getenv("RELION_NO_GPU_MOTION");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_MOTION");
 }
 } // anonymous namespace
 

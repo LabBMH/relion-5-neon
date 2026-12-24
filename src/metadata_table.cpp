@@ -60,6 +60,7 @@
 #include <omp.h>
 #endif
 #include "src/metadata_table.h"
+#include "src/neon_env.h"
 #include "src/metadata_label.h"
 
 namespace
@@ -2133,7 +2134,7 @@ void MetaDataTable::write(const FileName &fn_out) const
 	std::unique_ptr<char[]> io_buf(new char[buf_sz]);
 	std::ofstream  fh;
 	fh.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));
-	FileName fn_tmp = fn_out + ".tmp";
+	FileName fn_tmp = neon_env::uniqueTmpPath(fn_out);
 	fh.open((fn_tmp).c_str(), std::ios::out);
 	if (!fh)
 		REPORT_ERROR( (std::string)"MetaDataTable::write: cannot write to file: " + fn_out);
@@ -3297,8 +3298,8 @@ void writeMultipleTablesToStar(std::vector<MetaDataTable> &MDins, FileName fn_ou
     const size_t buf_sz = std::max(kMinBuf, std::min(kMaxBuf, est_bytes));
     std::unique_ptr<char[]> io_buf(new char[buf_sz]);
 
-    // Write to temporary file first
-    FileName fn_tmp = fn_out + ".tmp";
+    // Write to collision-free temporary file first (safe under concurrent multi-node MPI writes)
+    FileName fn_tmp = neon_env::uniqueTmpPath(fn_out);
 
     std::ofstream fh;
     fh.rdbuf()->pubsetbuf(io_buf.get(), static_cast<std::streamsize>(buf_sz));

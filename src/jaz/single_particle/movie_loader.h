@@ -7,6 +7,7 @@
 #include <src/jaz/image/buffered_image.h>
 #include <src/renderEER.h>
 #include <src/acc/settings.h>
+#include "src/neon_env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -510,16 +511,7 @@ class MovieLoader
 			//   0 = off, 1 = on (default), 2 = live self-check verifying prefetched bytes vs direct read
 			static inline int getMoviePrefetchMode()
 			{
-				static const int mode = []() -> int {
-					const char *e = std::getenv("RELION_MOVIE_PREFETCH");
-					if (e == NULL || e[0] == '\0')
-						return 1;
-					int v = std::atoi(e);
-					if (v < 0) return 0;
-					if (v > 2) return 2;
-					return v;
-				}();
-				return mode;
+				return neon_env::mode("RELION_MOVIE_PREFETCH", 1, 2);
 			}
 
 			void enqueue(const Request &req)

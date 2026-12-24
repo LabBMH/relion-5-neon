@@ -167,6 +167,52 @@ TEST_CASE("W3A: Active-pixel projectActiveFused3D, rotate2DActiveFused, rotate3D
 			CHECK(std::fabs(A_row[(size_t)(2 * k + 1)] - (double)Fref.data[idx].imag) <= tol * std::max(1.0, std::fabs((double)Fref.data[idx].imag)));
 		}
 	}
+
+	// 3) 3D ref -> 3D rotated volume (M04: exercises rotate3DActiveFused & Friedel-conjugate sign)
+	{
+		const int N = 16;
+		Projector P3(N, TRILINEAR, 2, 10, 3);
+		MultidimArray<RFLOAT> vol(N, N, N), dummy;
+		vol.setXmippOrigin();
+		FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(vol)
+			DIRECT_A3D_ELEM(vol, k, i, j) = (RFLOAT)(sin(0.23 * k + 0.17 * i - 0.19 * j) + 0.4 * cos(0.31 * k - 0.11 * j));
+		P3.computeFourierTransformMap(vol, dummy, N, 1);
+
+		const int zdim = N, ydim = N, xdim = N / 2 + 1;
+		MultidimArray<Complex> Fref(zdim, ydim, xdim);
+		MultidimArray<RFLOAT> Fctf(zdim, ydim, xdim), Minv(zdim, ydim, xdim);
+		for (long int n = 0; n < MULTIDIM_SIZE(Minv); n++)
+		{
+			Fctf.data[n] = (RFLOAT)(0.6 + 0.3 * cos(0.11 * n));
+			Minv.data[n] = (n % 4 == 0) ? (RFLOAT)0.0 : (RFLOAT)(0.25 + 0.1 * (n % 5));
+		}
+		Matrix2D<RFLOAT> A;
+		Euler_angles2matrix(41.0, 68.0, 117.0, A, false);
+		Fref.initZeros();
+		P3.rotate3D(Fref, A);
+
+		cpu_refine::ActivePixelList act;
+		act.build3D(zdim, ydim, xdim, Minv.data, false);
+		REQUIRE(act.n_act > 0);
+		std::vector<double> A_row((size_t)(2 * act.n_act));
+		double ref_norm = 0.0, ref_sum2 = 0.0;
+		const double myscale = 1.21;
+		cpu_refine::rotate3DActiveFused(P3, A, act, Fctf.data, myscale, A_row.data(), ref_norm, ref_sum2);
+
+		double exp_norm = 0.0, max_err = 0.0;
+		for (int k = 0; k < act.n_act; k++)
+		{
+			const int idx = act.flat_idx[(size_t)k];
+			const double cs = (double)Fctf.data[idx] * myscale;
+			const double rr = (double)Fref.data[idx].real * cs;
+			const double ri = (double)Fref.data[idx].imag * cs;
+			max_err = std::max(max_err, std::fabs(A_row[(size_t)(2 * k)]     - rr) / std::max(1.0, std::fabs(rr)));
+			max_err = std::max(max_err, std::fabs(A_row[(size_t)(2 * k + 1)] - ri) / std::max(1.0, std::fabs(ri)));
+			exp_norm += 0.5 * (double)Minv.data[idx] * (rr * rr + ri * ri);
+		}
+		CHECK(max_err <= tol);
+		CHECK(std::fabs(ref_norm - exp_norm) <= tol * std::max(1.0, std::fabs(exp_norm)));
+	}
 }
 
 TEST_CASE("W3B: Universal BPrefHybridContext (2D lock-free + 3D core/slab + VDAM 2*K) multi-thread parity", "[v509][cpu_refine][w3]")
@@ -206,13 +252,15 @@ TEST_CASE("W3B: Universal BPrefHybridContext (2D lock-free + 3D core/slab + VDAM
 			bp_stock[s % K].set2DFourierTransform(imgs[s], As[s], &wts[s]);
 		}
 
+		std::atomic<int> bp_fails{0};
 		#pragma omp parallel for num_threads(4) schedule(static)
 		for (int s = 0; s < n_slices; s++)
 		{
 			const int tid = omp_get_thread_num();
 			const bool ok = bp_hyb[s % K].set2DFourierTransformHybrid(s % K, imgs[s], As[s], &wts[s], &ctx, tid, false);
-			REQUIRE(ok);
+			if (!ok) bp_fails.fetch_add(1, std::memory_order_relaxed);
 		}
+		REQUIRE(bp_fails.load() == 0);
 		ctx.mergeAllCores(bp_hyb);
 
 		for (int c = 0; c < K; c++)
@@ -257,13 +305,15 @@ TEST_CASE("W3B: Universal BPrefHybridContext (2D lock-free + 3D core/slab + VDAM
 			bp_stock[s % K].set2DFourierTransform(imgs[s], As[s], &wts[s]);
 		}
 
+		std::atomic<int> bp_fails{0};
 		#pragma omp parallel for num_threads(4) schedule(static)
 		for (int s = 0; s < n_slices; s++)
 		{
 			const int tid = omp_get_thread_num();
 			const bool ok = bp_hyb[s % K].set2DFourierTransformHybrid(s % K, imgs[s], As[s], &wts[s], &ctx, tid, false);
-			REQUIRE(ok);
+			if (!ok) bp_fails.fetch_add(1, std::memory_order_relaxed);
 		}
+		REQUIRE(bp_fails.load() == 0);
 		ctx.mergeAllCores(bp_hyb);
 
 		for (int c = 0; c < K; c++)

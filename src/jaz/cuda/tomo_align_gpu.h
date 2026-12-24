@@ -10,6 +10,7 @@
 #include <src/jaz/gravis/t3Vector.h>
 #include <src/jaz/gravis/t4Matrix.h>
 #include <src/jaz/tomography/prediction.h>
+#include "src/neon_env.h"
 
 class Tomogram;
 class ParticleSet;
@@ -85,24 +86,11 @@ struct AlignGpuLbfgsConfig
 // Forced to 0 under RELION_STOCK_PARITY=1 or RELION_TOMO_ALIGN_GPU=0.
 inline int tomoAlignGpuOptMode()
 {
-	static const int mode = []() -> int {
-		const char* sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-
-		const char* ag = std::getenv("RELION_TOMO_ALIGN_GPU");
-		if (ag && ag[0] != '\0' && std::atoi(ag) <= 0)
-			return 0;
-
-		const char* val = std::getenv("RELION_TOMO_ALIGN_GPU_OPT");
-		if (!val || val[0] == '\0')
-			return 1;
-		int parsed = std::atoi(val);
-		if (parsed < 0) parsed = 0;
-		if (parsed > 2) parsed = 2;
-		return parsed;
-	}();
-	return mode;
+	if (neon_env::stockParity())
+		return 0;
+	if (!neon_env::flag("RELION_TOMO_ALIGN_GPU", true, /*honor_parity=*/false))
+		return 0;
+	return neon_env::mode("RELION_TOMO_ALIGN_GPU_OPT", 1, 2);
 }
 
 #ifdef _CUDA_ENABLED

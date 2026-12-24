@@ -43,6 +43,7 @@
  ***************************************************************************/
 
 #include "src/ctf.h"
+#include "src/neon_env.h"
 #include "src/args.h"
 #include "src/fftw.h"
 #include "src/metadata_table.h"
@@ -293,14 +294,7 @@ private:
 
 inline int ctfPrepMode()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-		return 0;
-	const char *p = std::getenv("RELION_CPU_SKIP_ALIGN_PREP");
-	if (p == nullptr || p[0] == '\0')
-		return 1;
-	const int m = std::atoi(p);
-	return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+	return neon_env::mode("RELION_CPU_SKIP_ALIGN_PREP", 1, 2);
 }
 
 CtfPadPlanCache &getCtfPadPlanCache()

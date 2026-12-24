@@ -196,7 +196,8 @@ public:
             if (MAT_XSIZE(*this)!=MAT_XSIZE(op1) ||
                 MAT_YSIZE(*this)!=MAT_YSIZE(op1))
                 resize(op1);
-            memcpy(mdata,op1.mdata,op1.mdim*sizeof(T));
+            if (op1.mdim > 0)
+                memcpy(mdata,op1.mdata,op1.mdim*sizeof(T));
         }
 
         return *this;

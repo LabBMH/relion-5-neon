@@ -28,6 +28,7 @@
 #endif
 
 #include "src/error.h"
+#include "src/neon_env.h"
 
 #ifdef __linux__
 #include <unistd.h>
@@ -41,11 +42,7 @@ namespace neon_peer {
 
 inline int peerMemoryMode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_PEER_MEMORY");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_PEER_MEMORY", 1, 2);
 }
 
 inline int peerThreads(int cap = 16)

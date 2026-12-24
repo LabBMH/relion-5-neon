@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "src/neon_env.h"
 
 struct A2PriorCache
 {
@@ -28,8 +29,7 @@ struct A2PriorCache
 
 	static bool enabled()
 	{
-		static const bool on = [] { const char *e = std::getenv("RELION_A2_PRIOR_CACHE"); return !(e != nullptr && e[0] == '0'); }();
-		return on;
+		return neon_env::flag("RELION_A2_PRIOR_CACHE", true);
 	}
 	void release()
 	{

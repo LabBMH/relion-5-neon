@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <string>
 #include <sys/types.h>
+#include "src/neon_env.h"
 
 namespace relion_cache
 {
@@ -60,19 +61,7 @@ int getMode();
 //   Respects RELION_STOCK_PARITY=1 -> 0.
 inline int tomoIoOptMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *env = std::getenv("RELION_TOMO_IO_OPT");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_TOMO_IO_OPT", 1, 2);
 }
 
 // Reload environment configuration (RELION_LOCAL_CACHE, RELION_LOCAL_CACHE_DIR,

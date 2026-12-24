@@ -7,6 +7,7 @@
 #define RELION_MPI_SHM_UTIL_H_
 
 #include <mpi.h>
+#include "src/neon_env.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -118,8 +119,7 @@ inline bool canAllocateSharedWindow(MPI_Comm shm_comm, size_t bytes)
 		return false;
 
 	int local_ok = 1;
-	const char *disable_env = std::getenv("RELION_MPI_SHM_DISABLE");
-	if (disable_env != NULL && disable_env[0] != '\0' && std::atoi(disable_env) != 0)
+	if (neon_env::disableFlag("RELION_MPI_SHM_DISABLE"))
 	{
 		local_ok = 0;
 	}

@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <vector>
 #include <iostream>
+#include "src/neon_env.h"
 #include <fstream>
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
@@ -694,12 +695,8 @@ namespace i86wg {
 
 inline int groupSize()
 {
-	static const int g = [] {
-		const char *e = std::getenv("RELION_I86_WGRP");
-		const int v = (e && *e) ? std::atoi(e) : 8;
-		return (v <= 1) ? 1 : (v >= 8 ? 8 : (v >= 4 ? 4 : 2));
-	}();
-	return g;
+	const int v = NEON_ENV_CACHED_INT("RELION_I86_WGRP", 8, 1, 8, true);
+	return (v <= 1) ? 1 : (v >= 8 ? 8 : (v >= 4 ? 4 : 2));
 }
 
 inline size_t smemBytes(int wg, unsigned long T, bool tabchk)

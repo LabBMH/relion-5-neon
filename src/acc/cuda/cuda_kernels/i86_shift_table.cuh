@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
 
 namespace i86tab {
@@ -51,11 +52,7 @@ struct CtxGuard
 
 inline int mode()
 {
-	static const int m = [] {
-		const char *e = std::getenv("RELION_I86_TAB");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_I86_TAB", 1, 2);
 }
 
 constexpr size_t kMaxDynSmem = 47 * 1024;
@@ -64,11 +61,7 @@ inline bool wavgTabFits(unsigned long T) { return (size_t)4 * T * sizeof(XFLOAT)
 
 inline int bp8Col()
 {
-	static const int m = [] {
-		const char *e = std::getenv("RELION_I86_BP8COL");
-		return (e && *e) ? std::atoi(e) : 2;
-	}();
-	return m;
+	return neon_env::mode("RELION_I86_BP8COL", 2, 2);
 }
 constexpr unsigned long kBp8ColMaxBytes = 38 * 1024;
 inline bool bp8ColFits(unsigned long T) { return T * 128 * 8 <= kBp8ColMaxBytes; }

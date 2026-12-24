@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/acc_ptr.h"
 
@@ -31,8 +32,7 @@ namespace h7s10
 
 inline int mode()
 {
-	static const int m = [] { const char *e = std::getenv("RELION_H7_S10"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
-	return m;
+	return neon_env::mode("RELION_H7_S10", 1, 2);
 }
 inline bool enabled() { return mode() != 0; }
 inline bool checking() { return mode() == 2; }

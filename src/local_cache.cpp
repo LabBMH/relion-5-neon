@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 
+#include "src/neon_env.h"
 #include "src/local_cache.h"
 
 #include <algorithm>
@@ -363,19 +364,9 @@ bool queryFsSpace(const std::string &path, uint64_t &total_bytes, uint64_t &avai
 void loadConfigLocked()
 {
 	Config c;
-	const char *mode_env = std::getenv("RELION_LOCAL_CACHE");
-	if (mode_env != nullptr && mode_env[0] != '\0')
-	{
-		int v = std::atoi(mode_env);
-		c.mode = (v < 0) ? 0 : ((v > 2) ? 2 : v);
-	}
-	else
-	{
-		c.mode = 1;
-	}
+	c.mode = neon_env::mode("RELION_LOCAL_CACHE", 1, 2);
 
-	const char *force_env = std::getenv("RELION_LOCAL_CACHE_FORCE_LOCAL");
-	c.force_local = (force_env != nullptr && std::atoi(force_env) != 0);
+	c.force_local = neon_env::flag("RELION_LOCAL_CACHE_FORCE_LOCAL", false, /*honor_parity=*/false);
 
 	const char *dir_env = std::getenv("RELION_LOCAL_CACHE_DIR");
 	if (c.mode > 0 && dir_env != nullptr && dir_env[0] != '\0')
@@ -479,8 +470,7 @@ void loadConfigLocked()
 	c.fsync_blobs = (tomoIoOptMode() == 0);
 	if (!c.fsync_blobs)
 	{
-		const char *fs_env = std::getenv("RELION_LOCAL_CACHE_FSYNC");
-		if (fs_env != nullptr && fs_env[0] != '\0' && std::atoi(fs_env) != 0)
+		if (neon_env::flag("RELION_LOCAL_CACHE_FSYNC", false, /*honor_parity=*/false))
 			c.fsync_blobs = true;
 		else if (currentBootId().empty())
 			c.fsync_blobs = true; // Non-Linux fallback when boot_id is unavailable

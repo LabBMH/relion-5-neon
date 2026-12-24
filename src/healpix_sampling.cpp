@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include <algorithm>
 #include "src/healpix_sampling.h"
+#include "src/neon_env.h"
 #include "src/helix.h"
 #include "src/acc/cuda/cuda_helix.h"
 //#define DEBUG_SAMPLING
@@ -246,7 +247,7 @@ void HealpixSampling::write(FileName fn_out)
 	FileName fn_tmp;
 
     fn_tmp = fn_out + "_sampling.star";
-    const FileName fn_tmp_stage = fn_tmp + ".tmp";
+    const FileName fn_tmp_stage = neon_env::uniqueTmpPath(fn_tmp);
     fh.open((fn_tmp_stage).c_str(), std::ios::out);
     if (!fh)
         REPORT_ERROR( (std::string)"HealpixSampling::write: Cannot write file: " + fn_tmp_stage);
@@ -1098,10 +1099,7 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
 			if (!use_query_disc)
 			{
 				// Wave 14A (D4a): 64-dir AABB block pruning for linear/bimodal/near-pole/wide fallback
-				static const int d4_nzp_bbox_mode = []() {
-					const char *e = std::getenv("RELION_NZP_BBOX");
-					return (e && *e) ? std::atoi(e) : 1;
-				}();
+				const int d4_nzp_bbox_mode = NEON_ENV_CACHED_MODE("RELION_NZP_BBOX", 1, 2);
 				const bool can_cos_prefilter = !do_bimodal_search_psi && (max_ang_deg < 179.9);
 				const bool can_aabb_prune = (d4_nzp_bbox_mode > 0) && have_cache &&
 					!cached_dir_bbox.empty() && (n_dirs > 128) &&
@@ -2509,10 +2507,7 @@ void HealpixSampling::getOrientations(long int idir, long int ipsi, int oversamp
 	{
 		// Wave 14A (D4b, adapted from moritztng/tt-cryo relion5-get-orient-fast):
 		// Cache Healpix_Base per thread & oversampled order to avoid reconstructing it on every orientation.
-		static const bool d4_get_orient_fast = []() {
-			const char *e = std::getenv("RELION_GET_ORIENT_FAST");
-			return !(e && *e && std::atoi(e) == 0);
-		}();
+		const bool d4_get_orient_fast = NEON_ENV_CACHED_FLAG("RELION_GET_ORIENT_FAST", true);
 		const int over_order = oversampling_order + healpix_order;
 		Healpix_Base *hp_over_ptr = NULL;
 		Healpix_Base local_hp_over;
@@ -2563,10 +2558,7 @@ void HealpixSampling::getOrientations(long int idir, long int ipsi, int oversamp
 	// Random perturbation
 	if (ABS(random_perturbation) > 0.)
 	{
-		static const bool d4_get_orient_fast = []() {
-			const char *e = std::getenv("RELION_GET_ORIENT_FAST");
-			return !(e && *e && std::atoi(e) == 0);
-		}();
+		const bool d4_get_orient_fast = NEON_ENV_CACHED_FLAG("RELION_GET_ORIENT_FAST", true);
 		RFLOAT myperturb = random_perturbation * getAngularSampling();
 		if (is_3D && d4_get_orient_fast)
 		{

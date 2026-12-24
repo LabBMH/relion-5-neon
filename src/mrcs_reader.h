@@ -33,6 +33,8 @@
 #include "src/image.h"
 #include "src/local_cache.h"
 
+#include "src/neon_env.h"
+
 namespace MrcsFastReader
 {
 
@@ -42,16 +44,7 @@ namespace MrcsFastReader
 //   2 = v5.1 optimized + live bitwise self-check against stock Image::readFromOpenFile
 inline int getIoNfsOptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_IO_NFS_OPT");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_IO_NFS_OPT", 1, 2);
 }
 
 inline size_t getMaxCoalesceGapBytes()

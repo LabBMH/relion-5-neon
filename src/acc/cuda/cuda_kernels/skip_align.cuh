@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_settings.h"
 #ifndef ACC_DOUBLE_PRECISION
 #include "src/acc/cuda/bp_compact.h"
@@ -22,19 +23,7 @@
 // Respects RELION_STOCK_PARITY=1 -> 0.
 inline int skipAlignDbufMode()
 {
-	static const int mode = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_SKIP_ALIGN_DBUF");
-		if (e == nullptr || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_SKIP_ALIGN_DBUF", 1, 2);
 }
 
 struct SkipAlignBPParam

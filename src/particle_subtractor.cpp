@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "src/particle_subtractor.h"
+#include "src/neon_env.h"
 #include "src/mpi.h"
 #include "src/mrcs_reader.h"
 #include "src/mrcs_writer.h"
@@ -77,18 +78,12 @@ inline void abortJobCleanly()
 
 inline bool isStockParityEnvSet()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+	return neon_env::stockParity();
 }
 
 inline bool isNoGpuSubtractEnvSet()
 {
-	if (isStockParityEnvSet())
-		return true;
-	const char *env = std::getenv("RELION_NO_GPU_SUBTRACT");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_SUBTRACT");
 }
 
 inline int getSubtractOptMode()

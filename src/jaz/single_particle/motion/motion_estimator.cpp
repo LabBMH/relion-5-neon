@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "motion_estimator.h"
+#include "src/neon_env.h"
 #include "motion_helper.h"
 #include "gp_motion_fit.h"
 #include "motion_refiner.h"
@@ -73,11 +74,7 @@ inline void abortMotionJobCleanly()
 
 inline int parseEnvMode012(const char* name, int defaultVal)
 {
-	const char* v = std::getenv(name);
-	if (!v || v[0] == '\0') return defaultVal;
-	if (std::strcmp(v, "0") == 0) return 0;
-	if (std::strcmp(v, "2") == 0) return 2;
-	return 1;
+	return neon_env::mode(name, defaultVal, 2);
 }
 } // anonymous namespace
 

@@ -25,6 +25,7 @@
 #include <vector>
 #include <omp.h>
 #include "src/mask.h"
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_helix.h"
 
 namespace
@@ -87,13 +88,7 @@ struct SoftMaskCosLut
 
 inline bool maskUseRadialLut()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-		return false;
-	const char *p = std::getenv("RELION_CPU_SKIP_ALIGN_PREP");
-	if (p != nullptr && p[0] != '\0' && std::atoi(p) == 0)
-		return false;
-	return true;
+	return neon_env::flag("RELION_CPU_SKIP_ALIGN_PREP", true);
 }
 } // anonymous namespace
 

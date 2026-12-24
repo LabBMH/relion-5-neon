@@ -2,6 +2,7 @@
 #include <sys/time.h>
 #include <stdio.h>
 #include <time.h>
+#include "src/neon_env.h"
 #include <math.h>
 #include <ctime>
 #include <vector>
@@ -216,7 +217,7 @@ void MlDeviceBundle::clearLayered2DProjector()
 void MlDeviceBundle::buildLayered2DProjector()
 {
 	layered2DValid = false;
-	if (std::getenv("RELION_NO_LAYERED_2D") != NULL ||
+	if (neon_env::disableFlag("RELION_NO_LAYERED_2D") ||
 	    baseMLO->mymodel.ref_dim != 2 ||
 	    baseMLO->mymodel.nr_bodies != 1 ||
 	    projectors.size() <= 1 ||
@@ -461,7 +462,7 @@ bool MlDeviceBundle::prepareProjectorTexturesForDirectUpload2D(
 
 	// Prepare or reuse layered2DArray/layered2DTex so GPU direct upload populates it directly
 	layered2DValid = false;
-	if (std::getenv("RELION_NO_LAYERED_2D") == NULL && nr_proj > 1)
+	if (!neon_env::disableFlag("RELION_NO_LAYERED_2D") && nr_proj > 1)
 	{
 		cudaDeviceProp prop;
 		if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess &&
@@ -1525,7 +1526,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 	                           && baseMLO->mymodel.data_dim == 2
 	                           && !baseMLO->do_focused_subtract
 	                           && !baseMLO->do_focused_center_pivot
-	                           && std::getenv("RELION_NO_GPU_SKIP_ALIGN_PREP") == NULL);
+	                           && !neon_env::disableFlag("RELION_NO_GPU_SKIP_ALIGN_PREP"));
 
 	// 1. Prepare per-particle descriptors (fast metadata-only on GPU-prep path, or full CPU FFT/CTF fallback)
 	std::vector<SkipAlignPreparedPart> prepared((size_t)n_pool);
@@ -2470,13 +2471,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					// Live self-check for RELION_SKIP_ALIGN_EXT=2 when strict_highres_exp shrinks diff2 grid (eff_coarseY < imgY)
 					if (eff_coarseY < imgY)
 					{
-						static const int skip_align_ext_chk = []() {
-							const char *sp = std::getenv("RELION_STOCK_PARITY");
-							if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-								return 0;
-							const char *e = std::getenv("RELION_SKIP_ALIGN_EXT");
-							return (e != NULL && e[0] != '\0') ? std::atoi(e) : 1;
-						}();
+						const int skip_align_ext_chk = neon_env::mode("RELION_SKIP_ALIGN_EXT", 1, 2);
 						static std::atomic<int> sa_ext_chk_cnt(0);
 						if (skip_align_ext_chk == 2 && sa_ext_chk_cnt.fetch_add(1) < 8)
 						{

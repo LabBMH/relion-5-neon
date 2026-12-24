@@ -49,16 +49,16 @@
 #include <src/jaz/single_particle/img_proc/image_op.h>
 #include <src/jaz/single_particle/new_ft.h>
 #include "src/funcs.h"
+#include "src/neon_env.h"
 
 namespace
 {
 
 static bool isMotionCorrEnvFlagTrue(const char *name)
 {
-	const char *env = std::getenv(name);
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	if (std::strcmp(name, "RELION_STOCK_PARITY") == 0)
+		return neon_env::stockParity();
+	return neon_env::disableFlag(name);
 }
 
 // SPA-U3 runtime toggle: RELION_MC_GPU_PIPE=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1)
@@ -67,15 +67,7 @@ static int getMcGpuPipeEnvMode()
 #ifndef _CUDA_ENABLED
 	return 0;
 #else
-	if (isMotionCorrEnvFlagTrue("RELION_STOCK_PARITY"))
-		return 0;
-	const char *env = std::getenv("RELION_MC_GPU_PIPE");
-	if (env == NULL || env[0] == '\0')
-		return 1;
-	const int v = std::atoi(env);
-	if (v <= 0) return 0;
-	if (v >= 2) return 2;
-	return 1;
+	return neon_env::mode("RELION_MC_GPU_PIPE", 1, 2);
 #endif
 }
 

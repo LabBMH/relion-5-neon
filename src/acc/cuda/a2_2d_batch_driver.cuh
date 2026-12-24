@@ -33,6 +33,7 @@
  *                        cache, coalesced D10/D8 H2D/D2H, k_scatterProj2DPitched (=2: self-check)
  */
 
+#include "src/neon_env.h"
 #include "src/acc/cuda/a2_batch.cuh"
 
 #if A2_COMPILED
@@ -72,26 +73,14 @@ inline double envDouble(const char *name, double dflt)
 
 inline int mode()
 {
-	static const int m = []() {
-		int v = envInt("RELION_A2_2D", 1);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_A2_2D", 1, 2);
 }
 inline bool enabled()  { return mode() != 0; }
 inline bool checking() { return mode() == 2; }
 
 inline int e1Mode()
 {
-	static const int m = []() {
-		int v = envInt("RELION_E1_2D", 1);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_E1_2D", 1, 2);
 }
 inline bool e1Enabled()  { return e1Mode() != 0; }
 inline bool e1Checking() { return e1Mode() == 2; }
@@ -118,48 +107,30 @@ inline size_t maxCacheBytes()
 	return b;
 }
 
-inline int tf32On()      { static const int v = envInt("RELION_A2_2D_TF32", 1); return v; }
+inline int tf32On()      { return neon_env::mode("RELION_A2_2D_TF32", 1, 1); }
 inline int tf32MinPk()   { static const int v = envInt("RELION_A2_2D_TF32_MIN_PK", 3072); return v; }
-inline int ccTf32On()    { static const int v = envInt("RELION_A2_2D_CC_TF32", 0); return v; }
-inline int rescoreOn()   { static const int v = envInt("RELION_A2_2D_RESCORE", 1); return v; }
+inline int ccTf32On()    { return neon_env::mode("RELION_A2_2D_CC_TF32", 0, 1); }
+inline int rescoreOn()   { return neon_env::mode("RELION_A2_2D_RESCORE", 1, 1); }
 inline float window()    { static const float v = (float)envDouble("RELION_A2_2D_WINDOW", 30.0); return v; }
 inline int rescoreCap()  { static const int v = std::max(256, envInt("RELION_A2_2D_RESCORE_CAP", 32768)); return v; }
-inline int kcompactOn()  { static const int v = envInt("RELION_A2_2D_KCOMPACT", 1); return v; }
+inline int kcompactOn()  { return neon_env::mode("RELION_A2_2D_KCOMPACT", 1, 1); }
 inline int verbose()     { static const int v = envInt("RELION_A2_2D_VERBOSE", 0); return v; }
 
 inline bool stockParityOn()
 {
-	static const bool sp = []() {
-		const char *s = std::getenv("RELION_STOCK_PARITY");
-		return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
-	}();
-	return sp;
+	return neon_env::stockParity();
 }
 
 inline int p2pMode()
 {
-	static const int m = []() {
-		if (stockParityOn()) return 0;
-		int v = envInt("RELION_A2_2D_P2P", 1);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_A2_2D_P2P", 1, 2);
 }
 inline bool p2pEnabled()  { return p2pMode() != 0; }
 inline bool p2pChecking() { return p2pMode() == 2; }
 
 inline int descBatchMode()
 {
-	static const int m = []() {
-		if (stockParityOn()) return 0;
-		int v = envInt("RELION_A2_2D_DESC_BATCH", 1);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_A2_2D_DESC_BATCH", 1, 2);
 }
 inline bool descBatchEnabled()  { return descBatchMode() != 0; }
 inline bool descBatchChecking() { return descBatchMode() == 2; }
@@ -1059,11 +1030,7 @@ inline bool canUseVerifiedP2P(int devDst, int devSrc)
 {
 	if (devDst == devSrc || devDst < 0 || devSrc < 0 || !p2pEnabled())
 		return false;
-	static const bool cuda_p2p_disabled = []() {
-		const char *e = std::getenv("RELION_CUDA_P2P");
-		return (e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
-	}();
-	if (cuda_p2p_disabled)
+	if (!neon_env::flag("RELION_CUDA_P2P", true))
 		return false;
 
 	static std::mutex probe_mu;

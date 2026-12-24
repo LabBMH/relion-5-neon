@@ -49,6 +49,7 @@
 #include <cstring>
 #include <vector>
 #include "src/mpi.h"
+#include "src/neon_env.h"
 
 // maximum amount of data that can be sent in MPI
 // 512 MB is already on a safe side. If this still causes OpenMPI crash,
@@ -459,7 +460,7 @@ void printMpiNodesMachineNames(MpiNode &node, int nthreads)
 {
 	// I93-S4: Gather hostnames on leader and print once without N barriers + sleep(1)
 	// (adapted from genisvalentin/relion, GPLv2). Opt-out: RELION_I93_HOSTLIST=0.
-	static const bool fast_hostlist = !(std::getenv("RELION_I93_HOSTLIST") != nullptr && std::getenv("RELION_I93_HOSTLIST")[0] == '0');
+	const bool fast_hostlist = neon_env::flag("RELION_I93_HOSTLIST", true);
 	if (fast_hostlist)
 	{
 		char name[MPI_MAX_PROCESSOR_NAME];

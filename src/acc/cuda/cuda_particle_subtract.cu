@@ -24,6 +24,7 @@
  *      double buffering + 3-4 slot pinned host ring with non-blocking events
  *
  ***************************************************************************/
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_particle_subtract.h"
 
 #ifdef _CUDA_ENABLED
@@ -56,18 +57,12 @@ constexpr int SUB_SSNR_SHMEM_MAX = 512;
 
 inline bool isStockParityEnvSet()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+	return neon_env::stockParity();
 }
 
 inline bool isGpuSubtractDisabledEnv()
 {
-	if (isStockParityEnvSet())
-		return true;
-	const char *env = std::getenv("RELION_NO_GPU_SUBTRACT");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_SUBTRACT");
 }
 
 inline int computeBatchCapForBox(

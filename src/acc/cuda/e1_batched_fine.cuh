@@ -43,6 +43,7 @@
 #include <limits>
 #include <utility>
 
+#include "src/neon_env.h"
 #include "src/acc/acc_ptr.h"
 #include "src/acc/cuda/custom_allocator.cuh"
 #include "src/acc/cuda/d8_hist_thresh.cuh"
@@ -57,11 +58,7 @@ namespace e1 {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_E1_BATCH_FINE");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_E1_BATCH_FINE", 1, 2);
 }
 
 inline bool enabled()  { return mode() != 0; }
@@ -69,14 +66,7 @@ inline bool checking() { return mode() == 2; }
 
 inline int subTile()
 {
-	static const int s = []() {
-		const char *e = std::getenv("RELION_E1_SUBTILE");
-		int v = (e && *e) ? std::atoi(e) : 4;
-		if (v < 1) v = 1;
-		if (v > 8) v = 8;
-		return v;
-	}();
-	return s;
+	return neon_env::intVal("RELION_E1_SUBTILE", 4, 1, 8, false);
 }
 
 inline long maxStandaloneP()

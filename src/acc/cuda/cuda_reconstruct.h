@@ -31,21 +31,10 @@
  *   2 = live self-check forcing num_slabs=2 on a fitting volume and comparing vs num_slabs=1 (tol <= 1e-12)
  * Forced to 0 when RELION_STOCK_PARITY=1.
  */
+#include "src/neon_env.h"
 inline int cudaReconBpSlabMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *env = std::getenv("RELION_RECON_BP_SLAB");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_RECON_BP_SLAB", 1, 2);
 }
 
 /**

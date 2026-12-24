@@ -60,6 +60,7 @@
 #include <dirent.h>
 #include <sys/file.h>
 #include "src/ml_optimiser.h"
+#include "src/neon_env.h"
 #include "src/cpu_skip_align_kernels.h"
 #include "src/cpu_refine_kernels.h"
 #if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
@@ -102,16 +103,7 @@
 //                   = 2          : parallel + live bit-exact/1e-12 verification against serial path
 static int getInitParMode()
 {
-    const char *sp = std::getenv("RELION_STOCK_PARITY");
-    if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-        return 0;
-    const char *e = std::getenv("RELION_INIT_PAR");
-    if (e == nullptr || e[0] == '\0')
-        return 1;
-    int v = std::atoi(e);
-    if (v < 0) v = 0;
-    if (v > 2) v = 2;
-    return v;
+    return neon_env::mode("RELION_INIT_PAR", 1, 2);
 }
 
 //Some global threads management variables
@@ -593,8 +585,7 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 			fsc_flat[(size_t)c * spec_sz + s] = (double)DIRECT_A1D_ELEM(mymodel.fsc_halves_class[c], s);
 	}
 
-	const char *parity_env = std::getenv("RELION_STOCK_PARITY");
-	const bool stock_parity = (parity_env != NULL && std::string(parity_env) == "1");
+	const bool stock_parity = neon_env::stockParity();
 	const bool want_center = (do_center_classes && (!do_grad_next_iter || iter < grad_ini_iter + grad_inbetween_iter));
 
 	vdam_mstep::VdamStepConfig cfg;
@@ -2462,7 +2453,7 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         fn_tmp = fn_root2+"_optimiser.star";
         std::ostringstream opt_oss;
         std::ostream *opt_out = nullptr;
-        const FileName fn_opt_stage = fn_tmp + ".tmp";
+        const FileName fn_opt_stage = neon_env::uniqueTmpPath(fn_tmp);
         if (async_3d_ckpt)
         {
             opt_out = &opt_oss;
@@ -3819,16 +3810,7 @@ void MlOptimiser::initialiseGeneral(int rank)
         // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
         const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
         const bool helical_skip_ok = (!is_helical_seg || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat()));
-        static const int skip_align_ext_mode = []() {
-            const char *sp = std::getenv("RELION_STOCK_PARITY");
-            if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-                return 0;
-            const char *e = std::getenv("RELION_SKIP_ALIGN_EXT");
-            if (e == NULL || e[0] == '\0')
-                return 1;
-            int m = std::atoi(e);
-            return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-        }();
+        const int skip_align_ext_mode = neon_env::mode("RELION_SKIP_ALIGN_EXT", 1, 2);
         const bool strict_highres_ok = (strict_highres_exp <= 0. || skip_align_ext_mode > 0);
         const bool gpu_skip_align_eligible =
             do_skip_align && !do_skip_rotate &&
@@ -4124,9 +4106,8 @@ void MlOptimiser::initialiseWorkLoad()
         {
             mydata.prepareScratchDirectory(fn_scratch);
             bool also_do_ctfimage = (mymodel.data_dim == 3 && do_ctf_correction);
-            const char *lazy_env = std::getenv("RELION_LAZY_SCRATCH");
             const bool lazy_eligible = (!keep_scratch && !also_do_ctfimage && !mydata.is_3D && !mydata.is_tomo && mymodel.data_dim == 2);
-            const bool want_lazy = lazy_eligible && (lazy_env != NULL && std::string(lazy_env) == "1");
+            const bool want_lazy = lazy_eligible && neon_env::flag("RELION_LAZY_SCRATCH", false);
             if (!(want_lazy && mydata.enableLazyScratch(fn_scratch, keep_free_scratch_Gb, 1)))
                 mydata.copyParticlesToScratch(1, true, also_do_ctfimage, keep_free_scratch_Gb);
         }
@@ -5798,7 +5779,7 @@ void MlOptimiser::iterate()
             const bool can_persist_vdam =
 #ifdef _CUDA_ENABLED
                 (do_gpu && gradient_refine && !is_mpi_run && !do_blush && !do_external_reconstruct &&
-                 std::getenv("RELION_NO_PERSIST_GPU_BUNDLE") == NULL);
+                 !neon_env::disableFlag("RELION_NO_PERSIST_GPU_BUNDLE"));
 #else
                 false;
 #endif
@@ -6482,12 +6463,7 @@ void MlOptimiser::expectation()
     // Async double-buffered pool prefetching for non-MPI 2D parallel-disc-IO runs
     // RELION_VDAM_PREFETCH=0|1|2 (default 1): removes my_nr_particles > nr_pool barrier for do_grad
     // and overlaps iter+1's first pool disk I/O with iter's M-step when subset ordering is deterministic.
-    static const int vdam_prefetch_mode = []() {
-        const char *e = std::getenv("RELION_VDAM_PREFETCH");
-        if (!e || !*e) return 1;
-        int v = std::atoi(e);
-        return (v < 0) ? 0 : ((v > 2) ? 2 : v);
-    }();
+    const int vdam_prefetch_mode = neon_env::mode("RELION_VDAM_PREFETCH", 1, 2);
     struct VdamLookaheadState
     {
         const MlOptimiser *owner = nullptr;
@@ -6539,7 +6515,7 @@ void MlOptimiser::expectation()
     }
     const bool use_async_pool = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3
         && (!mydata.is_tomo || tomo_io_opt)
-        && std::getenv("RELION_NO_POOL_PREFETCH") == NULL
+        && !neon_env::disableFlag("RELION_NO_POOL_PREFETCH")
         && ((vdam_prefetch_mode > 0 && do_grad) || my_nr_particles > (long int)nr_pool)
         && pool_ram_ok);
 
@@ -7347,7 +7323,7 @@ void MlOptimiser::expectationSetup()
         !needs_host_ppref_this_iter &&
         canUseVdamGpuMstepThisIter() &&
         my_fourier_mask == NULL &&
-        std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL)
+        !neon_env::disableFlag("RELION_NO_GPU_DIRECT_PPREF"))
     {
         auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
         const int K = mymodel.nr_classes;
@@ -7564,7 +7540,7 @@ void MlOptimiser::expectationSetup()
              accDataBundles.size() == gpuDevices.size() &&
              allow_mgpu_direct &&
              !needs_host_ppref_this_iter &&
-             std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL);
+             !neon_env::disableFlag("RELION_NO_GPU_DIRECT_PPREF"));
         if (use_gpu_direct_ppref)
         {
             const size_t n_bundles = accDataBundles.size();
@@ -7696,12 +7672,7 @@ void MlOptimiser::expectationSetup()
     // Initialise all weighted sums to zero
     // Wave 14B (D2): On pure GPU non-skip_align paths, GPU bundle 0 overwrites BPref on download,
     // so skip zeroing multi-GB host BPref arrays up front (guarded with bpref_needs_overwrite).
-    static const bool d2_bpref_skip_zero = []() {
-        const char *sp = std::getenv("RELION_STOCK_PARITY");
-        if (sp && *sp && std::atoi(sp) != 0) return false;
-        const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
-        return !(e && *e && std::atoi(e) == 0);
-    }();
+    const bool d2_bpref_skip_zero = neon_env::flag("RELION_BPREF_SKIP_ZERO", true);
     const bool skip_bpref_zero = d2_bpref_skip_zero && do_gpu &&
         !do_skip_align && !do_gpu_skip_align && !do_sycl && !do_cpu && !gpuDevices.empty();
     wsum_model.initZeros(skip_bpref_zero);
@@ -7765,11 +7736,7 @@ void MlOptimiser::expectationSetup()
 // RELION_I85_NOISE_GRID: 0 = off, 1 = on (default), 2 = compare against legacy at each use.
 static int i85NoiseGridMode()
 {
-    static const int mode = [] {
-        const char *env = std::getenv("RELION_I85_NOISE_GRID");
-        return !env || !*env ? 1 : std::atoi(env);
-    }();
-    return mode;
+    return neon_env::mode("RELION_I85_NOISE_GRID", 1, 2);
 }
 
 void MlOptimiser::ThreadWsumAccum::reset(const MlWsumModel &wsum_model, bool track_pdf_dir)
@@ -8307,10 +8274,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             const int e2_min_hp_chunk = helix_e2_chunk ? 2 : 3;
             if (mymodel.orientational_prior_mode == NOPRIOR)
             {
-                static const int a2_batch_env = [] {
-                    const char *e = std::getenv("RELION_A2_BATCH");
-                    return (e && *e) ? std::atoi(e) : 8;
-                }();
+                const int a2_batch_env = neon_env::stockParity() ? 0 : neon_env::intVal("RELION_A2_BATCH", 8, 0, 128, false);
                 target_batch = a2_batch_env;
                 is_local_or_e1 = false;
             }
@@ -8328,10 +8292,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             }
             else
             {
-                static const bool e1_on = [] {
-                    const char *e = std::getenv("RELION_E1_BATCH_FINE");
-                    return (e && *e) ? (std::atoi(e) != 0) : true;
-                }();
+                const bool e1_on = neon_env::flag("RELION_E1_BATCH_FINE", true);
                 long e1_max_p = e2::e1MaxStandaloneP(-1);
                 if (!accDataBundles.empty())
                 {
@@ -8389,15 +8350,8 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
                  mymodel.ref_dim == 2 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
                  !mydata.is_tomo && (!do_helical_refine || relion_helix::gpuOptMode() > 0) && exp_omp_thr > 0)
         {
-            static const int a2_2d_mode_env = [] {
-                const char *e = std::getenv("RELION_A2_2D");
-                return (e && *e) ? std::atoi(e) : 1;
-            }();
-            static const int a2_2d_batch_env = [] {
-                const char *e = std::getenv("RELION_A2_2D_BATCH");
-                int v = (e && *e) ? std::atoi(e) : 16;
-                return (v < 2) ? 2 : ((v > 32) ? 32 : v);
-            }();
+            const int a2_2d_mode_env = neon_env::mode("RELION_A2_2D", 1, 2);
+            const int a2_2d_batch_env = neon_env::intVal("RELION_A2_2D_BATCH", 16, 2, 32, false);
             int target_2d = (a2_2d_mode_env > 0) ? a2_2d_batch_env : 1;
             if (target_2d > 1 && !accDataBundles.empty())
             {
@@ -10193,8 +10147,7 @@ void MlOptimiser::centerClasses()
         return;
 
     RFLOAT offset_range_pix = sampling.offset_range / mymodel.pixel_size;
-    const char *parity_env = std::getenv("RELION_STOCK_PARITY");
-    const bool stock_parity = (parity_env != NULL && std::string(parity_env) == "1");
+    const bool stock_parity = neon_env::stockParity();
 
     bool do_omp_classes = (canParalleliseClasses2D() && nr_threads > 1);
     int n_omp = do_omp_classes ? std::min(nr_threads, mymodel.nr_classes) : 1;
@@ -12355,10 +12308,7 @@ void MlOptimiser::precalculateShiftedImagesCtfsAndInvSigma2s(bool do_also_unmask
     // In GPU/SYCL/ALTCPU on-the-fly shift mode (excluding GPU skip_align CPU fallback),
     // exp_local_Fimgs_shifted is never populated or read. Skip dead windowFourierTransform(exp_Fimg)
     // and vector resize unless needed for CC sqrtXi2, and return early when nothing else needs updating.
-    static const bool d5_precalc_fast = []() {
-        const char *e = std::getenv("RELION_PRECALC_FAST");
-        return !(e && *e && std::atoi(e) == 0);
-    }();
+    const bool d5_precalc_fast = neon_env::flag("RELION_PRECALC_FAST", true);
     const bool acc_onthefly = d5_precalc_fast && !do_shifts_onthefly &&
         ((do_gpu && !do_gpu_skip_align) || do_sycl || do_cpu);
     const bool is_cc_iter = (iter == 1 && do_firstiter_cc) || do_always_cc;

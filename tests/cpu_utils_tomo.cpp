@@ -269,12 +269,15 @@ TEST_CASE("W4: BPrefHybridContext::prepareSingle & mergeAllCoresSingle + LocalSy
 			bp_stock.set2DFourierTransform(imgs[s], As[s], &wts[s]);
 		}
 
+		std::atomic<int> bp_fails{0};
 		#pragma omp parallel for num_threads(4) schedule(static)
 		for (int s = 0; s < n_slices; s++)
 		{
 			const int tid = omp_get_thread_num();
-			REQUIRE(bp_hyb.set2DFourierTransformHybrid(0, imgs[s], As[s], &wts[s], &ctx, tid, false));
+			if (!bp_hyb.set2DFourierTransformHybrid(0, imgs[s], As[s], &wts[s], &ctx, tid, false))
+				bp_fails.fetch_add(1, std::memory_order_relaxed);
 		}
+		REQUIRE(bp_fails.load() == 0);
 		ctx.mergeAllCoresSingle(bp_hyb);
 
 		const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-11 : 1e-4;

@@ -5,6 +5,7 @@
  * GPU FP64 cuFFT acceleration for 3D BackProjector::reconstruct().
  *
  ***************************************************************************/
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/settings.h"
 #include "src/error.h"
@@ -111,10 +112,7 @@ namespace
 
 inline bool isGpuReconstructDisabled()
 {
-	const char *env = std::getenv("RELION_NO_GPU_RECONSTRUCT");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON");
 }
 
 using GpuReconSemGuard = CudaDeviceSemGuard;

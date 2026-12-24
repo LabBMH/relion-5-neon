@@ -33,6 +33,7 @@
 #include "src/assembly.h"
 #include <src/jaz/single_particle/obs_model.h>
 #include "src/time.h"
+#include "src/neon_env.h"
 #include <cstdlib>
 #include <set>
 
@@ -40,8 +41,7 @@
 // RELION_HELIX_STOCK_BUG_COMPAT=1: restore bug-for-bug Stock 5.1.1 helical math (independent of RELION_STOCK_PARITY).
 inline bool relionHelixStockBugCompat()
 {
-	const char *env = std::getenv("RELION_HELIX_STOCK_BUG_COMPAT");
-	return (env != NULL && env[0] != '\0' && std::atoi(env) != 0);
+	return neon_env::flag("RELION_HELIX_STOCK_BUG_COMPAT", false, /*honor_parity=*/false);
 }
 
 // Reset the offset component along the helical axis:

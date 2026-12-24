@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <memory>
 #include <vector>
+#include "src/neon_env.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/acc_ptr.h"
 
@@ -30,8 +31,7 @@ namespace h14
 
 inline int wdiffMode()
 {
-	static const int m = [] { const char *e = std::getenv("RELION_H14_WDIFF"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
-	return m;
+	return neon_env::mode("RELION_H14_WDIFF", 1, 2);
 }
 
 // Pixels of a resolution map (ires >= 0) grouped by shell, pixel order inside a shell (CSR), on the device.

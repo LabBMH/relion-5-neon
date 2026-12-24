@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "src/postprocessing.h"
+#include "src/neon_env.h"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_postprocess.h"
 #include "src/acc/cuda/cuda_mask_create.h"
@@ -1010,10 +1011,7 @@ void Postprocessing::correctRadialAmplitudeDistribution(MultidimArray<RFLOAT > &
 	MultidimArray<RFLOAT> ravg;
 	ravg.initZeros(myradius);
 	radial_count.initZeros(myradius);
-	static const bool stock_parity = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
-	}();
+	const bool stock_parity = neon_env::stockParity();
 	const bool use_omp = (!stock_parity) && (zdim * ydim * xdim > 65536)
 #ifdef _OPENMP
 		&& !omp_in_parallel()

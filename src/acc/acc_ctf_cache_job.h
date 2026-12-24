@@ -5,6 +5,7 @@
 #define ACC_CTF_CACHE_JOB_H_
 
 #include "src/acc/acc_ctf_cache.h"
+#include "src/neon_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,9 +27,8 @@ public:
     explicit Job(unsigned rank, bool worker = true) : rank(rank)
     {
         if (!worker) return;
-        // Q6: on by default (user decision 2026-11-25); RELION_CTF_CACHE=0 disables it.
-        const char *enabled = std::getenv("RELION_CTF_CACHE");
-        if (enabled && std::strcmp(enabled, "0") == 0) return;
+        // Q6: on by default (user decision 2026-11-25); RELION_CTF_CACHE=0 (or RELION_STOCK_PARITY=1) disables it.
+        if (!neon_env::flag("RELION_CTF_CACHE", true)) return;
         // DIAGNOSTICS_DIR: recompute every hit and compare bytes (slow).
         // STATS_DIR: counters only; the cache behaves exactly as in production.
         dir = std::getenv("RELION_CTF_CACHE_DIAGNOSTICS_DIR");

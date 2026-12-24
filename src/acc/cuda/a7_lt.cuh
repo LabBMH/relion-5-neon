@@ -22,18 +22,17 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace a7 {
 
 inline bool enabled()
 {
-	static const bool on = [] { const char *e = std::getenv("RELION_A7_LT"); return !(e != nullptr && e[0] == '0'); }();
-	return on;
+	return neon_env::flag("RELION_A7_LT", true);
 }
 inline bool logOn()
 {
-	static const bool on = [] { const char *e = std::getenv("RELION_A7_LT_LOG"); return e != nullptr && e[0] == '1'; }();
-	return on;
+	return neon_env::flag("RELION_A7_LT_LOG", false, /*honor_parity=*/false);
 }
 
 struct Key

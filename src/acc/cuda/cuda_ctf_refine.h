@@ -36,24 +36,13 @@
 //       GPU-resident 1D solver for decoupled fpfff mode, zero-atomic pixel-stationary Stage B kernels,
 //       double-buffered pinned staging, and skipped redundant compact P2/OP D2H [default]
 //   2 = optimized + live self-check (GPU 1D solver vs liblbfgs; zero-atomic vs legacy Stage B)
+#include "src/neon_env.h"
 inline int getCtfGpuOptMode()
 {
 #ifndef _CUDA_ENABLED
 	return 0;
 #else
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *env = std::getenv("RELION_CTF_GPU_OPT");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_CTF_GPU_OPT", 1, 2);
 #endif
 }
 

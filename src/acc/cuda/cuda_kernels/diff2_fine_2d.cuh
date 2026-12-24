@@ -23,6 +23,7 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include "src/neon_env.h"
 #include "src/acc/acc_ptr.h"
 #include "src/acc/acc_projector.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
@@ -32,15 +33,7 @@ namespace d10_2d {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_D10_2D");
-		if (e == nullptr || *e == '\0') return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_D10_2D", 1, 2);
 }
 
 inline bool enabled()  { return mode() != 0; }
@@ -67,15 +60,7 @@ namespace fine2d {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_FINE_2D");
-		if (e == nullptr || *e == '\0') return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_FINE_2D", 1, 2);
 }
 
 inline bool enabled()  { return mode() != 0; }

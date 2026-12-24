@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "src/neon_env.h"
 #include "src/acc/cuda/bp_compact.h"
 
 namespace e3inner {
@@ -37,16 +38,7 @@ static constexpr size_t kInnerBit = (size_t)1 << 63;
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_E3_BP8_INNER");
-		if (e == nullptr || *e == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_E3_BP8_INNER", 1, 2);
 }
 
 inline bool rExplicitlySet()

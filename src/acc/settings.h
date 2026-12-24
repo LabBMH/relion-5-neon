@@ -2,6 +2,7 @@
 #define ACC_SETTINGS_H_
 
 #include "src/macros.h"
+#include "src/neon_env.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -16,16 +17,7 @@
 //   2 = optimized + live end-to-end numerical self-check against reference host/CUB path
 inline int getVdamPipeOptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_VDAM_PIPE_OPT");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_VDAM_PIPE_OPT", 1, 2);
 }
 
 // Runtime toggle for Refine3D thread-scaling & persistent MPI BPref staging:
@@ -35,16 +27,7 @@ inline int getVdamPipeOptMode()
 //   2 = optimized + live self-check of persistent pinned BPref transfer & thread cap diagnostics
 inline int getRefineThrOptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_REFINE_THR_OPT");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_REFINE_THR_OPT", 1, 2);
 }
 
 inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
@@ -121,16 +104,7 @@ inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 //   2 = live self-check verifying packed BPref reduction, projector broadcast, and recycled pool slices bitwise
 inline int getVdamMgpuOptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_VDAM_MGPU_OPT");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_VDAM_MGPU_OPT", 1, 2);
 }
 
 // Hardware-adaptive concurrent 2D E-step GPU scorer cap per GPU device (honors RELION_MAX_GPU_SCORERS override).
@@ -190,16 +164,7 @@ inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1, int nr_gpus
 //   2 = live self-check comparing slab/pencil FP64 output against reference 3D cuFFT (tol < 1e-11)
 inline int getReconSlabGpuMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_RECON_SLAB_GPU");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_RECON_SLAB_GPU", 1, 2);
 }
 
 // Runtime toggle for v5.0.4 double-buffered 2-stream Z-pencil + pinned host-staged slab overlap
@@ -209,16 +174,7 @@ inline int getReconSlabGpuMode()
 //   2 = live self-check comparing 2-stream slab output against legacy 1-stream slab path on real runs
 inline int getReconSlab2StreamMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_RECON_SLAB_2STREAM");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_RECON_SLAB_2STREAM", 1, 2);
 }
 
 // Runtime toggle for Wave 4A CtfRefine regularization & GPU L-BFGS acceleration
@@ -228,16 +184,7 @@ inline int getReconSlab2StreamMode()
 //   2 = live self-check against stock CPU path (aborts on mismatch)
 inline int getCtfRegFastMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_CTF_REG_FAST");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_CTF_REG_FAST", 1, 2);
 }
 
 // Runtime toggle for Wave 4B Bayesian Polishing GPU async TIFF/ring H2D pipeline
@@ -247,16 +194,7 @@ inline int getCtfRegFastMode()
 //   2 = live self-check against synchronous FP64 path
 inline int getPolishGpuAsyncMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_POLISH_GPU_ASYNC");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_POLISH_GPU_ASYNC", 1, 2);
 }
 
 // Strictly opt-in FP32 precision mode for Bayesian Polishing GPU FFT/correlation
@@ -266,16 +204,7 @@ inline int getPolishGpuAsyncMode()
 //   2 = live self-check comparing FP32 vs exact FP64 per micrograph
 inline int getPolishGpuFp32Mode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_POLISH_GPU_FP32");
-		if (env == nullptr || env[0] == '\0')
-			return 0;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_POLISH_GPU_FP32", 0, 2);
 }
 
 // Runtime toggle for Wave 5A small-L2 (4-6 MB L2) 3D E-step texture locality
@@ -285,16 +214,7 @@ inline int getPolishGpuFp32Mode()
 //   2 = live self-check comparing swizzled vs unswizzled diff2 output
 inline int getSmallL2OptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_SMALL_L2_OPT");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_SMALL_L2_OPT", 1, 2);
 }
 
 // Runtime toggle for Wave 5B MPI Class3D Blush multi-GPU work-stealing
@@ -304,16 +224,7 @@ inline int getSmallL2OptMode()
 //   2 = live self-check verifying parallel vs serial Blush output parity on first owned class
 inline int getBlushMpiParallelMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_BLUSH_MPI_PARALLEL");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_BLUSH_MPI_PARALLEL", 1, 2);
 }
 
 // Runtime toggle for v5.0.4 Multi-Body GPU acceleration (RELION_MULTIBODY_GPU_OPT):
@@ -323,16 +234,7 @@ inline int getBlushMpiParallelMode()
 //   2 = live self-check (compare fused GPU subtraction vs legacy reference path + D10 dense verification)
 inline int getMultibodyGpuOptMode()
 {
-	static const int mode = []() -> int {
-		const char *env = std::getenv("RELION_MULTIBODY_GPU_OPT");
-		if (env == nullptr || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_MULTIBODY_GPU_OPT", 1, 2);
 }
 
 #ifdef ACC_DOUBLE_PRECISION

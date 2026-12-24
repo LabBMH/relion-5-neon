@@ -36,6 +36,7 @@
 #include <thread>
 #include <unordered_map>
 #include "src/exp_model.h"
+#include "src/neon_env.h"
 #include "src/local_cache.h"
 #include "src/mrcs_reader.h"
 #include <sys/statvfs.h>
@@ -2532,7 +2533,7 @@ void Experiment::writeToStream(std::ostream &ofs, bool remove_offset_priors)
 // Write to file atomically so disk-full / I/O errors never truncate an existing STAR file
 void Experiment::write(FileName fn_out, bool remove_offset_priors)
 {
-    const std::string fn_tmp = fn_out + ".tmp";
+    const std::string fn_tmp = neon_env::uniqueTmpPath(fn_out);
     std::vector<char> io_buf(4ULL << 20);
     std::ofstream ofs;
     ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());

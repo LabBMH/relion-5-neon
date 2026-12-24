@@ -30,6 +30,7 @@
 
 #include <src/image.h>
 #include <src/backprojector.h>
+#include "src/neon_env.h"
 #include <src/fftw.h>
 #include <src/funcs.h>
 #include <src/memory.h>
@@ -236,9 +237,7 @@ class ext_recons_parameters
 		// Strictly opt-in: execute ZERO CUDA API calls unless --gpu was explicitly passed
 		if (do_gpu)
 		{
-			const char *no_gpu_env = std::getenv("RELION_NO_GPU_RECON");
-			if (no_gpu_env != NULL && no_gpu_env[0] != '\0' && strcmp(no_gpu_env, "0") != 0 &&
-			    strcmp(no_gpu_env, "false") != 0 && strcmp(no_gpu_env, "FALSE") != 0)
+			if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
 			{
 				use_gpu = false;
 			}

@@ -1,6 +1,7 @@
 /*
 #undef ALTCPU
 #ifdef _CUDA_ENABLED
+#include "src/neon_env.h"
 #include <cuda_runtime.h>
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/cuda_kernels/BP.cuh"
@@ -437,10 +438,7 @@ void generateEulerMatrices(
 	if (start >= end)
 		return;
 
-	static const bool d4_euler_fast = []() {
-		const char *e = std::getenv("RELION_EULER_FAST");
-		return !(e && *e && std::atoi(e) == 0);
-	}();
+	const bool d4_euler_fast = NEON_ENV_CACHED_FLAG("RELION_EULER_FAST", true);
 
 	const bool doL = (L.mdimx == 3 && L.mdimy == 3);
 	const bool doR = (R.mdimx == 3 && R.mdimy == 3);
@@ -1619,14 +1617,9 @@ void runBackProjectKernel(
 #ifdef _CUDA_ENABLED
 			{
 #ifndef ACC_DOUBLE_PRECISION
-				static const int bp8_grad_mode = []() {
-					const char *e = std::getenv("RELION_BP8_GRAD");
-					if (!e || !*e) return 1;
-					int v = std::atoi(e);
-					return (v < 0) ? 0 : ((v > 2) ? 2 : v);
-				}();
-				static const bool bb7_grad_req = !(std::getenv("RELION_BB7_BPAGG") != nullptr && std::getenv("RELION_BB7_BPAGG")[0] == '0');
-				static const bool bp8_grad_env_on = !(std::getenv("RELION_BP8") != nullptr && std::getenv("RELION_BP8")[0] == '0');
+				const int bp8_grad_mode = NEON_ENV_CACHED_MODE("RELION_BP8_GRAD", 1, 2);
+				const bool bb7_grad_req = NEON_ENV_CACHED_FLAG("RELION_BB7_BPAGG", true);
+				const bool bp8_grad_env_on = NEON_ENV_CACHED_FLAG("RELION_BP8", true);
 				const bool use_bp8_grad = (bp8_grad_mode > 0) && bp8_grad_env_on &&
 						relion_cuda::allowsVoltaPaths(relion_cuda::deviceComputeMajor()) && bb7_grad_req &&
 						!accUseOrigBackprojectKernel() && imageCount > 0 &&
@@ -1634,8 +1627,8 @@ void runBackProjectKernel(
 						(translation_num <= BP8_CAP_PAIRS || tomoRefineOptMode() > 0);
 				if (use_bp8_grad)
 				{
-					static const int bp8_split_env = std::getenv("RELION_BP8_SPLIT") ? std::atoi(std::getenv("RELION_BP8_SPLIT")) : 0;
-					static const bool h13_policy = !(std::getenv("RELION_H13_BP8POLICY") != nullptr && std::getenv("RELION_H13_BP8POLICY")[0] == '0');
+					const int bp8_split_env = NEON_ENV_CACHED_INT("RELION_BP8_SPLIT", 0, 0, 1024, true);
+					const bool h13_policy = NEON_ENV_CACHED_FLAG("RELION_H13_BP8POLICY", true);
 					const unsigned npxb = ((unsigned)(imgX * imgY) + BP8_THREADS - 1) / BP8_THREADS;
 					static std::atomic<int> bp8g_nsm_cache[64];
 					static std::atomic<unsigned> bp8g_resident_cache[64];
@@ -2325,15 +2318,15 @@ void runBackProjectKernel(
 					{
 						dim3 grid(((unsigned)(imgX * imgY) + BP_TILED_BLOCK_SIZE - 1) / BP_TILED_BLOCK_SIZE, (unsigned)imageCount);
 						size_t smem = 3 * translation_num * sizeof(XFLOAT);
-						static const bool bb7_requested = !(std::getenv("RELION_BB7_BPAGG") != nullptr && std::getenv("RELION_BB7_BPAGG")[0] == '0');
+						const bool bb7_requested = NEON_ENV_CACHED_FLAG("RELION_BB7_BPAGG", true);
 						const int dev_major = relion_cuda::deviceComputeMajor();
 						const bool bb7 = relion_cuda::allowsVoltaPaths(dev_major) && bb7_requested;
-						static const bool bp8 = !(std::getenv("RELION_BP8") != nullptr && std::getenv("RELION_BP8")[0] == '0');
+						const bool bp8 = NEON_ENV_CACHED_FLAG("RELION_BP8", true);
 						static_assert(i86tab::kBp8MaxT == BP8_CAP_PAIRS, "i86tab::kBp8MaxT must equal BP8_CAP_PAIRS");
 						if (bp8 && bb7 && (translation_num <= BP8_CAP_PAIRS || tomoRefineOptMode() > 0))
 						{
-							static const int bp8_split_env = std::getenv("RELION_BP8_SPLIT") ? std::atoi(std::getenv("RELION_BP8_SPLIT")) : 0;
-							static const bool h13_policy = !(std::getenv("RELION_H13_BP8POLICY") != nullptr && std::getenv("RELION_H13_BP8POLICY")[0] == '0');
+							const int bp8_split_env = NEON_ENV_CACHED_INT("RELION_BP8_SPLIT", 0, 0, 1024, true);
+							const bool h13_policy = NEON_ENV_CACHED_FLAG("RELION_H13_BP8POLICY", true);
 							const unsigned npxb = ((unsigned)(imgX * imgY) + BP8_THREADS - 1) / BP8_THREADS;
 							static std::atomic<int> bp8_nsm_cache[64];
 							int bp8_dev = 0;
@@ -4055,10 +4048,7 @@ void runDiff2KernelFine(
 					{
 						REPORT_ERROR("B2-2 chunked fd2fine launch failed for T > 256 (refusing unsafe full-T fallback)");
 					}
-					static const bool elide = [] {
-						const char *flag = std::getenv("RELION_H7_FINE_ELIDE_BARRIERS");
-						return flag == nullptr || flag[0] == '\0' || flag[0] == '1';
-					}();
+					const bool elide = NEON_ENV_CACHED_FLAG("RELION_H7_FINE_ELIDE_BARRIERS", true);
 					if (shifted != nullptr)
 					{
 						if (elide)
@@ -4101,10 +4091,7 @@ void runDiff2KernelFine(
 #ifdef _CUDA_ENABLED
 			else if (projector.mdlZ != 0 && shifted != nullptr)
 			{
-				static const bool elide = [] {
-					const char *flag = std::getenv("RELION_H7_FINE_ELIDE_BARRIERS");
-					return flag == nullptr || flag[0] == '\0' || flag[0] == '1';
-				}();
+				const bool elide = NEON_ENV_CACHED_FLAG("RELION_H7_FINE_ELIDE_BARRIERS", true);
 				const XFLOAT seed = (XFLOAT)(op.highres_Xi2_img[img_id] / 2.);
 				if (elide)
 					launchFinePre<true>(block_dim, stream, fd3_chunk, eulers, shifted, projector, corr_img,

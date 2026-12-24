@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ml_optimiser_mpi.h"
+#include "src/neon_env.h"
 #include "src/peer_memory.h"
 #include "src/ml_optimiser.h"
 #include "src/acc/cuda/cuda_helix.h"
@@ -75,17 +76,7 @@
 //   2 = live self-check vs synchronous execution (fails loudly on mismatch)
 static int multibodyMstepPipeMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_MULTIBODY_MSTEP_PIPE");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		const int v = std::atoi(e);
-		return v < 0 ? 0 : (v > 2 ? 2 : v);
-	}();
-	return mode;
+	return neon_env::mode("RELION_MULTIBODY_MSTEP_PIPE", 1, 2);
 }
 
 #ifdef _CUDA_ENABLED
@@ -241,8 +232,7 @@ static void bb6WidenAffinity(int nr_threads, int rank, bool is_leader)
 {
 #ifdef __linux__
 	if (is_leader || nr_threads <= 1) return;
-	const char *e = std::getenv("RELION_BB6_AFFINITY");
-	if (e != nullptr && e[0] == '0') return;
+	if (!neon_env::flag("RELION_BB6_AFFINITY", true)) return;
 	cpu_set_t cur;
 	if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
 	const int ncur = CPU_COUNT(&cur);
@@ -323,8 +313,7 @@ static void bb6WidenAffinity(int nr_threads, int rank, bool is_leader)
 // Opt-out: RELION_H11_LEADER_SLEEP=0.
 static bool h11LeaderSleep()
 {
-	static const bool on = !(std::getenv("RELION_H11_LEADER_SLEEP") != nullptr && std::getenv("RELION_H11_LEADER_SLEEP")[0] == '0');
-	return on;
+	return neon_env::flag("RELION_H11_LEADER_SLEEP", true);
 }
 
 static void h11SleepyRecv(MpiNode *node, void *buf, int count, MPI_Datatype type, int source, int tag, MPI_Status &status)
@@ -1583,7 +1572,7 @@ void MlOptimiserMpi::expectation()
 		    mymodel.ref_dim == 3 &&
 		    !gpuDevices.empty() &&
 		    accDataBundles.empty() &&
-		    std::getenv("RELION_NO_GPU_DIRECT_PPREF") == NULL &&
+		    !neon_env::disableFlag("RELION_NO_GPU_DIRECT_PPREF") &&
 		    i102LogLevel() < 2 &&
 		    do_split_random_halves &&
 		    ((node->size - 1) / 2) == 1 &&
@@ -1780,12 +1769,7 @@ void MlOptimiserMpi::expectation()
 					}
 
 					// Remaining MlOptimiser::expectationSetup() steps (exact parity with src/ml_optimiser.cpp)
-					static const bool d2_bpref_skip_zero = []() {
-						const char *sp = std::getenv("RELION_STOCK_PARITY");
-						if (sp && *sp && std::atoi(sp) != 0) return false;
-						const char *e = std::getenv("RELION_BPREF_SKIP_ZERO");
-						return !(e && *e && std::atoi(e) == 0);
-					}();
+					const bool d2_bpref_skip_zero = neon_env::flag("RELION_BPREF_SKIP_ZERO", true);
 					const bool skip_bpref_zero = d2_bpref_skip_zero && do_gpu &&
 						!do_skip_align && !do_gpu_skip_align && !do_sycl && !do_cpu && !gpuDevices.empty();
 					wsum_model.initZeros(skip_bpref_zero);
@@ -2584,7 +2568,7 @@ void MlOptimiserMpi::expectation()
 		use_depth2_pipeline = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3
 			&& (!mydata.is_tomo || tomo_io_opt)
 			&& halt_all_followers_except_this <= 0
-			&& std::getenv("RELION_NO_POOL_PREFETCH") == NULL
+			&& !neon_env::disableFlag("RELION_NO_POOL_PREFETCH")
 			&& nr_followers > 0
 			&& my_nr_particles > depth2_factor * (long int)nr_pool * nr_followers
 			&& spa_ram_ok) ? 1 : 0;
@@ -2702,15 +2686,8 @@ void MlOptimiserMpi::expectation()
 			// Wave 14A (D1, adapted from moritztng/tt-cryo relion5-pool-even):
 			// Guided self-scheduling shrinks tail pool chunks smoothly so multi-GPU/multi-rank
 			// followers finish together instead of straggling by a full nr_pool chunk.
-			static const bool d1_pool_even = []() {
-				const char *e = std::getenv("RELION_POOL_EVEN");
-				return !(e && *e && std::atoi(e) == 0);
-			}();
-			static const long int d1_pool_div = []() {
-				const char *e = std::getenv("RELION_POOL_DIV");
-				long int v = (e && *e) ? std::atol(e) : 2L;
-				return (v > 0) ? v : 2L;
-			}();
+			const bool d1_pool_even = neon_env::flag("RELION_POOL_EVEN", true);
+			const long int d1_pool_div = (long int)neon_env::intVal("RELION_POOL_DIV", 2, 1, 1024, false);
 			auto d1GuidedChunk = [&](long int remaining, long int half_followers) -> long int {
 				if (!d1_pool_even || half_followers <= 1 || remaining <= 0)
 					return nr_pool;

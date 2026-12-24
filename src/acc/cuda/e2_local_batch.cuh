@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <limits>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace e2 {
 
@@ -50,23 +51,13 @@ inline double envDouble(const char *name, double dflt)
 // RELION_E2_LOCAL_BATCH: 0 = off, 1 = on (default), 2 = live self-check vs d2c_tiled + D10 sig_pairs
 inline int mode()
 {
-	static const int v = []() {
-		int m = envInt("RELION_E2_LOCAL_BATCH", 1);
-		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-	}();
-	return v;
+	return neon_env::mode("RELION_E2_LOCAL_BATCH", 1, 2);
 }
 
 // Wave 5A: RELION_E2_EXTENDED: unlock --relax_sym & healpix_order >= 1 (0=off, 1=on default, 2=live self-check)
 inline int extendedMode()
 {
-	static const int v = []() {
-		if (envInt("RELION_STOCK_PARITY", 0) != 0)
-			return 0;
-		int m = envInt("RELION_E2_EXTENDED", 1);
-		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-	}();
-	return v;
+	return neon_env::mode("RELION_E2_EXTENDED", 1, 2);
 }
 
 // RELION_E2_BATCH: target local coarse batch size (default 16, clamped to [4, 32])
@@ -86,11 +77,7 @@ inline int batchSize()
 // Safe to call from both pure C++ (.cpp) and NVCC (.cu) translation units.
 inline long e1MaxStandaloneP(int dev_id = -1)
 {
-	static const bool stock_parity = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		return (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0);
-	}();
-	if (stock_parity)
+	if (neon_env::stockParity())
 		return 14000L;
 
 	static const long explicit_override = []() {
@@ -229,22 +216,14 @@ inline bool allowFp32()
 //   0 = off (legacy v4.0 behavior), 1 = on (default), 2 = live multiset & outside-slice invariance assert
 inline int gradBucketMode()
 {
-	static const int v = []() {
-		int m = envInt("RELION_E2_GRAD_BUCKET", 1);
-		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-	}();
-	return v;
+	return neon_env::mode("RELION_E2_GRAD_BUCKET", 1, 2);
 }
 
 // RELION_E2_GRAD_RESILIENT: resilient E2 local batching (FP32 GEMM fallback on TF32 overflow + global-cache fast route)
 //   0 = off (legacy v4.0 behavior), 1 = on (default), 2 = live self-check vs d2c_tiled on sampled batches
 inline int gradResilient()
 {
-	static const int v = []() {
-		int m = envInt("RELION_E2_GRAD_RESILIENT", 1);
-		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-	}();
-	return v;
+	return neon_env::mode("RELION_E2_GRAD_RESILIENT", 1, 2);
 }
 
 // RELION_E2_CACHE_SLOTS: per-thread/class union-projection cache slots (default 2, clamped to [0, 8])
@@ -263,8 +242,7 @@ inline int cacheSlots()
 // Default 1 (active when Pk >= twobandMinPk() and tf == 1); 0 = 1-band only.
 inline int twoband()
 {
-	static const int v = (envInt("RELION_E2_TWOBAND", 1) != 0) ? 1 : 0;
-	return v;
+	return neon_env::mode("RELION_E2_TWOBAND", 1, 1);
 }
 
 inline int twobandMinPk()

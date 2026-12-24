@@ -2,6 +2,7 @@ static omp_lock_t global_mutex;
 #include <memory>
 #include <stdint.h>
 #include <atomic>
+#include "src/neon_env.h"
 #include <cstring>
 #include "src/acc/acc_ctf_cache_job.h"
 #include "src/acc/cuda/cuda_helix.h"
@@ -47,11 +48,7 @@ static inline bool d10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisati
 		return false;
 #endif
 	// Disable D10 when I82=2 self-check is active so I82 compares against dense Mcoarse_significant
-	static const int i82_mode = []() {
-		const char *e = std::getenv("RELION_I82_FINE_JOBS");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	if (i82_mode == 2)
+	if (NEON_ENV_CACHED_MODE("RELION_I82_FINE_JOBS", 1, 2) == 2)
 		return false;
 	return true;
 }
@@ -248,17 +245,7 @@ static inline void d10BuildCoarsePriors(
 // Strictly excludes Neon --focused_mask subtraction and deep joint PPS (RELION_PPS_EXP).
 static inline int h7OddZernikeMode()
 {
-	static const int v = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_H7_ODD_ZERNIKE");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		int m = std::atoi(e);
-		return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-	}();
-	return v;
+	return neon_env::mode("RELION_H7_ODD_ZERNIKE", 1, 2);
 }
 
 template <class MlClass>
@@ -2615,7 +2602,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 					                       (Y <= full_size_mb_f) && (X == Y / 2 + 1) &&
 					                       (full_size_mb_f == (long int)accMLO->transformer1.xSize) &&
 					                       (full_size_mb_f == (long int)accMLO->transformer1.ySize) &&
-					                       (std::getenv("RELION_CPU_MB_MASK") == NULL) &&
+					                       !neon_env::disableFlag("RELION_CPU_MB_MASK") &&
 					                       no_aberr_mtf &&
 					                       (mb_use_s10 ||
 					                        ((size_t)NZYXSIZE(op.Fimg.at(img_id)) == (size_t)Y * (size_t)X &&
@@ -2985,7 +2972,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 			    (full_size_mb % 2 == 0) && (current_size_y % 2 == 0) &&
 			    (full_size_mb == (long int)accMLO->transformer1.xSize) &&
 			    (full_size_mb == (long int)accMLO->transformer1.ySize) &&
-			    (std::getenv("RELION_CPU_MB_MASK") == NULL))
+			    !neon_env::disableFlag("RELION_CPU_MB_MASK"))
 			{
 				AccPtr<ACCCOMPLEX> d_Fsub = ptrFactory.make<ACCCOMPLEX>(current_size_y * current_size_x);
 				d_Fsub.allAlloc();
@@ -3213,7 +3200,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 			    (full_size_foc % 2 == 0) && (current_size_y % 2 == 0) &&
 			    (full_size_foc == (long int)accMLO->transformer1.xSize) &&
 			    (full_size_foc == (long int)accMLO->transformer1.ySize) &&
-			    (std::getenv("RELION_CPU_MB_MASK") == NULL))
+			    !neon_env::disableFlag("RELION_CPU_MB_MASK"))
 			{
 				AccPtr<ACCCOMPLEX> d_Fsub = ptrFactory.make<ACCCOMPLEX>(current_size_y * current_size_x);
 				d_Fsub.allAlloc();
@@ -4756,8 +4743,8 @@ void getAllSquaredDifferencesFine(
 	}
 
 #ifdef _CUDA_ENABLED
-	static const bool fd1_top = !(std::getenv("RELION_FD1") != nullptr && std::getenv("RELION_FD1")[0] == '0');
-	static const int fd3_mode_top = [] { const char *e = std::getenv("RELION_H13_FD3"); return (e && *e) ? std::atoi(e) : 1; }();
+	const bool fd1_top = NEON_ENV_CACHED_FLAG("RELION_FD1", true);
+	const int fd3_mode_top = NEON_ENV_CACHED_MODE("RELION_H13_FD3", 1, 2);
 #ifndef ACC_DOUBLE_PRECISION
 	const int fd2_mode_top = fd2fine::mode();
 #else
@@ -4971,9 +4958,9 @@ void getAllSquaredDifferencesFine(
 		// FD1 + H13-S4 + H13-FD3 + Wave 2B (B2-2 fd2fine + Mode A T > 256 OOM fix & compact/chunked fd2_v2):
 		// Strictly disabled when use_pps_fine is active (diff2_pps_exp requires contiguous trans_idx).
 #ifdef _CUDA_ENABLED
-		static const bool fd1 = !(std::getenv("RELION_FD1") != nullptr && std::getenv("RELION_FD1")[0] == '0');
-		static const int fd3_mode = [] { const char *e = std::getenv("RELION_H13_FD3"); return (e && *e) ? std::atoi(e) : 1; }();
-		static const int fd3_chunk_env = [] { const char *e = std::getenv("RELION_H13_FD3_CHUNK"); return (e && *e) ? std::atoi(e) : 16; }();
+		const bool fd1 = NEON_ENV_CACHED_FLAG("RELION_FD1", true);
+		const int fd3_mode = NEON_ENV_CACHED_MODE("RELION_H13_FD3", 1, 2);
+		const int fd3_chunk_env = NEON_ENV_CACHED_INT("RELION_H13_FD3_CHUNK", 16, 1, 1024, false);
 #ifdef ACC_DOUBLE_PRECISION
 		const int fd2_mode = 0;
 		const bool tomo_large_t_fd2 = false;
@@ -4999,7 +4986,7 @@ void getAllSquaredDifferencesFine(
 		const bool need_legacy_shifted = use_fd1 && !tomo_large_t_fd2 &&
 				(!use_fd2_v2 || fd2_mode == 2 || (use_fd3 && fd3_mode == 2));
 		AccPtr<XFLOAT> shifted = ptrFactory.make<XFLOAT>(need_legacy_shifted ? (size_t)translation_num * image_size * 2 : (size_t)0);
-		static const bool h13_shiftlist = !(std::getenv("RELION_H13_SHIFTLIST") != nullptr && std::getenv("RELION_H13_SHIFTLIST")[0] == '0');
+		const bool h13_shiftlist = NEON_ENV_CACHED_FLAG("RELION_H13_SHIFTLIST", true);
 		const bool use_shiftlist = need_legacy_shifted && h13_shiftlist && translation_num <= H13_SHIFT_LIST_MAX;
 		if (need_legacy_shifted)
 			shifted.deviceAlloc();
@@ -5174,10 +5161,7 @@ void getAllSquaredDifferencesFine(
 #endif
 #ifdef _CUDA_ENABLED
                 // I82 (adapted from genisvalentin/relion): bitmap job emitter for nr_trans <= 64
-                static const int fine_jobs_mode = [] {
-                    const char *e = std::getenv("RELION_I82_FINE_JOBS");
-                    return (e && *e) ? std::atoi(e) : 1;
-                }();
+                const int fine_jobs_mode = NEON_ENV_CACHED_MODE("RELION_I82_FINE_JOBS", 1, 2);
                 const bool bitmap = fine_jobs_mode > 0 &&
                         (baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
                         !op.is_tomo && !accMLO->dataIs3D && sp.nr_dir > 0 && sp.nr_psi > 0 &&
@@ -8339,10 +8323,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				const int max_s = (sws_s10nph < n_shells) ? sws_s10nph : n_shells;
 				const int smem_shells = (max_s <= 2048) ? max_s : 0;
 				const size_t smem_bytes = (size_t)smem_shells * sizeof(double);
-				const bool ctf2_stock_parity = ([]() {
-					const char *e = std::getenv("RELION_STOCK_PARITY");
-					return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
-				})();
+				const bool ctf2_stock_parity = neon_env::stockParity();
 				const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
 				const double ctf2_myscale = (double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[group_id]) / ctf2_tilt_div;
 				const bool identity = (sws_s10np == ts10_sws_pre->cy && sws_s10nph == ts10_sws_pre->cx);
@@ -8907,12 +8888,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 
 			// Wave 14C (D9): Separable Z-phase factorization for wide Cartesian translations
 			// (T >= d9z::effectiveMinT, or fallback when i86tab overflows its 128 MiB cap at T >= 64)
-			static const int bp8_grad_mode = []() {
-				const char *e = std::getenv("RELION_BP8_GRAD");
-				if (!e || !*e) return 1;
-				int v = std::atoi(e);
-				return (v < 0) ? 0 : ((v > 2) ? 2 : v);
-			}();
+			const int bp8_grad_mode = NEON_ENV_CACHED_MODE("RELION_BP8_GRAD", 1, 2);
 			d9z::CtxGuard d9_guard;
 			d9z::DeviceStorage d9_storage;
 			bool d9_active_this_img = false;
@@ -9901,10 +9877,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
                 const int n_shells = (int)XSIZE(thr_wsum_ctf2);
                 if (tomoRefineOptMode() == 2)
                 {
-                    const bool ctf2_stock_parity = ([]() {
-                        const char *e = std::getenv("RELION_STOCK_PARITY");
-                        return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
-                    })();
+                    const bool ctf2_stock_parity = neon_env::stockParity();
                     const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
                     RFLOAT myscale = (RFLOAT)((double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]) / ctf2_tilt_div);
                     std::vector<double> cpu_ctf2((size_t)n_shells, 0.0);
@@ -9962,10 +9935,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
             else
 #endif
             {
-                const bool ctf2_stock_parity = ([]() {
-                    const char *e = std::getenv("RELION_STOCK_PARITY");
-                    return (e != NULL && e[0] != '\0' && std::atoi(e) != 0);
-                })();
+                const bool ctf2_stock_parity = neon_env::stockParity();
                 const double ctf2_tilt_div = (!ctf2_stock_parity && sp.nr_images > 1) ? (double)sp.nr_images : 1.0;
                 RFLOAT myscale = (RFLOAT)((double)XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[igroup]) / ctf2_tilt_div);
                 for (int img_id = 0; img_id < sp.nr_images; img_id++)

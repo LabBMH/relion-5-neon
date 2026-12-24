@@ -38,13 +38,13 @@
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/fftw.h>
 #include <src/time.h>
+#include "src/neon_env.h"
 
 struct ReextractAhoCorasickIndex;
 
 inline bool isPreprocessStockParityEnvSet()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+	return neon_env::stockParity();
 }
 
 // Runtime toggle for SPA Extract / Operate optimizations:
@@ -53,15 +53,7 @@ inline bool isPreprocessStockParityEnvSet()
 //   2 = live differential self-check comparing fast path vs legacy/CPU path (REPORT_ERROR on mismatch/NaN)
 inline int getPreprocessOptMode()
 {
-	if (isPreprocessStockParityEnvSet())
-		return 0;
-	const char *env = std::getenv("RELION_PREPROCESS_OPT");
-	if (env == NULL || env[0] == '\0')
-		return 1;
-	int v = std::atoi(env);
-	if (v < 0) return 0;
-	if (v > 2) return 2;
-	return v;
+	return neon_env::mode("RELION_PREPROCESS_OPT", 1, 2);
 }
 
 // Runtime toggle for MPI dynamic SHM micrograph load balancing:
@@ -70,15 +62,7 @@ inline int getPreprocessOptMode()
 //   2 = dynamic SHM work queue + MPI_Allreduce exact-once verification & balance summary
 inline int getPreprocessMpiBalanceMode()
 {
-	if (isPreprocessStockParityEnvSet())
-		return 0;
-	const char *env = std::getenv("RELION_PREPROCESS_MPI_BALANCE");
-	if (env == NULL || env[0] == '\0')
-		return 1;
-	int v = std::atoi(env);
-	if (v < 0) return 0;
-	if (v > 2) return 2;
-	return v;
+	return neon_env::mode("RELION_PREPROCESS_MPI_BALANCE", 1, 2);
 }
 
 struct DynamicMicWorkSource

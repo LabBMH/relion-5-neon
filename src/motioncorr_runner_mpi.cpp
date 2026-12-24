@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/motioncorr_runner_mpi.h"
+#include "src/neon_env.h"
 #include "src/mpi_shm_util.h"
 #include <src/jaz/single_particle/movie_loader.h> // includes src/renderEER.h (unguarded)
 #ifdef _CUDA_ENABLED
@@ -49,10 +50,7 @@ struct alignas(64) ShmWorkStateHeader
 
 static bool isMpiPrefetchDisabled()
 {
-	const char *env = std::getenv("RELION_NO_MOVIE_PREFETCH");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_MOVIE_PREFETCH");
 }
 
 } // anonymous namespace

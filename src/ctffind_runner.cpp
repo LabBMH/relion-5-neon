@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/ctffind_runner.h"
+#include "src/neon_env.h"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -176,11 +177,7 @@ static void untrackAndUnlinkStageFile(int slot_idx, const std::string &path)
 
 static bool envFlagTrue(const char *name)
 {
-	const char *v = std::getenv(name);
-	if (v == NULL) return false;
-	return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-	        std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
-	        std::strcmp(v, "YES") == 0);
+	return neon_env::disableFlag(name);
 }
 
 static bool parseBoolOption(const std::string &val, bool default_val)

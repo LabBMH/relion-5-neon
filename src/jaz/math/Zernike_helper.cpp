@@ -1,4 +1,5 @@
 #include "Zernike_helper.h"
+#include "src/neon_env.h"
 #include <src/jaz/optimization/nelder_mead.h>
 #include <src/ctf.h>
 #include <src/jaz/util/zio.h>
@@ -612,14 +613,7 @@ namespace
 {
 int multiAnisoOptMode()
 {
-	const char* sp = std::getenv("RELION_STOCK_PARITY");
-	if (sp && sp[0] != '\0' && std::atoi(sp) != 0)
-		return 0;
-	const char* env = std::getenv("RELION_TOMO_CTF_CACHE");
-	if (!env || env[0] == '\0')
-		return 1;
-	int v = std::atoi(env);
-	return v < 0 ? 0 : (v > 2 ? 2 : v);
+	return neon_env::mode("RELION_TOMO_CTF_CACHE", 1, 2);
 }
 }
 

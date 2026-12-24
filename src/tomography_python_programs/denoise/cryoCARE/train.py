@@ -32,7 +32,9 @@ _MIN_LOCAL_STAGE_FREE_BYTES = 20 * 1024 * 1024 * 1024
 
 def _resolve_local_stage_base(output_directory: Path) -> Optional[Path]:
     """Return a local staging directory if enabled, on a different filesystem, and >= 20 GiB free."""
-    if os.environ.get("RELION_LOCAL_STAGE_OUT", "1") == "0":
+    if os.environ.get("RELION_STOCK_PARITY", "").strip().lower() in ("1", "true", "yes", "on", "y", "t"):
+        return None
+    if os.environ.get("RELION_LOCAL_STAGE_OUT", "1").strip().lower() in ("0", "false", "no", "off", "n", "f"):
         return None
     stage_base_str = os.environ.get("RELION_LOCAL_CACHE_DIR") or os.environ.get("TMPDIR")
     if not stage_base_str:

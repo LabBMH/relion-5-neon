@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #include "src/topaz_daemon.h"
+#include "src/neon_env.h"
 #include "src/metadata_table.h"
 
 #include <algorithm>
@@ -268,10 +269,7 @@ struct ShmFileCleanupGuard
 
 bool TopazDaemonClient::envFlagTrue(const char *name)
 {
-	const char *v = std::getenv(name);
-	if (v == NULL) return false;
-	return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-	        std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0);
+	return neon_env::disableFlag(name);
 }
 
 bool TopazDaemonClient::hasShmSpace(const std::string &dir, uint64_t required_bytes)

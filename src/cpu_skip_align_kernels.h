@@ -37,6 +37,7 @@
 #include "src/macros.h"
 #include "src/matrix2d.h"
 #include "src/multidim_array.h"
+#include "src/neon_env.h"
 #include "src/projector.h"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
@@ -55,19 +56,12 @@ static constexpr int BP_Z_SLABS = 64;
 
 inline bool isStockParityEnabled()
 {
-	const char *sp = std::getenv("RELION_STOCK_PARITY");
-	return (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0);
+	return neon_env::stockParity();
 }
 
 inline int readEnvMode(const char *name, int default_val = 1)
 {
-	if (isStockParityEnabled())
-		return 0;
-	const char *v = std::getenv(name);
-	if (v == nullptr || v[0] == '\0')
-		return default_val;
-	const int m = std::atoi(v);
-	return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+	return neon_env::mode(name, default_val, 2);
 }
 
 // Runtime controls (all forced to 0 when RELION_STOCK_PARITY=1)

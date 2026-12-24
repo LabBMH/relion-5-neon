@@ -22,24 +22,13 @@
 #include "src/complex.h"
 
 // Runtime toggle for Particle Subtraction optimizations (S1..S5):
+#include "src/neon_env.h"
 //   0 = legacy/stock path (forced when RELION_STOCK_PARITY=1)
 //   1 = optimized path (default)
 //   2 = live differential self-check against legacy/stock path (REPORT_ERROR on mismatch/NaN)
 inline int relionSubtractOptMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *env = std::getenv("RELION_SUBTRACT_OPT");
-		if (env == NULL || env[0] == '\0')
-			return 1;
-		int v = std::atoi(env);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_SUBTRACT_OPT", 1, 2);
 }
 
 #ifdef _CUDA_ENABLED

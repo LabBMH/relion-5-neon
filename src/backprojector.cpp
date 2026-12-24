@@ -25,6 +25,7 @@
  */
 
 #include "src/backprojector.h"
+#include "src/neon_env.h"
 #include "src/cpu_refine_kernels.h"
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/blush_daemon.h"
@@ -2960,8 +2961,7 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 		std::string command = std::string(my_exec) + " " + fn_star;
 		// Auto-forward active --gpu device IDs to SIDESPLITTER_GPU when unset (CLI convenience, thread-safe prefix).
 		// Set RELION_SIDESPLITTER_AUTO_GPU=0 to disable, or set SIDESPLITTER_GPU explicitly (e.g. SIDESPLITTER_GPU=none).
-		const char *auto_gpu_env = getenv("RELION_SIDESPLITTER_AUTO_GPU");
-		const bool allow_auto_gpu = (auto_gpu_env == NULL || auto_gpu_env[0] == '\0' || std::atoi(auto_gpu_env) != 0);
+		const bool allow_auto_gpu = neon_env::flag("RELION_SIDESPLITTER_AUTO_GPU", true);
 		if (allow_auto_gpu && !ext_gpu_spec.empty() && getenv("SIDESPLITTER_GPU") == NULL)
 		{
 			bool safe_spec = (ext_gpu_spec.front() >= '0' && ext_gpu_spec.front() <= '9' &&
@@ -4722,13 +4722,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 #ifdef _CUDA_ENABLED
 		// I49-S3 (adapted from genisvalentin/relion): exact FP64 GPU point-group symmetrisation.
 		// RELION_I49_SYMM: 0 = CPU, 1 = GPU (default), 2 = run both and compare.
-		static const int i49_symm_mode = [] {
-			const char *sp = std::getenv("RELION_STOCK_PARITY");
-			if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-				return 0;
-			const char *e = std::getenv("RELION_I49_SYMM");
-			return (e == NULL || e[0] == '\0') ? 1 : std::atoi(e);
-		}();
+		const int i49_symm_mode = neon_env::mode("RELION_I49_SYMM", 1, 2);
 		MultidimArray<Complex> symm_gpu_data;
 		MultidimArray<RFLOAT> symm_gpu_weight;
 		bool symm_gpu_chk = false;
@@ -4990,10 +4984,7 @@ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, Mul
 	// replace windowFourierTransform(padoridim) + CenterFFTbySign + full padoridim^3 iFFT + crop + scale
 	// with a pruned separable 3D iFFT that never allocates padoridim^3 arrays.
 #if !defined(MKLFFT)
-	static const int d6_win_pruned_mode = []() {
-		const char *e = std::getenv("RELION_WINDOW_PRUNED");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
+	const int d6_win_pruned_mode = neon_env::mode("RELION_WINDOW_PRUNED", 1, 2);
 	const int Zin = (int)ZSIZE(Fin), Yin = (int)YSIZE(Fin), Xin = (int)XSIZE(Fin);
 	const bool can_pruned_win = (d6_win_pruned_mode > 0) &&
 		(ref_dim == 3) && (ori_size > 0) && (ori_size % 2 == 0) && (padoridim >= ori_size) && (padoridim % 2 == 0) &&

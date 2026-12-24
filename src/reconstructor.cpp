@@ -33,6 +33,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#include "src/neon_env.h"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_reconstruct.h"
 #endif
@@ -42,21 +43,12 @@ namespace
 
 inline bool isEnvFlagEnabled(const char *name)
 {
-	const char *env = std::getenv(name);
-	if (env == NULL || env[0] == '\0')
-		return false;
-	std::string s(env);
-	for (char &c : s)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return (s == "1" || s == "true" || s == "on" || s == "yes");
+	return neon_env::flag(name, false);
 }
 
 inline bool isNoGpuReconEnvSet()
 {
-	const char *env = std::getenv("RELION_NO_GPU_RECONSTRUCT");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON");
 }
 
 } // anonymous namespace

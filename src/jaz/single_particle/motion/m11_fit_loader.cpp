@@ -2,6 +2,7 @@
 // Adapted from genisvalentin/relion (Genis Valentin & contributors, GPL-2.0-or-later)
 // Modified 2026 by RELION-5 Neon contributors (LabBMH).
 #include "m11_fit_loader.h"
+#include "src/neon_env.h"
 #include "m11_fit_timers.h"
 #include "m11_omp_error.h"
 
@@ -645,13 +646,13 @@ size_t M11FitLoader::decodedFramesBytes() const
 
 bool M11FitLoader::enabled()
 {
-	return !envIs("RELION_M11_LOADER", "0");
+	return neon_env::flag("RELION_M11_LOADER", true);
 }
 
 bool M11FitLoader::fastExtraction()
 {
 	// RELION_M11_FFT=exact: stock double-precision 2D FFT (bitwise stock values)
-	if (envIs("RELION_M11_EXACT", "1")) return false;
+	if (neon_env::stockParity() || neon_env::flag("RELION_M11_EXACT", false, /*honor_parity=*/false)) return false;
 	const char* v = std::getenv("RELION_M11_FFT");
 	return !(v && std::strcmp(v, "exact") == 0);
 }

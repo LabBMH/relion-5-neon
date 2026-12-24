@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace
 {
@@ -51,19 +52,7 @@ constexpr size_t PP_BASE_VRAM_MARGIN = 512ULL << 20;
 //   2 = fast path + live self-check vs legacy on first LOCRES_SELF_CHECK_POINTS points
 inline int locresGpuFastMode()
 {
-	static const int mode = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_LOCRES_GPU_FAST");
-		if (e == nullptr || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_LOCRES_GPU_FAST", 1, 2);
 }
 
 __device__ __forceinline__ double pp_atomic_add_double(double *addr, double val)

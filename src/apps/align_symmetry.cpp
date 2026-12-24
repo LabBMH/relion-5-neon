@@ -32,6 +32,7 @@
 #include <src/euler.h>
 #include <src/transformations.h>
 #include <src/symmetries.h>
+#include "src/neon_env.h"
 #include <src/time.h>
 
 class align_symmetry
@@ -302,8 +303,7 @@ public:
 
 		// User Decision 2: fix upstream psi step bug (psi + k * search_step) by default;
 		// honor RELION_STOCK_PARITY=1 for exact stock A/B comparison (psi + k * search_range).
-		const char *stock_parity_env = std::getenv("RELION_STOCK_PARITY");
-		const bool use_stock_psi_formula = (stock_parity_env != NULL && std::strcmp(stock_parity_env, "1") == 0);
+		const bool use_stock_psi_formula = neon_env::stockParity();
 		const RFLOAT psi_step = use_stock_psi_formula ? (RFLOAT)search_range : search_step;
 
 		double best_best_diff2 = 1.E99;

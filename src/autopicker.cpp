@@ -19,6 +19,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/autopicker.h"
+#include "src/neon_env.h"
 #include "src/helix.h"
 #include "src/topaz_daemon.h"
 #include "src/fftw_plan_cache.h"
@@ -4416,16 +4417,7 @@ void AutoPicker::autoPickLoGOneMicrographCore(
 		// Forward FFT of micrograph + fused normalization & windowFourierTransform to workSize
 		bool log_gpu_done = false;
 #ifdef _CUDA_ENABLED
-		static const int log_gpu_mode = []() {
-			const char *sp = std::getenv("RELION_STOCK_PARITY");
-			if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-				return 0;
-			const char *e = std::getenv("RELION_AUTOPICK_LOG_GPU");
-			if (e == NULL || e[0] == '\0')
-				return 1;
-			int m = std::atoi(e);
-			return (m < 0) ? 0 : ((m > 2) ? 2 : m);
-		}();
+		const int log_gpu_mode = neon_env::mode("RELION_AUTOPICK_LOG_GPU", 1, 2);
 		MultidimArray<float> gpu_best_fom, gpu_best_size;
 		bool do_log_gpu_chk = false;
 		if (do_gpu && log_gpu_mode > 0 && !do_write_fom_maps &&

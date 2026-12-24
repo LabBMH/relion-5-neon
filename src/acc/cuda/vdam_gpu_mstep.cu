@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include "src/acc/settings.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
+#include "src/neon_env.h"
 
 #ifdef _CUDA_ENABLED
 
@@ -37,54 +38,37 @@ namespace vdam_mstep {
 
 static int parseEnvToggle(const char *name, int def_val, int max_val)
 {
-    const char *e = std::getenv(name);
-    if (!e || !*e)
-        return def_val;
-    int v = std::atoi(e);
-    if (v < 0) v = 0;
-    if (v > max_val) v = max_val;
-    return v;
+    return neon_env::mode(name, def_val, max_val);
 }
 
 int directPPrefMgpuMode()
 {
-    static const int v = parseEnvToggle("RELION_DIRECT_PPREF_MGPU", 1, 2);
-    return v;
+    return parseEnvToggle("RELION_DIRECT_PPREF_MGPU", 1, 2);
 }
 
 int vdamGpuMstepMode()
 {
-    static const int v = parseEnvToggle("RELION_VDAM_GPU_MSTEP", 1, 2);
-    return v;
+    return parseEnvToggle("RELION_VDAM_GPU_MSTEP", 1, 2);
 }
 
 int vdamGpuSymMode()
 {
-    static const int v = []() {
-        const char *sp = std::getenv("RELION_STOCK_PARITY");
-        if (sp && *sp && std::atoi(sp) != 0)
-            return 0;
-        return parseEnvToggle("RELION_VDAM_GPU_SYM", 1, 2);
-    }();
-    return v;
+    return parseEnvToggle("RELION_VDAM_GPU_SYM", 1, 2);
 }
 
 int vdamSkipTrimMode()
 {
-    static const int v = parseEnvToggle("RELION_VDAM_SKIP_TRIM", 1, 1);
-    return v;
+    return parseEnvToggle("RELION_VDAM_SKIP_TRIM", 1, 1);
 }
 
 int gpuPartPrep2dMode()
 {
-    static const int v = parseEnvToggle("RELION_GPU_PART_PREP_2D", 1, 2);
-    return v;
+    return parseEnvToggle("RELION_GPU_PART_PREP_2D", 1, 2);
 }
 
 static int cudaP2pMode()
 {
-    static const int v = parseEnvToggle("RELION_CUDA_P2P", 1, 1);
-    return v;
+    return parseEnvToggle("RELION_CUDA_P2P", 1, 1);
 }
 
 namespace {

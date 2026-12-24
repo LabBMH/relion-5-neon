@@ -26,6 +26,7 @@
 #include "src/error.h"
 #include "src/float16.h"
 #include "src/local_cache.h"
+#include "src/neon_env.h"
 
 namespace relion_io {
 
@@ -35,16 +36,7 @@ namespace relion_io {
 //   2 = live self-check (verifies written NFS output bytes bit-for-bit against local source buffer)
 inline int getLocalStageOutMode()
 {
-	static const int mode = []() -> int {
-		const char *e = std::getenv("RELION_LOCAL_STAGE_OUT");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_LOCAL_STAGE_OUT", 1, 2);
 }
 
 inline std::string parentDirOf(const std::string &path)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #include "src/blush_daemon.h"
+#include "src/neon_env.h"
 
 #include <atomic>
 #include <cerrno>
@@ -142,9 +143,7 @@ std::string getCurrentWorkingDir()
 
 bool envFlagTrue(const char *name)
 {
-	const char *v = std::getenv(name);
-	if (v == NULL) return false;
-	return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0);
+	return neon_env::flag(name, false, /*honor_parity=*/false);
 }
 
 bool hasShmSpace(const std::string &dir, uint64_t required_bytes)
@@ -354,7 +353,7 @@ bool BlushDaemonClient::startLocal(const std::string &blush_args, int verb)
 {
 	if (active)
 		return true;
-	if (envFlagTrue("RELION_BLUSH_NO_DAEMON"))
+	if (neon_env::disableFlag("RELION_BLUSH_NO_DAEMON"))
 		return false;
 
 	// Choose /dev/shm if writable, else /tmp (socket path strictly < 108 chars)

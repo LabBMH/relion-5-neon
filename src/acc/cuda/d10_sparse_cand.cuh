@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include "src/neon_env.h"
 #include "src/acc/acc_ptr.h"
 #include "src/acc/cuda/d8_hist_thresh.cuh"
 
@@ -33,11 +34,7 @@ namespace d10cand {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_D10_SPARSE_CAND");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_D10_SPARSE_CAND", 1, 2);
 }
 
 inline float window()

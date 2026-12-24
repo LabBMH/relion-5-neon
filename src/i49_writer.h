@@ -33,42 +33,28 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace i49w {
 
 inline bool poolOn()   // RELION_I49_WRITERPOOL=0: a new image per map
 {
-	static const bool on = [] { const char *e = std::getenv("RELION_I49_WRITERPOOL"); return !(e != NULL && e[0] == '0'); }();
-	return on;
+	return neon_env::flag("RELION_I49_WRITERPOOL", true);
 }
 
 inline int async3dMode()
 {
-	static const int mode = []() -> int {
-		const char *e = std::getenv("RELION_ASYNC_3D_WRITE");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) return 0;
-		if (v > 2) return 2;
-		return v;
-	}();
-	return mode;
+	return neon_env::mode("RELION_ASYNC_3D_WRITE", 1, 2);
 }
 
 inline bool checkMode()
 {
-	static const bool on = [] {
-		const char *e = std::getenv("RELION_I49_WRITERCHECK");
-		return (e != NULL && e[0] == '1');
-	}();
-	return on || (async3dMode() == 2);
+	return neon_env::flag("RELION_I49_WRITERCHECK", false, /*honor_parity=*/false) || (async3dMode() == 2);
 }
 
 inline bool enabled()
 {
-	static const bool on = [] { const char *e = std::getenv("RELION_I49_ASYNCWRITE"); return !(e != NULL && e[0] == '0'); }();
-	return on;
+	return neon_env::flag("RELION_I49_ASYNCWRITE", true);
 }
 
 inline size_t maxQueuedBytes()

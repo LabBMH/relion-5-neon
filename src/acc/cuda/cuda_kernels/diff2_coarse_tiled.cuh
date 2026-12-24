@@ -32,6 +32,7 @@
 #include <cmath>
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
+#include "src/neon_env.h"
 #include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/settings.h"
@@ -48,17 +49,16 @@ namespace d2c_tiled {
 
 inline int envInt(const char *name, int dflt)
 {
-	const char *s = getenv(name);
-	return (s && *s) ? atoi(s) : dflt;
+	return neon_env::intVal(name, dflt, -1000000000, 1000000000, false);
 }
-inline int impl()      { static const int v = envInt("RELION_D2C_IMPL", D2C_IMPL_DEFAULT); return v; }
+inline int impl()      { return NEON_ENV_CACHED_MODE("RELION_D2C_IMPL", D2C_IMPL_DEFAULT, 2); }
 inline int forcedCfg() { static const int v = envInt("RELION_D2C_CFG", -1); return v; }
 inline int forcedKsplit() { static const int v = envInt("RELION_D2C_KSPLIT", 0); return v; }
 inline int checkMode() { static const int v = envInt("RELION_D2C_CHECK", 0); return v; }
 inline int dbgMode() { static const int v = envInt("RELION_D2C_DBG", 0); return v; }   // tuning only: 1 = skip projection, 2 = skip FMA loop
 // B2-1: Wide-T direct-form specialization for T in (21, 64]:
 //   0 = off (legacy cfg=50), 1 = on (default), 2 = live self-check vs cfg=50 (max_rel <= 5e-5)
-inline int wideTMode() { static const int v = envInt("RELION_D2C_WIDET", 1); return v; }
+inline int wideTMode() { return NEON_ENV_CACHED_MODE("RELION_D2C_WIDET", 1, 2); }
 inline int wideTForcedCfg() { static const int v = envInt("RELION_D2C_WIDET_CFG", -1); return v; }
 
 // Scratch layout (in XFLOATs): [ img_t : float2[P][T] ][ pxy : float2[P] (x, y as exact floats) ][ fp : P ][ Bt : T ]

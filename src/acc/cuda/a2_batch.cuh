@@ -40,13 +40,13 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include "src/neon_env.h"
 
 namespace a2 {
 
 inline int envInt(const char *name, int dflt)
 {
-	const char *s = getenv(name);
-	return (s && *s) ? atoi(s) : dflt;
+	return neon_env::intVal(name, dflt, -1000000000, 1000000000, false);
 }
 inline double envDouble(const char *name, double dflt)
 {
@@ -54,7 +54,7 @@ inline double envDouble(const char *name, double dflt)
 	return (s && *s) ? atof(s) : dflt;
 }
 #if A2_COMPILED
-inline int batchSize()   { static const int v = envInt("RELION_A2_BATCH", 8); return v; }
+inline int batchSize()   { return NEON_ENV_CACHED_INT("RELION_A2_BATCH", 8, 0, 128, true); }
 #else
 inline int batchSize()   { return 0; }
 #endif
@@ -66,7 +66,7 @@ inline size_t keepFreeBytes() { static const size_t v = (size_t)envInt("RELION_A
 inline size_t stageKeepFreeBytes() { static const size_t v = (size_t)envInt("RELION_A2_STAGE_KEEP_FREE_MB", 256) * (size_t)1048576; return v; }
 inline int verbose()     { static const int v = envInt("RELION_A2_VERBOSE", 0); return v; }
 // Exact direct-form rescoring of ill-conditioned expanded-form entries (1 = on, default; 0 = off, diagnostics only)
-inline int rescoreOn()   { static const int v = envInt("RELION_A2_RESCORE", 1); return v; }
+inline int rescoreOn()   { return NEON_ENV_CACHED_MODE("RELION_A2_RESCORE", 1, 1); }
 // Extra window (diff2 units) added to the rescoring criterion; 0 = only entries that the rounding bound lets compete.
 inline float rescoreWindow() { static const float v = (float)envDouble("RELION_A2_RESCORE_WINDOW", 0.0); return v; }
 // Per-member capacity of the rescoring list; beyond it, the member's whole class slice is rescored (direct form).
@@ -74,7 +74,7 @@ inline float rescoreWindow() { static const float v = (float)envDouble("RELION_A
 // lie within RELION_A0_WINDOW (default 30) of the slice minimum under a rigorous TF32 error bound is rescored with
 // the FP32 direct form, so the minimum and every entry carrying more than e^-30 of the peak weight are exact; the
 // rest keep TF32-based values whose weights are below e^-30 of the peak (never significant, see Issues/A0.md).
-inline int a0Tf32()      { static const int v = envInt("RELION_A0_TF32", 1); return v; }
+inline int a0Tf32()      { return NEON_ENV_CACHED_MODE("RELION_A0_TF32", 1, 1); }
 inline int a0FallbackBatches() { static const int v = envInt("RELION_A0_FALLBACK_BATCHES", 16); return v; }
 constexpr int kA0MaxB = 256;
 inline float a0Window()  { static const float v = (float)envDouble("RELION_A0_WINDOW", 30.0); return v; }
@@ -83,9 +83,9 @@ inline float a0Window()  { static const float v = (float)envDouble("RELION_A0_WI
 // s_norm = sum c |ref|^2 (c = corr_img, which buildCorrImage sets to CTF^2/Xi2 for CC); the direct-form prep stores
 // sqrt(c/2), so the GEMMs give X = s_weight/2 and R = s_norm/2, and the score is -(2X) / (block_sz * sqrt(2R)) with
 // block_sz = D2C_BLOCK_SIZE_REF3D, added to allWeights = 0 (no Xi2 seed, no rescoring: CC has no likelihood bound).
-inline int a9CcBatch()   { static const int v = envInt("RELION_A9_CC_BATCH", 1); return v; }
+inline int a9CcBatch()   { return NEON_ENV_CACHED_MODE("RELION_A9_CC_BATCH", 1, 1); }
 // Diagnostic arm: TF32 cross term for the CC GEMM (default 0 = FP32 GEMM, the exact CC sums up to association order).
-inline int a9CcTf32()    { static const int v = envInt("RELION_A9_CC_TF32", 0); return v; }
+inline int a9CcTf32()    { return NEON_ENV_CACHED_MODE("RELION_A9_CC_TF32", 0, 1); }
 // Turing and earlier have no native TF32. Keep FP32 likelihood rescoring unchanged.
 constexpr bool requestTf32(int computeMajor, bool cc, bool rescore, int batch, bool likelihoodTf32, bool ccTf32)
 {
@@ -96,7 +96,7 @@ inline int rescoreCap()  { static const int v = envInt("RELION_A2_RESCORE_CAP", 
 inline int projChunk()   { static const int v = envInt("RELION_A2_PROJ_CHUNK", 16384); return v > 0 ? v : 16384; }
 // Slice 2a: compact the GEMM K dimension to the pixels whose projection can be nonzero for some orientation of the
 // set (structural radius test, see keptPixels()). 1 = on (default), 0 = full pixel table (the slice-1 layout).
-inline int kcompactOn()  { static const int v = envInt("RELION_A2_KCOMPACT", 1); return v; }
+inline int kcompactOn()  { return NEON_ENV_CACHED_MODE("RELION_A2_KCOMPACT", 1, 1); }
 // Diagnostics: at every projection build also project ALL P pixels for all orientations and report the dropped pixels
 // that are nonzero (must be 0; a nonzero count turns compaction off for that matrix) and the real dims that are
 // identically zero over the orientation set.

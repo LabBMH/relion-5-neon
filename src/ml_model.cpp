@@ -32,23 +32,14 @@
 #include <omp.h>
 #endif
 
+#include "src/neon_env.h"
 // SPA-4: Multi-Body M-step & setup pipelining toggle:
 //   0 = synchronous stock execution (forced when RELION_STOCK_PARITY=1)
 //   1 = overlapped CPU/GPU/MPI Multi-Body pipelining (default)
 //   2 = live self-check vs synchronous execution (fails loudly on mismatch)
 static int multibodyMstepPipeMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_MULTIBODY_MSTEP_PIPE");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		const int v = std::atoi(e);
-		return v < 0 ? 0 : (v > 2 ? 2 : v);
-	}();
-	return mode;
+	return neon_env::mode("RELION_MULTIBODY_MSTEP_PIPE", 1, 2);
 }
 
 // I67 (adapted from genisvalentin/relion): fused 3D mask * reference + translation in one OpenMP pass,
@@ -56,8 +47,7 @@ static int multibodyMstepPipeMode()
 // RELION_I67_REFPREP: unset/1 = on, 0 = stock, 2 = run both and compare bitwise.
 static int i67Mode()
 {
-	static const int m = [] { const char *e = std::getenv("RELION_I67_REFPREP"); return (e != NULL && *e) ? std::atoi(e) : 1; }();
-	return m;
+	return neon_env::mode("RELION_I67_REFPREP", 1, 2);
 }
 
 static void i67MaskTranslate(const MultidimArray<RFLOAT> &V1ref, const MultidimArray<RFLOAT> &V1mask,
@@ -867,7 +857,7 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 
 	// B. Write STAR file with metadata (atomic temp + rename so disk-full never truncates existing file)
 	const FileName fn_model_star = fn_out + "_model.star";
-	const FileName fn_tmp_stage = fn_model_star + ".tmp";
+	const FileName fn_tmp_stage = neon_env::uniqueTmpPath(fn_model_star);
 	fn_tmp = fn_model_star;
 	fh.open((fn_tmp_stage).c_str(), std::ios::out);
 	if (!fh)
@@ -1461,17 +1451,7 @@ bool MlModel::compact_body_masks = false;
 
 int MlModel::multibodyHostMemMode()
 {
-	static const int mode = []() -> int {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_MULTIBODY_HOST_MEM");
-		if (e == NULL || e[0] == '\0')
-			return 1;
-		const int v = std::atoi(e);
-		return v < 0 ? 0 : (v > 2 ? 2 : v);
-	}();
-	return mode;
+	return neon_env::mode("RELION_MULTIBODY_HOST_MEM", 1, 2);
 }
 
 // I102: store a body mask as the bounding box of the voxels whose bit pattern is not +0.0 (so -0.0 and NaN stay

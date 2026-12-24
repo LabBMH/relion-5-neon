@@ -1114,24 +1114,50 @@ TEST_CASE("STA v5.0.7 Wave 2 large-N LBFGS determinism and toggle parity", "[tom
 	const int N = 40000; // >= 32768 exercises OpenMP + 16-block deterministic vecdot in arithmetic_ansi.h
 	DiagQuadOpt prob(N);
 	std::vector<double> init(N, 0.0);
-	std::vector<double> sol1 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
-	std::vector<double> sol2 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
-	REQUIRE(sol1.size() == static_cast<size_t>(N));
-	double maxErr = 0.0;
-	double maxDet = 0.0;
+	struct LocalScopedEnv {
+		std::string name;
+		bool had = false;
+		std::string old;
+		LocalScopedEnv(const char *n, const char *v) : name(n) {
+			if (const char *c = std::getenv(n)) { had = true; old = c; }
+			if (v) setenv(n, v, 1); else unsetenv(n);
+		}
+		~LocalScopedEnv() {
+			if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
+		}
+	};
+	std::vector<double> sol_opt, sol_opt2, sol_stock;
+	{
+		LocalScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
+		LocalScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "1");
+		sol_opt = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
+		sol_opt2 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
+	}
+	{
+		LocalScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
+		LocalScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "0");
+		sol_stock = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
+	}
+
+	REQUIRE(sol_opt.size() == static_cast<size_t>(N));
+	REQUIRE(sol_stock.size() == static_cast<size_t>(N));
+	double maxErr = 0.0, maxDet = 0.0, maxToggleDiff = 0.0;
 	for (int i = 0; i < N; i++)
 	{
-		REQUIRE(std::isfinite(sol1[i]));
-		maxErr = std::max(maxErr, std::abs(sol1[i] - prob.target[i]));
-		maxDet = std::max(maxDet, std::abs(sol1[i] - sol2[i]));
+		REQUIRE(std::isfinite(sol_opt[i]));
+		maxErr = std::max(maxErr, std::abs(sol_opt[i] - prob.target[i]));
+		maxDet = std::max(maxDet, std::abs(sol_opt[i] - sol_opt2[i]));
+		maxToggleDiff = std::max(maxToggleDiff, std::abs(sol_opt[i] - sol_stock[i]));
 	}
 	REQUIRE(maxErr < 1e-9);
 	REQUIRE(maxDet == 0.0);
+	REQUIRE(maxToggleDiff < 1e-9);
 
 	// RELION_STOCK_PARITY=1 must force tomoAlignGpuOptMode() to 0
-	setenv("RELION_STOCK_PARITY", "1", 1);
-	REQUIRE(relion_tomo::tomoAlignGpuOptMode() == 0);
-	unsetenv("RELION_STOCK_PARITY");
+	{
+		LocalScopedEnv e_sp("RELION_STOCK_PARITY", "1");
+		REQUIRE(relion_tomo::tomoAlignGpuOptMode() == 0);
+	}
 }
 
 TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_mpi]", "[v509][p603]")

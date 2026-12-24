@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "defocus_estimator.h"
+#include "src/neon_env.h"
 #include "defocus_helper.h"
 #include "ctf_refiner.h"
 
@@ -309,8 +310,7 @@ bool trySolveDecoupledDefocus1DOnGpu(
 	// (shifting weakly constrained particles by up to ~25-45 A vs Stock's coupled stopping point).
 	// Keep Stock coupled L-BFGS (accelerated by folded 56-reg k_evalDefocusOnlyFoldedFP64 + pinned I/O)
 	// as the default for bit-exact Stock RELION 5.1.1 parity; enable 1D Newton only on explicit opt-in.
-	const char* env_1d = std::getenv("RELION_CTF_GPU_1D_SOLVER");
-	const bool enable_1d_newton = (env_1d != nullptr && env_1d[0] != '\0' && std::atoi(env_1d) > 0);
+	const bool enable_1d_newton = neon_env::flag("RELION_CTF_GPU_1D_SOLVER", false);
 	if (!enable_1d_newton || gpuCtx == nullptr || opt_mode < 1 || debug || !isDecoupledDefocusOnly(mco))
 		return false;
 

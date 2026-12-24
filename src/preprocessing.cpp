@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/preprocessing.h"
+#include "src/neon_env.h"
 #include "src/helix.h"
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/ml_model.h"        // Defines ScopedFftwPlanThreads (must precede fftw_plan_cache.h)
@@ -364,12 +365,7 @@ namespace
 
 inline bool isNoGpuPreprocessEnvSet()
 {
-	if (isPreprocessStockParityEnvSet())
-		return true;
-	const char *env = std::getenv("RELION_NO_GPU_PREPROCESS");
-	if (env == NULL || env[0] == '\0')
-		return false;
-	return !(env[0] == '0' && env[1] == '\0');
+	return neon_env::disableFlag("RELION_NO_GPU_PREPROCESS");
 }
 
 // Precomputed constant circular background mask geometry + plane-fit matrix for 2D boxes

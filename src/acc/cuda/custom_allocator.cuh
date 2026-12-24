@@ -27,18 +27,17 @@
 #include <dlfcn.h>
 #endif
 
+#include "src/neon_env.h"
 #ifdef _CUDA_ENABLED
 // H7-S7: Call per-thread-default-stream cudaEventRecord_ptsz from host .cpp TUs
 // to avoid legacy default-stream context write-lock contention (adapted from genisvalentin/relion, GPLv2).
 inline cudaError_t h7s7EventRecord(cudaEvent_t ev, cudaStream_t stream)
 {
 #ifndef _WIN32
+	if (!NEON_ENV_CACHED_FLAG("RELION_H7_S7_EVPTSZ", true))
+		return cudaEventRecord(ev, stream);
 	typedef cudaError_t (*Fn)(cudaEvent_t, cudaStream_t);
-	static const Fn fn = []() -> Fn {
-		const char *e = std::getenv("RELION_H7_S7_EVPTSZ");
-		if (e != nullptr && e[0] == '0') return nullptr;
-		return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "cudaEventRecord_ptsz"));
-	}();
+	static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "cudaEventRecord_ptsz"));
 	return fn ? fn(ev, stream) : cudaEventRecord(ev, stream);
 #else
 	return cudaEventRecord(ev, stream);
@@ -540,11 +539,7 @@ private:
 #ifdef CUSTOM_ALLOCATOR_MEMGUARD
 		return false;
 #else
-		static const bool on = [] {
-			const char *e = std::getenv("RELION_H8_TCACHE");
-			return !(e != nullptr && e[0] == '0');
-		}();
-		return on;
+		return NEON_ENV_CACHED_FLAG("RELION_H8_TCACHE", true);
 #endif
 	}
 
@@ -1635,9 +1630,8 @@ public:
 		localSeenPressureEpoch(0),
 		syncingWaiters(0),
 		hostPoolBytes(0),
-		h8Lazy(!(std::getenv("RELION_H8_LAZY") != NULL && std::getenv("RELION_H8_LAZY")[0] == '0')),
-		h8PollEvery((std::getenv("RELION_H8_POLL_EVERY") && *std::getenv("RELION_H8_POLL_EVERY"))
-			? (unsigned)std::max(1, std::atoi(std::getenv("RELION_H8_POLL_EVERY"))) : 16u),
+		h8Lazy(neon_env::flag("RELION_H8_LAZY", true)),
+		h8PollEvery((unsigned)neon_env::intVal("RELION_H8_POLL_EVERY", 16, 1, 1000000, false)),
 		h8Calls(0),
 		h8gen(_nextH8Gen()),
 		h8flushEpoch(0)

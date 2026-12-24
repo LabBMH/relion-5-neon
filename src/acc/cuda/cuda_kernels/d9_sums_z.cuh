@@ -33,6 +33,7 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#include "src/neon_env.h"
 #include "src/acc/acc_ptr.h"
 #include "src/acc/acc_projectorkernel_impl.h"
 #include "src/acc/cuda/architecture_policy.h"
@@ -44,11 +45,7 @@ namespace d9z {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_D9_SUMS_Z");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_D9_SUMS_Z", 1, 2);
 }
 
 inline int envMinTOverride()

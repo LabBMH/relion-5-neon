@@ -7,7 +7,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        altcpu: [ON, OFF]
+        include:
+          - altcpu: ON
+            doubleprec_cpu: ON
+          - altcpu: OFF
+            doubleprec_cpu: ON
+          - altcpu: OFF
+            doubleprec_cpu: OFF
     steps:
       - uses: actions/checkout@v7
       - name: Install dependencies
@@ -18,12 +24,12 @@ jobs:
       - name: Build RELION for Linux x86_64
         run: |
           mkdir build && cd build && \
-          cmake -DALTCPU=${{ matrix.altcpu }} -DCUDA=OFF -DBUILD_TESTS=ON -DFETCH_WEIGHTS=OFF -DPYTHON_EXE_PATH=/usr/bin/python3 -DTORCH_HOME_PATH=/tmp .. && \
+          cmake -DALTCPU=${{ matrix.altcpu }} -DDoublePrec_CPU=${{ matrix.doubleprec_cpu }} -DCUDA=OFF -DBUILD_TESTS=ON -DFETCH_WEIGHTS=OFF -DPYTHON_EXE_PATH=/usr/bin/python3 -DTORCH_HOME_PATH=/tmp .. && \
           make -j"$(nproc)"
       - name: Run CTest (Catch2 + MPI + bad-SHM MPI)
         run: |
           cd build && \
-          OMPI_MCA_rmaps_base_oversubscribe=1 ctest --output-on-failure --verbose
+          OMPI_MCA_rmaps_base_oversubscribe=1 PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe ctest --output-on-failure --verbose
       - name: Run Python tool test suites
         run: |
           python3 -m unittest discover -s neon_tools/tests -v

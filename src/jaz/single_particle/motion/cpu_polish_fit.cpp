@@ -25,6 +25,7 @@
  ***************************************************************************/
 
 #include "motion_estimator.h"
+#include "src/neon_env.h"
 #include "motion_helper.h"
 #include "motion_refiner.h"
 #include "m11_gp_motion_fit.h"
@@ -87,15 +88,11 @@ namespace
 
 int MotionEstimator::cpuEngineMode()
 {
+	if (neon_env::stockParity()) return 0;
 	if (!M11FitLoader::enabled()) return 0;
 	const char* e = std::getenv("RELION_POLISH_CPU_ENGINE");
-	if (e && e[0] != '\0')
-	{
-		if (std::string(e) == "0" || std::string(e) == "neon") return 0;
-		if (std::string(e) == "2") return 2;
-		return 1;
-	}
-	return 1;
+	if (e && std::string(e) == "neon") return 0;
+	return neon_env::mode("RELION_POLISH_CPU_ENGINE", 1, 2);
 }
 
 bool MotionEstimator::cpuEngineEnabled()

@@ -222,6 +222,29 @@ TEST_CASE("Local cache boot_id invalidation, symlink resolution, and move permis
 			CHECK(st3.misses_populated == 2);
 		}
 
+		// M11: Changing ONLY st_mtim.tv_nsec (same st_size & st_mtim.tv_sec) MUST invalidate cache!
+		{
+			struct stat st_cur{};
+			REQUIRE(::stat(src_file.c_str(), &st_cur) == 0);
+			const auto before_misses = relion_cache::getStats().misses_populated;
+			struct timespec ts[2];
+			ts[0] = st_cur.st_atim;
+			ts[1] = st_cur.st_mtim;
+			ts[1].tv_nsec = (st_cur.st_mtim.tv_nsec + 123456789L) % 1000000000L;
+			if (::utimensat(AT_FDCWD, src_file.c_str(), ts, 0) == 0)
+			{
+				struct stat st_after{};
+				if (::stat(src_file.c_str(), &st_after) == 0 && st_after.st_mtim.tv_nsec != st_cur.st_mtim.tv_nsec)
+				{
+					auto r_ns = relion_cache::openForRead(src_file);
+					REQUIRE(r_ns.fd >= 0);
+					REQUIRE(r_ns.from_cache);
+					::close(r_ns.fd);
+					CHECK(relion_cache::getStats().misses_populated == before_misses + 1);
+				}
+			}
+		}
+
 		// Relative nonexistent path must fail cleanly without creating a cache entry
 		auto r_missing = relion_cache::openForRead("definitely_missing_relion_cache_test_file.mrcs");
 		CHECK(r_missing.fd == -1);
@@ -288,38 +311,68 @@ TEST_CASE("MrcsFastReader and MrcsBufferedStackWriter set FD_CLOEXEC and round-t
 		}
 	} cleanup{base};
 
-	const std::string stack_path = base + "/test_stack.mrcs";
-	const int nx = 16, ny = 16;
-	std::vector<float> slice0(nx * ny), slice1(nx * ny);
-	for (int i = 0; i < nx * ny; ++i)
-	{
-		slice0[i] = static_cast<float>(i) * 0.25f;
-		slice1[i] = static_cast<float>(nx * ny - i) * 0.5f;
-	}
-
-	{
-		relion_io::MrcsBufferedStackWriter writer;
-		writer.open(stack_path, nx, ny, 1.5, false,
-		            relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
-		writer.appendSliceFromFP32(slice0.data());
-		writer.appendSliceFromFP32(slice1.data());
-		writer.finalize();
-	}
+	const int nx = 16, ny = 16, n_slices = 5;
+	std::vector<std::vector<float> > slices((size_t)n_slices, std::vector<float>((size_t)(nx * ny)));
+	for (int s = 0; s < n_slices; ++s)
+		for (int i = 0; i < nx * ny; ++i)
+			slices[(size_t)s][(size_t)i] = static_cast<float>((s + 1) * 3.25f + (i - 128) * 0.125f);
 
 	ScopedEnvVar disable_cache("RELION_LOCAL_CACHE", "0");
 	relion_cache::reloadConfig();
 
-	MrcsFastReader::MrcsFdCache cache;
-	auto entry = cache.acquire(stack_path);
-	REQUIRE(entry != nullptr);
-	REQUIRE(entry->fd >= 0);
-	int fd_flags = ::fcntl(entry->fd, F_GETFD);
-	REQUIRE(fd_flags >= 0);
-	CHECK((fd_flags & FD_CLOEXEC) != 0);
-	CHECK(entry->meta.nx == nx);
-	CHECK(entry->meta.ny == ny);
-	CHECK(entry->meta.nz == 2);
-	CHECK(entry->meta.mode == 2);
+	// Test BOTH float32 (M13) and float16 (M14) with out-of-order gapped slice reads [4, 1, 3]
+	for (int is_f16 = 0; is_f16 <= 1; ++is_f16)
+	{
+		const std::string spath = base + (is_f16 ? "/test_stack_f16.mrcs" : "/test_stack_f32.mrcs");
+		{
+			relion_io::MrcsBufferedStackWriter writer;
+			writer.open(spath, nx, ny, 1.5, is_f16 != 0,
+			            relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+			for (int s = 0; s < n_slices; ++s)
+				writer.appendSliceFromFP32(slices[(size_t)s].data());
+			writer.finalize();
+		}
+
+		MrcsFastReader::MrcsFdCache cache;
+		auto entry = cache.acquire(spath);
+		REQUIRE(entry != nullptr);
+		REQUIRE(entry->fd >= 0);
+		int fd_flags = ::fcntl(entry->fd, F_GETFD);
+		REQUIRE(fd_flags >= 0);
+		CHECK((fd_flags & FD_CLOEXEC) != 0);
+		CHECK(entry->meta.nx == nx);
+		CHECK(entry->meta.ny == ny);
+		CHECK(entry->meta.nz == n_slices);
+		CHECK(entry->meta.mode == (is_f16 ? 12 : 2));
+
+		// Out-of-order gapped read: slices 0, 2, 4 mapped to dst_index 2, 0, 1 (catches M13 gap offset & M14 f16 encoding!)
+		std::vector<MrcsFastReader::SliceRequest> reqs = {
+			{0, 2},
+			{2, 0},
+			{4, 1},
+		};
+		std::vector<uint8_t> scratch;
+		std::vector<std::vector<RFLOAT> > out_imgs(3, std::vector<RFLOAT>((size_t)(nx * ny), (RFLOAT)0.0));
+		REQUIRE(MrcsFastReader::readSortedStackRaw(
+			FileName(spath), reqs, scratch,
+			[&](size_t dst_idx, const uint8_t *raw, const MrcsFastReader::MrcsStackMeta &m) -> bool {
+				MrcsFastReader::decodeSlice<RFLOAT>(raw, (size_t)(m.nx * m.ny), m.mode, m.swap, out_imgs[dst_idx].data());
+				return true;
+			},
+			false, (8ULL << 20), &cache));
+
+		const double tol = is_f16 ? 0.05 : 1e-6;
+		for (const auto &rq : reqs)
+		{
+			const auto &expected = slices[(size_t)rq.slice_idx];
+			const auto &actual = out_imgs[rq.dst_index];
+			double max_err = 0.0;
+			for (int i = 0; i < nx * ny; ++i)
+				max_err = std::max(max_err, std::fabs((double)actual[(size_t)i] - (double)expected[(size_t)i]));
+			INFO("is_f16=" << is_f16 << " slice=" << rq.slice_idx << " dst=" << rq.dst_index << " max_err=" << max_err);
+			CHECK(max_err <= tol);
+		}
+	}
 }
 
 TEST_CASE("AlignedPlanCache2D and AlignedFloatPlanCache2D preserve FFTW plan thread count", "[fftw][hygiene]")

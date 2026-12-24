@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/projector.h"
+#include "src/neon_env.h"
 #include "src/cpu_skip_align_kernels.h"
 #include <cmath>
 #include <map>
@@ -237,10 +238,7 @@ void Projector::computeFourierTransformMap(
 	// Wave 14A (D5, adapted from moritztng/tt-cryo relion5-setup-noheavy-fast):
 	// When !do_heavy, this rank only receives data/power_spectrum via MPI_Bcast or peer_memory;
 	// avoid zeroing hundreds of MBs of padded complex data that will be immediately overwritten.
-	static const bool d5_noheavy_fast = []() {
-		const char *e = std::getenv("RELION_NOHEAVY_FAST");
-		return !(e && *e && std::atoi(e) == 0);
-	}();
+	const bool d5_noheavy_fast = neon_env::flag("RELION_NOHEAVY_FAST", true);
 	if (!do_heavy && !want_direct_gpu_upload && d5_noheavy_fast)
 	{
 		initialiseData(current_size);
@@ -714,10 +712,7 @@ void Projector::computeFourierTransformMap(
 	// Pruned separable 3D forward FFT for CPU fallback when padoridim > ori_size or pad_size < padoridim.
 	// Avoids allocating and transforming full padoridim^3 zero-padded cubes (e.g. 720^3 / 1024^3).
 #if !defined(MKLFFT)
-	static const int d6_ref_pruned_mode = []() {
-		const char *e = std::getenv("RELION_REF_PRUNED");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
+	const int d6_ref_pruned_mode = neon_env::mode("RELION_REF_PRUNED", 1, 2);
 	const bool can_pruned_ref = (d6_ref_pruned_mode > 0) &&
 		(ref_dim == 3) && (ori_size > 0) && (ori_size % 2 == 0) &&
 		(padoridim >= ori_size) && (padoridim % 2 == 0) &&

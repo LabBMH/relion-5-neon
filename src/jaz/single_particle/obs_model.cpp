@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "obs_model.h"
+#include "src/neon_env.h"
 #include <mutex>
 #include "stack_helper.h"
 #include "img_proc/filter_helper.h"
@@ -1633,7 +1634,7 @@ void ObservationModel::saveNew(
 		std::string filename,
 		std::string tablename)
 {
-	std::string tmpfilename = filename + ".tmp";
+	std::string tmpfilename = neon_env::uniqueTmpPath(filename);
 	std::vector<char> io_buf(4ULL << 20);
 	std::ofstream of;
 	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
@@ -1673,7 +1674,7 @@ void ObservationModel::saveNew(
 
 void ObservationModel::save(MetaDataTable &particlesMdt, std::string filename, std::string tablename)
 {
-	std::string tmpfilename = filename + ".tmp";
+	std::string tmpfilename = neon_env::uniqueTmpPath(filename);
 	std::vector<char> io_buf(4ULL << 20);
 	std::ofstream of;
 	of.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));

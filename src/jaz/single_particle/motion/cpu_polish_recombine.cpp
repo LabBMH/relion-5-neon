@@ -25,6 +25,7 @@
  ***************************************************************************/
 
 #include "frame_recombiner.h"
+#include "src/neon_env.h"
 #include "motion_refiner.h"
 #include "motion_helper.h"
 #include "m11_fit_loader.h"
@@ -123,11 +124,11 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	const RFLOAT ref_angpix = reference->angpix;
 	const RFLOAT coords_angpix = micrographHandler->coords_angpix;
 	const int cpuMode = MotionEstimator::cpuEngineMode();
-	const bool exactEnv = r1EnvIs("RELION_M11_EXACT", "1") || r1EnvIs("RELION_M11_STOCK_RNG", "1");
+	const bool exactEnv = neon_env::stockParity() || neon_env::flag("RELION_M11_EXACT", false, /*honor_parity=*/false) || neon_env::flag("RELION_M11_STOCK_RNG", false, /*honor_parity=*/false);
 
 	// exact mode: stock per-movie arithmetic (bitwise = stock --j 1 with
 	// RELION_M11_STOCK_RNG=1), still concurrent across movies otherwise
-	const bool fast = !(r1EnvIs("RELION_M11_EXACT", "1") || r1EnvIs("RELION_R1_FAST", "0"));
+	const bool fast = !exactEnv && neon_env::flag("RELION_R1_FAST", true);
 
 	// Pre-probe the first eligible movie BEFORE mutating obsModel or spawning K > 1 workers!
 	// If the fast TIFF path does not apply (4-bit packed TIFF, EER, MRC, --first_frame > 1, etc.),

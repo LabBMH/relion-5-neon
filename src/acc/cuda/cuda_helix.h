@@ -9,27 +9,19 @@
 #include <cstddef>
 #include <cstdlib>
 #include <vector>
+#include "src/neon_env.h"
 
 namespace relion_helix
 {
 
 inline bool isStockParityEnv()
 {
-	const char *env = std::getenv("RELION_STOCK_PARITY");
-	return (env != NULL && env[0] != '\0' && std::atoi(env) != 0);
+	return neon_env::stockParity();
 }
 
 inline int parseToggle012(const char *name, int def_val)
 {
-	if (isStockParityEnv())
-		return 0;
-	const char *env = std::getenv(name);
-	if (env == NULL || env[0] == '\0')
-		return def_val;
-	int v = std::atoi(env);
-	if (v < 0) return 0;
-	if (v > 2) return 2;
-	return v;
+	return neon_env::mode(name, def_val, 2);
 }
 
 // RELION_HELIX_OPT=0|1|2: master helical toggle (soft masking CPU/GPU + H7-S10,

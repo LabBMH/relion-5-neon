@@ -31,29 +31,38 @@
 #ifdef _OPENMP
 #include <omp.h>
 
+#include <ctype.h>
+
+static int lbfgs_parse_env_bool(const char *raw, int default_val)
+{
+    if (!raw) return default_val;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    const char *end = raw + strlen(raw);
+    while (end > raw && isspace((unsigned char)*(end - 1))) end--;
+    size_t len = (size_t)(end - raw);
+    if (len == 0 || len >= 32) return default_val;
+    char buf[32];
+    size_t i;
+    for (i = 0; i < len; ++i) buf[i] = (char)tolower((unsigned char)raw[i]);
+    buf[len] = '\0';
+    if (strcmp(buf, "0") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "no") == 0 ||
+        strcmp(buf, "off") == 0 || strcmp(buf, "n") == 0 || strcmp(buf, "f") == 0)
+        return 0;
+    if (strcmp(buf, "1") == 0 || strcmp(buf, "true") == 0 || strcmp(buf, "yes") == 0 ||
+        strcmp(buf, "on") == 0 || strcmp(buf, "y") == 0 || strcmp(buf, "t") == 0)
+        return 1;
+    char *ep = NULL;
+    long v = strtol(buf, &ep, 10);
+    if (ep != buf && *ep == '\0')
+        return v != 0 ? 1 : 0;
+    return default_val;
+}
+
 static int lbfgs_ansi_opt_enabled(void)
 {
-    static int cached = -1;
-#if defined(__GNUC__) || defined(__clang__)
-    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-#else
-    int val = cached;
-#endif
-    if (val < 0) {
-        const char* sp = getenv("RELION_STOCK_PARITY");
-        if (sp && sp[0] != '\0' && atoi(sp) != 0) {
-            val = 0;
-        } else {
-            const char* env = getenv("RELION_TOMO_ALIGN_GPU_OPT");
-            val = (env && env[0] != '\0' && atoi(env) == 0) ? 0 : 1;
-        }
-#if defined(__GNUC__) || defined(__clang__)
-        __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
-#else
-        cached = val;
-#endif
-    }
-    return val;
+    if (lbfgs_parse_env_bool(getenv("RELION_STOCK_PARITY"), 0))
+        return 0;
+    return lbfgs_parse_env_bool(getenv("RELION_TOMO_ALIGN_GPU_OPT"), 1);
 }
 #endif
 

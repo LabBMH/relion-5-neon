@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include "src/neon_env.h"
 #include "src/acc/acc_ptr.h"
 #include "src/acc/cuda/cuda_settings.h"
 
@@ -32,11 +33,7 @@ namespace d8hist {
 
 inline int mode()
 {
-	static const int m = []() {
-		const char *e = std::getenv("RELION_D8_HIST_THRESH");
-		return (e && *e) ? std::atoi(e) : 1;
-	}();
-	return m;
+	return neon_env::mode("RELION_D8_HIST_THRESH", 1, 2);
 }
 
 // SPA-2 runtime toggle for device-chained single-particle d10/d8:
@@ -45,19 +42,7 @@ inline int mode()
 //                    = 2 : chained path + live bit-for-bit verification against legacy unchained path
 inline int chainMode()
 {
-	static const int m = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_D10_CHAIN");
-		if (e == nullptr || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_D10_CHAIN", 1, 2);
 }
 
 constexpr int kBins1 = 2048;

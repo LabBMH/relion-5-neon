@@ -22,6 +22,7 @@
 #endif
 #ifndef ACC_DOUBLE_PRECISION
 #include "src/acc/cuda/cuda_settings.h"
+#include "src/neon_env.h"
 #include "src/acc/cuda/e3_bp8_inner.cuh"
 #endif
 
@@ -33,19 +34,7 @@ namespace bpref_pipe_d2h {
 //                         = 2 : pipelined D2H + live cross-check vs legacy direct D2H (max_abs == 0.0, finite)
 inline int mode()
 {
-	static const int m = []() {
-		const char *sp = std::getenv("RELION_STOCK_PARITY");
-		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
-			return 0;
-		const char *e = std::getenv("RELION_BPREF_PIPE_D2H");
-		if (e == nullptr || e[0] == '\0')
-			return 1;
-		int v = std::atoi(e);
-		if (v < 0) v = 0;
-		if (v > 2) v = 2;
-		return v;
-	}();
-	return m;
+	return neon_env::mode("RELION_BPREF_PIPE_D2H", 1, 2);
 }
 
 static constexpr int kSlots = 2;

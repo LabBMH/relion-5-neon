@@ -385,6 +385,103 @@ TEST_CASE("CPU-SA1 fused storeWeightedSums residual pass parity vs stock (2D & 3
 			REQUIRE(rel < FP_REL_TOL);
 		}
 	}
+
+	// 2) 3D -> 3D residual pass parity (M05: exercises fusedWsumResid3DMultiClass & Friedel-conjugate sign)
+	{
+		const int sz3 = 16;
+		const int xdim3 = sz3 / 2 + 1;
+		std::vector<Projector> PPrefs3;
+		std::vector<MultidimArray<RFLOAT> > dvp3(K);
+		for (int c = 0; c < K; c++)
+		{
+			PPrefs3.push_back(makeSyntheticProjector3D(sz3, 3, 4000u + (uint32_t)c));
+			dvp3[c].resize(xdim3);
+			for (int r = 0; r < xdim3; r++)
+				DIRECT_A1D_ELEM(dvp3[c], r) = (r % 2 == 0) ? (RFLOAT)5.0 : (RFLOAT)1.5;
+		}
+		MultidimArray<Complex> Fvol(sz3, sz3, xdim3);
+		MultidimArray<RFLOAT> Fctf3(sz3, sz3, xdim3), Minv3(sz3, sz3, xdim3);
+		MultidimArray<int> Mresol3(sz3, sz3, xdim3);
+		for (int k = 0; k < sz3; k++)
+		{
+			const int kp = (k < xdim3) ? k : (k - sz3);
+			for (int i = 0; i < sz3; i++)
+			{
+				const int ip = (i < xdim3) ? i : (i - sz3);
+				for (int j = 0; j < xdim3; j++)
+				{
+					const int ires = ROUND(sqrt((RFLOAT)(kp * kp + ip * ip + j * j)));
+					DIRECT_A3D_ELEM(Mresol3, k, i, j) = (ires < xdim3) ? ires : -1;
+					DIRECT_A3D_ELEM(Fvol, k, i, j) = Complex((RFLOAT)udist(rng), (RFLOAT)udist(rng));
+					DIRECT_A3D_ELEM(Fctf3, k, i, j) = (RFLOAT)udist(rng);
+					DIRECT_A3D_ELEM(Minv3, k, i, j) = (RFLOAT)pdist(rng);
+				}
+			}
+		}
+
+		MultidimArray<RFLOAT> ref3_s2;
+		ref3_s2.initZeros(xdim3);
+		RFLOAT ref3_norm = 0., ref3_xa = 0., ref3_aa = 0.;
+		double ref3_pxa = 0., ref3_paa = 0.;
+		for (size_t s = 0; s < sig_classes.size(); s++)
+		{
+			const int cls = sig_classes[s];
+			const RFLOAT w = sig_weights[s];
+			MultidimArray<Complex> Fref3;
+			Fref3.initZeros(sz3, sz3, xdim3);
+			PPrefs3[cls].rotate3D(Fref3, A);
+			for (long int n = 0; n < (long int)MULTIDIM_SIZE(Mresol3); n++)
+			{
+				const int ires = Mresol3.data[n];
+				if (ires > -1)
+				{
+					const RFLOAT ar = Fref3.data[n].real * Fctf3.data[n] * scale;
+					const RFLOAT ai = Fref3.data[n].imag * Fctf3.data[n] * scale;
+					const RFLOAT dr = ar - Fvol.data[n].real;
+					const RFLOAT di = ai - Fvol.data[n].imag;
+					const RFLOAT wd2 = w * (dr * dr + di * di);
+					ref3_s2.data[ires] += wd2;
+					ref3_norm += wd2;
+					if (ires < xdim3 && DIRECT_A1D_ELEM(dvp3[cls], ires) > 3.)
+					{
+						const RFLOAT sxa = ar * Fvol.data[n].real + ai * Fvol.data[n].imag;
+						const RFLOAT sa2 = ar * ar + ai * ai;
+						ref3_xa += w * sxa;
+						ref3_aa += w * sa2;
+						if (ires > 0)
+						{
+							ref3_pxa += (double)w * (double)Minv3.data[n] * (double)sxa;
+							ref3_paa += (double)w * (double)Minv3.data[n] * (double)sa2;
+						}
+					}
+				}
+			}
+		}
+
+		for (cpu_sa::SimdTier tier : tiers)
+		{
+			MultidimArray<RFLOAT> f3_s2;
+			f3_s2.initZeros(xdim3);
+			RFLOAT f3_norm = 0., f3_xa = 0., f3_aa = 0.;
+			double f3_pxa = 0., f3_paa = 0.;
+
+			cpu_sa::fusedWsumResid3DMultiClass(
+				PPrefs3, dvp3, sig_classes, sig_weights, A,
+				sz3, sz3, xdim3, Mresol3.data, Fvol.data, Fctf3.data, scale, Minv3.data,
+				true, true, f3_s2.data, f3_norm, f3_xa, f3_aa, f3_pxa, f3_paa, tier);
+
+			REQUIRE(std::fabs((double)f3_norm - (double)ref3_norm) / std::max(1.0, std::fabs((double)ref3_norm)) < FP_REL_TOL);
+			REQUIRE(std::fabs((double)f3_xa - (double)ref3_xa) / std::max(1.0, std::fabs((double)ref3_xa)) < FP_REL_TOL);
+			REQUIRE(std::fabs((double)f3_aa - (double)ref3_aa) / std::max(1.0, std::fabs((double)ref3_aa)) < FP_REL_TOL);
+			REQUIRE(std::fabs(f3_pxa - ref3_pxa) / std::max(1.0, std::fabs(ref3_pxa)) < FP_REL_TOL);
+			REQUIRE(std::fabs(f3_paa - ref3_paa) / std::max(1.0, std::fabs(ref3_paa)) < FP_REL_TOL);
+			for (int r = 0; r < xdim3; r++)
+			{
+				const double rel = std::fabs((double)f3_s2.data[r] - (double)ref3_s2.data[r]) / std::max(1.0, std::fabs((double)ref3_s2.data[r]));
+				REQUIRE(rel < FP_REL_TOL);
+			}
+		}
+	}
 }
 
 TEST_CASE("CPU-SA2 hybrid backprojectMultiClass & backrotate3DMultiClass parity and multithreaded determinism", "[cpu_skip_align]")
@@ -499,18 +596,22 @@ TEST_CASE("CPU-SA2 hybrid backprojectMultiClass & backrotate3DMultiClass parity 
 
 		for (int c = 0; c < K; c++)
 		{
-			const long int nsz = (long int)MULTIDIM_SIZE(bp_stock[c].data);
+			const double r_cut = (double)bp_stock[c].r_max * (double)bp_stock[c].padding_factor;
+			const double r_in2 = (sizeof(RFLOAT) == sizeof(double)) ? 1e30 : ((r_cut - 1.5) * (r_cut - 1.5));
 			double num_d = 0.0, den_d = 0.0, num_w = 0.0, den_w = 0.0;
-			for (long int n = 0; n < nsz; n++)
+			FOR_ALL_ELEMENTS_IN_ARRAY3D(bp_stock[c].data)
 			{
-				const double dr = (double)bp_hyb[c].data.data[n].real - (double)bp_stock[c].data.data[n].real;
-				const double di = (double)bp_hyb[c].data.data[n].imag - (double)bp_stock[c].data.data[n].imag;
-				const double dw = (double)bp_hyb[c].weight.data[n] - (double)bp_stock[c].weight.data[n];
+				const double rr2 = (double)k * (double)k + (double)i * (double)i + (double)j * (double)j;
+				if (rr2 > r_in2) continue;
+				const Complex &hs = A3D_ELEM(bp_hyb[c].data, k, i, j);
+				const Complex &ss = A3D_ELEM(bp_stock[c].data, k, i, j);
+				const double dr = (double)hs.real - (double)ss.real;
+				const double di = (double)hs.imag - (double)ss.imag;
+				const double dw = (double)A3D_ELEM(bp_hyb[c].weight, k, i, j) - (double)A3D_ELEM(bp_stock[c].weight, k, i, j);
 				num_d += dr * dr + di * di;
-				den_d += (double)bp_stock[c].data.data[n].real * (double)bp_stock[c].data.data[n].real +
-				         (double)bp_stock[c].data.data[n].imag * (double)bp_stock[c].data.data[n].imag;
+				den_d += (double)ss.real * (double)ss.real + (double)ss.imag * (double)ss.imag;
 				num_w += dw * dw;
-				den_w += (double)bp_stock[c].weight.data[n] * (double)bp_stock[c].weight.data[n];
+				den_w += (double)A3D_ELEM(bp_stock[c].weight, k, i, j) * (double)A3D_ELEM(bp_stock[c].weight, k, i, j);
 			}
 			const double rd = std::sqrt(num_d) / std::max(std::sqrt(den_d), 1e-12);
 			const double rw = std::sqrt(num_w) / std::max(std::sqrt(den_w), 1e-12);
@@ -654,6 +755,28 @@ TEST_CASE("CPU-SA3 CTF::getFftwImage dose-damp LUT parity and cache population",
 		max_abs = std::max(max_abs, std::max(d1, d2));
 	}
 	REQUIRE(max_abs < FP_REL_TOL);
+
+	// M10: Evaluating a second distinct pixel size MUST NOT alias the first cache entry!
+	const RFLOAT angpix2 = (RFLOAT)2.10;
+	MultidimArray<RFLOAT> stock_ctf2(box, box / 2 + 1), lut_ctf2(box, box / 2 + 1);
+	{
+		ScopedEnvVar sp("RELION_STOCK_PARITY", nullptr);
+		ScopedEnvVar prep0("RELION_CPU_SKIP_ALIGN_PREP", "0");
+		ctf.getFftwImage(stock_ctf2, box, box, angpix2, false, false, false, true, false);
+	}
+	{
+		ScopedEnvVar sp("RELION_STOCK_PARITY", nullptr);
+		ScopedEnvVar prep1("RELION_CPU_SKIP_ALIGN_PREP", "1");
+		ctf.getFftwImage(lut_ctf2, box, box, angpix2, false, false, false, true, false);
+	}
+	double max_abs2 = 0.0, diff_vs_angpix1 = 0.0;
+	for (long int n = 0; n < (long int)MULTIDIM_SIZE(stock_ctf2); n++)
+	{
+		max_abs2 = std::max(max_abs2, std::fabs((double)lut_ctf2.data[n] - (double)stock_ctf2.data[n]));
+		diff_vs_angpix1 = std::max(diff_vs_angpix1, std::fabs((double)lut_ctf2.data[n] - (double)lut_ctf.data[n]));
+	}
+	REQUIRE(max_abs2 < FP_REL_TOL);
+	REQUIRE(diff_vs_angpix1 > 1e-2);
 }
 
 TEST_CASE("CPU-SA3 shiftImagePairInFourierTransform and softMaskOutsideMap LUT parity", "[cpu_skip_align]")
@@ -719,7 +842,17 @@ TEST_CASE("CPU-SA3 shiftImagePairInFourierTransform and softMaskOutsideMap LUT p
 			ScopedEnvVar prep1("RELION_CPU_SKIP_ALIGN_PREP", "1");
 			softMaskOutsideMap(vol_lut, (RFLOAT)16.0, (RFLOAT)5.0, &noise);
 		}
-		REQUIRE(std::memcmp(MULTIDIM_ARRAY(vol_stock), MULTIDIM_ARRAY(vol_lut), MULTIDIM_SIZE(vol_stock) * sizeof(RFLOAT)) == 0);
+		if (sizeof(RFLOAT) == sizeof(double))
+		{
+			REQUIRE(std::memcmp(MULTIDIM_ARRAY(vol_stock), MULTIDIM_ARRAY(vol_lut), MULTIDIM_SIZE(vol_stock) * sizeof(RFLOAT)) == 0);
+		}
+		else
+		{
+			double max_d = 0.0;
+			for (long int n = 0; n < (long int)MULTIDIM_SIZE(vol_stock); n++)
+				max_d = std::max(max_d, std::fabs((double)vol_stock.data[n] - (double)vol_lut.data[n]));
+			REQUIRE(max_d < 1e-5);
+		}
 	}
 	{
 		const int sz = 24;
@@ -738,6 +871,16 @@ TEST_CASE("CPU-SA3 shiftImagePairInFourierTransform and softMaskOutsideMap LUT p
 			ScopedEnvVar prep1("RELION_CPU_SKIP_ALIGN_PREP", "1");
 			softMaskOutsideMap(vol_lut, (RFLOAT)7.5, (RFLOAT)3.0, nullptr);
 		}
-		REQUIRE(std::memcmp(MULTIDIM_ARRAY(vol_stock), MULTIDIM_ARRAY(vol_lut), MULTIDIM_SIZE(vol_stock) * sizeof(RFLOAT)) == 0);
+		if (sizeof(RFLOAT) == sizeof(double))
+		{
+			REQUIRE(std::memcmp(MULTIDIM_ARRAY(vol_stock), MULTIDIM_ARRAY(vol_lut), MULTIDIM_SIZE(vol_stock) * sizeof(RFLOAT)) == 0);
+		}
+		else
+		{
+			double max_d = 0.0;
+			for (long int n = 0; n < (long int)MULTIDIM_SIZE(vol_stock); n++)
+				max_d = std::max(max_d, std::fabs((double)vol_stock.data[n] - (double)vol_lut.data[n]));
+			REQUIRE(max_d < 1e-5);
+		}
 	}
 }

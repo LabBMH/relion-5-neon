@@ -9,6 +9,7 @@
  *  integrated with RELION-5 Neon dynamic 3-tier allocator, capped classStreams,
  *  savedFineEulers reuse, multi-GPU device-keyed cuBLASLt, and Version B guards).
  */
+#include "src/neon_env.h"
 #include "src/acc/cuda/a2_batch.cuh"
 #include "src/acc/cuda/e2_local_batch.cuh"
 #include "src/acc/cuda/cuda_helix.h"
@@ -2661,8 +2662,7 @@ template <class MlClass>
 inline bool e1BatchEligible(MlClass *inst)
 {
 	MlOptimiser *b = inst->baseMLO;
-	static const bool i82_check = (std::getenv("RELION_I82_FINE_JOBS") != nullptr &&
-	                               std::atoi(std::getenv("RELION_I82_FINE_JOBS")) == 2);
+	const bool i82_check = (neon_env::mode("RELION_I82_FINE_JOBS", 1, 2) == 2);
 	return e1::enabled() && d10cand::mode() == 1 && d8hist::mode() == 1 &&
 			b->adaptive_oversampling > 0 && b->adaptive_fraction < 1.0 &&
 			!ccIteration(b) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&

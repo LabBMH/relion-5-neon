@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <cstdlib>
+#include "src/neon_env.h"
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -1443,11 +1444,7 @@ inline int mode()
 #ifdef ACC_DOUBLE_PRECISION
 	return 0;
 #else
-	static const int v = [] {
-		const char *e = std::getenv("RELION_FD2_FINE");
-		return (e != nullptr && *e != '\0') ? std::atoi(e) : 1;
-	}();
-	return v;
+	return neon_env::mode("RELION_FD2_FINE", 1, 2);
 #endif
 }
 

@@ -40,19 +40,18 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include "src/neon_env.h"
 
 namespace i93act {
 
 inline int d2cMode()
 {
-	static const int v = [] { const char *e = std::getenv("RELION_I93_D2CACT"); return (e != nullptr && *e) ? std::atoi(e) : 1; }();
-	return v;
+	return neon_env::mode("RELION_I93_D2CACT", 1, 2);
 }
 
 inline int wavgMode()
 {
-	static const int v = [] { const char *e = std::getenv("RELION_I93_WAVGACT"); return (e != nullptr && *e) ? std::atoi(e) : 1; }();
-	return v;
+	return neon_env::mode("RELION_I93_WAVGACT", 1, 2);
 }
 
 struct List { const unsigned *d = nullptr; int n = 0; };
