@@ -1524,7 +1524,7 @@ public:
 	{
 		return do_per_particle_scale && do_ctf_correction && refs_are_ctf_corrected
 		    && mymodel.nr_bodies == 1 && !mydata.is_tomo && mymodel.data_dim == 2
-		    && !do_skip_maximization && !do_grad && do_map
+		    && !do_skip_maximization && !gradient_refine && !do_grad && do_map
 		    && (subset_size <= 0 || subset_size >= (long int)mydata.particles.size())
 		    && iter >= per_particle_scale_start_iter
 		    && (per_particle_scale_freeze_after_iter < 0 || iter <= per_particle_scale_freeze_after_iter)

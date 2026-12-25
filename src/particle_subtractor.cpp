@@ -1530,8 +1530,23 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 
 	opt.read(fn_opt, rank, true); // true means: prevent prereading all particle images
 
+	// Overwrite the particles STAR file with a smaller subset
+	if (fn_sel != "")
+	{
+		opt.mydata.clear();
+		bool is_helical_segment = (opt.do_helical_refine) || ((opt.mymodel.ref_dim == 2) && (opt.helical_tube_outer_diameter > 0.));
+		opt.mydata.read(fn_sel, "", "", false, false, false, is_helical_segment);
+	}
+
+	// Fix --data optics-group sizing bug: resize AFTER fn_sel is loaded!
+	nr_particles_in_optics_group.assign(opt.mydata.obsModel.opticsMdt.numberOfObjects(), 0);
+
+	divideLabour(rank, size, my_first_part_id, my_last_part_id);
+
 	// Strictly opt-in --gpu device resolution: ZERO CUDA calls unless --gpu explicitly passed
-	// AND the model is GPU-eligible! Check RELION_STOCK_PARITY / RELION_NO_GPU_SUBTRACT first.
+	// AND both the model and this rank's assigned particles are GPU-eligible!
+	// Check RELION_STOCK_PARITY / RELION_NO_GPU_SUBTRACT, is_tomo, 0-particle rank, odd 2D boxes,
+	// and non-'@' standalone .mrc fallbacks BEFORE creating any CUDA context or uploading maps.
 	gpu_dev_id = -1;
 	resolved_gpu_devices.clear();
 	if (do_gpu && isNoGpuSubtractEnvSet())
@@ -1547,16 +1562,79 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 	}
 	if (do_gpu)
 	{
-		const bool sub_gpu_eligible = (opt.mymodel.ref_dim == 3 && opt.mymodel.data_dim == 2 &&
+		const bool sub_gpu_eligible = (!opt.mydata.is_tomo) &&
+		    (opt.mymodel.ref_dim == 3 && opt.mymodel.data_dim == 2 &&
 		    (opt.mymodel.interpolator == TRILINEAR || opt.mymodel.interpolator == NEAREST_NEIGHBOUR));
 		if (!sub_gpu_eligible)
 		{
 			if (verb > 0)
 			{
-				std::cout << " + NOTE: GPU particle subtraction requires 3D references with 2D particles "
-				          << "and trilinear/nearest-neighbour interpolation (found ref_dim=" << opt.mymodel.ref_dim
-				          << ", data_dim=" << opt.mymodel.data_dim << "); running on CPU." << std::endl;
+				if (opt.mydata.is_tomo)
+					std::cout << " + NOTE: GPU particle subtraction does not support Cryo-ET tilt-series stacks (is_tomo); running on CPU." << std::endl;
+				else
+					std::cout << " + NOTE: GPU particle subtraction requires 3D references with 2D particles "
+					          << "and trilinear/nearest-neighbour interpolation (found ref_dim=" << opt.mymodel.ref_dim
+					          << ", data_dim=" << opt.mymodel.data_dim << "); running on CPU." << std::endl;
 			}
+			do_gpu = false;
+			gpu_dev_id = -1;
+		}
+	}
+	if (do_gpu)
+	{
+		// Skip CUDA context creation on ranks with 0 particles or when all assigned particles
+		// require CPU fallback (odd 2D box sizes or standalone .mrc paths without '@').
+		bool any_gpu_part = false;
+		if (my_last_part_id >= my_first_part_id)
+		{
+			MrcsFastReader::MrcsFdCache probe_cache;
+			std::unordered_map<std::string, int> stack_box_cache;
+			const bool has_img_name = opt.mydata.MDimg.containsLabel(EMDL_IMAGE_NAME);
+			const bool has_og = opt.mydata.obsModel.hasBoxSizes;
+			const int n_og = opt.mydata.obsModel.numberOfOpticsGroups();
+			for (long int pid_s = my_first_part_id; pid_s <= my_last_part_id; pid_s++)
+			{
+				const long int part_id = opt.mydata.sorted_idx[pid_s];
+				if (!has_img_name) continue;
+				FileName fn_img;
+				opt.mydata.MDimg.getValue(EMDL_IMAGE_NAME, fn_img, part_id);
+				const size_t at_pos = fn_img.find('@');
+				if (at_pos == std::string::npos || at_pos == 0 || at_pos + 1 >= fn_img.size())
+					continue;
+				int bs = -1;
+				if (has_og)
+				{
+					const int og = opt.mydata.obsModel.getOpticsGroup(opt.mydata.MDimg, part_id);
+					if (og >= 0 && og < n_og)
+						bs = opt.mydata.obsModel.getBoxSize(og);
+				}
+				if (bs <= 0)
+				{
+					const std::string fn_stack = fn_img.substr(at_pos + 1);
+					auto it = stack_box_cache.find(fn_stack);
+					if (it != stack_box_cache.end())
+					{
+						bs = it->second;
+					}
+					else
+					{
+						auto ent = probe_cache.acquire(fn_stack);
+						bs = (ent && ent->meta.nx > 0 && ent->meta.nx == ent->meta.ny) ? ent->meta.nx : -1;
+						stack_box_cache.emplace(fn_stack, bs);
+					}
+				}
+				if (bs > 0 && (bs & 1) == 0)
+				{
+					any_gpu_part = true;
+					break;
+				}
+			}
+			probe_cache.clear();
+		}
+		if (!any_gpu_part)
+		{
+			if (verb > 0 && my_last_part_id >= my_first_part_id)
+				std::cout << " + NOTE: No GPU-eligible even-sized MRCS particles on this rank; running on CPU." << std::endl;
 			do_gpu = false;
 			gpu_dev_id = -1;
 		}
@@ -1600,19 +1678,6 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 		do_gpu = false;
 	}
 #endif
-
-	// Overwrite the particles STAR file with a smaller subset
-	if (fn_sel != "")
-	{
-		opt.mydata.clear();
-		bool is_helical_segment = (opt.do_helical_refine) || ((opt.mymodel.ref_dim == 2) && (opt.helical_tube_outer_diameter > 0.));
-		opt.mydata.read(fn_sel, "", "", false, false, false, is_helical_segment);
-	}
-
-	// Fix --data optics-group sizing bug: resize AFTER fn_sel is loaded!
-	nr_particles_in_optics_group.assign(opt.mydata.obsModel.opticsMdt.numberOfObjects(), 0);
-
-	divideLabour(rank, size, my_first_part_id, my_last_part_id);
 
 	Image<RFLOAT> Imask;
 	if (fn_msk != "" && !do_ssnr)

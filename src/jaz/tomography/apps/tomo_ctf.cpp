@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/programs/tomo_ctf.h>
+#include <algorithm>
 
 
 
@@ -27,6 +29,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	tcp.n_threads = std::max(1, tcp.n_threads);
+	relionInitCpuThreading(tcp.n_threads);
 	
 	tcp.run();
 	

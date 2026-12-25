@@ -39,7 +39,21 @@ void CtfRefinementProgramMpi::run()
 		Log::beginSection("Initialising");
 	}
 
-	use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_refine_ctf_mpi", verbosity > 0);
+	use_gpu = false;
+	bool gpu_init_done = false;
+	auto ensureGpuInit = [&](bool log_verb) -> bool {
+		if (!gpu_init_done)
+		{
+			gpu_init_done = true;
+			use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_refine_ctf_mpi", log_verb);
+		}
+		return use_gpu;
+	};
+	if (do_gpu && (relion_tomo::stockBugCompat() || relion_tomo::ctfRefineGpuMode() == 0))
+	{
+		// Logs CPU fallback message without invoking any CUDA APIs
+		ensureGpuInit(verbosity > 0);
+	}
 
 	RefinementProgram::init(node->isLeader());
 
@@ -71,6 +85,19 @@ void CtfRefinementProgramMpi::run()
 			}
 			Log::print(" Progress below is only given for the process on Rank 0 ...");
 			Log::endSection();
+		}
+
+		bool rank_has_work = false;
+		for (int t : tomoIndices[rank])
+		{
+			if (particles[t].empty()) continue;
+			if (only_do_unfinished && isTomogramFinished(t)) continue;
+			rank_has_work = true;
+			break;
+		}
+		if (rank_has_work)
+		{
+			ensureGpuInit(verbosity > 0);
 		}
 
 		processTomograms(tomoIndices[rank], aberrationsCache, true);
@@ -128,6 +155,7 @@ void CtfRefinementProgramMpi::run()
 
 			if (!tomoIndices[rank].empty())
 			{
+				ensureGpuInit(verbosity > 0);
 				processTomograms(tomoIndices[rank], aberrationsCache, true);
 			}
 
@@ -159,18 +187,7 @@ void CtfRefinementProgramMpi::run()
 			relion_tomo::TomoCtfRefineGpuContext persistentGpuCtx;
 			relion_tomo::TomoCtfRefineGpuContext* gpuPtr = nullptr;
 			bool selfChecks[3] = {false, false, false};
-			if (nodeTodo > 0 && use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
-			{
-				if (persistentGpuCtx.init(
-						referenceMap.image_FS,
-						aberrationsCache,
-						boxSize,
-						particleSet.numberOfOpticsGroups(),
-						savedVerbosity > 0))
-				{
-					gpuPtr = &persistentGpuCtx;
-				}
-			}
+			bool gpuCtxAttempted = false;
 #else
 			relion_tomo::TomoCtfRefineGpuContext* gpuPtr = nullptr;
 			bool selfChecks[3] = {false, false, false};
@@ -180,6 +197,27 @@ void CtfRefinementProgramMpi::run()
 			int q_idx = 0;
 			while (queue.next(t, &q_idx))
 			{
+				// Lazily initialize CUDA device and persistent GPU buffers only on the first
+				// dequeued tomogram per rank so idle ranks hold 0 MiB VRAM when n_tomograms < nr_mpi.
+				if (!gpu_init_done)
+				{
+					ensureGpuInit(savedVerbosity > 0);
+				}
+#ifdef _CUDA_ENABLED
+				if (!gpuCtxAttempted && use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::ctfRefineGpuMode() > 0)
+				{
+					gpuCtxAttempted = true;
+					if (persistentGpuCtx.init(
+							referenceMap.image_FS,
+							aberrationsCache,
+							boxSize,
+							particleSet.numberOfOpticsGroups(),
+							savedVerbosity > 0))
+					{
+						gpuPtr = &persistentGpuCtx;
+					}
+				}
+#endif
 				std::vector<int> singleTomo(1, t);
 				processTomograms(singleTomo, aberrationsCache, false, gpuPtr, selfChecks);
 

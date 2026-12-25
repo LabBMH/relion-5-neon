@@ -265,6 +265,7 @@ public:
 		size_t guardCount;
 		void *backtrace[20];
 		size_t backtraceSize;
+		bool guardChecking;
 #endif
 
 		Alloc():
@@ -284,7 +285,7 @@ public:
 			h8tid(NULL),
 			h8stale(false)
 #ifdef CUSTOM_ALLOCATOR_MEMGUARD
-			, guardPtr(NULL), guardCount(0), backtraceSize(0)
+			, guardPtr(NULL), guardCount(0), backtraceSize(0), guardChecking(false)
 #endif
 		{}
 
@@ -311,6 +312,7 @@ public:
 			guardPtr = NULL;
 			guardCount = 0;
 			backtraceSize = 0;
+			guardChecking = false;
 #endif
 		}
 
@@ -420,6 +422,17 @@ private:
 	{
 		std::unique_lock<std::mutex> lk;
 		explicit MutexGuard(std::mutex *m) : lk(*m) {}
+	};
+
+	struct ScopedUnlockableLock
+	{
+		std::unique_lock<std::mutex> lk;
+		explicit ScopedUnlockableLock(std::mutex *l, bool deferLock = false)
+			: lk(deferLock ? std::unique_lock<std::mutex>(*l, std::defer_lock)
+			               : std::unique_lock<std::mutex>(*l))
+		{}
+		void unlock() { if (lk.owns_lock()) lk.unlock(); }
+		void lock() { if (!lk.owns_lock()) lk.lock(); }
 	};
 
 	std::mutex growMutex;
@@ -1197,11 +1210,17 @@ private:
 		return somethingReady;
 	}
 
-	// O(P) scan of pendingFrees instead of O(N^2) linked-list restart (caller holds mutex)
-	bool _freeReadyAllocs()
+	// O(P) scan of pendingFrees instead of O(N^2) linked-list restart (caller holds ml;
+	// under CUSTOM_ALLOCATOR_MEMGUARD, temporarily releases ml to verify byte-guard canaries
+	// outside mutex before returning blocks to freeLists).
+	bool _freeReadyAllocs(ScopedUnlockableLock &ml)
 	{
+		(void)ml;
 		bool somethingFreed(false);
 		size_t write_idx = 0;
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+		std::vector<Alloc*> readyToFree;
+#endif
 		for (size_t i = 0; i < pendingFrees.size(); i++)
 		{
 			Alloc *curr = pendingFrees[i];
@@ -1216,8 +1235,14 @@ private:
 				if (e == cudaSuccess)
 				{
 					curr->inPendingList = false;
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+					curr->freeWhenReady = false;
+					curr->guardChecking = true;
+					readyToFree.push_back(curr);
+#else
 					_free(curr);
 					somethingFreed = true;
+#endif
 				}
 				else if (e == cudaErrorNotReady)
 				{
@@ -1229,6 +1254,15 @@ private:
 					for (size_t rem = i; rem < pendingFrees.size(); rem++)
 						pendingFrees[write_idx++] = pendingFrees[rem];
 					pendingFrees.resize(write_idx);
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+					for (size_t r = 0; r < readyToFree.size(); r++)
+					{
+						readyToFree[r]->guardChecking = false;
+						readyToFree[r]->freeWhenReady = true;
+						readyToFree[r]->inPendingList = true;
+						pendingFrees.push_back(readyToFree[r]);
+					}
+#endif
 					_printState();
 					HandleError(e, __FILE__, __LINE__);
 				}
@@ -1239,6 +1273,28 @@ private:
 			}
 		}
 		pendingFrees.resize(write_idx);
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+		if (!readyToFree.empty())
+		{
+			ml.unlock();
+			try
+			{
+				for (size_t r = 0; r < readyToFree.size(); r++)
+					_checkMemGuard(readyToFree[r]);
+			}
+			catch (...)
+			{
+				ml.lock();
+				for (size_t r = 0; r < readyToFree.size(); r++)
+					_free(readyToFree[r]);
+				throw;
+			}
+			ml.lock();
+			for (size_t r = 0; r < readyToFree.size(); r++)
+				_free(readyToFree[r]);
+			somethingFreed = true;
+		}
+#endif
 		return somethingFreed;
 	}
 
@@ -1476,20 +1532,20 @@ private:
 		fflush(stdout);
 	}
 
-	void _free(Alloc* a)
-	{
-		if (a == NULL || a->free)
-			return;
-
 #ifdef CUSTOM_ALLOCATOR_MEMGUARD
+	// Verify trailing byte-guard canary OUTSIDE allocator->mutex (and before _free returns block to freeLists)
+	void _checkMemGuard(Alloc* a)
+	{
+		if (a == NULL)
+			return;
 		size_t guardCount = a->guardCount;
 		if (guardCount > 0 && a->guardPtr != NULL)
 		{
 			std::vector<BYTE> guards(guardCount);
 			cudaStream_t stream = 0;
-			CudaShortcuts::cpyDeviceToHost<BYTE>( a->guardPtr, guards.data(), guardCount, stream);
+			CudaShortcuts::cpyDeviceToHost<BYTE>(a->guardPtr, guards.data(), guardCount, stream);
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
-			for (size_t i = 0; i < guardCount; i ++)
+			for (size_t i = 0; i < guardCount; i++)
 				if (guards[i] != GUARD_VALUE)
 				{
 					fprintf (stderr, "ERROR: CORRUPTED BYTE GUARDS DETECTED\n");
@@ -1545,6 +1601,18 @@ private:
 					exit(EXIT_FAILURE);
 				}
 		}
+	}
+#endif
+
+	void _free(Alloc* a)
+	{
+		if (a == NULL || a->free)
+			return;
+
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+		a->guardPtr = NULL;
+		a->guardCount = 0;
+		a->guardChecking = false;
 #endif
 
 		if (a->inPendingList)
@@ -1989,18 +2057,12 @@ public:
 		// Publish dynamicMode LAST with release semantics after all state and SHM are initialized
 		dynamicMode.store(true, std::memory_order_release);
 	}
-#endif
-
-	struct ScopedUnlockableLock
+#else
+	void enableDynamicMode(int devId = -1, size_t softBudget = 0, size_t reserve = 0, int shares = 1, bool hardRes = false, size_t hardFloor = 0, int nrThreads = 1)
 	{
-		std::unique_lock<std::mutex> lk;
-		explicit ScopedUnlockableLock(std::mutex *l, bool deferLock = false)
-			: lk(deferLock ? std::unique_lock<std::mutex>(*l, std::defer_lock)
-			               : std::unique_lock<std::mutex>(*l))
-		{}
-		void unlock() { if (lk.owns_lock()) lk.unlock(); }
-		void lock() { if (!lk.owns_lock()) lk.lock(); }
-	};
+		(void)devId; (void)softBudget; (void)reserve; (void)shares; (void)hardRes; (void)hardFloor; (void)nrThreads;
+	}
+#endif
 
 	struct SyncWaiterGuard
 	{
@@ -2049,7 +2111,7 @@ public:
 			uint64_t latest = pressureShm.current();
 			uint64_t nextEpoch = (observedEpoch > latest) ? observedEpoch : latest;
 			localSeenPressureEpoch.store(nextEpoch, std::memory_order_relaxed);
-			_freeReadyAllocs();
+			_freeReadyAllocs(ml);
 			_detachIdleSlabs(detached, /*shedAll=*/true);
 		}
 		_destroyDetachedSlabs(detached);
@@ -2086,17 +2148,24 @@ public:
 
 		ScopedUnlockableLock gl(&growMutex, /*deferLock=*/true);
 		ScopedUnlockableLock ml(&mutex);
-		_freeReadyAllocs();
+		_freeReadyAllocs(ml);
 
 		auto _initMemGuard = [&](Alloc *out) -> Alloc*
 		{
 #ifdef CUSTOM_ALLOCATOR_MEMGUARD
-			if (out != NULL && size >= alignmentSize * GUARD_SIZE)
+			if (out != NULL)
 			{
-				out->guardPtr = out->ptr + size - alignmentSize * GUARD_SIZE;
-				out->guardCount = alignmentSize * GUARD_SIZE;
-				CudaShortcuts::memInit<BYTE>(out->guardPtr, GUARD_VALUE, out->guardCount, 0);
-				DEBUG_HANDLE_ERROR(cudaStreamSynchronize(0));
+				ml.unlock();
+				gl.unlock();
+				out->backtraceSize = backtrace(out->backtrace, 20);
+				out->guardPtr = out->ptr + requestedSize;
+				out->guardCount = (size > requestedSize) ? (size - requestedSize) : 0;
+				if (out->guardCount > 0)
+				{
+					cudaStream_t guardStream = 0;
+					CudaShortcuts::memInit<BYTE>(out->guardPtr, GUARD_VALUE, out->guardCount, guardStream);
+					DEBUG_HANDLE_ERROR(cudaStreamSynchronize(guardStream));
+				}
 			}
 #endif
 			return out;
@@ -2139,7 +2208,7 @@ public:
 		ml.unlock();
 		gl.lock();
 		ml.lock();
-		_freeReadyAllocs();
+		_freeReadyAllocs(ml);
 		curAlloc = _findBestFitFree(size);
 		const size_t curTotalPool = totalSize;
 		const size_t curSmallSlabs = smallSlabCount;
@@ -2229,7 +2298,7 @@ public:
 			{
 				std::vector<Slab*> detached;
 				ml.lock();
-				_freeReadyAllocs();
+				_freeReadyAllocs(ml);
 				curAlloc = _findBestFitFree(size);
 				if (curAlloc != NULL)
 				{
@@ -2339,7 +2408,7 @@ public:
 		bool dyn = false;
 		{
 			ScopedUnlockableLock ml(&mutex);
-			_freeReadyAllocs();
+			_freeReadyAllocs(ml);
 			poolFree = _getTotalFreeSpace();
 			largestFree = _getLargestContinuousFreeSpace();
 			curTotalPool = totalSize;
@@ -2514,7 +2583,7 @@ public:
 		bool polled = false;
 		if (!h8Lazy || ((++h8Calls) % h8PollEvery) == 0)
 		{
-			_freeReadyAllocs();
+			_freeReadyAllocs(ml);
 			polled = true;
 		}
 
@@ -2531,7 +2600,7 @@ public:
 			Alloc *curAlloc = _findBestFitFree(size);
 			if (curAlloc == NULL && !polled)
 			{
-				_freeReadyAllocs();
+				_freeReadyAllocs(ml);
 				polled = true;
 				curAlloc = _findBestFitFree(size);
 			}
@@ -2551,7 +2620,7 @@ public:
 				ml.unlock();
 				_h8FlushMine(_h8Mine());
 				ml.lock();
-				_freeReadyAllocs();
+				_freeReadyAllocs(ml);
 				curAlloc = _findBestFitFree(size);
 			}
 
@@ -2579,7 +2648,7 @@ public:
 								DEBUG_HANDLE_ERROR(cudaEventSynchronize(waitEvents[e]));
 							wg.finish();
 						}
-						_freeReadyAllocs();
+						_freeReadyAllocs(ml);
 						curAlloc = _findBestFitFree(size);
 						if (curAlloc != NULL)
 							break;
@@ -2589,7 +2658,7 @@ public:
 						ml.unlock();
 						usleep(1000);
 						ml.lock();
-						_freeReadyAllocs();
+						_freeReadyAllocs(ml);
 						curAlloc = _findBestFitFree(size);
 						if (curAlloc != NULL)
 							break;
@@ -2619,7 +2688,7 @@ public:
 			Alloc *curAlloc = _findBestFitFree(size);
 			if (curAlloc == NULL && !polled)
 			{
-				_freeReadyAllocs();
+				_freeReadyAllocs(ml);
 				polled = true;
 				curAlloc = _findBestFitFree(size);
 			}
@@ -2655,7 +2724,7 @@ public:
 					gl.lock();
 					ml.lock();
 
-					_freeReadyAllocs();
+					_freeReadyAllocs(ml);
 					curAlloc = _findBestFitFree(size);
 					if (curAlloc != NULL)
 					{
@@ -2754,7 +2823,7 @@ public:
 							h8flushEpoch.fetch_add(1, std::memory_order_relaxed);
 						std::vector<Slab*> detached;
 						ml.lock();
-						_freeReadyAllocs();
+						_freeReadyAllocs(ml);
 						curAlloc = _findBestFitFree(size);
 						if (curAlloc != NULL)
 						{
@@ -2922,7 +2991,7 @@ public:
 								DEBUG_HANDLE_ERROR(cudaEventSynchronize(waitEvents[e]));
 							wg.finish();
 						}
-						_freeReadyAllocs();
+						_freeReadyAllocs(ml);
 						curAlloc = _findBestFitFree(size);
 						if (curAlloc != NULL)
 						{
@@ -2944,7 +3013,7 @@ public:
 							usleep(1000u);
 						}
 						ml.lock();
-						_freeReadyAllocs();
+						_freeReadyAllocs(ml);
 						curAlloc = _findBestFitFree(size);
 						if (curAlloc != NULL)
 						{
@@ -3101,7 +3170,35 @@ public:
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
 		std::vector<cudaEvent_t> toDestroy;
 		{
-			MutexGuard ml(&mutex);
+			ScopedUnlockableLock ml(&mutex);
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+			if (a->free || a->guardChecking)
+				return;
+			if (a->inPendingList)
+				_removeFromPending(a);
+			a->freeWhenReady = false;
+			if (a->guardCount > 0 && a->guardPtr != NULL)
+			{
+				a->guardChecking = true;
+				ml.unlock();
+				try
+				{
+					_checkMemGuard(a);
+				}
+				catch (...)
+				{
+					ml.lock();
+					_free(a);
+					if (syncingWaiters == 0 && !deferredEvents.empty())
+						_drainDeferredEventsLocked(toDestroy);
+					ml.unlock();
+					for (size_t i = 0; i < toDestroy.size(); i++)
+						cudaEventDestroy(toDestroy[i]);
+					throw;
+				}
+				ml.lock();
+			}
+#endif
 			_free(a);
 			if (syncingWaiters == 0 && !deferredEvents.empty())
 				_drainDeferredEventsLocked(toDestroy);
@@ -3230,8 +3327,8 @@ public:
 		ScopedCudaDevice devGuard(deviceId.load(std::memory_order_relaxed));
 		std::vector<cudaEvent_t> toDestroy;
 		{
-			MutexGuard ml(&mutex);
-			_freeReadyAllocs();
+			ScopedUnlockableLock ml(&mutex);
+			_freeReadyAllocs(ml);
 			if (syncingWaiters == 0 && !deferredEvents.empty())
 				_drainDeferredEventsLocked(toDestroy);
 		}

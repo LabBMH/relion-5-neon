@@ -1303,7 +1303,11 @@ std::vector<int> parseGpuIdList(const std::string& gpu_ids_str, const char* prog
 					REPORT_ERROR_STR(prog_name << ": invalid GPU id token '" << cur
 							<< "' in --gpu '" << gpu_ids_str << "'");
 				}
-				parsed_ids.push_back(static_cast<int>(val));
+				const int id_val = static_cast<int>(val);
+				if (std::find(parsed_ids.begin(), parsed_ids.end(), id_val) == parsed_ids.end())
+				{
+					parsed_ids.push_back(id_val);
+				}
 				cur.clear();
 			}
 		}
@@ -1988,6 +1992,7 @@ void SubtomoProgram::processTomograms(
 		 (bin_is_one ? (s02D == s2D) : (sb_w_check == s2D && sb_h_check == s2D)));
 
 	bool use_gpu = false;
+	bool lazy_mpi_gpu = false;
 	int gpu_mode = 0;
 #ifdef _CUDA_ENABLED
 	std::vector<double> sym_aberr_flat;
@@ -2000,17 +2005,69 @@ void SubtomoProgram::processTomograms(
 		gpu_mode = relion_tomo::subtomoGpuMode();
 		if (gpu_mode > 0)
 		{
-			if (!geom_ok_fast)
+			bool has_todo_work = false;
+			if (mpi_queue != nullptr)
+			{
+				has_todo_work = (mpi_queue->nodeItemCount() > 0);
+			}
+			else
+			{
+				for (int tt = 0; tt < tc && !has_todo_work; tt++)
+				{
+					const int t = tomoIndices[tt];
+					if (particles[t].empty()) continue;
+					if (!only_do_unfinished)
+					{
+						has_todo_work = true;
+						break;
+					}
+					for (size_t p = 0; p < particles[t].size(); p++)
+					{
+						const ParticleIndex part_id = particles[t][p];
+						const std::string filenameRoot = getOutputFilename(
+							part_id, t, particleSet, tomogramSet);
+						const std::string outData = do_stack2d
+							? (filenameRoot + "_stack2d.mrcs")
+							: (filenameRoot + "_data.mrc");
+						const std::string outWeight = do_stack2d ? "" : (filenameRoot + "_weights.mrc");
+						if (!isSubtomoParticleComplete(outData, outWeight, "", do_stack2d, false, write_combined))
+						{
+							has_todo_work = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (!has_todo_work)
+			{
+				if (verbosity > 0)
+				{
+					Log::print("relion_tomo_subtomo: no unfinished particles to process; skipping GPU initialization.");
+				}
+			}
+			else if (!geom_ok_fast)
 			{
 				if (verbosity > 0)
 				{
 					Log::warn("relion_tomo_subtomo: unsupported box/binning geometry for GPU path; falling back to CPU.");
 				}
 			}
+			else if (mpi_queue != nullptr)
+			{
+				// Validate --gpu syntax on CPU without initializing CUDA; actual device selection
+				// happens lazily on the first dequeued tomogram per rank so idle ranks hold 0 MiB VRAM.
+				if (!gpu_ids.empty())
+				{
+					(void)parseGpuIdList(gpu_ids, "relion_tomo_subtomo");
+				}
+				use_gpu = true;
+				lazy_mpi_gpu = true;
+			}
 			else
 			{
 				// Check for standalone multi-GPU device list (e.g. --gpu 0:1)
-				if (!run_from_MPI && mpi_queue == nullptr && opt_mode >= 1 && tc > 1 && !gpu_ids.empty())
+				if (!run_from_MPI && opt_mode >= 1 && tc > 1 && !gpu_ids.empty())
 				{
 					std::vector<int> parsed = parseGpuIdList(gpu_ids, "relion_tomo_subtomo");
 					if (parsed.size() >= 2)
@@ -2140,6 +2197,13 @@ void SubtomoProgram::processTomograms(
 
 		SubtomoTomogramPrefetcher prefetcher;
 
+		int cur_t = -1;
+		int cur_pidx = 0;
+		if (!pullNext(cur_t, cur_pidx))
+		{
+			return;
+		}
+
 #ifdef _CUDA_ENABLED
 		if (stream_use_gpu && assigned_gpu_dev >= 0)
 		{
@@ -2150,6 +2214,19 @@ void SubtomoProgram::processTomograms(
 					<< ") failed: " << cudaGetErrorString(serr));
 			}
 		}
+		else if (stream_use_gpu && lazy_mpi_gpu)
+		{
+			const int dev = relion_tomo::selectTomoGpuDevice(
+				gpu_ids, mpi_rank, mpi_size, "relion_tomo_subtomo", verbosity > 0);
+			if (dev < 0)
+			{
+				if (verbosity > 0)
+				{
+					Log::warn("relion_tomo_subtomo: no usable CUDA GPU found; falling back to CPU.");
+				}
+				stream_use_gpu = false;
+			}
+		}
 		relion_tomo::TomoSubtomoGpuRunner gpu_runner;
 		std::unique_ptr<SubtomoAsyncWriter> gpu_writer;
 		const bool do_gpu_self_check = (gpu_mode == 2 || opt_mode == 2);
@@ -2157,14 +2234,8 @@ void SubtomoProgram::processTomograms(
 #else
 		(void)stream_use_gpu;
 		(void)assigned_gpu_dev;
+		(void)lazy_mpi_gpu;
 #endif
-
-		int cur_t = -1;
-		int cur_pidx = 0;
-		if (!pullNext(cur_t, cur_pidx))
-		{
-			return;
-		}
 
 		bool has_pending_next = false;
 		int pending_next_t = -1;

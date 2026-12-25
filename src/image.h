@@ -785,15 +785,33 @@ public:
 			}
 		case Float16:
 			{
-				float16 *ptr = (float16 *)page;
+				const float16 *ptr = reinterpret_cast<const float16 *>(page);
 				const bool use_omp = (pageSize >= 262144)
 #ifdef _OPENMP
 					&& !omp_in_parallel()
 #endif
 					;
-				#pragma omp parallel for schedule(static) if(use_omp)
-				for(size_t i = 0; i < pageSize; i++)
-					ptrDest[i] = (T)half2float(ptr[i]);
+				if (use_omp)
+				{
+					#pragma omp parallel
+					{
+						int tid = 0, nth = 1;
+#ifdef _OPENMP
+						tid = omp_get_thread_num();
+						nth = omp_get_num_threads();
+#endif
+						const size_t chunk = (pageSize + static_cast<size_t>(nth) - 1) / static_cast<size_t>(nth);
+						const size_t start = (chunk * static_cast<size_t>(tid) < pageSize)
+							? (chunk * static_cast<size_t>(tid)) : pageSize;
+						const size_t end = (start + chunk < pageSize) ? (start + chunk) : pageSize;
+						if (end > start)
+							convertHalfToT(ptr + start, ptrDest + start, end - start);
+					}
+				}
+				else
+				{
+					convertHalfToT(ptr, ptrDest, pageSize);
+				}
 				break;
 			}
 		case UHalf:
@@ -870,15 +888,33 @@ public:
 			}
 		case Float16:
 			{
-				float16 *ptr = (float16 *)page;
+				float16 *ptr = reinterpret_cast<float16 *>(page);
 				const bool use_omp = (pageSize >= 262144)
 #ifdef _OPENMP
 					&& !omp_in_parallel()
 #endif
 					;
-				#pragma omp parallel for schedule(static) if(use_omp)
-				for (size_t i = 0; i < pageSize; i++)
-					ptr[i] = float2half((float)srcPtr[i]);
+				if (use_omp)
+				{
+					#pragma omp parallel
+					{
+						int tid = 0, nth = 1;
+#ifdef _OPENMP
+						tid = omp_get_thread_num();
+						nth = omp_get_num_threads();
+#endif
+						const size_t chunk = (pageSize + static_cast<size_t>(nth) - 1) / static_cast<size_t>(nth);
+						const size_t start = (chunk * static_cast<size_t>(tid) < pageSize)
+							? (chunk * static_cast<size_t>(tid)) : pageSize;
+						const size_t end = (start + chunk < pageSize) ? (start + chunk) : pageSize;
+						if (end > start)
+							convertTToHalf(srcPtr + start, ptr + start, end - start);
+					}
+				}
+				else
+				{
+					convertTToHalf(srcPtr, ptr, pageSize);
+				}
 				break;
 			}
 		case SShort: 

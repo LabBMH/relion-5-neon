@@ -1,4 +1,5 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/util/log.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/tomography/optimisation_set.h>
@@ -36,6 +37,8 @@ int main(int argc, char *argv[])
 		{
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 		}
+
+		relionInitCpuThreading(1);
 
 		outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
 

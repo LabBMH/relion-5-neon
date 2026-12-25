@@ -74,8 +74,23 @@ void ReconstructParticleProgramMpi::run()
 		Log::beginSection("Initialising");
 	}
 
-	const bool use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_reconstruct_particle_mpi", verb > 0);
 	const int gpu_mode = relion_tomo::reconPartGpuMode();
+	bool use_gpu = false;
+	bool gpu_init_done = false;
+	auto ensureGpuInit = [&]() -> bool {
+		if (!gpu_init_done)
+		{
+			gpu_init_done = true;
+			use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_reconstruct_particle_mpi", verb > 0);
+		}
+		return use_gpu;
+	};
+	if (do_gpu && gpu_mode == 0)
+	{
+		// Logs CPU fallback message without invoking any CUDA APIs
+		ensureGpuInit();
+	}
+	const bool expect_gpu = do_gpu && (gpu_mode > 0);
 
 	TomogramSet tomoSet(optimisationSet.tomograms, verb > 0);
 	ParticleSet particleSet(optimisationSet.particles, optimisationSet.trajectories, verb > 0, &tomoSet);
@@ -104,13 +119,13 @@ void ReconstructParticleProgramMpi::run()
 			/ (1024.0 * 1024.0 * 1024.0);           // in GB
 
 	int outCount = 2 * outer_threads;
-	if ((use_gpu && gpu_mode != 2) || (!use_gpu && relion_tomo::cpuOptMode() > 0))
+	if ((expect_gpu && gpu_mode != 2) || (!expect_gpu && relion_tomo::cpuOptMode() > 0))
 	{
 		outCount = 2;
 		if (verb > 0)
 		{
 			Log::print(std::string("Memory required for accumulation (") +
-			           (use_gpu ? "GPU mode, 2 host halves" : "CPU Z-slab lock-striped mode, 2 halves") +
+			           (expect_gpu ? "GPU mode, 2 host halves" : "CPU Z-slab lock-striped mode, 2 halves") +
 			           "): " + ZIO::itoa(GB_per_thread) + " GB");
 		}
 	}
@@ -172,9 +187,53 @@ void ReconstructParticleProgramMpi::run()
 		effective_mode = 0;
 	}
 
+	auto ensureCpuAccumSlots = [&]() {
+		if (!use_gpu && relion_tomo::cpuOptMode() == 0)
+		{
+			if (max_mem_GB > 0)
+			{
+				const double maxThreads = max_mem_GB / GB_per_thread;
+				if (maxThreads < outer_threads)
+				{
+					outer_threads = std::max(1, (int) maxThreads);
+				}
+			}
+			const int needed = 2 * outer_threads;
+			if (outCount < needed)
+			{
+				const int oldCount = outCount;
+				outCount = needed;
+				dataImgFS.resize(outCount);
+				ctfImgFS.resize(outCount);
+				for (int i = oldCount; i < outCount; i++)
+				{
+					dataImgFS[i] = BufferedImage<dComplex>(sh, s, s);
+					ctfImgFS[i] = BufferedImage<double>(sh, s, s);
+					dataImgFS[i].fill(dComplex(0.0, 0.0));
+					ctfImgFS[i].fill(0.0);
+				}
+			}
+		}
+	};
+
 	if (effective_mode == 0)
 	{
 		std::vector<std::vector<int>> tomoIndices = ParticleSet::splitEvenly(particles, nodeCount);
+
+		bool rank_has_work = false;
+		for (int t : tomoIndices[rank])
+		{
+			if (!particles[t].empty())
+			{
+				rank_has_work = true;
+				break;
+			}
+		}
+		if (rank_has_work)
+		{
+			ensureGpuInit();
+			ensureCpuAccumSlots();
+		}
 
 		processTomograms(
 			tomoIndices[rank], tomoSet, particleSet, particles, aberrationsCache,
@@ -215,6 +274,8 @@ void ReconstructParticleProgramMpi::run()
 
 			if (!tomoIndices[rank].empty())
 			{
+				ensureGpuInit();
+				ensureCpuAccumSlots();
 				processTomograms(
 					tomoIndices[rank], tomoSet, particleSet, particles, aberrationsCache,
 					dataImgFS, ctfImgFS, binnedOutPixelSize,
@@ -249,103 +310,77 @@ void ReconstructParticleProgramMpi::run()
 			const bool orig_no_backup = no_backup;
 			no_backup = true;
 
-			if (use_gpu)
-			{
+			// Lazily initialize CUDA device and persistent GPU buffers only on the first
+			// dequeued tomogram per rank so idle ranks hold 0 MiB VRAM when n_tomograms < nr_mpi.
 #ifdef _CUDA_ENABLED
-				relion_tomo::TomoReconPartGpuContext persistentGpuCtx;
-				bool didSelfCheck = false;
-				bool gpuAccumDirty = false;
-				const int gpu_mode = relion_tomo::reconPartGpuMode();
-				if (nodeTodo > 0 && do_gpu && gpu_device_id >= 0 && gpu_mode > 0)
+			relion_tomo::TomoReconPartGpuContext persistentGpuCtx;
+			bool didSelfCheck = false;
+			bool gpuAccumDirty = false;
+			bool gpuCtxAttempted = false;
+#endif
+
+			int t = -1;
+			int q_idx = 0;
+			while (queue.next(t, &q_idx))
+			{
+				if (!gpu_init_done)
 				{
-					persistentGpuCtx.init(s, halfmax, verb > 0);
+					ensureGpuInit();
+					ensureCpuAccumSlots();
 				}
 
-				int t = -1;
-				int q_idx = 0;
-				while (queue.next(t, &q_idx))
+				std::vector<int> singleTomo(1, t);
+#ifdef _CUDA_ENABLED
+				if (use_gpu)
 				{
-					std::vector<int> singleTomo(1, t);
+					if (!gpuCtxAttempted && do_gpu && gpu_device_id >= 0 && gpu_mode > 0)
+					{
+						gpuCtxAttempted = true;
+						persistentGpuCtx.init(s, halfmax, verb > 0);
+					}
 					processTomograms(
 						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
 						dataImgFS, ctfImgFS, binnedOutPixelSize,
 						s02D, do_ctf, flip_value, 0, false,
 						&persistentGpuCtx, &didSelfCheck, &gpuAccumDirty);
-
-					for (int i = 2; i < outCount; i++)
-					{
-						dataImgFS[i].fill(dComplex(0.0, 0.0));
-						ctfImgFS[i].fill(0.0);
-					}
-
-					if (verb > 0 && nodeTodo > 0)
-					{
-						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
-					}
 				}
-
-				if (persistentGpuCtx.isInitialized())
-				{
-					if (persistentGpuCtx.isFullVolumeResident() && gpuAccumDirty)
-					{
-						if (!persistentGpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
-						{
-							REPORT_ERROR("relion_tomo_reconstruct_particle_mpi GPU: failed to download final GPU accumulators.");
-						}
-						gpuAccumDirty = false;
-					}
-					persistentGpuCtx.release();
-				}
-#else
-				int t = -1;
-				int q_idx = 0;
-				while (queue.next(t, &q_idx))
-				{
-					std::vector<int> singleTomo(1, t);
-					processTomograms(
-						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
-						dataImgFS, ctfImgFS, binnedOutPixelSize,
-						s02D, do_ctf, flip_value, 0, false);
-
-					for (int i = 2; i < outCount; i++)
-					{
-						dataImgFS[i].fill(dComplex(0.0, 0.0));
-						ctfImgFS[i].fill(0.0);
-					}
-
-					if (verb > 0 && nodeTodo > 0)
-					{
-						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
-					}
-				}
+				else
 #endif
-			}
-			else
-			{
-				int t = -1;
-				int q_idx = 0;
-				while (queue.next(t, &q_idx))
 				{
-					std::vector<int> singleTomo(1, t);
 					processTomograms(
 						singleTomo, tomoSet, particleSet, particles, aberrationsCache,
 						dataImgFS, ctfImgFS, binnedOutPixelSize,
 						s02D, do_ctf, flip_value, 0, false);
+				}
 
-					// processTomograms with no_backup=true already reduced slots [2..outCount-1] into [0..1];
-					// zero auxiliary thread slots so the next tomogram does not double-count them.
-					for (int i = 2; i < outCount; i++)
-					{
-						dataImgFS[i].fill(dComplex(0.0, 0.0));
-						ctfImgFS[i].fill(0.0);
-					}
+				// processTomograms with no_backup=true already reduced slots [2..outCount-1] into [0..1];
+				// zero auxiliary thread slots so the next tomogram does not double-count them.
+				for (int i = 2; i < outCount; i++)
+				{
+					dataImgFS[i].fill(dComplex(0.0, 0.0));
+					ctfImgFS[i].fill(0.0);
+				}
 
-					if (verb > 0 && nodeTodo > 0)
-					{
-						Log::updateProgress(std::min(nodeTodo, q_idx + 1));
-					}
+				if (verb > 0 && nodeTodo > 0)
+				{
+					Log::updateProgress(std::min(nodeTodo, q_idx + 1));
 				}
 			}
+
+#ifdef _CUDA_ENABLED
+			if (persistentGpuCtx.isInitialized())
+			{
+				if (persistentGpuCtx.isFullVolumeResident() && gpuAccumDirty)
+				{
+					if (!persistentGpuCtx.downloadAccumulators(dataImgFS, ctfImgFS))
+					{
+						REPORT_ERROR("relion_tomo_reconstruct_particle_mpi GPU: failed to download final GPU accumulators.");
+					}
+					gpuAccumDirty = false;
+				}
+				persistentGpuCtx.release();
+			}
+#endif
 
 			no_backup = orig_no_backup;
 

@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include <src/image.h>
+#include <src/fftw.h>
 #include <src/metadata_table.h>
 #include <src/filename.h>
 #include <src/time.h>
@@ -135,6 +136,8 @@ class star_handler_parameters
 		// Check for errors in the command-line option
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line, exiting...");
+
+		relionInitCpuThreading(1);
 	}
 
 	void run()

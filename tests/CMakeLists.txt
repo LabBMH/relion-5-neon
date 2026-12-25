@@ -12,6 +12,8 @@ add_executable(tests
 		cpu_utils_tomo.cpp
 		gpu_coverage_w5.cpp
 		v5013_gpu_fallback_tests.cpp
+		v510_wave1a_tests.cpp
+		v510_wave1_tests.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
@@ -93,6 +95,10 @@ if (Python3_FOUND)
 	add_test(NAME cli_gpu_fallback_hygiene
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_gpu_fallback_hygiene.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_gpu_fallback_hygiene PROPERTIES TIMEOUT 180)
+
+	add_test(NAME cli_reextract_ctf_angpix
+		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_reextract_ctf_angpix.py ${RELION_TEST_BIN_DIR})
+	set_tests_properties(cli_reextract_ctf_angpix PROPERTIES TIMEOUT 180)
 
 	if (CUDA)
 		add_test(NAME cli_refine_gpu_vs_cpu

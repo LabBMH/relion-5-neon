@@ -237,7 +237,12 @@ class ext_recons_parameters
 		// Strictly opt-in: execute ZERO CUDA API calls unless --gpu was explicitly passed
 		if (do_gpu)
 		{
-			if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
+			if (ref_dim == 2)
+			{
+				std::cout << " + 2D external reconstruction runs on CPU; skipping GPU initialization." << std::endl;
+				use_gpu = false;
+			}
+			else if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
 			{
 				if (neon_env::stockParity())
 					std::cout << " + RELION_STOCK_PARITY=1: running external reconstruction on CPU." << std::endl;

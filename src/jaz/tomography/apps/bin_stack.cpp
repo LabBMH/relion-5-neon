@@ -3,7 +3,9 @@
 #include <src/jaz/image/normalization.h>
 #include <src/jaz/image/centering.h>
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/gravis/t4Matrix.h>
+#include <algorithm>
 
 #include <omp.h>
 
@@ -35,12 +37,14 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
-	
+
+	n_threads = std::max(1, n_threads);
+	relionInitCpuThreading(n_threads);
 	
 	BufferedImage<float> stack;
 	stack.read(stackFn);
 	
-	if (zeroDC) Normalization::zeroDC_stack(stack);
+	if (zeroDC) Normalization::zeroDC_stack(stack, n_threads);
 
 	std::cout << "resampling image stack... " << std::endl;
 	

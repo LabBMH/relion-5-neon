@@ -2,6 +2,8 @@
 #include <src/jaz/tomography/tomo_ctf_helper.h>
 #include <src/jaz/image/power_spectrum.h>
 #include <src/jaz/tomography/reconstruction.h>
+#include <src/fftw.h>
+#include <algorithm>
 #include <iostream>
 
 using namespace gravis;
@@ -31,6 +33,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	n_threads = std::max(1, n_threads);
+	relionInitCpuThreading(n_threads);
 	
 	BufferedImage<float> data;
 	data.read(dataFn);

@@ -41,14 +41,14 @@ void cpyDeviceToHost( T *d_ptr, T *h_ptr, size_t size)
 
 template< typename T>
 static inline
-void cpyDeviceToHost( T *d_ptr, T *h_ptr, size_t size, cudaStream_t &stream)
+void cpyDeviceToHost( T *d_ptr, T *h_ptr, size_t size, cudaStream_t stream)
 {
 	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( h_ptr, d_ptr, size * sizeof(T), cudaMemcpyDeviceToHost, stream));
 };
 
 template< typename T>
 static inline
-void cpyDeviceToDevice( T *src, T *des, size_t size, cudaStream_t &stream)
+void cpyDeviceToDevice( T *src, T *des, size_t size, cudaStream_t stream)
 {
 	DEBUG_HANDLE_ERROR(cudaMemcpyAsync( des, src, size * sizeof(T), cudaMemcpyDeviceToDevice, stream));
 };
@@ -62,7 +62,7 @@ void memInit( T *ptr, T value, size_t size)
 
 template< typename T>
 static inline
-void memInit( T *ptr, T value, size_t size, cudaStream_t &stream)
+void memInit( T *ptr, T value, size_t size, cudaStream_t stream)
 {
 	DEBUG_HANDLE_ERROR(cudaMemsetAsync( ptr, value, size * sizeof(T), stream));
 };

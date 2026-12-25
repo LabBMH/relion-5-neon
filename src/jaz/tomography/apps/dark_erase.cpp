@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/programs/dark_erase.h>
+#include <algorithm>
 
 int main(int argc, char *argv[])
 {
@@ -27,6 +29,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	dep.num_threads = std::max(1, dep.num_threads);
+	relionInitCpuThreading(dep.num_threads);
 	
 	dep.run();
 	

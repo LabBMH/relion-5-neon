@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/programs/discover_motif.h>
+#include <algorithm>
 
 
 int main(int argc, char *argv[])
@@ -44,6 +46,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	dmp.num_threads = std::max(1, dmp.num_threads);
+	relionInitCpuThreading(dmp.num_threads);
 	
 	dmp.run();
 		

@@ -2872,6 +2872,13 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 		accum_bytes += static_cast<size_t>(num_optics) * static_cast<size_t>(ctx->n2d) * 5ULL * sizeof(double);
 	if (cfg.do_mag)
 		accum_bytes += static_cast<size_t>(num_optics) * static_cast<size_t>(ctx->n2d) * 5ULL * sizeof(double);
+	if (cfg.do_bfac)
+	{
+		accum_bytes += static_cast<size_t>(num_optics) * static_cast<size_t>(ctx->n2d) * (2ULL * sizeof(double) + sizeof(int))
+		             + static_cast<size_t>(num_optics) * (3ULL * sizeof(void *) + sizeof(double))
+		             + 2ULL * static_cast<size_t>(batch_cap) * static_cast<size_t>(ctx->sh) * sizeof(double)
+		             + 5ULL * static_cast<size_t>(batch_cap) * sizeof(double);
+	}
 
 	size_t mem_free = 0, mem_tot = 0;
 	if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess)
@@ -4190,8 +4197,9 @@ bool cudaCtfRefineAccumulateEstimators(
 					const double rel = ad / std::max(1e-30, std::fabs(rv));
 					if (ad > 1e-18 + 1e-11 * std::fabs(rv))
 					{
-						REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 Stage B self-check FAILED in ") + name
-							+ ": abs_err=" + std::to_string(ad) + " rel_err=" + std::to_string(rel));
+						char err_buf[160];
+						std::snprintf(err_buf, sizeof(err_buf), ": abs_err=%.6e rel_err=%.6e", ad, rel);
+						REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 Stage B self-check FAILED in ") + name + err_buf);
 					}
 					if (rel > max_rel_err) max_rel_err = rel;
 				}

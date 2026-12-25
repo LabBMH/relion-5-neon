@@ -44,10 +44,25 @@ void AlignProgramMpi::run()
 		Log::beginSection("Initialising");
 	}
 
-	initGpuDevice(rank, nodeCount, "relion_tomo_align_mpi", verbosity > 0);
+	use_gpu = false;
+	bool gpu_init_done = false;
+	auto ensureGpuInit = [&](bool log_verb) -> bool {
+		if (!gpu_init_done)
+		{
+			gpu_init_done = true;
+			use_gpu = initGpuDevice(rank, nodeCount, "relion_tomo_align_mpi", log_verb);
+		}
+		return use_gpu;
+	};
 
 	initialise(node->isLeader());
 	MPI_Barrier(MPI_COMM_WORLD);
+
+	if (do_gpu && (relion_tomo::stockBugCompat() || relion_tomo::alignGpuMode() == 0))
+	{
+		// Logs CPU fallback message without invoking any CUDA APIs
+		ensureGpuInit(verbosity > 0);
+	}
 
 	AberrationsCache aberrationsCache(particleSet.optTable, boxSize, particleSet.getTiltSeriesPixelSize(0));
 
@@ -70,6 +85,23 @@ void AlignProgramMpi::run()
 			}
 			Log::print(" Progress below is only given for the process on Rank 0 ...");
 			Log::endSection();
+		}
+
+		bool rank_has_work = false;
+		for (int t : tomoIndices[rank])
+		{
+			if (particles[t].empty()) continue;
+			if (only_do_unfinished &&
+			    ZIO::fileExists(getTempFilenameRoot(tomogramSet.getTomogramName(t)) + "_projections.star"))
+			{
+				continue;
+			}
+			rank_has_work = true;
+			break;
+		}
+		if (rank_has_work)
+		{
+			ensureGpuInit(verbosity > 0);
 		}
 
 		processTomograms(tomoIndices[rank], aberrationsCache, true);
@@ -133,6 +165,7 @@ void AlignProgramMpi::run()
 
 			if (!tomoIndices[rank].empty())
 			{
+				ensureGpuInit(verbosity > 0);
 				processTomograms(tomoIndices[rank], aberrationsCache, true);
 			}
 
@@ -164,6 +197,12 @@ void AlignProgramMpi::run()
 			int q_idx = 0;
 			while (queue.next(t, &q_idx))
 			{
+				// Lazily initialize CUDA device only on the first dequeued tomogram per rank
+				// so idle ranks hold 0 MiB VRAM when n_tomograms < nr_mpi.
+				if (!gpu_init_done)
+				{
+					ensureGpuInit(savedVerbosity > 0);
+				}
 				std::vector<int> singleTomo(1, t);
 				processTomograms(singleTomo, aberrationsCache, false);
 

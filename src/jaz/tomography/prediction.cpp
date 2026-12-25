@@ -260,7 +260,7 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 
 					const int w0 = s_act - 2 * border;
 					const int h0 = s_act - 2 * border;
-					if (w0 == diam && h0 == diam)
+					if (border >= 0 && ccRS_full.xdim == s_act && ccRS_full.ydim == s_act && w0 == diam && h0 == diam)
 					{
 						const int cx = w0 - w0 / 2;
 						const int cy = h0 - h0 / 2;

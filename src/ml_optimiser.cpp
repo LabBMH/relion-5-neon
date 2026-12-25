@@ -1215,6 +1215,10 @@ void MlOptimiser::parseContinue(int argc, char **argv)
         per_particle_scale_freeze_after_iter = textToInteger(fnt);
     do_per_particle_scale_consensus_init = parser.checkOption("--per_particle_scale_consensus_init",
         "Initialise per-particle scales from initial 3D consensus reference before Class3D iter 1, then freeze");
+    if (do_per_particle_scale_consensus_init && iter > 0)
+        REPORT_ERROR("ERROR: --per_particle_scale_consensus_init is only supported on fresh runs (iter == 0), not with --continue (iter=" +
+                     integerToString(iter) + "). Continued _rlnCtfScalefactor values are already preserved; pass --per_particle_scale_freeze_after_iter " +
+                     integerToString(iter) + " to keep them frozen or omit --per_particle_scale_consensus_init.");
     if (do_per_particle_scale_consensus_init && !explicit_no_pps_cont)
         do_per_particle_scale = true;
     do_reset_per_particle_scale = parser.checkOption("--reset_per_particle_scale",
@@ -1365,7 +1369,7 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     class3d_early_stop_streak = 0;
 
     if (parser.checkOption("--dynamic_automask",
-        "Enable conservative Gold-Standard-pure dynamic auto-masking in 3D auto-refine", "OLD"))
+        "Enable conservative low-pass shared dynamic auto-masking with phase-randomized FSC in 3D auto-refine", "OLD"))
         do_dynamic_automask = true;
     if (parser.checkOption("--no_dynamic_automask",
         "Switch off dynamic auto-masking", "OLD"))
@@ -1385,7 +1389,7 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     if (fnt != "OLD")
         dynamic_automask_min_iter = textToInteger(fnt);
     fnt = parser.getOption("--dynamic_automask_lowpass",
-        "Low-pass filter cutoff (in Angstrom) applied independently to each half-map before dynamic mask generation", "OLD");
+        "Low-pass filter cutoff (in Angstrom, >= 10 A) applied to each half-map before shared dynamic mask generation", "OLD");
     if (fnt != "OLD")
         dynamic_automask_lowpass = textToFloat(fnt);
     fnt = parser.getOption("--dynamic_automask_extend",
@@ -1974,7 +1978,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     class3d_early_stop_streak = 0;
 
     do_dynamic_automask = parser.checkOption("--dynamic_automask",
-        "Enable conservative Gold-Standard-pure dynamic auto-masking in 3D auto-refine");
+        "Enable conservative low-pass shared dynamic auto-masking with phase-randomized FSC in 3D auto-refine");
     if (parser.checkOption("--no_dynamic_automask", "Switch off dynamic auto-masking"))
         do_dynamic_automask = false;
     dynamic_automask_min_res = textToFloat(parser.getOption("--dynamic_automask_min_res",
@@ -1982,7 +1986,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     dynamic_automask_min_iter = textToInteger(parser.getOption("--dynamic_automask_min_iter",
         "Minimum iteration required before dynamic auto-masking activates", "3"));
     dynamic_automask_lowpass = textToFloat(parser.getOption("--dynamic_automask_lowpass",
-        "Low-pass filter cutoff (in Angstrom) applied independently to each half-map before dynamic mask generation", "15.0"));
+        "Low-pass filter cutoff (in Angstrom, >= 10 A) applied to each half-map before shared dynamic mask generation", "15.0"));
     dynamic_automask_extend = textToFloat(parser.getOption("--dynamic_automask_extend",
         "Binary mask extension radius (in Angstrom) for dynamic auto-masking", "6.0"));
     dynamic_automask_edge = textToFloat(parser.getOption("--dynamic_automask_edge",
@@ -2736,6 +2740,10 @@ void MlOptimiser::initialise()
     std::cerr<<"MlOptimiser::initialise Entering"<<std::endl;
 #endif
 
+    // Reject serial random-half splitting BEFORE any GPU init, scale absorption, or file writes!
+    if (do_split_random_halves && debug_split_random_half == 0)
+        REPORT_ERROR("ERROR: Cannot split data into random halves without using MPI! For debugging ONLY, use --debug_split_random_half 1 (or 2)");
+
     if (do_gpu)
     {
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
@@ -3009,10 +3017,15 @@ void MlOptimiser::initialise()
 
 void MlOptimiser::checkMask(FileName &_fn_mask, int solvent_nr, int rank)
 {
-    int ref_box_size = XSIZE(mymodel.Iref[0]);
+    const bool has_iref = !mymodel.Iref.empty();
+    const int ref_x_size = (has_iref && XSIZE(mymodel.Iref[0]) > 0) ? XSIZE(mymodel.Iref[0]) : mymodel.ori_size;
+    const int ref_y_size = (has_iref && YSIZE(mymodel.Iref[0]) > 0) ? YSIZE(mymodel.Iref[0]) : mymodel.ori_size;
+    const int ref_z_size = (mymodel.ref_dim == 3)
+        ? ((has_iref && ZSIZE(mymodel.Iref[0]) > 0) ? ZSIZE(mymodel.Iref[0]) : mymodel.ori_size)
+        : 1;
 
     Image<RFLOAT> Isolvent;
-    RFLOAT mask_pixel_size;
+    RFLOAT mask_pixel_size = mymodel.pixel_size;
     Isolvent.read(_fn_mask);
     Isolvent().setXmippOrigin();
     Isolvent.MDMainHeader.getValue(EMDL_IMAGE_SAMPLINGRATE_X, mask_pixel_size);
@@ -3038,22 +3051,32 @@ void MlOptimiser::checkMask(FileName &_fn_mask, int solvent_nr, int rank)
         }
     }
 
-    if (XSIZE(Isolvent()) != ref_box_size)
+    if (XSIZE(Isolvent()) != ref_x_size || YSIZE(Isolvent()) != ref_y_size || ZSIZE(Isolvent()) != ref_z_size)
     {
         need_new_mask = true;
 
         if (verb > 0)
         {
             std::cerr << " + WARNING: solvent mask box size: " << XSIZE(Isolvent())
-                    << " is not the same as the reference box size: " << ref_box_size << std::endl;
+                    << "x" << YSIZE(Isolvent()) << "x" << ZSIZE(Isolvent())
+                    << " is not the same as the reference box size: " << ref_x_size
+                    << "x" << ref_y_size << "x" << ref_z_size << std::endl;
             std::cerr << " + WARNING: re-windowing the mask... " << std::endl;
         }
 
         if (rank == 0) // only leader writes out the new mask
         {
             Isolvent().setXmippOrigin();
-            Isolvent().window(FIRST_XMIPP_INDEX(ref_box_size), FIRST_XMIPP_INDEX(ref_box_size), FIRST_XMIPP_INDEX(ref_box_size),
-                              LAST_XMIPP_INDEX(ref_box_size), LAST_XMIPP_INDEX(ref_box_size),  LAST_XMIPP_INDEX(ref_box_size));
+            if (mymodel.ref_dim == 3)
+            {
+                Isolvent().window(FIRST_XMIPP_INDEX(ref_z_size), FIRST_XMIPP_INDEX(ref_y_size), FIRST_XMIPP_INDEX(ref_x_size),
+                                  LAST_XMIPP_INDEX(ref_z_size),  LAST_XMIPP_INDEX(ref_y_size),  LAST_XMIPP_INDEX(ref_x_size));
+            }
+            else
+            {
+                Isolvent().window(FIRST_XMIPP_INDEX(ref_y_size), FIRST_XMIPP_INDEX(ref_x_size),
+                                  LAST_XMIPP_INDEX(ref_y_size),  LAST_XMIPP_INDEX(ref_x_size));
+            }
             Isolvent().setXmippOrigin();
         }
     }
@@ -3762,14 +3785,28 @@ void MlOptimiser::initialiseGeneral(int rank)
                 any_ctf_premult = true;
         }
 
-        if (!do_ctf_correction || !refs_are_ctf_corrected || mymodel.nr_bodies > 1 || mydata.is_tomo || mymodel.data_dim != 2 || any_ctf_premult)
+        const bool permanent_subset = (!do_fast_subsets && subset_size > 0 && subset_size < (long int)mydata.particles.size());
+        if (!do_ctf_correction || !refs_are_ctf_corrected || mymodel.nr_bodies > 1 || mydata.is_tomo || mymodel.data_dim != 2 || any_ctf_premult
+            || gradient_refine || !do_map || permanent_subset)
         {
             if (rank == 0)
-                std::cerr << "WARNING: --per_particle_scale requires 2D SPA images with --ctf and CTF-corrected references (not multi-body, tomo, or --ctf_premultiplied). Disabling --per_particle_scale." << std::endl;
+            {
+                if (gradient_refine || !do_map || permanent_subset)
+                    std::cerr << "WARNING: --per_particle_scale is incompatible with --grad (VDAM), --no_map, or fixed --subset_size. Disabling --per_particle_scale (preserving group --scale if enabled)." << std::endl;
+                else
+                    std::cerr << "WARNING: --per_particle_scale requires 2D SPA images with --ctf and CTF-corrected references (not multi-body, tomo, or --ctf_premultiplied). Disabling --per_particle_scale." << std::endl;
+            }
             do_per_particle_scale = false;
+            do_per_particle_scale_consensus_init = false;
         }
         else
         {
+            if (do_per_particle_scale_consensus_init && iter > 0)
+                REPORT_ERROR("ERROR: --per_particle_scale_consensus_init is only supported on fresh runs (iter == 0), not on continuation (iter=" + integerToString(iter) + ").");
+            if (do_fast_subsets && rank == 0)
+            {
+                std::cerr << "WARNING: --per_particle_scale is paused during --fast_subsets subset iterations and will only update once full-dataset iterations begin." << std::endl;
+            }
             // Pre-initialize _rlnCtfScalefactor to 1.0 before iter 1: otherwise the first
             // setMetaDataSubset() call adds the column lazily and zero-fills all remaining rows!
             if (mydata.MDimg.numberOfObjects() > 0 && !mydata.MDimg.containsLabel(EMDL_CTF_SCALEFACTOR))
@@ -3992,8 +4029,8 @@ void MlOptimiser::initialiseGeneral(int rank)
         {
             if (dynamic_automask_min_res <= (RFLOAT)0.)
                 REPORT_ERROR("ERROR: --dynamic_automask_min_res must be > 0.");
-            if (dynamic_automask_lowpass <= (RFLOAT)0.)
-                REPORT_ERROR("ERROR: --dynamic_automask_lowpass must be > 0.");
+            if (dynamic_automask_lowpass < (RFLOAT)10.0)
+                REPORT_ERROR("ERROR: --dynamic_automask_lowpass must be >= 10.0 Angstrom to prevent high-resolution cross-half mask overfitting.");
             if (dynamic_automask_extend < (RFLOAT)0. || dynamic_automask_edge < (RFLOAT)0.)
                 REPORT_ERROR("ERROR: --dynamic_automask_extend and --dynamic_automask_edge must be >= 0.");
             if (dynamic_automask_min_iter < 1)
@@ -4008,10 +4045,12 @@ void MlOptimiser::initialiseGeneral(int rank)
                     fn_mask = fn_dynamic_automask_envelope;
                     do_solvent = true;
                 }
+                if (!do_phase_random_fsc && subset_size <= 0)
+                    do_phase_random_fsc = true;
             }
             if (rank == 0 && verb > 0)
             {
-                std::cout << " + Conservative Gold-Standard-pure dynamic auto-masking enabled (--dynamic_automask): "
+                std::cout << " + Conservative low-pass shared dynamic auto-masking with phase-randomized FSC enabled (--dynamic_automask): "
                           << "min_res=" << dynamic_automask_min_res << " A, min_iter=" << dynamic_automask_min_iter
                           << ", lowpass=" << dynamic_automask_lowpass << " A, extend=" << dynamic_automask_extend
                           << " A, edge=" << dynamic_automask_edge << " A, thresh="
@@ -12218,7 +12257,8 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                 shiftImageInFourierTransform(FTo, Fsub, oridim_f, shift_x, shift_y);
             }
 
-            // Multiply by exp_Fctf (and METADATA_CTF_KFACTOR when deep joint PPS omitted it from Fctf).
+            // Multiply by exp_Fctf (when refs_are_ctf_corrected), group scale_correction (when do_scale_correction),
+            // and METADATA_CTF_KFACTOR (when deep joint PPS omitted it from Fctf).
             // NO demodulatePhase or divideByMtf: exp_Fimg and exp_Fimg_nomask are already demodulated & MTF-divided!
             RFLOAT pps_kfac = (RFLOAT)1.0;
 #ifdef RELION_PPS_EXP
@@ -12229,20 +12269,32 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                     pps_kfac = ktmp;
             }
 #endif
-            if (do_ctf_correction || pps_kfac != (RFLOAT)1.0)
+            const bool apply_sub_ctf = (do_ctf_correction && refs_are_ctf_corrected);
+            const RFLOAT grp_scale = (do_scale_correction && group_id >= 0 && group_id < (int)mymodel.scale_correction.size())
+                ? mymodel.scale_correction[group_id] : (RFLOAT)1.0;
+            const RFLOAT sub_scalar = grp_scale * pps_kfac;
+            if (apply_sub_ctf || sub_scalar != (RFLOAT)1.0)
             {
                 const long int nsz = (long int)MULTIDIM_SIZE(Fsub);
                 Complex *sub_p = MULTIDIM_ARRAY(Fsub);
-                const RFLOAT *ctf_p = MULTIDIM_ARRAY(exp_Fctf[img_id]);
-                if (pps_kfac != (RFLOAT)1.0)
+                if (apply_sub_ctf)
                 {
-                    for (long int n = 0; n < nsz; n++)
-                        sub_p[n] *= (ctf_p[n] * pps_kfac);
+                    const RFLOAT *ctf_p = MULTIDIM_ARRAY(exp_Fctf[img_id]);
+                    if (sub_scalar != (RFLOAT)1.0)
+                    {
+                        for (long int n = 0; n < nsz; n++)
+                            sub_p[n] *= (ctf_p[n] * sub_scalar);
+                    }
+                    else
+                    {
+                        for (long int n = 0; n < nsz; n++)
+                            sub_p[n] *= ctf_p[n];
+                    }
                 }
                 else
                 {
                     for (long int n = 0; n < nsz; n++)
-                        sub_p[n] *= ctf_p[n];
+                        sub_p[n] *= sub_scalar;
                 }
             }
 
@@ -13372,7 +13424,8 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                                                     d2 -= (double)Frefctf_c.data[n].real * (double)fimg_s[n].real + (double)Frefctf_c.data[n].imag * (double)fimg_s[n].imag;
                                                     s2 += (double)Frefctf_c.data[n].real * (double)Frefctf_c.data[n].real + (double)Frefctf_c.data[n].imag * (double)Frefctf_c.data[n].imag;
                                                 }
-                                                d2 /= std::sqrt(s2) * (double)exp_local_sqrtXi2[img_id];
+                                                const double denom = std::sqrt(s2) * (double)exp_local_sqrtXi2[img_id];
+                                                d2 = (denom > 0.0) ? (d2 / denom) : 0.0;
                                             }
                                             else
                                             {
@@ -14952,6 +15005,8 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
 
                 const bool apply_ctf_ref = (do_ctf_correction && refs_are_ctf_corrected);
                 const bool is_3d_data = (mymodel.data_dim == 3);
+                if (exp_nr_images > 0)
+                {
                 const int f_zdim = (int)ZSIZE(exp_Fimg[0]);
                 const int f_ydim = (int)YSIZE(exp_Fimg[0]);
                 const int f_xdim = (int)XSIZE(exp_Fimg[0]);
@@ -15206,12 +15261,13 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
                                      std::to_string(max_rel) + " part_id=" + integerToString(part_id));
                     }
                 }
+                }
             }
         }
     }
 
     // Loop from iclass_min to iclass_max to deal with seed generation in first iteration
-    if (!did_cpu_sa_wsum)
+    if (!did_cpu_sa_wsum && exp_nr_images > 0)
     {
         Fref.resize(exp_Fimg[0]);
         Frefctf.resize(exp_Fimg[0]);
@@ -17482,9 +17538,12 @@ void MlOptimiser::normalisePerParticleScales(bool force)
         return;
 
     // Normalize mean(scale) = 1.0 independently per random half-set (Gold-Standard pure!) or globally
-    const bool split_halves = do_split_random_halves && mydata.MDimg.containsLabel(EMDL_PARTICLE_RANDOM_SUBSET);
+    const bool has_split_halves = (do_split_random_halves || do_per_particle_scale_consensus_init)
+                                  && mydata.MDimg.containsLabel(EMDL_PARTICLE_RANDOM_SUBSET);
     double sum_s[3] = {0.0, 0.0, 0.0};
     long int cnt_s[3] = {0, 0, 0};
+    double sum_all = 0.0;
+    long int cnt_all = 0;
 
     std::vector<double> vals((size_t)n_img, 1.0);
     std::vector<int> halves((size_t)n_img, 0);
@@ -17495,8 +17554,10 @@ void MlOptimiser::normalisePerParticleScales(bool force)
         if (!mydata.MDimg.getValue(EMDL_CTF_SCALEFACTOR, kfac, i) || !std::isfinite((double)kfac) || kfac <= 0.)
             kfac = 1.0;
         vals[(size_t)i] = (double)kfac;
+        sum_all += vals[(size_t)i];
+        cnt_all++;
         int h = 0;
-        if (split_halves)
+        if (has_split_halves)
         {
             int rs = 1;
             mydata.MDimg.getValue(EMDL_PARTICLE_RANDOM_SUBSET, rs, i);
@@ -17507,11 +17568,26 @@ void MlOptimiser::normalisePerParticleScales(bool force)
         cnt_s[h]++;
     }
 
+    const bool split_halves = has_split_halves && (cnt_s[1] > 0 && cnt_s[2] > 0);
+    if (!split_halves)
+    {
+        sum_s[0] = sum_all;
+        cnt_s[0] = cnt_all;
+        sum_s[1] = 0.0; cnt_s[1] = 0;
+        sum_s[2] = 0.0; cnt_s[2] = 0;
+        std::fill(halves.begin(), halves.end(), 0);
+    }
+
     double mean_s[3] = {1.0, 1.0, 1.0};
     for (int h = 0; h < 3; h++)
     {
         if (cnt_s[h] > 0 && sum_s[h] > 0.0)
             mean_s[h] = sum_s[h] / (double)cnt_s[h];
+    }
+    if (!split_halves && do_split_random_halves)
+    {
+        mean_s[1] = mean_s[0];
+        mean_s[2] = mean_s[0];
     }
     pps_gauge_scale[0] = mean_s[0];
     pps_gauge_scale[1] = mean_s[1];

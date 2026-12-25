@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/imod_import.h>
 #include <src/jaz/tomography/tomo_ctf_helper.h>
 #include <src/jaz/tomography/tomogram_set.h>
@@ -165,6 +166,8 @@ int main(int argc, char *argv[])
 			std::cerr << XE;
 			exit(RELION_EXIT_FAILURE);
 		}
+
+		relionInitCpuThreading(1);
 
         // Make sure outDir ends with a slash
         if (outDir[outDir.length()-1] != '/')

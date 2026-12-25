@@ -1907,7 +1907,7 @@ inline bool isBlockEligible2D(MlClass *inst)
 		return false;
 	if (!enabled() && !e1Enabled())
 		return false;
-	const bool helix_2d_ok = b->do_helical_refine && relion_helix::gpuOptMode() > 0;
+	const bool helix_2d_ok = b->do_helical_refine && relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat();
 	if (b->mymodel.nr_bodies != 1 || b->mydata.is_tomo || (b->do_helical_refine && !helix_2d_ok) ||
 	    b->do_skip_align || b->do_skip_rotate || b->do_only_sample_tilt)
 		return false;

@@ -302,9 +302,8 @@ inline void decodeSlice(const uint8_t *raw, size_t npix, int mode, bool swap, Ds
 		{
 			if (!swap)
 			{
-				const uint16_t *src = reinterpret_cast<const uint16_t *>(raw);
-				for (size_t i = 0; i < npix; i++)
-					dst[i] = static_cast<DstT>(half2float(src[i]));
+				const float16 *src = reinterpret_cast<const float16 *>(raw);
+				convertHalfToT(src, dst, npix);
 			}
 			else
 			{

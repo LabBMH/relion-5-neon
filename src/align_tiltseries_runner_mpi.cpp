@@ -95,51 +95,25 @@ void AlignTiltseriesRunnerMpi::run()
             MPI_Comm_size(shm_guard.comm, &local_size);
 
             void *shm_ptr = NULL;
+            void *baseptr = NULL;
             MPI_Aint alloc_bytes = (local_rank == 0) ? static_cast<MPI_Aint>(sizeof(AlignTiltseriesShmState)) : static_cast<MPI_Aint>(0);
-            int all_win_ok = 0;
-            if (relion_mpi::canAllocateSharedWindow(shm_guard.comm, sizeof(AlignTiltseriesShmState)))
-            {
-                if (MPI_Win_allocate_shared(alloc_bytes, static_cast<int>(sizeof(long int)), MPI_INFO_NULL,
-                                            shm_guard.comm, &shm_ptr, &shm_guard.win) == MPI_SUCCESS
-                    && shm_guard.win != MPI_WIN_NULL)
-                {
-                    all_win_ok = 1;
-                }
-                else
-                {
-                    REPORT_ERROR("AlignTiltseriesRunnerMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
-                }
-            }
-            if (all_win_ok == 1)
+            if (relion_mpi::canAllocateSharedWindow(shm_guard.comm, sizeof(AlignTiltseriesShmState)) &&
+                relion_mpi::allocateSharedWindowSafe(
+                    shm_guard.comm, alloc_bytes, static_cast<int>(sizeof(long int)), MPI_INFO_NULL, 0,
+                    &shm_ptr, &baseptr, &shm_guard.win, static_cast<MPI_Aint>(sizeof(AlignTiltseriesShmState))))
             {
                 if (local_rank == 0)
                 {
-                    if (shm_ptr != NULL)
-                    {
-                        shm = new (shm_ptr) AlignTiltseriesShmState();
-                        shm->next_tomo.store(0, std::memory_order_relaxed);
-                        shm->completed_tomos.store(0, std::memory_order_relaxed);
-                        shm->abort_flag.store(0, std::memory_order_relaxed);
-                        local_shm_ok = 1;
-                    }
+                    shm = new (baseptr) AlignTiltseriesShmState();
+                    shm->next_tomo.store(0, std::memory_order_relaxed);
+                    shm->completed_tomos.store(0, std::memory_order_relaxed);
+                    shm->abort_flag.store(0, std::memory_order_relaxed);
                 }
                 else
                 {
-                    MPI_Aint qsize = 0;
-                    int qdisp = 0;
-                    void *baseptr = NULL;
-                    if (MPI_Win_shared_query(shm_guard.win, 0, &qsize, &qdisp, &baseptr) == MPI_SUCCESS
-                        && qsize >= static_cast<MPI_Aint>(sizeof(AlignTiltseriesShmState)) && baseptr != NULL)
-                    {
-                        shm = reinterpret_cast<AlignTiltseriesShmState*>(baseptr);
-                        local_shm_ok = 1;
-                    }
+                    shm = reinterpret_cast<AlignTiltseriesShmState*>(baseptr);
                 }
-            }
-            else
-            {
-                // Asymmetric window allocation failure: skip collective MPI_Win_free on partial ranks.
-                shm_guard.win = MPI_WIN_NULL;
+                local_shm_ok = 1;
             }
         }
 

@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/util/log.h>
+#include <algorithm>
 #include <src/jaz/tomography/projection/projection.h>
 #include <src/jaz/tomography/extraction.h>
 #include <src/jaz/tomography/optimisation_set.h>
@@ -66,6 +68,8 @@ void run(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	relionInitCpuThreading(std::max(1, n_threads));
 
 	ZIO::ensureParentDir(outFn);
 

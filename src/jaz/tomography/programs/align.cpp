@@ -42,9 +42,28 @@ void AlignProgram::run()
 
 	Log::beginSection("Initialising");
 
-		initGpuDevice(0, 1, "relion_tomo_align", verbosity > 0);
-
 		initialise();
+
+		bool has_todo_work = false;
+		for (size_t t = 0; t < particles.size(); t++)
+		{
+			if (particles[t].empty()) continue;
+			if (only_do_unfinished &&
+			    ZIO::fileExists(getTempFilenameRoot(tomogramSet.getTomogramName(static_cast<int>(t))) + "_projections.star"))
+			{
+				continue;
+			}
+			has_todo_work = true;
+			break;
+		}
+		if (has_todo_work)
+		{
+			initGpuDevice(0, 1, "relion_tomo_align", verbosity > 0);
+		}
+		else if (do_gpu && verbosity > 0)
+		{
+			Log::print("relion_tomo_align: no unfinished tomograms with particles to process; skipping GPU initialization.");
+		}
 
 		AberrationsCache aberrationsCache(particleSet.optTable, boxSize, particleSet.getTiltSeriesPixelSize(0));
 	
@@ -187,6 +206,24 @@ bool AlignProgram::initGpuDevice(
 		{
 			Log::print(std::string(prog_name ? prog_name : "relion_tomo_align")
 			           + ": --shift_only (global shift) runs on CPU; skipping GPU initialization.");
+		}
+		return false;
+	}
+
+	const int s_act = static_cast<int>(boxSize * padding);
+	const int diam = static_cast<int>(2 * range * padding) + 6;
+	const int border = static_cast<int>(boxSize * padding - diam) / 2;
+	const int w0_u = s_act - 2 * border;
+	if (boxSize < 4 || (boxSize & 1) != 0 ||
+	    s_act < 4 || (s_act & 1) != 0 ||
+	    diam < 6 || border < 0 || w0_u < diam)
+	{
+		if (verbose)
+		{
+			Log::print(std::string(prog_name ? prog_name : "relion_tomo_align")
+			           + ": odd or unsupported box/padding geometry (boxSize=" + ZIO::itoa(boxSize)
+			           + ", s_act=" + ZIO::itoa(s_act)
+			           + ") runs on CPU; skipping GPU initialization.");
 		}
 		return false;
 	}

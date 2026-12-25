@@ -798,6 +798,15 @@ void ObservationModel::setBoxSize(int opticsGroup, int newBoxSize)
 	}
 
 	boxSizes[opticsGroup] = newBoxSize;
+	if (!hasBoxSizes && newBoxSize > 0)
+	{
+		bool all_valid = !boxSizes.empty();
+		for (size_t i = 0; i < boxSizes.size(); i++)
+		{
+			if (boxSizes[i] <= 0) { all_valid = false; break; }
+		}
+		if (all_valid) hasBoxSizes = true;
+	}
 
 	phaseCorr[opticsGroup].clear();
 	gammaOffset[opticsGroup].clear();
@@ -813,7 +822,7 @@ void ObservationModel::setBoxSize(int opticsGroup, int newBoxSize)
 
 int ObservationModel::getBoxSize(int opticsGroup) const
 {
-	if (!hasBoxSizes)
+	if (!hasBoxSizes && (opticsGroup < 0 || opticsGroup >= static_cast<int>(boxSizes.size()) || boxSizes[opticsGroup] <= 0))
 	{
 		REPORT_ERROR("ObservationModel::getBoxSize: box sizes not available. Make sure particle images are available before converting/importing STAR files from earlier versions of RELION.\n");
 	}

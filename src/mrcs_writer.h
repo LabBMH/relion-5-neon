@@ -3,11 +3,14 @@
 #ifndef RELION_MRCS_WRITER_H_
 #define RELION_MRCS_WRITER_H_
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -17,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -27,6 +31,7 @@
 #include "src/float16.h"
 #include "src/local_cache.h"
 #include "src/neon_env.h"
+#include "src/sys_ram_util.h"
 
 namespace relion_io {
 
@@ -259,37 +264,11 @@ inline bool makeLocalStagePath(std::string &out_path)
 	return true;
 }
 
-// Dynamically query Linux /proc/meminfo MemAvailable (bytes) for sizing
-// streaming/prefetch/EER buffers cleanly across 64 GB..256+ GB workstations.
+// Dynamically query available RAM (bytes), returning the tightest positive limit
+// across /proc/meminfo, Linux cgroup v2/v1, SLURM_MEM_PER_NODE/CPU, and RLIMIT_AS.
 inline uint64_t getAvailableRamBytes()
 {
-#ifdef __linux__
-	FILE *fp = std::fopen("/proc/meminfo", "r");
-	if (fp != NULL)
-	{
-		char line[256];
-		uint64_t avail_kb = 0, free_kb = 0, total_kb = 0;
-		while (std::fgets(line, sizeof(line), fp) != NULL)
-		{
-			unsigned long long v = 0;
-			if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1)
-				avail_kb = (uint64_t)v;
-			else if (std::sscanf(line, "MemFree: %llu kB", &v) == 1)
-				free_kb = (uint64_t)v;
-			else if (std::sscanf(line, "MemTotal: %llu kB", &v) == 1)
-				total_kb = (uint64_t)v;
-		}
-		std::fclose(fp);
-		if (avail_kb > 0) return avail_kb * 1024ULL;
-		if (free_kb > 0)  return free_kb * 1024ULL;
-		if (total_kb > 0) return (total_kb * 1024ULL) / 2ULL;
-	}
-#endif
-	long pages = sysconf(_SC_PHYS_PAGES);
-	long psize = sysconf(_SC_PAGE_SIZE);
-	if (pages > 0 && psize > 0)
-		return ((uint64_t)pages * (uint64_t)psize) / 2ULL;
-	return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+	return relion_sys_ram::queryAvailableRamBytes(8ULL * 1024ULL * 1024ULL * 1024ULL);
 }
 
 inline void writeAllFd(int fd, const void *buf, size_t nbytes, const std::string &path)
@@ -638,9 +617,8 @@ public:
 		buf_.resize(off + sb);
 		if (write_float16_)
 		{
-			uint16_t *dst = reinterpret_cast<uint16_t*>(buf_.data() + off);
-			for (size_t i = 0; i < npix; i++)
-				dst[i] = float2half((float)data[i]);
+			float16 *dst = reinterpret_cast<float16*>(buf_.data() + off);
+			convertDoubleToHalf(data, dst, npix);
 		}
 		else
 		{
@@ -664,9 +642,8 @@ public:
 		buf_.resize(off + sb);
 		if (write_float16_)
 		{
-			uint16_t *dst = reinterpret_cast<uint16_t*>(buf_.data() + off);
-			for (size_t i = 0; i < npix; i++)
-				dst[i] = float2half(data[i]);
+			float16 *dst = reinterpret_cast<float16*>(buf_.data() + off);
+			convertFloatToHalf(data, dst, npix);
 		}
 		else
 		{

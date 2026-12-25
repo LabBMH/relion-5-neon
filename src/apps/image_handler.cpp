@@ -141,9 +141,8 @@ inline void encodeImgSlice(
 	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP32(src, npix);
 	if (write_float16)
 	{
-		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
-		for (size_t i = 0; i < npix; i++)
-			out16[i] = float2half(src[i]);
+		float16 *out16 = reinterpret_cast<float16 *>(dst);
+		convertFloatToHalf(src, out16, npix);
 	}
 	else
 	{
@@ -153,9 +152,8 @@ inline void encodeImgSlice(
 	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP64(src, npix);
 	if (write_float16)
 	{
-		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
-		for (size_t i = 0; i < npix; i++)
-			out16[i] = float2half(static_cast<float>(src[i]));
+		float16 *out16 = reinterpret_cast<float16 *>(dst);
+		convertDoubleToHalf(src, out16, npix);
 	}
 	else
 	{
@@ -316,6 +314,8 @@ class image_handler_parameters
 
 		if (fn_out == "" && verb == 1)
 			REPORT_ERROR("Please specify the output file name with --o.");
+
+		relionInitCpuThreading(nr_threads);
 	}
 
 	void perImageOperations(Image<RFLOAT> &Iin, FileName &my_fn_out, RFLOAT psi = 0.)

@@ -194,14 +194,16 @@ bool calcCCofHelicalSymmetry(
 				if ( (dr < r_min_pix) || (dr > r_max_pix) )
 					continue;
 
-				RFLOAT zp = (RFLOAT)k;
+				double zp = static_cast<double>(k);
+				const double rise_pix_d = static_cast<double>(rise_pix);
+				const double finishZ_d = static_cast<double>(finishZ);
 				int rot_id = 0;
 				const double v0 = (double)A3D_ELEM(v, k, i, j);
 				double sd1 = 0.0, sd2 = 0.0, sn = 1.0;
 				while (1)
 				{
-					zp += rise_pix;
-					if (zp > finishZ)
+					zp += rise_pix_d;
+					if (zp > finishZ_d)
 						break;
 
 					rot_id++;
@@ -210,7 +212,8 @@ bool calcCCofHelicalSymmetry(
 
 					int x0 = FLOOR(xp); const RFLOAT fx = xp - x0; x0 -= STARTINGX(v); const int x1 = x0 + 1;
 					int y0 = FLOOR(yp); const RFLOAT fy = yp - y0; y0 -= STARTINGY(v); const int y1 = y0 + 1;
-					int z0 = FLOOR(zp); const RFLOAT fz = zp - z0; z0 -= STARTINGZ(v); const int z1 = z0 + 1;
+					const double fz_fl = std::floor(zp);
+					int z0 = static_cast<int>(fz_fl); const RFLOAT fz = static_cast<RFLOAT>(zp - fz_fl); z0 -= STARTINGZ(v); const int z1 = z0 + 1;
 					if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
 						continue;
 
@@ -1055,7 +1058,10 @@ void imposeHelicalSymmetryInRealSpace(
 #endif
 
 	// Calculate tabulated sine and cosine values
-	rec_len = 2 + (CEIL((RFLOAT(Zdim) + 2.) / rise_pix));
+	const double rise_pix_d = static_cast<double>(rise_pix);
+	const double z_max_d = static_cast<double>(z_max);
+	const double z_min_d = static_cast<double>(z_min);
+	rec_len = 2 + static_cast<int>(std::ceil((static_cast<double>(Zdim) + 2.0) / rise_pix_d));
 	sin_rec.clear();
 	cos_rec.clear();
 	sin_rec.resize(rec_len);
@@ -1081,9 +1087,9 @@ void imposeHelicalSymmetryInRealSpace(
 	for (long int k = z_lo; k <= z_hi; k++)
 	{
 		if (imp_err.load(std::memory_order_relaxed)) continue;
-		const RFLOAT zi = (RFLOAT)(k);
-		const int rot_max = -(CEIL((zi - z_max) / rise_pix));
-		const int rot_min = -(FLOOR((zi - z_min) / rise_pix));
+		const double zi_d = static_cast<double>(k);
+		const int rot_max = -static_cast<int>(std::ceil((zi_d - z_max_d) / rise_pix_d));
+		const int rot_min = -static_cast<int>(std::floor((zi_d - z_min_d) / rise_pix_d));
 		for (long int i = y_lo; i <= y_hi; i++)
 		{
 			for (long int j = x_lo; j <= x_hi; j++)
@@ -1121,13 +1127,14 @@ void imposeHelicalSymmetryInRealSpace(
 						cos_val = cos_rec[-id];
 					}
 
-					const RFLOAT zp = zi + ((RFLOAT)(id)) * rise_pix;
+					const double zp = zi_d + static_cast<double>(id) * rise_pix_d;
 					const RFLOAT yp = xi * sin_val + yi * cos_val;
 					const RFLOAT xp = xi * cos_val - yi * sin_val;
 
 					int x0 = FLOOR(xp); const RFLOAT fx = xp - x0; x0 -= STARTINGX(v); const int x1 = x0 + 1;
 					int y0 = FLOOR(yp); const RFLOAT fy = yp - y0; y0 -= STARTINGY(v); const int y1 = y0 + 1;
-					int z0 = FLOOR(zp); const RFLOAT fz = zp - z0; z0 -= STARTINGZ(v); const int z1 = z0 + 1;
+					const double fz_fl = std::floor(zp);
+					int z0 = static_cast<int>(fz_fl); const RFLOAT fz = static_cast<RFLOAT>(zp - fz_fl); z0 -= STARTINGZ(v); const int z1 = z0 + 1;
 					if (x0 < 0 || x1 >= XSIZE(v) || y0 < 0 || y1 >= YSIZE(v) || z0 < 0 || z1 >= ZSIZE(v))
 						continue;
 
@@ -2262,15 +2269,20 @@ void combineParticlePriorsWithKaiLocalCTF(
 		MD_priors.addLabel(EMDL_CTF_Q0);
 	if (!MD_priors.containsLabel(EMDL_CTF_VOLTAGE))
 		MD_priors.addLabel(EMDL_CTF_VOLTAGE);
-	if (!MD_priors.containsLabel(EMDL_CTF_FOM))
+	const bool has_fom = MD_local_ctf.containsLabel(EMDL_CTF_FOM);
+	const bool has_maxres = MD_local_ctf.containsLabel(EMDL_CTF_MAXRES);
+	const bool has_bfactor = MD_local_ctf.containsLabel(EMDL_CTF_BFACTOR);
+	const bool has_scalefactor = MD_local_ctf.containsLabel(EMDL_CTF_SCALEFACTOR);
+	const bool has_phaseshift = MD_local_ctf.containsLabel(EMDL_CTF_PHASESHIFT);
+	if (has_fom && !MD_priors.containsLabel(EMDL_CTF_FOM))
 		MD_priors.addLabel(EMDL_CTF_FOM);
-	if (!MD_priors.containsLabel(EMDL_CTF_MAXRES))
+	if (has_maxres && !MD_priors.containsLabel(EMDL_CTF_MAXRES))
 		MD_priors.addLabel(EMDL_CTF_MAXRES);
-	if (!MD_priors.containsLabel(EMDL_CTF_BFACTOR))
+	if (has_bfactor && !MD_priors.containsLabel(EMDL_CTF_BFACTOR))
 		MD_priors.addLabel(EMDL_CTF_BFACTOR);
-	if (!MD_priors.containsLabel(EMDL_CTF_SCALEFACTOR))
+	if (has_scalefactor && !MD_priors.containsLabel(EMDL_CTF_SCALEFACTOR))
 		MD_priors.addLabel(EMDL_CTF_SCALEFACTOR);
-	if (!MD_priors.containsLabel(EMDL_CTF_PHASESHIFT))
+	if (has_phaseshift && !MD_priors.containsLabel(EMDL_CTF_PHASESHIFT))
 		MD_priors.addLabel(EMDL_CTF_PHASESHIFT);
 
 	ii = -1;

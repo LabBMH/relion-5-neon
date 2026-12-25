@@ -238,31 +238,27 @@ class TomoMpiWorkQueue
 			}
 
 			// Allocate a 1-int shared counter on shm_rank == 0 and query its pointer on all intra-node ranks.
-			int* local_ptr = nullptr;
+			void* local_ptr = nullptr;
+			void* base_ptr = nullptr;
 			const MPI_Aint local_bytes = (shm_rank_ == 0)
 					? static_cast<MPI_Aint>(sizeof(int))
 					: static_cast<MPI_Aint>(0);
-			const int alloc_rc = MPI_Win_allocate_shared(
+			if (!relion_mpi::allocateSharedWindowSafe(
+					shm_comm_,
 					local_bytes,
 					static_cast<int>(sizeof(int)),
 					MPI_INFO_NULL,
-					shm_comm_,
+					0,
 					&local_ptr,
-					&win_);
-			if (alloc_rc != MPI_SUCCESS)
+					&base_ptr,
+					&win_,
+					static_cast<MPI_Aint>(sizeof(int))))
 			{
+				use_static_fallback_ = true;
+				static_next_idx_ = shm_rank_;
 				counter_ptr_ = nullptr;
-				REPORT_ERROR("TomoMpiWorkQueue: MPI_Win_allocate_shared failed.");
-			}
-
-			MPI_Aint queried_size = 0;
-			int disp_unit = 0;
-			void* base_ptr = nullptr;
-			const int query_rc = MPI_Win_shared_query(win_, 0, &queried_size, &disp_unit, &base_ptr);
-			if (query_rc != MPI_SUCCESS || base_ptr == nullptr || queried_size < static_cast<MPI_Aint>(sizeof(int)))
-			{
-				counter_ptr_ = nullptr;
-				REPORT_ERROR("TomoMpiWorkQueue: MPI_Win_shared_query failed.");
+				MPI_Barrier(shm_comm_);
+				return;
 			}
 
 			counter_ptr_ = static_cast<int*>(base_ptr);

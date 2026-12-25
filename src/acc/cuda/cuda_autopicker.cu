@@ -94,15 +94,12 @@ public:
 			    relion_mpi::canAllocateSharedWindow(shm_comm_, sizeof(std::atomic<int64_t>)))
 			{
 				void *base_ptr = NULL;
+				void *rank0_ptr = NULL;
 				MPI_Aint sz = (local_rank_ == 0) ? (MPI_Aint)sizeof(std::atomic<int64_t>) : 0;
-				if (MPI_Win_allocate_shared(sz, (int)sizeof(int64_t), MPI_INFO_NULL, shm_comm_, &base_ptr, &win_) != MPI_SUCCESS)
-					REPORT_ERROR("CudaPickWorkCounter: MPI_Win_allocate_shared failed after pre-flight probe.");
+				if (relion_mpi::allocateSharedWindowSafe(
+						shm_comm_, sz, (int)sizeof(int64_t), MPI_INFO_NULL, 0,
+						&base_ptr, &rank0_ptr, &win_, (MPI_Aint)sizeof(std::atomic<int64_t>)))
 				{
-					int disp_unit = 0;
-					MPI_Aint qsz = 0;
-					void *rank0_ptr = base_ptr;
-					if (local_rank_ != 0)
-						MPI_Win_shared_query(win_, 0, &qsz, &disp_unit, &rank0_ptr);
 					if (local_rank_ == 0)
 						new (rank0_ptr) std::atomic<int64_t>(0);
 					MPI_Barrier(shm_comm_);
@@ -203,6 +200,7 @@ void AutoPickerCuda::initDeviceAndAllocator()
 	const size_t memAlignmentSize = std::max<size_t>(256, static_cast<size_t>(deviceProp.textureAlignment));
 	allocator = new CudaCustomAllocator(0, memAlignmentSize);
 
+#ifndef CUDA_NO_CUSTOM_ALLOCATION
 	// Enable Neon 3-tier dynamic grow-on-demand GPU slab pool
 	size_t free_b = 0, total_b = 0;
 	HANDLE_ERROR(cudaMemGetInfo(&free_b, &total_b));
@@ -217,6 +215,7 @@ void AutoPickerCuda::initDeviceAndAllocator()
 			shares,
 			basePckr->explicit_free_gpu_memory,
 			basePckr->min_free_gpu_bytes);
+#endif
 
 	micTransformer.setAllocator(allocator);
 	cudaTransformer1.setAllocator(allocator);

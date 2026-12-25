@@ -2017,47 +2017,50 @@ struct CudaMotionCorrEngine::Impl
 			return true;
 		}
 
-		// Release any previous context before acquiring semaphore and re-allocating
-		releaseAll();
-
-		dev_id = cfg.gpu_dev_id;
-		shared_alloc_counter = cfg.shared_gpu_alloc_counter;
-		const bool want_pipe = (cfg.gpu_pipe_mode > 0);
-
-		ScopedCudaDeviceGuard dev_guard(true, dev_id);
-		if (!dev_guard.ok())
+		// Validate all pure-CPU geometry (odd dims, PS size, patch bounds) BEFORE creating any CUDA context!
+		if (cfg.nx <= 0 || cfg.ny <= 0 || (cfg.nx % 2) != 0 || (cfg.ny % 2) != 0)
 		{
-			fail_reason = "cudaSetDevice failed";
+			fail_reason = "odd or invalid movie dimensions for GPU MotionCorr";
 			return false;
 		}
 
-		// Precompute static alignment/patch/PS geometry
 		const double scaled_B = cfg.bfactor / (cfg.prescaling * cfg.prescaling);
-		global_ccf = computeCcfDims(cfg.nx, cfg.ny, scaled_B, cfg.ccf_downsample);
+		const CcfDims next_global_ccf = computeCcfDims(cfg.nx, cfg.ny, scaled_B, cfg.ccf_downsample);
 
-		ps_sq = std::min(cfg.nx, cfg.ny);
-		ps_angpix_out = cfg.ps_angpix_in;
-		ps_nx_needed = ps_sq;
+		const int next_ps_sq = std::min(cfg.nx, cfg.ny);
+		double next_ps_angpix_out = cfg.ps_angpix_in;
+		int next_ps_nx_needed = next_ps_sq;
 		if (cfg.grouping_for_ps > 0)
 		{
-			const double target_pixel_size = 1.4;
-			if (ps_angpix_out < target_pixel_size)
+			if (cfg.ps_size <= 0 || (cfg.ps_size % 2) != 0)
 			{
-				ps_nx_needed = static_cast<int>(std::ceil(ps_sq * ps_angpix_out / target_pixel_size));
-				ps_nx_needed += ps_nx_needed % 2;
-				ps_angpix_out = ps_sq * ps_angpix_out / ps_nx_needed;
+				fail_reason = "invalid ps_size for GPU power spectrum";
+				return false;
 			}
-			if (cfg.ps_size > ps_nx_needed)
+			const double target_pixel_size = 1.4;
+			if (next_ps_angpix_out < target_pixel_size)
+			{
+				next_ps_nx_needed = static_cast<int>(std::ceil(next_ps_sq * next_ps_angpix_out / target_pixel_size));
+				next_ps_nx_needed += next_ps_nx_needed % 2;
+				next_ps_angpix_out = next_ps_sq * next_ps_angpix_out / next_ps_nx_needed;
+			}
+			if (cfg.ps_size > next_ps_nx_needed)
 			{
 				fail_reason = "ps_size exceeds cropped PS dimension";
 				return false;
 			}
 		}
 
-		patches.clear();
-		patch_batch_groups.clear();
+		std::vector<PatchSpec> next_patches;
+		std::vector<PatchBatchGroup> next_patch_batch_groups;
 		if (cfg.do_local)
 		{
+			if (cfg.patch_x <= 0 || cfg.patch_y <= 0 ||
+			    cfg.patch_x > cfg.nx / 2 || cfg.patch_y > cfg.ny / 2)
+			{
+				fail_reason = "patch count exceeds half of movie dimension";
+				return false;
+			}
 			const int patch_nx = cfg.nx / cfg.patch_x;
 			const int patch_ny = cfg.ny / cfg.patch_y;
 			size_t cur_off = 0;
@@ -2079,6 +2082,11 @@ struct CudaMotionCorrEngine::Impl
 						if (y_end == cfg.ny) y_start++;
 						else y_end--;
 					}
+					if ((x_end - x_start) < 2 || (y_end - y_start) < 2)
+					{
+						fail_reason = "degenerate patch dimensions for GPU MotionCorr";
+						return false;
+					}
 					PatchSpec ps;
 					ps.iy = iy; ps.ix = ix;
 					ps.x_start = x_start; ps.x_end = x_end;
@@ -2095,8 +2103,8 @@ struct CudaMotionCorrEngine::Impl
 					ps.search_range = pc.search_range;
 					ps.ccf_offset_elems = cur_off;
 					cur_off += static_cast<size_t>(cfg.n_groups) * static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
-					const int pidx = static_cast<int>(patches.size());
-					patches.push_back(ps);
+					const int pidx = static_cast<int>(next_patches.size());
+					next_patches.push_back(ps);
 
 					const std::pair<int, int> key(ps.pny, ps.pnx);
 					auto it = grp_map.find(key);
@@ -2109,22 +2117,43 @@ struct CudaMotionCorrEngine::Impl
 						g.ccf_nfy = ps.ccf_nfy;
 						g.ccf_nfx = ps.ccf_nfx;
 						g.patch_indices.push_back(pidx);
-						grp_map[key] = patch_batch_groups.size();
-						patch_batch_groups.push_back(std::move(g));
+						grp_map[key] = next_patch_batch_groups.size();
+						next_patch_batch_groups.push_back(std::move(g));
 					}
 					else
 					{
-						patch_batch_groups[it->second].patch_indices.push_back(pidx);
+						next_patch_batch_groups[it->second].patch_indices.push_back(pidx);
 					}
 				}
 			}
 			size_t doff = 0;
-			for (auto &grp : patch_batch_groups)
+			for (auto &grp : next_patch_batch_groups)
 			{
 				grp.dev_offset = doff;
 				doff += grp.patch_indices.size();
 			}
 		}
+
+		// Release any previous context before acquiring semaphore and re-allocating
+		releaseAll();
+
+		dev_id = cfg.gpu_dev_id;
+		shared_alloc_counter = cfg.shared_gpu_alloc_counter;
+		const bool want_pipe = (cfg.gpu_pipe_mode > 0);
+
+		ScopedCudaDeviceGuard dev_guard(true, dev_id);
+		if (!dev_guard.ok())
+		{
+			fail_reason = "cudaSetDevice failed";
+			return false;
+		}
+
+		global_ccf = next_global_ccf;
+		ps_sq = next_ps_sq;
+		ps_angpix_out = next_ps_angpix_out;
+		ps_nx_needed = next_ps_nx_needed;
+		patches = std::move(next_patches);
+		patch_batch_groups = std::move(next_patch_batch_groups);
 
 		if (cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking) != cudaSuccess)
 		{

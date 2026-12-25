@@ -8594,7 +8594,7 @@ void MlOptimiserMpi::iterate()
 		if (do_write_unmasked_refs && node->rank == 1)
 			mymodel.write(fn_out+"_unmasked", sampling, false, true);
 
-		// Conservative Gold-Standard-pure, strictly causal dynamic auto-masking (Track B4a-1).
+		// Conservative low-pass shared dynamic auto-masking with phase-randomized FSC (Track B4a-1).
 		// Rank 0 skips initialiseDataVersusPrior() at iter 0, so mymodel.current_resolution can
 		// differ between rank 0 and workers on iter 1 when ini_high <= 0; broadcast the trigger
 		// decision from rank 1 so all ranks take the exact same collective branch.
@@ -8621,7 +8621,7 @@ void MlOptimiserMpi::iterate()
 			MultidimArray<RFLOAT> dyn_mask;
 			long int mask_dims[3] = {0, 0, 0};
 
-			// Step 1: Rank 1 and Rank 2 independently low-pass filter unmasked Iref[0] (zero high-res leakage!)
+			// Step 1: Rank 1 and Rank 2 low-pass filter unmasked Iref[0] (>= 10 A) before averaging for the shared mask
 			if (node->rank == 2)
 			{
 				MultidimArray<RFLOAT> lp2 = mymodel.Iref[0];

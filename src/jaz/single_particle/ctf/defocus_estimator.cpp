@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 using namespace gravis;
@@ -392,19 +393,40 @@ bool trySolveDecoupledDefocus1DOnGpu(
 		}
 	}
 
-	// Live =2 self-check: cross-check GPU-resident 1D solver against Stock liblbfgs
+	// Live =2 self-check: validate 1D GPU Newton against 1D gradient optimality and objective value
+	// (coupled L-BFGS stops via micrograph-wide gradient norm, leaving weakly constrained particles
+	//  ~25-50 A from their exact 1D minimum, so verify 1D stationarity & cost <= ref rather than dz vs L-BFGS).
 	if (opt_mode == 2)
 	{
+		std::vector<double> g_start(pc, 0.0);
+		std::vector<double> g_gpu(pc, 0.0);
+		const double cost_start = mco.gradAndValue(x_start, g_start);
+		const double cost_gpu   = mco.gradAndValue(x_out, g_gpu);
+
+		double max_grad_rel = 0.0;
+		for (int p = 0; p < pc; p++)
+		{
+			if (!std::isfinite(x_out[p]) || !std::isfinite(g_gpu[p]))
+			{
+				REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED (non-finite dz/grad) in ") + stage_label);
+			}
+			if (conv_out[p] == 1)
+			{
+				const double grel = std::fabs(g_gpu[p]) / std::max(1.0, std::fabs(x_out[p]));
+				if (grel > max_grad_rel) max_grad_rel = grel;
+			}
+		}
+
+		// Also cross-check objective against coupled L-BFGS reference: 1D Newton must achieve
+		// objective <= coupled L-BFGS (within FP64 tolerance) and <= starting objective.
 		std::vector<double> x_ref;
 		if (prior_alpha != nullptr)
 		{
 			double stage3_eps = 1e-9;
-			std::vector<double> g_ref0(pc, 0.0);
-			mco.gradAndValue(x_start, g_ref0);
 			double g2 = 0.0, x2 = 0.0;
 			for (int p = 0; p < pc; p++)
 			{
-				g2 += g_ref0[p] * g_ref0[p];
+				g2 += g_start[p] * g_start[p];
 				x2 += x_start[p] * x_start[p];
 			}
 			const double g0_norm = std::sqrt(g2);
@@ -418,41 +440,34 @@ bool trySolveDecoupledDefocus1DOnGpu(
 			x_ref = LBFGS::optimize(x_start, mco, debug, max_iters, 1e-9);
 		}
 
-		const std::vector<double>& partK1 = mco.getPartK1();
-		double max_dz_A = 0.0;
-		for (int p = 0; p < pc; p++)
-		{
-			if (!std::isfinite(x_out[p]) || !std::isfinite(x_ref[p]))
-			{
-				REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED (non-finite dz) in ") + stage_label);
-			}
-			const double k1p = (p < static_cast<int>(partK1.size()) && std::isfinite(partK1[p]) && partK1[p] > 0.0) ? partK1[p] : 1.0;
-			const double dz_A = std::fabs(x_out[p] - x_ref[p]) / k1p;
-			if (dz_A > max_dz_A) max_dz_A = dz_A;
-		}
+		std::vector<double> g_ref(pc, 0.0);
+		const double cost_ref = mco.gradAndValue(x_ref, g_ref);
+		const double cost_diff = cost_gpu - cost_ref;
+		const double cost_rel = std::fabs(cost_diff) / std::max(1e-30, std::fabs(cost_ref));
 
-		std::vector<double> g_dummy(pc, 0.0);
-		const double cost_gpu = mco.gradAndValue(x_out, g_dummy);
-		const double cost_ref = mco.gradAndValue(x_ref, g_dummy);
-		const double cost_abs = std::fabs(cost_gpu - cost_ref);
-		const double cost_rel = cost_abs / std::max(1e-30, std::fabs(cost_ref));
-
-		const bool dz_ok = std::isfinite(max_dz_A) && (max_dz_A <= 1e-2);
+		const bool grad_ok = std::isfinite(max_grad_rel) && (max_grad_rel <= 1e-6);
+		const bool descent_ok = std::isfinite(cost_gpu) && std::isfinite(cost_start)
+		                     && (cost_gpu <= cost_start + 1e-12 + 1e-9 * std::fabs(cost_start));
 		const bool cost_ok = std::isfinite(cost_gpu) && std::isfinite(cost_ref)
-		                  && (cost_abs <= 1e-15 + 1e-9 * std::fabs(cost_ref));
-		if (!dz_ok || !cost_ok)
+		                  && (cost_gpu <= cost_ref + 1e-12 + 1e-6 * std::fabs(cost_ref));
+		if (!grad_ok || !descent_ok || !cost_ok)
 		{
-			REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED in ") + stage_label
-				+ ": max_dz_A=" + std::to_string(max_dz_A)
-				+ " cost_rel=" + std::to_string(cost_rel));
+			char msg_buf[256];
+			std::snprintf(msg_buf, sizeof(msg_buf),
+				": max_grad_rel=%.6e cost_diff=%.6e cost_rel=%.6e",
+				max_grad_rel, cost_diff, cost_rel);
+			REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED in ")
+				+ stage_label + msg_buf);
 		}
 
 		static std::atomic<int> solver1d_logs(0);
 		if (solver1d_logs.fetch_add(1, std::memory_order_relaxed) < 4)
 		{
-			std::cout << " [RELION_CTF_GPU_OPT=2] PASS 1D GPU solver (" << stage_label
-			          << ", pc=" << pc << ", all_conv=" << (all_conv ? 1 : 0)
-			          << ", max_dz_A=" << max_dz_A << ", cost_rel=" << cost_rel << ")" << std::endl;
+			char log_buf[256];
+			std::snprintf(log_buf, sizeof(log_buf),
+				" [RELION_CTF_GPU_OPT=2] PASS 1D GPU solver (%s, pc=%d, all_conv=%d, max_grad_rel=%.6e, cost_diff=%.6e, cost_rel=%.6e)",
+				stage_label, pc, all_conv ? 1 : 0, max_grad_rel, cost_diff, cost_rel);
+			std::cout << log_buf << std::endl;
 		}
 	}
 
@@ -1010,7 +1025,9 @@ void DefocusEstimator::runDefocusOptimisation(
 						const double rel = ad / std::max(1e-30, std::fabs(ref_s1));
 						if (!std::isfinite(ad) || ad > 1e-18 + 1e-10 * std::fabs(ref_s1))
 						{
-							REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in cost_s1 reuse: rel=" + std::to_string(rel));
+							char err_buf[128];
+							std::snprintf(err_buf, sizeof(err_buf), "rel=%.6e", rel);
+							REPORT_ERROR(std::string("RELION_CTF_REG_FAST=2 self-check FAILED in cost_s1 reuse: ") + err_buf);
 						}
 						if (rel > max_s1_rel) max_s1_rel = rel;
 					}

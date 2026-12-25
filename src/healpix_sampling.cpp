@@ -2437,20 +2437,20 @@ void HealpixSampling::getTranslationsInPixel(long int itrans, int oversampling_o
 
 	if (ABS(random_perturbation) > 0.)
 	{
+		const bool helix_bug_compat_3d = relionHelixStockBugCompat();
+		const bool helical_3d_z = (do_helical_refine && is_3d_trans && !helix_bug_compat_3d);
+		const bool helical_2d_x = (do_helical_refine && !helical_3d_z);
 		RFLOAT myperturb = random_perturbation * offset_step / my_pixel_size;
 		// Oct31,2015 - Shaoda - TODO: Please consider this!!!
 		RFLOAT myperturb_helical = random_perturbation * helical_offset_step / my_pixel_size;
 		for (int iover = 0; iover < my_translations_x.size(); iover++)
 		{
-			// If doing helical refinement, DONT put perturbation onto translations along helical axis???
-			if ( do_helical_refine ) // Helical reconstruction with 2D segments
-				my_translations_x[iover] += myperturb_helical;
-			else
-				my_translations_x[iover] += myperturb;
+			// For 2D helical segments the helical axis is X; for 3D helical refinement it is Z.
+			my_translations_x[iover] += helical_2d_x ? myperturb_helical : myperturb;
 			my_translations_y[iover] += myperturb;
 			if (is_3d_trans)
 			{
-                my_translations_z[iover] += myperturb;
+				my_translations_z[iover] += helical_3d_z ? myperturb_helical : myperturb;
 			}
 		}
 	}

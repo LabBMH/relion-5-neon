@@ -106,9 +106,8 @@ inline void encodeSliceFromRfloat(
 	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP32(src, npix);
 	if (write_float16)
 	{
-		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
-		for (size_t i = 0; i < npix; i++)
-			out16[i] = float2half(src[i]);
+		float16 *out16 = reinterpret_cast<float16 *>(dst);
+		convertFloatToHalf(src, out16, npix);
 	}
 	else
 	{
@@ -118,9 +117,8 @@ inline void encodeSliceFromRfloat(
 	st = relion_io::MrcsBufferedStackWriter::computeSliceStatsFP64(src, npix);
 	if (write_float16)
 	{
-		uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
-		for (size_t i = 0; i < npix; i++)
-			out16[i] = float2half(static_cast<float>(src[i]));
+		float16 *out16 = reinterpret_cast<float16 *>(dst);
+		convertDoubleToHalf(src, out16, npix);
 	}
 	else
 	{
@@ -212,6 +210,8 @@ public:
 		// Check for errors in the command-line option
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
+
+		relionInitCpuThreading(nr_threads);
 	}
 
 	void project()
@@ -346,7 +346,7 @@ public:
 		// Set up the projector
 		int data_dim = (do_3d_rot) ? 3 : 2;
 		Projector projector((int)XSIZE(vol()), interpolator, padding_factor, r_min_nn, data_dim);
-		projector.computeFourierTransformMap(vol(), dummy, 2* r_max);
+		projector.computeFourierTransformMap(vol(), dummy, 2* r_max, nr_threads);
 
 		if (do_only_one)
 		{

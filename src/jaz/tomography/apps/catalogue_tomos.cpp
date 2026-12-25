@@ -5,6 +5,8 @@
 #include <src/jaz/image/centering.h>
 #include <src/jaz/tomography/tomo_ctf_helper.h>
 #include <src/jaz/image/power_spectrum.h>
+#include <src/fftw.h>
+#include <algorithm>
 #include <iostream>
 
 using namespace gravis;
@@ -33,6 +35,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	num_threads = std::max(1, num_threads);
+	relionInitCpuThreading(num_threads);
 	
 	TomoList tomoList(tomoListFn);
 	

@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/programs/find_lattice.h>
+#include <algorithm>
 
 
 int main(int argc, char *argv[])
@@ -29,6 +31,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	flp.n_threads = std::max(1, flp.n_threads);
+	relionInitCpuThreading(flp.n_threads);
 	
 	flp.run();
 		

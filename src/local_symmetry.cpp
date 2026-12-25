@@ -20,10 +20,14 @@
 
 #include "src/local_symmetry.h"
 #include "src/cpu_tomo_kernels.h"
+#include "src/mrcs_writer.h"
+#include <algorithm>
 #include <atomic>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+static int g_localsym_nr_threads = 1;
 
 //#define DEBUG
 #define NEW_APPLY_SYMMETRY_METHOD
@@ -1804,10 +1808,29 @@ void calculateOperatorCC(
 	}
 	const int lsym_opt = cpu_util::localsymOptMode();
 	const int n_ops = (int)op_samplings.size();
-	if (lsym_opt > 0 && n_ops > 1)
+	int max_omp_thr = g_localsym_nr_threads;
+#ifdef _OPENMP
+	if (max_omp_thr <= 0)
+		max_omp_thr = omp_get_max_threads();
+	max_omp_thr = std::min(max_omp_thr, omp_get_max_threads());
+#endif
+	// Cap concurrent threads so per-thread 3D loc_vol allocations stay safely within available RAM.
+	const size_t vol_bytes = static_cast<size_t>(MULTIDIM_SIZE(dest)) * sizeof(RFLOAT);
+	if (vol_bytes > 0 && max_omp_thr > 1)
+	{
+		const uint64_t avail_ram = relion_io::getAvailableRamBytes();
+		if (avail_ram > 0)
+		{
+			const int ram_cap = std::max(1, static_cast<int>((avail_ram / 4ULL) / static_cast<uint64_t>(vol_bytes)));
+			if (max_omp_thr > ram_cap)
+				max_omp_thr = ram_cap;
+		}
+	}
+	const int eff_threads = std::max(1, std::min(n_ops, max_omp_thr));
+	if (lsym_opt > 0 && n_ops > 1 && eff_threads > 1)
 	{
 		std::atomic<int> done_ops(0);
-		#pragma omp parallel
+		#pragma omp parallel num_threads(eff_threads)
 		{
 			Matrix2D<RFLOAT> loc_op_mat;
 			MultidimArray<RFLOAT> loc_vol;
@@ -2320,6 +2343,10 @@ void local_symmetry_parameters::read(int argc, char **argv)
 	yoff = textToFloat(parser.getOption("--yoff", "Y-offset (in Angstroms)", "0."));
 	zoff = textToFloat(parser.getOption("--zoff", "Z-offset (in Angstroms)", "0."));
 	verb = parser.checkOption("--verb", "Verbose output?");
+	int nr_threads_opt = textToInteger(parser.getOption("--j", "Number of OpenMP threads per process", "1"));
+	if (nr_threads_opt < 1) nr_threads_opt = 1;
+	g_localsym_nr_threads = nr_threads_opt;
+	relionInitCpuThreading(nr_threads_opt);
 
 	int expert_section = parser.addSection("Parameters (expert options - alphabetically ordered)");
 	fn_mask = parser.getOption("--i_mask", "(DEBUG) Input mask", "mask.mrc");

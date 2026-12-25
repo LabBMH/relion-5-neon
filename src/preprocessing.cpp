@@ -556,12 +556,15 @@ inline void fusedPostOpsCircle2D(
 					L += z;
 				}
 			}
-			pA = (geom.H * geom.H * J - geom.G * geom.I_cnt * J + geom.E * geom.I_cnt * K
-			    + geom.F * geom.G * L - geom.H * (geom.F * K + geom.E * L)) / geom.denom;
-			pB = (geom.E * geom.I_cnt * J + geom.F * geom.F * K - geom.D * geom.I_cnt * K
-			    + geom.D * geom.H * L - geom.F * (geom.H * J + geom.E * L)) / geom.denom;
-			pC = (geom.F * geom.G * J - geom.E * geom.H * J - geom.E * geom.F * K
-			    + geom.D * geom.H * K + geom.E * geom.E * L - geom.D * geom.G * L) / geom.denom;
+			if (std::fabs(geom.denom) > 1e-30)
+			{
+				pA = (geom.H * geom.H * J - geom.G * geom.I_cnt * J + geom.E * geom.I_cnt * K
+				    + geom.F * geom.G * L - geom.H * (geom.F * K + geom.E * L)) / geom.denom;
+				pB = (geom.E * geom.I_cnt * J + geom.F * geom.F * K - geom.D * geom.I_cnt * K
+				    + geom.D * geom.H * L - geom.F * (geom.H * J + geom.E * L)) / geom.denom;
+				pC = (geom.F * geom.G * J - geom.E * geom.H * J - geom.E * geom.F * K
+				    + geom.D * geom.H * K + geom.E * geom.E * L - geom.D * geom.G * L) / geom.denom;
+			}
 		}
 
 		double sum = 0.0, sum2 = 0.0;
@@ -709,9 +712,12 @@ inline void fusedPostOpsHelical2D(
 			if (npts < 5)
 				REPORT_ERROR("image.cpp::subtractBackgroundRamp(): Less than 5 pixels in background are found. Radius of helical mask is too large.");
 			const double denom = F * F * G - 2.0 * E * F * H + D * H * H + E * E * I_cnt - D * G * I_cnt;
-			pA = (H * H * J - G * I_cnt * J + E * I_cnt * K + F * G * L - H * (F * K + E * L)) / denom;
-			pB = (E * I_cnt * J + F * F * K - D * I_cnt * K + D * H * L - F * (H * J + E * L)) / denom;
-			pC = (F * G * J - E * H * J - E * F * K + D * H * K + E * E * L - D * G * L) / denom;
+			if (std::fabs(denom) > 1e-30)
+			{
+				pA = (H * H * J - G * I_cnt * J + E * I_cnt * K + F * G * L - H * (F * K + E * L)) / denom;
+				pB = (E * I_cnt * J + F * F * K - D * I_cnt * K + D * H * L - F * (H * J + E * L)) / denom;
+				pC = (F * G * J - E * H * J - E * F * K + D * H * K + E * E * L - D * G * L) / denom;
+			}
 		}
 
 		double sum = 0.0, sum2 = 0.0, n = 0.0;
@@ -1830,7 +1836,7 @@ void Preprocessing::initialise()
 		{
 			const int opt_mode = getPreprocessOptMode();
 			const bool helix_gpu_ok = (!do_extract_helix || relion_helix::gpuOptMode() > 0);
-			const bool eligible_extract = do_extract && (dimensionality == 2) && helix_gpu_ok
+			const bool eligible_extract = do_extract && (MDmics.numberOfObjects() > 0) && (dimensionality == 2) && helix_gpu_ok
 			                            && ((opt_mode >= 1) || do_rescale || do_phase_flip || do_premultiply_ctf);
 			const bool eligible_operate = (!do_extract && fn_operate_in != "") && do_rescale;
 			if (!eligible_extract && !eligible_operate)
@@ -2103,10 +2109,7 @@ void Preprocessing::joinAllStarFiles()
 				std::cout << " The pixel size of the extracted particles in optics group " << igroup << " is " << my_angpix << " Angstrom/pixel." << std::endl;
 		}
 
-		if (fn_data == "")
-		{
-			myOutObsModel->opticsMdt.deactivateLabel(EMDL_MICROGRAPH_PIXEL_SIZE);
-		}
+		myOutObsModel->opticsMdt.deactivateLabel(EMDL_MICROGRAPH_PIXEL_SIZE);
 
 		// Remove absent optics groups; After this, NOTHING should be done except for saving.
 		og = 0;
@@ -2236,23 +2239,71 @@ void Preprocessing::extractAssignedMicrographs(
 	const bool mics_has_tilt_axis = MDmics.containsLabel(EMDL_MICROGRAPH_TILT_AXIS_DIRECTION);
 	const bool mics_has_ice_thickness = MDmics.containsLabel(EMDL_MICROGRAPH_ICE_THICKNESS);
 
-	// Single-threaded pre-warming of ObservationModel boxSize and gammaOffset caches before OpenMP/threads/GPU
+	// Single-threaded pre-warming of ObservationModel boxSize, target pixelSize, and gammaOffset caches
+	// before OpenMP/threads/GPU. On --reextract_data_star across pixel sizes with _rlnEvenZernike,
+	// build a working copy obsModelPartCtf updated to the target micrograph extraction pixel size so
+	// BOTH CPU (CTF::getFftwImage) and GPU (gamma_offset upload) evaluate Zernike phases consistently.
+	ObservationModel obsModelPartCtf;
 	if (do_ctf)
 	{
+		std::unordered_map<std::string, RFLOAT> mic_og_name_to_angpix;
 		for (int og = 0; og < obsModelMic.numberOfOpticsGroups(); og++)
 		{
+			RFLOAT mic_ap = obsModelMic.getPixelSize(og);
+			obsModelMic.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, mic_ap, og);
+			std::string og_name;
+			if (obsModelMic.opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP_NAME, og_name, og) && mic_ap > 0.)
+				mic_og_name_to_angpix[og_name] = mic_ap;
+			if (mic_ap > 0. && std::fabs(obsModelMic.getPixelSize(og) - mic_ap) > 1e-6)
+				obsModelMic.setPixelSize(og, mic_ap);
 			obsModelMic.setBoxSize(og, my_extract_size);
 			if (obsModelMic.hasEvenZernike)
 				(void)obsModelMic.getGammaOffset(og, my_extract_size);
 		}
 		if (fn_data != "")
 		{
-			for (int og = 0; og < obsModelPart.numberOfOpticsGroups(); og++)
+			obsModelPartCtf = obsModelPart;
+			for (int og = 0; og < obsModelPartCtf.numberOfOpticsGroups(); og++)
 			{
-				obsModelPart.setBoxSize(og, my_extract_size);
-				if (obsModelPart.hasEvenZernike)
-					(void)obsModelPart.getGammaOffset(og, my_extract_size);
+				RFLOAT target_angpix = obsModelPartCtf.getPixelSize(og);
+				bool resolved_from_mic = false;
+				std::string og_name;
+				if (obsModelPartCtf.opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP_NAME, og_name, og))
+				{
+					auto it_ap = mic_og_name_to_angpix.find(og_name);
+					if (it_ap != mic_og_name_to_angpix.end() && it_ap->second > 0.)
+					{
+						target_angpix = it_ap->second;
+						resolved_from_mic = true;
+					}
+				}
+				if (!resolved_from_mic && obsModelMic.numberOfOpticsGroups() == 1)
+				{
+					RFLOAT ap0 = obsModelMic.getPixelSize(0);
+					obsModelMic.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, ap0, 0);
+					if (ap0 > 0.)
+					{
+						target_angpix = ap0;
+						resolved_from_mic = true;
+					}
+				}
+				if (!resolved_from_mic)
+				{
+					RFLOAT part_mic_ap = -1.;
+					if (obsModelPartCtf.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, part_mic_ap, og) && part_mic_ap > 0.)
+						target_angpix = part_mic_ap;
+				}
+				if (target_angpix > 0.)
+				{
+					if (std::fabs(obsModelPartCtf.getPixelSize(og) - target_angpix) > 1e-6)
+						obsModelPartCtf.setPixelSize(og, target_angpix);
+					obsModelPartCtf.opticsMdt.setValue(EMDL_IMAGE_PIXEL_SIZE, target_angpix, og);
+				}
+				obsModelPartCtf.setBoxSize(og, my_extract_size);
+				if (obsModelPartCtf.hasEvenZernike)
+					(void)obsModelPartCtf.getGammaOffset(og, my_extract_size);
 			}
+			obsModelPartCtf.opticsMdt.deactivateLabel(EMDL_MICROGRAPH_PIXEL_SIZE);
 		}
 	}
 
@@ -2485,10 +2536,12 @@ void Preprocessing::extractAssignedMicrographs(
 	};
 
 	std::vector<CudaPreprocess2DOpticsHost> optics_host;
+	ObservationModel *gpu_ctf_obs = NULL;
 	if (do_gpu && do_ctf)
 	{
-		ObservationModel *ctf_obs = (fn_data != "" && data_star_has_ctf && !keep_ctf_from_micrographs)
-			? &obsModelPart : &obsModelMic;
+		gpu_ctf_obs = (fn_data != "" && data_star_has_ctf && !keep_ctf_from_micrographs)
+			? &obsModelPartCtf : &obsModelMic;
+		ObservationModel *ctf_obs = gpu_ctf_obs;
 		const int n_og = ctf_obs->numberOfOpticsGroups();
 		optics_host.resize(n_og);
 		for (int og = 0; og < n_og; og++)
@@ -2727,7 +2780,7 @@ void Preprocessing::extractAssignedMicrographs(
 	auto processLoadedMic = [&](
 		LoadedMicSlot &slot,
 #ifdef _CUDA_ENABLED
-		CudaPreprocess2DContext *gpu_ctx,
+		const std::function<CudaPreprocess2DContext*()> &get_gpu_ctx,
 #endif
 		std::vector<ThreadFftWork> &local_twork,
 		int local_omp_max,
@@ -2848,16 +2901,17 @@ void Preprocessing::extractAssignedMicrographs(
 				if (use_part_ctf)
 				{
 					pd.has_own_ctf = true;
-					pd.ctf.readByGroup(MD, &obsModelPart, ipos);
+					pd.ctf.readByGroup(MD, &obsModelPartCtf, ipos);
 					if (do_premultiply_ctf)
 					{
 						if (std::fabs(static_cast<double>(pd.ctf.scale) - 1.0) > 1e-4)
 							warnPremultiplyCtfScaleOnce(verb);
 						pd.ctf.scale = 1.0;
 					}
-					pd.ctf_og = obsModelPart.getOpticsGroup(MD, ipos);
+					pd.ctf_og = obsModelPartCtf.getOpticsGroup(MD, ipos);
 					pd.ctf_angpix = m.has_mic_ctf ? m.mic_ctf_angpix : m.angpix;
-					obsModelPart.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, pd.ctf_angpix, pd.ctf_og);
+					if (pd.ctf_angpix <= 0.)
+						pd.ctf_angpix = obsModelPartCtf.getPixelSize(pd.ctf_og);
 					if (ipos > 0 && ctf_all_same &&
 						!ctfParamsIdentical(pd.ctf, pd.ctf_angpix, pd.ctf_og, pods[0].ctf, pods[0].ctf_angpix, pods[0].ctf_og))
 					{
@@ -2924,6 +2978,7 @@ void Preprocessing::extractAssignedMicrographs(
 		const bool can_fuse_ctf_rescale = (opt_mode >= 1) && do_ctf && do_rescale && (my_extract_size == extract_size);
 #ifdef _CUDA_ENABLED
 		bool gpu_uploaded_this_mic = false;
+		CudaPreprocess2DContext *gpu_ctx = (!slot.use_double_mic && get_gpu_ctx) ? get_gpu_ctx() : NULL;
 #endif
 
 		auto processChunkCpu = [&](int p_begin, int n_chunk,
@@ -3319,6 +3374,16 @@ void Preprocessing::extractAssignedMicrographs(
 						gparts[k].hel_bg_radius = static_cast<double>(bg_helical_radius);
 						if (do_ctf && !ctf_all_same)
 						{
+							if (gpu_ctf_obs != NULL && gpu_ctf_obs->hasEvenZernike)
+							{
+								const double og_apix = gpu_ctf_obs->getPixelSize(pd.ctf_og);
+								if (std::fabs(og_apix - static_cast<double>(pd.ctf_angpix)) > 1e-4)
+								{
+									REPORT_ERROR_STR("Preprocessing GPU CTF: requested pixel size "
+										<< pd.ctf_angpix << " is not consistent with optics group table "
+										<< og_apix << " for even Zernike gamma_offset.\n");
+								}
+							}
 							const double K1 = static_cast<double>(pd.ctf.getK1());
 							gparts[k].ctf.K1_Axx = K1 * pd.ctf.getAxx();
 							gparts[k].ctf.K1_2Axy = K1 * 2.0 * pd.ctf.getAxy();
@@ -3538,19 +3603,28 @@ void Preprocessing::extractAssignedMicrographs(
 				try
 				{
 					GpuCtxGuard local_gpu;
-					CudaPreprocess2DConfig gcfg = makeGpuConfig(dev_id);
-					std::string fail_reason;
-					local_gpu.ctx = cudaPreprocess2DCreate(
-						gcfg,
-						optics_host.empty() ? NULL : optics_host.data(),
-						static_cast<int>(optics_host.size()),
-						fail_reason);
-					if (!local_gpu.ctx && verb > 0)
+					bool local_gpu_init_attempted = false;
+					auto getLocalGpuCtx = [&]() -> CudaPreprocess2DContext*
 					{
-						std::lock_guard<std::mutex> lk(io_mtx);
-						std::cerr << " + WARNING: GPU " << dev_id << " unavailable (" << fail_reason
-						          << "); worker falling back to CPU." << std::endl;
-					}
+						if (!local_gpu_init_attempted)
+						{
+							local_gpu_init_attempted = true;
+							CudaPreprocess2DConfig gcfg = makeGpuConfig(dev_id);
+							std::string fail_reason;
+							local_gpu.ctx = cudaPreprocess2DCreate(
+								gcfg,
+								optics_host.empty() ? NULL : optics_host.data(),
+								static_cast<int>(optics_host.size()),
+								fail_reason);
+							if (!local_gpu.ctx && verb > 0)
+							{
+								std::lock_guard<std::mutex> lk(io_mtx);
+								std::cerr << " + WARNING: GPU " << dev_id << " unavailable (" << fail_reason
+								          << "); worker falling back to CPU." << std::endl;
+							}
+						}
+						return local_gpu.ctx;
+					};
 
 					std::vector<ThreadFftWork> local_twork(per_gpu_omp);
 
@@ -3572,7 +3646,7 @@ void Preprocessing::extractAssignedMicrographs(
 
 						processLoadedMic(
 							slot,
-							local_gpu.ctx,
+							getLocalGpuCtx,
 							local_twork,
 							per_gpu_omp,
 							&io_mtx,
@@ -3615,21 +3689,28 @@ void Preprocessing::extractAssignedMicrographs(
 	// =========================================================================
 #ifdef _CUDA_ENABLED
 	GpuCtxGuard gpu_guard;
-	if (do_gpu && (!do_extract_helix || relion_helix::gpuOptMode() > 0) && ((opt_mode >= 1) || do_rescale || do_ctf))
+	bool gpu_init_attempted = false;
+	const bool gpu_path_eligible = do_gpu && (!do_extract_helix || relion_helix::gpuOptMode() > 0) && ((opt_mode >= 1) || do_rescale || do_ctf);
+	auto getSingleGpuCtx = [&]() -> CudaPreprocess2DContext*
 	{
-		CudaPreprocess2DConfig gcfg = makeGpuConfig(gpu_dev_id);
-		std::string fail_reason;
-		gpu_guard.ctx = cudaPreprocess2DCreate(
-			gcfg,
-			optics_host.empty() ? NULL : optics_host.data(),
-			static_cast<int>(optics_host.size()),
-			fail_reason);
-		if (!gpu_guard.ctx && verb > 0)
+		if (!gpu_init_attempted && gpu_path_eligible)
 		{
-			std::cerr << " + WARNING: GPU extraction unavailable (" << fail_reason
-			          << "); falling back to CPU (--j " << nr_threads << ")." << std::endl;
+			gpu_init_attempted = true;
+			CudaPreprocess2DConfig gcfg = makeGpuConfig(gpu_dev_id);
+			std::string fail_reason;
+			gpu_guard.ctx = cudaPreprocess2DCreate(
+				gcfg,
+				optics_host.empty() ? NULL : optics_host.data(),
+				static_cast<int>(optics_host.size()),
+				fail_reason);
+			if (!gpu_guard.ctx && verb > 0)
+			{
+				std::cerr << " + WARNING: GPU extraction unavailable (" << fail_reason
+				          << "); falling back to CPU (--j " << nr_threads << ")." << std::endl;
+			}
 		}
-	}
+		return gpu_guard.ctx;
+	};
 #endif
 
 	// Dynamically bound prefetch depth & CPU reader pool by available RAM and active rank count
@@ -3982,7 +4063,7 @@ void Preprocessing::extractAssignedMicrographs(
 			processLoadedMic(
 				slot,
 #ifdef _CUDA_ENABLED
-				gpu_guard.ctx,
+				getSingleGpuCtx,
 #endif
 				twork,
 				max_omp,
@@ -4050,7 +4131,7 @@ void Preprocessing::extractAssignedMicrographs(
 			processLoadedMic(
 				slot,
 #ifdef _CUDA_ENABLED
-				gpu_guard.ctx,
+				getSingleGpuCtx,
 #endif
 				twork,
 				max_omp,
@@ -4867,6 +4948,24 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 		return;
 	}
 
+	ObservationModel obsModelPartCtfLocal;
+	if (MDin_has_ctf && !keep_ctf_from_micrographs)
+	{
+		obsModelPartCtfLocal = obsModelPart;
+		for (int og = 0; og < obsModelPartCtfLocal.numberOfOpticsGroups(); og++)
+		{
+			const RFLOAT target_angpix = (my_angpix > 0.) ? my_angpix : obsModelPartCtfLocal.getPixelSize(og);
+			if (target_angpix > 0.)
+			{
+				if (std::fabs(obsModelPartCtfLocal.getPixelSize(og) - target_angpix) > 1e-6)
+					obsModelPartCtfLocal.setPixelSize(og, target_angpix);
+				obsModelPartCtfLocal.opticsMdt.setValue(EMDL_IMAGE_PIXEL_SIZE, target_angpix, og);
+			}
+			obsModelPartCtfLocal.setBoxSize(og, my_extract_size);
+		}
+		obsModelPartCtfLocal.opticsMdt.deactivateLabel(EMDL_MICROGRAPH_PIXEL_SIZE);
+	}
+
 	MultidimArray<Complex> FT;
 	FourierTransformer transformer;
 	int ipos = 0;
@@ -4908,17 +5007,14 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 
 		if (MDin_has_ctf && !keep_ctf_from_micrographs)
 		{
-			ctf.readByGroup(MD, &obsModelPart);
+			optics_group = obsModelPartCtfLocal.getOpticsGroup(MD);
+			ctf.readByGroup(MD, &obsModelPartCtfLocal);
 			if (do_premultiply_ctf)
 			{
 				if (std::fabs(static_cast<double>(ctf.scale) - 1.0) > 1e-4)
 					warnPremultiplyCtfScaleOnce(verb);
 				ctf.scale = 1.0;
 			}
-			optics_group = obsModelPart.getOpticsGroup(MD);
-			if (obsModelPart.getBoxSize(optics_group) != my_extract_size)
-				obsModelPart.setBoxSize(optics_group, my_extract_size);
-			obsModelPart.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, my_angpix, optics_group);
 		}
 
 		TIMING_TIC(TIMING_WINDOW);

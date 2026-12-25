@@ -185,29 +185,12 @@ void PreprocessingMpi::runExtractParticles()
 			{
 				const MPI_Aint win_sz = (shm_rank == 0) ? static_cast<MPI_Aint>(sizeof(uint64_t)) : 0;
 				void *baseptr = NULL;
-				int win_rc = MPI_Win_allocate_shared(
-					win_sz, static_cast<int>(sizeof(uint64_t)), MPI_INFO_NULL,
-					shm_guard.shm_comm, &baseptr, &shm_guard.shm_win);
-				if (win_rc != MPI_SUCCESS || shm_guard.shm_win == MPI_WIN_NULL)
-					REPORT_ERROR("PreprocessingMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
-				uint64_t *counter_ptr = NULL;
-				int local_win_ok = 0;
+				void *q_ptr = NULL;
+				if (relion_mpi::allocateSharedWindowSafe(
+						shm_guard.shm_comm, win_sz, static_cast<int>(sizeof(uint64_t)), MPI_INFO_NULL,
+						0, &baseptr, &q_ptr, &shm_guard.shm_win, static_cast<MPI_Aint>(sizeof(uint64_t))))
 				{
-					MPI_Aint q_sz = 0;
-					int q_disp = 0;
-					void *q_ptr = NULL;
-					if (MPI_Win_shared_query(shm_guard.shm_win, 0, &q_sz, &q_disp, &q_ptr) == MPI_SUCCESS &&
-						q_sz >= static_cast<MPI_Aint>(sizeof(uint64_t)) && q_ptr != NULL)
-					{
-						counter_ptr = static_cast<uint64_t *>(q_ptr);
-						local_win_ok = 1;
-					}
-				}
-				int all_win_ok = 0;
-				MPI_Allreduce(&local_win_ok, &all_win_ok, 1, MPI_INT, MPI_MIN, comm_guard.comm);
-
-				if (all_win_ok == 1)
-				{
+					uint64_t *counter_ptr = static_cast<uint64_t *>(q_ptr);
 					MPI_Win_lock_all(0, shm_guard.shm_win);
 					shm_guard.win_locked = true;
 					if (shm_rank == 0)

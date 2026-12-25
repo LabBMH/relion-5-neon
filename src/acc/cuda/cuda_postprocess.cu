@@ -85,17 +85,18 @@ __device__ __forceinline__ int pp_floor_pos(double x)
 // -------------------- Locres Pruned Separable 1D Kernels (Exact FP64) --------------------
 
 // Pad compact [Lz, Ly, Lx] bbox into fixed [L_max * L_max, N] real X-rows,
-// multiplying by sphere_tpl * inv_n3 inside [x0..x1] and zeroing everywhere else.
+// multiplying by compact 1D r^2 mask LUT w_lut[r2] * inv_n3 inside [x0..x1] and zeroing everywhere else.
 __global__ void k_padMaskBboxX(
 	const double * __restrict__ d_bbox,
-	const double * __restrict__ d_sphere_tpl,
+	const double * __restrict__ d_w_lut,
 	double * __restrict__ d_x_real,
 	int N,
 	int L_max_rows, // L_max * L_max
 	int Lz, int Ly, int Lx,
 	int x0, int x1,
 	int dz_off, int dy_off, int dx_off,
-	int L_tpl,
+	int R_out,
+	long long max_r2_lut,
 	double inv_n3)
 {
 	const size_t total = static_cast<size_t>(L_max_rows) * static_cast<size_t>(N);
@@ -111,11 +112,13 @@ __global__ void k_padMaskBboxX(
 			const int dz = r / Ly;
 			const int dy = r - dz * Ly;
 			const int dx = x - x0;
-			const size_t tpl_idx = (static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-			                      + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-			                      + static_cast<size_t>(dx + dx_off);
+			const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+			const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+			const long long dx_rel = static_cast<long long>(dx + dx_off - R_out);
+			const long long r2 = dz_rel * dz_rel + dy_rel * dy_rel + dx_rel * dx_rel;
+			const double w = (r2 <= max_r2_lut) ? d_w_lut[r2] : 0.0;
 			const size_t bb_idx = static_cast<size_t>(r) * static_cast<size_t>(Lx) + static_cast<size_t>(dx);
-			d_x_real[idx] = d_bbox[bb_idx] * (d_sphere_tpl[tpl_idx] * inv_n3);
+			d_x_real[idx] = d_bbox[bb_idx] * (w * inv_n3);
 		}
 		else
 		{
@@ -128,14 +131,15 @@ __global__ void k_padMaskBboxX(
 // full N^3 RFLOAT volume on device (casting RFLOAT -> double identically to host staging).
 __global__ void k_padMaskVolX(
 	const RFLOAT * __restrict__ d_vol,
-	const double * __restrict__ d_sphere_tpl,
+	const double * __restrict__ d_w_lut,
 	double * __restrict__ d_x_real,
 	int N,
 	int L_max_rows, // L_max * L_max
 	int z0, int y0, int x0, int x1,
 	int Lz, int Ly,
 	int dz_off, int dy_off, int dx_off,
-	int L_tpl,
+	int R_out,
+	long long max_r2_lut,
 	double inv_n3)
 {
 	const size_t total = static_cast<size_t>(L_max_rows) * static_cast<size_t>(N);
@@ -151,13 +155,15 @@ __global__ void k_padMaskVolX(
 			const int dz = r / Ly;
 			const int dy = r - dz * Ly;
 			const int dx = x - x0;
-			const size_t tpl_idx = (static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-			                      + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-			                      + static_cast<size_t>(dx + dx_off);
+			const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+			const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+			const long long dx_rel = static_cast<long long>(dx + dx_off - R_out);
+			const long long r2 = dz_rel * dz_rel + dy_rel * dy_rel + dx_rel * dx_rel;
+			const double w = (r2 <= max_r2_lut) ? d_w_lut[r2] : 0.0;
 			const size_t vol_idx = (static_cast<size_t>(z0 + dz) * static_cast<size_t>(N)
 			                      + static_cast<size_t>(y0 + dy)) * static_cast<size_t>(N)
 			                      + static_cast<size_t>(x);
-			d_x_real[idx] = static_cast<double>(d_vol[vol_idx]) * (d_sphere_tpl[tpl_idx] * inv_n3);
+			d_x_real[idx] = static_cast<double>(d_vol[vol_idx]) * (w * inv_n3);
 		}
 		else
 		{
@@ -891,7 +897,11 @@ bool initLocresWorker(
 
 	const size_t ftsum_elems = static_cast<size_t>(N) * static_cast<size_t>(N) * static_cast<size_t>(H);
 	const size_t ftsum_bytes = ftsum_elems * sizeof(cufftDoubleComplex);
-	const size_t tpl_bytes = static_cast<size_t>(L_tpl) * static_cast<size_t>(L_tpl) * static_cast<size_t>(L_tpl) * sizeof(double);
+	const int R_out_i = (L_tpl - 1) / 2;
+	const long long max_r2_lut = std::min<long long>(
+		static_cast<long long>(R_out_i) * static_cast<long long>(R_out_i),
+		3LL * static_cast<long long>(std::max(0, N - 1)) * static_cast<long long>(std::max(0, N - 1)));
+	const size_t tpl_bytes = static_cast<size_t>(max_r2_lut + 1) * sizeof(double);
 	const size_t pencils_bytes = std::max<size_t>(1, h_pencils.size()) * sizeof(int2);
 	const size_t bbox_bytes = w.bbox_elems * sizeof(double);
 	const size_t x_real_bytes = static_cast<size_t>(L_max_rows) * static_cast<size_t>(N) * sizeof(double);
@@ -1247,7 +1257,7 @@ inline void computeLocresFilterFromFscs(
 	const long long r2_fsc_max = static_cast<long long>(ires_max) * static_cast<long long>(ires_max) + static_cast<long long>(ires_max);
 
 	const int ires_filter = ROUND((static_cast<double>(N) * cfg.angpix) / static_cast<double>(local_resol));
-	const int edge_half = cfg.filter_edge_width / 2;
+	const int edge_half = std::max(0, cfg.filter_edge_width) / 2;
 	const double edge_low = std::max(0.0, static_cast<double>(ires_filter - edge_half) / static_cast<double>(N));
 	const double edge_high = std::min(static_cast<double>(H), static_cast<double>(ires_filter + edge_half) / static_cast<double>(N));
 	const double edge_width = edge_high - edge_low;
@@ -1384,18 +1394,23 @@ bool enqueueLocresForwardPairFast(
 	const dim3 grid_pad((N + 15) / 16, (H + 15) / 16, Lz);
 	const size_t bb_bytes = static_cast<size_t>(Lz) * static_cast<size_t>(Ly) * static_cast<size_t>(Lx) * sizeof(double);
 
+	const int R_out_i = (L_tpl - 1) / 2;
+	const long long max_r2_lut = std::min<long long>(
+		static_cast<long long>(R_out_i) * static_cast<long long>(R_out_i),
+		3LL * static_cast<long long>(std::max(0, N - 1)) * static_cast<long long>(std::max(0, N - 1)));
+
 	// Map 1: Stage 1 (X D2Z) -> Fused zero-pad transpose to d_y1 -> Stage 2 (bucketed Y Z2Z)
 	if (w.use_resident_vols)
 	{
 		k_padMaskVolX<<<blocks_x, threads, 0, w.stream>>>(
-			d_vol1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, z0, y0, x0, x1, Lz, Ly, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+			d_vol1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, z0, y0, x0, x1, Lz, Ly, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	}
 	else
 	{
 		if (cudaMemcpyAsync(w.d_b1, h_pin_map1, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess)
 			return false;
 		k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-			w.d_b1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+			w.d_b1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	}
 	if (cudaGetLastError() != cudaSuccess) return false;
 	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
@@ -1407,14 +1422,14 @@ bool enqueueLocresForwardPairFast(
 	if (w.use_resident_vols)
 	{
 		k_padMaskVolX<<<blocks_x, threads, 0, w.stream>>>(
-			d_vol2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, z0, y0, x0, x1, Lz, Ly, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+			d_vol2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, z0, y0, x0, x1, Lz, Ly, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	}
 	else
 	{
 		if (cudaMemcpyAsync(w.d_b2, h_pin_map2, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess)
 			return false;
 		k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-			w.d_b2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+			w.d_b2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	}
 	if (cudaGetLastError() != cudaSuccess) return false;
 	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
@@ -1542,9 +1557,14 @@ bool runLocresForwardPairGpu(
 	const dim3 block_tr(16, 16, 1);
 	const dim3 grid_tr((H + 15) / 16, (Ly + 15) / 16, Lz);
 
+	const int R_out_i = (L_tpl - 1) / 2;
+	const long long max_r2_lut = std::min<long long>(
+		static_cast<long long>(R_out_i) * static_cast<long long>(R_out_i),
+		3LL * static_cast<long long>(std::max(0, N - 1)) * static_cast<long long>(std::max(0, N - 1)));
+
 	// Map 1: Stage 1 (X D2Z) -> Tiled transpose to d_y1[L_max, H, N] -> Stage 2 (Y Z2Z)
 	k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-		d_map1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+		d_map1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	if (cudaGetLastError() != cudaSuccess) return false;
 	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
 	if (cudaMemsetAsync(w.d_y1, 0, y_bytes, w.stream) != cudaSuccess) return false;
@@ -1554,7 +1574,7 @@ bool runLocresForwardPairGpu(
 
 	// Map 2: Stage 1 (X D2Z) -> Tiled transpose to d_y2[L_max, H, N] -> Stage 2 (Y Z2Z)
 	k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-		d_map2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, L_tpl, inv_n3);
+		d_map2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
 	if (cudaGetLastError() != cudaSuccess) return false;
 	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
 	if (cudaMemsetAsync(w.d_y2, 0, y_bytes, w.stream) != cudaSuccess) return false;
@@ -3570,7 +3590,7 @@ bool cudaPostprocessRunStandard(
 		if (applied_low_pass != 0.0)
 		{
 			const int ires_filter = ROUND((static_cast<double>(X) * cfg.angpix) / applied_low_pass);
-			const int edge_half = cfg.filter_edge_width / 2;
+			const int edge_half = std::max(0, cfg.filter_edge_width) / 2;
 			const double edge_low = std::max(0.0, static_cast<double>(ires_filter - edge_half) / static_cast<double>(X));
 			const double edge_high = std::min(static_cast<double>(H), static_cast<double>(ires_filter + edge_half) / static_cast<double>(X));
 			const double edge_width = edge_high - edge_low;

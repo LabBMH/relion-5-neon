@@ -255,39 +255,39 @@ void CtffindRunnerMpi::run()
 		MPI_Comm_size(shm_comm, &local_size);
 
 		const bool shm_ready           = relion_mpi::canAllocateSharedWindow(shm_comm, sizeof(CtffindShmSharedState));
-		const bool single_node_dynamic = (local_size == node->size) && shm_ready;
 		const int  io_slots            = getCtffindIoThreads();
 
 		MPI_Win shm_win = MPI_WIN_NULL;
 		void   *shm_ptr = NULL;
 		CtffindShmSharedState local_shm_state;
 		CtffindShmSharedState *shm = NULL;
+		bool shm_active = false;
 
 		if (shm_ready)
 		{
 			MPI_Aint alloc_bytes = (local_rank == 0) ? (MPI_Aint)sizeof(CtffindShmSharedState) : (MPI_Aint)0;
-			if (MPI_Win_allocate_shared(alloc_bytes, (int)sizeof(long int), MPI_INFO_NULL, shm_comm, &shm_ptr, &shm_win) != MPI_SUCCESS
-				|| shm_win == MPI_WIN_NULL)
-				REPORT_ERROR("CtffindRunnerMpi: MPI_Win_allocate_shared failed after pre-flight probe.");
-
-			if (local_rank == 0)
+			void *baseptr = NULL;
+			if (relion_mpi::allocateSharedWindowSafe(
+					shm_comm, alloc_bytes, (int)sizeof(long int), MPI_INFO_NULL, 0,
+					&shm_ptr, &baseptr, &shm_win, (MPI_Aint)sizeof(CtffindShmSharedState)))
 			{
-				shm = new (shm_ptr) CtffindShmSharedState();
-				shm->next_mic.store(0, std::memory_order_relaxed);
-				shm->completed_mics.store(0, std::memory_order_relaxed);
-				shm->abort_flag.store(0, std::memory_order_relaxed);
-				sem_init(&shm->io_sem, 1 /* pshared */, (unsigned int)io_slots);
-			}
-			else
-			{
-				MPI_Aint qsize = 0;
-				int qdisp = 0;
-				void *baseptr = NULL;
-				MPI_Win_shared_query(shm_win, 0, &qsize, &qdisp, &baseptr);
-				shm = reinterpret_cast<CtffindShmSharedState*>(baseptr);
+				if (local_rank == 0)
+				{
+					shm = new (baseptr) CtffindShmSharedState();
+					shm->next_mic.store(0, std::memory_order_relaxed);
+					shm->completed_mics.store(0, std::memory_order_relaxed);
+					shm->abort_flag.store(0, std::memory_order_relaxed);
+					sem_init(&shm->io_sem, 1 /* pshared */, (unsigned int)io_slots);
+				}
+				else
+				{
+					shm = reinterpret_cast<CtffindShmSharedState*>(baseptr);
+				}
+				shm_active = true;
 			}
 		}
-		else
+
+		if (!shm_active)
 		{
 			shm = &local_shm_state;
 			shm->next_mic.store(0, std::memory_order_relaxed);
@@ -295,6 +295,7 @@ void CtffindRunnerMpi::run()
 			shm->abort_flag.store(0, std::memory_order_relaxed);
 			sem_init(&shm->io_sem, 0 /* process-local */, (unsigned int)io_slots);
 		}
+		const bool single_node_dynamic = (local_size == node->size) && shm_active;
 		MPI_Barrier(shm_comm);
 
 		const int barstep = XMIPP_MAX(1, (int)(n_mics / 60));

@@ -1,4 +1,6 @@
 #include <src/args.h>
+#include <src/fftw.h>
+#include <algorithm>
 #include <src/jaz/tomography/tomogram.h>
 #include <src/jaz/tomography/projection/real_backprojection.h>
 #include <src/jaz/tomography/tomogram_set.h>
@@ -22,6 +24,8 @@ int main(int argc, char *argv[])
 	try
 	{
 		FindFiducialsProgram program(argc, argv);
+		program.num_threads = std::max(1, program.num_threads);
+		relionInitCpuThreading(program.num_threads);
 		program.run();
 	}
 	catch (RelionError XE)

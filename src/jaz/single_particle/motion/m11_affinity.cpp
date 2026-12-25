@@ -152,9 +152,36 @@ std::vector<m11::WorkerPlace> m11::detail::planFromTopology(
 	// Static placement only pays on identical cores (a slow core would hold
 	// its worker's movies back; the OS balances better there) and mainly for
 	// NUMA locality: by default bind only on homogeneous multi-socket nodes.
+	// Distinguish genuine P/E hybrid CPUs (via /sys/devices/cpu_atom, SMT-width
+	// mismatch, or > 15% max-frequency spread) from Intel Turbo Boost Max 3.0 /
+	// AMD CPPC favored-core turbo bins (~2-5% max-freq difference).
 	bool homogeneous = true;
+	{
+		std::ifstream atom_f(cpuRoot + "/../../cpu_atom/cpus");
+		std::string atom_s;
+		if (atom_f && std::getline(atom_f, atom_s))
+		{
+			std::vector<int> atom_cpus;
+			if (parseCpuList(atom_s, atom_cpus) && !atom_cpus.empty())
+				homogeneous = false;
+		}
+	}
 	for (const Core& c : cores) if (c.cpus.size() != cores[0].cpus.size()) homogeneous = false;
-	for (int f : freqs) if (f != freqs[0]) homogeneous = false;
+	if (homogeneous && !freqs.empty())
+	{
+		int min_f = -1, max_f = -1;
+		for (int f : freqs)
+		{
+			if (f <= 0) continue;
+			if (min_f < 0 || f < min_f) min_f = f;
+			if (max_f < 0 || f > max_f) max_f = f;
+		}
+		if (min_f > 0 && max_f > 0 &&
+		    static_cast<double>(max_f - min_f) > 0.15 * static_cast<double>(max_f))
+		{
+			homogeneous = false;
+		}
+	}
 	if (!force && !homogeneous) { note = "heterogeneous cores"; return none; }
 	std::sort(cores.begin(), cores.end(), [](const Core& a, const Core& b)
 	{

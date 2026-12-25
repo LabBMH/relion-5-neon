@@ -1953,41 +1953,8 @@ void Postprocessing::run_locres(int rank, int size)
 		init_progress_bar(nr_samplings);
 	}
 
-	// Precompute (2*R_out + 1)^3 FP64 spherical raised-cosine template once
-	const int R_out = std::max(0, maskrad_pix + edgewidth_pix);
-	const int L_tpl = 2 * R_out + 1;
-	std::vector<double> sphere_tpl(static_cast<size_t>(L_tpl) * static_cast<size_t>(L_tpl) * static_cast<size_t>(L_tpl), 0.0);
-	{
-		const double r_in = static_cast<double>(maskrad_pix);
-		const double r_out_d = static_cast<double>(maskrad_pix + edgewidth_pix);
-		const double edge_w = static_cast<double>(edgewidth_pix);
-		for (int dz = -R_out; dz <= R_out; dz++)
-		{
-			const double dz2 = static_cast<double>(dz * dz);
-			for (int dy = -R_out; dy <= R_out; dy++)
-			{
-				const double dzy2 = dz2 + static_cast<double>(dy * dy);
-				double *row = &sphere_tpl[(static_cast<size_t>(dz + R_out) * static_cast<size_t>(L_tpl)
-				                         + static_cast<size_t>(dy + R_out)) * static_cast<size_t>(L_tpl)];
-				for (int dx = -R_out; dx <= R_out; dx++)
-				{
-					const double d = std::sqrt(dzy2 + static_cast<double>(dx * dx));
-					double w;
-					if (d > r_out_d)
-						w = 0.0;
-					else if (d < r_in)
-						w = 1.0;
-					else if (edge_w > 0.0)
-						w = 0.5 - 0.5 * std::cos(PI * (r_out_d - d) / edge_w);
-					else
-						w = 0.0;
-					row[dx + R_out] = w;
-				}
-			}
-		}
-	}
-
-	// Pre-collect exact sampling points assigned to this rank in stock loop order
+	// Pre-collect exact sampling points assigned to this rank in stock loop order FIRST
+	// so empty ranks / oversized --locres_sampling skip mask LUT allocation completely.
 	struct LocalSamplingPoint
 	{
 		long int kk, ii, jj;
@@ -2016,6 +1983,52 @@ void Postprocessing::run_locres(int rank, int size)
 			}
 		}
 	}
+
+	// Compact 1D integer-r^2 FP64 raised-cosine LUT (< 50 KiB typical; 100% bit-exact vs 3D template).
+	// Skipped completely when this rank has 0 assigned sampling points.
+	const int R_out = std::max(0, maskrad_pix + edgewidth_pix);
+	const int L_tpl = 2 * R_out + 1;
+	const double r_in = static_cast<double>(maskrad_pix);
+	const double r_out_d = static_cast<double>(maskrad_pix + edgewidth_pix);
+	const double edge_w = static_cast<double>(edgewidth_pix);
+	const long long r_out_sq = static_cast<long long>(R_out) * static_cast<long long>(R_out);
+	const long long max_box_r2 =
+		static_cast<long long>(std::max<long int>(0, box_z - 1)) * static_cast<long long>(std::max<long int>(0, box_z - 1)) +
+		static_cast<long long>(std::max<long int>(0, box_y - 1)) * static_cast<long long>(std::max<long int>(0, box_y - 1)) +
+		static_cast<long long>(std::max<long int>(0, box_x - 1)) * static_cast<long long>(std::max<long int>(0, box_x - 1));
+	const long long lut_max_r2 = std::min(r_out_sq, max_box_r2);
+	std::vector<double> w_lut;
+	if (!my_points.empty())
+	{
+		w_lut.resize(static_cast<size_t>(lut_max_r2 + 1), 0.0);
+		for (long long r2 = 0; r2 <= lut_max_r2; r2++)
+		{
+			const double d = std::sqrt(static_cast<double>(r2));
+			double w;
+			if (d > r_out_d)
+				w = 0.0;
+			else if (d < r_in)
+				w = 1.0;
+			else if (edge_w > 0.0)
+				w = 0.5 - 0.5 * std::cos(PI * (r_out_d - d) / edge_w);
+			else
+				w = 0.0;
+			w_lut[static_cast<size_t>(r2)] = w;
+		}
+	}
+	auto evalMaskWeight = [&](long long r2) -> double
+	{
+		if (r2 > r_out_sq)
+			return 0.0;
+		if (r2 <= lut_max_r2)
+			return w_lut[static_cast<size_t>(r2)];
+		const double d = std::sqrt(static_cast<double>(r2));
+		if (d > r_out_d)
+			return 0.0;
+		if (d < r_in)
+			return 1.0;
+		return (edge_w > 0.0) ? (0.5 - 0.5 * std::cos(PI * (r_out_d - d) / edge_w)) : 0.0;
+	};
 
 	// Rank-0 STAR writer & deterministic out-of-order buffer (used by multi-GPU & CPU)
 	const RFLOAT box_x_ang = static_cast<RFLOAT>(box_x) * angpix;
@@ -2149,19 +2162,18 @@ void Postprocessing::run_locres(int rank, int size)
 				const int cz = static_cast<int>(res.jj) - zinit_i;
 				const int cy = static_cast<int>(res.ii) - yinit_i;
 				const int cx = static_cast<int>(res.kk) - xinit_i;
-				const int dz_off = (z0 - cz) + R_out;
-				const int dy_off = (y0 - cy) + R_out;
-				const int dx_off = (x0 - cx) + R_out;
 
 				for (int dz = 0; dz < Lz; dz++)
 				{
 					const long int z = z0 + dz;
+					const long long dz_rel = static_cast<long long>(z - cz);
+					const long long dz2 = dz_rel * dz_rel;
 					for (int dy = 0; dy < Ly; dy++)
 					{
 						const long int y = y0 + dy;
-						const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dx_off)];
+						const long long dy_rel = static_cast<long long>(y - cy);
+						const long long dzy2 = dz2 + dy_rel * dy_rel;
+						const long long dx_rel0 = static_cast<long long>(x0 - cx);
 						const double *fil_in = bbox_fil ? (bbox_fil + (static_cast<size_t>(dz) * static_cast<size_t>(Ly) + static_cast<size_t>(dy)) * static_cast<size_t>(Lx)) : nullptr;
 						RFLOAT *fil_row    = &DIRECT_A3D_ELEM(Ifil,    z, y, x0);
 						RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z, y, x0);
@@ -2170,7 +2182,8 @@ void Postprocessing::run_locres(int rank, int size)
 						{
 							for (int dx = 0; dx < Lx; dx++)
 							{
-								const double w = tpl_row[dx];
+								const long long dx_rel = dx_rel0 + dx;
+								const double w = evalMaskWeight(dzy2 + dx_rel * dx_rel);
 								if (w > 0.0)
 								{
 									fil_row[dx]    += static_cast<RFLOAT>(w * fil_in[dx]);
@@ -2183,7 +2196,8 @@ void Postprocessing::run_locres(int rank, int size)
 						{
 							for (int dx = 0; dx < Lx; dx++)
 							{
-								const double w = tpl_row[dx];
+								const long long dx_rel = dx_rel0 + dx;
+								const double w = evalMaskWeight(dzy2 + dx_rel * dx_rel);
 								if (w > 0.0)
 								{
 									locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
@@ -2225,7 +2239,7 @@ void Postprocessing::run_locres(int rank, int size)
 				MULTIDIM_ARRAY(I2p),
 				MULTIDIM_ARRAY(FTsum),
 				MULTIDIM_ARRAY(fsc_unmasked),
-				sphere_tpl.data(),
+				w_lut.data(),
 				R_out,
 				gpu_pts,
 				point_done,
@@ -2376,12 +2390,14 @@ void Postprocessing::run_locres(int rank, int size)
 
 					const RFLOAT *m1_row = &DIRECT_A3D_ELEM(M1, z, y, x0);
 					const RFLOAT *m2_row = &DIRECT_A3D_ELEM(M2, z, y, x0);
-					const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-					                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-					                                   + static_cast<size_t>(dx_off)];
+					const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+					const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+					const long long dzy2 = dz_rel * dz_rel + dy_rel * dy_rel;
+					const long long dx_rel0 = static_cast<long long>(dx_off - R_out);
 					for (int dx = 0; dx < Lx; dx++)
 					{
-						const double wn = tpl_row[dx] * inv_n3;
+						const long long dx_rel = dx_rel0 + dx;
+						const double wn = evalMaskWeight(dzy2 + dx_rel * dx_rel) * inv_n3;
 						rx1[x0 + dx] = static_cast<RFLOAT>(static_cast<double>(m1_row[dx]) * wn);
 						rx2[x0 + dx] = static_cast<RFLOAT>(static_cast<double>(m2_row[dx]) * wn);
 					}
@@ -2621,7 +2637,7 @@ void Postprocessing::run_locres(int rank, int size)
 			const long long r2_fsc_max = static_cast<long long>(ires_max) * static_cast<long long>(ires_max) + static_cast<long long>(ires_max);
 
 			const int ires_filter = ROUND((static_cast<double>(N) * static_cast<double>(angpix)) / static_cast<double>(local_resol));
-			const int edge_half = filter_edge_width / 2;
+			const int edge_half = std::max(0, filter_edge_width) / 2;
 			const double edge_low = std::max(0.0, static_cast<double>(ires_filter - edge_half) / static_cast<double>(N));
 			const double edge_high = std::min(static_cast<double>(H), static_cast<double>(ires_filter + edge_half) / static_cast<double>(N));
 			const double edge_width = edge_high - edge_low;
@@ -2642,17 +2658,20 @@ void Postprocessing::run_locres(int rank, int size)
 				for (int dz = 0; dz < Lz; dz++)
 				{
 					const long int z = z0 + dz;
+					const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+					const long long dz2 = dz_rel * dz_rel;
 					for (int dy = 0; dy < Ly; dy++)
 					{
 						const long int y = y0 + dy;
-						const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dx_off)];
+						const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+						const long long dzy2 = dz2 + dy_rel * dy_rel;
+						const long long dx_rel0 = static_cast<long long>(dx_off - R_out);
 						RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z, y, x0);
 						RFLOAT *sumw_row   = &DIRECT_A3D_ELEM(Isumw,   z, y, x0);
 						for (int dx = 0; dx < Lx; dx++)
 						{
-							const double w = tpl_row[dx];
+							const long long dx_rel = dx_rel0 + dx;
+							const double w = evalMaskWeight(dzy2 + dx_rel * dx_rel);
 							if (w > 0.0)
 							{
 								locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(local_resol);
@@ -2814,15 +2833,17 @@ void Postprocessing::run_locres(int rank, int size)
 
 						execC2R1D(plans1d.plan_c2r_x, cx_tmp, rx_out);
 
-						const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dx_off)];
+						const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+						const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+						const long long dzy2 = dz_rel * dz_rel + dy_rel * dy_rel;
+						const long long dx_rel0 = static_cast<long long>(dx_off - R_out);
 						RFLOAT *fil_row    = &DIRECT_A3D_ELEM(Ifil,    z0 + dz, y0 + dy, x0);
 						RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z0 + dz, y0 + dy, x0);
 						RFLOAT *sumw_row   = &DIRECT_A3D_ELEM(Isumw,   z0 + dz, y0 + dy, x0);
 						for (int dx = 0; dx < Lx; dx++)
 						{
-							const double w = tpl_row[dx];
+							const long long dx_rel = dx_rel0 + dx;
+							const double w = evalMaskWeight(dzy2 + dx_rel * dx_rel);
 							if (w > 0.0)
 							{
 								fil_row[dx]    += static_cast<RFLOAT>(w * static_cast<double>(rx_out[x0 + dx]));
@@ -2892,19 +2913,22 @@ void Postprocessing::run_locres(int rank, int size)
 				for (long int dz = 0; dz < Lz; dz++)
 				{
 					const long int z = z0 + dz;
+					const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+					const long long dz2 = dz_rel * dz_rel;
 					for (long int dy = 0; dy < Ly; dy++)
 					{
 						const long int y = y0 + dy;
-						const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-						                                   + static_cast<size_t>(dx_off)];
+						const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+						const long long dzy2 = dz2 + dy_rel * dy_rel;
+						const long long dx_rel0 = static_cast<long long>(dx_off - R_out);
 						const RFLOAT *a_row = &DIRECT_A3D_ELEM(A, z, y, x0);
 						const RFLOAT *b_row = &DIRECT_A3D_ELEM(B, z, y, x0);
 						RFLOAT *o1_row = &DIRECT_A3D_ELEM(I1m, z, y, x0);
 						RFLOAT *o2_row = &DIRECT_A3D_ELEM(I2m, z, y, x0);
 						for (long int dx = 0; dx < Lx; dx++)
 						{
-							const RFLOAT w = static_cast<RFLOAT>(tpl_row[dx]);
+							const long long dx_rel = dx_rel0 + dx;
+							const RFLOAT w = static_cast<RFLOAT>(evalMaskWeight(dzy2 + dx_rel * dx_rel));
 							o1_row[dx] = a_row[dx] * w;
 							o2_row[dx] = b_row[dx] * w;
 						}
@@ -2950,19 +2974,22 @@ void Postprocessing::run_locres(int rank, int size)
 			for (long int dz = 0; dz < Lz; dz++)
 			{
 				const long int z = z0 + dz;
+				const long long dz_rel = static_cast<long long>(dz + dz_off - R_out);
+				const long long dz2 = dz_rel * dz_rel;
 				for (long int dy = 0; dy < Ly; dy++)
 				{
 					const long int y = y0 + dy;
-					const double *tpl_row = &sphere_tpl[(static_cast<size_t>(dz + dz_off) * static_cast<size_t>(L_tpl)
-					                                   + static_cast<size_t>(dy + dy_off)) * static_cast<size_t>(L_tpl)
-					                                   + static_cast<size_t>(dx_off)];
+					const long long dy_rel = static_cast<long long>(dy + dy_off - R_out);
+					const long long dzy2 = dz2 + dy_rel * dy_rel;
+					const long long dx_rel0 = static_cast<long long>(dx_off - R_out);
 					const RFLOAT *im_row = &DIRECT_A3D_ELEM(I1m, z, y, x0);
 					RFLOAT *fil_row    = &DIRECT_A3D_ELEM(Ifil,    z, y, x0);
 					RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z, y, x0);
 					RFLOAT *sumw_row   = &DIRECT_A3D_ELEM(Isumw,   z, y, x0);
 					for (long int dx = 0; dx < Lx; dx++)
 					{
-						const double w = tpl_row[dx];
+						const long long dx_rel = dx_rel0 + dx;
+						const double w = evalMaskWeight(dzy2 + dx_rel * dx_rel);
 						if (w > 0.0)
 						{
 							fil_row[dx]    += static_cast<RFLOAT>(w) * im_row[dx];

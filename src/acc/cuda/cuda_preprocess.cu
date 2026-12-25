@@ -1004,6 +1004,7 @@ struct CudaPreprocess2DContext
 	int *d_og_has_mag = NULL;
 	double *d_og_mag = NULL;
 	std::vector<double *> d_gamma_vec;
+	std::vector<double> og_gamma_inv_s_angpix;
 	double **d_gamma_ptrs = NULL;
 
 	// Optional compacted dust buffers (1 contiguous D2H copy per batch)
@@ -1732,6 +1733,7 @@ CudaPreprocess2DContext *cudaPreprocess2DCreate(
 		if (any_gamma)
 		{
 			ctx->d_gamma_vec.assign(ctx->num_optics, NULL);
+			ctx->og_gamma_inv_s_angpix.assign(ctx->num_optics, 0.0);
 			std::vector<double> tmp_g;
 			for (int og = 0; og < ctx->num_optics; og++)
 			{
@@ -2004,6 +2006,39 @@ bool cudaPreprocess2DProcessMicrographChunk(
 		return false;
 	if (!ctx->d_mic || ctx->cur_nx_mic <= 0 || ctx->cur_ny_mic <= 0)
 		return false;
+
+	// Defensive pixel-size & optics-group sanity check for per-particle even-Zernike gamma_offset
+	if (ctx->cfg.do_ctf && !use_shared_ctf)
+	{
+		const double ctf_size_d = static_cast<double>(ctx->cfg.ctf_extract_size);
+		for (int p = 0; p < n_particles; p++)
+		{
+			const CudaPreprocess2DCtfParam &cp = h_particles[p].ctf;
+			if (!std::isfinite(cp.inv_s_angpix) || !(cp.inv_s_angpix > 0.0))
+				return false;
+			if (ctx->d_gamma_ptrs != NULL)
+			{
+				if (cp.og_idx < 0 || cp.og_idx >= ctx->num_optics)
+					return false;
+				if (ctx->d_gamma_vec[cp.og_idx] != NULL)
+				{
+					const double apix = 1.0 / (ctf_size_d * cp.inv_s_angpix);
+					if (!std::isfinite(apix) || !(apix > 0.0))
+						return false;
+					if (ctx->og_gamma_inv_s_angpix[cp.og_idx] <= 0.0)
+					{
+						ctx->og_gamma_inv_s_angpix[cp.og_idx] = cp.inv_s_angpix;
+					}
+					else
+					{
+						const double ref_apix = 1.0 / (ctf_size_d * ctx->og_gamma_inv_s_angpix[cp.og_idx]);
+						if (std::fabs(apix - ref_apix) > 1e-4)
+							return false;
+					}
+				}
+			}
+		}
+	}
 
 	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
 	if (!dev_guard.ok())

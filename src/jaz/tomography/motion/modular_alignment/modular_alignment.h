@@ -18,6 +18,7 @@
 #include <src/jaz/util/zio.h>
 #include <src/jaz/image/color_helper.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/neon_env.h>
 #include <src/error.h>
 #ifdef _CUDA_ENABLED
 #include <src/jaz/cuda/tomo_align_gpu.h>
@@ -25,6 +26,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <omp.h>
 
@@ -665,8 +668,29 @@ bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
 	gpuEvalCount = 0;
 
 	if (pc <= 0 || fc <= 0 || CCs.empty() ||
-	    relion_tomo::stockBugCompat() || relion_tomo::alignGpuMode() == 0)
+	    neon_env::stockParity() || relion_tomo::stockBugCompat() || relion_tomo::alignGpuMode() == 0)
 	{
+		return false;
+	}
+
+	// [PERF-07] Keep Phase A (gpuComputeCroppedCCs) on GPU unconditionally, and gate
+	// Phase B TomoAlignLbfgsGpuContext offload on particle_count * frame_count >= 10240
+	// (overrideable via RELION_TOMO_ALIGN_GPU_LBFGS_MIN_WORK). On small tomograms, per-eval
+	// cudaStreamSynchronize latency exceeds CPU OpenMP evaluation time.
+	const int default_min_work =
+			(relion_tomo::alignGpuMode() == 2 || neon_env::mode("RELION_TOMO_ALIGN_GPU_OPT", 1, 2) == 2)
+			? 0 : 10240;
+	const long long min_work = static_cast<long long>(
+			neon_env::intVal("RELION_TOMO_ALIGN_GPU_LBFGS_MIN_WORK", default_min_work, 0, INT_MAX));
+	const long long work = static_cast<long long>(pc) * static_cast<long long>(fc);
+	if (work < min_work)
+	{
+		if (verboseGpu)
+		{
+			std::cout << " + relion_tomo_align Phase B L-BFGS: work=" << work
+			          << " (" << pc << " particles x " << fc << " frames) < " << min_work
+			          << "; running L-BFGS on CPU (Phase A CCs remain on GPU)." << std::endl;
+		}
 		return false;
 	}
 

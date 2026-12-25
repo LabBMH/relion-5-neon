@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -50,7 +51,11 @@ inline bool probeBackingDirLeader(const std::string &dir, size_t bytes)
 	// Unlink immediately so the probe file can never leak even on SIGKILL.
 	unlink(path_buf.data());
 
-	const size_t probe_bytes = std::max<size_t>(bytes, 4096U);
+	// Account for OpenMPI osc/sm + btl/vader (~4.19 MiB) backing-file overhead.
+	const size_t overhead = (8ULL << 20);
+	const size_t probe_bytes = (bytes <= std::numeric_limits<size_t>::max() - overhead)
+		? (bytes + overhead)
+		: std::numeric_limits<size_t>::max();
 	int alloc_rc = posix_fallocate(fd, 0, static_cast<off_t>(probe_bytes));
 	if (alloc_rc != 0)
 	{
@@ -126,25 +131,36 @@ inline bool canAllocateSharedWindow(MPI_Comm shm_comm, size_t bytes)
 	else
 	{
 		const char *osc_dir = std::getenv("OMPI_MCA_osc_sm_backing_directory");
+		const char *vader_dir = std::getenv("OMPI_MCA_btl_vader_backing_directory");
 		const char *shmem_dir = std::getenv("OMPI_MCA_shmem_mmap_backing_file_base_dir");
+		const char *explicit_dir = NULL;
 		if (osc_dir != NULL && osc_dir[0] != '\0')
-		{
-			local_ok = (shm_rank == 0)
-				? (detail::probeBackingDirLeader(osc_dir, bytes) ? 1 : 0)
-				: (detail::probeBackingDirPeer(osc_dir) ? 1 : 0);
-		}
+			explicit_dir = osc_dir;
+		else if (vader_dir != NULL && vader_dir[0] != '\0')
+			explicit_dir = vader_dir;
 		else if (shmem_dir != NULL && shmem_dir[0] != '\0')
+			explicit_dir = shmem_dir;
+
+		if (explicit_dir != NULL)
 		{
 			local_ok = (shm_rank == 0)
-				? (detail::probeBackingDirLeader(shmem_dir, bytes) ? 1 : 0)
-				: (detail::probeBackingDirPeer(shmem_dir) ? 1 : 0);
+				? (detail::probeBackingDirLeader(explicit_dir, bytes) ? 1 : 0)
+				: (detail::probeBackingDirPeer(explicit_dir) ? 1 : 0);
 		}
 		else
 		{
-			bool ok = (shm_rank == 0)
-				? detail::probeBackingDirLeader("/dev/shm", bytes)
-				: detail::probeBackingDirPeer("/dev/shm");
-			if (!ok)
+			// Do NOT fall back to probing /tmp when /dev/shm exists (stat("/dev/shm") == 0):
+			// OpenMPI targets /dev/shm when it exists and will fail with ENOSPC instead of falling back to /tmp.
+			struct stat shm_st;
+			const bool dev_shm_exists = (stat("/dev/shm", &shm_st) == 0);
+			bool ok = false;
+			if (dev_shm_exists)
+			{
+				ok = (shm_rank == 0)
+					? detail::probeBackingDirLeader("/dev/shm", bytes)
+					: detail::probeBackingDirPeer("/dev/shm");
+			}
+			else
 			{
 				ok = (shm_rank == 0)
 					? detail::probeBackingDirLeader("/tmp", bytes)
@@ -158,6 +174,127 @@ inline bool canAllocateSharedWindow(MPI_Comm shm_comm, size_t bytes)
 	if (MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, shm_comm) != MPI_SUCCESS)
 		return false;
 	return all_ok == 1;
+}
+
+// Collective-safe MPI_Win_allocate_shared + MPI_Win_shared_query helper.
+//
+// Guarantees:
+//  1. Temporarily installs MPI_ERRORS_RETURN on `shm_comm` (and on the newly
+//     created window for MPI_Win_shared_query) and always restores the previous
+//     error handler (freeing non-predefined handles per MPI-3.1).
+//  2. Reduces allocation success across ALL ranks in `shm_comm`. If ANY rank
+//     fails MPI_Win_allocate_shared, DOES NOT call collective MPI_Win_free on
+//     partial ranks (which would deadlock MPI); returns false with `*win_out = MPI_WIN_NULL`.
+//  3. Once all ranks hold a valid window, queries `query_rank` and verifies
+//     `queried_size >= expected_min_bytes` and `shared_base != nullptr`, reducing
+//     across `shm_comm`. If ANY rank fails the query, calls collective
+//     `MPI_Win_free(&win)` on all ranks (100% collective-safe) and returns false.
+inline bool allocateSharedWindowSafe(
+	MPI_Comm shm_comm,
+	MPI_Aint local_bytes,
+	int disp_unit,
+	MPI_Info info,
+	int query_rank,
+	void **local_base_out,
+	void **shared_base_out,
+	MPI_Win *win_out,
+	MPI_Aint expected_min_bytes = 0)
+{
+	if (local_base_out != NULL)
+		*local_base_out = NULL;
+	if (shared_base_out != NULL)
+		*shared_base_out = NULL;
+	if (win_out != NULL)
+		*win_out = MPI_WIN_NULL;
+
+	if (shm_comm == MPI_COMM_NULL || win_out == NULL || local_bytes < 0 || expected_min_bytes < 0)
+		return false;
+
+	auto freeCustomErrhandler = [](MPI_Errhandler &eh) {
+		if (eh != MPI_ERRHANDLER_NULL &&
+		    eh != MPI_ERRORS_ARE_FATAL &&
+		    eh != MPI_ERRORS_RETURN
+#ifdef MPI_ERRORS_ABORT
+		    && eh != MPI_ERRORS_ABORT
+#endif
+		   )
+		{
+			MPI_Errhandler_free(&eh);
+		}
+		eh = MPI_ERRHANDLER_NULL;
+	};
+
+	MPI_Errhandler prev_comm_eh = MPI_ERRHANDLER_NULL;
+	const bool got_comm_eh =
+		(MPI_Comm_get_errhandler(shm_comm, &prev_comm_eh) == MPI_SUCCESS &&
+		 prev_comm_eh != MPI_ERRHANDLER_NULL);
+	if (got_comm_eh)
+		MPI_Comm_set_errhandler(shm_comm, MPI_ERRORS_RETURN);
+
+	auto restoreCommEh = [&]() {
+		if (got_comm_eh)
+		{
+			MPI_Comm_set_errhandler(shm_comm, prev_comm_eh);
+			freeCustomErrhandler(prev_comm_eh);
+		}
+	};
+
+	MPI_Win win = MPI_WIN_NULL;
+	void *local_base = NULL;
+	const int rc = MPI_Win_allocate_shared(local_bytes, disp_unit, info, shm_comm, &local_base, &win);
+	const int local_alloc_ok =
+		(rc == MPI_SUCCESS && win != MPI_WIN_NULL && (local_bytes == 0 || local_base != NULL)) ? 1 : 0;
+
+	int all_alloc_ok = 0;
+	const int alloc_red_rc = MPI_Allreduce(&local_alloc_ok, &all_alloc_ok, 1, MPI_INT, MPI_MIN, shm_comm);
+	if (alloc_red_rc != MPI_SUCCESS || all_alloc_ok != 1)
+	{
+		// NEVER call collective MPI_Win_free on partial ranks (would deadlock MPI).
+		restoreCommEh();
+		return false;
+	}
+
+	// All ranks in shm_comm now hold a valid window; set MPI_ERRORS_RETURN on the
+	// window itself so MPI_Win_shared_query errors return rather than aborting.
+	MPI_Errhandler prev_win_eh = MPI_ERRHANDLER_NULL;
+	const bool got_win_eh =
+		(MPI_Win_get_errhandler(win, &prev_win_eh) == MPI_SUCCESS &&
+		 prev_win_eh != MPI_ERRHANDLER_NULL);
+	if (got_win_eh)
+		MPI_Win_set_errhandler(win, MPI_ERRORS_RETURN);
+
+	MPI_Aint qsize = 0;
+	int qdisp = 0;
+	void *qbase = NULL;
+	const int qrc = MPI_Win_shared_query(win, query_rank, &qsize, &qdisp, &qbase);
+	const int local_query_ok =
+		(qrc == MPI_SUCCESS && qbase != NULL && qsize >= expected_min_bytes) ? 1 : 0;
+
+	int all_query_ok = 0;
+	const int query_red_rc = MPI_Allreduce(&local_query_ok, &all_query_ok, 1, MPI_INT, MPI_MIN, shm_comm);
+
+	if (got_win_eh)
+	{
+		MPI_Win_set_errhandler(win, prev_win_eh);
+		freeCustomErrhandler(prev_win_eh);
+	}
+
+	if (query_red_rc != MPI_SUCCESS || all_query_ok != 1)
+	{
+		// Every rank holds a valid window, so collective MPI_Win_free is safe when Allreduce succeeded.
+		if (query_red_rc == MPI_SUCCESS)
+			MPI_Win_free(&win);
+		restoreCommEh();
+		return false;
+	}
+
+	restoreCommEh();
+	if (local_base_out != NULL)
+		*local_base_out = local_base;
+	if (shared_base_out != NULL)
+		*shared_base_out = qbase;
+	*win_out = win;
+	return true;
 }
 
 } // namespace relion_mpi

@@ -534,7 +534,23 @@
  
      // check below for n_sections
      n_steps                        = 2;
-@@ -133,10 +135,26 @@
+@@ -69,7 +71,15 @@
+     n_sections_x        = int(image_x_dim_forsubsection / tilt_binning_factor / tile_size);
+     n_sections_y        = int(image_y_dim_forsubsection / tilt_binning_factor / tile_size);
+     MyDebugPrint("number of sections along x and y dimensions: %d, %d\n", n_sections_x, n_sections_y);
++    if ( n_sections_x < 1 || n_sections_y < 1 ) {
++        wxPrintf("\n Error: Micrograph binned dimension for tilt search (%d x %d) is smaller than tile_size (%d); cannot estimate sample tilt.\n",
++                 myroundint(image_x_dim_forsubsection / tilt_binning_factor),
++                 myroundint(image_y_dim_forsubsection / tilt_binning_factor),
++                 tile_size);
++        DEBUG_ABORT;
++    }
++
+ 
+     int ix, iy;
+     int sub_section_dimension;
+     int section_counter     = 0;
+@@ -133,10 +143,26 @@
  
      // Power spectrum for rough CTF fit
      temp_image.Allocate(resampled_power_spectrum_binned_image.logical_x_dimension, resampled_power_spectrum_binned_image.logical_y_dimension, false);
@@ -565,7 +581,7 @@
      input_image_binned.complex_values[0] = 0.0f + I * 0.0f;
      input_image_binned.BackwardFFT( );
      input_image_binned.CosineRectangularMask(0.9f * input_image_binned.physical_address_of_box_center_x, 0.9f * input_image_binned.physical_address_of_box_center_y, 0.0f, 0.1f * input_image_binned.logical_x_dimension);
-@@ -162,20 +180,77 @@
+@@ -162,20 +188,77 @@
  
      // Power spectra for tilted CTF fit
      temp_image.Allocate(resampled_power_spectra[0].logical_x_dimension, resampled_power_spectra[0].logical_y_dimension, false);
@@ -649,7 +665,7 @@
              input_image.ClipInto(&sub_section, 0.0f, false, 0.0f, float(ix) / 2.0 * sub_section_dimension_x / float(n_steps), float(iy) / 2.0 * sub_section_dimension_y / float(n_steps), 0);
              if ( debug && subtract_average ) {
                  debug_json_output["search_tiles"].Append(wxJSONValue(wxJSONTYPE_OBJECT));
-@@ -195,22 +270,151 @@
+@@ -195,22 +278,151 @@
                  power_spectrum_sub_section.real_values[i] = powf(power_spectrum_sub_section.real_values[i], 2);
              power_spectrum_sub_section.ForwardFFT( );
              power_spectrum_sub_section.ClipInto(&temp_image);
@@ -807,7 +823,7 @@
  }
  
  void CTFTilt::UpdateInputImage(Image* wanted_input_image) {
-@@ -220,26 +424,40 @@
+@@ -220,26 +432,40 @@
      image_buffer_counter++;
      input_image.CopyFrom(wanted_input_image);
      power_spectra_calculated = false;
@@ -861,7 +877,7 @@
          }
      }
  
-@@ -253,6 +471,8 @@
+@@ -253,6 +479,8 @@
  
  float CTFTilt::FindDefocusAstigmatism( ) {
      MyDebugAssertTrue(rough_defocus_determined, "Error: Rough defocus not yet determined\n");
@@ -870,7 +886,7 @@
  
      DownhillSimplex simplex_minimzer(3);
  
-@@ -307,40 +527,58 @@
+@@ -307,40 +535,58 @@
  float CTFTilt::SearchTiltAxisAndAngle( ) {
      MyDebugAssertTrue(power_spectra_calculated, "Error: Power spectra not calculated\n");
      MyDebugAssertTrue(defocus_astigmatism_determined, "Error: Defocus astigmatism not yet determined\n");
@@ -957,7 +973,7 @@
          }
      }
      return variance_max;
-@@ -401,6 +639,8 @@
+@@ -401,6 +647,8 @@
  float CTFTilt::RefineTiltAxisAndAngle( ) {
      MyDebugAssertTrue(power_spectra_calculated, "Error: Power spectra not calculated\n");
      MyDebugAssertTrue(defocus_astigmatism_determined, "Error: Defocus astigmatism not yet determined\n");
@@ -966,7 +982,7 @@
  
      DownhillSimplex simplex_minimzer(3);
      // defocus_1              = 20884.36;
-@@ -524,51 +764,85 @@
+@@ -524,51 +772,85 @@
  
      //	int section_counter = 0;
      MyDebugPrint("Calculating tilt corrected spectra with image_buffer_counter = %i, n_sec = %i, n_stp = %i\n", image_buffer_counter, n_sec, n_stp);
@@ -1083,7 +1099,7 @@
      resampled_spectrum->DividePixelWise(counts_per_pixel);
      //	resampled_spectrum.SpectrumBoxConvolution(&average_spectrum, box_convolution, float(resampled_power_spectra[0].logical_x_dimension) * tilt_fit_pixel_size / low_res_limit);
      //	resampled_spectrum.SubtractImage(&average_spectrum);
-@@ -576,77 +850,42 @@
+@@ -576,77 +858,42 @@
      return pixel_size_for_fitting;
  }
  
@@ -1187,7 +1203,7 @@
  
              sum_ctf /= counter;
              sum_ctf_squared /= counter;
-@@ -654,52 +893,64 @@
+@@ -654,52 +901,64 @@
              sum_power_squared /= counter;
              sum_ctf_power /= counter;
              correlation_coefficient = (sum_ctf_power - sum_ctf * sum_power) / sqrt(sum_ctf_squared - pow(sum_ctf, 2)) / sqrt(sum_power_squared - pow(sum_power, 2));
@@ -1290,7 +1306,7 @@
  
              sum_ctf /= counter;
              sum_ctf_squared /= counter;
-@@ -707,13 +958,10 @@
+@@ -707,13 +966,10 @@
              sum_power_squared /= counter;
              sum_ctf_power /= counter;
              correlation_coefficient = (sum_ctf_power - sum_ctf * sum_power) / sqrt(sum_ctf_squared - pow(sum_ctf, 2)) / sqrt(sum_power_squared - pow(sum_power, 2));

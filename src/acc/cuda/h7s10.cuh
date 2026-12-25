@@ -17,7 +17,10 @@
 // the uploads go. RELION_H7_S10=0 restores the uploads.
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,15 +137,64 @@ static __global__ void cuda_kernel_s10_sws(
 	ctfs[n] = do_ctf ? __fmul_rn(__double2float_rn(fctf[s]), part_scale) : part_scale;
 }
 
-// RELION_H7_S10=2: compare a device-built array with the host-built one, element by element (bitwise).
-inline void checkEqual(const XFLOAT *dev, const XFLOAT *host, size_t n, cudaStream_t s, const char *what, long part_id)
+// Apply per-optics-group multi-MTF correction (avgmtf / mtf) in-place on FP32 complex Fourier array.
+static __global__ void cuda_kernel_s10_apply_mtf_f32(
+		float2 *__restrict__ arr,
+		const float *__restrict__ mtf_ratio,
+		size_t n)
+{
+	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	if (idx >= n)
+		return;
+	const float2 a = arr[idx];
+	const float r = mtf_ratio[idx];
+	arr[idx] = make_float2(__fmul_rn(a.x, r), __fmul_rn(a.y, r));
+}
+
+// RELION_H7_S10=2: compare a device-built array with the host-built one, element by element.
+// Exact bitwise by default; when allow_fp32_tol is true (e.g. odd-Zernike or multi-MTF GPU FP32
+// correction vs host FP64), allow small FP32 ULP/relative rounding tolerance (<= 2e-6 or <= 2 ULPs).
+inline void checkEqual(const XFLOAT *dev, const XFLOAT *host, size_t n, cudaStream_t s, const char *what, long part_id,
+                       bool allow_fp32_tol = false)
 {
 	std::vector<XFLOAT> h(n);
 	HANDLE_ERROR(cudaMemcpyAsync(h.data(), dev, n * sizeof(XFLOAT), cudaMemcpyDeviceToHost, s));
 	HANDLE_ERROR(cudaStreamSynchronize(s));
+	double max_mag = 0.0;
+	if (allow_fp32_tol)
+	{
+		for (size_t i = 0; i < n; i++)
+		{
+			const double a = std::fabs((double) host[i]);
+			if (a > max_mag) max_mag = a;
+		}
+	}
+	const double base_tol = std::max(2e-6 * max_mag, 1e-6);
 	for (size_t i = 0; i < n; i++)
 		if (memcmp(&h[i], &host[i], sizeof(XFLOAT)) != 0)
 		{
+			if (allow_fp32_tol)
+			{
+				const double dh = (double) h[i];
+				const double dd = (double) host[i];
+				if (std::isfinite(dh) && std::isfinite(dd))
+				{
+					const double diff = std::fabs(dh - dd);
+					const double elem_tol = std::max(base_tol, 2e-6 * std::max(std::fabs(dh), std::fabs(dd)));
+					if (diff <= elem_tol)
+						continue;
+					if (sizeof(XFLOAT) == sizeof(float))
+					{
+						int32_t bh = 0, bd = 0;
+						const float fh = (float) h[i];
+						const float fd = (float) host[i];
+						std::memcpy(&bh, &fh, sizeof(float));
+						std::memcpy(&bd, &fd, sizeof(float));
+						if ((bh >= 0) == (bd >= 0) && std::llabs((long long) bh - (long long) bd) <= 2LL)
+							continue;
+					}
+				}
+			}
 			std::fprintf(stderr, "H7_S10_CHECK MISMATCH %s part %ld element %zu of %zu: device %.9g host %.9g\n",
 					what, part_id, i, n, (double) h[i], (double) host[i]);
 			std::abort();

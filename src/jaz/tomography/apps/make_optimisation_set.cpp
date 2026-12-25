@@ -1,4 +1,5 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/tomolist.h>
 #include <src/jaz/tomography/tomogram.h>
 #include <src/jaz/mesh/mesh_builder.h>
@@ -37,6 +38,8 @@ int main(int argc, char *argv[])
 		{
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 		}
+
+		relionInitCpuThreading(1);
 
 		os.write(outFn);
 	}

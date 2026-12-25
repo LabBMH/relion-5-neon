@@ -667,7 +667,11 @@ private:
 				if (isEER == req.cached_is_eer &&
 				    (!isEER || req.eer_upsampling == req.cached_eer_upsampling))
 				{
-					const int prep_thr = (req.n_threads >= 4) ? (req.n_threads - 1) : std::max(1, req.n_threads);
+					// Divide inner OpenMP / I/O threads cleanly between concurrent HostPrepPipeline
+					// and main compute/writer threads so high --j (e.g. --j 12) never oversubscribes cores or NFS.
+					const int prep_thr = (req.n_threads >= 4)
+						? std::min(6, std::max(1, req.n_threads / 2))
+						: std::max(1, req.n_threads - 1);
 					int io_thr = prep_thr;
 					if (req.max_io_threads > 0 && io_thr > req.max_io_threads)
 						io_thr = req.max_io_threads;
@@ -913,7 +917,7 @@ public:
 		double output_angpix = 1.0;
 	};
 
-	AsyncOutputWriter() : busy_(false), stop_(false) {}
+	AsyncOutputWriter() : has_staged_mrc_(false), busy_(false), stop_(false) {}
 
 	~AsyncOutputWriter()
 	{
@@ -925,6 +929,7 @@ public:
 
 	void waitDone(bool allow_throw = true)
 	{
+		flushStagedMrcOnly();
 		std::exception_ptr e;
 		{
 			std::unique_lock<std::mutex> lk(mu_);
@@ -936,11 +941,39 @@ public:
 			std::rethrow_exception(e);
 	}
 
+	void stageMrc(MrcJob &&job)
+	{
+		flushStagedMrcOnly();
+		staged_mrc_ = std::move(job);
+		has_staged_mrc_ = true;
+	}
+
+	void commitMovie(const Micrograph &mic, const FileName &fn_star)
+	{
+		startIfNeeded();
+		Task t;
+		t.has_mrc = has_staged_mrc_;
+		if (has_staged_mrc_)
+		{
+			t.mrc = std::move(staged_mrc_);
+			has_staged_mrc_ = false;
+		}
+		t.has_star = true;
+		t.mic = mic; // deep copy (clones model)
+		t.fn_star = fn_star;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			queue_.push_back(std::move(t));
+		}
+		cv_work_.notify_one();
+	}
+
 	void enqueueMrc(MrcJob &&job)
 	{
 		startIfNeeded();
 		Task t;
-		t.is_star = false;
+		t.has_mrc = true;
+		t.has_star = false;
 		t.mrc = std::move(job);
 		{
 			std::lock_guard<std::mutex> lk(mu_);
@@ -951,20 +984,12 @@ public:
 
 	void enqueueStar(const Micrograph &mic, const FileName &fn_star)
 	{
-		startIfNeeded();
-		Task t;
-		t.is_star = true;
-		t.mic = mic; // deep copy (clones model)
-		t.fn_star = fn_star;
-		{
-			std::lock_guard<std::mutex> lk(mu_);
-			queue_.push_back(std::move(t));
-		}
-		cv_work_.notify_one();
+		commitMovie(mic, fn_star);
 	}
 
 	std::exception_ptr stopAndTakeError()
 	{
+		flushStagedMrcOnly();
 		std::exception_ptr e;
 		{
 			std::unique_lock<std::mutex> lk(mu_);
@@ -981,9 +1006,13 @@ public:
 
 	void abort()
 	{
+		// Discard any uncommitted staged MRC (never started writing), but ALWAYS drain
+		// already-enqueued completed movie items so a finished movie never loses its .star!
+		has_staged_mrc_ = false;
+		staged_mrc_ = MrcJob();
 		{
-			std::lock_guard<std::mutex> lk(mu_);
-			queue_.clear();
+			std::unique_lock<std::mutex> lk(mu_);
+			cv_idle_.wait(lk, [&]() { return queue_.empty() && !busy_; });
 			stop_ = true;
 		}
 		cv_work_.notify_all();
@@ -997,11 +1026,21 @@ public:
 private:
 	struct Task
 	{
-		bool is_star = false;
+		bool has_mrc = false;
+		bool has_star = false;
 		MrcJob mrc;
 		Micrograph mic;
 		FileName fn_star;
 	};
+
+	void flushStagedMrcOnly()
+	{
+		if (!has_staged_mrc_)
+			return;
+		MrcJob job = std::move(staged_mrc_);
+		has_staged_mrc_ = false;
+		enqueueMrc(std::move(job));
+	}
 
 	void startIfNeeded()
 	{
@@ -1059,10 +1098,10 @@ private:
 
 			try
 			{
-				if (task.is_star)
-					task.mic.write(task.fn_star);
-				else
+				if (task.has_mrc)
 					executeMrcJob(task.mrc);
+				if (task.has_star)
+					task.mic.write(task.fn_star);
 			}
 			catch (...)
 			{
@@ -1083,6 +1122,8 @@ private:
 	std::condition_variable cv_work_;
 	std::condition_variable cv_idle_;
 	std::deque<Task> queue_;
+	MrcJob staged_mrc_;
+	bool has_staged_mrc_;
 	bool busy_;
 	bool stop_;
 	std::exception_ptr err_;
@@ -1291,6 +1332,8 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	grouping_for_ps = textToInteger(parser.getOption("--grouping_for_ps", "Group this number of frames and write summed power spectrum. -1 == do not write", "-1"));
 	ps_size = textToInteger(parser.getOption("--ps_size", "Output size of power spectrum", "512"));
 	if (ps_size % 2 != 0) REPORT_ERROR("--ps_size must be an even number.");
+	if (grouping_for_ps > 0 && ps_size <= 0)
+		REPORT_ERROR("--ps_size must be a positive even integer when --grouping_for_ps > 0.");
 	first_frame_sum =  textToInteger(parser.getOption("--first_frame_sum", "First movie frame used in output sum (start at 1)", "1"));
 	if (first_frame_sum < 1) first_frame_sum = 1;
 	last_frame_sum =  textToInteger(parser.getOption("--last_frame_sum", "Last movie frame used in output sum (0 or negative: use all)", "-1"));
@@ -2352,7 +2395,7 @@ void MotioncorrRunner::saveModel(Micrograph &mic) {
 	if (last_movie_used_async_writer_ && async_writer_)
 	{
 		last_movie_used_async_writer_ = false;
-		async_writer_->enqueueStar(mic, fn_star);
+		async_writer_->commitMovie(mic, fn_star);
 		return;
 	}
 	last_movie_used_async_writer_ = false;
@@ -3303,7 +3346,11 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 		gcfg.write_float16 = write_float16;
 		gcfg.dw_angpix = angpix * static_cast<double>(prescaling);
 		gcfg.gpu_pipe_mode = (mc_gpu_pipe > 0) ? 1 : 0;
-		gcfg.n_host_threads = n_threads;
+		const bool host_prep_will_overlap = static_cast<bool>(on_before_gpu_execute) && host_predecode_for_gpu && used_pool_slot;
+		const int prep_reserved = host_prep_will_overlap
+			? ((n_threads >= 4) ? std::min(6, std::max(1, n_threads / 2)) : std::max(1, n_threads - 1))
+			: 0;
+		gcfg.n_host_threads = std::max(1, n_threads - prep_reserved);
 		gcfg.replay_last_pass1_rng = false;
 		if (do_dose_weighting)
 		{
@@ -3566,7 +3613,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 					job.fn_DW = fn_avg;
 					job.img_DW = std::move(gres.img_DW);
 				}
-				async_writer_->enqueueMrc(std::move(job));
+				async_writer_->stageMrc(std::move(job));
 				last_movie_used_async_writer_ = true;
 			}
 			else

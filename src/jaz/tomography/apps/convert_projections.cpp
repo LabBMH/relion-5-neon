@@ -1,5 +1,7 @@
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/jaz/tomography/programs/convert_projections.h>
+#include <algorithm>
 
 int main(int argc, char *argv[])
 {
@@ -43,6 +45,9 @@ int main(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	cpp.n_threads = std::max(1, cpp.n_threads);
+	relionInitCpuThreading(cpp.n_threads);
 	
 	cpp.run();
 	

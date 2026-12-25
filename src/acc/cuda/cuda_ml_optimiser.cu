@@ -1774,7 +1774,18 @@ static void cudaExpectationSomeParticlesSkipAlignTomo(
 					dst.clamped_scale = meta.clamped_scale;
 
 					if (T_p <= 0)
+					{
+						dst.old_offset_x = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_XOFF);
+						dst.old_offset_y = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_YOFF);
+						dst.old_offset_z = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_ZOFF);
+						const RFLOAT px = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_XOFF_PRIOR);
+						const RFLOAT py = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_YOFF_PRIOR);
+						const RFLOAT pz = DIRECT_A2D_ELEM(baseMLO->exp_metadata, meta.metadata_offset, METADATA_ZOFF_PRIOR);
+						dst.prior_x = (px > (RFLOAT)998.99 && px < (RFLOAT)999.01) ? (RFLOAT)0. : px;
+						dst.prior_y = (py > (RFLOAT)998.99 && py < (RFLOAT)999.01) ? (RFLOAT)0. : py;
+						dst.prior_z = (pz > (RFLOAT)998.99 && pz < (RFLOAT)999.01) ? (RFLOAT)0. : pz;
 						continue;
+					}
 
 					dst.Fimg.resize((size_t)T_p);
 					dst.Fimg_nomask.resize((size_t)T_p);
@@ -1876,17 +1887,142 @@ static void cudaExpectationSomeParticlesSkipAlignTomo(
 
 					int total_tilts_g = 0;
 					int max_tp_g = 0;
-					for (int sp = gp_begin; sp < gp_end; sp++)
+					RFLOAT zero_tilt_sum_dLL = 0.;
 					{
-						const int tp = sub_parts[(size_t)sp].nr_tilts;
-						if (tp > 0)
+						std::vector<double> zt_weights((size_t)K, 0.0);
+						std::vector<double> zt_sorted;
+						zt_sorted.reserve((size_t)K);
+						for (int sp = gp_begin; sp < gp_end; sp++)
 						{
-							total_tilts_g += tp;
-							if (tp > max_tp_g) max_tp_g = tp;
+							const TomoSkipAlignPart &part = sub_parts[(size_t)sp];
+							const int tp = part.nr_tilts;
+							if (tp > 0)
+							{
+								total_tilts_g += tp;
+								if (tp > max_tp_g) max_tp_g = tp;
+								continue;
+							}
+							// T_p == 0: evaluate prior-only class weights and write valid 1-based metadata
+							// (matching Neon CPU cpu_sa1_fused without launching any tilt backprojections).
+							double min_diff2 = (double)LARGE_NUMBER;
+							double pdf_orientation_mean = 0.0;
+							unsigned long pdf_orientation_count = 0;
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								pdf_orientation_mean += (double)baseMLO->mymodel.pdf_class[c];
+								pdf_orientation_count++;
+								if (h_active_class[(size_t)c])
+									min_diff2 = 0.0;
+							}
+							if (pdf_orientation_count > 0)
+								pdf_orientation_mean /= (double)pdf_orientation_count;
+
+							const double pix2 = (double)part.my_pixel_size * (double)part.my_pixel_size;
+							const double offset_x = (double)part.old_offset_x + (double)baseMLO->sampling.translations_x[part.metadata_offset];
+							const double offset_y = (double)part.old_offset_y + (double)baseMLO->sampling.translations_y[part.metadata_offset];
+							const double offset_z = (double)part.old_offset_z + (double)baseMLO->sampling.translations_z[part.metadata_offset];
+							double tdiff2 =
+								(offset_x - (double)part.prior_x) * (offset_x - (double)part.prior_x) / (-2. * (double)my_sigma2_offset_x) +
+								(offset_y - (double)part.prior_y) * (offset_y - (double)part.prior_y) / (-2. * (double)my_sigma2_offset_y) +
+								(offset_z - (double)part.prior_z) * (offset_z - (double)part.prior_z) / (-2. * (double)my_sigma2_offset_z);
+							tdiff2 *= pix2;
+							double pdf_offset_3d = 1.0;
+							if (my_sigma2_offset_x < 0.0001)
+								pdf_offset_3d = (tdiff2 > 0.) ? 0. : 1.;
+							else
+								pdf_offset_3d = exp(tdiff2) / (double)my_offset_norm;
+							if (pdf_offset_3d > 0.)
+								pdf_offset_3d = 1.0;
+
+							double sum_weight = 0.0;
+							zt_sorted.clear();
+							for (int c = 0; c < K; c++)
+								zt_weights[(size_t)c] = 0.0;
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								if (!h_active_class[(size_t)c])
+									continue;
+								double pdf_ori = (double)baseMLO->mymodel.pdf_class[c];
+								if (pdf_orientation_mean != 0.)
+									pdf_ori /= pdf_orientation_mean;
+								const double w = pdf_ori * pdf_offset_3d;
+								zt_weights[(size_t)c] = w;
+								sum_weight += w;
+								if (w > 0.)
+									zt_sorted.push_back(w);
+							}
+							if (sum_weight == 0. || !std::isfinite(sum_weight) || zt_sorted.empty())
+							{
+								std::cerr << " part_id= " << part.part_id
+								          << " exp_thisimage_sumweight= " << sum_weight
+								          << " exp_min_diff2= " << min_diff2 << std::endl;
+								REPORT_ERROR("ERROR!!! zero sum of weights....");
+							}
+							std::sort(zt_sorted.begin(), zt_sorted.end());
+							double frac_weight = 0.0;
+							double significant_weight = 0.0;
+							long int nr_sign = 0;
+							for (long int i = (long int)zt_sorted.size() - 1; i >= 0; i--)
+							{
+								if (baseMLO->maximum_significants > 0)
+								{
+									if (nr_sign < baseMLO->maximum_significants)
+									{
+										nr_sign++;
+										significant_weight = zt_sorted[(size_t)i];
+									}
+								}
+								else
+								{
+									nr_sign++;
+									significant_weight = zt_sorted[(size_t)i];
+								}
+								frac_weight += zt_sorted[(size_t)i];
+								if (frac_weight > (double)baseMLO->adaptive_fraction * sum_weight)
+									break;
+							}
+							double max_weight = -1.0;
+							int best_class = part.iclass_min;
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								if (zt_weights[(size_t)c] >= significant_weight)
+								{
+									const double nw = zt_weights[(size_t)c] / sum_weight;
+									if (nw > max_weight)
+									{
+										max_weight = nw;
+										best_class = c;
+									}
+								}
+							}
+							const double shifted_off_x = (double)part.old_offset_x + (double)part.tx0;
+							const double shifted_off_y = (double)part.old_offset_y + (double)part.ty0;
+							const double shifted_off_z = (double)part.old_offset_z + (double)part.tz0;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)nr_sign;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT) = part.rot;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT) = part.tilt;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI) = part.psi;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_XOFF) = (RFLOAT)shifted_off_x;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_YOFF) = (RFLOAT)shifted_off_y;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ZOFF) = (RFLOAT)shifted_off_z;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CLASS) = (RFLOAT)(best_class + 1);
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PMAX) = (RFLOAT)max_weight;
+							const double dLL = log(sum_weight) - min_diff2;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_DLL) = (RFLOAT)dLL;
+							zero_tilt_sum_dLL += dLL;
 						}
 					}
 					if (total_tilts_g <= 0)
+					{
+						if (zero_tilt_sum_dLL != (RFLOAT)0.)
+						{
+							#pragma omp critical(SkipAlign_global)
+							{
+								baseMLO->wsum_model.LL += zero_tilt_sum_dLL;
+							}
+						}
 						continue;
+					}
 
 					bundle = (MlDeviceBundle*)baseMLO->accDataBundles[g];
 					HANDLE_ERROR(cudaSetDevice(bundle->device_id));
@@ -2095,7 +2231,7 @@ static void cudaExpectationSomeParticlesSkipAlignTomo(
 					RFLOAT thr_sumw_group = 0.;
 					RFLOAT thr_wsum_sigma2_offset = 0.;
 					RFLOAT thr_avg_norm_correction = 0.;
-					RFLOAT thr_sum_dLL = 0.;
+					RFLOAT thr_sum_dLL = zero_tilt_sum_dLL;
 					RFLOAT thr_sum_Pmax = 0.;
 
 					struct AllocFlushGuard
@@ -3913,9 +4049,10 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						if (pdf_orientation_count > 0)
 							pdf_orientation_mean /= (double)pdf_orientation_count;
 
-						// Offset prior (exact CPU formula: class-invariant for 3D or helical, per-class prior_offset_class[c] for non-helical 2D)
+						// Offset prior (exact CPU formula: class-invariant for 3D or helical, per-class prior_offset_class[c] for non-helical 2D or helix_bug_compat)
+						const bool helix_bug_compat = relionHelixStockBugCompat();
 						const bool do_hel_trans = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
-						const bool use_class_offset_prior = (!ref_is_3d && !baseMLO->do_helical_refine);
+						const bool use_class_offset_prior = (!ref_is_3d && (helix_bug_compat || !baseMLO->do_helical_refine));
 						const double offset_x = (double)part.old_offset_x + (double)baseMLO->sampling.translations_x[part.metadata_offset];
 						const double offset_y = (double)part.old_offset_y + (double)baseMLO->sampling.translations_y[part.metadata_offset];
 						const double pix2 = (double)part.my_pixel_size * (double)part.my_pixel_size;
@@ -3950,10 +4087,20 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							unsigned long pdf_offset_count = 0;
 							for (int c = part.iclass_min; c <= part.iclass_max; c++)
 							{
-								const double myprior_x = (double)XX(baseMLO->mymodel.prior_offset_class[c]);
-								const double myprior_y = (double)YY(baseMLO->mymodel.prior_offset_class[c]);
-								double tdiff2 = (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * (double)my_sigma2_offset_x)
-								              + (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * (double)my_sigma2_offset_y);
+								RFLOAT myprior_x = XX(baseMLO->mymodel.prior_offset_class[c]);
+								RFLOAT myprior_y = YY(baseMLO->mymodel.prior_offset_class[c]);
+								RFLOAT myprior_z = 0.;
+								if (do_hel_trans && (myprior_x * myprior_x + myprior_y * myprior_y) > (RFLOAT)0.00001)
+								{
+									const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT);
+									const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT);
+									const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI);
+									transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z,
+											myprior_x, myprior_y, myprior_z,
+											rot_deg, tilt_deg, psi_deg, baseMLO->mymodel.data_dim, CART_TO_HELICAL_COORDS);
+								}
+								double tdiff2 = (do_hel_trans ? 0.0 : ((offset_x - (double)myprior_x) * (offset_x - (double)myprior_x) / (-2. * (double)my_sigma2_offset_x)))
+								              + (offset_y - (double)myprior_y) * (offset_y - (double)myprior_y) / (-2. * (double)my_sigma2_offset_y);
 								tdiff2 *= pix2;
 								double po;
 								if (my_sigma2_offset_x < 0.0001)
@@ -4060,9 +4207,21 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 									}
 									else
 									{
-										const double diffx_c = (double)XX(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_x;
-										const double diffy_c = (double)YY(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_y;
-										thr_wsum_sigma2_offset += nw * pix2 * (diffx_c * diffx_c + diffy_c * diffy_c);
+										RFLOAT myprior_x = XX(baseMLO->mymodel.prior_offset_class[c]);
+										RFLOAT myprior_y = YY(baseMLO->mymodel.prior_offset_class[c]);
+										RFLOAT myprior_z = 0.;
+										if (do_hel_trans && (myprior_x * myprior_x + myprior_y * myprior_y) > (RFLOAT)0.00001)
+										{
+											const RFLOAT rot_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT);
+											const RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT);
+											const RFLOAT psi_deg  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI);
+											transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z,
+													myprior_x, myprior_y, myprior_z,
+													rot_deg, tilt_deg, psi_deg, baseMLO->mymodel.data_dim, CART_TO_HELICAL_COORDS);
+										}
+										const double diffx_c = (double)myprior_x - shifted_off_x;
+										const double diffy_c = (double)myprior_y - shifted_off_y;
+										thr_wsum_sigma2_offset += nw * pix2 * ((do_hel_trans ? 0.0 : (diffx_c * diffx_c)) + diffy_c * diffy_c);
 									}
 									if (!ref_is_3d)
 									{

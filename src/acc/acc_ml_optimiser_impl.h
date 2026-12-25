@@ -166,12 +166,13 @@ static inline void d10BuildCoarsePriors(
 	const RFLOAT old_offset_z = (baseMLO->mymodel.nr_bodies > 1) ? (RFLOAT)0. : (accMLO->shiftsIs3D ? ZZ(op.old_offset) : (RFLOAT)0.);
 	for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
 	{
+		const bool helix_bug_compat = relionHelixStockBugCompat();
 		RFLOAT myprior_x(0.), myprior_y(0.), myprior_z(0.);
 		if (baseMLO->mymodel.nr_bodies > 1)
 		{
 			myprior_x = myprior_y = myprior_z = 0.;
 		}
-		else if (baseMLO->mymodel.ref_dim == 2 && !baseMLO->do_helical_refine)
+		else if (baseMLO->mymodel.ref_dim == 2 && (helix_bug_compat || !baseMLO->do_helical_refine))
 		{
 			myprior_x = XX(baseMLO->mymodel.prior_offset_class[exp_iclass]);
 			myprior_y = YY(baseMLO->mymodel.prior_offset_class[exp_iclass]);
@@ -182,7 +183,6 @@ static inline void d10BuildCoarsePriors(
 			myprior_y = YY(op.prior);
 			if (accMLO->shiftsIs3D) myprior_z = ZZ(op.prior);
 		}
-		const bool helix_bug_compat = relionHelixStockBugCompat();
 		if (!helix_bug_compat && baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
 		{
 			RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y + (accMLO->shiftsIs3D ? myprior_z * myprior_z : 0.);
@@ -206,7 +206,7 @@ static inline void d10BuildCoarsePriors(
 					RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
 					RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
 					transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z,
-							rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, CART_TO_HELICAL_COORDS);
+							rot_deg, tilt_deg, psi_deg, baseMLO->mymodel.data_dim, CART_TO_HELICAL_COORDS);
 				}
 			}
 			const RFLOAT offset_x = old_offset_x + baseMLO->sampling.translations_x[itrans];
@@ -260,10 +260,11 @@ static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisa
 		return false;
 #endif
 	const bool odd_zernike_ok = !baseMLO->mydata.obsModel.hasOddZernike || h7OddZernikeMode() > 0;
+	const bool mb_mtf_ok = !(baseMLO->mymodel.nr_bodies > 1 && baseMLO->mydata.obsModel.hasMultipleMtfs);
 	return !accMLO->dataIs3D && sp.nr_images == 1 && !op.is_tomo &&
 		(baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
 		(!baseMLO->do_helical_refine || relion_helix::optMode() > 0) && !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
-		odd_zernike_ok && !baseMLO->mydata.obsModel.hasMultipleMtfs &&
+		odd_zernike_ok && mb_mtf_ok &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) && baseMLO->do_map;
 }
 
@@ -302,6 +303,21 @@ struct S10PerIterCache
 				return &x;
 		return NULL;
 	}
+	struct MtfRatioEntry
+	{
+		int og = -1;
+		int ydim = 0;
+		int xdim = 0;
+		std::unique_ptr<AccPtr<float> > d_f32;
+	};
+	std::vector<MtfRatioEntry> mtf_ratio;
+	MtfRatioEntry *findMtfRatio(int og, int ydim, int xdim)
+	{
+		for (MtfRatioEntry &x : mtf_ratio)
+			if (x.og == og && x.ydim == ydim && x.xdim == xdim)
+				return &x;
+		return NULL;
+	}
 };
 
 template <class MlClass>
@@ -310,6 +326,43 @@ static inline S10PerIterCache *s10PerIterCache(MlClass *accMLO)
 	if (!accMLO->s10minv)
 		accMLO->s10minv = std::shared_ptr<void>(new S10PerIterCache(), [](void *p) { delete static_cast<S10PerIterCache *>(p); });
 	return static_cast<S10PerIterCache *>(accMLO->s10minv.get());
+}
+
+template <class MlClass, class F>
+static inline float *h7s10MtfRatioF32(MlOptimiser *baseMLO, MlClass *accMLO, int og, int ydim, int xdim, F &f)
+{
+	if (!baseMLO->mydata.obsModel.hasMtfForGroup(og))
+		return NULL;
+	S10PerIterCache *c = s10PerIterCache(accMLO);
+	S10PerIterCache::MtfRatioEntry *me = c->findMtfRatio(og, ydim, xdim);
+	if (me != NULL && me->d_f32)
+		return ~(*me->d_f32);
+	const BufferedImage<RFLOAT> &mtf = baseMLO->mydata.obsModel.getMtfImage(og, ydim);
+	const BufferedImage<RFLOAT> &avgmtf = baseMLO->mydata.obsModel.getAverageMtfImage(ydim);
+	if ((int)mtf.ydim != ydim || (int)mtf.xdim != xdim ||
+	    (int)avgmtf.ydim != ydim || (int)avgmtf.xdim != xdim)
+		return NULL;
+	const size_t n = (size_t)ydim * (size_t)xdim;
+	if (me == NULL)
+	{
+		c->mtf_ratio.emplace_back();
+		me = &c->mtf_ratio.back();
+		me->og = og;
+		me->ydim = ydim;
+		me->xdim = xdim;
+	}
+	me->d_f32.reset(new AccPtr<float>(f.template make<float>(n)));
+	me->d_f32->allAlloc();
+	for (int y = 0; y < ydim; y++)
+	for (int x = 0; x < xdim; x++)
+	{
+		const double mv = (double)mtf(x, y);
+		const double av = (double)avgmtf(x, y);
+		(*me->d_f32)[(size_t)y * (size_t)xdim + (size_t)x] = (mv != 0.0) ? (float)(av / mv) : 1.0f;
+	}
+	me->d_f32->cpToDevice();
+	me->d_f32->streamSync();
+	return ~(*me->d_f32);
 }
 
 template <class MlClass, class F>
@@ -495,7 +548,8 @@ static inline void h7s10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, Optimi
 	LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 	if (h7s10::checking())
 	{
-		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "pass Fimg_", (long) op.part_id);
+		const bool allow_s10_fp32_tol = baseMLO->mydata.obsModel.hasOddZernike || baseMLO->mydata.obsModel.hasMultipleMtfs;
+		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "pass Fimg_", (long) op.part_id, allow_s10_fp32_tol);
 		h7s10::checkEqual(~corr_img, corr_img.getHostPtr(), image_size, corr_img.getStream(), "pass corr_img", (long) op.part_id);
 	}
 }
@@ -537,7 +591,6 @@ static inline bool tomoS10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimi
 		!baseMLO->do_helical_refine &&
 		!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 		(!baseMLO->mydata.obsModel.hasOddZernike || h7OddZernikeMode() > 0) &&
-		!baseMLO->mydata.obsModel.hasMultipleMtfs &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) &&
 		baseMLO->do_map;
 }
@@ -654,7 +707,8 @@ static inline void tomoS10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, Opti
 	LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 	if (h7s10::checking() || tomoRefineOptMode() == 2)
 	{
-		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "tomo_s10 pass Fimg_", (long)op.part_id);
+		const bool allow_s10_fp32_tol = baseMLO->mydata.obsModel.hasOddZernike || baseMLO->mydata.obsModel.hasMultipleMtfs;
+		h7s10::checkEqual(~Fimg_, Fimg_.getHostPtr(), 2 * image_size, Fimg_.getStream(), "tomo_s10 pass Fimg_", (long)op.part_id, allow_s10_fp32_tol);
 		h7s10::checkEqual(~corr_img, corr_img.getHostPtr(), image_size, corr_img.getStream(), "tomo_s10 pass corr_img", (long)op.part_id);
 	}
 }
@@ -1735,6 +1789,43 @@ void getFourierTransformsAndCtfs(long int part_id,
                 }
             }
         }
+        if (baseMLO->mydata.obsModel.hasMtfForGroup(optics_group))
+        {
+            AccPtr<ACCCOMPLEX> *d_tgt = NULL;
+            size_t d_off = 0, d_n = 0;
+            int d_cy = 0, d_cx = 0;
+            if (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF)
+            {
+                d_tgt = ts10->fimgNomask.get();
+                d_off = (size_t)img_id * ts10->nF;
+                d_n = ts10->nF;
+                d_cy = ts10->cy;
+                d_cx = ts10->cx;
+            }
+            else if (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL)
+            {
+                h7s10::ParticleData *pd = h7s10::get(op.s10);
+                if (pd->fimgNomask)
+                {
+                    d_tgt = pd->fimgNomask.get();
+                    d_off = 0;
+                    d_n = (size_t)pd->cy * (size_t)pd->cx;
+                    d_cy = pd->cy;
+                    d_cx = pd->cx;
+                }
+            }
+            if (d_tgt != NULL && d_n > 0)
+            {
+                float *d_mtf = h7s10MtfRatioF32(baseMLO, accMLO, optics_group, d_cy, d_cx, ptrFactory);
+                if (d_mtf != NULL)
+                {
+                    const int nthr = 256;
+                    const int nblk = (int)((d_n + (size_t)nthr - 1) / (size_t)nthr);
+                    h7s10::cuda_kernel_s10_apply_mtf_f32<<<nblk, nthr, 0, d_tgt->getStream()>>>((float2 *)(~(*d_tgt)) + d_off, d_mtf, d_n);
+                    LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+                }
+            }
+        }
 #endif
         CTOC(accMLO->timer,"selfApplyBeamTilt");
 
@@ -2401,6 +2492,43 @@ void getFourierTransformsAndCtfs(long int part_id,
 					const int nthr = 256;
 					const int nblk = (int)((d_n + (size_t)nthr - 1) / (size_t)nthr);
 					i72g::k_applyOddZernikeDemodF32<<<nblk, nthr, 0, d_tgt->getStream()>>>((float2 *)(~(*d_tgt)) + d_off, d_corr, d_n);
+					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+				}
+			}
+		}
+		if (baseMLO->mydata.obsModel.hasMtfForGroup(optics_group))
+		{
+			AccPtr<ACCCOMPLEX> *d_tgt = NULL;
+			size_t d_off = 0, d_n = 0;
+			int d_cy = 0, d_cx = 0;
+			if (ts10 != nullptr && ts10->ready() && current_size_x * current_size_y * current_size_z == ts10->nF)
+			{
+				d_tgt = ts10->fimg.get();
+				d_off = (size_t)img_id * ts10->nF;
+				d_n = ts10->nF;
+				d_cy = ts10->cy;
+				d_cx = ts10->cx;
+			}
+			else if (img_id == 0 && !op.is_tomo && h7s10::get(op.s10) != NULL)
+			{
+				h7s10::ParticleData *pd = h7s10::get(op.s10);
+				if (pd->fimg)
+				{
+					d_tgt = pd->fimg.get();
+					d_off = 0;
+					d_n = (size_t)pd->cy * (size_t)pd->cx;
+					d_cy = pd->cy;
+					d_cx = pd->cx;
+				}
+			}
+			if (d_tgt != NULL && d_n > 0)
+			{
+				float *d_mtf = h7s10MtfRatioF32(baseMLO, accMLO, optics_group, d_cy, d_cx, ptrFactory);
+				if (d_mtf != NULL)
+				{
+					const int nthr = 256;
+					const int nblk = (int)((d_n + (size_t)nthr - 1) / (size_t)nthr);
+					h7s10::cuda_kernel_s10_apply_mtf_f32<<<nblk, nthr, 0, d_tgt->getStream()>>>((float2 *)(~(*d_tgt)) + d_off, d_mtf, d_n);
 					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 				}
 			}
@@ -3161,7 +3289,8 @@ void getFourierTransformsAndCtfs(long int part_id,
 				shiftImageInFourierTransform(FTo, Fsub, oridim_f, shift_x, shift_y);
 			}
 
-			// Multiply by Fctf_ref (and METADATA_CTF_KFACTOR when deep joint PPS omitted it from Fctf).
+			// Multiply by Fctf_ref (when refs_are_ctf_corrected), group scale_correction (when do_scale_correction),
+			// and METADATA_CTF_KFACTOR (when deep joint PPS omitted it from Fctf).
 			// NO demodulatePhase or divideByMtf: op.Fimg / op.Fimg_nomask are already demodulated & MTF-divided!
 			RFLOAT pps_kfac = (RFLOAT)1.0;
 #if defined(RELION_PPS_EXP) && defined(_CUDA_ENABLED)
@@ -3172,20 +3301,32 @@ void getFourierTransformsAndCtfs(long int part_id,
 					pps_kfac = ktmp;
 			}
 #endif
-			if (baseMLO->do_ctf_correction || pps_kfac != (RFLOAT)1.0)
+			const bool apply_sub_ctf = (baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected);
+			const RFLOAT grp_scale = (baseMLO->do_scale_correction && group_id >= 0 && group_id < (int)baseMLO->mymodel.scale_correction.size())
+				? baseMLO->mymodel.scale_correction[group_id] : (RFLOAT)1.0;
+			const RFLOAT sub_scalar = grp_scale * pps_kfac;
+			if (apply_sub_ctf || sub_scalar != (RFLOAT)1.0)
 			{
 				const long int nsz = (long int)MULTIDIM_SIZE(Fsub);
 				Complex *sub_p = MULTIDIM_ARRAY(Fsub);
-				const RFLOAT *ctf_p = MULTIDIM_ARRAY(Fctf_ref);
-				if (pps_kfac != (RFLOAT)1.0)
+				if (apply_sub_ctf)
 				{
-					for (long int n = 0; n < nsz; n++)
-						sub_p[n] *= (ctf_p[n] * pps_kfac);
+					const RFLOAT *ctf_p = MULTIDIM_ARRAY(Fctf_ref);
+					if (sub_scalar != (RFLOAT)1.0)
+					{
+						for (long int n = 0; n < nsz; n++)
+							sub_p[n] *= (ctf_p[n] * sub_scalar);
+					}
+					else
+					{
+						for (long int n = 0; n < nsz; n++)
+							sub_p[n] *= ctf_p[n];
+					}
 				}
 				else
 				{
 					for (long int n = 0; n < nsz; n++)
-						sub_p[n] *= ctf_p[n];
+						sub_p[n] *= sub_scalar;
 				}
 			}
 
@@ -6557,12 +6698,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
 
         for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
         {
+            const bool helix_bug_compat = relionHelixStockBugCompat();
             RFLOAT myprior_x(0.), myprior_y(0.), myprior_z(0.);
             if (baseMLO->mymodel.nr_bodies > 1)
             {
                 myprior_x = myprior_y = myprior_z = 0.;
             }
-            else if (baseMLO->mymodel.ref_dim == 2 && !baseMLO->do_helical_refine)
+            else if (baseMLO->mymodel.ref_dim == 2 && (helix_bug_compat || !baseMLO->do_helical_refine))
             {
                 myprior_x = XX(baseMLO->mymodel.prior_offset_class[exp_iclass]);
                 myprior_y = YY(baseMLO->mymodel.prior_offset_class[exp_iclass]);
@@ -6575,7 +6717,6 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                     myprior_z = ZZ(op.prior);
             }
 
-            const bool helix_bug_compat = relionHelixStockBugCompat();
             if (!helix_bug_compat && (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry))
             {
                 RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
@@ -6607,7 +6748,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                         RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
                         RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
                         transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
-                                                           (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
+                                                           baseMLO->mymodel.data_dim, CART_TO_HELICAL_COORDS);
                     }
                 }
                 // (For helical refinement) Now offset, old_offset, sampling.translations and myprior are all in helical coordinates
@@ -7898,7 +8039,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
                         RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
                         RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
                         transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
-                                                           (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
+                                                           baseMLO->mymodel.data_dim, CART_TO_HELICAL_COORDS);
                     }
                 }
 
@@ -8601,7 +8742,8 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 						HANDLE_ERROR(cudaMemcpyAsync(~Minvsigma2s, s10minv, image_size * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, Minvsigma2s.getStream()));
 					if (ts10_sws_chk)
 					{
-						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "tomo sws Fimgs", (long) op.part_id);
+						const bool allow_s10_fp32_tol = baseMLO->mydata.obsModel.hasOddZernike || baseMLO->mydata.obsModel.hasMultipleMtfs;
+						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "tomo sws Fimgs", (long) op.part_id, allow_s10_fp32_tol);
 						h7s10::checkEqual(~ctfs, ctfs.getHostPtr(), image_size, ctfs.getStream(), "tomo sws ctfs", (long) op.part_id);
 						h7s10::checkEqual(~Minvsigma2s, Minvsigma2s.getHostPtr(), image_size, Minvsigma2s.getStream(), "tomo sws Minvsigma2s", (long) op.part_id);
 					}
@@ -8617,7 +8759,8 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 					HANDLE_ERROR(cudaMemcpyAsync(~Minvsigma2s, s10minv, image_size * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, Minvsigma2s.getStream()));
 					if (h7s10::checking())
 					{
-						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "sws Fimgs", (long) op.part_id);
+						const bool allow_s10_fp32_tol = baseMLO->mydata.obsModel.hasOddZernike || baseMLO->mydata.obsModel.hasMultipleMtfs;
+						h7s10::checkEqual(~Fimgs, Fimgs.getHostPtr(), 4 * image_size, Fimgs.getStream(), "sws Fimgs", (long) op.part_id, allow_s10_fp32_tol);
 						h7s10::checkEqual(~ctfs, ctfs.getHostPtr(), image_size, ctfs.getStream(), "sws ctfs", (long) op.part_id);
 						h7s10::checkEqual(~Minvsigma2s, Minvsigma2s.getHostPtr(), image_size, Minvsigma2s.getStream(), "sws Minvsigma2s", (long) op.part_id);
 					}

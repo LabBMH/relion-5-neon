@@ -941,18 +941,26 @@ void CtffindRunner::resolveCtffindExecutable()
 	if (fn_ctffind_exe == "")
 	{
 		const char *penv = std::getenv("RELION_CTFFIND_EXECUTABLE");
-		if (penv != NULL)
+		if (penv != NULL && penv[0] != '\0')
 			fn_ctffind_exe = std::string(penv);
 	}
 
-	// If explicit executable is already valid (path or on PATH), keep it untouched!
+	// If user explicitly supplied --ctffind_exe (or RELION_CTFFIND_EXECUTABLE), validate it
+	// directly and fail fast if missing/non-executable rather than silently hijacking to ctffind5_neon.
 	if (!fn_ctffind_exe.empty())
 	{
 		if (isExecutableFile(fn_ctffind_exe) || !findInPath(fn_ctffind_exe).empty())
 			return;
+		if (!do_only_join_results)
+			REPORT_ERROR("ERROR: Specified CTFFIND executable does not exist or is not executable: " + fn_ctffind_exe);
+		return;
 	}
 
-	// Auto-discover sibling ctffind5_neon / ctffind5 when default exe is empty or absent
+	// Under RELION_STOCK_PARITY=1, never auto-discover ctffind5_neon when no executable was specified.
+	if (neon_env::stockParity())
+		return;
+
+	// Auto-discover sibling ctffind5_neon / ctffind5 when default exe is empty
 	std::vector<std::string> candidates;
 #ifdef __linux__
 	char self_exe[PATH_MAX];
@@ -2225,15 +2233,17 @@ bool CtffindRunner::executeCtffind4(long int imic,
 			io_guard.unlock();
 		}
 
+		// Parse results directly from staged /dev/shm files BEFORE removing them (zero NAS re-read!).
+		// Skip parsing when CTFFIND exited non-zero so a failed micrograph is cleanly skipped
+		// rather than aborting the entire multi-micrograph job.
+		bool parsed_ok = false;
 		if (!ran_ok || job_status != 0)
 		{
 			std::cerr << "WARNING: CTFFIND execution returned status " << job_status
-			          << " for micrograph " << fn_micrographs_ctf[imic] << std::endl;
+			          << " for micrograph " << fn_micrographs_ctf[imic]
+			          << "; skipping this micrograph." << std::endl;
 		}
-
-		// Parse results directly from staged /dev/shm files BEFORE removing them (zero NAS re-read!)
-		bool parsed_ok = false;
-		if (result_out != NULL)
+		else if (result_out != NULL)
 		{
 			parsed_ok = parseCtffind4Files(staged_txt, staged_avrot,
 			                               input_was_staged ? FileName(input_for_ctffind) : fn_micrographs_ctf[imic],
@@ -2312,7 +2322,11 @@ bool CtffindRunner::parseCtffind4Files(const FileName &fn_txt,
 			Cs_is_found = true;
 			tokenize(line, words);
 			if (words.size() < 19)
-				REPORT_ERROR("ERROR: Unexpected number of words on data line with acceleration voltage in " + fn_txt);
+			{
+				if (do_warn)
+					std::cerr << "WARNING: Unexpected number of words on data line with acceleration voltage in " << fn_txt << std::endl;
+				return false;
+			}
 			res.CS      = textToFloat(words[13]);
 			res.HT      = textToFloat(words[8]);
 			res.AmpCnst = textToFloat(words[18]);
@@ -2321,10 +2335,19 @@ bool CtffindRunner::parseCtffind4Files(const FileName &fn_txt,
 		}
 		else if (line.find("Columns: ") != std::string::npos)
 		{
-			getline(in2, line, '\n');
+			if (!getline(in2, line, '\n'))
+			{
+				if (do_warn)
+					std::cerr << "WARNING: Unexpected EOF after Columns line in " << fn_txt << std::endl;
+				return false;
+			}
 			tokenize(line, words);
 			if (words.size() < 7)
-				REPORT_ERROR("ERROR: Unexpected number of words on data line below Columns line in " + fn_txt);
+			{
+				if (do_warn)
+					std::cerr << "WARNING: Unexpected number of words on data line below Columns line in " << fn_txt << std::endl;
+				return false;
+			}
 			Final_is_found = true;
 			res.defU   = textToFloat(words[1]);
 			res.defV   = textToFloat(words[2]);
@@ -2446,25 +2469,41 @@ bool CtffindRunner::parseCtffind4Files(const FileName &fn_txt,
 					pow_band += A2D_ELEM(Ips(), i, j);
 				}
 			}
-		mean /= n;
-		pow_band /= n_band;
-		res.icepowerfrac = (pow_band > 0.) ? ((mean - pow_band) / pow_band) : 0.;
+		if (n_band < 8. || n < 4.)
+		{
+			res.icepowerfrac = 0.;
+			res.icekurtosis  = 0.;
+		}
+		else
+		{
+			mean /= n;
+			pow_band /= n_band;
+			res.icepowerfrac = (pow_band > 0.) ? ((mean - pow_band) / pow_band) : 0.;
 
-		for (long int i = 0; i <= FINISHINGY(Ips()); i++)
-			for (long int j = STARTINGX(Ips()); j <= FINISHINGX(Ips()); j++)
-			{
-				RFLOAT r2 = RFLOAT(i * i + j * j);
-				if (r2 > r2ice_min && r2 < r2ice_max)
+			for (long int i = 0; i <= FINISHINGY(Ips()); i++)
+				for (long int j = STARTINGX(Ips()); j <= FINISHINGX(Ips()); j++)
 				{
-					RFLOAT delta = A2D_ELEM(Ips(), i, j) - mean;
-					M2 += delta * delta;
-					M4 += delta * delta * delta * delta;
+					RFLOAT r2 = RFLOAT(i * i + j * j);
+					if (r2 > r2ice_min && r2 < r2ice_max)
+					{
+						RFLOAT delta = A2D_ELEM(Ips(), i, j) - mean;
+						M2 += delta * delta;
+						M4 += delta * delta * delta * delta;
+					}
 				}
-			}
 
-		RFLOAT s2 = M2 / (n - 1);
-		res.icekurtosis = (n * (n + 1) * M4) / ((n - 1) * (n - 2) * (n - 3) * (s2 * s2))
-		                - (3 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3));
+			RFLOAT s2 = M2 / (n - 1);
+			if (s2 > 0.)
+			{
+				RFLOAT kurt = (n * (n + 1) * M4) / ((n - 1) * (n - 2) * (n - 3) * (s2 * s2))
+				            - (3 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3));
+				res.icekurtosis = std::isfinite(kurt) ? kurt : 0.;
+			}
+			else
+			{
+				res.icekurtosis = 0.;
+			}
+		}
 	}
 	else
 	{

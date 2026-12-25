@@ -18,16 +18,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -38,27 +44,17 @@
 #include "src/local_cache.h"
 #include "src/mrcs_reader.h"
 #include "src/multidim_array.h"
+#include "src/sys_ram_util.h"
 
 namespace PoolPrefetch
 {
 
-// Query Linux /proc/meminfo MemAvailable in bytes (returns 0 if unavailable).
+// Query available RAM (bytes), returning the tightest positive limit across
+// /proc/meminfo, Linux cgroup v2/v1, SLURM_MEM_PER_NODE/CPU, and RLIMIT_AS
+// (returns 0 if unavailable).
 inline uint64_t queryAvailableRamBytes()
 {
-	std::ifstream mi("/proc/meminfo");
-	std::string line;
-	while (std::getline(mi, line))
-	{
-		if (line.compare(0, 13, "MemAvailable:") == 0)
-		{
-			std::istringstream iss(line.substr(13));
-			uint64_t kb = 0;
-			if (iss >> kb)
-				return kb * 1024ULL;
-			break;
-		}
-	}
-	return 0;
+	return relion_sys_ram::queryAvailableRamBytes(0ULL);
 }
 
 inline size_t getPoolReaderThreads()

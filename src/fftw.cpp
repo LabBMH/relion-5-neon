@@ -2087,6 +2087,8 @@ void lowPassFilterMap(MultidimArray<Complex > &FT, int ori_size,
 {
 
 	// Which resolution shell is the filter?
+	if (filter_edge_width < 0)
+		filter_edge_width = 0;
 	int ires_filter = ROUND((ori_size * angpix)/low_pass);
 	int filter_edge_halfwidth = filter_edge_width / 2;
 
@@ -2170,7 +2172,7 @@ void lowPassFilterMap(MultidimArray<Complex > &FT, int ori_size,
 						row[j] = 0.;
 					else if (res > edge_high)
 						continue;
-					else
+					else if (edge_width > 0.)
 						row[j] *= 0.5 - 0.5 * cos(PI * (res - edge_low) / edge_width);
 				}
 				else
@@ -2179,7 +2181,7 @@ void lowPassFilterMap(MultidimArray<Complex > &FT, int ori_size,
 						continue;
 					else if (res > edge_high)
 						row[j] = 0.;
-					else
+					else if (edge_width > 0.)
 						row[j] *= 0.5 + 0.5 * cos(PI * (res - edge_low) / edge_width);
 				}
 			}
@@ -2263,6 +2265,8 @@ void directionalFilterMap(MultidimArray<Complex > &FT, int ori_size,
 
 
 	// Which resolution shell is the filter?
+	if (filter_edge_width < 0)
+		filter_edge_width = 0;
 	int ires_filter = ROUND((ori_size * angpix)/low_pass);
 	int filter_edge_halfwidth = filter_edge_width / 2;
 
@@ -2283,7 +2287,7 @@ void directionalFilterMap(MultidimArray<Complex > &FT, int ori_size,
 				continue;
 			else if (res > edge_high)
 				DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
-			else
+			else if (edge_width > 0.)
 				DIRECT_A3D_ELEM(FT, k, i, j) *= 0.5 + 0.5 * cos( PI * (res-edge_low)/edge_width);
 		}
 	}
@@ -2300,7 +2304,7 @@ void directionalFilterMap(MultidimArray<Complex > &FT, int ori_size,
 				continue;
 			else if (res > edge_high)
 				DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
-			else
+			else if (edge_width > 0.)
 				DIRECT_A3D_ELEM(FT, k, i, j) *= 0.5 + 0.5 * cos( PI * (res-edge_low)/edge_width);
 		}
 	}
@@ -2316,7 +2320,7 @@ void directionalFilterMap(MultidimArray<Complex > &FT, int ori_size,
 				continue;
 			else if (res > edge_high)
 				DIRECT_A3D_ELEM(FT, k, i, j) = 0.;
-			else
+			else if (edge_width > 0.)
 				DIRECT_A3D_ELEM(FT, k, i, j) *= 0.5 + 0.5 * cos( PI * (res-edge_low)/edge_width);
 		}
 	}

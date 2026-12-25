@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include <src/image.h>
+#include <src/fftw.h>
 #include <src/funcs.h>
 #include <src/ctf.h>
 #include <src/args.h>
@@ -76,6 +77,8 @@ class stack_create_parameters
 		// Check for errors in the command-line option
 		if (parser.checkForErrors())
     			REPORT_ERROR("Errors encountered on the command line, exiting...");
+
+		relionInitCpuThreading(nr_threads);
 	}
 
 	void run()

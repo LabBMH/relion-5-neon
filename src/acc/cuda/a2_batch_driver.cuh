@@ -1401,7 +1401,35 @@ void stageC(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFact
 						if (row[t]) dense_pairs.push_back({(uint32_t)ioc, (uint32_t)t});
 				}
 			if (dense_pairs != d10_res.sig_pairs)
-				REPORT_ERROR("RELION_D10_SPARSE_CAND=2 self-check (A2 stageC): sparse significant set differs from dense");
+			{
+				// Port 307a1abf 2-ULP boundary tie tolerance from acc_ml_optimiser_impl.h:
+				// dense (FP32 exponentiate_from_dmax) and sparse D10 (FP64 best_e) can differ
+				// by 1 FP32 ULP (~1e-6) right at the adaptive_fraction cutoff; accept ONLY a
+				// tiny boundary tie and fail immediately on any real divergence.
+				size_t sym_diff = 0;
+				size_t ia = 0, ib = 0;
+				while (ia < dense_pairs.size() && ib < d10_res.sig_pairs.size())
+				{
+					if (dense_pairs[ia] == d10_res.sig_pairs[ib]) { ia++; ib++; }
+					else if (dense_pairs[ia] < d10_res.sig_pairs[ib]) { sym_diff++; ia++; }
+					else { sym_diff++; ib++; }
+				}
+				sym_diff += (dense_pairs.size() - ia) + (d10_res.sig_pairs.size() - ib);
+				const double sw_rel = std::fabs((double)op.sum_weight - d10_res.sum_weight) /
+				                      std::max(1.0, std::fabs((double)op.sum_weight));
+				const double mw_rel = std::fabs((double)op.max_weight - (double)d10_res.max_weight) /
+				                      std::max(1.0, std::fabs((double)op.max_weight));
+				const size_t sym_tol = (dense_pairs.size() <= 1u) ? 0u : std::max<size_t>(2u, dense_pairs.size() / 200u);
+				if (!(sw_rel <= 5e-5) || !(mw_rel <= 1e-5) || sym_diff > sym_tol)
+				{
+					std::fprintf(stderr, "D10_A2=2 mismatch iter=%d part=%ld K=%lu dense_n=%zu sparse_n=%zu sym_diff=%zu sw_dense=%.8g sw_sparse=%.8g sw_rel=%.3e mw_dense=%.8g mw_sparse=%.8g mw_rel=%.3e\n",
+						baseMLO->iter, (long)op.part_id, (unsigned long)(sp.iclass_max - sp.iclass_min + 1),
+						dense_pairs.size(), d10_res.sig_pairs.size(), sym_diff,
+						(double)op.sum_weight, d10_res.sum_weight, sw_rel,
+						(double)op.max_weight, (double)d10_res.max_weight, mw_rel);
+					REPORT_ERROR("RELION_D10_SPARSE_CAND=2 self-check (A2 stageC): sparse significant set differs from dense");
+				}
+			}
 		}
 	}
 
@@ -1505,7 +1533,7 @@ inline bool globalBlockEligible(MlClass *inst)
 			 !b->sampling.isRelax);
 	return batchSize() > 1 && (!ccIteration(b) || a9CcBatch()) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
 			effective_global_prior && !b->mydata.is_tomo &&
-			(!b->do_helical_refine || relion_helix::gpuOptMode() > 0) &&
+			(!b->do_helical_refine || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat())) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 #ifdef RELION_PPS_EXP
 			!b->shouldUseDeepJointPPS() &&
@@ -2666,7 +2694,7 @@ inline bool e1BatchEligible(MlClass *inst)
 	return e1::enabled() && d10cand::mode() == 1 && d8hist::mode() == 1 &&
 			b->adaptive_oversampling > 0 && b->adaptive_fraction < 1.0 &&
 			!ccIteration(b) && b->mymodel.nr_bodies == 1 && inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
-			!b->mydata.is_tomo && (!b->do_helical_refine || relion_helix::gpuOptMode() > 0) &&
+			!b->mydata.is_tomo && (!b->do_helical_refine || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat())) &&
 			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
 			!b->is_som_iter &&
 #ifdef RELION_PPS_EXP
