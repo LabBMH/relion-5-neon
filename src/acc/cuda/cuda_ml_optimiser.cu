@@ -1498,8 +1498,1332 @@ void MlDeviceBundle::clearSkipAlignCache()
 	}
 }
 
+namespace {
+
+struct TomoSkipAlignMeta
+{
+	long int part_id = 0;
+	int metadata_offset = 0;
+	int optics_group = 0;
+	int group_id = 0;
+	int nr_tilts = 0;
+	int iclass_min = 0;
+	int iclass_max = 0;
+	RFLOAT raw_scale = 1.;
+	RFLOAT clamped_scale = 1.;
+};
+
+struct TomoSkipAlignPart
+{
+	long int part_id = 0;
+	int metadata_offset = 0;
+	int optics_group = 0;
+	int group_id = 0;
+	int nr_tilts = 0;
+	int iclass_min = 0;
+	int iclass_max = 0;
+	RFLOAT my_pixel_size = 1.;
+	RFLOAT rot = 0., tilt = 0., psi = 0.;
+	RFLOAT tx0 = 0., ty0 = 0., tz0 = 0.;
+	RFLOAT old_offset_x = 0., old_offset_y = 0., old_offset_z = 0.;
+	RFLOAT prior_x = 0., prior_y = 0., prior_z = 0.;
+	RFLOAT raw_scale = 1.;
+	RFLOAT clamped_scale = 1.;
+	std::vector<XFLOAT> tilt_eulers_inv; // nr_tilts * 6
+	std::vector<XFLOAT> tilt_shift_x;    // nr_tilts (already multiplied by -1 / ori_size)
+	std::vector<XFLOAT> tilt_shift_y;    // nr_tilts (already multiplied by -1 / ori_size)
+	std::vector<RFLOAT> highres_Xi2;     // nr_tilts
+	std::vector<MultidimArray<Complex> > Fimg;
+	std::vector<MultidimArray<Complex> > Fimg_nomask;
+	std::vector<MultidimArray<RFLOAT> > Fctf;
+	std::vector<MultidimArray<RFLOAT> > power_imgs;
+};
+
+static void cudaExpectationSomeParticlesSkipAlignTomo(
+		MlOptimiser *baseMLO,
+		long int my_first_part_id,
+		long int my_last_part_id)
+{
+	const long int n_pool = my_last_part_id - my_first_part_id + 1;
+	if (n_pool <= 0)
+		return;
+
+	const int K = baseMLO->mymodel.nr_classes;
+	const bool do_ctf = baseMLO->do_ctf_correction;
+	const bool apply_ctf_to_ref = do_ctf && baseMLO->refs_are_ctf_corrected;
+	const bool do_scale = baseMLO->do_scale_correction;
+	const bool do_pps = baseMLO->shouldUpdatePerParticleScale();
+	const bool need_xa_aa = do_scale || do_pps;
+	const bool do_norm = baseMLO->do_norm_correction;
+	const int n_gpus = (int)baseMLO->accDataBundles.size();
+	if (n_gpus <= 0)
+		REPORT_ERROR("BUG: cudaExpectationSomeParticlesSkipAlignTomo called with no GPU bundles.");
+	const int tomo_gpu_mode = neon_env::mode("RELION_TOMO_SKIP_ALIGN_GPU", 1, 2);
+	static std::atomic<int> tomo_self_chk_iter(-1);
+	static std::atomic<int> tomo_self_chk_ctr(0);
+	if (tomo_gpu_mode == 2)
+	{
+		const int prev_iter = tomo_self_chk_iter.exchange(baseMLO->iter, std::memory_order_relaxed);
+		if (prev_iter != baseMLO->iter)
+			tomo_self_chk_ctr.store(0, std::memory_order_relaxed);
+	}
+
+	// 1. Lightweight metadata-only scan: validate scale_correction clamping (exact CPU order)
+	//    and partition pool indices by optics_group without allocating any Fourier arrays yet.
+	std::vector<TomoSkipAlignMeta> pool_meta((size_t)n_pool);
+	std::map<int, std::vector<int> > og_groups;
+	std::vector<bool> warned_small_scale((size_t)baseMLO->mymodel.nr_groups, false);
+
+	for (long int p = 0; p < n_pool; p++)
+	{
+		const long int part_id_sorted = my_first_part_id + p;
+		const long int part_id = baseMLO->mydata.sorted_idx[part_id_sorted];
+		const int og = baseMLO->mydata.getOpticsGroup(part_id);
+		const int group_id = baseMLO->mydata.getGroupId(part_id);
+		const int nr_tilts = baseMLO->mydata.numberOfImagesInParticle(part_id);
+
+		int iclass_min = 0;
+		int iclass_max = K - 1;
+		if (baseMLO->do_generate_seeds)
+		{
+			if (baseMLO->do_firstiter_cc && baseMLO->iter == 1)
+			{
+				iclass_min = iclass_max = 0;
+			}
+			else if ((baseMLO->do_firstiter_cc && baseMLO->iter == 2) ||
+			         (!baseMLO->do_firstiter_cc && baseMLO->iter == 1))
+			{
+				if ((size_t)p >= baseMLO->exp_random_class_some_particles.size())
+					REPORT_ERROR("BUG: cudaExpectationSomeParticlesSkipAlignTomo idx>=random_class_some_particles.size()");
+				iclass_min = iclass_max = baseMLO->exp_random_class_some_particles[(size_t)p];
+			}
+		}
+
+		TomoSkipAlignMeta &m = pool_meta[(size_t)p];
+		m.part_id = part_id;
+		m.metadata_offset = (int)p;
+		m.optics_group = og;
+		m.group_id = group_id;
+		m.nr_tilts = nr_tilts;
+		m.iclass_min = iclass_min;
+		m.iclass_max = iclass_max;
+		m.raw_scale = 1.;
+		m.clamped_scale = 1.;
+
+		if (do_scale)
+		{
+			const RFLOAT sc = baseMLO->mymodel.scale_correction[group_id];
+			m.raw_scale = sc;
+			if (sc > 10000.)
+			{
+				std::cerr << " rlnMicrographScaleCorrection= " << sc << " group= " << group_id + 1 << std::endl;
+				REPORT_ERROR("ERROR: rlnMicrographScaleCorrection is very high. Did you normalize your data?");
+			}
+			else if (sc < 0.001)
+			{
+				if (!warned_small_scale[(size_t)group_id])
+				{
+					std::cout << " WARNING: ignoring group " << group_id + 1 << " with very small or negative scale (" << sc
+					          << "); Use larger groups for more stable scale estimates." << std::endl;
+					warned_small_scale[(size_t)group_id] = true;
+				}
+				m.clamped_scale = 0.001;
+			}
+			else
+			{
+				m.clamped_scale = sc;
+			}
+		}
+
+		og_groups[og].push_back((int)p);
+	}
+
+	// 3D offset prior constants (exact match with convertAllSquaredDifferencesToWeights)
+	RFLOAT my_sigma2_offset_x, my_sigma2_offset_y, my_sigma2_offset_z;
+	if (baseMLO->offset_range_x > 0.)
+	{
+		my_sigma2_offset_x = (baseMLO->offset_range_x * baseMLO->offset_range_x) / 9.;
+		my_sigma2_offset_y = (baseMLO->offset_range_y * baseMLO->offset_range_y) / 9.;
+		my_sigma2_offset_z = (baseMLO->offset_range_z * baseMLO->offset_range_z) / 9.;
+	}
+	else
+	{
+		my_sigma2_offset_x = my_sigma2_offset_y = my_sigma2_offset_z = baseMLO->mymodel.sigma2_offset;
+	}
+	const RFLOAT my_offset_norm =
+		2. * PI * sqrt(my_sigma2_offset_x) * sqrt(my_sigma2_offset_y) * sqrt(2. * PI * my_sigma2_offset_z);
+	// Exact Fourier shift denominator for mydata.is_tomo: mymodel.ori_size (NOT image_full_size[og])
+	const double inv_neg_ori_size = -1.0 / (double)baseMLO->mymodel.ori_size;
+
+	// 2. Process each optics_group partition in bounded host-RAM sub-batches of whole particles
+	for (auto &kv : og_groups)
+	{
+		const int og = kv.first;
+		const std::vector<int> &indices = kv.second;
+		const int og_n = (int)indices.size();
+		if (og_n == 0)
+			continue;
+
+		const int imgY = baseMLO->image_current_size[og];
+		const int imgX = imgY / 2 + 1;
+		const int imgSize = imgX * imgY;
+		const int nr_shells = imgX;
+		const int fullY = baseMLO->image_full_size[og];
+		const int fullX = fullY / 2 + 1;
+		const int full_shells = fullX;
+		const int my_image_size = baseMLO->mydata.getOpticsImageSize(og);
+		const RFLOAT my_pixel_size = baseMLO->mydata.getOpticsPixelSize(og);
+		const RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
+		const bool ctf_premultiplied = baseMLO->mydata.obsModel.getCtfPremultiplied(og);
+		const XFLOAT dc_invsigma2 = (XFLOAT)(1.0 / (baseMLO->sigma2_fudge * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], 0)));
+
+		// Precompute logsigma2 per single tilt image for this optics group
+		RFLOAT logsigma2_og = 0.;
+		if (og < (int)baseMLO->cached_logsigma2_per_image.size())
+		{
+			logsigma2_og = baseMLO->cached_logsigma2_per_image[og];
+		}
+		else
+		{
+			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[og])
+			{
+				const int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[og], n);
+				const int ires_remapped = ROUND(remap_image_sizes * ires);
+				if (ires > 0 && ires_remapped < XSIZE(baseMLO->mymodel.sigma2_noise[og]))
+					logsigma2_og += log(2. * PI * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_remapped));
+			}
+		}
+
+		const int *mresol_src = baseMLO->Mresol_fine[og].data;
+		std::vector<char> h_active_class((size_t)K, (char)0);
+		for (int c = 0; c < K; c++)
+			h_active_class[(size_t)c] = (baseMLO->mymodel.pdf_class[c] > 0.) ? (char)1 : (char)0;
+
+		const int og_active_gpus = std::min(n_gpus, og_n);
+		// Bound host RAM of live Fimg/Fimg_nomask/Fctf arrays (~200-400 MiB/rank per sub-batch)
+		const size_t host_bytes_per_tilt = (size_t)imgSize * (2ULL * sizeof(Complex) + (do_ctf ? sizeof(RFLOAT) : 0ULL)) + 1024ULL;
+		const size_t target_host_bytes = (size_t)og_active_gpus * (256ULL * 1024ULL * 1024ULL);
+		const int max_tilts_per_subbatch = std::max(
+			256 * og_active_gpus,
+			std::min(1024 * og_active_gpus, (int)(target_host_bytes / std::max<size_t>(1, host_bytes_per_tilt))));
+
+		int sub_begin = 0;
+		while (sub_begin < og_n)
+		{
+			// Pack whole particles into this outer sub-batch without splitting any particle
+			int sub_end = sub_begin;
+			int sub_tilts_est = 0;
+			while (sub_end < og_n)
+			{
+				const int tp = std::max(0, pool_meta[(size_t)indices[(size_t)sub_end]].nr_tilts);
+				if (sub_end > sub_begin && (sub_tilts_est + tp) > max_tilts_per_subbatch)
+					break;
+				sub_tilts_est += tp;
+				sub_end++;
+			}
+			const int P_sub = sub_end - sub_begin;
+			if (P_sub <= 0)
+				break;
+
+			// Step A: Prepare Fourier transforms, CTFs, per-tilt rotations & projected 2D shifts on CPU OpenMP
+			// Strictly bound threads <= nr_threads so omp_get_thread_num() < exp_thread_transformers.size()
+			std::vector<TomoSkipAlignPart> sub_parts((size_t)P_sub);
+			const int n_prep_threads = std::max(1, std::min(baseMLO->nr_threads, P_sub));
+
+			#pragma omp parallel for schedule(dynamic, 1) num_threads(n_prep_threads) if(n_prep_threads > 1)
+			for (int sp = 0; sp < P_sub; sp++)
+			{
+				if (baseMLO->threadException != NULL)
+					continue;
+
+				try
+				{
+					const int p_idx = indices[(size_t)(sub_begin + sp)];
+					const TomoSkipAlignMeta &meta = pool_meta[(size_t)p_idx];
+					const long int part_id = meta.part_id;
+					const int T_p = meta.nr_tilts;
+					const RFLOAT part_pixel_size = baseMLO->mydata.getImagePixelSize(part_id);
+
+					std::vector<int> dummy_dir, dummy_psi;
+					std::vector<RFLOAT> dummy_dprior, dummy_pprior;
+					std::vector<RFLOAT> oversampled_rot, oversampled_tilt, oversampled_psi;
+					baseMLO->sampling.getOrientations(
+							p_idx, p_idx, 0, oversampled_rot, oversampled_tilt, oversampled_psi,
+							dummy_dir, dummy_dprior, dummy_psi, dummy_pprior);
+
+					std::vector<RFLOAT> tx_vec, ty_vec, tz_vec;
+					baseMLO->sampling.getTranslationsInPixel(
+							p_idx, 0, part_pixel_size, tx_vec, ty_vec, tz_vec, false);
+
+					TomoSkipAlignPart &dst = sub_parts[(size_t)sp];
+					dst.part_id = part_id;
+					dst.metadata_offset = meta.metadata_offset;
+					dst.optics_group = meta.optics_group;
+					dst.group_id = meta.group_id;
+					dst.nr_tilts = T_p;
+					dst.iclass_min = meta.iclass_min;
+					dst.iclass_max = meta.iclass_max;
+					dst.my_pixel_size = part_pixel_size;
+					dst.rot = oversampled_rot[0];
+					dst.tilt = oversampled_tilt[0];
+					dst.psi = oversampled_psi[0];
+					dst.tx0 = tx_vec[0];
+					dst.ty0 = ty_vec[0];
+					dst.tz0 = tz_vec[0];
+					dst.raw_scale = meta.raw_scale;
+					dst.clamped_scale = meta.clamped_scale;
+
+					if (T_p <= 0)
+						continue;
+
+					dst.Fimg.resize((size_t)T_p);
+					dst.Fimg_nomask.resize((size_t)T_p);
+					dst.Fctf.resize((size_t)T_p);
+					dst.power_imgs.resize((size_t)T_p);
+					dst.highres_Xi2.assign((size_t)T_p, (RFLOAT)0.);
+					Matrix1D<RFLOAT> exp_old_offset, exp_prior;
+					MultidimArray<RFLOAT> exp_STMulti;
+
+					baseMLO->getFourierTransformsAndCtfs(
+							part_id, 0, meta.metadata_offset,
+							dst.Fimg, dst.Fimg_nomask, dst.Fctf,
+							exp_old_offset, exp_prior, dst.power_imgs, dst.highres_Xi2,
+							dummy_dir, dummy_psi, dummy_dprior, dummy_pprior, exp_STMulti);
+
+					dst.old_offset_x = XX(exp_old_offset);
+					dst.old_offset_y = YY(exp_old_offset);
+					dst.old_offset_z = ZZ(exp_old_offset);
+					dst.prior_x = XX(exp_prior);
+					dst.prior_y = YY(exp_prior);
+					dst.prior_z = ZZ(exp_prior);
+
+					// Precompute per-tilt inverse rotation matrix and projected 2D Fourier shift
+					Matrix2D<RFLOAT> A_base;
+					Euler_angles2matrix(dst.rot, dst.tilt, dst.psi, A_base, false);
+
+					const RFLOAT shift3d_x = dst.tx0 + dst.old_offset_x;
+					const RFLOAT shift3d_y = dst.ty0 + dst.old_offset_y;
+					const RFLOAT shift3d_z = dst.tz0 + dst.old_offset_z;
+
+					dst.tilt_eulers_inv.resize((size_t)T_p * 6ULL);
+					dst.tilt_shift_x.resize((size_t)T_p);
+					dst.tilt_shift_y.resize((size_t)T_p);
+
+					for (int t = 0; t < T_p; t++)
+					{
+						Matrix2D<RFLOAT> A_img = baseMLO->mydata.getRotationMatrix(part_id, t) * A_base;
+						A_img = baseMLO->mydata.obsModel.applyAnisoMag(A_img, og);
+						A_img = baseMLO->mydata.obsModel.applyScaleDifference(A_img, og, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
+						Matrix2D<RFLOAT> Ainv = A_img.inv();
+						XFLOAT *eu = dst.tilt_eulers_inv.data() + (size_t)t * 6ULL;
+						eu[0] = (XFLOAT)Ainv(0, 0);
+						eu[1] = (XFLOAT)Ainv(0, 1);
+						eu[2] = (XFLOAT)Ainv(1, 0);
+						eu[3] = (XFLOAT)Ainv(1, 1);
+						eu[4] = (XFLOAT)Ainv(2, 0);
+						eu[5] = (XFLOAT)Ainv(2, 1);
+
+						RFLOAT sx = 0., sy = 0., sz = 0.;
+						baseMLO->mydata.getTranslationInTiltSeries(part_id, t, shift3d_x, shift3d_y, shift3d_z, sx, sy, sz);
+						dst.tilt_shift_x[(size_t)t] = (XFLOAT)((double)sx * inv_neg_ori_size);
+						dst.tilt_shift_y[(size_t)t] = (XFLOAT)((double)sy * inv_neg_ori_size);
+					}
+				}
+				catch (RelionError XE)
+				{
+					#pragma omp critical(SkipAlign_global)
+					{
+						if (baseMLO->threadException == NULL)
+						{
+							RelionError *gE = new RelionError(XE.msg, XE.file, XE.line);
+							gE->msg = XE.msg;
+							baseMLO->threadException = gE;
+						}
+					}
+				}
+				catch (const std::exception &e)
+				{
+					#pragma omp critical(SkipAlign_global)
+					{
+						if (baseMLO->threadException == NULL)
+						{
+							RelionError *gE = new RelionError(std::string(e.what()), __FILE__, __LINE__);
+							baseMLO->threadException = gE;
+						}
+					}
+				}
+			}
+
+			if (baseMLO->threadException != NULL)
+				return;
+
+			// Step B: Process sub_parts on GPU(s) partitioning whole particles across active GPUs
+			const int active_gpus = std::min(n_gpus, P_sub);
+
+			#pragma omp parallel for num_threads(active_gpus) if(active_gpus > 1)
+			for (int g = 0; g < active_gpus; g++)
+			{
+				if (baseMLO->threadException != NULL)
+					continue;
+
+				MlDeviceBundle *bundle = NULL;
+				try
+				{
+					const int gp_begin = (int)(((long int)P_sub * g) / active_gpus);
+					const int gp_end = (int)(((long int)P_sub * (g + 1)) / active_gpus);
+					if (gp_end <= gp_begin)
+						continue;
+
+					int total_tilts_g = 0;
+					int max_tp_g = 0;
+					for (int sp = gp_begin; sp < gp_end; sp++)
+					{
+						const int tp = sub_parts[(size_t)sp].nr_tilts;
+						if (tp > 0)
+						{
+							total_tilts_g += tp;
+							if (tp > max_tp_g) max_tp_g = tp;
+						}
+					}
+					if (total_tilts_g <= 0)
+						continue;
+
+					bundle = (MlDeviceBundle*)baseMLO->accDataBundles[g];
+					HANDLE_ERROR(cudaSetDevice(bundle->device_id));
+					cudaStream_t stream = cudaStreamPerThread;
+					AccPtrFactory ptrFactory(bundle->allocator, stream);
+
+					// Reuse per-iteration per-OG GPU cache (same structure as SPA)
+					if (bundle->skipAlignCache == NULL)
+					{
+						SkipAlignGpuCache *c = new SkipAlignGpuCache();
+						c->device_id = bundle->device_id;
+						bundle->skipAlignCache = static_cast<void *>(c);
+					}
+					SkipAlignGpuCache *gpu_cache = static_cast<SkipAlignGpuCache *>(bundle->skipAlignCache);
+					auto &og_cache_ptr = gpu_cache->og_caches[og];
+					if (!og_cache_ptr)
+						og_cache_ptr.reset(new SkipAlignOgCache());
+					SkipAlignOgCache &og_cache = *og_cache_ptr;
+
+					const int eff_coarseY = (baseMLO->strict_highres_exp > 0. && baseMLO->image_coarse_size[og] < imgY)
+						? baseMLO->image_coarse_size[og] : imgY;
+					if (og_cache.imgY != imgY || og_cache.coarseY != eff_coarseY || og_cache.fullY != fullY ||
+					    og_cache.nr_classes != K || og_cache.do_scale != need_xa_aa)
+					{
+						og_cache.clear();
+						og_cache.imgY = imgY;
+						og_cache.coarseY = eff_coarseY;
+						og_cache.fullY = fullY;
+						og_cache.nr_classes = K;
+						og_cache.do_scale = need_xa_aa;
+
+						og_cache.d_projs = ptrFactory.make<AccProjectorKernel>((size_t)K);
+						og_cache.d_bps = ptrFactory.make<SkipAlignBPParam>((size_t)K);
+						og_cache.d_projs.allAlloc();
+						og_cache.d_bps.allAlloc();
+						for (int c = 0; c < K; c++)
+						{
+							og_cache.d_projs[c] = AccProjectorKernel::makeKernel(bundle->projectors[c], imgX, imgY, 1, baseMLO->mymodel.PPref[c].r_max);
+							const AccBackprojector &bp = bundle->backprojectors[c];
+							SkipAlignBPParam pbp;
+							pbp.d_mdlReal = bp.d_mdlReal;
+							pbp.d_mdlImag = bp.d_mdlImag;
+							pbp.d_mdlWeight = bp.d_mdlWeight;
+#ifndef ACC_DOUBLE_PRECISION
+							pbp.d_compactPlanes = bp.d_compactPlanes;
+#endif
+							pbp.mdlX = bp.mdlX;
+							pbp.mdlY = bp.mdlY;
+							pbp.mdlZ = bp.mdlZ;
+							pbp.mdlInitY = bp.mdlInitY;
+							pbp.mdlInitZ = bp.mdlInitZ;
+							const int bp_rmax = (int)ROUND((RFLOAT)bp.maxR * (RFLOAT)bp.padding_factor);
+							pbp.maxR2_vol = bp_rmax * bp_rmax;
+							const XFLOAT proj_pf = (og_cache.d_projs[c].padding_factor != (XFLOAT)0) ? og_cache.d_projs[c].padding_factor : (XFLOAT)1;
+							pbp.pad_ratio = bp.padding_factor / proj_pf;
+							og_cache.d_bps[c] = pbp;
+						}
+						og_cache.d_projs.cpToDevice();
+						og_cache.d_bps.cpToDevice();
+
+						og_cache.d_Minvsigma2 = ptrFactory.make<XFLOAT>((size_t)imgSize);
+						og_cache.d_Mresol = ptrFactory.make<int>((size_t)imgSize);
+						og_cache.d_active_class = ptrFactory.make<char>((size_t)K);
+						og_cache.d_Minvsigma2.allAlloc();
+						og_cache.d_Mresol.allAlloc();
+						og_cache.d_active_class.allAlloc();
+						const int sig_sz = XSIZE(baseMLO->mymodel.sigma2_noise[og]);
+						for (int n = 0; n < imgSize; n++)
+						{
+							const int ires = mresol_src[n];
+							og_cache.d_Mresol[n] = ires;
+							const int ires_remapped = ROUND(remap_image_sizes * ires);
+							if (ires > 0 && ires_remapped < sig_sz)
+								og_cache.d_Minvsigma2[n] = (XFLOAT)(1.0 / (baseMLO->sigma2_fudge * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_remapped)));
+							else
+								og_cache.d_Minvsigma2[n] = (XFLOAT)0;
+						}
+						for (int c = 0; c < K; c++)
+							og_cache.d_active_class[c] = h_active_class[(size_t)c];
+						og_cache.d_Minvsigma2.cpToDevice();
+						og_cache.d_Mresol.cpToDevice();
+						og_cache.d_active_class.cpToDevice();
+
+						if (eff_coarseY < imgY && (int)YSIZE(baseMLO->Mresol_coarse[og]) == eff_coarseY)
+						{
+							const int coarseX = eff_coarseY / 2 + 1;
+							const int *mc_src = baseMLO->Mresol_coarse[og].data;
+							og_cache.d_Minvsigma2_diff2 = ptrFactory.make<XFLOAT>((size_t)imgSize);
+							og_cache.d_Minvsigma2_diff2.allAlloc();
+							for (int y = 0; y < imgY; y++)
+							{
+								const int ip = (y < imgX) ? y : (y - imgY);
+								const bool y_in = (ip >= coarseX - eff_coarseY && ip < coarseX);
+								const int yc = (ip >= 0) ? ip : (eff_coarseY + ip);
+								for (int x = 0; x < imgX; x++)
+								{
+									const int n = y * imgX + x;
+									XFLOAT val = (XFLOAT)0;
+									if (y_in && x < coarseX && yc >= 0 && yc < eff_coarseY)
+									{
+										const int ires_c = mc_src[yc * coarseX + x];
+										const int ires_remapped = ROUND(remap_image_sizes * ires_c);
+										if (ires_c > 0 && ires_remapped < sig_sz)
+											val = (XFLOAT)(1.0 / (baseMLO->sigma2_fudge * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_remapped)));
+									}
+									og_cache.d_Minvsigma2_diff2[n] = val;
+								}
+							}
+							og_cache.d_Minvsigma2_diff2.cpToDevice();
+						}
+
+						if (need_xa_aa)
+						{
+							og_cache.d_dvp_gt3 = ptrFactory.make<char>((size_t)K * (size_t)nr_shells);
+							og_cache.d_dvp_gt3.allAlloc();
+							memset(og_cache.d_dvp_gt3.getHostPtr(), 0, (size_t)K * (size_t)nr_shells * sizeof(char));
+							for (int c = 0; c < K; c++)
+							{
+								const int dvp_sz = XSIZE(baseMLO->mymodel.data_vs_prior_class[c]);
+								for (int s = 0; s < nr_shells && s < dvp_sz; s++)
+								{
+									if (DIRECT_A1D_ELEM(baseMLO->mymodel.data_vs_prior_class[c], s) > 3.)
+										og_cache.d_dvp_gt3[(size_t)c * (size_t)nr_shells + (size_t)s] = (char)1;
+								}
+							}
+							og_cache.d_dvp_gt3.cpToDevice();
+						}
+						DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+					}
+
+					// Build whole-particle GPU chunks (NEVER split a particle's tilts across chunks!)
+					const int dbuf_mode = skipAlignDbufMode();
+					const size_t bytes_per_tilt = (size_t)imgSize * sizeof(XFLOAT) * (do_ctf ? 5ULL : 4ULL)
+					                            + (size_t)K * 16ULL + 256ULL;
+					const size_t slot_cap_bytes = (dbuf_mode >= 1) ? (128ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+					const int target_T = std::max(max_tp_g, std::min(total_tilts_g, std::min(256, std::max(1, (int)(slot_cap_bytes / std::max<size_t>(1, bytes_per_tilt))))));
+
+					struct TomoChunkDesc
+					{
+						int p_start = 0; // inclusive index into sub_parts
+						int p_end = 0;   // exclusive index into sub_parts
+						int n_tilts = 0;
+						std::vector<int> part_tilt_offset; // length (p_end - p_start)
+					};
+					std::vector<TomoChunkDesc> chunks;
+					{
+						int cur_p = gp_begin;
+						while (cur_p < gp_end)
+						{
+							while (cur_p < gp_end && sub_parts[(size_t)cur_p].nr_tilts <= 0)
+								cur_p++;
+							if (cur_p >= gp_end)
+								break;
+							TomoChunkDesc ch;
+							ch.p_start = cur_p;
+							ch.n_tilts = 0;
+							while (cur_p < gp_end)
+							{
+								const int tp = sub_parts[(size_t)cur_p].nr_tilts;
+								if (tp > 0 && ch.n_tilts > 0 && (ch.n_tilts + tp) > target_T)
+									break;
+								ch.part_tilt_offset.push_back(ch.n_tilts);
+								if (tp > 0)
+									ch.n_tilts += tp;
+								cur_p++;
+							}
+							ch.p_end = cur_p;
+							if (ch.n_tilts > 0)
+								chunks.push_back(std::move(ch));
+						}
+					}
+					if (chunks.empty())
+						continue;
+
+					int T_max = 0;
+					for (const auto &ch : chunks)
+						if (ch.n_tilts > T_max) T_max = ch.n_tilts;
+					const int num_chunks = (int)chunks.size();
+
+					const size_t reserve_vram = std::max<size_t>(256ULL * 1024ULL * 1024ULL, baseMLO->requested_free_gpu_memory);
+					const size_t est_slot_bytes = (size_t)T_max * bytes_per_tilt;
+					int num_slots = (dbuf_mode >= 1 && num_chunks >= 2) ? 2 : 1;
+					if (num_slots == 2)
+					{
+						size_t free_mem = 0, total_mem = 0;
+						if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess ||
+						    free_mem < 2ULL * est_slot_bytes + reserve_vram)
+						{
+							cudaGetLastError();
+							num_slots = 1;
+						}
+					}
+
+					if (!gpu_cache->ensureSlotSyncObjects(0))
+						REPORT_ERROR("ERROR: Failed to create CUDA stream/events for Cryo-ET GPU --skip_align.");
+					if (num_slots == 2 && !gpu_cache->ensureSlotSyncObjects(1))
+						num_slots = 1;
+
+					cudaStream_t slot_streams[2] = { gpu_cache->streams[0], (num_slots == 2) ? gpu_cache->streams[1] : NULL };
+
+					// Per-GPU-thread host accumulators
+					std::vector<RFLOAT> thr_wsum_sigma2_noise((size_t)full_shells, 0.);
+					std::vector<RFLOAT> thr_wsum_ctf2((size_t)full_shells, 0.);
+					std::vector<RFLOAT> thr_wsum_pdf_class((size_t)K, 0.);
+					std::map<int, RFLOAT> thr_group_XA, thr_group_AA;
+					RFLOAT thr_sumw_group = 0.;
+					RFLOAT thr_wsum_sigma2_offset = 0.;
+					RFLOAT thr_avg_norm_correction = 0.;
+					RFLOAT thr_sum_dLL = 0.;
+					RFLOAT thr_sum_Pmax = 0.;
+
+					struct AllocFlushGuard
+					{
+						CudaCustomAllocator *alloc;
+						~AllocFlushGuard()
+						{
+							if (alloc != NULL) alloc->syncReadyEvents();
+						}
+					} alloc_flush_guard{ bundle->allocator };
+
+					const size_t full_pix = (size_t)fullY * (size_t)fullY;
+					const size_t full_fft_sz = (size_t)fullY * (size_t)fullX;
+					SkipAlignChunkSlot slots[2];
+					slots[0].allocate(
+							bundle->allocator, slot_streams[0],
+							T_max, K, imgSize, nr_shells, fullY, imgY, full_pix, full_fft_sz, full_shells,
+							/*chunk_gpu_prep=*/false, do_ctf, do_scale, need_xa_aa, ctf_premultiplied);
+					if (num_slots == 2)
+					{
+						try
+						{
+							slots[1].allocate(
+									bundle->allocator, slot_streams[1],
+									T_max, K, imgSize, nr_shells, fullY, imgY, full_pix, full_fft_sz, full_shells,
+									/*chunk_gpu_prep=*/false, do_ctf, do_scale, need_xa_aa, ctf_premultiplied);
+						}
+						catch (...)
+						{
+							cudaGetLastError();
+							slots[1].clear();
+							num_slots = 1;
+							slot_streams[1] = NULL;
+						}
+					}
+
+					struct SlotStreamSyncGuard
+					{
+						cudaStream_t s0, s1;
+						~SlotStreamSyncGuard()
+						{
+							if (s0 != NULL) cudaStreamSynchronize(s0);
+							if (s1 != NULL) cudaStreamSynchronize(s1);
+							cudaGetLastError();
+						}
+					} slot_sync_guard{ slot_streams[0], (num_slots == 2) ? slot_streams[1] : NULL };
+
+					std::vector<double> part_diff2((size_t)K, 0.0);
+					std::vector<double> weights_buf((size_t)K, 0.0);
+					std::vector<double> sorted_weights;
+					sorted_weights.reserve((size_t)K);
+
+					auto launchPhaseA = [&](int chunk_idx, int s)
+					{
+						const TomoChunkDesc &ch = chunks[(size_t)chunk_idx];
+						const int B_tilts = ch.n_tilts;
+						const size_t chunk_pix = (size_t)B_tilts * (size_t)imgSize;
+						SkipAlignChunkSlot &slot = slots[s];
+						cudaStream_t st = slot_streams[s];
+
+						// Pack all tilts of all whole particles in this chunk into pinned staging buffers
+						const int n_chunk_parts = ch.p_end - ch.p_start;
+						const int pack_threads = (active_gpus == 1 && n_chunk_parts >= 2 && baseMLO->nr_threads > 1)
+							? std::min(baseMLO->nr_threads, n_chunk_parts) : 1;
+
+						#pragma omp parallel for schedule(dynamic, 1) num_threads(pack_threads) if(pack_threads > 1)
+						for (int mp = 0; mp < n_chunk_parts; mp++)
+						{
+							const TomoSkipAlignPart &part = sub_parts[(size_t)(ch.p_start + mp)];
+							const int t_base = ch.part_tilt_offset[(size_t)mp];
+							for (int t = 0; t < part.nr_tilts; t++)
+							{
+								const int tb = t_base + t;
+								const size_t off = (size_t)tb * (size_t)imgSize;
+
+								XFLOAT *fr = slot.b_Fimg_r.getHostPtr() + off;
+								XFLOAT *fi = slot.b_Fimg_i.getHostPtr() + off;
+								const Complex *src_m = part.Fimg[(size_t)t].data;
+								for (int n = 0; n < imgSize; n++)
+								{
+									fr[n] = (XFLOAT)src_m[n].real;
+									fi[n] = (XFLOAT)src_m[n].imag;
+								}
+
+								XFLOAT *nmr = slot.b_Fimg_nm_r.getHostPtr() + off;
+								XFLOAT *nmi = slot.b_Fimg_nm_i.getHostPtr() + off;
+								const Complex *src_nm = part.Fimg_nomask[(size_t)t].data;
+								for (int n = 0; n < imgSize; n++)
+								{
+									nmr[n] = (XFLOAT)src_nm[n].real;
+									nmi[n] = (XFLOAT)src_nm[n].imag;
+								}
+
+								if (do_ctf)
+								{
+									XFLOAT *fc = slot.b_Fctf.getHostPtr() + off;
+									const RFLOAT *src_c = part.Fctf[(size_t)t].data;
+									for (int n = 0; n < imgSize; n++)
+										fc[n] = (XFLOAT)src_c[n];
+								}
+
+								XFLOAT *eu = slot.b_eulers.getHostPtr() + (size_t)tb * 6ULL;
+								const XFLOAT *src_eu = part.tilt_eulers_inv.data() + (size_t)t * 6ULL;
+								for (int k = 0; k < 6; k++)
+									eu[k] = src_eu[k];
+
+								slot.b_shift_x[tb] = part.tilt_shift_x[(size_t)t];
+								slot.b_shift_y[tb] = part.tilt_shift_y[(size_t)t];
+								slot.b_iclass_min[tb] = part.iclass_min;
+								slot.b_iclass_max[tb] = part.iclass_max;
+								if (do_scale)
+								{
+									slot.b_scale_raw[tb] = (XFLOAT)part.raw_scale;
+									slot.b_scale_clamped[tb] = (XFLOAT)part.clamped_scale;
+								}
+							}
+						}
+
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_r.getDevicePtr(), slot.b_Fimg_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_i.getDevicePtr(), slot.b_Fimg_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_nm_r.getDevicePtr(), slot.b_Fimg_nm_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_nm_i.getDevicePtr(), slot.b_Fimg_nm_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						if (do_ctf)
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fctf.getDevicePtr(), slot.b_Fctf.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_eulers.getDevicePtr(), slot.b_eulers.getHostPtr(), (size_t)B_tilts * 6ULL * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_shift_x.getDevicePtr(), slot.b_shift_x.getHostPtr(), (size_t)B_tilts * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_shift_y.getDevicePtr(), slot.b_shift_y.getHostPtr(), (size_t)B_tilts * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_min.getDevicePtr(), slot.b_iclass_min.getHostPtr(), (size_t)B_tilts * sizeof(int), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_max.getDevicePtr(), slot.b_iclass_max.getHostPtr(), (size_t)B_tilts * sizeof(int), cudaMemcpyHostToDevice, st));
+						if (do_scale)
+						{
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_raw.getDevicePtr(), slot.b_scale_raw.getHostPtr(), (size_t)B_tilts * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_clamped.getDevicePtr(), slot.b_scale_clamped.getHostPtr(), (size_t)B_tilts * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						}
+
+						// Kernel 1: Batched in-place 2D Fourier phase shift across all B_tilts (masked & unmasked)
+						dim3 shift_grid((unsigned)((imgSize + 255) / 256), (unsigned)B_tilts);
+						cuda_kernel_skip_align_shift_images<<<shift_grid, 256, 0, st>>>(
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								slot.b_Fimg_nm_r.getDevicePtr(),
+								slot.b_Fimg_nm_i.getDevicePtr(),
+								slot.b_shift_x.getDevicePtr(),
+								slot.b_shift_y.getDevicePtr(),
+								imgX, imgY, imgSize);
+						LAUNCH_HANDLE_ERROR(cudaGetLastError());
+
+						// Kernel 2: Batched 3D->2D projection + weighted squared differences across (B_tilts x K)
+						const XFLOAT *d_diff2_minv = (og_cache.d_Minvsigma2_diff2.getDevicePtr() != NULL)
+							? og_cache.d_Minvsigma2_diff2.getDevicePtr()
+							: og_cache.d_Minvsigma2.getDevicePtr();
+						const int diff2_r_max_out_2 = (og_cache.coarseY / 2) * (og_cache.coarseY / 2);
+						dim3 bk_grid((unsigned)B_tilts, (unsigned)K);
+						cuda_kernel_skip_align_diff2<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
+								og_cache.d_projs.getDevicePtr(),
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								apply_ctf_to_ref ? slot.b_Fctf.getDevicePtr() : NULL,
+								d_diff2_minv,
+								do_scale ? slot.b_scale_raw.getDevicePtr() : NULL,
+								slot.b_iclass_min.getDevicePtr(),
+								slot.b_iclass_max.getDevicePtr(),
+								og_cache.d_active_class.getDevicePtr(),
+								slot.b_diff2.getDevicePtr(),
+								imgX, imgY, imgSize, K, diff2_r_max_out_2);
+						LAUNCH_HANDLE_ERROR(cudaGetLastError());
+
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_diff2.getHostPtr(), slot.b_diff2.getDevicePtr(), (size_t)B_tilts * (size_t)K * sizeof(double), cudaMemcpyDeviceToHost, st));
+						DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_diff2[s], st));
+					};
+
+					auto computeWeightsAndLaunchPhaseB = [&](int chunk_idx, int s, bool wait_prev_bp, int prev_s)
+					{
+						const TomoChunkDesc &ch = chunks[(size_t)chunk_idx];
+						const int B_tilts = ch.n_tilts;
+						const int n_chunk_parts = ch.p_end - ch.p_start;
+						SkipAlignChunkSlot &slot = slots[s];
+						cudaStream_t st = slot_streams[s];
+
+						DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_diff2[s]));
+						memset(slot.b_norm_weights.getHostPtr(), 0, (size_t)B_tilts * (size_t)K * sizeof(XFLOAT));
+
+						for (int mp = 0; mp < n_chunk_parts; mp++)
+						{
+							const TomoSkipAlignPart &part = sub_parts[(size_t)(ch.p_start + mp)];
+							const int T_p = part.nr_tilts;
+							if (T_p <= 0)
+								continue;
+							const int t_base = ch.part_tilt_offset[(size_t)mp];
+
+							// Exact FP64 cross-tilt diff2 and highres_Xi2 summation
+							double half_highres = 0.0;
+							for (int t = 0; t < T_p; t++)
+								half_highres += 0.5 * (double)part.highres_Xi2[(size_t)t];
+
+							double min_diff2 = (double)LARGE_NUMBER;
+							double pdf_orientation_mean = 0.0;
+							unsigned long pdf_orientation_count = 0;
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								pdf_orientation_mean += (double)baseMLO->mymodel.pdf_class[c];
+								pdf_orientation_count++;
+								if (h_active_class[(size_t)c])
+								{
+									double sum_d2 = 0.0;
+									for (int t = 0; t < T_p; t++)
+										sum_d2 += slot.b_diff2[(size_t)(t_base + t) * (size_t)K + (size_t)c];
+									part_diff2[(size_t)c] = sum_d2;
+									const double tot_d2 = sum_d2 + half_highres;
+									if (tot_d2 < min_diff2)
+										min_diff2 = tot_d2;
+								}
+								else
+								{
+									part_diff2[(size_t)c] = -999.0;
+								}
+							}
+							if (pdf_orientation_count > 0)
+								pdf_orientation_mean /= (double)pdf_orientation_count;
+
+							// Exact 3D offset prior (matching convertAllSquaredDifferencesToWeights)
+							const double pix2 = (double)part.my_pixel_size * (double)part.my_pixel_size;
+							const double offset_x = (double)part.old_offset_x + (double)baseMLO->sampling.translations_x[part.metadata_offset];
+							const double offset_y = (double)part.old_offset_y + (double)baseMLO->sampling.translations_y[part.metadata_offset];
+							const double offset_z = (double)part.old_offset_z + (double)baseMLO->sampling.translations_z[part.metadata_offset];
+							double tdiff2 =
+								(offset_x - (double)part.prior_x) * (offset_x - (double)part.prior_x) / (-2. * (double)my_sigma2_offset_x) +
+								(offset_y - (double)part.prior_y) * (offset_y - (double)part.prior_y) / (-2. * (double)my_sigma2_offset_y) +
+								(offset_z - (double)part.prior_z) * (offset_z - (double)part.prior_z) / (-2. * (double)my_sigma2_offset_z);
+							tdiff2 *= pix2;
+							double pdf_offset_3d = 1.0;
+							if (my_sigma2_offset_x < 0.0001)
+								pdf_offset_3d = (tdiff2 > 0.) ? 0. : 1.;
+							else
+								pdf_offset_3d = exp(tdiff2) / (double)my_offset_norm;
+							if (pdf_offset_3d > 0.)
+								pdf_offset_3d = 1.0;
+
+							double sum_weight = 0.0;
+							sorted_weights.clear();
+							for (int c = 0; c < K; c++)
+								weights_buf[(size_t)c] = 0.0;
+
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								if (!h_active_class[(size_t)c])
+									continue;
+								double pdf_ori = (double)baseMLO->mymodel.pdf_class[c];
+								if (pdf_orientation_mean != 0.)
+									pdf_ori /= pdf_orientation_mean;
+
+								const double d = (part_diff2[(size_t)c] + half_highres) - min_diff2;
+								double w = pdf_ori * pdf_offset_3d;
+#ifdef RELION_SINGLE_PRECISION
+								if (d > 88.)
+									w = 0.;
+#else
+								if (d > 700.)
+									w = 0.;
+#endif
+								else
+									w *= exp(-d);
+
+								weights_buf[(size_t)c] = w;
+								sum_weight += w;
+								if (w > 0.)
+									sorted_weights.push_back(w);
+							}
+
+							if (sum_weight == 0. || !std::isfinite(sum_weight) || sorted_weights.empty())
+							{
+								std::cerr << " part_id= " << part.part_id
+								          << " exp_thisimage_sumweight= " << sum_weight
+								          << " exp_min_diff2= " << min_diff2 << std::endl;
+								REPORT_ERROR("ERROR!!! zero sum of weights....");
+							}
+
+							std::sort(sorted_weights.begin(), sorted_weights.end());
+							double frac_weight = 0.0;
+							double significant_weight = 0.0;
+							long int nr_sign = 0;
+							for (long int i = (long int)sorted_weights.size() - 1; i >= 0; i--)
+							{
+								if (baseMLO->maximum_significants > 0)
+								{
+									if (nr_sign < baseMLO->maximum_significants)
+									{
+										nr_sign++;
+										significant_weight = sorted_weights[(size_t)i];
+									}
+								}
+								else
+								{
+									nr_sign++;
+									significant_weight = sorted_weights[(size_t)i];
+								}
+								frac_weight += sorted_weights[(size_t)i];
+								if (frac_weight > (double)baseMLO->adaptive_fraction * sum_weight)
+									break;
+							}
+
+							double max_weight = -1.0;
+							int best_class = part.iclass_min;
+							const double shifted_off_x = (double)part.old_offset_x + (double)part.tx0;
+							const double shifted_off_y = (double)part.old_offset_y + (double)part.ty0;
+							const double shifted_off_z = (double)part.old_offset_z + (double)part.tz0;
+							const double diffx = (double)part.prior_x - shifted_off_x;
+							const double diffy = (double)part.prior_y - shifted_off_y;
+							const double diffz = (double)part.prior_z - shifted_off_z;
+							const double offset_sq_A2_3d = pix2 * (diffx * diffx + diffy * diffy + diffz * diffz);
+							const double Tp_d = (double)T_p;
+
+							for (int c = part.iclass_min; c <= part.iclass_max; c++)
+							{
+								if (weights_buf[(size_t)c] >= significant_weight)
+								{
+									const double nw = weights_buf[(size_t)c] / sum_weight;
+									const XFLOAT nw_xf = (XFLOAT)nw;
+									for (int t = 0; t < T_p; t++)
+										slot.b_norm_weights[(size_t)(t_base + t) * (size_t)K + (size_t)c] = nw_xf;
+
+									thr_sumw_group += Tp_d * nw;
+									thr_wsum_pdf_class[(size_t)c] += Tp_d * nw;
+									thr_wsum_sigma2_offset += Tp_d * nw * offset_sq_A2_3d;
+
+									if (nw > max_weight)
+									{
+										max_weight = nw;
+										best_class = c;
+									}
+								}
+							}
+
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)nr_sign;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT) = part.rot;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT) = part.tilt;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI) = part.psi;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_XOFF) = (RFLOAT)shifted_off_x;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_YOFF) = (RFLOAT)shifted_off_y;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ZOFF) = (RFLOAT)shifted_off_z;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CLASS) = (RFLOAT)(best_class + 1);
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PMAX) = (RFLOAT)max_weight;
+
+							const double dLL = log(sum_weight) - min_diff2 - Tp_d * (double)logsigma2_og;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_DLL) = (RFLOAT)dLL;
+							thr_sum_dLL += dLL;
+							thr_sum_Pmax += Tp_d * max_weight;
+						}
+
+						// Upload normalized weights, zero reduction buffers, and launch fused wavg + 3D backproject kernel
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_norm_weights.getDevicePtr(), slot.b_norm_weights.getHostPtr(), (size_t)B_tilts * (size_t)K * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_wsum_sigma2.getDevicePtr(), 0, (size_t)nr_shells * sizeof(double), st));
+						DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_norm_corr.getDevicePtr(), 0, (size_t)B_tilts * sizeof(double), st));
+						if (need_xa_aa)
+						{
+							DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_XA.getDevicePtr(), 0, (size_t)B_tilts * sizeof(double), st));
+							DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_AA.getDevicePtr(), 0, (size_t)B_tilts * sizeof(double), st));
+						}
+
+						if (wait_prev_bp)
+							DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(st, gpu_cache->ev_bp_done[prev_s], 0));
+
+						dim3 bk_grid((unsigned)B_tilts, (unsigned)K);
+						cuda_kernel_skip_align_wavg_bp<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
+								og_cache.d_projs.getDevicePtr(),
+								og_cache.d_bps.getDevicePtr(),
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								slot.b_Fimg_nm_r.getDevicePtr(),
+								slot.b_Fimg_nm_i.getDevicePtr(),
+								do_ctf ? slot.b_Fctf.getDevicePtr() : NULL,
+								og_cache.d_Minvsigma2.getDevicePtr(),
+								og_cache.d_Mresol.getDevicePtr(),
+								do_scale ? slot.b_scale_clamped.getDevicePtr() : NULL,
+								slot.b_norm_weights.getDevicePtr(),
+								need_xa_aa ? og_cache.d_dvp_gt3.getDevicePtr() : NULL,
+								slot.b_wsum_sigma2.getDevicePtr(),
+								slot.b_norm_corr.getDevicePtr(),
+								need_xa_aa ? slot.b_XA.getDevicePtr() : NULL,
+								need_xa_aa ? slot.b_AA.getDevicePtr() : NULL,
+								dc_invsigma2,
+								imgX, imgY, imgSize, nr_shells, K,
+								apply_ctf_to_ref, do_ctf, ctf_premultiplied, do_pps);
+						LAUNCH_HANDLE_ERROR(cudaGetLastError());
+						DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_bp_done[s], st));
+
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_wsum_sigma2.getHostPtr(), slot.b_wsum_sigma2.getDevicePtr(), (size_t)nr_shells * sizeof(double), cudaMemcpyDeviceToHost, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_norm_corr.getHostPtr(), slot.b_norm_corr.getDevicePtr(), (size_t)B_tilts * sizeof(double), cudaMemcpyDeviceToHost, st));
+						if (need_xa_aa)
+						{
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_XA.getHostPtr(), slot.b_XA.getDevicePtr(), (size_t)B_tilts * sizeof(double), cudaMemcpyDeviceToHost, st));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_AA.getHostPtr(), slot.b_AA.getDevicePtr(), (size_t)B_tilts * sizeof(double), cudaMemcpyDeviceToHost, st));
+						}
+						DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_done[s], st));
+					};
+
+					auto finalizePhaseC = [&](int chunk_idx, int s)
+					{
+						const TomoChunkDesc &ch = chunks[(size_t)chunk_idx];
+						const int n_chunk_parts = ch.p_end - ch.p_start;
+						SkipAlignChunkSlot &slot = slots[s];
+
+						DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_done[s]));
+
+						for (int sh = 0; sh < nr_shells; sh++)
+							thr_wsum_sigma2_noise[(size_t)sh] += slot.b_wsum_sigma2[sh];
+
+						for (int mp = 0; mp < n_chunk_parts; mp++)
+						{
+							const TomoSkipAlignPart &part = sub_parts[(size_t)(ch.p_start + mp)];
+							const int T_p = part.nr_tilts;
+							if (T_p <= 0)
+								continue;
+							const int t_base = ch.part_tilt_offset[(size_t)mp];
+
+							double wsum_norm_p = 0.0;
+							double XA_p = 0.0;
+							double AA_p = 0.0;
+							for (int t = 0; t < T_p; t++)
+							{
+								wsum_norm_p += slot.b_norm_corr[t_base + t];
+								if (need_xa_aa)
+								{
+									XA_p += slot.b_XA[t_base + t];
+									AA_p += slot.b_AA[t_base + t];
+								}
+							}
+
+							// Isolated live numerical self-check (RELION_TOMO_SKIP_ALIGN_GPU=2) vs exact Stock CPU math
+							if (tomo_gpu_mode == 2 && tomo_self_chk_ctr.fetch_add(1, std::memory_order_relaxed) < 2)
+							{
+								Matrix2D<RFLOAT> A_base_chk;
+								Euler_angles2matrix(part.rot, part.tilt, part.psi, A_base_chk, false);
+								const RFLOAT s3x = part.tx0 + part.old_offset_x;
+								const RFLOAT s3y = part.ty0 + part.old_offset_y;
+								const RFLOAT s3z = part.tz0 + part.old_offset_z;
+
+								const int diff2_y = eff_coarseY;
+								const int diff2_x = diff2_y / 2 + 1;
+								const int diff2_rmax2 = (diff2_y / 2) * (diff2_y / 2);
+								const MultidimArray<int> &mresol_d2 = (diff2_y < imgY) ? baseMLO->Mresol_coarse[og] : baseMLO->Mresol_fine[og];
+								const int sig_sz_chk = XSIZE(baseMLO->mymodel.sigma2_noise[og]);
+
+								std::vector<double> ref_diff2((size_t)K, 0.0);
+								MultidimArray<Complex> Fref_tmp(imgY, imgX), Fsh_tmp(imgY, imgX);
+
+								for (int t = 0; t < T_p; t++)
+								{
+									Matrix2D<RFLOAT> A_img = baseMLO->mydata.getRotationMatrix(part.part_id, t) * A_base_chk;
+									A_img = baseMLO->mydata.obsModel.applyAnisoMag(A_img, og);
+									A_img = baseMLO->mydata.obsModel.applyScaleDifference(A_img, og, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
+
+									RFLOAT sx = 0., sy = 0., sz = 0.;
+									baseMLO->mydata.getTranslationInTiltSeries(part.part_id, t, s3x, s3y, s3z, sx, sy, sz);
+									MultidimArray<Complex> &src_fimg = const_cast<MultidimArray<Complex> &>(part.Fimg[(size_t)t]);
+									shiftImageInFourierTransform(src_fimg, Fsh_tmp, (RFLOAT)baseMLO->mymodel.ori_size, sx, sy);
+
+									for (int c = part.iclass_min; c <= part.iclass_max; c++)
+									{
+										if (!h_active_class[(size_t)c]) continue;
+										Fref_tmp.initZeros();
+										baseMLO->mymodel.PPref[c].get2DFourierTransform(Fref_tmp, A_img);
+										const double sc_r = do_scale ? (double)part.raw_scale : 1.0;
+										double d2_tc = 0.0;
+										for (int y = 0; y < imgY; y++)
+										{
+											const int ip = (y < imgX) ? y : (y - imgY);
+											const bool y_in = (diff2_y == imgY) || (ip >= diff2_x - diff2_y && ip < diff2_x);
+											const int yc = (diff2_y == imgY) ? y : ((ip >= 0) ? ip : (diff2_y + ip));
+											for (int x = 0; x < imgX; x++)
+											{
+												if (!y_in || x >= diff2_x) continue;
+												const int ires_c = (diff2_y == imgY) ? mresol_d2.data[y * imgX + x] : mresol_d2.data[yc * diff2_x + x];
+												const int ires_rm = ROUND(remap_image_sizes * ires_c);
+												if (ires_c <= 0 || ires_rm >= sig_sz_chk) continue;
+												const double invs2 = 1.0 / (baseMLO->sigma2_fudge * (double)DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[og], ires_rm));
+												const int n = y * imgX + x;
+												// Match coarse-windowed Projector::project cutoff (x^2 + y^2 <= (diff2_y/2)^2) under --strict_highres_exp
+												const bool in_ref_r = (x * x + ip * ip <= diff2_rmax2);
+												double rr = in_ref_r ? (double)Fref_tmp.data[n].real : 0.0;
+												double ri = in_ref_r ? (double)Fref_tmp.data[n].imag : 0.0;
+												if (apply_ctf_to_ref)
+												{
+													const double cv = (double)part.Fctf[(size_t)t].data[n];
+													rr *= cv; ri *= cv;
+												}
+												rr *= sc_r; ri *= sc_r;
+												const double dr = rr - (double)Fsh_tmp.data[n].real;
+												const double di = ri - (double)Fsh_tmp.data[n].imag;
+												d2_tc += 0.5 * (dr * dr + di * di) * invs2;
+											}
+										}
+										ref_diff2[(size_t)c] += d2_tc;
+									}
+								}
+
+								double max_rel_d2 = 0.0;
+								for (int c = part.iclass_min; c <= part.iclass_max; c++)
+								{
+									if (!h_active_class[(size_t)c]) continue;
+									double gpu_d2 = 0.0;
+									for (int t = 0; t < T_p; t++)
+										gpu_d2 += slot.b_diff2[(size_t)(t_base + t) * (size_t)K + (size_t)c];
+									const double rel = std::fabs(gpu_d2 - ref_diff2[(size_t)c]) / std::max(1.0, std::fabs(ref_diff2[(size_t)c]));
+									if (!std::isfinite(gpu_d2) || rel > max_rel_d2) max_rel_d2 = rel;
+								}
+
+								// Compare wsum_norm_p (low-res weighted residual sum across all tilts & significant classes)
+								double ref_wsum_norm = 0.0;
+								for (int t = 0; t < T_p; t++)
+								{
+									Matrix2D<RFLOAT> A_img = baseMLO->mydata.getRotationMatrix(part.part_id, t) * A_base_chk;
+									A_img = baseMLO->mydata.obsModel.applyAnisoMag(A_img, og);
+									A_img = baseMLO->mydata.obsModel.applyScaleDifference(A_img, og, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
+									RFLOAT sx = 0., sy = 0., sz = 0.;
+									baseMLO->mydata.getTranslationInTiltSeries(part.part_id, t, s3x, s3y, s3z, sx, sy, sz);
+									MultidimArray<Complex> &src_fimg = const_cast<MultidimArray<Complex> &>(part.Fimg[(size_t)t]);
+									shiftImageInFourierTransform(src_fimg, Fsh_tmp, (RFLOAT)baseMLO->mymodel.ori_size, sx, sy);
+									for (int c = part.iclass_min; c <= part.iclass_max; c++)
+									{
+										const double nw = (double)slot.b_norm_weights[(size_t)(t_base + t) * (size_t)K + (size_t)c];
+										if (nw <= 0.0) continue;
+										Fref_tmp.initZeros();
+										baseMLO->mymodel.PPref[c].get2DFourierTransform(Fref_tmp, A_img);
+										const double sc_c = do_scale ? (double)part.clamped_scale : 1.0;
+										for (int n = 0; n < imgSize; n++)
+										{
+											if (mresol_src[n] <= -1) continue;
+											double rr = (double)Fref_tmp.data[n].real;
+											double ri = (double)Fref_tmp.data[n].imag;
+											if (apply_ctf_to_ref)
+											{
+												const double cv = (double)part.Fctf[(size_t)t].data[n];
+												rr *= cv; ri *= cv;
+											}
+											rr *= sc_c; ri *= sc_c;
+											const double dr = rr - (double)Fsh_tmp.data[n].real;
+											const double di = ri - (double)Fsh_tmp.data[n].imag;
+											ref_wsum_norm += nw * (dr * dr + di * di);
+										}
+									}
+								}
+								const double rel_norm = std::fabs(wsum_norm_p - ref_wsum_norm) / std::max(1.0, std::fabs(ref_wsum_norm));
+								// Under FP32 CUDA, AccProjectorKernel uses hardware tex3D (9-bit / 1/256 fractional weight quantization);
+								// unpadded (--pad 1) Fourier grids have steeper inter-voxel gradients (~3-4e-3) than padded (--pad >= 2, <5e-4).
+								const double tol = (sizeof(XFLOAT) == sizeof(double))
+									? 1e-10
+									: ((baseMLO->mymodel.padding_factor < (RFLOAT)1.5) ? 5e-3 : 5e-4);
+								if (!std::isfinite(max_rel_d2) || !std::isfinite(rel_norm) || max_rel_d2 > tol || rel_norm > tol)
+								{
+									std::ostringstream oss;
+									oss << "RELION_TOMO_SKIP_ALIGN_GPU=2 self-check FAILED (part_id=" << part.part_id
+									    << ", tilts=" << T_p << ", max_rel_diff2=" << max_rel_d2
+									    << ", rel_wsum_norm=" << rel_norm << ", tol=" << tol << ")";
+									REPORT_ERROR(oss.str());
+								}
+								#pragma omp critical(SkipAlign_global)
+								{
+									std::cout << " [RELION_TOMO_SKIP_ALIGN_GPU=2] PASS (part_id=" << part.part_id
+									          << ", tilts=" << T_p << ", max_rel_diff2=" << max_rel_d2
+									          << ", rel_wsum_norm=" << rel_norm << ", tol=" << tol << ")" << std::endl;
+								}
+							}
+
+							if (imgY < fullY)
+							{
+								for (int t = 0; t < T_p; t++)
+								{
+									for (int ires = nr_shells; ires < full_shells; ires++)
+									{
+										const RFLOAT pval = DIRECT_A1D_ELEM(part.power_imgs[(size_t)t], ires);
+										thr_wsum_sigma2_noise[(size_t)ires] += pval;
+										wsum_norm_p += (double)pval;
+									}
+								}
+							}
+
+							if (do_norm)
+							{
+								RFLOAT old_norm = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NORM);
+								old_norm /= baseMLO->mymodel.avg_norm_correction;
+								const RFLOAT normcorr = old_norm * sqrt(wsum_norm_p * 2.);
+								thr_avg_norm_correction += normcorr;
+								DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NORM) = normcorr;
+								if (normcorr > 10.)
+								{
+									#pragma omp critical(SkipAlign_global)
+									{
+										std::cout << " WARNING: norm_correction= " << normcorr
+										          << " for particle " << part.part_id << " in group " << part.group_id + 1
+										          << "; Are your groups large enough?  Or is the reference on the correct greyscale?" << std::endl;
+									}
+								}
+							}
+
+							if (do_pps)
+							{
+								const RFLOAT old_kfac = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CTF_KFACTOR);
+								DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CTF_KFACTOR) =
+									baseMLO->computeUpdatedPerParticleScale(old_kfac, XA_p, AA_p);
+							}
+							else if (do_scale)
+							{
+								// Divide by clamped_scale (exact match with SPA GPU --skip_align; avoids Inf/NaN when raw_scale <= 0)
+								const double csc = (double)part.clamped_scale;
+								thr_group_XA[part.group_id] += XA_p / csc;
+								thr_group_AA[part.group_id] += AA_p / (csc * csc);
+							}
+
+							if (ctf_premultiplied)
+							{
+								const RFLOAT myscale = XMIPP_MAX(0.001, baseMLO->mymodel.scale_correction[part.group_id]);
+								for (int t = 0; t < T_p; t++)
+								{
+									const RFLOAT *fc_src = part.Fctf[(size_t)t].data;
+									for (int n = 0; n < imgSize; n++)
+									{
+										const int ires = mresol_src[n];
+										if (ires > -1)
+											thr_wsum_ctf2[(size_t)ires] += myscale * fc_src[n];
+									}
+								}
+							}
+						}
+					};
+
+					if (num_slots == 2 && num_chunks >= 2)
+					{
+						launchPhaseA(0, 0);
+						for (int chunk_idx = 0; chunk_idx < num_chunks; chunk_idx++)
+						{
+							const int s = chunk_idx & 1;
+							const int other = 1 - s;
+							computeWeightsAndLaunchPhaseB(chunk_idx, s, (chunk_idx > 0), other);
+							if (chunk_idx > 0)
+								finalizePhaseC(chunk_idx - 1, other);
+							if (chunk_idx + 1 < num_chunks)
+								launchPhaseA(chunk_idx + 1, other);
+						}
+						finalizePhaseC(num_chunks - 1, (num_chunks - 1) & 1);
+					}
+					else
+					{
+						for (int chunk_idx = 0; chunk_idx < num_chunks; chunk_idx++)
+						{
+							launchPhaseA(chunk_idx, 0);
+							computeWeightsAndLaunchPhaseB(chunk_idx, 0, false, 0);
+							finalizePhaseC(chunk_idx, 0);
+						}
+					}
+
+					// Merge per-GPU-thread weighted sums into baseMLO->wsum_model
+					#pragma omp critical(SkipAlign_global)
+					{
+						const int dst_sig_sz = XSIZE(baseMLO->wsum_model.sigma2_noise[og]);
+						for (int i = 0; i < full_shells; i++)
+						{
+							const int i_resam = ROUND(i * remap_image_sizes);
+							if (i_resam < dst_sig_sz)
+							{
+								DIRECT_A1D_ELEM(baseMLO->wsum_model.sigma2_noise[og], i_resam) += thr_wsum_sigma2_noise[(size_t)i];
+								DIRECT_A1D_ELEM(baseMLO->wsum_model.sumw_ctf2[og], i_resam) += thr_wsum_ctf2[(size_t)i];
+							}
+						}
+						baseMLO->wsum_model.sumw_group[og] += thr_sumw_group;
+						if (do_scale)
+						{
+							for (const auto &gkv : thr_group_XA)
+								baseMLO->wsum_model.wsum_signal_product[gkv.first] += gkv.second;
+							for (const auto &gkv : thr_group_AA)
+								baseMLO->wsum_model.wsum_reference_power[gkv.first] += gkv.second;
+						}
+						for (int c = 0; c < K; c++)
+							baseMLO->wsum_model.pdf_class[c] += thr_wsum_pdf_class[(size_t)c];
+						baseMLO->wsum_model.sigma2_offset += thr_wsum_sigma2_offset;
+						if (do_norm)
+							baseMLO->wsum_model.avg_norm_correction += thr_avg_norm_correction;
+						baseMLO->wsum_model.LL += thr_sum_dLL;
+						baseMLO->wsum_model.ave_Pmax += thr_sum_Pmax;
+					}
+				}
+				catch (RelionError XE)
+				{
+					#pragma omp critical(SkipAlign_global)
+					{
+						if (baseMLO->threadException == NULL)
+						{
+							RelionError *gE = new RelionError(XE.msg, XE.file, XE.line);
+							gE->msg = XE.msg;
+							baseMLO->threadException = gE;
+						}
+					}
+				}
+				catch (const std::exception &e)
+				{
+					#pragma omp critical(SkipAlign_global)
+					{
+						if (baseMLO->threadException == NULL)
+						{
+							RelionError *gE = new RelionError(std::string(e.what()), __FILE__, __LINE__);
+							baseMLO->threadException = gE;
+						}
+					}
+				}
+				if (bundle != NULL && bundle->allocator != NULL)
+					bundle->allocator->flushThreadCache();
+			} // end active_gpus
+
+			if (baseMLO->threadException != NULL)
+				return;
+
+			sub_begin = sub_end;
+		} // end sub-batch loop
+	} // end og_groups
+}
+
+} // anonymous namespace
+
 void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_first_part_id, long int my_last_part_id)
 {
+	if (baseMLO->mydata.is_tomo)
+	{
+		cudaExpectationSomeParticlesSkipAlignTomo(baseMLO, my_first_part_id, my_last_part_id);
+		return;
+	}
+
 	const long int n_pool = my_last_part_id - my_first_part_id + 1;
 	if (n_pool <= 0)
 		return;

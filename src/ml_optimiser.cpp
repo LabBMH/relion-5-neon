@@ -3824,17 +3824,20 @@ void MlOptimiser::initialiseGeneral(int rank)
 
     if (do_gpu_skip_align)
     {
-        // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D and 3D references)
+        // Rank-consistent eligibility check for batched CUDA GPU --skip_align (2D/3D SPA + 3D STA Mode A)
         const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
         const bool helical_skip_ok = (!is_helical_seg || (relion_helix::gpuOptMode() > 0 && !relionHelixStockBugCompat()));
         const int skip_align_ext_mode = neon_env::mode("RELION_SKIP_ALIGN_EXT", 1, 2);
+        const int tomo_skip_align_gpu_mode = neon_env::mode("RELION_TOMO_SKIP_ALIGN_GPU", 1, 2);
         const bool strict_highres_ok = (strict_highres_exp <= 0. || skip_align_ext_mode > 0);
         const bool stock_parity_off = !neon_env::stockParity();
+        const bool tomo_skip_ok = (!mydata.is_tomo ||
+            (mymodel.data_dim == 2 && mymodel.ref_dim == 3 && !do_helical_refine && tomo_skip_align_gpu_mode > 0));
         const bool gpu_skip_align_eligible =
             stock_parity_off &&
             do_skip_align && !do_skip_rotate &&
             (mymodel.ref_dim == 3 || mymodel.ref_dim == 2) && mymodel.data_dim == 2 &&
-            !mydata.is_tomo && mymodel.nr_bodies == 1 &&
+            tomo_skip_ok && mymodel.nr_bodies == 1 &&
             helical_skip_ok && !gradient_refine && !do_som &&
             do_map && !do_skip_maximization &&
             mymodel.interpolator == TRILINEAR &&
@@ -3843,7 +3846,15 @@ void MlOptimiser::initialiseGeneral(int rank)
         {
             std::vector<std::string> reasons;
             if (!stock_parity_off) reasons.push_back("RELION_STOCK_PARITY=1");
-            if (mydata.is_tomo) reasons.push_back("Cryo-ET / tomography (--ios / --tomograms)");
+            if (mydata.is_tomo && !tomo_skip_ok)
+            {
+                if (mymodel.data_dim == 2 && do_helical_refine)
+                    reasons.push_back("Cryo-ET helical tomography (--ios --helix)");
+                else if (mymodel.data_dim == 2 && mymodel.ref_dim != 3)
+                    reasons.push_back("Cryo-ET with non-3D reference (ref_dim=" + integerToString(mymodel.ref_dim) + ")");
+                else if (mymodel.data_dim == 2 && stock_parity_off && tomo_skip_align_gpu_mode == 0)
+                    reasons.push_back("RELION_TOMO_SKIP_ALIGN_GPU=0");
+            }
             if (mymodel.data_dim != 2) reasons.push_back("3D subtomogram volumes (data_dim=" + integerToString(mymodel.data_dim) + ")");
             if (mymodel.ref_dim != 2 && mymodel.ref_dim != 3) reasons.push_back("unsupported ref_dim=" + integerToString(mymodel.ref_dim));
             if (mymodel.nr_bodies != 1) reasons.push_back("multi-body refinement (nr_bodies=" + integerToString(mymodel.nr_bodies) + ")");
@@ -3873,7 +3884,10 @@ void MlOptimiser::initialiseGeneral(int rank)
         }
         else if (rank == 0 && verb > 0)
         {
-            std::cout << " Using batched CUDA GPU acceleration for " << mymodel.ref_dim << "D classification with --skip_align." << std::endl;
+            if (mydata.is_tomo)
+                std::cout << " Using batched CUDA GPU acceleration for 3D Cryo-ET / subtomogram classification with --skip_align (Mode A 2D tilt stacks)." << std::endl;
+            else
+                std::cout << " Using batched CUDA GPU acceleration for " << mymodel.ref_dim << "D classification with --skip_align." << std::endl;
         }
     }
 

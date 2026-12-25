@@ -99,6 +99,10 @@ if (Python3_FOUND)
 			COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_refine_gpu_vs_cpu.py ${RELION_TEST_BIN_DIR})
 		set_tests_properties(cli_refine_gpu_vs_cpu PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
+		add_test(NAME cli_tomo_skip_align_gpu
+			COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_tomo_skip_align_gpu.py ${RELION_TEST_BIN_DIR})
+		set_tests_properties(cli_tomo_skip_align_gpu PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+
 		if (UNIX AND NOT APPLE)
 			add_library(cuda_fault_shim SHARED ${RELION_CLI_DIR}/cuda_fault_shim.c)
 			target_link_libraries(cuda_fault_shim ${CMAKE_DL_LIBS})
