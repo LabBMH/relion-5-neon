@@ -423,7 +423,7 @@ def main():
         assert out_g3.count("[RELION_TOMO_SKIP_ALIGN_GPU=2] PASS") >= 4, f"Missing self-check PASS:\n{out_g3[-2000:]}"
         verify_gpu_vs_cpu(cpu3, gpu3, 2, 3, "pad1_strict_nozeromask", min_cc=0.995, rel_tol=1e-2)
 
-        # Case 3: RELION_TOMO_SKIP_ALIGN_GPU=0 --gpu 0 -> 0 MiB GPU context & explicit fallback reason
+        # Case 4: RELION_TOMO_SKIP_ALIGN_GPU=0 --gpu 0 -> 0 MiB GPU context & explicit fallback reason
         fb_prefix = os.path.join(tmp, "fb0")
         out_fb, saw_gpu = poll_process_gpu_pids(
             base_args + ["--o", fb_prefix, "--gpu", "0"],
