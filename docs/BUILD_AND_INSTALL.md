@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Helical User Guide](HELICAL_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Benchmarks](BENCHMARKS.md)
 
-This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.12`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs as well as CPU-only systems (`-DCUDA=OFF` with 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch), optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
+This guide covers installing Linux prerequisites, building **RELION-5 Neon (`v5.0.13`)** from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs as well as CPU-only systems (`-DCUDA=OFF` with 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch), optionally building all out-of-process companion tools (`neon_tools/`, including the isolated GPL-3.0 Warp/WarpTools environment), and validating your installation.
 
 ---
 
@@ -115,7 +115,7 @@ make -j$(nproc)
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-Expected result on CUDA builds: **`10/10` CTest suites PASS** (`98` Catch2 CPU/GPU test cases across `relion_tests_cpu` [88] and `relion_tests_gpu` [10], `relion_mpi_tests_np2`, `relion_mpi_tests_np2_bad_shm`, and 6 end-to-end CLI regression tests under `tests/cli/`, covering `neon_env` parsing, GPU allocator 8-thread stress, SPA CPU polishing, helical GPU/CPU regressions, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` built-in Catch2 `job.star` checks; full external GUI interop additionally verifies `42/42` Stock RELION 5.1.1 default `job.star` files). On `-DCUDA=OFF` builds, GPU-only tests cleanly skip (`rc=77`). Optional Python tool unit tests (`58/58` across `neon_tools/{tests,topaz/tests,neon_diag/tests,warp/tests}`) can also be run via `python3 -m unittest discover`.
+Expected result on CUDA builds: **`12/12` CTest suites PASS** (`99` Catch2 CPU/GPU test cases across `relion_tests_cpu` [89] and `relion_tests_gpu` [10], `relion_mpi_tests_np2`, `relion_mpi_tests_np2_bad_shm`, and 8 end-to-end CLI regression tests under `tests/cli/`, covering `neon_env` parsing, zero-idle-context GPU fallback hygiene, Cryo-ET / STA Mode A GPU `--skip_align`, GPU allocator 8-thread stress, SPA CPU polishing, helical GPU/CPU regressions, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and `38/38` built-in Catch2 `job.star` checks; full external GUI interop additionally verifies `42/42` Stock RELION 5.1.1 default `job.star` files). On `-DCUDA=OFF` builds, GPU-only tests cleanly skip (`rc=77`). Optional Python tool unit tests (`58/58` across `neon_tools/{tests,topaz/tests,neon_diag/tests,warp/tests}`) can also be run via `python3 -m unittest discover`.
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

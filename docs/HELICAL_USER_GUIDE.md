@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Technical Overview](TECHNICAL_OVERVIEW.md) | [Issues & Bottlenecks](ISSUES_AND_BOTTLENECKS.md)
 
-This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.0.12`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), `v5.0.10-v5.0.11` helical hardening (`relion_helix_inimodel2d`, `RELION_INIT_PAR` helical priors, and `relion_particle_symmetry_expand --helix` `z = 0` original-particle retention), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
+This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.0.13`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), `v5.0.10-v5.0.11` helical hardening (`relion_helix_inimodel2d`, `RELION_INIT_PAR` helical priors, and `relion_particle_symmetry_expand --helix` `z = 0` original-particle retention), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
 
 ---
 
