@@ -347,14 +347,23 @@ def verify_gpu_vs_cpu(cpu_prefix, gpu_prefix, n_iter, K, label, min_cc=0.9999, r
     g_ll = float(gm["_rlnLogLikelihood"])
     rel_pmax = abs(c_pmax - g_pmax) / max(1e-6, abs(c_pmax))
     rel_ll = abs(c_ll - g_ll) / max(1.0, abs(c_ll))
+    _, c_grps = parse_star_table(f"{cpu_prefix}_it{n_iter:03d}_model.star", "data_model_groups")
+    _, g_grps = parse_star_table(f"{gpu_prefix}_it{n_iter:03d}_model.star", "data_model_groups")
+    assert len(c_grps) == len(g_grps) and len(c_grps) > 0
+    max_scale_rel = max(
+        abs(float(cg["_rlnGroupScaleCorrection"]) - float(gg["_rlnGroupScaleCorrection"]))
+        / max(1e-6, abs(float(cg["_rlnGroupScaleCorrection"])))
+        for cg, gg in zip(c_grps, g_grps)
+    )
     print(
         f"[{label}] max_dz={max_dz:.2e} max_dp={max_dp:.2e} max_dll_rel={max_dll_rel:.2e} "
-        f"max_norm_rel={max_norm_rel:.2e} ave_Pmax(cpu={c_pmax:.6f},gpu={g_pmax:.6f},rel={rel_pmax:.2e}) "
-        f"LL_rel={rel_ll:.2e}"
+        f"max_norm_rel={max_norm_rel:.2e} max_scale_rel={max_scale_rel:.2e} "
+        f"ave_Pmax(cpu={c_pmax:.6f},gpu={g_pmax:.6f},rel={rel_pmax:.2e}) LL_rel={rel_ll:.2e}"
     )
     assert max_dp < rel_tol, f"[{label}] Pmax diff too large: {max_dp}"
     assert max_dll_rel < rel_tol, f"[{label}] dLL rel diff too large: {max_dll_rel}"
     assert max_norm_rel < rel_tol, f"[{label}] NormCorrection rel diff too large: {max_norm_rel}"
+    assert max_scale_rel < rel_tol, f"[{label}] GroupScaleCorrection rel diff too large: {max_scale_rel}"
     assert rel_pmax < rel_tol, f"[{label}] _rlnAveragePmax mismatch: cpu={c_pmax} gpu={g_pmax}"
     assert rel_ll < rel_tol, f"[{label}] _rlnLogLikelihood mismatch: cpu={c_ll} gpu={g_ll}"
 
@@ -370,12 +379,13 @@ def main():
     try:
         ios_star, ref_mrc = build_synthetic_sta_mode_a(tmp, box=24, angpix=2.0, n_particles=18)
 
-        # Case 1: Standard --pad 2 --zero_mask, K=3, 2 iters, RELION_TOMO_SKIP_ALIGN_GPU=2
+        # Case 1: Standard --pad 2 --zero_mask --norm --scale, K=3, 2 iters, RELION_TOMO_SKIP_ALIGN_GPU=2
         base_args = [
             refine_bin,
             "--ios", ios_star, "--ref", ref_mrc,
             "--K", "3", "--sym", "C1", "--iter", "2", "--skip_align",
-            "--particle_diameter", "40", "--ctf", "--pad", "2", "--zero_mask", "--dont_check_norm",
+            "--particle_diameter", "40", "--ctf", "--pad", "2", "--zero_mask",
+            "--norm", "--scale", "--dont_check_norm",
             "--j", "2", "--pool", "18", "--dont_combine_weights_via_disc",
             "--random_seed", "42",
         ]
