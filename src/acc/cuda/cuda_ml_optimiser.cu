@@ -2643,8 +2643,9 @@ static void cudaExpectationSomeParticlesSkipAlignTomo(
 								const double rel_norm = std::fabs(wsum_norm_p - ref_wsum_norm) / std::max(1.0, std::fabs(ref_wsum_norm));
 								// Under FP32 CUDA, AccProjectorKernel uses hardware tex3D (9-bit / 1/256 fractional weight quantization);
 								// unpadded (--pad 1) Fourier grids have steeper inter-voxel gradients (~3-4e-3) than padded (--pad >= 2, <5e-4).
+								// Under ACC_DOUBLE_PRECISION, Stock AccProjectorKernel::sample3D truncates r2 to int on the r_max boundary shell (~1e-6).
 								const double tol = (sizeof(XFLOAT) == sizeof(double))
-									? 1e-10
+									? 1e-5
 									: ((baseMLO->mymodel.padding_factor < (RFLOAT)1.5) ? 5e-3 : 5e-4);
 								if (!std::isfinite(max_rel_d2) || !std::isfinite(rel_norm) || max_rel_d2 > tol || rel_norm > tol)
 								{
