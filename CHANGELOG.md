@@ -2,7 +2,7 @@
 
 All notable changes in **RELION-5 Neon** relative to upstream **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) are documented here.
 
-## [Unreleased]
+## [v5.1.1] - 2026-12-26
 
 ### GUI & Untested Coverage Hardening
 - **Live `Xvfb` GUI Audit & `11` Confirmed GUI Fixes**: Audited all `45/45` (`22` SPA + `23` Tomo-mode) `JobWindow` tabs live under `Xvfb` (`159` non-default Neon option round-trips and `4,354` emitted CLI flags with `0` misspelled flags), renamed `Neon -> Tools` to **`Neon -> Tools and Diagnostics`**, added automatic `DEFAULTCTFFINDLOCATION` (`/public/EM/ctffind/ctffind.exe`) binary discovery in `src/ctffind_runner.cpp` (`RELION_CTFFIND_EXECUTABLE` -> `ctffind5_neon` -> `ctffind5` -> `ctffind`, still failing fast on explicit custom typos and honoring `RELION_STOCK_PARITY=1`), added FLTK `$ORIGIN/../lib` RPATH, and unified `RELION_MOVIE_PREFETCH=0` / `RELION_NO_MOVIE_PREFETCH=1` across serial & MPI `MotionCorr` and `Polish`.
