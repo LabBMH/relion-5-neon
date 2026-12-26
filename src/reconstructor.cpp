@@ -1492,7 +1492,7 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 	Matrix2D<RFLOAT> A3D;
 	MultidimArray<RFLOAT> &Fctf = sc.Fctf;
 	MultidimArray<RFLOAT> &FstMulti = sc.FstMulti;
-	Matrix1D<RFLOAT> trans(2);
+	Matrix1D<RFLOAT> trans(3);
 	FourierTransformer &transformer = sc.transformer;
 
 	bool do_subtomo_correction = false;
@@ -1567,7 +1567,6 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 
 	if (data_dim == 3)
 	{
-		trans.resize(3);
 		DF.getValue( EMDL_ORIENT_ORIGIN_Z_ANGSTROM, ZZ(trans), p);
 
 		if (shift_error > 0.)

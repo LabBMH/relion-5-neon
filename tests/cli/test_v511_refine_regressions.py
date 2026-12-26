@@ -295,7 +295,12 @@ def test_bug_w2a_02a_multi_og_differing_angpix_fd2_fine(bin_dir, work):
         assert r2.returncode == 0, f"2-OG {tag} FD2_FINE=2 failed:\n{r2.stderr[-800:]}"
         assert "FD2_FINE_CHECK MISMATCH" not in r2.stderr, f"2-OG {tag} FD2_FINE_CHECK mismatch!"
 
-        r1 = run_cmd(cmd_base + ["--o", out_fd1], env_extra={**mpi_env, "RELION_FD2_FINE": "1"})
+        fd1_env = {**mpi_env, "RELION_FD2_FINE": "1"}
+        if is_double_acc:
+            # In FP64 ACC builds, 1e-15 deg Euler ULP diffs from RELION_GET_ORIENT_FAST can
+            # flip an int r2 boundary pixel across 13 perturbed auto-refine iters vs STOCK_PARITY.
+            fd1_env["RELION_GET_ORIENT_FAST"] = "0"
+        r1 = run_cmd(cmd_base + ["--o", out_fd1], env_extra=fd1_env)
         assert r1.returncode == 0, f"2-OG {tag} FD2_FINE=1 failed:\n{r1.stderr[-800:]}"
 
         rp = run_cmd(cmd_base + ["--o", out_par], env_extra={**mpi_env, "RELION_STOCK_PARITY": "1"})
