@@ -890,6 +890,406 @@ __global__ void k_scaleComplex(double2 * __restrict__ dst, const double2 * __res
     }
 }
 
+__global__ void k_fillDouble(double * __restrict__ dst, double val, size_t n)
+{
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+        dst[idx] = val;
+}
+
+// Pack active sub-cube [z_lo..z_lo+z_cnt-1] x [y_lo..y_lo+y_cnt-1] x [0..x_cnt-1] from 3D Igrad1/Igrad2
+__global__ void k_packSubCubeComplex(
+    const double2 * __restrict__ src,
+    double2 * __restrict__ dst,
+    int ig_y, int ig_x,
+    int z_lo, int z_cnt,
+    int y_lo, int y_cnt,
+    int x_cnt)
+{
+    const size_t sub_xy = static_cast<size_t>(y_cnt) * static_cast<size_t>(x_cnt);
+    const size_t total = static_cast<size_t>(z_cnt) * sub_xy;
+    const size_t ig_xy = static_cast<size_t>(ig_y) * static_cast<size_t>(ig_x);
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
+    {
+        const int sz = static_cast<int>(idx / sub_xy);
+        const size_t rem = idx - static_cast<size_t>(sz) * sub_xy;
+        const int sy = static_cast<int>(rem / static_cast<size_t>(x_cnt));
+        const int sx = static_cast<int>(rem - static_cast<size_t>(sy) * static_cast<size_t>(x_cnt));
+        const size_t src_idx = static_cast<size_t>(z_lo + sz) * ig_xy
+                             + static_cast<size_t>(y_lo + sy) * static_cast<size_t>(ig_x)
+                             + static_cast<size_t>(sx);
+        dst[idx] = src[src_idx];
+    }
+}
+
+__global__ void k_packSubCubeDouble(
+    const double * __restrict__ src,
+    double * __restrict__ dst,
+    int ig_y, int ig_x,
+    int z_lo, int z_cnt,
+    int y_lo, int y_cnt,
+    int x_cnt)
+{
+    const size_t sub_xy = static_cast<size_t>(y_cnt) * static_cast<size_t>(x_cnt);
+    const size_t total = static_cast<size_t>(z_cnt) * sub_xy;
+    const size_t ig_xy = static_cast<size_t>(ig_y) * static_cast<size_t>(ig_x);
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
+    {
+        const int sz = static_cast<int>(idx / sub_xy);
+        const size_t rem = idx - static_cast<size_t>(sz) * sub_xy;
+        const int sy = static_cast<int>(rem / static_cast<size_t>(x_cnt));
+        const int sx = static_cast<int>(rem - static_cast<size_t>(sy) * static_cast<size_t>(x_cnt));
+        const size_t src_idx = static_cast<size_t>(z_lo + sz) * ig_xy
+                             + static_cast<size_t>(y_lo + sy) * static_cast<size_t>(ig_x)
+                             + static_cast<size_t>(sx);
+        dst[idx] = src[src_idx];
+    }
+}
+
+// Single-set (!pseudo_halfsets) fused reweightGrad + getFristMoment + getSecondMoment + applyMomenta + avg_grad.
+// When bp_d_other != nullptr, matches MlOptimiserMpi::maximizationGradientParametersRandomHalves() exactly.
+// When bp_d_other == nullptr, updates second moment with standard Adam norm(d1) and applies m1/(sqrt(mom2)+1e-12).
+__global__ void k_fusedVdamGradStepSingleSet(
+    double2 * __restrict__ bp_d1,
+    const double * __restrict__ bp_w1,
+    const double2 * __restrict__ bp_d_other,
+    double2 * __restrict__ igrad1_h1,
+    double * __restrict__ igrad2_re,
+    const double * __restrict__ sum_h1, // [2]
+    int bp_z, int bp_y, int bp_x,
+    int bp_zinit, int bp_yinit,
+    int ig_z, int ig_y, int ig_x,
+    int ig_zinit, int ig_yinit,
+    int max_r2,
+    double * __restrict__ out_avg_grad_sum)
+{
+    const bool h1_zero = (sum_h1[0] == 0.0 && sum_h1[1] == 0.0);
+
+    const size_t n = static_cast<size_t>(bp_z) * static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    const size_t bp_xy = static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    const size_t ig_xy = static_cast<size_t>(ig_y) * static_cast<size_t>(ig_x);
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+
+    const double lam1 = 0.9, om_lam1 = 0.1;
+    const double lam2 = 0.999, om_lam2 = 0.001;
+
+    double local_grad_norm = 0.0;
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+    {
+        const int kz = static_cast<int>(idx / bp_xy);
+        const size_t rem = idx - static_cast<size_t>(kz) * bp_xy;
+        const int iy = static_cast<int>(rem / static_cast<size_t>(bp_x));
+        const int jx = static_cast<int>(rem - static_cast<size_t>(iy) * static_cast<size_t>(bp_x));
+
+        const long long k = static_cast<long long>(kz + bp_zinit);
+        const long long i = static_cast<long long>(iy + bp_yinit);
+        const long long j = static_cast<long long>(jx);
+        const long long r2 = k * k + i * i + j * j;
+
+        if (r2 < static_cast<long long>(max_r2))
+        {
+            const double w1 = fmax(1.0, bp_w1[idx]);
+            double2 d1 = bp_d1[idx];
+            d1.x /= w1; d1.y /= w1;
+
+            const size_t ig_idx = static_cast<size_t>(k - ig_zinit) * ig_xy
+                                + static_cast<size_t>(i - ig_yinit) * static_cast<size_t>(ig_x)
+                                + static_cast<size_t>(j);
+
+            double2 m1;
+            if (h1_zero)
+            {
+                m1 = d1;
+            }
+            else
+            {
+                const double2 prev1 = igrad1_h1[ig_idx];
+                m1 = make_double2(lam1 * prev1.x + om_lam1 * d1.x, lam1 * prev1.y + om_lam1 * d1.y);
+            }
+            igrad1_h1[ig_idx] = m1;
+
+            double mom2_new;
+            if (bp_d_other != nullptr)
+            {
+                const double2 d2 = bp_d_other[idx];
+                const double nx = d2.x - d1.x;
+                const double ny = d2.y - d1.y;
+                const double sx = (d2.x + d1.x) * 0.5;
+                const double sy = (d2.y + d1.y) * 0.5;
+                const double norm_n = nx * nx + ny * ny;
+                const double norm_s = sx * sx + sy * sy;
+                mom2_new = lam2 * igrad2_re[ig_idx] + om_lam2 * (norm_n / (norm_s + 1e-12));
+            }
+            else
+            {
+                const double norm_d1 = d1.x * d1.x + d1.y * d1.y;
+                mom2_new = lam2 * igrad2_re[ig_idx] + om_lam2 * norm_d1;
+            }
+            igrad2_re[ig_idx] = mom2_new;
+
+            const double inv_denom = 1.0 / (sqrt(mom2_new) + 1e-12);
+            const double2 g = make_double2(m1.x * inv_denom, m1.y * inv_denom);
+            bp_d1[idx] = g;
+            local_grad_norm += g.x * g.x + g.y * g.y;
+        }
+        else
+        {
+            const double2 d1 = bp_d1[idx];
+            local_grad_norm += d1.x * d1.x + d1.y * d1.y;
+        }
+    }
+
+    __shared__ double s_gn[256];
+    s_gn[threadIdx.x] = local_grad_norm;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1)
+    {
+        if (threadIdx.x < off)
+            s_gn[threadIdx.x] += s_gn[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && s_gn[0] != 0.0)
+        relion_atomicAdd_double(out_avg_grad_sum, s_gn[0]);
+}
+
+// ---------------------- In-VRAM 3D Helical Symmetry Kernels (Exact FP64) ----------------------
+
+struct VdamHelicalSymOp
+{
+    double r00, r01, r10, r11;
+    double twopi_zshift;
+};
+
+__global__ void k_applyHelicalSymmetry3DVdam(
+    const double2 * __restrict__ d_in_data,
+    const double * __restrict__ d_in_weight,
+    double2 * __restrict__ d_out_data,
+    double * __restrict__ d_out_weight,
+    const VdamHelicalSymOp * __restrict__ d_ops,
+    int n_ops,
+    int do_zshift,
+    int xdim, int ydim, int zdim,
+    int starty, int startz,
+    int rmax2)
+{
+    const size_t xy = static_cast<size_t>(xdim) * static_cast<size_t>(ydim);
+    const size_t nvox = xy * static_cast<size_t>(zdim);
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < nvox; idx += stride)
+    {
+        double2 acc_d = d_in_data[idx];
+        double acc_w = d_in_weight[idx];
+
+        const int zi_idx = static_cast<int>(idx / xy);
+        const size_t rem = idx - static_cast<size_t>(zi_idx) * xy;
+        const int yi_idx = static_cast<int>(rem / static_cast<size_t>(xdim));
+        const int xi_idx = static_cast<int>(rem - static_cast<size_t>(yi_idx) * static_cast<size_t>(xdim));
+
+        const double z = static_cast<double>(zi_idx + startz);
+        const double y = static_cast<double>(yi_idx + starty);
+        const double x = static_cast<double>(xi_idx);
+
+        if (x * x + y * y + z * z <= static_cast<double>(rmax2))
+        {
+            for (int op = 0; op < n_ops; op++)
+            {
+                const VdamHelicalSymOp o = d_ops[op];
+                double xp = x * o.r00 + y * o.r01;
+                double yp = x * o.r10 + y * o.r11;
+                double zp = z;
+
+                const bool is_neg_x = (xp < 0.0);
+                if (is_neg_x)
+                {
+                    xp = -xp;
+                    yp = -yp;
+                    zp = -zp;
+                }
+
+                const double fx_fl = floor(xp);
+                const double fy_fl = floor(yp);
+                const int x0 = static_cast<int>(fx_fl);
+                const int x1 = x0 + 1;
+                const int y0 = static_cast<int>(fy_fl) - starty;
+                const int y1 = y0 + 1;
+                const int z0 = static_cast<int>(floor(zp)) - startz;
+                if (x0 < 0 || x1 >= xdim || y0 < 0 || y1 >= ydim || z0 < 0 || z0 >= zdim)
+                    continue;
+
+                const double fx = xp - fx_fl;
+                const double fy = yp - fy_fl;
+
+                const size_t row0 = static_cast<size_t>(z0) * xy + static_cast<size_t>(y0) * static_cast<size_t>(xdim);
+                const size_t row1 = static_cast<size_t>(z0) * xy + static_cast<size_t>(y1) * static_cast<size_t>(xdim);
+
+                const double2 d00 = d_in_data[row0 + x0];
+                const double2 d01 = d_in_data[row0 + x1];
+                const double2 d10 = d_in_data[row1 + x0];
+                const double2 d11 = d_in_data[row1 + x1];
+
+                const double dx0_r = d00.x + (d01.x - d00.x) * fx;
+                const double dx0_i = d00.y + (d01.y - d00.y) * fx;
+                const double dx1_r = d10.x + (d11.x - d10.x) * fx;
+                const double dx1_i = d10.y + (d11.y - d10.y) * fx;
+
+                double dr = dx0_r + (dx1_r - dx0_r) * fy;
+                double di = dx0_i + (dx1_i - dx0_i) * fy;
+                if (is_neg_x) di = -di;
+
+                if (do_zshift)
+                {
+                    double ps, pc;
+                    sincos(o.twopi_zshift * z, &ps, &pc);
+                    const double nr = pc * dr - ps * di;
+                    const double ni = pc * di + ps * dr;
+                    dr = nr;
+                    di = ni;
+                }
+                acc_d.x += dr;
+                acc_d.y += di;
+
+                const double w00 = d_in_weight[row0 + x0];
+                const double w01 = d_in_weight[row0 + x1];
+                const double w10 = d_in_weight[row1 + x0];
+                const double w11 = d_in_weight[row1 + x1];
+                const double wx0 = w00 + (w01 - w00) * fx;
+                const double wx1 = w10 + (w11 - w10) * fx;
+                acc_w += wx0 + (wx1 - wx0) * fy;
+            }
+        }
+
+        d_out_data[idx] = acc_d;
+        d_out_weight[idx] = acc_w;
+    }
+}
+
+__global__ void k_imposeHelicalSymRealSpaceVdam(
+    const double * __restrict__ d_v,
+    double * __restrict__ d_vout,
+    const double * __restrict__ d_sin,
+    const double * __restrict__ d_cos,
+    int rec_len,
+    int xdim, int ydim, int zdim,
+    int startx, int starty, int startz,
+    double r_min, double r_max,
+    double d_min, double d_max,
+    double D_min, double D_max,
+    double z_min, double z_max,
+    double rise_pix,
+    double cosine_width_pix)
+{
+    const size_t xy = static_cast<size_t>(xdim) * static_cast<size_t>(ydim);
+    const size_t nvox = xy * static_cast<size_t>(zdim);
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    constexpr double kPi = 3.14159265358979323846;
+
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < nvox; idx += stride)
+    {
+        const int zi_idx = static_cast<int>(idx / xy);
+        const size_t rem = idx - static_cast<size_t>(zi_idx) * xy;
+        const int yi_idx = static_cast<int>(rem / static_cast<size_t>(xdim));
+        const int xi_idx = static_cast<int>(rem - static_cast<size_t>(yi_idx) * static_cast<size_t>(xdim));
+
+        const double k = static_cast<double>(zi_idx + startz);
+        const double i = static_cast<double>(yi_idx + starty);
+        const double j = static_cast<double>(xi_idx + startx);
+
+        const double dd = i * i + j * j;
+        const double rr = dd + k * k;
+        const double d = sqrt(dd);
+        const double r = sqrt(rr);
+        if (r > r_max || d < d_min || d > D_max)
+        {
+            d_vout[idx] = 0.0;
+            continue;
+        }
+
+        const int rot_max = -static_cast<int>(ceil((k - z_max) / rise_pix));
+        const int rot_min = -static_cast<int>(floor((k - z_min) / rise_pix));
+        if (rot_max < rot_min)
+        {
+            d_vout[idx] = 0.0;
+            continue;
+        }
+
+        double pix_sum = 0.0;
+        double pix_weight = 0.0;
+        for (int id = rot_min; id <= rot_max; id++)
+        {
+            const int aid = (id >= 0) ? id : -id;
+            if (aid >= rec_len) continue;
+            const double sin_val = (id >= 0) ? d_sin[aid] : -d_sin[aid];
+            const double cos_val = d_cos[aid];
+
+            const double zp = k + static_cast<double>(id) * rise_pix;
+            const double yp = j * sin_val + i * cos_val;
+            const double xp = j * cos_val - i * sin_val;
+
+            const double fx_fl = floor(xp);
+            const double fy_fl = floor(yp);
+            const double fz_fl = floor(zp);
+            const int x0 = static_cast<int>(fx_fl) - startx;
+            const int y0 = static_cast<int>(fy_fl) - starty;
+            const int z0 = static_cast<int>(fz_fl) - startz;
+            const int x1 = x0 + 1;
+            const int y1 = y0 + 1;
+            const int z1 = z0 + 1;
+            if (x0 < 0 || x1 >= xdim || y0 < 0 || y1 >= ydim || z0 < 0 || z1 >= zdim)
+                continue;
+
+            const double fx = xp - fx_fl;
+            const double fy = yp - fy_fl;
+            const double fz = zp - fz_fl;
+
+            const size_t off00 = static_cast<size_t>(z0) * xy + static_cast<size_t>(y0) * static_cast<size_t>(xdim);
+            const size_t off01 = static_cast<size_t>(z0) * xy + static_cast<size_t>(y1) * static_cast<size_t>(xdim);
+            const size_t off10 = static_cast<size_t>(z1) * xy + static_cast<size_t>(y0) * static_cast<size_t>(xdim);
+            const size_t off11 = static_cast<size_t>(z1) * xy + static_cast<size_t>(y1) * static_cast<size_t>(xdim);
+
+            const double d000 = d_v[off00 + x0], d001 = d_v[off00 + x1];
+            const double d010 = d_v[off01 + x0], d011 = d_v[off01 + x1];
+            const double d100 = d_v[off10 + x0], d101 = d_v[off10 + x1];
+            const double d110 = d_v[off11 + x0], d111 = d_v[off11 + x1];
+
+            const double dx00 = d000 + (d001 - d000) * fx;
+            const double dx01 = d100 + (d101 - d100) * fx;
+            const double dx10 = d010 + (d011 - d010) * fx;
+            const double dx11 = d110 + (d111 - d110) * fx;
+            const double dxy0 = dx00 + (dx10 - dx00) * fy;
+            const double dxy1 = dx01 + (dx11 - dx01) * fy;
+            pix_sum += dxy0 + (dxy1 - dxy0) * fz;
+            pix_weight += 1.0;
+        }
+
+        if (pix_weight > 0.9)
+        {
+            double val = pix_sum / pix_weight;
+            if (!(d > d_max && d < D_min && r < r_min))
+            {
+                double w = 1.0;
+                if (d < d_max)
+                    w = 0.5 + 0.5 * cos(kPi * ((d_max - d) / cosine_width_pix));
+                else if (d > D_min)
+                    w = 0.5 + 0.5 * cos(kPi * ((d - D_min) / cosine_width_pix));
+                if (r > r_min)
+                {
+                    const double wr = 0.5 + 0.5 * cos(kPi * ((r - r_min) / cosine_width_pix));
+                    if (wr < w) w = wr;
+                }
+                val *= w;
+            }
+            d_vout[idx] = val;
+        }
+        else
+        {
+            d_vout[idx] = 0.0;
+        }
+    }
+}
+
 // ---------------------- 2D & 3D Grad Reconstruct / Projector Kernels ----------------------
 
 // Batched 2D centered pad (with optional griddingCorrect) into in-place cuFFT buffer
@@ -1028,7 +1428,7 @@ __global__ void k_gradUpdateAndDecenter2DBatched(
     const double * __restrict__ d_fsc_est,           // [B, spec_len]
     cufftDoubleComplex * __restrict__ d_buf,         // [B, padoridim, out_x]
     int B, int pad_size, int padoridim, int max_r2,
-    double inv_pad, int spec_len)
+    double inv_pad, int spec_len, double inv_tau)
 {
     const int in_x = pad_size / 2 + 1;
     const int out_x = padoridim / 2 + 1;
@@ -1064,8 +1464,9 @@ __global__ void k_gradUpdateAndDecenter2DBatched(
                     const int ires = devRound(sqrt(static_cast<double>(r2)) * inv_pad);
                     const double fsc = (ires >= 0 && ires < spec_len) ? fsc_est[ires] : 0.0;
                     const double2 g = grad[idx];
-                    const double fgx = fsc * g.x - (1.0 - fsc) * v.x;
-                    const double fgy = fsc * g.y - (1.0 - fsc) * v.y;
+                    const double c_tau = (1.0 - fsc) * inv_tau;
+                    const double fgx = fsc * g.x - c_tau * v.x;
+                    const double fgy = fsc * g.y - c_tau * v.y;
                     v.x += step * fgx;
                     v.y += step * fgy;
                 }
@@ -1098,8 +1499,9 @@ __global__ void k_gradUpdateAndDecenter2DBatched(
                     const int ires = devRound(sqrt(static_cast<double>(r2)) * inv_pad);
                     const double fsc = (ires >= 0 && ires < spec_len) ? fsc_est[ires] : 0.0;
                     const double2 g = grad[pidx];
-                    const double fgx = fsc * g.x - (1.0 - fsc) * v.x;
-                    const double fgy = fsc * g.y - (1.0 - fsc) * v.y;
+                    const double c_tau = (1.0 - fsc) * inv_tau;
+                    const double fgx = fsc * g.x - c_tau * v.x;
+                    const double fgy = fsc * g.y - c_tau * v.y;
                     v.x += step * fgx;
                     v.y += step * fgy;
                 }
@@ -2876,7 +3278,10 @@ struct VdamGpuState::Impl {
     int bp_z = 0, bp_y = 0, bp_x = 0;
     int bp_zinit = 0, bp_yinit = 0;
     int max_r2_seen = 0;
+    bool igrad_dirty_full = false;
     bool has_ingested_bp = false;
+    std::vector<const Complex*> init_h_Igrad1;
+    std::vector<const Complex*> init_h_Igrad2;
 
     // ---- 2D GPU-resident storage (all K classes on gpu_devices[0]) ----
     cudaStream_t st2d = nullptr;
@@ -2887,9 +3292,10 @@ struct VdamGpuState::Impl {
     uint64_t d2_ext_mask_hash = 0;
 
     // 2D ingested FP64 BPref scratch on dev0 (grows lazily with pad_size)
-    double2 *d2_bp_data = nullptr;  size_t cap2_bp_data = 0;
-    double *d2_bp_weight = nullptr; size_t cap2_bp_weight = 0;
-    float *d2_peer_stage = nullptr; size_t cap2_peer_stage = 0; // [3 * bp_elems] for peer FP32 copy
+    double2 *d2_bp_data = nullptr;   size_t cap2_bp_data = 0;
+    double *d2_bp_weight = nullptr;  size_t cap2_bp_weight = 0;
+    double2 *d2_other_half = nullptr; size_t cap2_other_half = 0;
+    float *d2_peer_stage = nullptr;  size_t cap2_peer_stage = 0; // [3 * bp_elems] for peer FP32 copy
 
     // 2D batched cuFFT plans (cached by (padoridim, batch) with shared work area) & scratch
     struct Plan2DEntry {
@@ -3045,6 +3451,10 @@ struct VdamGpuState::Impl {
         double *d_sym_sweight = nullptr; size_t cap_sym_sweight = 0;
         double *d_sym_Rs = nullptr; size_t cap_sym_Rs = 0;
         int *d_sym_err = nullptr; size_t cap_sym_err = 0;
+        // Wave 5B (PERF-04): GPU-resident 3D helical symmetry & single-set other_half scratch
+        VdamHelicalSymOp *d_hel_ops = nullptr; size_t cap_hel_ops = 0;
+        double *d_hel_sincos = nullptr; size_t cap_hel_sincos = 0;
+        double2 *d_other_half = nullptr; size_t cap_other_half = 0;
     };
     std::vector<Dev3DHelper> dev3d;
 
@@ -3167,6 +3577,7 @@ struct VdamGpuState::Impl {
                 if (d2_ppref_buf) { cudaFree(d2_ppref_buf); d2_ppref_buf = nullptr; cap2_ppref_buf = 0; }
                 if (d2_fft_buf)   { cudaFree(d2_fft_buf);   d2_fft_buf = nullptr;   cap2_fft_buf = 0; }
                 if (d2_peer_stage){ cudaFree(d2_peer_stage);d2_peer_stage = nullptr;cap2_peer_stage = 0; }
+                if (d2_other_half){ cudaFree(d2_other_half);d2_other_half = nullptr;cap2_other_half = 0; }
                 if (release_bp) {
                     if (d2_bp_weight) { cudaFree(d2_bp_weight); d2_bp_weight = nullptr; cap2_bp_weight = 0; }
                     if (d2_bp_data)   { cudaFree(d2_bp_data);   d2_bp_data = nullptr;   cap2_bp_data = 0; }
@@ -3190,6 +3601,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_sym_sweight) { cudaFree(dh.d_sym_sweight); dh.d_sym_sweight = nullptr; dh.cap_sym_sweight = 0; }
                 if (dh.d_sym_Rs)      { cudaFree(dh.d_sym_Rs);      dh.d_sym_Rs = nullptr;      dh.cap_sym_Rs = 0; }
                 if (dh.d_sym_err)     { cudaFree(dh.d_sym_err);     dh.d_sym_err = nullptr;     dh.cap_sym_err = 0; }
+                if (dh.d_hel_ops)     { cudaFree(dh.d_hel_ops);     dh.d_hel_ops = nullptr;     dh.cap_hel_ops = 0; }
+                if (dh.d_hel_sincos)  { cudaFree(dh.d_hel_sincos);  dh.d_hel_sincos = nullptr;  dh.cap_hel_sincos = 0; }
+                if (dh.d_other_half)  { cudaFree(dh.d_other_half);  dh.d_other_half = nullptr;  dh.cap_other_half = 0; }
 #ifndef ACC_DOUBLE_PRECISION
                 if (dh.d_compact_planes) { cudaFree(dh.d_compact_planes); dh.d_compact_planes = nullptr; dh.cap_compact_planes = 0; }
 #endif
@@ -3235,6 +3649,7 @@ struct VdamGpuState::Impl {
                 if (d2_ppref_buf) { cudaFree(d2_ppref_buf); d2_ppref_buf = nullptr; cap2_ppref_buf = 0; }
                 if (d2_fft_buf)   { cudaFree(d2_fft_buf);   d2_fft_buf = nullptr;   cap2_fft_buf = 0; }
                 if (d2_peer_stage){ cudaFree(d2_peer_stage);d2_peer_stage = nullptr;cap2_peer_stage = 0; }
+                if (d2_other_half){ cudaFree(d2_other_half);d2_other_half = nullptr;cap2_other_half = 0; }
                 if (d2_bp_weight) { cudaFree(d2_bp_weight); d2_bp_weight = nullptr; cap2_bp_weight = 0; }
                 if (d2_bp_data)   { cudaFree(d2_bp_data);   d2_bp_data = nullptr;   cap2_bp_data = 0; }
                 if (d2_ext_mask)  { cudaFree(d2_ext_mask);  d2_ext_mask = nullptr;  d2_ext_mask_hash = 0; }
@@ -3299,6 +3714,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_sym_sweight) cudaFree(dh.d_sym_sweight);
                 if (dh.d_sym_Rs)      cudaFree(dh.d_sym_Rs);
                 if (dh.d_sym_err)     cudaFree(dh.d_sym_err);
+                if (dh.d_hel_ops)     cudaFree(dh.d_hel_ops);
+                if (dh.d_hel_sincos)  cudaFree(dh.d_hel_sincos);
+                if (dh.d_other_half)  cudaFree(dh.d_other_half);
 #ifndef ACC_DOUBLE_PRECISION
                 if (dh.d_compact_planes) cudaFree(dh.d_compact_planes);
 #endif
@@ -3310,6 +3728,10 @@ struct VdamGpuState::Impl {
         active = false;
         dirty_host = false;
         has_ingested_bp = false;
+        igrad_dirty_full = false;
+        max_r2_seen = 0;
+        init_h_Igrad1.clear();
+        init_h_Igrad2.clear();
         ref_dim = 0;
         nr_classes = 0;
         ori_size = 0;
@@ -3335,6 +3757,33 @@ int VdamGpuState::oriSize() const { return impl_ ? impl_->ori_size : 0; }
 
 void VdamGpuState::release() { if (impl_) impl_->release(); }
 
+static bool isAllZeroComplexHost(const Complex *arr, size_t n)
+{
+    int any_nz = 0;
+    #pragma omp parallel for schedule(static) reduction(|:any_nz) if(n > 262144)
+    for (size_t i = 0; i < n; i++)
+    {
+        if (arr[i].real != 0.0 || arr[i].imag != 0.0)
+            any_nz = 1;
+    }
+    return any_nz == 0;
+}
+
+static bool isUniformRealHost(const Complex *arr, size_t n, double &out_val)
+{
+    if (n == 0) { out_val = 0.0; return true; }
+    const double v0 = static_cast<double>(arr[0].real);
+    int any_diff = 0;
+    #pragma omp parallel for schedule(static) reduction(|:any_diff) if(n > 262144)
+    for (size_t i = 0; i < n; i++)
+    {
+        if (static_cast<double>(arr[i].real) != v0)
+            any_diff = 1;
+    }
+    if (any_diff == 0) { out_val = v0; return true; }
+    return false;
+}
+
 bool VdamGpuState::ensureInitializedFromHost(
     int ref_dim,
     int nr_classes,
@@ -3349,12 +3798,16 @@ bool VdamGpuState::ensureInitializedFromHost(
 {
     if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
         return false;
-    if ((ref_dim != 2 && ref_dim != 3) || nr_classes <= 0 || !pseudo_halfsets ||
+    if ((ref_dim != 2 && ref_dim != 3) || nr_classes <= 0 ||
         ori_size <= 0 || ig_z <= 0 || ig_y <= 0 || ig_x <= 0 || gpu_devices.empty())
         return false;
-    const int n_bproj = 2 * nr_classes;
+    const int n_bproj = pseudo_halfsets ? (2 * nr_classes) : nr_classes;
     if ((int)h_Iref.size() < nr_classes || (int)h_Igrad1.size() < n_bproj || (int)h_Igrad2.size() < nr_classes)
         return false;
+    for (int c = 0; c < nr_classes; c++)
+        if (!h_Iref[c] || !h_Igrad2[c]) return false;
+    for (int j = 0; j < n_bproj; j++)
+        if (!h_Igrad1[j]) return false;
 
     // Fast path: already initialized with matching shape & devices
     if (impl_->active &&
@@ -3375,6 +3828,9 @@ bool VdamGpuState::ensureInitializedFromHost(
     const size_t ref_elems = (ref_dim == 3)
         ? (static_cast<size_t>(ori_size) * ori_size * ori_size)
         : (static_cast<size_t>(ori_size) * ori_size);
+
+    const int threads = 256;
+    const int blk_ig_fill = static_cast<int>(std::min<size_t>((ig_elems + threads - 1) / threads, 4096ULL));
 
     if (ref_dim == 2)
     {
@@ -3419,7 +3875,7 @@ bool VdamGpuState::ensureInitializedFromHost(
         }
 
         // Upload initial host Iref, Igrad1, Igrad2.real
-        std::vector<double> tmp_ig2(ig_elems);
+        std::vector<double> tmp_ig2;
         for (int c = 0; c < nr_classes; c++)
         {
             if (cudaMemcpyAsync(impl_->d2_Iref + static_cast<size_t>(c) * ref_elems,
@@ -3427,18 +3883,41 @@ bool VdamGpuState::ensureInitializedFromHost(
             {
                 cudaGetLastError(); impl_->release(); return false;
             }
-            for (size_t n = 0; n < ig_elems; n++)
-                tmp_ig2[n] = static_cast<double>(h_Igrad2[c][n].real);
-            if (cudaMemcpy(impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems,
-                           tmp_ig2.data(), ig_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+            double uval = 0.0;
+            if (isUniformRealHost(h_Igrad2[c], ig_elems, uval))
             {
-                cudaGetLastError(); impl_->release(); return false;
+                k_fillDouble<<<blk_ig_fill, threads, 0, impl_->st2d>>>(
+                    impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems, uval, ig_elems);
+                if (cudaGetLastError() != cudaSuccess)
+                {
+                    impl_->release(); return false;
+                }
+            }
+            else
+            {
+                if (tmp_ig2.size() != ig_elems) tmp_ig2.resize(ig_elems);
+                #pragma omp parallel for schedule(static) if(ig_elems > 262144)
+                for (size_t n = 0; n < ig_elems; n++)
+                    tmp_ig2[n] = static_cast<double>(h_Igrad2[c][n].real);
+                if (cudaMemcpy(impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems,
+                               tmp_ig2.data(), ig_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+                {
+                    cudaGetLastError(); impl_->release(); return false;
+                }
             }
         }
         for (int j = 0; j < n_bproj; j++)
         {
-            if (cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(j) * ig_elems,
-                                h_Igrad1[j], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, impl_->st2d) != cudaSuccess)
+            if (isAllZeroComplexHost(h_Igrad1[j], ig_elems))
+            {
+                if (cudaMemsetAsync(impl_->d2_Igrad1 + static_cast<size_t>(j) * ig_elems,
+                                    0, ig_elems * sizeof(double2), impl_->st2d) != cudaSuccess)
+                {
+                    cudaGetLastError(); impl_->release(); return false;
+                }
+            }
+            else if (cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(j) * ig_elems,
+                                     h_Igrad1[j], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, impl_->st2d) != cudaSuccess)
             {
                 cudaGetLastError(); impl_->release(); return false;
             }
@@ -3448,6 +3927,10 @@ bool VdamGpuState::ensureInitializedFromHost(
             cudaGetLastError(); impl_->release(); return false;
         }
 
+        impl_->init_h_Igrad1.assign(h_Igrad1.begin(), h_Igrad1.begin() + n_bproj);
+        impl_->init_h_Igrad2.assign(h_Igrad2.begin(), h_Igrad2.begin() + nr_classes);
+        impl_->igrad_dirty_full = false;
+        impl_->max_r2_seen = 0;
         impl_->active = true;
         impl_->dirty_host = false;
         return true;
@@ -3456,9 +3939,10 @@ bool VdamGpuState::ensureInitializedFromHost(
     {
         // 3D: distribute classes round-robin across gpu_devices[0..N-1]
         const int n_devs = static_cast<int>(gpu_devices.size());
-        const size_t per_cls_bytes = ref_elems * sizeof(double) + 2ULL * ig_elems * sizeof(double2) + ig_elems * sizeof(double);
+        const size_t ig1_per_cls = pseudo_halfsets ? (2ULL * ig_elems * sizeof(double2)) : (ig_elems * sizeof(double2));
+        const size_t per_cls_bytes = ref_elems * sizeof(double) + ig1_per_cls + ig_elems * sizeof(double);
 
-        // Verify <= 25% of free VRAM on EVERY device BEFORE allocating anything
+        // Verify <= 25% (or 45% on >=20GiB) of free VRAM on EVERY device BEFORE allocating anything
         for (int d = 0; d < n_devs; d++)
         {
             int cls_on_d = 0;
@@ -3502,7 +3986,7 @@ bool VdamGpuState::ensureInitializedFromHost(
         }
 
         impl_->cls3d.resize(nr_classes);
-        std::vector<double> tmp_ig2(ig_elems);
+        std::vector<double> tmp_ig2;
         for (int c = 0; c < nr_classes; c++)
         {
             const int d = c % n_devs;
@@ -3516,22 +4000,55 @@ bool VdamGpuState::ensureInitializedFromHost(
 
             if (cudaMalloc(&cr.d_Iref, ref_elems * sizeof(double)) != cudaSuccess ||
                 cudaMalloc(&cr.d_Igrad1_h1, ig_elems * sizeof(double2)) != cudaSuccess ||
-                cudaMalloc(&cr.d_Igrad1_h2, ig_elems * sizeof(double2)) != cudaSuccess ||
+                (pseudo_halfsets && cudaMalloc(&cr.d_Igrad1_h2, ig_elems * sizeof(double2)) != cudaSuccess) ||
                 cudaMalloc(&cr.d_Igrad2_re, ig_elems * sizeof(double)) != cudaSuccess)
             {
                 cudaGetLastError(); impl_->release(); return false;
             }
 
-            for (size_t n = 0; n < ig_elems; n++)
-                tmp_ig2[n] = static_cast<double>(h_Igrad2[c][n].real);
-
             cudaStream_t st = impl_->dev3d[d].st;
-            if (cudaMemcpyAsync(cr.d_Iref, h_Iref[c], ref_elems * sizeof(double), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                cudaMemcpyAsync(cr.d_Igrad1_h1, h_Igrad1[c], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                cudaMemcpyAsync(cr.d_Igrad1_h2, h_Igrad1[c + nr_classes], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                cudaMemcpy(cr.d_Igrad2_re, tmp_ig2.data(), ig_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+            if (cudaMemcpyAsync(cr.d_Iref, h_Iref[c], ref_elems * sizeof(double), cudaMemcpyHostToDevice, st) != cudaSuccess)
             {
                 cudaGetLastError(); impl_->release(); return false;
+            }
+            if (isAllZeroComplexHost(h_Igrad1[c], ig_elems))
+            {
+                if (cudaMemsetAsync(cr.d_Igrad1_h1, 0, ig_elems * sizeof(double2), st) != cudaSuccess)
+                { cudaGetLastError(); impl_->release(); return false; }
+            }
+            else if (cudaMemcpyAsync(cr.d_Igrad1_h1, h_Igrad1[c], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess)
+            {
+                cudaGetLastError(); impl_->release(); return false;
+            }
+            if (pseudo_halfsets)
+            {
+                if (isAllZeroComplexHost(h_Igrad1[c + nr_classes], ig_elems))
+                {
+                    if (cudaMemsetAsync(cr.d_Igrad1_h2, 0, ig_elems * sizeof(double2), st) != cudaSuccess)
+                    { cudaGetLastError(); impl_->release(); return false; }
+                }
+                else if (cudaMemcpyAsync(cr.d_Igrad1_h2, h_Igrad1[c + nr_classes], ig_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                {
+                    cudaGetLastError(); impl_->release(); return false;
+                }
+            }
+            double uval = 0.0;
+            if (isUniformRealHost(h_Igrad2[c], ig_elems, uval))
+            {
+                k_fillDouble<<<blk_ig_fill, threads, 0, st>>>(cr.d_Igrad2_re, uval, ig_elems);
+                if (cudaGetLastError() != cudaSuccess)
+                { impl_->release(); return false; }
+            }
+            else
+            {
+                if (tmp_ig2.size() != ig_elems) tmp_ig2.resize(ig_elems);
+                #pragma omp parallel for schedule(static) if(ig_elems > 262144)
+                for (size_t n = 0; n < ig_elems; n++)
+                    tmp_ig2[n] = static_cast<double>(h_Igrad2[c][n].real);
+                if (cudaMemcpy(cr.d_Igrad2_re, tmp_ig2.data(), ig_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+                {
+                    cudaGetLastError(); impl_->release(); return false;
+                }
             }
         }
         for (int d = 0; d < n_devs; d++)
@@ -3543,6 +4060,10 @@ bool VdamGpuState::ensureInitializedFromHost(
             }
         }
 
+        impl_->init_h_Igrad1.assign(h_Igrad1.begin(), h_Igrad1.begin() + n_bproj);
+        impl_->init_h_Igrad2.assign(h_Igrad2.begin(), h_Igrad2.begin() + nr_classes);
+        impl_->igrad_dirty_full = false;
+        impl_->max_r2_seen = 0;
         impl_->active = true;
         impl_->dirty_host = false;
         return true;
@@ -3574,7 +4095,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
         return false;
 
     const int K = impl_->nr_classes;
-    const int n_bproj = 2 * K;
+    const int n_bproj = impl_->pseudo_halfsets ? (2 * K) : K;
     const size_t bp_elems = static_cast<size_t>(bp_z) * static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
     const int threads = 256;
     const int blocks = static_cast<int>(std::min<size_t>((bp_elems + threads - 1) / threads, 4096ULL));
@@ -3897,11 +4418,12 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
 #ifndef ACC_DOUBLE_PRECISION
             bool any_compact = false;
 #endif
+            const int n_halves = impl_->pseudo_halfsets ? 2 : 1;
             const int js[2] = {c, c + K};
             for (size_t bi = 0; bi < bundles.size(); bi++)
             {
                 const auto &bv = bundles[bi];
-                for (int h = 0; h < 2; h++)
+                for (int h = 0; h < n_halves; h++)
                 {
 #ifndef ACC_DOUBLE_PRECISION
                     const size_t c_xyz = getCompactElems(bv, js[h]);
@@ -3921,8 +4443,8 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
 
             if (!Impl::growBuf(cr.d_bp_d1, cr.cap_bp_d1, d_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_w1, cr.cap_bp_w1, w_bytes, reserve) ||
-                !Impl::growBuf(cr.d_bp_d2, cr.cap_bp_d2, d_bytes, reserve) ||
-                !Impl::growBuf(cr.d_bp_w2, cr.cap_bp_w2, w_bytes, reserve) ||
+                (impl_->pseudo_halfsets && !Impl::growBuf(cr.d_bp_d2, cr.cap_bp_d2, d_bytes, reserve)) ||
+                (impl_->pseudo_halfsets && !Impl::growBuf(cr.d_bp_w2, cr.cap_bp_w2, w_bytes, reserve)) ||
                 (stage_bytes > 0 && !Impl::growBuf(dh.d_peer_stage, dh.cap_peer_stage, stage_bytes, reserve))
 #ifndef ACC_DOUBLE_PRECISION
                 || (planes_bytes > 0 && !Impl::growBuf(dh.d_compact_planes, dh.cap_compact_planes, planes_bytes, reserve))
@@ -3940,7 +4462,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             {
                 const auto &bv = bundles[bi];
 
-                for (int h = 0; h < 2; h++)
+                for (int h = 0; h < n_halves; h++)
                 {
                     const int j = js[h];
                     const float *sr = bv.d_real[j];
@@ -4137,7 +4659,7 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
         return false;
 
     const int K = impl_->nr_classes;
-    const int n_bproj = 2 * K;
+    const int n_bproj = impl_->pseudo_halfsets ? (2 * K) : K;
     if ((int)h_bp_data.size() < n_bproj || (int)h_bp_weight.size() < n_bproj)
         return false;
 
@@ -4173,18 +4695,26 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
         {
             const auto &cr = impl_->cls3d[c];
             const auto &dh = impl_->dev3d[cr.owner_idx];
-            if (!cr.d_bp_d1 || !cr.d_bp_w1 || !cr.d_bp_d2 || !cr.d_bp_w2 ||
-                !h_bp_data[c] || !h_bp_weight[c] || !h_bp_data[c + K] || !h_bp_weight[c + K])
+            if (!cr.d_bp_d1 || !cr.d_bp_w1 || !h_bp_data[c] || !h_bp_weight[c])
+                return false;
+            if (impl_->pseudo_halfsets && (!cr.d_bp_d2 || !cr.d_bp_w2 || !h_bp_data[c + K] || !h_bp_weight[c + K]))
                 return false;
             ScopedDevice g(cr.dev_id);
             if (!g.ok) return false;
-            if (cudaMemcpyAsync(h_bp_data[c],     cr.d_bp_d1, bp_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
-                cudaMemcpyAsync(h_bp_weight[c],   cr.d_bp_w1, bp_elems * sizeof(double),  cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
-                cudaMemcpyAsync(h_bp_data[c + K], cr.d_bp_d2, bp_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
-                cudaMemcpyAsync(h_bp_weight[c+K], cr.d_bp_w2, bp_elems * sizeof(double),  cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
+            if (cudaMemcpyAsync(h_bp_data[c],   cr.d_bp_d1, bp_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
+                cudaMemcpyAsync(h_bp_weight[c], cr.d_bp_w1, bp_elems * sizeof(double),  cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
             {
                 cudaGetLastError();
                 return false;
+            }
+            if (impl_->pseudo_halfsets)
+            {
+                if (cudaMemcpyAsync(h_bp_data[c + K], cr.d_bp_d2, bp_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
+                    cudaMemcpyAsync(h_bp_weight[c+K], cr.d_bp_w2, bp_elems * sizeof(double),  cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
+                {
+                    cudaGetLastError();
+                    return false;
+                }
             }
         }
         for (const auto &dh : impl_->dev3d)
@@ -4209,13 +4739,15 @@ bool VdamGpuState::runMstep(
         *out_gpu_mutated = false;
     if (!impl_->active || !impl_->has_ingested_bp)
         return false;
-    if (cfg.ref_dim != impl_->ref_dim || cfg.nr_classes != impl_->nr_classes || cfg.ori_size != impl_->ori_size)
+    if (cfg.ref_dim != impl_->ref_dim || cfg.nr_classes != impl_->nr_classes ||
+        cfg.ori_size != impl_->ori_size || cfg.pseudo_halfsets != impl_->pseudo_halfsets)
         return false;
     if (!cfg.pdf_class || !cfg.wsum_pdf_class || !cfg.tau2_flat || !cfg.fsc_flat)
         return false;
 
     const int K = impl_->nr_classes;
-    const int n_bproj = 2 * K;
+    const bool pseudo_half = impl_->pseudo_halfsets;
+    const int n_bproj = pseudo_half ? (2 * K) : K;
     const int spec_sz = cfg.ori_size / 2 + 1;
     const size_t bp_elems = static_cast<size_t>(impl_->bp_z) * impl_->bp_y * impl_->bp_x;
     const size_t ig_elems = static_cast<size_t>(impl_->ig_z) * impl_->ig_y * impl_->ig_x;
@@ -4361,6 +4893,14 @@ bool VdamGpuState::runMstep(
                 return false;
             }
         }
+        if (!pseudo_half && cfg.h_other_half_data != nullptr)
+        {
+            if (!Impl::growBuf(impl_->d2_other_half, impl_->cap2_other_half, bp_elems * sizeof(double2), reserve))
+            {
+                impl_->releaseTransientScratch(/*release_bp=*/false);
+                return false;
+            }
+        }
         if (cfg.do_solvent_flatten && cfg.h_ext_solvent_mask != nullptr)
         {
             if (!impl_->d2_ext_mask || impl_->d2_ext_mask_hash != cfg.ext_mask_hash)
@@ -4400,15 +4940,18 @@ bool VdamGpuState::runMstep(
         for (int c = 0; c < K; c++)
         {
             if (cfg.pdf_class[c] <= 0.0) continue;
-            const int ch = c + K;
             k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
                 impl_->d2_bp_data + static_cast<size_t>(c) * bp_elems,
                 impl_->d2_bp_weight + static_cast<size_t>(c) * bp_elems,
                 impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
-            k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
-                impl_->d2_bp_data + static_cast<size_t>(ch) * bp_elems,
-                impl_->d2_bp_weight + static_cast<size_t>(ch) * bp_elems,
-                impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
+            if (pseudo_half)
+            {
+                const int ch = c + K;
+                k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
+                    impl_->d2_bp_data + static_cast<size_t>(ch) * bp_elems,
+                    impl_->d2_bp_weight + static_cast<size_t>(ch) * bp_elems,
+                    impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
+            }
 
             k_weightSumAndSSNR<<<blocks_bp, threads, smem_ssnr, st>>>(
                 impl_->d2_bp_weight + static_cast<size_t>(c) * bp_elems,
@@ -4425,8 +4968,12 @@ bool VdamGpuState::runMstep(
 
             k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(
                 impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems, ig_elems, d_sum_ig1 + 2 * c);
-            k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(
-                impl_->d2_Igrad1 + static_cast<size_t>(ch) * ig_elems, ig_elems, d_sum_ig1 + 2 * ch);
+            if (pseudo_half)
+            {
+                const int ch = c + K;
+                k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(
+                    impl_->d2_Igrad1 + static_cast<size_t>(ch) * ig_elems, ig_elems, d_sum_ig1 + 2 * ch);
+            }
         }
 
         // Pull wsum and SSNR histograms to host
@@ -4483,22 +5030,50 @@ bool VdamGpuState::runMstep(
         const size_t smem_grad = use_smem_grad ? (2ULL * spec_sz * sizeof(double)) : 0ULL;
         for (int c : active_classes)
         {
-            const int ch = c + K;
-            k_fusedVdamGradStep<<<blocks_bp, threads, smem_grad, st>>>(
-                impl_->d2_bp_data + static_cast<size_t>(c) * bp_elems,
-                impl_->d2_bp_weight + static_cast<size_t>(c) * bp_elems,
-                impl_->d2_bp_data + static_cast<size_t>(ch) * bp_elems,
-                impl_->d2_bp_weight + static_cast<size_t>(ch) * bp_elems,
-                impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems,
-                impl_->d2_Igrad1 + static_cast<size_t>(ch) * ig_elems,
-                impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems,
-                d_sum_ig1 + 2 * c, d_sum_ig1 + 2 * ch,
-                impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
-                impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
-                cfg.max_r2, inv_pad, spec_sz,
-                d_mom1_noise + static_cast<size_t>(c) * spec_sz,
-                d_mom1_cnt + static_cast<size_t>(c) * spec_sz,
-                d_avg_grad + c, use_smem_grad);
+            if (pseudo_half)
+            {
+                const int ch = c + K;
+                k_fusedVdamGradStep<<<blocks_bp, threads, smem_grad, st>>>(
+                    impl_->d2_bp_data + static_cast<size_t>(c) * bp_elems,
+                    impl_->d2_bp_weight + static_cast<size_t>(c) * bp_elems,
+                    impl_->d2_bp_data + static_cast<size_t>(ch) * bp_elems,
+                    impl_->d2_bp_weight + static_cast<size_t>(ch) * bp_elems,
+                    impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems,
+                    impl_->d2_Igrad1 + static_cast<size_t>(ch) * ig_elems,
+                    impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems,
+                    d_sum_ig1 + 2 * c, d_sum_ig1 + 2 * ch,
+                    impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
+                    impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
+                    cfg.max_r2, inv_pad, spec_sz,
+                    d_mom1_noise + static_cast<size_t>(c) * spec_sz,
+                    d_mom1_cnt + static_cast<size_t>(c) * spec_sz,
+                    d_avg_grad + c, use_smem_grad);
+            }
+            else
+            {
+                const double2 *d_oth = nullptr;
+                if (cfg.h_other_half_data != nullptr && cfg.h_other_half_data[c] != nullptr)
+                {
+                    if (cudaMemcpyAsync(impl_->d2_other_half, cfg.h_other_half_data[c],
+                                        bp_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                    {
+                        cudaGetLastError();
+                        impl_->releaseTransientScratch(/*release_bp=*/true);
+                        return false;
+                    }
+                    d_oth = impl_->d2_other_half;
+                }
+                k_fusedVdamGradStepSingleSet<<<blocks_bp, threads, 0, st>>>(
+                    impl_->d2_bp_data + static_cast<size_t>(c) * bp_elems,
+                    impl_->d2_bp_weight + static_cast<size_t>(c) * bp_elems,
+                    d_oth,
+                    impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems,
+                    impl_->d2_Igrad2_re + static_cast<size_t>(c) * ig_elems,
+                    d_sum_ig1 + 2 * c,
+                    impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
+                    impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
+                    cfg.max_r2, d_avg_grad + c);
+            }
         }
 
         // Pull avg_grad and mom1_noise_power to host
@@ -4552,14 +5127,15 @@ bool VdamGpuState::runMstep(
                 out.drop_class_idx = drop_idx;
                 out.expand_class_idx = expand_idx;
                 out.skip_class = drop_idx;
+                impl_->igrad_dirty_full = true;
                 if (drop_idx != expand_idx)
                 {
                     if (cudaMemcpyAsync(impl_->d2_Iref + static_cast<size_t>(drop_idx) * ref_elems,
                                         impl_->d2_Iref + static_cast<size_t>(expand_idx) * ref_elems,
                                         ref_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                        cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(drop_idx + K) * ig_elems,
+                        (pseudo_half && cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(drop_idx + K) * ig_elems,
                                         impl_->d2_Igrad1 + static_cast<size_t>(expand_idx + K) * ig_elems,
-                                        ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                                        ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
                         cudaMemcpyAsync(impl_->d2_Igrad2_re + static_cast<size_t>(drop_idx) * ig_elems,
                                         impl_->d2_Igrad2_re + static_cast<size_t>(expand_idx) * ig_elems,
                                         ig_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
@@ -4662,7 +5238,26 @@ bool VdamGpuState::runMstep(
 
                 // Compute fsc_est on GPU
                 const int blk_fsc = (B * spec_sz + threads - 1) / threads;
-                k_computeFscEstBatched<<<blk_fsc, threads, 0, st>>>(d_prev, d_cnt_b, d_m1n, d_fsc_s, d_fsc_e, B, spec_sz, cfg.tau2_fudge);
+                double inv_tau_2d = 1.0;
+                if (cfg.use_fsc)
+                {
+                    if (cudaMemcpyAsync(d_fsc_e, d_fsc_s, static_cast<size_t>(B) * spec_sz * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                    {
+                        cudaGetLastError();
+                        impl_->releaseTransientScratch(/*release_bp=*/true);
+                        return false;
+                    }
+                    inv_tau_2d = 1.0 / cfg.tau2_fudge;
+                }
+                else if (pseudo_half)
+                {
+                    k_computeFscEstBatched<<<blk_fsc, threads, 0, st>>>(d_prev, d_cnt_b, d_m1n, d_fsc_s, d_fsc_e, B, spec_sz, cfg.tau2_fudge);
+                }
+                else
+                {
+                    k_fillDouble<<<blk_fsc, threads, 0, st>>>(d_fsc_e, 1.0, static_cast<size_t>(B) * spec_sz);
+                }
 
                 // Gradient update + decenter + window + CenterFFTbySign
                 const int in_x = impl_->bp_pad_size / 2 + 1;
@@ -4679,7 +5274,7 @@ bool VdamGpuState::runMstep(
                 dim3 gr_dec(static_cast<unsigned>(std::min<size_t>((dec_elems + threads - 1) / threads, 256ULL)), static_cast<unsigned>(B));
                 k_gradUpdateAndDecenter2DBatched<<<gr_dec, threads, 0, st>>>(
                     impl_->d2_ppref_buf, impl_->d2_bp_data, d_cids, d_steps, d_fsc_e, impl_->d2_fft_buf,
-                    B, impl_->bp_pad_size, padoridim, cfg.max_r2, inv_pad, spec_sz);
+                    B, impl_->bp_pad_size, padoridim, cfg.max_r2, inv_pad, spec_sz, inv_tau_2d);
 
                 // Z2D
                 if (cufftExecZ2D(impl_->plan2d_z2d, impl_->d2_fft_buf, reinterpret_cast<cufftDoubleReal*>(impl_->d2_fft_buf)) != CUFFT_SUCCESS)
@@ -4752,23 +5347,27 @@ bool VdamGpuState::runMstep(
                 const double ys = cy / (-oridim_shift);
                 if (std::fabs(xs) >= XMIPP_EQUAL_ACCURACY || std::fabs(ys) >= XMIPP_EQUAL_ACCURACY)
                 {
+                    impl_->igrad_dirty_full = true;
                     k_shiftContinuousFT<<<blocks_ig, threads, 0, st>>>(
                         impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems, 1, impl_->ig_y, impl_->ig_x, xs, ys, 0.0);
-                    if (cfg.stock_parity_center)
+                    if (pseudo_half)
                     {
-                        if (cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(c + K) * ig_elems,
-                                            impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems,
-                                            ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                        if (cfg.stock_parity_center)
                         {
-                            cudaGetLastError();
-                            impl_->releaseTransientScratch(/*release_bp=*/true);
-                            return false;
+                            if (cudaMemcpyAsync(impl_->d2_Igrad1 + static_cast<size_t>(c + K) * ig_elems,
+                                                impl_->d2_Igrad1 + static_cast<size_t>(c) * ig_elems,
+                                                ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                            {
+                                cudaGetLastError();
+                                impl_->releaseTransientScratch(/*release_bp=*/true);
+                                return false;
+                            }
                         }
-                    }
-                    else
-                    {
-                        k_shiftContinuousFT<<<blocks_ig, threads, 0, st>>>(
-                            impl_->d2_Igrad1 + static_cast<size_t>(c + K) * ig_elems, 1, impl_->ig_y, impl_->ig_x, xs, ys, 0.0);
+                        else
+                        {
+                            k_shiftContinuousFT<<<blocks_ig, threads, 0, st>>>(
+                                impl_->d2_Igrad1 + static_cast<size_t>(c + K) * ig_elems, 1, impl_->ig_y, impl_->ig_x, xs, ys, 0.0);
+                        }
                     }
                 }
             }
@@ -4823,8 +5422,31 @@ bool VdamGpuState::runMstep(
         const size_t ppref_bytes_3d = bp_elems * sizeof(cufftDoubleComplex);
         const size_t small_bytes_3d = static_cast<size_t>(3 * spec_sz + 4) * sizeof(double);
 
+        const bool do_hel_fourier = (cfg.do_helical_refine && !cfg.ignore_helical_symmetry && cfg.helical_nr_asu >= 2);
+        const bool do_hel_realspace = (cfg.do_helical_refine && !cfg.ignore_helical_symmetry &&
+                                       !cfg.skip_realspace_helical_sym && !cfg.defer_post_recon_for_host_helix);
+        int max_hel_rec_len = 0;
+        if (do_hel_fourier && (cfg.helical_twist == nullptr || cfg.helical_rise_pix == nullptr))
+            return false;
+        if (do_hel_realspace)
+        {
+            if (cfg.helical_twist == nullptr || cfg.helical_rise_pix == nullptr ||
+                cfg.helical_tube_outer_diameter <= 0.0 || cfg.pixel_size <= 0.0)
+                return false;
+            for (int c = 0; c < K; c++)
+            {
+                const double rp = std::fabs(cfg.helical_rise_pix[c]);
+                if (rp <= 1e-9 || !std::isfinite(rp) || !std::isfinite(cfg.helical_twist[c]))
+                    return false;
+                const int rl = 2 + static_cast<int>(std::ceil((static_cast<double>(cfg.ori_size) + 2.0) / rp));
+                if (rl <= 0 || rl > 1000000)
+                    return false;
+                if (rl > max_hel_rec_len) max_hel_rec_len = rl;
+            }
+        }
+
         // Phase A0 (alloc-only across all n_devs, 100% read-only on d_bp_*/Igrad/Iref):
-        //   Pre-allocate ALL downstream scratch (d_misc, d_trans_tmp, d_ext_mask, Dev3DCache plans+buffers).
+        //   Pre-allocate ALL downstream scratch (d_misc, d_trans_tmp, d_ext_mask, helical/sym buffers, Dev3DCache plans+buffers).
         //   If anything fails in Phase A0, *out_gpu_mutated remains false and cr.d_bp_* remain 100% untouched for host fallback!
         #pragma omp parallel for schedule(static, 1) num_threads(n_devs)
         for (int d = 0; d < n_devs; d++)
@@ -4842,21 +5464,38 @@ bool VdamGpuState::runMstep(
             const size_t misc_doubles = static_cast<size_t>(8 * spec_sz + 4 * K + 16);
             if (!Impl::growBuf(dh.d_misc, dh.cap_misc, misc_doubles * sizeof(double), reserve))
             { any_err.store(true); continue; }
-            if (cfg.do_center_classes &&
+            if (((cfg.do_center_classes && !cfg.defer_post_recon_for_host_helix) || do_hel_realspace) &&
                 !Impl::growBuf(dh.d_trans_tmp, dh.cap_trans_tmp, ref_elems * sizeof(double), reserve))
             { any_err.store(true); continue; }
+            if (!pseudo_half && cfg.h_other_half_data != nullptr &&
+                !Impl::growBuf(dh.d_other_half, dh.cap_other_half, bp_elems * sizeof(double2), reserve))
+            { any_err.store(true); continue; }
+            if (do_hel_fourier || cfg.sym_nops > 0)
+            {
+                if (!Impl::growBuf(dh.d_sym_sdata, dh.cap_sym_sdata, bp_elems * sizeof(double2), reserve) ||
+                    !Impl::growBuf(dh.d_sym_sweight, dh.cap_sym_sweight, bp_elems * sizeof(double), reserve))
+                { cudaGetLastError(); any_err.store(true); continue; }
+            }
+            if (do_hel_fourier)
+            {
+                if (!Impl::growBuf(dh.d_hel_ops, dh.cap_hel_ops, static_cast<size_t>(cfg.helical_nr_asu) * sizeof(VdamHelicalSymOp), reserve))
+                { cudaGetLastError(); any_err.store(true); continue; }
+            }
+            if (do_hel_realspace && max_hel_rec_len > 0)
+            {
+                if (!Impl::growBuf(dh.d_hel_sincos, dh.cap_hel_sincos, 2ULL * static_cast<size_t>(max_hel_rec_len) * sizeof(double), reserve))
+                { cudaGetLastError(); any_err.store(true); continue; }
+            }
             if (cfg.sym_nops > 0)
             {
                 if (cfg.sym_Rs == nullptr ||
-                    !Impl::growBuf(dh.d_sym_sdata, dh.cap_sym_sdata, bp_elems * sizeof(double2), reserve) ||
-                    !Impl::growBuf(dh.d_sym_sweight, dh.cap_sym_sweight, bp_elems * sizeof(double), reserve) ||
                     !Impl::growBuf(dh.d_sym_Rs, dh.cap_sym_Rs, static_cast<size_t>(cfg.sym_nops) * 9ULL * sizeof(double), reserve) ||
                     !Impl::growBuf(dh.d_sym_err, dh.cap_sym_err, sizeof(int), reserve) ||
                     cudaMemcpyAsync(dh.d_sym_Rs, cfg.sym_Rs, static_cast<size_t>(cfg.sym_nops) * 9ULL * sizeof(double), cudaMemcpyHostToDevice, st) != cudaSuccess ||
                     cudaStreamSynchronize(st) != cudaSuccess)
                 { cudaGetLastError(); any_err.store(true); continue; }
             }
-            if (cfg.do_solvent_flatten && cfg.h_ext_solvent_mask != nullptr)
+            if (cfg.do_solvent_flatten && !cfg.defer_post_recon_for_host_helix && cfg.h_ext_solvent_mask != nullptr)
             {
                 if (!dh.d_ext_mask || dh.ext_mask_hash != cfg.ext_mask_hash)
                 {
@@ -4938,6 +5577,7 @@ bool VdamGpuState::runMstep(
                 if (any_err.load()) break;
                 if (cfg.pdf_class[c] <= 0.0) continue;
                 auto &cr = impl_->cls3d[c];
+                std::vector<VdamHelicalSymOp> h_ops;
 
                 if (cudaMemsetAsync(d_wsum, 0, 2 * sizeof(double), st) != cudaSuccess ||
                     cudaMemsetAsync(d_ssnr_sig, 0, static_cast<size_t>(4 * spec_sz) * sizeof(double), st) != cudaSuccess ||
@@ -4947,8 +5587,66 @@ bool VdamGpuState::runMstep(
 
                 k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
                     cr.d_bp_d1, cr.d_bp_w1, impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
-                k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
-                    cr.d_bp_d2, cr.d_bp_w2, impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
+                if (pseudo_half)
+                {
+                    k_enforceHermitianSymmetry<<<blocks_herm, threads, 0, st>>>(
+                        cr.d_bp_d2, cr.d_bp_w2, impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit);
+                }
+
+                if (do_hel_fourier)
+                {
+                    constexpr double kPi = 3.14159265358979323846;
+                    const int h_min = -cfg.helical_nr_asu / 2;
+                    const int h_max = -h_min + (cfg.helical_nr_asu % 2);
+                    const double h_twist = cfg.helical_twist[c];
+                    const double h_rise_pix = cfg.helical_rise_pix[c];
+                    const int do_zshift = (std::fabs(h_rise_pix) > 0.0) ? 1 : 0;
+                    h_ops.clear();
+                    h_ops.reserve(static_cast<size_t>(cfg.helical_nr_asu));
+                    for (int hh = h_min; hh < h_max; hh++)
+                    {
+                        if (hh == 0) continue;
+                        const double ang_rad = (static_cast<double>(hh) * (-h_twist)) * (kPi / 180.0);
+                        double ca = std::cos(ang_rad);
+                        double sa = std::sin(ang_rad);
+                        if (std::fabs(ca) < XMIPP_EQUAL_ACCURACY) ca = 0.0;
+                        if (std::fabs(sa) < XMIPP_EQUAL_ACCURACY) sa = 0.0;
+                        VdamHelicalSymOp op;
+                        op.r00 = ca; op.r01 = -sa;
+                        op.r10 = sa; op.r11 = ca;
+                        op.twopi_zshift = do_zshift
+                            ? (2.0 * kPi * (static_cast<double>(hh) * h_rise_pix) / (-static_cast<double>(cfg.ori_size) * cfg.padding_factor))
+                            : 0.0;
+                        h_ops.push_back(op);
+                    }
+                    if (!h_ops.empty())
+                    {
+                        const int blk_hel = static_cast<int>(std::min<size_t>((bp_elems + threads - 1) / threads, 4096ULL));
+                        if (cudaMemcpyAsync(dh.d_hel_ops, h_ops.data(), h_ops.size() * sizeof(VdamHelicalSymOp), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                        { cudaGetLastError(); any_err.store(true); break; }
+                        k_applyHelicalSymmetry3DVdam<<<blk_hel, threads, 0, st>>>(
+                            cr.d_bp_d1, cr.d_bp_w1, dh.d_sym_sdata, dh.d_sym_sweight,
+                            dh.d_hel_ops, static_cast<int>(h_ops.size()), do_zshift,
+                            impl_->bp_x, impl_->bp_y, impl_->bp_z, impl_->bp_yinit, impl_->bp_zinit,
+                            cfg.helical_sym_rmax2 > 0 ? cfg.helical_sym_rmax2 : cfg.max_r2);
+                        if (cudaGetLastError() != cudaSuccess ||
+                            cudaMemcpyAsync(cr.d_bp_d1, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(cr.d_bp_w1, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                        { cudaGetLastError(); any_err.store(true); break; }
+                        if (pseudo_half)
+                        {
+                            k_applyHelicalSymmetry3DVdam<<<blk_hel, threads, 0, st>>>(
+                                cr.d_bp_d2, cr.d_bp_w2, dh.d_sym_sdata, dh.d_sym_sweight,
+                                dh.d_hel_ops, static_cast<int>(h_ops.size()), do_zshift,
+                                impl_->bp_x, impl_->bp_y, impl_->bp_z, impl_->bp_yinit, impl_->bp_zinit,
+                                cfg.helical_sym_rmax2 > 0 ? cfg.helical_sym_rmax2 : cfg.max_r2);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(cr.d_bp_d2, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                                cudaMemcpyAsync(cr.d_bp_w2, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                            { cudaGetLastError(); any_err.store(true); break; }
+                        }
+                    }
+                }
 
                 if (cfg.sym_nops > 0)
                 {
@@ -4959,15 +5657,19 @@ bool VdamGpuState::runMstep(
                             impl_->bp_yinit, impl_->bp_zinit, cfg.sym_rmax2,
                             dh.d_sym_Rs, cfg.sym_nops, dh.d_sym_err, st) ||
                         cudaMemcpyAsync(cr.d_bp_d1, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                        cudaMemcpyAsync(cr.d_bp_w1, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                        !cudaApplyPointGroupSymmetry3DDevice(
-                            cr.d_bp_d2, cr.d_bp_w2, dh.d_sym_sdata, dh.d_sym_sweight,
-                            impl_->bp_x, impl_->bp_y, impl_->bp_z,
-                            impl_->bp_yinit, impl_->bp_zinit, cfg.sym_rmax2,
-                            dh.d_sym_Rs, cfg.sym_nops, dh.d_sym_err, st) ||
-                        cudaMemcpyAsync(cr.d_bp_d2, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                        cudaMemcpyAsync(cr.d_bp_w2, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                        cudaMemcpyAsync(cr.d_bp_w1, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
                     { cudaGetLastError(); any_err.store(true); break; }
+                    if (pseudo_half)
+                    {
+                        if (!cudaApplyPointGroupSymmetry3DDevice(
+                                cr.d_bp_d2, cr.d_bp_w2, dh.d_sym_sdata, dh.d_sym_sweight,
+                                impl_->bp_x, impl_->bp_y, impl_->bp_z,
+                                impl_->bp_yinit, impl_->bp_zinit, cfg.sym_rmax2,
+                                dh.d_sym_Rs, cfg.sym_nops, dh.d_sym_err, st) ||
+                            cudaMemcpyAsync(cr.d_bp_d2, dh.d_sym_sdata, bp_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(cr.d_bp_w2, dh.d_sym_sweight, bp_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                        { cudaGetLastError(); any_err.store(true); break; }
+                    }
                 }
 
                 k_weightSumAndSSNR<<<blocks_bp, threads, smem_ssnr, st>>>(
@@ -4976,7 +5678,8 @@ bool VdamGpuState::runMstep(
                     d_invtau2, d_tau2zero, d_wsum, d_ssnr_sig, d_ssnr_dvp, d_ssnr_cov, d_ssnr_cnt, use_smem_ssnr);
 
                 k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(cr.d_Igrad1_h1, ig_elems, d_sum_all + 4 * c);
-                k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(cr.d_Igrad1_h2, ig_elems, d_sum_all + 4 * c + 2);
+                if (pseudo_half)
+                    k_sumComplexArray<<<blocks_ig, threads, 0, st>>>(cr.d_Igrad1_h2, ig_elems, d_sum_all + 4 * c + 2);
 
                 double h_ws = 0.0;
                 int h_sym_err = 0;
@@ -5047,29 +5750,57 @@ bool VdamGpuState::runMstep(
                 auto &cr = impl_->cls3d[c];
 
                 if (cudaMemsetAsync(d_avg_grad, 0, sizeof(double), st) != cudaSuccess ||
-                    cudaMemsetAsync(d_mom1_noise, 0, static_cast<size_t>(2 * spec_sz) * sizeof(double), st) != cudaSuccess)
+                    (pseudo_half && cudaMemsetAsync(d_mom1_noise, 0, static_cast<size_t>(2 * spec_sz) * sizeof(double), st) != cudaSuccess))
                 { cudaGetLastError(); any_err.store(true); break; }
 
-                k_fusedVdamGradStep<<<blocks_bp, threads, smem_grad, st>>>(
-                    cr.d_bp_d1, cr.d_bp_w1, cr.d_bp_d2, cr.d_bp_w2,
-                    cr.d_Igrad1_h1, cr.d_Igrad1_h2, cr.d_Igrad2_re,
-                    d_sum_all + 4 * c, d_sum_all + 4 * c + 2,
-                    impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
-                    impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
-                    cfg.max_r2, inv_pad, spec_sz,
-                    d_mom1_noise, d_mom1_cnt, d_avg_grad, use_smem_grad);
+                if (pseudo_half)
+                {
+                    k_fusedVdamGradStep<<<blocks_bp, threads, smem_grad, st>>>(
+                        cr.d_bp_d1, cr.d_bp_w1, cr.d_bp_d2, cr.d_bp_w2,
+                        cr.d_Igrad1_h1, cr.d_Igrad1_h2, cr.d_Igrad2_re,
+                        d_sum_all + 4 * c, d_sum_all + 4 * c + 2,
+                        impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
+                        impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
+                        cfg.max_r2, inv_pad, spec_sz,
+                        d_mom1_noise, d_mom1_cnt, d_avg_grad, use_smem_grad);
 
-                double h_ag = 0.0;
-                std::vector<double> h_mn(spec_sz), h_mc(spec_sz);
-                if (cudaMemcpyAsync(&h_ag, d_avg_grad, sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                    cudaMemcpyAsync(h_mn.data(), d_mom1_noise, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                    cudaMemcpyAsync(h_mc.data(), d_mom1_cnt, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                    cudaStreamSynchronize(st) != cudaSuccess)
-                { cudaGetLastError(); any_err.store(true); break; }
+                    double h_ag = 0.0;
+                    std::vector<double> h_mn(spec_sz), h_mc(spec_sz);
+                    if (cudaMemcpyAsync(&h_ag, d_avg_grad, sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                        cudaMemcpyAsync(h_mn.data(), d_mom1_noise, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                        cudaMemcpyAsync(h_mc.data(), d_mom1_cnt, spec_sz * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                        cudaStreamSynchronize(st) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
 
-                out.avg_class_errors[c] = static_cast<float>((h_ag / static_cast<double>(bp_elems)) * cfg.pdf_class[c]);
-                for (int s = 0; s < spec_sz; s++)
-                    h_m1_noise_cls[c][s] = (h_mc[s] > 0.0) ? (h_mn[s] / h_mc[s]) : 0.0;
+                    out.avg_class_errors[c] = static_cast<float>((h_ag / static_cast<double>(bp_elems)) * cfg.pdf_class[c]);
+                    for (int s = 0; s < spec_sz; s++)
+                        h_m1_noise_cls[c][s] = (h_mc[s] > 0.0) ? (h_mn[s] / h_mc[s]) : 0.0;
+                }
+                else
+                {
+                    const double2 *d_oth = nullptr;
+                    if (cfg.h_other_half_data != nullptr && cfg.h_other_half_data[c] != nullptr)
+                    {
+                        if (cudaMemcpyAsync(dh.d_other_half, cfg.h_other_half_data[c],
+                                            bp_elems * sizeof(double2), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                        { cudaGetLastError(); any_err.store(true); break; }
+                        d_oth = dh.d_other_half;
+                    }
+                    k_fusedVdamGradStepSingleSet<<<blocks_bp, threads, 0, st>>>(
+                        cr.d_bp_d1, cr.d_bp_w1, d_oth,
+                        cr.d_Igrad1_h1, cr.d_Igrad2_re,
+                        d_sum_all + 4 * c,
+                        impl_->bp_z, impl_->bp_y, impl_->bp_x, impl_->bp_zinit, impl_->bp_yinit,
+                        impl_->ig_z, impl_->ig_y, impl_->ig_x, impl_->ig_zinit, impl_->ig_yinit,
+                        cfg.max_r2, d_avg_grad);
+
+                    double h_ag = 0.0;
+                    if (cudaMemcpyAsync(&h_ag, d_avg_grad, sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                        cudaStreamSynchronize(st) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
+
+                    out.avg_class_errors[c] = static_cast<float>((h_ag / static_cast<double>(bp_elems)) * cfg.pdf_class[c]);
+                }
             }
         }
         if (any_err.load())
@@ -5102,6 +5833,7 @@ bool VdamGpuState::runMstep(
                 out.drop_class_idx = drop_idx;
                 out.expand_class_idx = expand_idx;
                 out.skip_class = drop_idx;
+                impl_->igrad_dirty_full = true;
                 auto &cd = impl_->cls3d[drop_idx];
                 auto &ce = impl_->cls3d[expand_idx];
                 auto &dhd = impl_->dev3d[cd.owner_idx];
@@ -5109,7 +5841,7 @@ bool VdamGpuState::runMstep(
                 {
                     if (!copyLinearPeer(cd.dev_id, cd.d_Iref, ce.dev_id, ce.d_Iref, ref_elems * sizeof(double), dhd.st) ||
                         !copyLinearPeer(cd.dev_id, cd.d_Igrad1_h1, ce.dev_id, ce.d_Igrad1_h1, ig_elems * sizeof(double2), dhd.st) ||
-                        !copyLinearPeer(cd.dev_id, cd.d_Igrad1_h2, ce.dev_id, ce.d_Igrad1_h2, ig_elems * sizeof(double2), dhd.st) ||
+                        (pseudo_half && !copyLinearPeer(cd.dev_id, cd.d_Igrad1_h2, ce.dev_id, ce.d_Igrad1_h2, ig_elems * sizeof(double2), dhd.st)) ||
                         !copyLinearPeer(cd.dev_id, cd.d_Igrad2_re, ce.dev_id, ce.d_Igrad2_re, ig_elems * sizeof(double), dhd.st))
                     {
                         impl_->releaseTransientScratch(/*release_bp=*/true);
@@ -5133,12 +5865,34 @@ bool VdamGpuState::runMstep(
             }
         }
 
-        // Phase B (parallel across devices): 3D reconstructGrad + centerClasses + solventFlatten
+        // Compute post-maximizationOtherParameters pdf_class[c] (exact match to makeGoodHelixForEachRef() condition)
+        std::vector<double> post_pdf_class(K, 0.0);
+        {
+            double sum_w = 0.0;
+            for (int c = 0; c < K; c++) sum_w += cfg.wsum_pdf_class[c];
+            double post_sum = 0.0;
+            for (int c = 0; c < K; c++)
+            {
+                double base_p = cfg.pdf_class[c];
+                if (out.drop_class_idx != -1 && out.expand_class_idx != -1 && c == out.drop_class_idx)
+                    base_p = cfg.pdf_class[out.expand_class_idx];
+                if (sum_w >= XMIPP_EQUAL_ACCURACY)
+                    post_pdf_class[c] = base_p * cfg.grad_mu + (1.0 - cfg.grad_mu) * cfg.wsum_pdf_class[c] / sum_w;
+                else
+                    post_pdf_class[c] = base_p;
+                post_sum += post_pdf_class[c];
+            }
+            if (post_sum > 0.0)
+                for (int c = 0; c < K; c++) post_pdf_class[c] /= post_sum;
+        }
+
+        // Phase B (parallel across devices): 3D reconstructGrad + optional real-space helical impose + centerClasses + solventFlatten
         const double normfft = (cfg.data_dim == 3)
             ? (cfg.padding_factor * cfg.padding_factor * cfg.padding_factor)
             : (cfg.padding_factor * cfg.padding_factor * cfg.padding_factor * cfg.ori_size);
         const double min_shift = std::max(0.01 * cfg.particle_diameter / cfg.pixel_size, 2.0);
         const double oridim_shift = static_cast<double>(cfg.ori_size) * cfg.padding_factor;
+        std::atomic<bool> shifted_any_igrad{false};
 
         #pragma omp parallel for schedule(static, 1) num_threads(n_devs)
         for (int d = 0; d < n_devs; d++)
@@ -5154,6 +5908,7 @@ bool VdamGpuState::runMstep(
 
             const int blk_vol = static_cast<int>(std::min<size_t>((ref_elems + threads - 1) / threads, 1024ULL));
             const int blk_ig  = static_cast<int>(std::min<size_t>((ig_elems + threads - 1) / threads, 1024ULL));
+            std::vector<std::vector<double>> h_sc_keep;
 
             for (int c = d; c < K; c += n_devs)
             {
@@ -5167,15 +5922,71 @@ bool VdamGpuState::runMstep(
                             *cache, cr.d_Iref, cr.d_bp_d1, cr.d_Iref,
                             cfg.ori_size, impl_->bp_pad_size, cfg.padoridim,
                             cfg.padding_factor, normfft, cfg.max_r2,
-                            step_c, cfg.tau2_fudge, false,
+                            step_c, cfg.tau2_fudge, cfg.use_fsc,
                             &cfg.fsc_flat[static_cast<size_t>(c) * spec_sz], spec_sz,
-                            h_m1_noise_cls[c].data(), spec_sz, reserve))
+                            pseudo_half ? h_m1_noise_cls[c].data() : nullptr,
+                            pseudo_half ? spec_sz : 0, reserve))
                     {
                         cudaGetLastError();
                         any_err.store(true);
                         break;
                     }
                     out.class_updated[c] = 1;
+                }
+
+                if (cfg.defer_post_recon_for_host_helix)
+                    continue;
+
+                // 4b. In-VRAM 3D real-space helical symmetry imposition (exact FP64 parity with imposeHelicalSymmetryInRealSpace)
+                if (do_hel_realspace && post_pdf_class[c] > 0.0)
+                {
+                    constexpr double kPi = 3.14159265358979323846;
+                    const double cos_w = (cfg.width_mask_edge < 1.0) ? 1.0 : cfg.width_mask_edge;
+                    const double rise_pix = std::fabs(cfg.helical_rise_pix[c]);
+                    const double twist_deg = cfg.helical_twist[c];
+                    const double sphere_r = (cfg.particle_diameter * 0.5) / cfg.pixel_size;
+                    const double cyl_in_r = (cfg.helical_tube_inner_diameter * 0.5) / cfg.pixel_size;
+                    const double cyl_out_r = (cfg.helical_tube_outer_diameter * 0.5) / cfg.pixel_size;
+                    const double r_min = sphere_r;
+                    const double r_max = sphere_r + cos_w;
+                    const double d_min = cyl_in_r - cos_w;
+                    const double d_max = cyl_in_r;
+                    const double D_min = cyl_out_r;
+                    const double D_max = cyl_out_r + cos_w;
+                    const int s_orig = -(cfg.ori_size / 2);
+                    const int f_orig = cfg.ori_size - 1 + s_orig;
+                    double z_max = (static_cast<double>(cfg.ori_size) * cfg.helical_z_percentage) * 0.5;
+                    if (z_max > static_cast<double>(f_orig) - 1.0)
+                        z_max = static_cast<double>(f_orig) - 1.0;
+                    double z_min = -z_max;
+                    if (z_min < static_cast<double>(s_orig) + 1.0)
+                        z_min = static_cast<double>(s_orig) + 1.0;
+
+                    const int rec_len = 2 + static_cast<int>(std::ceil((static_cast<double>(cfg.ori_size) + 2.0) / rise_pix));
+                    h_sc_keep.emplace_back(2ULL * static_cast<size_t>(rec_len));
+                    auto &h_sc = h_sc_keep.back();
+                    for (int id = 0; id < rec_len; id++)
+                    {
+                        const double ang = (static_cast<double>(id) * twist_deg) * (kPi / 180.0);
+                        h_sc[static_cast<size_t>(id)] = std::sin(ang);
+                        h_sc[static_cast<size_t>(rec_len + id)] = std::cos(ang);
+                    }
+                    if (cudaMemcpyAsync(dh.d_hel_sincos, h_sc.data(), h_sc.size() * sizeof(double),
+                                        cudaMemcpyHostToDevice, cache->stream) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
+
+                    const int blk_imp = static_cast<int>(std::min<size_t>((ref_elems + threads - 1) / threads, 4096ULL));
+                    k_imposeHelicalSymRealSpaceVdam<<<blk_imp, threads, 0, cache->stream>>>(
+                        cr.d_Iref, dh.d_trans_tmp,
+                        dh.d_hel_sincos, dh.d_hel_sincos + rec_len, rec_len,
+                        cfg.ori_size, cfg.ori_size, cfg.ori_size,
+                        s_orig, s_orig, s_orig,
+                        r_min, r_max, d_min, d_max, D_min, D_max,
+                        z_min, z_max, rise_pix, cos_w);
+                    if (cudaGetLastError() != cudaSuccess ||
+                        cudaMemcpyAsync(cr.d_Iref, dh.d_trans_tmp, ref_elems * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, cache->stream) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
                 }
 
                 // 5. centerClasses
@@ -5215,17 +6026,21 @@ bool VdamGpuState::runMstep(
                         const double zs = cz / (-oridim_shift);
                         if (std::fabs(xs) >= XMIPP_EQUAL_ACCURACY || std::fabs(ys) >= XMIPP_EQUAL_ACCURACY || std::fabs(zs) >= XMIPP_EQUAL_ACCURACY)
                         {
+                            shifted_any_igrad.store(true);
                             k_shiftContinuousFT<<<blk_ig, threads, 0, cache->stream>>>(
                                 cr.d_Igrad1_h1, impl_->ig_z, impl_->ig_y, impl_->ig_x, xs, ys, zs);
-                            if (cfg.stock_parity_center)
+                            if (pseudo_half)
                             {
-                                if (cudaMemcpyAsync(cr.d_Igrad1_h2, cr.d_Igrad1_h1, ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, cache->stream) != cudaSuccess)
-                                { cudaGetLastError(); any_err.store(true); break; }
-                            }
-                            else
-                            {
-                                k_shiftContinuousFT<<<blk_ig, threads, 0, cache->stream>>>(
-                                    cr.d_Igrad1_h2, impl_->ig_z, impl_->ig_y, impl_->ig_x, xs, ys, zs);
+                                if (cfg.stock_parity_center)
+                                {
+                                    if (cudaMemcpyAsync(cr.d_Igrad1_h2, cr.d_Igrad1_h1, ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, cache->stream) != cudaSuccess)
+                                    { cudaGetLastError(); any_err.store(true); break; }
+                                }
+                                else
+                                {
+                                    k_shiftContinuousFT<<<blk_ig, threads, 0, cache->stream>>>(
+                                        cr.d_Igrad1_h2, impl_->ig_z, impl_->ig_y, impl_->ig_x, xs, ys, zs);
+                                }
                             }
                         }
                     }
@@ -5254,6 +6069,8 @@ bool VdamGpuState::runMstep(
             }
         }
 
+        if (shifted_any_igrad.load())
+            impl_->igrad_dirty_full = true;
         impl_->releaseTransientScratch(/*release_bp=*/true);
         if (any_err.load()) return false;
         impl_->dirty_host = true;
@@ -5744,16 +6561,229 @@ bool VdamGpuState::computeAndUploadProjectors3D(
     return true;
 }
 
-// ---------------------- Host Sync ----------------------
+// ---------------------- Host Sync & Deferred Helical Post-Recon ----------------------
+
+bool VdamGpuState::uploadIrefFromHost(const std::vector<const RFLOAT*> &h_Iref)
+{
+    if (!impl_->active) return false;
+    const int K = impl_->nr_classes;
+    if ((int)h_Iref.size() < K) return false;
+    const size_t ref_elems = (impl_->ref_dim == 3)
+        ? (static_cast<size_t>(impl_->ori_size) * impl_->ori_size * impl_->ori_size)
+        : (static_cast<size_t>(impl_->ori_size) * impl_->ori_size);
+
+    if (impl_->ref_dim == 2)
+    {
+        ScopedDevice g(impl_->gpu_devices[0]);
+        if (!g.ok) return false;
+        for (int c = 0; c < K; c++)
+        {
+            if (!h_Iref[c] ||
+                cudaMemcpyAsync(impl_->d2_Iref + static_cast<size_t>(c) * ref_elems,
+                                h_Iref[c], ref_elems * sizeof(double), cudaMemcpyHostToDevice, impl_->st2d) != cudaSuccess)
+            {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        if (cudaStreamSynchronize(impl_->st2d) != cudaSuccess)
+        {
+            cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+    else
+    {
+        for (int c = 0; c < K; c++)
+        {
+            auto &cr = impl_->cls3d[c];
+            auto &dh = impl_->dev3d[cr.owner_idx];
+            ScopedDevice g(cr.dev_id);
+            if (!g.ok || !h_Iref[c] ||
+                cudaMemcpyAsync(cr.d_Iref, h_Iref[c], ref_elems * sizeof(double), cudaMemcpyHostToDevice, dh.st) != cudaSuccess)
+            {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        for (const auto &dh : impl_->dev3d)
+        {
+            ScopedDevice g(dh.dev_id);
+            if (!g.ok || cudaStreamSynchronize(dh.st) != cudaSuccess)
+            {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+bool VdamGpuState::runPostReconCenterAndSolvent(const VdamStepConfig &cfg)
+{
+    if (!impl_->active || impl_->ref_dim != 3)
+        return false;
+    if (!cfg.do_center_classes && !cfg.do_solvent_flatten)
+        return true;
+
+    const int K = impl_->nr_classes;
+    const int n_devs = static_cast<int>(impl_->gpu_devices.size());
+    const bool pseudo_half = impl_->pseudo_halfsets;
+    const size_t ref_elems = static_cast<size_t>(cfg.ori_size) * cfg.ori_size * cfg.ori_size;
+    const size_t ig_elems = static_cast<size_t>(impl_->ig_z) * impl_->ig_y * impl_->ig_x;
+    const size_t reserve = impl_->scratchReserve(cfg.min_free_bytes);
+    const int threads = 256;
+    const double min_shift = std::max(0.01 * cfg.particle_diameter / cfg.pixel_size, 2.0);
+    const double oridim_shift = static_cast<double>(cfg.ori_size) * cfg.padding_factor;
+
+    std::atomic<bool> any_err{false};
+    std::atomic<bool> shifted_any_igrad{false};
+
+    #pragma omp parallel for schedule(static, 1) num_threads(n_devs)
+    for (int d = 0; d < n_devs; d++)
+    {
+        if (any_err.load()) continue;
+        auto &dh = impl_->dev3d[d];
+        ScopedDevice g(dh.dev_id);
+        if (!g.ok) { any_err.store(true); continue; }
+        cudaStream_t st = dh.st;
+
+        if (cfg.do_center_classes)
+        {
+            if (!Impl::growBuf(dh.d_misc, dh.cap_misc, 16 * sizeof(double), reserve) ||
+                !Impl::growBuf(dh.d_trans_tmp, dh.cap_trans_tmp, ref_elems * sizeof(double), reserve))
+            { any_err.store(true); continue; }
+        }
+        if (cfg.do_solvent_flatten && cfg.h_ext_solvent_mask != nullptr)
+        {
+            if (!dh.d_ext_mask || dh.ext_mask_hash != cfg.ext_mask_hash)
+            {
+                if (!dh.d_ext_mask)
+                {
+                    size_t mfree = 0, mtot = 0;
+                    if (cudaMemGetInfo(&mfree, &mtot) != cudaSuccess || mfree < ref_elems * sizeof(double) + reserve ||
+                        cudaMalloc(&dh.d_ext_mask, ref_elems * sizeof(double)) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); continue; }
+                }
+                if (cudaMemcpyAsync(dh.d_ext_mask, cfg.h_ext_solvent_mask, ref_elems * sizeof(double), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                { cudaGetLastError(); any_err.store(true); continue; }
+                dh.ext_mask_hash = cfg.ext_mask_hash;
+            }
+        }
+
+        const int blk_vol = static_cast<int>(std::min<size_t>((ref_elems + threads - 1) / threads, 1024ULL));
+        const int blk_ig  = static_cast<int>(std::min<size_t>((ig_elems + threads - 1) / threads, 1024ULL));
+
+        for (int c = d; c < K; c += n_devs)
+        {
+            if (any_err.load()) break;
+            auto &cr = impl_->cls3d[c];
+
+            if (cfg.do_center_classes)
+            {
+                double *d_com = dh.d_misc;
+                if (cudaMemsetAsync(d_com, 0, 4 * sizeof(double), st) != cudaSuccess)
+                { cudaGetLastError(); any_err.store(true); break; }
+                k_centerOfMass<<<blk_vol, threads, 0, st>>>(cr.d_Iref, cfg.ori_size, cfg.ori_size, cfg.ori_size, d_com);
+                double h_com[4] = {0, 0, 0, 0};
+                if (cudaMemcpyAsync(h_com, d_com, 4 * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess)
+                { cudaGetLastError(); any_err.store(true); break; }
+
+                const double mass = h_com[3];
+                double cx = (mass != 0.0) ? (h_com[0] / mass) : 0.0;
+                double cy = (mass != 0.0) ? (h_com[1] / mass) : 0.0;
+                double cz = (mass != 0.0) ? (h_com[2] / mass) : 0.0;
+                const double mod = std::sqrt(cx * cx + cy * cy + cz * cz);
+                if (mod > cfg.offset_range_pix && mod > 0.0)
+                {
+                    cx *= cfg.offset_range_pix / mod;
+                    cy *= cfg.offset_range_pix / mod;
+                    cz *= cfg.offset_range_pix / mod;
+                }
+                cx = -cx; cy = -cy; cz = -cz;
+                const double mod2 = std::sqrt(cx * cx + cy * cy + cz * cz);
+                if (mod2 >= min_shift)
+                {
+                    k_translateLinear<<<blk_vol, threads, 0, st>>>(
+                        cr.d_Iref, dh.d_trans_tmp, cfg.ori_size, cfg.ori_size, cfg.ori_size, cx, cy, cz);
+                    if (cudaMemcpyAsync(cr.d_Iref, dh.d_trans_tmp, ref_elems * sizeof(double), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                    { cudaGetLastError(); any_err.store(true); break; }
+
+                    const double xs = cx / (-oridim_shift);
+                    const double ys = cy / (-oridim_shift);
+                    const double zs = cz / (-oridim_shift);
+                    if (std::fabs(xs) >= XMIPP_EQUAL_ACCURACY || std::fabs(ys) >= XMIPP_EQUAL_ACCURACY || std::fabs(zs) >= XMIPP_EQUAL_ACCURACY)
+                    {
+                        shifted_any_igrad.store(true);
+                        k_shiftContinuousFT<<<blk_ig, threads, 0, st>>>(
+                            cr.d_Igrad1_h1, impl_->ig_z, impl_->ig_y, impl_->ig_x, xs, ys, zs);
+                        if (pseudo_half)
+                        {
+                            if (cfg.stock_parity_center)
+                            {
+                                if (cudaMemcpyAsync(cr.d_Igrad1_h2, cr.d_Igrad1_h1, ig_elems * sizeof(double2), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                                { cudaGetLastError(); any_err.store(true); break; }
+                            }
+                            else
+                            {
+                                k_shiftContinuousFT<<<blk_ig, threads, 0, st>>>(
+                                    cr.d_Igrad1_h2, impl_->ig_z, impl_->ig_y, impl_->ig_x, xs, ys, zs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (cfg.do_solvent_flatten)
+            {
+                if (cfg.h_ext_solvent_mask != nullptr)
+                {
+                    k_solventFlattenMask<<<blk_vol, threads, 0, st>>>(cr.d_Iref, dh.d_ext_mask, ref_elems);
+                }
+                else
+                {
+                    const double radius = cfg.particle_diameter / (2.0 * cfg.pixel_size);
+                    k_solventFlattenSpherical<<<blk_vol, threads, 0, st>>>(
+                        cr.d_Iref, cfg.ori_size, cfg.ori_size, cfg.ori_size, radius, cfg.width_mask_edge);
+                }
+            }
+        }
+
+        if (!any_err.load() && cudaStreamSynchronize(st) != cudaSuccess)
+        {
+            cudaGetLastError();
+            any_err.store(true);
+        }
+    }
+
+    if (shifted_any_igrad.load())
+        impl_->igrad_dirty_full = true;
+    impl_->releaseTransientScratch(/*release_bp=*/true);
+    if (any_err.load()) return false;
+    impl_->dirty_host = true;
+    return true;
+}
+
+void VdamGpuState::invalidateSubcubeHostTracking()
+{
+    if (!impl_) return;
+    impl_->igrad_dirty_full = true;
+    impl_->init_h_Igrad1.clear();
+    impl_->init_h_Igrad2.clear();
+}
 
 bool VdamGpuState::syncToHost(
     const std::vector<RFLOAT*> &h_Iref,
     const std::vector<Complex*> *h_Igrad1,
-    const std::vector<Complex*> *h_Igrad2)
+    const std::vector<Complex*> *h_Igrad2,
+    bool allow_subcube_sync)
 {
     if (!impl_->active) return true;
     const int K = impl_->nr_classes;
-    const int n_bproj = 2 * K;
+    const bool pseudo_half = impl_->pseudo_halfsets;
+    const int n_bproj = pseudo_half ? (2 * K) : K;
     const size_t ig_elems = static_cast<size_t>(impl_->ig_z) * impl_->ig_y * impl_->ig_x;
     const size_t ref_elems = (impl_->ref_dim == 3)
         ? (static_cast<size_t>(impl_->ori_size) * impl_->ori_size * impl_->ori_size)
@@ -5786,6 +6816,7 @@ bool VdamGpuState::syncToHost(
                 const int mr2 = impl_->max_r2_seen;
                 const int iy0 = impl_->ig_yinit;
                 const int igy = impl_->ig_y, igx = impl_->ig_x;
+                #pragma omp parallel for schedule(static) if(ig_elems > 262144)
                 for (int iy = 0; iy < igy; iy++)
                 {
                     const long long y = iy + iy0;
@@ -5814,8 +6845,69 @@ bool VdamGpuState::syncToHost(
     }
     else
     {
+        // Fast dirty sub-cube sync for 3D Igrad1/Igrad2: when caller explicitly permits it,
+        // GPU has only ever written voxels inside r2 < max_r2_seen, and caller passes the
+        // original host arrays (whose outside voxels are already identical to GPU), pack &
+        // copy ONLY the active sub-cube instead of gigabytes!
+        bool same_host_grads = (allow_subcube_sync && !impl_->igrad_dirty_full && impl_->max_r2_seen > 0);
+        if (same_host_grads && h_Igrad1)
+        {
+            if ((int)impl_->init_h_Igrad1.size() != n_bproj) same_host_grads = false;
+            else
+                for (int j = 0; j < n_bproj; j++)
+                    if ((*h_Igrad1)[j] != impl_->init_h_Igrad1[j]) { same_host_grads = false; break; }
+        }
+        if (same_host_grads && h_Igrad2)
+        {
+            if ((int)impl_->init_h_Igrad2.size() != K) same_host_grads = false;
+            else
+                for (int c = 0; c < K; c++)
+                    if ((*h_Igrad2)[c] != impl_->init_h_Igrad2[c]) { same_host_grads = false; break; }
+        }
+
+        int z_lo = 0, z_hi = impl_->ig_z - 1, y_lo = 0, y_hi = impl_->ig_y - 1, x_hi = impl_->ig_x - 1;
+        size_t sub_elems = ig_elems;
+        bool use_subcube = false;
+        if (allow_subcube_sync && same_host_grads && (h_Igrad1 || h_Igrad2))
+        {
+            const int r_sub = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(impl_->max_r2_seen))));
+            z_lo = std::max(0, (-r_sub) - impl_->ig_zinit);
+            z_hi = std::min(impl_->ig_z - 1, r_sub - impl_->ig_zinit);
+            y_lo = std::max(0, (-r_sub) - impl_->ig_yinit);
+            y_hi = std::min(impl_->ig_y - 1, r_sub - impl_->ig_yinit);
+            x_hi = std::min(impl_->ig_x - 1, r_sub);
+            if (z_hi >= z_lo && y_hi >= y_lo && x_hi >= 0)
+            {
+                sub_elems = static_cast<size_t>(z_hi - z_lo + 1)
+                          * static_cast<size_t>(y_hi - y_lo + 1)
+                          * static_cast<size_t>(x_hi + 1);
+                use_subcube = allow_subcube_sync && (sub_elems > 0 && sub_elems * 4ULL < ig_elems);
+            }
+        }
+
+        const int z_cnt = z_hi - z_lo + 1;
+        const int y_cnt = y_hi - y_lo + 1;
+        const int x_cnt = x_hi + 1;
+        const int mr2 = impl_->max_r2_seen;
+        const int iz0 = impl_->ig_zinit, iy0 = impl_->ig_yinit;
+        const int igz = impl_->ig_z, igy = impl_->ig_y, igx = impl_->ig_x;
+        const size_t ig_xy = static_cast<size_t>(igy) * igx;
+
         std::vector<double> tmp_ig2;
-        if (h_Igrad2) tmp_ig2.resize(ig_elems);
+        std::vector<double2> sub_cpx_host;
+        std::vector<double> sub_dbl_host;
+        if (use_subcube)
+        {
+            if (h_Igrad1) sub_cpx_host.resize(sub_elems);
+            if (h_Igrad2) sub_dbl_host.resize(sub_elems);
+        }
+        else if (h_Igrad2)
+        {
+            tmp_ig2.resize(ig_elems);
+        }
+
+        const int threads = 256;
+        const int blk_sub = static_cast<int>(std::min<size_t>((sub_elems + threads - 1) / threads, 2048ULL));
 
         for (int c = 0; c < K; c++)
         {
@@ -5825,21 +6917,112 @@ bool VdamGpuState::syncToHost(
             if (!g.ok) return false;
             if (cudaMemcpyAsync(h_Iref[c], cr.d_Iref, ref_elems * sizeof(double), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
                 return false;
+
+            if (use_subcube && (h_Igrad1 || h_Igrad2))
+            {
+                struct ScopedSubBuf {
+                    cudaStream_t stream = nullptr;
+                    double2 *d_cpx = nullptr;
+                    double *d_dbl = nullptr;
+                    ~ScopedSubBuf() {
+                        if (stream) cudaStreamSynchronize(stream);
+                        if (d_dbl) { cudaFree(d_dbl); d_dbl = nullptr; }
+                        if (d_cpx) { cudaFree(d_cpx); d_cpx = nullptr; }
+                        cudaGetLastError();
+                    }
+                } sbuf{dh.st, nullptr, nullptr};
+
+                bool sub_alloc_ok = true;
+                if (h_Igrad1 && cudaMalloc(&sbuf.d_cpx, sub_elems * sizeof(double2)) != cudaSuccess)
+                { cudaGetLastError(); sub_alloc_ok = false; }
+                if (sub_alloc_ok && h_Igrad2 && cudaMalloc(&sbuf.d_dbl, sub_elems * sizeof(double)) != cudaSuccess)
+                { cudaGetLastError(); sub_alloc_ok = false; }
+
+                if (sub_alloc_ok)
+                {
+                    if (h_Igrad1)
+                    {
+                        const int n_h = pseudo_half ? 2 : 1;
+                        const double2 *srcs[2] = {cr.d_Igrad1_h1, cr.d_Igrad1_h2};
+                        Complex *dsts[2] = {(*h_Igrad1)[c], pseudo_half ? (*h_Igrad1)[c + K] : nullptr};
+                        for (int h = 0; h < n_h; h++)
+                        {
+                            k_packSubCubeComplex<<<blk_sub, threads, 0, dh.st>>>(
+                                srcs[h], sbuf.d_cpx, igy, igx, z_lo, z_cnt, y_lo, y_cnt, x_cnt);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(sub_cpx_host.data(), sbuf.d_cpx, sub_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
+                                cudaStreamSynchronize(dh.st) != cudaSuccess)
+                                return false;
+                            Complex *dst = dsts[h];
+                            const size_t sub_xy = static_cast<size_t>(y_cnt) * x_cnt;
+                            #pragma omp parallel for schedule(static) if(sub_elems > 131072)
+                            for (int sz = 0; sz < z_cnt; sz++)
+                            {
+                                const size_t dz_off = static_cast<size_t>(z_lo + sz) * ig_xy;
+                                const size_t sz_off = static_cast<size_t>(sz) * sub_xy;
+                                for (int sy = 0; sy < y_cnt; sy++)
+                                {
+                                    Complex *row_dst = dst + dz_off + static_cast<size_t>(y_lo + sy) * igx;
+                                    const double2 *row_src = sub_cpx_host.data() + sz_off + static_cast<size_t>(sy) * x_cnt;
+                                    std::memcpy(row_dst, row_src, static_cast<size_t>(x_cnt) * sizeof(double2));
+                                }
+                            }
+                        }
+                    }
+                    if (h_Igrad2)
+                    {
+                        k_packSubCubeDouble<<<blk_sub, threads, 0, dh.st>>>(
+                            cr.d_Igrad2_re, sbuf.d_dbl, igy, igx, z_lo, z_cnt, y_lo, y_cnt, x_cnt);
+                        if (cudaGetLastError() != cudaSuccess ||
+                            cudaMemcpyAsync(sub_dbl_host.data(), sbuf.d_dbl, sub_elems * sizeof(double), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
+                            cudaStreamSynchronize(dh.st) != cudaSuccess)
+                            return false;
+                        Complex *dst = (*h_Igrad2)[c];
+                        const size_t sub_xy = static_cast<size_t>(y_cnt) * x_cnt;
+                        #pragma omp parallel for schedule(static) if(sub_elems > 131072)
+                        for (int sz = 0; sz < z_cnt; sz++)
+                        {
+                            const int kz = z_lo + sz;
+                            const long long z = kz + iz0;
+                            const long long z2 = z * z;
+                            const size_t dz_off = static_cast<size_t>(kz) * ig_xy;
+                            const size_t sz_off = static_cast<size_t>(sz) * sub_xy;
+                            for (int sy = 0; sy < y_cnt; sy++)
+                            {
+                                const int iy = y_lo + sy;
+                                const long long y = iy + iy0;
+                                const long long zy2 = z2 + y * y;
+                                Complex *row_dst = dst + dz_off + static_cast<size_t>(iy) * igx;
+                                const double *row_src = sub_dbl_host.data() + sz_off + static_cast<size_t>(sy) * x_cnt;
+                                for (int jx = 0; jx < x_cnt; jx++)
+                                {
+                                    row_dst[jx].real = row_src[jx];
+                                    if (zy2 + static_cast<long long>(jx) * jx < static_cast<long long>(mr2))
+                                        row_dst[jx].imag = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Full-array fallback
             if (h_Igrad1)
             {
-                if (cudaMemcpyAsync((*h_Igrad1)[c], cr.d_Igrad1_h1, ig_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
+                if (cudaMemcpyAsync((*h_Igrad1)[c], cr.d_Igrad1_h1, ig_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
+                    return false;
+                if (pseudo_half &&
                     cudaMemcpyAsync((*h_Igrad1)[c + K], cr.d_Igrad1_h2, ig_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
                     return false;
             }
             if (h_Igrad2)
             {
+                if (tmp_ig2.size() != ig_elems) tmp_ig2.resize(ig_elems);
                 if (cudaMemcpy(tmp_ig2.data(), cr.d_Igrad2_re, ig_elems * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
                     return false;
                 Complex *dst = (*h_Igrad2)[c];
-                const int mr2 = impl_->max_r2_seen;
-                const int iz0 = impl_->ig_zinit, iy0 = impl_->ig_yinit;
-                const int igz = impl_->ig_z, igy = impl_->ig_y, igx = impl_->ig_x;
-                const size_t xy = static_cast<size_t>(igy) * igx;
+                #pragma omp parallel for schedule(static) if(ig_elems > 262144)
                 for (int kz = 0; kz < igz; kz++)
                 {
                     const long long z = kz + iz0;
@@ -5850,7 +7033,7 @@ bool VdamGpuState::syncToHost(
                         const long long zy2 = z2 + y * y;
                         for (int jx = 0; jx < igx; jx++)
                         {
-                            const size_t n = static_cast<size_t>(kz) * xy + static_cast<size_t>(iy) * igx + jx;
+                            const size_t n = static_cast<size_t>(kz) * ig_xy + static_cast<size_t>(iy) * igx + jx;
                             dst[n].real = tmp_ig2[n];
                             if (zy2 + static_cast<long long>(jx) * jx < static_cast<long long>(mr2))
                                 dst[n].imag = 0.0;

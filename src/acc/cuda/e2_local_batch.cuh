@@ -58,6 +58,20 @@ inline int extendedMode()
 	return neon_env::mode("RELION_E2_EXTENDED", 1, 2);
 }
 
+// PERF-03: Per-ibody Multi-Body batching (E2/D10/E1 + deferred powerClass + persistent pinned host pool)
+//   0 = off (legacy per-particle Multi-Body path; forced 0 under RELION_STOCK_PARITY=1 or RELION_MULTIBODY_GPU_OPT=0)
+//   1 = on  (default)
+//   2 = live numerical self-check comparing Multi-Body batched diff2/weights/sum_weight vs legacy per-particle
+inline int multibodyBatchMode() noexcept
+{
+	const int m = NEON_ENV_CACHED_MODE("RELION_MULTIBODY_BATCH", 1, 2);
+	if (m <= 0)
+		return 0;
+	if (NEON_ENV_CACHED_MODE("RELION_MULTIBODY_GPU_OPT", 1, 2) <= 0)
+		return 0;
+	return m;
+}
+
 // RELION_E2_BATCH: target local coarse batch size (default 16, clamped to [4, 32])
 inline int batchSize()
 {

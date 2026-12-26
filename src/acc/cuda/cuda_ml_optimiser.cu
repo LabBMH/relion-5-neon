@@ -534,6 +534,27 @@ bool MlDeviceBundle::prepareProjectorTexturesForDirectUpload2D(
 }
 #endif // RELION_CUDA_FLOAT2_TEX
 
+#ifdef RELION_CUDA_FLOAT2_TEX
+void MlDeviceBundle::releaseProjStageBuf()
+{
+	if (projStageBuf != NULL)
+	{
+		if (projStagePinned)
+		{
+			if (cudaFreeHost(projStageBuf) != cudaSuccess)
+				cudaGetLastError();
+		}
+		else
+		{
+			free(projStageBuf);
+		}
+		projStageBuf = NULL;
+		projStageCap = 0;
+		projStagePinned = false;
+	}
+}
+#endif
+
 void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploaded)
 {
 	HANDLE_ERROR(cudaSetDevice(device_id));
@@ -560,25 +581,46 @@ void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploa
 			max_mdlXYZ = projectors[imodel].getMdlXYZ();
 	}
 
+	// PERF-03: Reuse persistent pinned host staging buffer across iterations (eliminates
+	// ~450ms cudaHostAlloc + ~158ms cudaFreeHost thrashing per iteration on 360^3 Multi-Body).
+	// Released cleanly in releaseStaticCudaCaches() / ~MlDeviceBundle() for 0 bytes leaked.
+	const bool keep_persistent = !neon_env::stockParity() &&
+	                             (max_mdlXYZ * sizeof(float2) <= (2ULL << 30));
 	float2 *stageBuf = NULL;
 	size_t stageCap = 0;
 	bool stagePinned = false;
 	if (max_mdlXYZ > 0)
 	{
-		if (cudaHostAlloc((void**)&stageBuf, max_mdlXYZ * sizeof(float2), cudaHostAllocDefault) == cudaSuccess && stageBuf != NULL)
+		if (keep_persistent && projStageBuf != NULL && projStageCap >= max_mdlXYZ)
 		{
-			stagePinned = true;
-			stageCap = max_mdlXYZ;
+			stageBuf = projStageBuf;
+			stageCap = projStageCap;
+			stagePinned = projStagePinned;
 		}
 		else
 		{
-			cudaGetLastError();
-			stageBuf = NULL;
-			void *raw = NULL;
-			if (posix_memalign(&raw, 64, max_mdlXYZ * sizeof(float2)) == 0 && raw != NULL)
+			releaseProjStageBuf();
+			if (cudaHostAlloc((void**)&stageBuf, max_mdlXYZ * sizeof(float2), cudaHostAllocDefault) == cudaSuccess && stageBuf != NULL)
 			{
-				stageBuf = static_cast<float2*>(raw);
+				stagePinned = true;
 				stageCap = max_mdlXYZ;
+			}
+			else
+			{
+				cudaGetLastError();
+				stageBuf = NULL;
+				void *raw = NULL;
+				if (posix_memalign(&raw, 64, max_mdlXYZ * sizeof(float2)) == 0 && raw != NULL)
+				{
+					stageBuf = static_cast<float2*>(raw);
+					stageCap = max_mdlXYZ;
+				}
+			}
+			if (keep_persistent && stageBuf != NULL)
+			{
+				projStageBuf = stageBuf;
+				projStageCap = stageCap;
+				projStagePinned = stagePinned;
 			}
 		}
 	}
@@ -593,7 +635,7 @@ void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploa
 			projectors[imodel].initMdl(baseMLO->mymodel.PPref[imodel].data.data, stageBuf, stageCap);
 	}
 
-	if (stageBuf != NULL)
+	if (stageBuf != NULL && (!keep_persistent || stageBuf != projStageBuf))
 	{
 		if (stagePinned)
 			cudaFreeHost(stageBuf);
@@ -1026,6 +1068,45 @@ void MlOptimiserCuda::doThreadExpectationSomeParticles(int thread_id)
 					break;
 				CTIC(timer,"oneTask");
 				a2_2d::doBatch<MlOptimiserCuda>(this, batch_iparts, thread_id);
+				CTOC(timer,"oneTask");
+			}
+			if (allocator != NULL)
+				allocator->flushThreadCache();
+#ifdef TIMING
+			if (thread_id == 0)
+				baseMLO->timer.toc(baseMLO->TIMING_ESP_THR);
+#endif
+			return;
+		}
+	}
+
+	// PERF-03: Per-ibody Multi-Body batching (pulls up to pullB particles from task distributor
+	// even when ml_optimiser.cpp sets chunk_sz == 1 for nr_bodies > 1).
+	if (a2::multibodyBatchEligible(this) && relion_cuda::allowsBatchedScoring(bundle->compute_capability_major))
+	{
+		const int baseB = e2::batchSize();
+		const int targetB = a2::effectiveBatchSize(allocator, baseB, /*isLocalOrE1=*/true);
+		const size_t pool_n = (baseMLO->exp_my_last_part_id >= baseMLO->exp_my_first_part_id)
+			? (size_t)(baseMLO->exp_my_last_part_id - baseMLO->exp_my_first_part_id + 1) : 1u;
+		const size_t per_thr = (pool_n + (size_t)std::max(1, baseMLO->nr_threads) - 1u) / (size_t)std::max(1, baseMLO->nr_threads);
+		const size_t pullB = std::max<size_t>(1u, std::min<size_t>((size_t)targetB, per_thr));
+		if (pullB > 1u || a2::multibodyBatchMode() == 2)
+		{
+			std::vector<size_t> batch_iparts;
+			batch_iparts.reserve(std::max<size_t>(1u, pullB));
+			while (true)
+			{
+				batch_iparts.clear();
+				while (batch_iparts.size() < std::max<size_t>(1u, pullB) &&
+				       baseMLO->exp_ipart_ThreadTaskDistributor->getTasks(first_ipart, last_ipart))
+				{
+					for (size_t ip = first_ipart; ip <= last_ipart; ip++)
+						batch_iparts.push_back(ip);
+				}
+				if (batch_iparts.empty())
+					break;
+				CTIC(timer,"oneTask");
+				a2::runMultiBodyBatch<MlOptimiserCuda>(this, batch_iparts, thread_id);
 				CTOC(timer,"oneTask");
 			}
 			if (allocator != NULL)
@@ -1503,6 +1584,12 @@ void MlDeviceBundle::releaseStaticCudaCaches()
 	i93act::releaseDevice(device_id);
 #if A2_COMPILED
 	e1::releaseAllHostScratches(device_id);
+#endif
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+	releaseMbHostPinnedScratches(device_id);
+#endif
+#ifdef RELION_CUDA_FLOAT2_TEX
+	releaseProjStageBuf();
 #endif
 	relion_helix::releaseHelixDeviceCaches(device_id);
 }

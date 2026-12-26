@@ -533,7 +533,7 @@ struct Member
 	ProjectionParams FineProjectionData;
 	AccPtr<XFLOAT> Mweight;
 	std::vector<AccProjectorPlan> projectorPlans;
-	AccPtr<XFLOAT> allWeights, Fimg_, trans_xyz, corr_img, d2c_scratch;
+	AccPtr<XFLOAT> allWeights, Fimg_, trans_xyz, corr_img, d2c_scratch, deferred_spec_xi2;
 	size_t d2c_per_class = 0;
 	size_t d2c_slices = 0;
 	unsigned long translation_num = 0, image_size = 0;
@@ -546,6 +546,8 @@ struct Member
 	bool gemmCapable = false;
 	bool usedGemm = false;
 	bool usedV3 = false;
+	bool has_deferred_spec_xi2 = false;
+	int deferred_spec_og = 0;
 
 	Member(AccPtrFactory &ptrFactory, unsigned long part_id_sorted, long int part_id, unsigned nr_images, bool is_tomo,
 			int nr_classes, CudaCustomAllocator *allocator):
@@ -562,6 +564,7 @@ struct Member
 		trans_xyz(ptrFactory.make<XFLOAT>((size_t)0)),
 		corr_img(ptrFactory.make<XFLOAT>((size_t)0)),
 		d2c_scratch(ptrFactory.make<XFLOAT>((size_t)0)),
+		deferred_spec_xi2(ptrFactory.make<XFLOAT>((size_t)0)),
 		classPos(nr_classes, 0), pending(nr_classes, 0), hashSlot(nr_classes, -1)
 	{}
 
@@ -571,14 +574,17 @@ struct Member
 		Fimg_.freeIfSet();
 		trans_xyz.freeIfSet();
 		corr_img.freeIfSet();
+		deferred_spec_xi2.freeIfSet();
+		has_deferred_spec_xi2 = false;
 	}
 };
 
 template <class MlClass>
-inline AccProjectorKernel makeProjKernel(MlClass *accMLO, Member &m, int iclass)
+inline AccProjectorKernel makeProjKernel(MlClass *accMLO, Member &m, int iclass, int ibody = 0)
 {
+	const int iproj = (accMLO->baseMLO->mymodel.nr_bodies > 1) ? ibody : iclass;
 	return AccProjectorKernel::makeKernel(
-			accMLO->bundle->projectors[iclass],
+			accMLO->bundle->projectors[iproj],
 			m.op.local_Minvsigma2.xdim,
 			m.op.local_Minvsigma2.ydim,
 			m.op.local_Minvsigma2.zdim,
@@ -588,8 +594,10 @@ inline AccProjectorKernel makeProjKernel(MlClass *accMLO, Member &m, int iclass)
 inline bool ccIteration(const MlOptimiser *b) { return (b->iter == 1 && b->do_firstiter_cc) || b->do_always_cc; }
 
 template <class MlClass>
-void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &classes)
+void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &classes, int ibody = 0)
 {
+	if (classes.empty())
+		return;
 	SamplingParameters &sp = m.sp;
 	OptimisationParamters &op = m.op;
 	const size_t trans_x_offset = 0, trans_y_offset = m.translation_num, trans_z_offset = 2 * (size_t)m.translation_num;
@@ -597,7 +605,6 @@ void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &cla
 	const size_t n_cstreams_avail = std::max<size_t>(1, accMLO->classStreams.size());
 	const bool have_d2c_scratch = (m.d2c_scratch.getSize() > 0 && m.d2c_slices > 0);
 	const size_t eff_streams = have_d2c_scratch ? std::min(n_cstreams_avail, m.d2c_slices) : n_cstreams_avail;
-	DEBUG_HANDLE_ERROR(cudaEventRecord(accMLO->mainEvent, cudaStreamPerThread));
 	const unsigned *d2c_act = nullptr;
 	int d2c_act_n = 0;
 	if (have_d2c_scratch)
@@ -610,6 +617,39 @@ void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &cla
 			d2c_act_n = al->n;
 		}
 	}
+	// PERF-03 fast path: single-class (always true in Multi-Body & Refine3D K=1) launches directly
+	// on cudaStreamPerThread without cross-stream mainEvent/classEvents overhead.
+	if (classes.size() == 1)
+	{
+		const int iclass = classes[0];
+		AccProjectorKernel projKernel = makeProjKernel(accMLO, m, iclass, ibody);
+		XFLOAT *scr = have_d2c_scratch ? (~m.d2c_scratch) : nullptr;
+		runDiff2KernelCoarse(
+				projKernel,
+				&(~m.trans_xyz)[trans_x_offset],
+				&(~m.trans_xyz)[trans_y_offset],
+				&(~m.trans_xyz)[trans_z_offset],
+				~m.corr_img,
+				&(~m.Fimg_)[img_re_offset],
+				&(~m.Fimg_)[img_im_offset],
+				~m.projectorPlans[iclass * sp.nr_images + 0].eulers,
+				&(~m.allWeights)[m.classPos[iclass]],
+				(XFLOAT) op.local_sqrtXi2[0],
+				m.projectorPlans[iclass * sp.nr_images + 0].orientation_num,
+				m.translation_num,
+				m.image_size,
+				cudaStreamPerThread,
+				ccIteration(accMLO->baseMLO),
+				accMLO->dataIs3D,
+				scr,
+				d2c_act,
+				d2c_act_n);
+		m.pending[iclass] = 0;
+		m.usedV3 = true;
+		stats().class_slices_v3++;
+		return;
+	}
+	DEBUG_HANDLE_ERROR(cudaEventRecord(accMLO->mainEvent, cudaStreamPerThread));
 	uint16_t touched_mask = 0;
 	for (int iclass : classes)
 	{
@@ -619,7 +659,7 @@ void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &cla
 			DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(accMLO->classStreams[sidx], accMLO->mainEvent, 0));
 			touched_mask |= (uint16_t)(1u << sidx);
 		}
-		AccProjectorKernel projKernel = makeProjKernel(accMLO, m, iclass);
+		AccProjectorKernel projKernel = makeProjKernel(accMLO, m, iclass, ibody);
 		XFLOAT *scr = have_d2c_scratch
 				? (~m.d2c_scratch + m.d2c_per_class * (size_t)sidx)
 				: nullptr;
@@ -658,13 +698,12 @@ void runProductionCoarse(MlClass *accMLO, Member &m, const std::vector<int> &cla
 }
 
 template <class MlClass>
-void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFactory, size_t &stageBytes, int &stageAllocs, bool single_d2c_slice = false)
+void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFactory, size_t &stageBytes, int &stageAllocs, bool single_d2c_slice = false, int ibody = 0, MultibodyParticleCache *mb_cache = NULL, bool defer_spec_xi2 = false, XFLOAT *pinned_spec_host = NULL)
 {
 	MlOptimiser *baseMLO = myInstance->baseMLO;
 	MlClass *accMLO = myInstance;
 	SamplingParameters &sp = m.sp;
 	OptimisationParamters &op = m.op;
-	const int ibody = 0;
 	sp.nr_images = 1;
 	if (baseMLO->mydata.is_3D)
 		op.FstMulti.resize(sp.nr_images);
@@ -689,7 +728,20 @@ void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory 
 
 	op.metadata_offset = (unsigned)(m.part_id_sorted - baseMLO->exp_my_first_part_id);
 
-	getFourierTransformsAndCtfs<MlClass>(m.part_id, op, sp, baseMLO, myInstance, ptrFactory, ibody, NULL);
+	m.has_deferred_spec_xi2 = false;
+	if (defer_spec_xi2)
+	{
+		m.deferred_spec_og = baseMLO->mydata.getOpticsGroup(m.part_id);
+		if (pinned_spec_host != NULL)
+		{
+			m.deferred_spec_xi2.setHostPtr(pinned_spec_host);
+			m.deferred_spec_xi2.doFreeHost = false;
+		}
+	}
+	getFourierTransformsAndCtfs<MlClass>(m.part_id, op, sp, baseMLO, myInstance, ptrFactory, ibody, mb_cache,
+			defer_spec_xi2 ? &m.deferred_spec_xi2 : NULL);
+	if (defer_spec_xi2 && m.deferred_spec_xi2.getSize() > 0)
+		m.has_deferred_spec_xi2 = true;
 
 	sp.itrans_min = 0;
 	sp.itrans_max = baseMLO->sampling.NrTranslationalSamplings() - 1;
@@ -738,7 +790,7 @@ void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory 
 	if (accMLO->generateProjectionPlanOnTheFly)
 	{
 		const std::vector<AccProjectorPlan> *cached_full =
-				(e2::gradResilient() > 0) ? getCachedFullGlobalPlans(accMLO, optics_group, op, sp) : nullptr;
+				(baseMLO->mymodel.nr_bodies == 1 && e2::gradResilient() > 0) ? getCachedFullGlobalPlans(accMLO, optics_group, op, sp) : nullptr;
 		if (cached_full != nullptr)
 		{
 			m.projectorPlans = *cached_full;
@@ -746,13 +798,33 @@ void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory 
 		else
 		{
 			m.projectorPlans.resize(baseMLO->mymodel.nr_classes * sp.nr_images, (CudaCustomAllocator *)accMLO->getAllocator());
+			Matrix2D<RFLOAT> MBL, MBR;
+			if (baseMLO->mymodel.nr_bodies > 1)
+			{
+				Matrix2D<RFLOAT> Aori;
+				if (mb_cache != NULL && mb_cache->has_aori)
+				{
+					Aori = mb_cache->Aori;
+				}
+				else
+				{
+					const RFLOAT rot_ori  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+					const RFLOAT tilt_ori = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+					const RFLOAT psi_ori  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+					Euler_angles2matrix(rot_ori, tilt_ori, psi_ori, Aori, false);
+				}
+				MBL = Aori * (baseMLO->mymodel.orient_bodies[ibody]).transpose() * baseMLO->A_rot90;
+				MBR = baseMLO->mymodel.orient_bodies[ibody];
+			}
 			Matrix2D<RFLOAT> mag;
 			mag.initIdentity(3);
 			mag = baseMLO->mydata.obsModel.applyAnisoMag(mag, optics_group);
 			mag = baseMLO->mydata.obsModel.applyScaleDifference(mag, optics_group, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
-			Matrix2D<RFLOAT> MBL, MBR;
 			if (!mag.isIdentity())
-				MBL = mag;
+			{
+				if (MBL.mdimx == 3 && MBL.mdimy == 3) MBL = mag * MBL;
+				else MBL = mag;
+			}
 			long shared_src_class = -1;
 			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
 			{
@@ -807,21 +879,21 @@ void stageAPrepare(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory 
 		m.d2c_slices = single_d2c_slice ? 1 : std::min(nr_active_classes, n_cstreams);
 	}
 
-	const bool try_d10 = d10Eligible(baseMLO, accMLO, op, sp, 0);
+	const bool try_d10 = d10Eligible(baseMLO, accMLO, op, sp, ibody);
 	stageBytes = sizeof(XFLOAT) * ((try_d10 ? (size_t)0 : (size_t)m.weightsPerPart) + m.allWeights_size + 2 * (size_t)m.image_size + 3 * (size_t)m.translation_num +
 			(size_t)m.image_size + m.d2c_per_class * m.d2c_slices);
 	stageAllocs = try_d10 ? 5 : 6;
 }
 
 template <class MlClass>
-void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
+void stageAAlloc(MlClass *myInstance, Member &m, int thread_id, int ibody = 0)
 {
 	MlOptimiser *baseMLO = myInstance->baseMLO;
 	MlClass *accMLO = myInstance;
 	SamplingParameters &sp = m.sp;
 	OptimisationParamters &op = m.op;
 
-	const bool try_d10 = d10Eligible(baseMLO, accMLO, op, sp, 0);
+	const bool try_d10 = d10Eligible(baseMLO, accMLO, op, sp, ibody);
 	if (!try_d10)
 	{
 		m.Mweight.setSize(m.weightsPerPart);
@@ -847,12 +919,27 @@ void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
 	size_t img_re_offset = 0 * (size_t)image_size;
 	size_t img_im_offset = 1 * (size_t)image_size;
 
+	const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
+			? baseMLO->image_coarse_size[optics_group]
+			: baseMLO->image_current_size[optics_group];
+	XFLOAT *s10minv = h7s10PassMinv(accMLO, op, m.Fimg_, image_size, exp_current_image_size, optics_group);
+	const bool s10host = (s10minv == NULL) || h7s10::checking();
+
 	m.Fimg_.setSize((size_t)image_size * 2);
 	m.trans_xyz.setSize((size_t)translation_num * 3);
 	m.corr_img.setSize((size_t)image_size);
-	m.Fimg_.allAlloc();
+	if (s10host)
+	{
+		m.Fimg_.allAlloc();
+		m.corr_img.allAlloc();
+	}
+	else
+	{
+		// PERF-03: Avoid redundant pinned host allocations when h7s10PassLaunch populates GPU directly
+		m.Fimg_.deviceAlloc();
+		m.corr_img.deviceAlloc();
+	}
 	m.trans_xyz.allAlloc();
-	m.corr_img.allAlloc();
 
 	if (m.d2c_per_class > 0 && m.d2c_slices > 0)
 	{
@@ -891,11 +978,6 @@ void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
 				? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
 				: (XFLOAT)1.0;
 
-		const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
-				? baseMLO->image_coarse_size[optics_group]
-				: baseMLO->image_current_size[optics_group];
-		XFLOAT *s10minv = h7s10PassMinv(accMLO, op, m.Fimg_, image_size, exp_current_image_size, optics_group);
-		const bool s10host = (s10minv == NULL) || h7s10::checking();
 		if (s10host)
 			h7s10EnsureHost(op);
 
@@ -959,12 +1041,12 @@ void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
 
 	m.gemmCapable = m.d2c_scratch.getSize() > 0 && d2c_tiled::impl() == 1 && !d2c_tiled::dbgMode() && !d2c_tiled::checkMode();
 	for (int iclass : classes)
-		if (makeProjKernel(accMLO, m, iclass).mdlZ == 0)
+		if (makeProjKernel(accMLO, m, iclass, ibody).mdlZ == 0)
 			m.gemmCapable = false;
 	if (!m.gemmCapable)
 	{
 		stats().fb_ineligible++;
-		runProductionCoarse(accMLO, m, classes);
+		runProductionCoarse(accMLO, m, classes, ibody);
 	}
 }
 
@@ -1292,13 +1374,12 @@ void stageB(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, AccPtrFact
 }
 
 template <class MlClass>
-void stageC(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFactory)
+void stageC(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFactory, int ibody = 0)
 {
 	MlOptimiser *baseMLO = myInstance->baseMLO;
 	MlClass *accMLO = myInstance;
 	SamplingParameters &sp = m.sp;
 	OptimisationParamters &op = m.op;
-	const int ibody = 0;
 	const bool try_d10 = d10Eligible(baseMLO, accMLO, op, sp, ibody);
 	d10cand::SparseCoarseResult d10_res;
 	bool d10_used = false;
@@ -1320,7 +1401,7 @@ void stageC(MlClass *myInstance, Member &m, int thread_id, AccPtrFactory ptrFact
 		}
 		AccPtr<XFLOAT> d10_pdf_ori, d10_pdf_off;
 		AccPtr<bool>   d10_pdf_ori_z, d10_pdf_off_z;
-		d10BuildCoarsePriors(op, sp, baseMLO, accMLO, ptrFactory, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z);
+		d10BuildCoarsePriors(op, sp, baseMLO, accMLO, ptrFactory, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z, ibody);
 		d10_res = d10cand::runCoarseSparse(
 			d10_slices, (size_t)sp.nr_dir, (size_t)sp.nr_psi, (size_t)sp.nr_trans,
 			(uint32_t)sp.iclass_min, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z,
@@ -1612,14 +1693,15 @@ inline bool blockEligible(MlClass *inst)
 }
 
 template <class MlClass>
-void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, AccPtrFactory ptrFactory)
+void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, AccPtrFactory ptrFactory, int ibody = 0)
 {
 	MlOptimiser *baseMLO = accMLO->baseMLO;
 	const int nr_classes = baseMLO->mymodel.nr_classes;
+	const bool is_multibody = (baseMLO->mymodel.nr_bodies > 1);
 	cudaStream_t st = cudaStreamPerThread;
 	ThreadState *ts = threadState(accMLO);
 
-	// Precompute shared random_perturbation matrix R (constant across entire E-step iteration)
+	// Precompute shared random_perturbation matrix R (and right body-frame matrix MBR for Multi-Body)
 	Matrix2D<RFLOAT> R_mat;
 	R_mat.initIdentity(3);
 	bool doR = false;
@@ -1627,6 +1709,11 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 	{
 		const RFLOAT myperturb = baseMLO->sampling.random_perturbation * baseMLO->sampling.getAngularSampling();
 		Euler_angles2matrix(myperturb, myperturb, myperturb, R_mat);
+		doR = true;
+	}
+	if (is_multibody)
+	{
+		R_mat = R_mat * baseMLO->mymodel.orient_bodies[ibody];
 		doR = true;
 	}
 
@@ -1638,41 +1725,53 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 				group.push_back(mp.get());
 		if (group.empty()) continue;
 
-		// Filter homogeneous sub-batch matching (L_mat anisoMag/scale, translation_num, image_size, pk geometry)
-		// and exact orientation_num == pointer_dir.size() * pointer_psi.size().
+		// Filter homogeneous sub-batch matching (L_mat anisoMag/scale + Multi-Body Aori*orient_bodies^T*A_rot90,
+		// translation_num, image_size, pk geometry) and exact orientation_num == pointer_dir.size() * pointer_psi.size().
 		// Matching on exact L_mat (instead of strict og == og0) allows multi-optics-group AFIS datasets
 		// (20-60 beam-tilt groups sharing pixel size/mag) to batch seamlessly even when shuffled.
 		const int og0 = baseMLO->mydata.getOpticsGroup(group[0]->op.part_id);
-		auto buildLMat = [&](int og) {
+		auto buildLMatMember = [&](const Member &m) {
+			const int og = baseMLO->mydata.getOpticsGroup(m.op.part_id);
+			Matrix2D<RFLOAT> MBL;
+			if (is_multibody)
+			{
+				Matrix2D<RFLOAT> Aori;
+				const RFLOAT rot_ori  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_ROT);
+				const RFLOAT tilt_ori = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_TILT);
+				const RFLOAT psi_ori  = DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_PSI);
+				Euler_angles2matrix(rot_ori, tilt_ori, psi_ori, Aori, false);
+				MBL = Aori * (baseMLO->mymodel.orient_bodies[ibody]).transpose() * baseMLO->A_rot90;
+			}
 			Matrix2D<RFLOAT> lm;
 			lm.initIdentity(3);
 			lm = baseMLO->mydata.obsModel.applyAnisoMag(lm, og);
 			lm = baseMLO->mydata.obsModel.applyScaleDifference(lm, og, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
+			if (is_multibody)
+				return lm * MBL;
 			return lm;
 		};
-		const Matrix2D<RFLOAT> L_mat0 = buildLMat(og0);
-		auto sameLMat = [&](int og) {
-			if (og == og0) return true;
-			const Matrix2D<RFLOAT> lm = buildLMat(og);
+		const Matrix2D<RFLOAT> L_mat0 = buildLMatMember(*group[0]);
+		auto sameLMat = [&](const Member &m) {
+			if (!is_multibody && baseMLO->mydata.getOpticsGroup(m.op.part_id) == og0) return true;
+			const Matrix2D<RFLOAT> lm = buildLMatMember(m);
 			for (int i = 0; i < 9; i++)
 				if (lm.mdata[i] != L_mat0.mdata[i])
 					return false;
 			return true;
 		};
-		const AccProjectorKernel pk0 = makeProjKernel(accMLO, *group[0], c);
+		const AccProjectorKernel pk0 = makeProjKernel(accMLO, *group[0], c, ibody);
 		unsigned int padBits0 = 0;
 		std::memcpy(&padBits0, &pk0.padding_factor, sizeof(padBits0));
 
 		std::vector<Member *> batch;
 		for (Member *m : group)
 		{
-			const int og = baseMLO->mydata.getOpticsGroup(m->op.part_id);
-			const AccProjectorKernel pk = makeProjKernel(accMLO, *m, c);
+			const AccProjectorKernel pk = makeProjKernel(accMLO, *m, c, ibody);
 			unsigned int padBits = 0;
 			std::memcpy(&padBits, &pk.padding_factor, sizeof(padBits));
 			const size_t expected_ob = m->op.pointer_dir_nonzeroprior.size() * m->op.pointer_psi_nonzeroprior.size();
 			const size_t plan_ob = (size_t)m->projectorPlans[c * m->sp.nr_images + 0].orientation_num;
-			if (sameLMat(og) && m->translation_num == group[0]->translation_num && m->image_size == group[0]->image_size &&
+			if (sameLMat(*m) && m->translation_num == group[0]->translation_num && m->image_size == group[0]->image_size &&
 			    pk.imgX == pk0.imgX && pk.imgY == pk0.imgY && pk.maxR == pk0.maxR &&
 			    pk.maxR2_padded == pk0.maxR2_padded && padBits == padBits0 &&
 			    expected_ob > 0 && plan_ob == expected_ob)
@@ -1764,7 +1863,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 		// If a sub-batch of members in this PRIOR_ROTTILT_PSI iteration searches ALL O_global orientations
 		// (e.g. unseen VDAM particles or wide-sigma particles), route them to persistent getProj() cache
 		// with exact prior-aware combine/rescore instead of rebuilding O_u per batch or falling back to d2c_tiled.
-		if (grad_resilient && !ts->failed && !batch.empty())
+		if (grad_resilient && !is_multibody && !ts->failed && !batch.empty())
 		{
 			const size_t O_global = (size_t)baseMLO->sampling.NrDirections() * (size_t)baseMLO->sampling.NrPsiSamplings();
 			if (O_global > 0)
@@ -2451,17 +2550,20 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 
 					// Exact per-translation negative log Gaussian offset prior (matches d10BuildCoarsePriors bit-for-bit)
 					{
+						const double body_sig2 = is_multibody
+								? ((double)baseMLO->mymodel.sigma_offset_bodies[ibody] * (double)baseMLO->mymodel.sigma_offset_bodies[ibody])
+								: (double)baseMLO->mymodel.sigma2_offset;
 						const double sx2 = (baseMLO->offset_range_x > 0.)
 								? ((double)baseMLO->offset_range_x * (double)baseMLO->offset_range_x / 9.0)
-								: (double)baseMLO->mymodel.sigma2_offset;
+								: body_sig2;
 						const double sy2 = (baseMLO->offset_range_y > 0.)
 								? ((double)baseMLO->offset_range_y * (double)baseMLO->offset_range_y / 9.0)
-								: (double)baseMLO->mymodel.sigma2_offset;
+								: body_sig2;
 						const double ps = (double)baseMLO->mydata.getImagePixelSize(m.op.part_id);
-						const double ox = (double)XX(m.op.old_offset);
-						const double oy = (double)YY(m.op.old_offset);
-						RFLOAT px_pr_r = XX(m.op.prior);
-						RFLOAT py_pr_r = YY(m.op.prior);
+						const double ox = is_multibody ? 0.0 : (double)XX(m.op.old_offset);
+						const double oy = is_multibody ? 0.0 : (double)YY(m.op.old_offset);
+						RFLOAT px_pr_r = is_multibody ? (RFLOAT)0. : XX(m.op.prior);
+						RFLOAT py_pr_r = is_multibody ? (RFLOAT)0. : YY(m.op.prior);
 						RFLOAT pz_pr_r = 0.;
 						const bool do_hel_off = (baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry);
 						if (do_hel_off && (px_pr_r * px_pr_r + py_pr_r * py_pr_r) > (RFLOAT)0.00001)
@@ -2519,16 +2621,42 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 					if (otb > max_OT_b) max_OT_b = otb;
 				}
 
-				HANDLE_ERROR(cudaMemcpyAsync(d_uoo,  uc.u_of_o.data(), sizeof(uint32_t) * uc.sum_Ob, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_ooff, uc.o_off.data(),  sizeof(uint32_t) * (size_t)(B + 1), cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_nlo,  h_nl_ori.data(),  sizeof(float) * uc.sum_Ob, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_nlt,  h_nl_off.data(),  sizeof(float) * N, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_seed, h_seeds.data(),   sizeof(XFLOAT) * (size_t)B, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_win,  h_wins.data(),    sizeof(float) * (size_t)B, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_ub,   h_ubs.data(),     sizeof(float) * (size_t)B, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_outs, h_outs.data(),    sizeof(XFLOAT *) * (size_t)B, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_imgt, h_imgts.data(),   sizeof(const float2 *) * (size_t)B, cudaMemcpyHostToDevice, st));
-				HANDLE_ERROR(cudaMemcpyAsync(d_fps,  h_fps.data(),     sizeof(const XFLOAT *) * (size_t)B, cudaMemcpyHostToDevice, st));
+				// PERF-03: Coalesce all 10 metadata H2D copies into 1 persistent pinned cudaMemcpyAsync
+				const size_t meta_stage_bytes = b_uoo + b_ooff + b_nlo + b_nlt + b_seed + b_win + b_ub + b_outs + b_imgt + b_fps;
+				e1::E1HostScratch &e1hs = e1::tlsScratch();
+				if (e1hs.ensureMbStage(ts->device, meta_stage_bytes))
+				{
+					unsigned char *hcur = e1hs.h_mb_stage;
+					auto put = [&](const void *src, size_t nbytes, size_t aligned_bytes) {
+						if (nbytes > 0) std::memcpy(hcur, src, nbytes);
+						hcur += aligned_bytes;
+					};
+					put(uc.u_of_o.data(), sizeof(uint32_t) * uc.sum_Ob, b_uoo);
+					put(uc.o_off.data(),  sizeof(uint32_t) * (size_t)(B + 1), b_ooff);
+					put(h_nl_ori.data(),  sizeof(float) * uc.sum_Ob, b_nlo);
+					put(h_nl_off.data(),  sizeof(float) * N, b_nlt);
+					put(h_seeds.data(),   sizeof(XFLOAT) * (size_t)B, b_seed);
+					put(h_wins.data(),    sizeof(float) * (size_t)B, b_win);
+					put(h_ubs.data(),     sizeof(float) * (size_t)B, b_ub);
+					put(h_outs.data(),    sizeof(XFLOAT *) * (size_t)B, b_outs);
+					put(h_imgts.data(),   sizeof(const float2 *) * (size_t)B, b_imgt);
+					put(h_fps.data(),     sizeof(const XFLOAT *) * (size_t)B, b_fps);
+					HANDLE_ERROR(cudaMemcpyAsync(d_uoo, e1hs.h_mb_stage, meta_stage_bytes, cudaMemcpyHostToDevice, st));
+					e1hs.recordMbStage(st);
+				}
+				else
+				{
+					HANDLE_ERROR(cudaMemcpyAsync(d_uoo,  uc.u_of_o.data(), sizeof(uint32_t) * uc.sum_Ob, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_ooff, uc.o_off.data(),  sizeof(uint32_t) * (size_t)(B + 1), cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_nlo,  h_nl_ori.data(),  sizeof(float) * uc.sum_Ob, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_nlt,  h_nl_off.data(),  sizeof(float) * N, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_seed, h_seeds.data(),   sizeof(XFLOAT) * (size_t)B, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_win,  h_wins.data(),    sizeof(float) * (size_t)B, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_ub,   h_ubs.data(),     sizeof(float) * (size_t)B, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_outs, h_outs.data(),    sizeof(XFLOAT *) * (size_t)B, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_imgt, h_imgts.data(),   sizeof(const float2 *) * (size_t)B, cudaMemcpyHostToDevice, st));
+					HANDLE_ERROR(cudaMemcpyAsync(d_fps,  h_fps.data(),     sizeof(const XFLOAT *) * (size_t)B, cudaMemcpyHostToDevice, st));
+				}
 
 				// Bypass a7::Registry for variable-O_u E2 GEMMs so autotuner is never thrashed
 				const float one = 1.f, zero = 0.f;
@@ -2660,7 +2788,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 								const unsigned char saved_pending = m.pending[c];
 								AccPtr<XFLOAT> c_slice(m.allWeights, m.classPos[c], otb);
 								deviceInitValue<XFLOAT>(c_slice, m.seed);
-								runProductionCoarse(accMLO, m, std::vector<int>(1, c));
+								runProductionCoarse(accMLO, m, std::vector<int>(1, c), ibody);
 								stats().class_slices_v3.fetch_sub(1, std::memory_order_relaxed);
 								m.usedV3 = saved_usedV3;
 								m.pending[c] = saved_pending;
@@ -2725,8 +2853,194 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 		if (!ok)
 			for (Member *m : batch) fallback.push_back(m);
 		for (Member *m : fallback)
-			runProductionCoarse(accMLO, *m, std::vector<int>(1, c));
+			runProductionCoarse(accMLO, *m, std::vector<int>(1, c), ibody);
 	}
+}
+
+inline int multibodyBatchMode() noexcept
+{
+	return e2::multibodyBatchMode();
+}
+
+template <class MlClass>
+inline bool multibodyBatchEligible(MlClass *inst)
+{
+	MlOptimiser *b = inst->baseMLO;
+	const bool i82_check = (neon_env::mode("RELION_I82_FINE_JOBS", 1, 2) == 2);
+	return multibodyBatchMode() > 0 &&
+			getMultibodyGpuOptMode() == 1 &&
+			b->mymodel.nr_bodies > 1 &&
+			b->mymodel.nr_classes == 1 &&
+			inst->refIs3D && !inst->dataIs3D && b->mymodel.data_dim == 2 &&
+			!b->mydata.is_tomo && !b->do_helical_refine &&
+			!ccIteration(b) &&
+			b->adaptive_oversampling > 0 && b->adaptive_fraction < 1.0 &&
+			!b->do_skip_align && !b->do_skip_rotate && !b->do_only_sample_tilt &&
+			!b->is_som_iter &&
+			!b->do_focused_subtract && !b->do_focused_center_pivot &&
+#ifdef RELION_PPS_EXP
+			!b->shouldUseDeepJointPPS() &&
+#endif
+			e1::enabled() && d10cand::mode() == 1 && d8hist::mode() == 1 &&
+			d2c_tiled::impl() == 1 && !d2c_tiled::dbgMode() && !d2c_tiled::checkMode() &&
+			!i82_check;
+}
+
+// PERF-03 live numerical self-check (RELION_MULTIBODY_BATCH=2):
+// Compares a batched Multi-Body Member's coarse + fine diff2, weights, and sum_weight
+// against a fresh side-effect-free legacy per-particle Multi-Body evaluation BEFORE
+// storeWeightedSums mutates exp_metadata / wsum_model / backprojectors.
+template <class MlClass>
+void verifyMultiBodyBatchMember(
+		MlClass *myInstance,
+		Member &m,
+		const d10cand::SparseCoarseResult &batched_d10,
+		int ibody,
+		AccPtrFactory ptrFactory)
+{
+	MlOptimiser *baseMLO = myInstance->baseMLO;
+	const long int part_id = m.part_id;
+	SamplingParameters ref_sp;
+	ref_sp.nr_images = 1;
+	ref_sp.iclass_min = m.sp.iclass_min;
+	ref_sp.iclass_max = m.sp.iclass_max;
+
+	OptimisationParamters ref_op(1, part_id, false);
+	ref_op.metadata_offset = m.op.metadata_offset;
+
+	// Run legacy per-particle getFourierTransformsAndCtfs without mb_cache or deferred powerClass
+	getFourierTransformsAndCtfs<MlClass>(part_id, ref_op, ref_sp, baseMLO, myInstance, ptrFactory, ibody, NULL, NULL);
+
+	ref_sp.itrans_min = 0;
+	ref_sp.itrans_max = baseMLO->sampling.NrTranslationalSamplings() - 1;
+	ref_sp.idir_min = ref_sp.ipsi_min = 0;
+	ref_sp.idir_max = baseMLO->sampling.NrDirections(0, &ref_op.pointer_dir_nonzeroprior) - 1;
+	ref_sp.ipsi_max = baseMLO->sampling.NrPsiSamplings(0, &ref_op.pointer_psi_nonzeroprior) - 1;
+	ref_op.significant_weight = -1.;
+
+	// Legacy Coarse Pass
+	ref_sp.current_oversampling = 0;
+	ref_sp.nr_dir = baseMLO->sampling.NrDirections(0, &ref_op.pointer_dir_nonzeroprior);
+	ref_sp.nr_psi = baseMLO->sampling.NrPsiSamplings(0, &ref_op.pointer_psi_nonzeroprior);
+	ref_sp.nr_trans = baseMLO->sampling.NrTranslationalSamplings();
+	ref_sp.nr_oversampled_rot = baseMLO->sampling.oversamplingFactorOrientations(0);
+	ref_sp.nr_oversampled_trans = baseMLO->sampling.oversamplingFactorTranslations(0);
+	ref_op.min_diff2 = 0.;
+
+	AccPtr<XFLOAT> ref_Mweight = ptrFactory.make<XFLOAT>();
+	d10cand::SparseCoarseResult ref_d10;
+	getAllSquaredDifferencesCoarse<MlClass>(0, ref_op, ref_sp, baseMLO, myInstance, ref_Mweight, ptrFactory, ibody, &ref_d10);
+	if (!ref_d10.ok)
+	{
+		IndexedDataArray ref_cpw(ptrFactory);
+		std::vector<IndexedDataArrayMask> ref_cmasks(baseMLO->mymodel.nr_classes, ptrFactory);
+		const unsigned long wpp = (unsigned long)baseMLO->mymodel.nr_classes * ref_sp.nr_dir * ref_sp.nr_psi * ref_sp.nr_trans;
+		ref_Mweight.setSize(wpp);
+		ref_Mweight.deviceAlloc();
+		deviceInitValue<XFLOAT>(ref_Mweight, std::numeric_limits<XFLOAT>::lowest());
+		getAllSquaredDifferencesCoarse<MlClass>(0, ref_op, ref_sp, baseMLO, myInstance, ref_Mweight, ptrFactory, ibody, nullptr);
+		convertAllSquaredDifferencesToWeights<MlClass>(0, ref_op, ref_sp, baseMLO, myInstance, ref_cpw, ref_cmasks, ref_Mweight, ptrFactory, ibody);
+		ref_Mweight.freeDeviceIfSet();
+		ref_d10.min_diff2 = (double)ref_op.min_diff2;
+		ref_d10.sum_weight = (double)ref_op.sum_weight;
+		ref_d10.max_weight = (float)ref_op.max_weight;
+	}
+	else
+	{
+		ref_op.min_diff2 = (RFLOAT)ref_d10.min_diff2;
+		ref_op.sum_weight = (RFLOAT)ref_d10.sum_weight;
+		ref_op.significant_weight = (RFLOAT)ref_d10.significant_weight;
+		ref_op.max_weight = (XFLOAT)ref_d10.max_weight;
+		ref_op.max_index.coarseIdx = ref_d10.max_coarse_idx;
+	}
+
+	const double coarse_d2_rel = std::fabs((double)batched_d10.min_diff2 - (double)ref_d10.min_diff2) /
+			std::max(1.0, std::fabs((double)ref_d10.min_diff2));
+	const double coarse_sw_rel = std::fabs((double)batched_d10.sum_weight - (double)ref_d10.sum_weight) /
+			std::max(1.0, std::fabs((double)ref_d10.sum_weight));
+
+	// Legacy Fine Pass
+	ref_sp.current_oversampling = baseMLO->adaptive_oversampling;
+	ref_sp.nr_dir = baseMLO->sampling.NrDirections(0, &ref_op.pointer_dir_nonzeroprior);
+	ref_sp.nr_psi = baseMLO->sampling.NrPsiSamplings(0, &ref_op.pointer_psi_nonzeroprior);
+	ref_sp.nr_trans = baseMLO->sampling.NrTranslationalSamplings();
+	ref_sp.nr_oversampled_rot = baseMLO->sampling.oversamplingFactorOrientations(ref_sp.current_oversampling);
+	ref_sp.nr_oversampled_trans = baseMLO->sampling.oversamplingFactorTranslations(ref_sp.current_oversampling);
+	ref_op.min_diff2 = 0.;
+
+	IndexedDataArray ref_fpw(ptrFactory);
+	std::vector<IndexedDataArrayMask> ref_fmasks(baseMLO->mymodel.nr_classes, ptrFactory);
+	ProjectionParams ref_fpd(baseMLO->mymodel.nr_classes);
+	ref_fpd.orientationNumAllClasses = 0;
+	size_t ref_data_size = 0;
+	if (ref_d10.ok)
+	{
+		d10GenerateProjectionSetupFineSparse(ref_d10.sig_pairs, ref_op, ref_sp, baseMLO, ref_fpd);
+		ref_data_size = ref_d10.sig_pairs.size() * (size_t)ref_sp.nr_oversampled_rot * (size_t)ref_sp.nr_oversampled_trans;
+	}
+	else
+	{
+		for (unsigned long ic = ref_sp.iclass_min; ic <= ref_sp.iclass_max; ic++)
+		{
+			ref_fpd.class_entries[ic] = 0;
+			ref_fpd.orientationNumAllClasses += generateProjectionSetupFine(ref_op, ref_sp, baseMLO, ic, ref_fpd);
+		}
+		ref_data_size = ref_fpd.orientationNumAllClasses * ref_sp.nr_trans * ref_sp.nr_oversampled_trans;
+	}
+	ref_fpw.setDataSize(ref_data_size);
+	ref_fpw.dual_alloc_all();
+
+	getAllSquaredDifferencesFine<MlClass>(1, ref_op, ref_sp, baseMLO, myInstance,
+			ref_fpw, ref_fmasks, ref_fpd, ptrFactory, ibody, NULL, NULL, NULL
+#if defined(RELION_PPS_EXP) && defined(_CUDA_ENABLED)
+			, NULL
+#endif
+			, ref_d10.ok ? &ref_d10.sig_pairs : nullptr, false);
+	AccPtr<XFLOAT> dummyM = ptrFactory.make<XFLOAT>();
+	convertAllSquaredDifferencesToWeights<MlClass>(1, ref_op, ref_sp, baseMLO, myInstance,
+			ref_fpw, ref_fmasks, dummyM, ptrFactory, ibody);
+
+	const double fine_d2_rel = std::fabs((double)m.op.min_diff2 - (double)ref_op.min_diff2) /
+			std::max(1.0, std::fabs((double)ref_op.min_diff2));
+	const double fine_sw_rel = std::fabs((double)m.op.sum_weight - (double)ref_op.sum_weight) /
+			std::max(1.0, std::fabs((double)ref_op.sum_weight));
+
+	double fine_w_rel = 0.0;
+	const size_t n_bat = m.FinePassWeights.weights.getSize();
+	const size_t n_ref = ref_fpw.weights.getSize();
+	if (n_bat > 0 && n_bat == n_ref && (!ref_d10.ok || batched_d10.sig_pairs == ref_d10.sig_pairs))
+	{
+		std::vector<XFLOAT> h_bat(n_bat), h_ref(n_ref);
+		HANDLE_ERROR(cudaMemcpyAsync(h_bat.data(), ~m.FinePassWeights.weights, n_bat * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+		HANDLE_ERROR(cudaMemcpyAsync(h_ref.data(), ~ref_fpw.weights, n_ref * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+		HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
+		double max_ref_w = 0.0, max_diff_w = 0.0;
+		for (size_t i = 0; i < n_bat; i++)
+		{
+			const double vr = (double)h_ref[i];
+			const double vb = (double)h_bat[i];
+			if (!std::isfinite(vr) || !std::isfinite(vb))
+			{
+				max_diff_w = std::numeric_limits<double>::infinity();
+				break;
+			}
+			max_ref_w = std::fmax(max_ref_w, std::fabs(vr));
+			max_diff_w = std::fmax(max_diff_w, std::fabs(vb - vr));
+		}
+		fine_w_rel = (max_ref_w > 0.0) ? (max_diff_w / max_ref_w) : max_diff_w;
+	}
+	ref_fpw.dual_free_all();
+
+	const bool ok = std::isfinite(coarse_d2_rel) && std::isfinite(coarse_sw_rel) &&
+	                std::isfinite(fine_d2_rel) && std::isfinite(fine_sw_rel) && std::isfinite(fine_w_rel) &&
+	                (coarse_d2_rel <= 1e-4) && (coarse_sw_rel <= 1e-4) &&
+	                (fine_d2_rel <= 1e-4) && (fine_sw_rel <= 1e-4) && (fine_w_rel <= 1e-3);
+	std::fprintf(stderr,
+			"[RELION_MULTIBODY_BATCH=2] %s (part=%ld ibody=%d coarse_d2_rel=%.3e coarse_sw_rel=%.3e fine_d2_rel=%.3e fine_sw_rel=%.3e fine_w_rel=%.3e)\n",
+			ok ? "PASS" : "FAIL", (long)part_id, ibody,
+			coarse_d2_rel, coarse_sw_rel, fine_d2_rel, fine_sw_rel, fine_w_rel);
+	if (!ok)
+		REPORT_ERROR("RELION_MULTIBODY_BATCH=2 self-check FAILED vs legacy per-particle Multi-Body!");
 }
 
 template <class MlClass>
@@ -2747,12 +3061,11 @@ inline bool e1BatchEligible(MlClass *inst)
 }
 
 template <class MlClass>
-void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>> &M, int thread_id, AccPtrFactory ptrFactory)
+void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>> &M, int thread_id, AccPtrFactory ptrFactory, int ibody = 0, bool mb_self_check = false)
 {
 	MlOptimiser *baseMLO = myInstance->baseMLO;
 	MlClass *accMLO = myInstance;
 	const int B = (int)M.size();
-	const int ibody = 0;
 
 	// ---- E1 Phase A: Device-Chained Batched Coarse D10 + D8 ----
 	struct CoarsePriorHold
@@ -2793,7 +3106,7 @@ void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>>
 		}
 		if (in.slices.empty()) continue;
 		CoarsePriorHold &ph = *prior_holds[(size_t)b];
-		d10BuildCoarsePriors(m.op, m.sp, baseMLO, accMLO, ptrFactory, ph.pdf_ori, ph.pdf_ori_z, ph.pdf_off, ph.pdf_off_z);
+		d10BuildCoarsePriors(m.op, m.sp, baseMLO, accMLO, ptrFactory, ph.pdf_ori, ph.pdf_ori_z, ph.pdf_off, ph.pdf_off_z, ibody);
 		in.nr_dir        = (size_t)m.sp.nr_dir;
 		in.nr_psi        = (size_t)m.sp.nr_psi;
 		in.nr_trans      = (size_t)m.sp.nr_trans;
@@ -2849,7 +3162,8 @@ void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>>
 			m.op.significant_weight = (RFLOAT)r.significant_weight;
 			m.op.max_weight = (XFLOAT)r.max_weight;
 			m.op.max_index.coarseIdx = r.max_coarse_idx;
-			DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)r.nr_significant;
+			if (baseMLO->mymodel.nr_bodies == 1)
+				DIRECT_A2D_ELEM(baseMLO->exp_metadata, m.op.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)r.nr_significant;
 			m.allWeights.freeIfSet();
 			member_d10_ok[(size_t)b] = 1u;
 			e1_idx.push_back(b);
@@ -2857,7 +3171,7 @@ void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>>
 		else
 		{
 			// Isolated per-member dense fallback without affecting the other B-1 members
-			stageC(myInstance, m, thread_id, ptrFactory);
+			stageC(myInstance, m, thread_id, ptrFactory, ibody);
 			M[(size_t)b].reset();
 		}
 	}
@@ -3050,6 +3364,13 @@ void stageC_batched_e1(MlClass *myInstance, std::vector<std::unique_ptr<Member>>
 			fine_ok[(size_t)j] = 1u;
 		}
 
+		// Optional RELION_MULTIBODY_BATCH=2 live numerical self-check BEFORE storeWeightedSums mutates state
+		if (mb_self_check && tile_start == 0 && tile_len > 0)
+		{
+			const int b0 = e1_idx[0];
+			verifyMultiBodyBatchMember(myInstance, *M[(size_t)b0], d10_results[(size_t)b0], ibody, ptrFactory);
+		}
+
 		// ---- E1 Phase C: Async Collect2 + Wavg + E3 BP8 + H14-S2 -> 1 Sync + 1 Global Lock per tile ----
 		std::vector<std::unique_ptr<E1StoreWSDeferred>> sws_batch;
 		sws_batch.reserve((size_t)tile_len);
@@ -3191,6 +3512,265 @@ void doBlock(MlClass *inst, size_t first_ipart, size_t last_ipart, int thread_id
 				else stats().particles_v3_in_block++;
 				stageC(inst, *mp, thread_id, ptrFactory);
 				mp.reset();
+			}
+		}
+	}
+}
+
+// PERF-03: Per-ibody Multi-Body batching driver.
+// Preserves exact per-particle body dependency order (every particle in batch finishes ibody
+// completely through storeWeightedSums + finalizeStoreWeightedSumsBatch before ibody+1 starts),
+// shares MultibodyParticleCache across ibody = 0 .. nr_bodies - 1, collapses B powerClass
+// stream syncs into 1 batched sync via persistent pinned E1HostScratch::h_mb_spec, and runs
+// batched E2/d2c_tiled + E1/D10/D8 + deferred H14/BP8/Collect2 storeWeightedSums per ibody.
+template <class MlClass>
+void runMultiBodyBatch(MlClass *inst, const std::vector<size_t> &batch_iparts, int thread_id)
+{
+	MlOptimiser *baseMLO = inst->baseMLO;
+	if (batch_iparts.empty())
+		return;
+	if (!multibodyBatchEligible(inst))
+	{
+		for (size_t ipart : batch_iparts)
+			productionParticle(inst, ipart, thread_id);
+		return;
+	}
+
+	// Filter particles with nr_images == 1; any edge-case multi-image particle falls back immediately
+	std::vector<size_t> valid_iparts;
+	valid_iparts.reserve(batch_iparts.size());
+	for (size_t ipart : batch_iparts)
+	{
+		const unsigned long part_id_sorted = baseMLO->exp_my_first_part_id + ipart;
+		const long int part_id = baseMLO->mydata.sorted_idx[part_id_sorted];
+		if (baseMLO->mydata.numberOfImagesInParticle(part_id) != 1)
+		{
+			productionParticle(inst, ipart, thread_id);
+			stats().particles_full_fallback++;
+		}
+		else
+		{
+			valid_iparts.push_back(ipart);
+		}
+	}
+	if (valid_iparts.empty())
+		return;
+	const bool check_mode = (multibodyBatchMode() == 2);
+	if (valid_iparts.size() == 1 && !check_mode)
+	{
+		productionParticle(inst, valid_iparts[0], thread_id);
+		return;
+	}
+
+	// Gold-Standard Half-Set Isolation Check (INVIOLABLE)
+	if (baseMLO->do_split_random_halves)
+	{
+		for (size_t ipart : valid_iparts)
+		{
+			const unsigned long part_id_sorted = baseMLO->exp_my_first_part_id + ipart;
+			const unsigned md_off = (unsigned)(part_id_sorted - baseMLO->exp_my_first_part_id);
+			const int halfset = (int)DIRECT_A2D_ELEM(baseMLO->exp_metadata, md_off, METADATA_NR_SIGN);
+			if (halfset != baseMLO->my_halfset)
+			{
+				std::cerr << "BUG!!! halfset= " << halfset << " my_halfset= " << baseMLO->my_halfset << std::endl;
+				REPORT_ERROR("BUG! Mixing gold-standard separation in Multi-Body batch!!!!");
+			}
+		}
+	}
+
+	const int targetB = effectiveBatchSize(inst->allocator, e2::batchSize(), /*isLocalOrE1=*/true);
+	if (targetB <= 1 && !check_mode)
+	{
+		for (size_t ipart : valid_iparts)
+			productionParticle(inst, ipart, thread_id);
+		stats().particles_full_fallback += valid_iparts.size();
+		return;
+	}
+
+	const size_t n_valid = valid_iparts.size();
+	std::vector<MultibodyParticleCache> mb_caches(n_valid);
+	for (size_t i = 0; i < n_valid; i++)
+		mb_caches[i].enabled = true;
+
+	// Compute max per-particle powerClass buffer stride across optics groups for persistent pinned staging
+	size_t max_spec_stride = 0;
+	for (size_t og = 0; og < baseMLO->image_full_size.size(); og++)
+	{
+		const size_t s = (size_t)(baseMLO->image_full_size[og] / 2 + 1) + 1;
+		if (s > max_spec_stride) max_spec_stride = s;
+	}
+	// Align stride to 16 floats (64 bytes) for clean cache-line separation
+	max_spec_stride = ((max_spec_stride + 15) / 16) * 16;
+
+	AccPtrFactory ptrFactory(inst->allocator, cudaStreamPerThread);
+	const int nr_bodies = baseMLO->mymodel.nr_bodies;
+	const int effB = std::max(1, targetB);
+	e1::E1HostScratch &e1hs = e1::tlsScratch();
+
+	static std::atomic<unsigned long long> mb_chk_ctr{0};
+
+	for (int ibody = 0; ibody < nr_bodies; ibody++)
+	{
+		if (baseMLO->mymodel.keep_fixed_bodies[ibody] > 0)
+			continue;
+
+		const bool have_pinned_spec = (max_spec_stride > 0) &&
+				e1hs.ensureMbSpec(inst->device_id, (size_t)(effB + 1) * max_spec_stride);
+
+		std::unique_ptr<Member> carry;
+		size_t carry_bytes = 0;
+		int carry_allocs = 0;
+		size_t v_idx = 0;
+
+		while (v_idx < n_valid || carry)
+		{
+			std::vector<std::unique_ptr<Member>> M;
+			M.reserve((size_t)effB);
+			size_t pending_bytes = 0;
+			int pending_allocs = 0;
+			if (carry)
+			{
+				M.push_back(std::move(carry));
+				pending_bytes = carry_bytes;
+				pending_allocs = carry_allocs;
+				carry_bytes = 0;
+				carry_allocs = 0;
+			}
+
+			while (v_idx < n_valid && (int)M.size() < effB)
+			{
+				const size_t ipart = valid_iparts[v_idx];
+				const unsigned long part_id_sorted = baseMLO->exp_my_first_part_id + ipart;
+				const long int part_id = baseMLO->mydata.sorted_idx[part_id_sorted];
+				std::unique_ptr<Member> mp(new Member(ptrFactory, part_id_sorted, part_id, 1, false,
+						baseMLO->mymodel.nr_classes, (CudaCustomAllocator *)inst->getAllocator()));
+				const size_t spec_slot = M.size();
+				XFLOAT *pinned_spec_ptr = have_pinned_spec
+						? (e1hs.h_mb_spec + spec_slot * max_spec_stride)
+						: NULL;
+				size_t bytes = 0;
+				int nallocs = 0;
+				stageAPrepare(inst, *mp, thread_id, ptrFactory, bytes, nallocs, /*single_d2c_slice=*/true,
+						ibody, &mb_caches[v_idx], /*defer_spec_xi2=*/true, pinned_spec_ptr);
+				v_idx++;
+				if (!M.empty() && !inst->allocator->canServe(pending_bytes + bytes, pending_allocs + nallocs, stageKeepFreeBytes()))
+				{
+					stats().admission_splits++;
+					carry = std::move(mp);
+					carry_bytes = bytes;
+					carry_allocs = nallocs;
+					break;
+				}
+				M.push_back(std::move(mp));
+				pending_bytes += bytes;
+				pending_allocs += nallocs;
+			}
+
+			if (M.empty())
+				continue;
+
+			// Collapse up to B+1 powerClass D2H syncs into ONE single cudaStreamSynchronize!
+			bool any_deferred_spec = (carry && carry->has_deferred_spec_xi2);
+			for (auto &mp : M)
+				if (mp->has_deferred_spec_xi2) { any_deferred_spec = true; break; }
+			if (any_deferred_spec)
+			{
+				HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
+				auto unpackSpec = [&](Member &m) {
+					if (!m.has_deferred_spec_xi2) return;
+					const size_t sz = m.deferred_spec_xi2.getSize();
+					if (sz > 1)
+					{
+						m.op.power_img.at(0).resize(baseMLO->image_full_size[m.deferred_spec_og] / 2 + 1);
+						for (size_t i = 0; i < sz - 1; i++)
+							m.op.power_img.at(0).data[i] = m.deferred_spec_xi2[i];
+						m.op.highres_Xi2_img.at(0) = m.deferred_spec_xi2[sz - 1];
+					}
+					m.deferred_spec_xi2.freeIfSet();
+					m.has_deferred_spec_xi2 = false;
+				};
+				for (auto &mp : M)
+					unpackSpec(*mp);
+				if (carry)
+					unpackSpec(*carry);
+			}
+
+			// Allocate coarse buffers & launch h7s10PassLaunch + seed add for all M members
+			for (auto &mp : M)
+				stageAAlloc(inst, *mp, thread_id, ibody);
+
+			stats().subblocks++;
+
+			// Check if >= 4 members share identical consensus orientation (Aori) for E2 local GEMM;
+			// otherwise dispatch directly to zero-sync d2c_tiled on cudaStreamPerThread.
+			const bool mb_e2_eligible =
+					e2::mode() > 0 && M.size() >= 4 &&
+					baseMLO->mymodel.orientational_prior_mode == PRIOR_ROTTILT_PSI &&
+					(size_t)ibody < baseMLO->mymodel.sigma_tilt_bodies.size() &&
+					(size_t)ibody < baseMLO->mymodel.sigma_psi_bodies.size() &&
+					baseMLO->mymodel.sigma_tilt_bodies[ibody] > 0. &&
+					baseMLO->mymodel.sigma_psi_bodies[ibody] > 0. &&
+					(!baseMLO->sampling.isRelax || e2::extendedMode() > 0) &&
+					baseMLO->sampling.healpix_order >= ((e2::extendedMode() > 0) ? 1 : 3) &&
+					(e2::mode() == 2 || (coarsePixelsMin(baseMLO) <= e2::maxP() &&
+					                     (relion_cuda::allowsTf32(inst->bundle->compute_capability_major) || e2::allowFp32())));
+			bool try_mb_e2 = false;
+			if (mb_e2_eligible)
+			{
+				const RFLOAT r0 = DIRECT_A2D_ELEM(baseMLO->exp_metadata, M[0]->op.metadata_offset, METADATA_ROT);
+				const RFLOAT t0 = DIRECT_A2D_ELEM(baseMLO->exp_metadata, M[0]->op.metadata_offset, METADATA_TILT);
+				const RFLOAT p0 = DIRECT_A2D_ELEM(baseMLO->exp_metadata, M[0]->op.metadata_offset, METADATA_PSI);
+				int same_aori = 0;
+				for (auto &mp : M)
+				{
+					if (mp->gemmCapable && mp->pending[0] &&
+					    DIRECT_A2D_ELEM(baseMLO->exp_metadata, mp->op.metadata_offset, METADATA_ROT) == r0 &&
+					    DIRECT_A2D_ELEM(baseMLO->exp_metadata, mp->op.metadata_offset, METADATA_TILT) == t0 &&
+					    DIRECT_A2D_ELEM(baseMLO->exp_metadata, mp->op.metadata_offset, METADATA_PSI) == p0)
+						same_aori++;
+				}
+				if (same_aori >= 4)
+					try_mb_e2 = true;
+			}
+
+			if (try_mb_e2)
+			{
+				stageB_local_e2(inst, M, ptrFactory, ibody);
+			}
+			else
+			{
+				const std::vector<int> cls0(1, 0);
+				for (auto &mp : M)
+				{
+					if (mp->pending[0])
+						runProductionCoarse(inst, *mp, cls0, ibody);
+				}
+			}
+
+			for (auto &mp : M)
+				mp->releaseCoarseInputs();
+
+			bool do_chk_here = false;
+			if (check_mode)
+			{
+				const unsigned long long cid = mb_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+				if (cid < 8ULL || (cid & 15ULL) == 0ULL)
+					do_chk_here = true;
+			}
+
+			if (M.size() > 1 || do_chk_here)
+			{
+				stageC_batched_e1(inst, M, thread_id, ptrFactory, ibody, do_chk_here);
+			}
+			else
+			{
+				for (auto &mp : M)
+				{
+					if (mp->usedGemm && !mp->usedV3) stats().particles_batched++;
+					else stats().particles_v3_in_block++;
+					stageC(inst, *mp, thread_id, ptrFactory, ibody);
+					mp.reset();
+				}
 			}
 		}
 	}

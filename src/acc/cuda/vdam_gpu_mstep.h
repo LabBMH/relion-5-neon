@@ -221,12 +221,17 @@ struct VdamStepConfig {
     double offset_range_pix = 0.0;
     bool stock_parity_center = false;
     bool do_correct_tau2_by_avgctf2 = false;
+    bool use_fsc = false;
+    double grad_mu = 0.0;         // effective EMA mu used by maximizationOtherParameters() for post-pdf_class
     // Drop/expand window parameters:
     bool allow_drop_expand = false;
     double class_inactivity_threshold = 0.0;
     // Per-class host vectors (length K):
     const double *pdf_class = nullptr;         // mymodel.pdf_class[c]
     const double *wsum_pdf_class = nullptr;    // wsum_model.pdf_class[c]
+    // Optional per-class other-half post-reweightGrad data for single-set (!pseudo_halfsets) second moment
+    // (length K, each pointing to [bp_z * bp_y * bp_x] Complex on host; NULL => standalone single-set):
+    const Complex *const *h_other_half_data = nullptr;
     // Per-class tau2_class[c] flattened [K * spec_len] (spec_len = ori_size/2 + 1)
     const double *tau2_flat = nullptr;
     const double *fsc_flat = nullptr;          // mymodel.fsc_halves_class[c] flattened [K * spec_len]
@@ -238,6 +243,18 @@ struct VdamStepConfig {
     int sym_nops = 0;
     const double *sym_Rs = nullptr;
     int sym_rmax2 = 0;
+    // Optional 3D helical symmetry parameters (do_helical_refine && ref_dim == 3):
+    bool do_helical_refine = false;
+    bool ignore_helical_symmetry = false;
+    bool skip_realspace_helical_sym = false;
+    bool defer_post_recon_for_host_helix = false;
+    int helical_nr_asu = 1;
+    const double *helical_twist = nullptr;     // length K (degrees)
+    const double *helical_rise_pix = nullptr;  // length K (pixels = rise_A / pixel_size)
+    double helical_z_percentage = 0.3;
+    double helical_tube_inner_diameter = -1.0; // Angstroms
+    double helical_tube_outer_diameter = -1.0; // Angstroms
+    int helical_sym_rmax2 = 0;
     // Reserved free GPU memory from --free_gpu_memory:
     size_t min_free_bytes = 0;
 };
@@ -343,10 +360,23 @@ public:
         size_t min_free_bytes = 0);
 
     // Sync GPU-resident Iref (and optionally Igrad1/Igrad2) back to host mymodel arrays.
+    // Set allow_subcube_sync=true ONLY when syncing directly into the original host mymodel.Igrad1/Igrad2
+    // buffers whose addresses were registered during ensureInitializedFromHost() and never reallocated.
     bool syncToHost(
         const std::vector<RFLOAT*> &h_Iref,
         const std::vector<Complex*> *h_Igrad1 = nullptr,
-        const std::vector<Complex*> *h_Igrad2 = nullptr);
+        const std::vector<Complex*> *h_Igrad2 = nullptr,
+        bool allow_subcube_sync = false);
+
+    // Invalidate cached host Igrad1/Igrad2 pointers if host buffers were reallocated/moved.
+    void invalidateSubcubeHostTracking();
+
+    // Upload updated real-space Iref[0..K-1] from host back to GPU (used after host helical symmetry search).
+    bool uploadIrefFromHost(const std::vector<const RFLOAT*> &h_Iref);
+
+    // Run deferred post-reconstruct centerClasses + solventFlatten on GPU
+    // (called after uploadIrefFromHost when cfg.defer_post_recon_for_host_helix == true).
+    bool runPostReconCenterAndSolvent(const VdamStepConfig &cfg);
 
     // Release all GPU allocations cleanly (does NOT sync to host; caller must syncToHost first if dirty!).
     void release();

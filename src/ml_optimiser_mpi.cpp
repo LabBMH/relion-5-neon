@@ -5792,6 +5792,16 @@ void MlOptimiserMpi::maximization()
 									: 0;
 							if(do_grad)
 							{
+								bool use_gpu_grad = use_gpu_recon;
+#ifdef _CUDA_ENABLED
+								const int vdam_mode = vdam_mstep::vdamGpuMstepMode();
+								if (vdam_mode <= 0)
+									use_gpu_grad = false;
+								const bool mpi_verify_grad = (use_gpu_grad && vdam_mode == 2 && mymodel.ref_dim == 3 && vdam_gpu_mstep_verify_count < 3);
+								MultidimArray<RFLOAT> cpu_ref_vol;
+								if (mpi_verify_grad)
+									cpu_ref_vol = mymodel.Iref[ith_recons];
+#endif
 								(wsum_model.BPref[ith_recons]).reconstructGrad(
 										mymodel.Iref[ith_recons],
 										mymodel.fsc_halves_class[ith_recons],
@@ -5801,9 +5811,49 @@ void MlOptimiserMpi::maximization()
 										do_split_random_halves,
 										node->rank==1,
 										nr_threads,
-										use_gpu_recon,
+										use_gpu_grad,
 										recon_dev,
 										requested_free_gpu_memory);
+#ifdef _CUDA_ENABLED
+								if (mpi_verify_grad)
+								{
+									(wsum_model.BPref[ith_recons]).reconstructGrad(
+											cpu_ref_vol,
+											mymodel.fsc_halves_class[ith_recons],
+											grad_current_stepsize,
+											mymodel.tau2_fudge_factor,
+											mymodel.getPixelFromResolution(1./grad_min_resol),
+											do_split_random_halves,
+											false,
+											nr_threads,
+											false,
+											0,
+											0);
+									const size_t n = MULTIDIM_SIZE(mymodel.Iref[ith_recons]);
+									const RFLOAT *pa = MULTIDIM_ARRAY(mymodel.Iref[ith_recons]);
+									const RFLOAT *pb = MULTIDIM_ARRAY(cpu_ref_vol);
+									double ma = 0.0, mb = 0.0, diff2 = 0.0, ref2 = 0.0;
+									for (size_t i = 0; i < n; i++) { ma += (double)pa[i]; mb += (double)pb[i]; }
+									ma /= std::max<size_t>(1, n); mb /= std::max<size_t>(1, n);
+									double num = 0.0, da = 0.0, db = 0.0;
+									for (size_t i = 0; i < n; i++)
+									{
+										const double va = (double)pa[i] - ma, vb = (double)pb[i] - mb;
+										num += va * vb; da += va * va; db += vb * vb;
+										const double d = (double)pa[i] - (double)pb[i];
+										diff2 += d * d; ref2 += (double)pb[i] * (double)pb[i];
+									}
+									const double cc = (da == 0.0 && db == 0.0) ? 1.0 : ((da > 0.0 && db > 0.0) ? (num / std::sqrt(da * db)) : 0.0);
+									const double rel_err = std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-12);
+									const bool pass = (cc >= 0.99999 && rel_err < 1e-4);
+									std::cout << "[RELION_VDAM_GPU_MSTEP=2] mpi rank=" << node->rank << " iter=" << iter
+									          << " half=1 CC=" << cc << " rel_err=" << rel_err
+									          << (pass ? " PASS" : " FAIL") << std::endl;
+									if (!pass)
+										REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2 (MPI half 1) verification failed!");
+									vdam_gpu_mstep_verify_count++;
+								}
+#endif
 							}
 							else
 							{
@@ -5959,6 +6009,16 @@ void MlOptimiserMpi::maximization()
 										: 0;
 								if(do_grad)
 								{
+									bool use_gpu_grad = use_gpu_recon;
+#ifdef _CUDA_ENABLED
+									const int vdam_mode = vdam_mstep::vdamGpuMstepMode();
+									if (vdam_mode <= 0)
+										use_gpu_grad = false;
+									const bool mpi_verify_grad = (use_gpu_grad && vdam_mode == 2 && mymodel.ref_dim == 3 && vdam_gpu_mstep_verify_count < 3);
+									MultidimArray<RFLOAT> cpu_ref_vol;
+									if (mpi_verify_grad)
+										cpu_ref_vol = mymodel.Iref[ith_recons];
+#endif
 									(wsum_model.BPref[ith_recons]).reconstructGrad(
 											mymodel.Iref[ith_recons],
 											mymodel.fsc_halves_class[ith_recons],
@@ -5968,9 +6028,49 @@ void MlOptimiserMpi::maximization()
 											do_split_random_halves,
 											false,
 											nr_threads,
-											use_gpu_recon,
+											use_gpu_grad,
 											recon_dev,
 											requested_free_gpu_memory);
+#ifdef _CUDA_ENABLED
+									if (mpi_verify_grad)
+									{
+										(wsum_model.BPref[ith_recons]).reconstructGrad(
+												cpu_ref_vol,
+												mymodel.fsc_halves_class[ith_recons],
+												grad_current_stepsize,
+												mymodel.tau2_fudge_factor,
+												mymodel.getPixelFromResolution(1./grad_min_resol),
+												do_split_random_halves,
+												false,
+												nr_threads,
+												false,
+												0,
+												0);
+										const size_t n = MULTIDIM_SIZE(mymodel.Iref[ith_recons]);
+										const RFLOAT *pa = MULTIDIM_ARRAY(mymodel.Iref[ith_recons]);
+										const RFLOAT *pb = MULTIDIM_ARRAY(cpu_ref_vol);
+										double ma = 0.0, mb = 0.0, diff2 = 0.0, ref2 = 0.0;
+										for (size_t i = 0; i < n; i++) { ma += (double)pa[i]; mb += (double)pb[i]; }
+										ma /= std::max<size_t>(1, n); mb /= std::max<size_t>(1, n);
+										double num = 0.0, da = 0.0, db = 0.0;
+										for (size_t i = 0; i < n; i++)
+										{
+											const double va = (double)pa[i] - ma, vb = (double)pb[i] - mb;
+											num += va * vb; da += va * va; db += vb * vb;
+											const double d = (double)pa[i] - (double)pb[i];
+											diff2 += d * d; ref2 += (double)pb[i] * (double)pb[i];
+										}
+										const double cc = (da == 0.0 && db == 0.0) ? 1.0 : ((da > 0.0 && db > 0.0) ? (num / std::sqrt(da * db)) : 0.0);
+										const double rel_err = std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-12);
+										const bool pass = (cc >= 0.99999 && rel_err < 1e-4);
+										std::cout << "[RELION_VDAM_GPU_MSTEP=2] mpi rank=" << node->rank << " iter=" << iter
+										          << " half=2 CC=" << cc << " rel_err=" << rel_err
+										          << (pass ? " PASS" : " FAIL") << std::endl;
+										if (!pass)
+											REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2 (MPI half 2) verification failed!");
+										vdam_gpu_mstep_verify_count++;
+									}
+#endif
 								}
 								else
 								{
@@ -9179,6 +9279,10 @@ void MlOptimiserMpi::iterate()
 
 	// Cleanly shut down per-host persistent Blush daemon(s) before wrap-up
 	mpi_blush_guard.closeCollective();
+
+#ifdef _CUDA_ENABLED
+	vdam_mstep::releasePersistentScratchCaches();
+#endif
 
 	// delete threads etc.
 	MlOptimiser::iterateWrapUp();

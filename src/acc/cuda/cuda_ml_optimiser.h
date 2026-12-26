@@ -68,6 +68,12 @@ public:
 
 	void buildLayered2DProjector();
 	void clearLayered2DProjector();
+
+	// PERF-03: Persistent pinned host staging buffer for uploadProjectors() (eliminates per-iter cudaHostAlloc/cudaFreeHost thrashing)
+	float2 *projStageBuf;
+	size_t projStageCap;
+	bool projStagePinned;
+	void releaseProjStageBuf();
 #endif
 
 	MlDeviceBundle(MlOptimiser *baseMLOptimiser):
@@ -91,7 +97,10 @@ public:
 			layered2DMaxR(0),
 			layered2DPadFactor((XFLOAT)0),
 			layered2DValid(false),
-			layered2DGen(0)
+			layered2DGen(0),
+			projStageBuf(NULL),
+			projStageCap(0),
+			projStagePinned(false)
 #endif
 	{};
 

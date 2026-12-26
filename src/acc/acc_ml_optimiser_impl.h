@@ -819,6 +819,140 @@ static inline void cudaLaunchReduceMaxOnDevice(
 using deviceStream_t = virtualSYCL*;
 #endif
 
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+// PERF-03: Persistent per-thread pinned host staging scratch for Multi-Body !mb_use_s10
+// H2D/D2H transfers (eliminates pageable DMA stalls & per-particle cudaHostAlloc/cudaFreeHost;
+// cleaned up cleanly in MlDeviceBundle::releaseStaticCudaCaches() for 0 bytes leaked).
+struct MbHostPinnedScratch;
+struct MbHostPinnedScratchRegistry
+{
+	std::mutex mu;
+	std::vector<MbHostPinnedScratch *> items;
+};
+
+static inline MbHostPinnedScratchRegistry &mbHostPinnedScratchRegistry()
+{
+	static MbHostPinnedScratchRegistry *reg = new MbHostPinnedScratchRegistry();
+	return *reg;
+}
+
+struct MbHostPinnedScratch
+{
+	int dev = -1;
+	size_t cap_doubles = 0;
+	double *h_buf = NULL;
+
+	MbHostPinnedScratch()
+	{
+		MbHostPinnedScratchRegistry &reg = mbHostPinnedScratchRegistry();
+		std::lock_guard<std::mutex> lk(reg.mu);
+		reg.items.push_back(this);
+	}
+	MbHostPinnedScratch(const MbHostPinnedScratch &) = delete;
+	MbHostPinnedScratch &operator=(const MbHostPinnedScratch &) = delete;
+
+	void release()
+	{
+		if (h_buf == NULL)
+		{
+			dev = -1;
+			cap_doubles = 0;
+			return;
+		}
+		int prev_dev = -1;
+		cudaError_t err = cudaGetDevice(&prev_dev);
+		if (err == cudaErrorCudartUnloading)
+		{
+			h_buf = NULL;
+			cap_doubles = 0;
+			dev = -1;
+			return;
+		}
+		bool switched = false;
+		if (dev >= 0 && err == cudaSuccess && dev != prev_dev)
+		{
+			if (cudaSetDevice(dev) == cudaSuccess)
+				switched = true;
+			else
+				cudaGetLastError();
+		}
+		if (cudaFreeHost(h_buf) != cudaSuccess)
+			cudaGetLastError();
+		h_buf = NULL;
+		cap_doubles = 0;
+		if (switched && prev_dev >= 0)
+			cudaSetDevice(prev_dev);
+		dev = -1;
+		cudaGetLastError();
+	}
+
+	double *ensure(int cur_dev, size_t req_doubles)
+	{
+		if (req_doubles == 0)
+			return NULL;
+		if (dev != cur_dev)
+			release();
+		dev = cur_dev;
+		if (cap_doubles >= req_doubles && h_buf != NULL)
+			return h_buf;
+		const size_t old_cap = cap_doubles;
+		if (h_buf != NULL)
+		{
+			if (cudaFreeHost(h_buf) != cudaSuccess)
+				cudaGetLastError();
+			h_buf = NULL;
+			cap_doubles = 0;
+		}
+		size_t target = req_doubles;
+		if (old_cap > 0 && target < old_cap * 2)
+			target = old_cap * 2;
+		if (cudaHostAlloc((void **)&h_buf, target * sizeof(double), cudaHostAllocDefault) != cudaSuccess)
+		{
+			cudaGetLastError();
+			if (target > req_doubles &&
+			    cudaHostAlloc((void **)&h_buf, req_doubles * sizeof(double), cudaHostAllocDefault) == cudaSuccess)
+			{
+				cap_doubles = req_doubles;
+				return h_buf;
+			}
+			cudaGetLastError();
+			h_buf = NULL;
+			cap_doubles = 0;
+			return NULL;
+		}
+		cap_doubles = target;
+		return h_buf;
+	}
+
+	~MbHostPinnedScratch()
+	{
+		MbHostPinnedScratchRegistry &reg = mbHostPinnedScratchRegistry();
+		std::lock_guard<std::mutex> lk(reg.mu);
+		auto it = std::find(reg.items.begin(), reg.items.end(), this);
+		if (it != reg.items.end())
+			reg.items.erase(it);
+		release();
+	}
+};
+
+static inline MbHostPinnedScratch &mbHostPinnedScratch()
+{
+	static thread_local MbHostPinnedScratch s;
+	return s;
+}
+
+static inline void releaseMbHostPinnedScratches(int dev = -1)
+{
+	MbHostPinnedScratchRegistry &reg = mbHostPinnedScratchRegistry();
+	std::lock_guard<std::mutex> lk(reg.mu);
+	for (MbHostPinnedScratch *s : reg.items)
+	{
+		if (s != NULL && (dev < 0 || s->dev == dev))
+			s->release();
+	}
+}
+#endif
+
 struct MultibodyParticleCache
 {
 	bool enabled = false;
@@ -853,7 +987,8 @@ void getFourierTransformsAndCtfs(long int part_id,
 		MlClass *accMLO,
 		AccPtrFactory ptrFactory,
 		int ibody = 0,
-		MultibodyParticleCache *mb_cache = NULL
+		MultibodyParticleCache *mb_cache = NULL,
+		AccPtr<XFLOAT> *deferred_spec_xi2 = NULL
 		)
 {
 		GTIC(accMLO->timer,"getFourierTransformsAndCtfs");
@@ -2282,12 +2417,30 @@ void getFourierTransformsAndCtfs(long int part_id,
         // Store the power_class spectrum of the whole image (to fill sigma2_noise between current_size and full_size
         if (baseMLO->image_current_size[optics_group] < baseMLO->image_full_size[optics_group])
         {
-#if defined(_SYCL_ENABLED) || defined(_CUDA_ENABLED)
-			AccPtr<XFLOAT> spectrumAndXi2 = ptrFactory.make<XFLOAT>((size_t)((baseMLO->image_full_size[optics_group]/2+1)+1));
+            const size_t spec_xi2_sz = (size_t)((baseMLO->image_full_size[optics_group]/2+1)+1);
+#ifdef _CUDA_ENABLED
+            const bool defer_spec_sync = (deferred_spec_xi2 != NULL && sp.nr_images == 1);
 #else
-            AccPtr<XFLOAT> spectrumAndXi2 = ptrFactory.make<XFLOAT>((size_t)((baseMLO->image_full_size[optics_group]/2+1)+1), 0); // last +1 is the Xi2, to remove an expensive memcpy
+            (void)deferred_spec_xi2;
+            const bool defer_spec_sync = false;
 #endif
-            spectrumAndXi2.allAlloc();
+#if defined(_SYCL_ENABLED) || defined(_CUDA_ENABLED)
+			AccPtr<XFLOAT> localSpectrumAndXi2 = ptrFactory.make<XFLOAT>(defer_spec_sync ? (size_t)0 : spec_xi2_sz);
+#else
+            AccPtr<XFLOAT> localSpectrumAndXi2 = ptrFactory.make<XFLOAT>(spec_xi2_sz, 0); // last +1 is the Xi2, to remove an expensive memcpy
+#endif
+            AccPtr<XFLOAT> &spectrumAndXi2 = defer_spec_sync ? (*deferred_spec_xi2) : localSpectrumAndXi2;
+            if (defer_spec_sync)
+            {
+                spectrumAndXi2.setSize(spec_xi2_sz);
+                spectrumAndXi2.deviceAlloc();
+                if (spectrumAndXi2.getHostPtr() == NULL)
+                    spectrumAndXi2.hostAlloc();
+            }
+            else
+            {
+                spectrumAndXi2.allAlloc();
+            }
             spectrumAndXi2.accInit(0);
 #ifndef _CUDA_ENABLED
             spectrumAndXi2.streamSync();
@@ -2337,13 +2490,16 @@ void getFourierTransformsAndCtfs(long int part_id,
 			spectrumAndXi2.streamSync();
 #endif
 			spectrumAndXi2.cpToHost();
-			spectrumAndXi2.streamSync();
+			if (!defer_spec_sync)
+			{
+				spectrumAndXi2.streamSync();
 
-			op.power_img.at(img_id).resize(baseMLO->image_full_size[optics_group]/2 + 1);
+				op.power_img.at(img_id).resize(baseMLO->image_full_size[optics_group]/2 + 1);
 
-			for (int i = 0; i<(spectrumAndXi2.getSize()-1); i ++)
-				op.power_img.at(img_id).data[i] = spectrumAndXi2[i];
-			op.highres_Xi2_img.at(img_id) = spectrumAndXi2[spectrumAndXi2.getSize()-1];
+				for (int i = 0; i<(spectrumAndXi2.getSize()-1); i ++)
+					op.power_img.at(img_id).data[i] = spectrumAndXi2[i];
+				op.highres_Xi2_img.at(img_id) = spectrumAndXi2[spectrumAndXi2.getSize()-1];
+			}
 		}
 		else
 		{
@@ -2845,17 +3001,40 @@ void getFourierTransformsAndCtfs(long int part_id,
 						i72g::obody_sum<<<nblk, nthr, 0, mb_stream>>>(ws->d_Fsum, Y, X, B);
 						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 
+						double *mb_pin_buf = NULL;
 						if (!mb_use_s10)
 						{
-							if (baseMLO->do_ctf_correction)
+							mb_pin_buf = mbHostPinnedScratch().ensure(accMLO->device_id, 5 * nyx);
+							if (mb_pin_buf != NULL)
 							{
-								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fctf, (const double *)MULTIDIM_ARRAY(Fctf_ref),
-								                             nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+								double *h_pin_ctf    = mb_pin_buf;
+								double *h_pin_fimg   = mb_pin_buf + nyx;
+								double *h_pin_nomask = mb_pin_buf + 3 * nyx;
+								if (baseMLO->do_ctf_correction)
+								{
+									std::memcpy(h_pin_ctf, (const double *)MULTIDIM_ARRAY(Fctf_ref), nyx * sizeof(double));
+									HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fctf, h_pin_ctf, nyx * sizeof(double),
+									                             cudaMemcpyHostToDevice, mb_stream));
+								}
+								std::memcpy(h_pin_fimg, (const double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)), 2 * nyx * sizeof(double));
+								std::memcpy(h_pin_nomask, (const double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)), 2 * nyx * sizeof(double));
+								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg, h_pin_fimg, 2 * nyx * sizeof(double),
+								                             cudaMemcpyHostToDevice, mb_stream));
+								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg_nomask, h_pin_nomask, 2 * nyx * sizeof(double),
+								                             cudaMemcpyHostToDevice, mb_stream));
 							}
-							HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg, (const double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)),
-							                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
-							HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg_nomask, (const double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)),
-							                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+							else
+							{
+								if (baseMLO->do_ctf_correction)
+								{
+									HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fctf, (const double *)MULTIDIM_ARRAY(Fctf_ref),
+									                             nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+								}
+								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg, (const double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)),
+								                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg_nomask, (const double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)),
+								                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+							}
 						}
 
 						if (Xf > X)
@@ -2951,11 +3130,26 @@ void getFourierTransformsAndCtfs(long int part_id,
 									xs_ib, ys_ib, noshift_ib);
 							LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 
-							HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)), ws->d_Fimg,
-							                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
-							HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)), ws->d_Fimg_nomask,
-							                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
-							HANDLE_ERROR(cudaStreamSynchronize(mb_stream));
+							if (mb_pin_buf != NULL)
+							{
+								double *h_pin_fimg   = mb_pin_buf + nyx;
+								double *h_pin_nomask = mb_pin_buf + 3 * nyx;
+								HANDLE_ERROR(cudaMemcpyAsync(h_pin_fimg, ws->d_Fimg,
+								                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+								HANDLE_ERROR(cudaMemcpyAsync(h_pin_nomask, ws->d_Fimg_nomask,
+								                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+								HANDLE_ERROR(cudaStreamSynchronize(mb_stream));
+								std::memcpy((double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)), h_pin_fimg, 2 * nyx * sizeof(double));
+								std::memcpy((double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)), h_pin_nomask, 2 * nyx * sizeof(double));
+							}
+							else
+							{
+								HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)), ws->d_Fimg,
+								                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+								HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)), ws->d_Fimg_nomask,
+								                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+								HANDLE_ERROR(cudaStreamSynchronize(mb_stream));
+							}
 							if (mb_do_self_check)
 							{
 								mb_chk_gpu_Fimg = op.Fimg.at(img_id);
@@ -7647,6 +7841,7 @@ struct E1StoreWSDeferred
 
 	bool deferred = false;
 	bool need_scale_buf = false;
+	int ibody = 0;
 	int h14_nact = 0;
 	int h14_nsh = 0;
 	int sumBlockNum = 0;
@@ -7686,8 +7881,10 @@ inline void finalizeStoreWeightedSumsBatch(
 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
 
 	const int nr_classes = baseMLO->mymodel.nr_classes;
+	const int nr_bodies = baseMLO->mymodel.nr_bodies;
+	const int nr_pdf_dir = nr_classes * nr_bodies;
 	const int nr_og = (int)baseMLO->wsum_model.sigma2_noise.size();
-	std::vector<std::vector<std::pair<long int, RFLOAT>>> batch_pdf_dir((size_t)nr_classes);
+	std::vector<std::vector<std::pair<long int, RFLOAT>>> batch_pdf_dir((size_t)nr_pdf_dir);
 	std::vector<RFLOAT> batch_pdf_class((size_t)nr_classes, 0.);
 	std::vector<RFLOAT> batch_prior_offx((size_t)nr_classes, 0.);
 	std::vector<RFLOAT> batch_prior_offy((size_t)nr_classes, 0.);
@@ -7720,10 +7917,11 @@ inline void finalizeStoreWeightedSumsBatch(
 		{
 			const RFLOAT pw = (RFLOAT)s.p_weights[n];
 			const int ic = s.collect_iclass[(size_t)n];
+			const int pdf_dir_idx = (nr_bodies > 1) ? s.ibody : ic;
 			const long int md = s.collect_mydir[(size_t)n];
 			if (md >= 0)
 			{
-				auto &spv = batch_pdf_dir[(size_t)ic];
+				auto &spv = batch_pdf_dir[(size_t)pdf_dir_idx];
 				if (!spv.empty() && spv.back().first == md)
 					spv.back().second += pw;
 				else
@@ -7767,8 +7965,8 @@ inline void finalizeStoreWeightedSumsBatch(
 			}
 		}
 
-		// 3. Norm correction & scale correction
-		if (baseMLO->do_norm_correction)
+		// 3. Norm correction (nr_bodies == 1 only, matching storeWeightedSums) & scale correction
+		if (baseMLO->do_norm_correction && nr_bodies == 1)
 		{
 			RFLOAT old_norm = DIRECT_A2D_ELEM(baseMLO->exp_metadata, s.metadata_offset, METADATA_NORM);
 			old_norm /= baseMLO->mymodel.avg_norm_correction;
@@ -7860,6 +8058,9 @@ inline void finalizeStoreWeightedSumsBatch(
 				XX(baseMLO->wsum_model.prior_offset_class[n]) += batch_prior_offx[(size_t)n];
 				YY(baseMLO->wsum_model.prior_offset_class[n]) += batch_prior_offy[(size_t)n];
 			}
+		}
+		for (int n = 0; n < nr_pdf_dir; n++)
+		{
 			RFLOAT *dst = baseMLO->wsum_model.pdf_direction[n].data;
 			const long int ndir = (long int)XSIZE(baseMLO->wsum_model.pdf_direction[n]);
 			for (const auto &kv : batch_pdf_dir[(size_t)n])
@@ -7867,7 +8068,7 @@ inline void finalizeStoreWeightedSumsBatch(
 					dst[kv.first] += kv.second;
 		}
 		baseMLO->wsum_model.sigma2_offset += batch_sigma2_offset;
-		if (baseMLO->do_norm_correction)
+		if (baseMLO->do_norm_correction && nr_bodies == 1)
 			baseMLO->wsum_model.avg_norm_correction += batch_avg_norm;
 		baseMLO->wsum_model.LL += batch_dLL;
 		baseMLO->wsum_model.ave_Pmax += batch_Pmax;
@@ -7976,7 +8177,8 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 	                                  (size_t)(baseMLO->image_current_size[optics_group] / 2 + 1);
 	h14::ShellMap *e1_h14sm = (e1_sws != nullptr && !do_pps && h14::wdiffMode() == 1 && i86tab::mode() != 2 &&
 	                           !baseMLO->do_skip_maximization && sp.nr_images == 1 && !accMLO->dataIs3D &&
-	                           !op.is_tomo && !baseMLO->do_helical_refine && baseMLO->mymodel.nr_bodies == 1 &&
+	                           !op.is_tomo && !baseMLO->do_helical_refine &&
+	                           (baseMLO->mymodel.nr_bodies == 1 || (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() > 0)) &&
 	                           (baseMLO->mymodel.ref_dim == 3 || baseMLO->mymodel.ref_dim == 2) &&
 	                           !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 	                           !(baseMLO->do_skip_align || baseMLO->do_skip_rotate) &&
@@ -9871,6 +10073,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 				if (use_e1_sws)
 				{
 					// Defer final sync & host merge to finalizeStoreWeightedSumsBatch!
+					e1_sws->ibody = ibody;
 					e1_sws->need_scale_buf = need_scale_buf;
 					e1_sws->h14_nact = h14_nact;
 					e1_sws->h14_nsh = nsh;

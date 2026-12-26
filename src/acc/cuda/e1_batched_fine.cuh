@@ -827,6 +827,8 @@ struct E1HostScratch
 	size_t cap_batch = 0;
 	size_t cap_sig = 0;
 	size_t cap_slices = 0;
+	size_t cap_mb_stage = 0;
+	size_t cap_mb_spec = 0;
 
 	d10cand::D10MinState  *h_min           = nullptr;
 	uint32_t              *h_cand_cnt      = nullptr;
@@ -848,6 +850,12 @@ struct E1HostScratch
 	d10cand::CandPair     *h_sig_out       = nullptr;
 	d10cand::ClassSlice   *h_slices        = nullptr;
 	size_t                *h_slice_offs    = nullptr;
+
+	// PERF-03: Persistent pinned host staging slabs for E2/Multi-Body metadata H2D and deferred powerClass D2H
+	unsigned char         *h_mb_stage      = nullptr;
+	cudaEvent_t            ev_mb_stage     = nullptr;
+	bool                   ev_mb_stage_rec = false;
+	float                 *h_mb_spec       = nullptr;
 
 	static bool allocPinned(void **ptr, size_t bytes)
 	{
@@ -963,6 +971,116 @@ struct E1HostScratch
 		cap_sig = 0;
 	}
 
+	void waitMbStage()
+	{
+		if (ev_mb_stage_rec && ev_mb_stage != nullptr)
+		{
+			if (cudaEventSynchronize(ev_mb_stage) != cudaSuccess)
+				cudaGetLastError();
+			ev_mb_stage_rec = false;
+		}
+	}
+
+	void recordMbStage(cudaStream_t st)
+	{
+		if (ev_mb_stage != nullptr && cudaEventRecord(ev_mb_stage, st) == cudaSuccess)
+		{
+			ev_mb_stage_rec = true;
+			return;
+		}
+		cudaGetLastError();
+		ev_mb_stage_rec = false;
+		if (cudaStreamSynchronize(st) != cudaSuccess)
+			cudaGetLastError();
+	}
+
+	bool ensureMbStage(int cur_dev, size_t req_bytes)
+	{
+		if (req_bytes == 0) return true;
+		if (dev != cur_dev)
+			releaseAll();
+		dev = cur_dev;
+		waitMbStage();
+		if (ev_mb_stage == nullptr)
+		{
+			if (cudaEventCreateWithFlags(&ev_mb_stage, cudaEventDisableTiming) != cudaSuccess)
+			{
+				cudaGetLastError();
+				ev_mb_stage = nullptr;
+				return false;
+			}
+			ev_mb_stage_rec = false;
+		}
+		if (cap_mb_stage >= req_bytes && h_mb_stage != nullptr)
+			return true;
+		const size_t old_cap = cap_mb_stage;
+		if (h_mb_stage) { cudaFreeHost(h_mb_stage); h_mb_stage = nullptr; cap_mb_stage = 0; }
+		size_t target = std::max<size_t>(req_bytes, (size_t)(256 * 1024));
+		if (old_cap > 0 && target < old_cap * 2)
+			target = old_cap * 2;
+		if (!allocPinned((void **)&h_mb_stage, target))
+		{
+			if (target > req_bytes && allocPinned((void **)&h_mb_stage, req_bytes))
+			{
+				cap_mb_stage = req_bytes;
+				return true;
+			}
+			h_mb_stage = nullptr;
+			cap_mb_stage = 0;
+			return false;
+		}
+		cap_mb_stage = target;
+		return true;
+	}
+
+	bool ensureMbSpec(int cur_dev, size_t req_floats)
+	{
+		if (req_floats == 0) return true;
+		if (dev != cur_dev)
+			releaseAll();
+		dev = cur_dev;
+		if (cap_mb_spec >= req_floats && h_mb_spec != nullptr)
+			return true;
+		const size_t old_cap = cap_mb_spec;
+		if (h_mb_spec) { cudaFreeHost(h_mb_spec); h_mb_spec = nullptr; cap_mb_spec = 0; }
+		size_t target = std::max<size_t>(req_floats, (size_t)16384);
+		if (old_cap > 0 && target < old_cap * 2)
+			target = old_cap * 2;
+		if (!allocPinned((void **)&h_mb_spec, target * sizeof(float)))
+		{
+			if (target > req_floats && allocPinned((void **)&h_mb_spec, req_floats * sizeof(float)))
+			{
+				cap_mb_spec = req_floats;
+				return true;
+			}
+			h_mb_spec = nullptr;
+			cap_mb_spec = 0;
+			return false;
+		}
+		cap_mb_spec = target;
+		return true;
+	}
+
+	void releaseMbStage()
+	{
+		if (ev_mb_stage != nullptr)
+		{
+			if (ev_mb_stage_rec)
+			{
+				if (cudaEventSynchronize(ev_mb_stage) != cudaSuccess)
+					cudaGetLastError();
+				ev_mb_stage_rec = false;
+			}
+			if (cudaEventDestroy(ev_mb_stage) != cudaSuccess)
+				cudaGetLastError();
+			ev_mb_stage = nullptr;
+		}
+		if (h_mb_stage) { cudaFreeHost(h_mb_stage); h_mb_stage = nullptr; }
+		if (h_mb_spec)  { cudaFreeHost(h_mb_spec);  h_mb_spec = nullptr; }
+		cap_mb_stage = 0;
+		cap_mb_spec = 0;
+	}
+
 	void releaseAll()
 	{
 		int prev_dev = -1;
@@ -975,7 +1093,10 @@ struct E1HostScratch
 			h_sub_tasks = nullptr; h_compact_descs = nullptr;
 			h_fine_ptrs = nullptr; h_fine_sizes = nullptr; h_wmax_ptrs = nullptr;
 			h_slices = nullptr; h_slice_offs = nullptr; h_sig_out = nullptr;
+			h_mb_stage = nullptr; ev_mb_stage = nullptr; ev_mb_stage_rec = false;
+			h_mb_spec = nullptr;
 			cap_batch = 0; cap_slices = 0; cap_sig = 0;
+			cap_mb_stage = 0; cap_mb_spec = 0;
 			dev = -1;
 			return;
 		}
@@ -995,6 +1116,7 @@ struct E1HostScratch
 		releaseBatch();
 		releaseSlices();
 		releaseSig();
+		releaseMbStage();
 		if (switched && prev_dev >= 0)
 			cudaSetDevice(prev_dev);
 		dev = -1;

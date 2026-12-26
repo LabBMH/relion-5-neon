@@ -55,6 +55,15 @@ inline double clampNonNegativeDiff2(double d2)
 }
 inline int mstepOptMode()   { return neon_env::mode("RELION_CPU_MSTEP_OPT", 1, 1); }
 
+// Runtime SIMD tier selector honoring RELION_STOCK_PARITY=1 and RELION_CPU_SIMD=scalar|avx2|avx512
+// (reads env dynamically so unit-test ScopedEnv switches take effect immediately; CPUID is cached).
+inline cpu_sa::SimdTier simdTier()
+{
+	if (neon_env::stockParity())
+		return cpu_sa::SIMD_SCALAR;
+	return cpu_sa::selectSimdTier();
+}
+
 // Exact analytic 2x2 inverse scaled by `scale`: Ainv = scale * A^{-1}
 inline bool computeScaledAinv2x2(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT a[4])
 {
@@ -218,42 +227,45 @@ struct ActivePixelList
 // 1. 3-Tier Runtime SIMD Active-Pixel Projection + Fused CTF/Scale -> FP64
 // =========================================================================
 
-// Project 3D reference onto 2D active pixel list (ref_dim == 3, data_dim == 2, TRILINEAR)
-// Outputs packed interleaved double[2*n_act] = [re0, im0, re1, im1, ...],
-// plus ref_norm = sum_k 0.5 * w_full[k] * (re^2 + im^2) and ref_sum2 = sum_k (re^2 + im^2).
-inline void projectActiveFused3D(
-	const Projector &PPref,
-	const Matrix2D<RFLOAT> &A,
-	const ActivePixelList &act,
-	const RFLOAT *fctf, // NULL if !apply_ctf
+#if RELION_CPU_SA_HAS_X86_DISPATCH
+static inline __attribute__((always_inline, target("avx2,fma")))
+double hsum256_pd(__m256d v)
+{
+	__m128d lo = _mm256_castpd256_pd128(v);
+	__m128d hi = _mm256_extractf128_pd(v, 1);
+	__m128d s = _mm_add_pd(lo, hi);
+	__m128d sh = _mm_unpackhi_pd(s, s);
+	return _mm_cvtsd_f64(_mm_add_sd(s, sh));
+}
+#endif
+
+// Portable scalar core for projectActiveFused3D (ref_dim == 3, data_dim == 2, TRILINEAR)
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline void projectActiveFused3DScalarImpl(
+	double a00, double a01,
+	double a10, double a11,
+	double a20, double a21,
+	RFLOAT r_max_ref_2,
+	int starty, int startz,
+	int dim_x, int dim_y, int dim_z,
+	int64_t dx, int64_t dyx,
+	const Complex * __restrict__ ref_data,
+	int n_act,
+	const int * __restrict__ px,
+	const int * __restrict__ py,
+	const int * __restrict__ flat,
+	const double * __restrict__ w_half,
+	const RFLOAT * __restrict__ fctf,
 	double myscale,
 	double * __restrict__ A_out,
 	double &out_ref_norm,
 	double &out_ref_sum2)
 {
-	RFLOAT ainv[9];
-	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)PPref.padding_factor, ainv);
-	const double a00 = (double)ainv[0], a01 = (double)ainv[1];
-	const double a10 = (double)ainv[3], a11 = (double)ainv[4];
-	const double a20 = (double)ainv[6], a21 = (double)ainv[7];
-
-	const int r_max_ref = (int)(PPref.r_max * PPref.padding_factor);
-	const RFLOAT r_max_ref_2 = (RFLOAT)(r_max_ref * r_max_ref);
-	const int starty = (int)STARTINGY(PPref.data);
-	const int startz = (int)STARTINGZ(PPref.data);
-	const int dim_x = (int)PPref.data.xdim;
-	const int dim_y = (int)PPref.data.ydim;
-	const int dim_z = (int)PPref.data.zdim;
-	const int64_t dx = (int64_t)dim_x;
-	const int64_t dyx = (int64_t)PPref.data.yxdim;
-	const Complex * __restrict__ ref_data = PPref.data.data;
-
-	const int n_act = act.n_act;
-	const int * __restrict__ px = act.px.data();
-	const int * __restrict__ py = act.py.data();
-	const int * __restrict__ flat = act.flat_idx.data();
-	const double * __restrict__ w_half = act.w_half.data();
-
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	double ref_norm = 0.0;
 	double ref_sum2 = 0.0;
 
@@ -340,6 +352,736 @@ inline void projectActiveFused3D(
 	}
 	out_ref_norm = ref_norm;
 	out_ref_sum2 = ref_sum2;
+}
+
+#if RELION_CPU_SA_HAS_X86_DISPATCH
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, unused, target("avx2,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((noinline, unused, target("avx2,fma")))
+#endif
+static void projectActiveFused3DAvx2(
+	double a00, double a01,
+	double a10, double a11,
+	double a20, double a21,
+	RFLOAT r_max_ref_2,
+	int starty, int startz,
+	int dim_x, int dim_y, int dim_z,
+	int64_t dx, int64_t dyx,
+	const Complex * __restrict__ ref_data,
+	int n_act,
+	const int * __restrict__ px,
+	const int * __restrict__ py,
+	const int * __restrict__ flat,
+	const double * __restrict__ w_half,
+	const RFLOAT * __restrict__ fctf,
+	double myscale,
+	double * __restrict__ A_out,
+	double &out_ref_norm,
+	double &out_ref_sum2)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	const __m256d va00 = _mm256_set1_pd(a00);
+	const __m256d va01 = _mm256_set1_pd(a01);
+	const __m256d va10 = _mm256_set1_pd(a10);
+	const __m256d va11 = _mm256_set1_pd(a11);
+	const __m256d va20 = _mm256_set1_pd(a20);
+	const __m256d va21 = _mm256_set1_pd(a21);
+	const __m256d vzero = _mm256_setzero_pd();
+	const __m256d vsign = _mm256_set1_pd(-0.0);
+	const __m256d vim_sign = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+	const __m256d vscale = _mm256_set1_pd(myscale);
+#ifdef RELION_SINGLE_PRECISION
+	const __m128 vrmax2_f = _mm_set1_ps(r_max_ref_2);
+#else
+	const __m256d vrmax2 = _mm256_set1_pd(r_max_ref_2);
+#endif
+	const __m128i vstarty = _mm_set1_epi32(starty);
+	const __m128i vstartz = _mm_set1_epi32(startz);
+	const __m128i vzero_i = _mm_setzero_si128();
+	const __m128i vlim_x = _mm_set1_epi32(dim_x - 1);
+	const __m128i vlim_y = _mm_set1_epi32(dim_y - 1);
+	const __m128i vlim_z = _mm_set1_epi32(dim_z - 1);
+
+	__m256d vnorm_0 = _mm256_setzero_pd();
+	__m256d vnorm_1 = _mm256_setzero_pd();
+	__m256d vsum2_0 = _mm256_setzero_pd();
+	__m256d vsum2_1 = _mm256_setzero_pd();
+
+	int k = 0;
+	for (; k + 3 < n_act; k += 4)
+	{
+		const __m256d vx = _mm256_cvtepi32_pd(_mm_loadu_si128(reinterpret_cast<const __m128i *>(px + k)));
+		const __m256d vy = _mm256_cvtepi32_pd(_mm_loadu_si128(reinterpret_cast<const __m128i *>(py + k)));
+
+		__m256d xp = _mm256_add_pd(_mm256_mul_pd(va00, vx), _mm256_mul_pd(va01, vy));
+		__m256d yp = _mm256_add_pd(_mm256_mul_pd(va10, vx), _mm256_mul_pd(va11, vy));
+		__m256d zp = _mm256_add_pd(_mm256_mul_pd(va20, vx), _mm256_mul_pd(va21, vy));
+
+#ifdef RELION_SINGLE_PRECISION
+		const __m128 xpf = _mm256_cvtpd_ps(xp);
+		const __m128 ypf = _mm256_cvtpd_ps(yp);
+		const __m128 zpf = _mm256_cvtpd_ps(zp);
+		const __m128 r2f = _mm_add_ps(_mm_add_ps(_mm_mul_ps(xpf, xpf), _mm_mul_ps(ypf, ypf)), _mm_mul_ps(zpf, zpf));
+		const __m256d in_sph = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm_castps_si128(_mm_cmp_ps(r2f, vrmax2_f, _CMP_LE_OQ))));
+#else
+		const __m256d r2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(xp, xp), _mm256_mul_pd(yp, yp)), _mm256_mul_pd(zp, zp));
+		const __m256d in_sph = _mm256_cmp_pd(r2, vrmax2, _CMP_LE_OQ);
+#endif
+		int valid_mask = _mm256_movemask_pd(in_sph);
+		if (valid_mask == 0)
+		{
+			_mm256_storeu_pd(A_out + 2 * k,     vzero);
+			_mm256_storeu_pd(A_out + 2 * k + 4, vzero);
+			continue;
+		}
+
+		const __m256d neg_pd = _mm256_cmp_pd(xp, vzero, _CMP_LT_OQ);
+		const __m256d flip = _mm256_and_pd(neg_pd, vsign);
+		xp = _mm256_xor_pd(xp, flip);
+		yp = _mm256_xor_pd(yp, flip);
+		zp = _mm256_xor_pd(zp, flip);
+
+		const __m256d fl_x = _mm256_floor_pd(xp);
+		const __m256d fl_y = _mm256_floor_pd(yp);
+		const __m256d fl_z = _mm256_floor_pd(zp);
+		const __m256d vfx = _mm256_sub_pd(xp, fl_x);
+		const __m256d vfy = _mm256_sub_pd(yp, fl_y);
+		const __m256d vfz = _mm256_sub_pd(zp, fl_z);
+
+		const __m128i x0 = _mm256_cvttpd_epi32(fl_x);
+		const __m128i y0 = _mm_sub_epi32(_mm256_cvttpd_epi32(fl_y), vstarty);
+		const __m128i z0 = _mm_sub_epi32(_mm256_cvttpd_epi32(fl_z), vstartz);
+
+		const __m128i ok_x = _mm_andnot_si128(_mm_cmpgt_epi32(vzero_i, x0), _mm_cmpgt_epi32(vlim_x, x0));
+		const __m128i ok_y = _mm_andnot_si128(_mm_cmpgt_epi32(vzero_i, y0), _mm_cmpgt_epi32(vlim_y, y0));
+		const __m128i ok_z = _mm_andnot_si128(_mm_cmpgt_epi32(vzero_i, z0), _mm_cmpgt_epi32(vlim_z, z0));
+		const __m128i ok_xyz = _mm_and_si128(_mm_and_si128(ok_x, ok_y), ok_z);
+		valid_mask &= _mm_movemask_ps(_mm_castsi128_ps(ok_xyz));
+		if (valid_mask == 0)
+		{
+			_mm256_storeu_pd(A_out + 2 * k,     vzero);
+			_mm256_storeu_pd(A_out + 2 * k + 4, vzero);
+			continue;
+		}
+
+		alignas(16) int32_t ix[4], iy[4], iz[4];
+		_mm_store_si128(reinterpret_cast<__m128i *>(ix), x0);
+		_mm_store_si128(reinterpret_cast<__m128i *>(iy), y0);
+		_mm_store_si128(reinterpret_cast<__m128i *>(iz), z0);
+
+		const int64_t b0 = (valid_mask & 1) ? ((int64_t)iz[0] * dyx + (int64_t)iy[0] * dx + (int64_t)ix[0]) : 0;
+		const int64_t b1 = (valid_mask & 2) ? ((int64_t)iz[1] * dyx + (int64_t)iy[1] * dx + (int64_t)ix[1]) : 0;
+		const int64_t b2 = (valid_mask & 4) ? ((int64_t)iz[2] * dyx + (int64_t)iy[2] * dx + (int64_t)ix[2]) : 0;
+		const int64_t b3 = (valid_mask & 8) ? ((int64_t)iz[3] * dyx + (int64_t)iy[3] * dx + (int64_t)ix[3]) : 0;
+
+		// Pair (0, 1): load 2x2x2 corners -> y, z, x trilinear blend in FP64
+		const Complex *p0 = ref_data + b0;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d a00v = _mm256_cvtps_pd(_mm_loadu_ps(&p0[0].real));
+		const __m256d a01v = _mm256_cvtps_pd(_mm_loadu_ps(&(p0 + dx)[0].real));
+		const __m256d a10v = _mm256_cvtps_pd(_mm_loadu_ps(&(p0 + dyx)[0].real));
+		const __m256d a11v = _mm256_cvtps_pd(_mm_loadu_ps(&(p0 + dyx + dx)[0].real));
+#else
+		const __m256d a00v = _mm256_loadu_pd(&p0[0].real);
+		const __m256d a01v = _mm256_loadu_pd(&(p0 + dx)[0].real);
+		const __m256d a10v = _mm256_loadu_pd(&(p0 + dyx)[0].real);
+		const __m256d a11v = _mm256_loadu_pd(&(p0 + dyx + dx)[0].real);
+#endif
+		const __m256d fy0 = _mm256_permute4x64_pd(vfy, 0x00);
+		const __m256d fz0 = _mm256_permute4x64_pd(vfz, 0x00);
+		const __m256d ay0 = _mm256_fmadd_pd(_mm256_sub_pd(a01v, a00v), fy0, a00v);
+		const __m256d ay1 = _mm256_fmadd_pd(_mm256_sub_pd(a11v, a10v), fy0, a10v);
+		const __m256d ayz = _mm256_fmadd_pd(_mm256_sub_pd(ay1, ay0), fz0, ay0);
+
+		const Complex *p1 = ref_data + b1;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d b00v = _mm256_cvtps_pd(_mm_loadu_ps(&p1[0].real));
+		const __m256d b01v = _mm256_cvtps_pd(_mm_loadu_ps(&(p1 + dx)[0].real));
+		const __m256d b10v = _mm256_cvtps_pd(_mm_loadu_ps(&(p1 + dyx)[0].real));
+		const __m256d b11v = _mm256_cvtps_pd(_mm_loadu_ps(&(p1 + dyx + dx)[0].real));
+#else
+		const __m256d b00v = _mm256_loadu_pd(&p1[0].real);
+		const __m256d b01v = _mm256_loadu_pd(&(p1 + dx)[0].real);
+		const __m256d b10v = _mm256_loadu_pd(&(p1 + dyx)[0].real);
+		const __m256d b11v = _mm256_loadu_pd(&(p1 + dyx + dx)[0].real);
+#endif
+		const __m256d fy1 = _mm256_permute4x64_pd(vfy, 0x55);
+		const __m256d fz1 = _mm256_permute4x64_pd(vfz, 0x55);
+		const __m256d by0 = _mm256_fmadd_pd(_mm256_sub_pd(b01v, b00v), fy1, b00v);
+		const __m256d by1 = _mm256_fmadd_pd(_mm256_sub_pd(b11v, b10v), fy1, b10v);
+		const __m256d byz = _mm256_fmadd_pd(_mm256_sub_pd(by1, by0), fz1, by0);
+
+		const __m256d fx01 = _mm256_permute4x64_pd(vfx, 0x50);
+		const __m256d lo01 = _mm256_permute2f128_pd(ayz, byz, 0x20);
+		const __m256d hi01 = _mm256_permute2f128_pd(ayz, byz, 0x31);
+		const __m256d val01 = _mm256_fmadd_pd(_mm256_sub_pd(hi01, lo01), fx01, lo01);
+
+		// Pair (2, 3): load 2x2x2 corners -> y, z, x trilinear blend in FP64
+		const Complex *p2 = ref_data + b2;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d c00v = _mm256_cvtps_pd(_mm_loadu_ps(&p2[0].real));
+		const __m256d c01v = _mm256_cvtps_pd(_mm_loadu_ps(&(p2 + dx)[0].real));
+		const __m256d c10v = _mm256_cvtps_pd(_mm_loadu_ps(&(p2 + dyx)[0].real));
+		const __m256d c11v = _mm256_cvtps_pd(_mm_loadu_ps(&(p2 + dyx + dx)[0].real));
+#else
+		const __m256d c00v = _mm256_loadu_pd(&p2[0].real);
+		const __m256d c01v = _mm256_loadu_pd(&(p2 + dx)[0].real);
+		const __m256d c10v = _mm256_loadu_pd(&(p2 + dyx)[0].real);
+		const __m256d c11v = _mm256_loadu_pd(&(p2 + dyx + dx)[0].real);
+#endif
+		const __m256d fy2 = _mm256_permute4x64_pd(vfy, 0xAA);
+		const __m256d fz2 = _mm256_permute4x64_pd(vfz, 0xAA);
+		const __m256d cy0 = _mm256_fmadd_pd(_mm256_sub_pd(c01v, c00v), fy2, c00v);
+		const __m256d cy1 = _mm256_fmadd_pd(_mm256_sub_pd(c11v, c10v), fy2, c10v);
+		const __m256d cyz = _mm256_fmadd_pd(_mm256_sub_pd(cy1, cy0), fz2, cy0);
+
+		const Complex *p3 = ref_data + b3;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d d00v = _mm256_cvtps_pd(_mm_loadu_ps(&p3[0].real));
+		const __m256d d01v = _mm256_cvtps_pd(_mm_loadu_ps(&(p3 + dx)[0].real));
+		const __m256d d10v = _mm256_cvtps_pd(_mm_loadu_ps(&(p3 + dyx)[0].real));
+		const __m256d d11v = _mm256_cvtps_pd(_mm_loadu_ps(&(p3 + dyx + dx)[0].real));
+#else
+		const __m256d d00v = _mm256_loadu_pd(&p3[0].real);
+		const __m256d d01v = _mm256_loadu_pd(&(p3 + dx)[0].real);
+		const __m256d d10v = _mm256_loadu_pd(&(p3 + dyx)[0].real);
+		const __m256d d11v = _mm256_loadu_pd(&(p3 + dyx + dx)[0].real);
+#endif
+		const __m256d fy3 = _mm256_permute4x64_pd(vfy, 0xFF);
+		const __m256d fz3 = _mm256_permute4x64_pd(vfz, 0xFF);
+		const __m256d dy0 = _mm256_fmadd_pd(_mm256_sub_pd(d01v, d00v), fy3, d00v);
+		const __m256d dy1 = _mm256_fmadd_pd(_mm256_sub_pd(d11v, d10v), fy3, d10v);
+		const __m256d dyz = _mm256_fmadd_pd(_mm256_sub_pd(dy1, dy0), fz3, dy0);
+
+		const __m256d fx23 = _mm256_permute4x64_pd(vfx, 0xFA);
+		const __m256d lo23 = _mm256_permute2f128_pd(cyz, dyz, 0x20);
+		const __m256d hi23 = _mm256_permute2f128_pd(cyz, dyz, 0x31);
+		const __m256d val23 = _mm256_fmadd_pd(_mm256_sub_pd(hi23, lo23), fx23, lo23);
+
+		// Conjugate sign + CTF/scale + NaN-safe valid-mask zeroing
+		__m256d vcs = vscale;
+		if (fctf != nullptr)
+		{
+			const __m256d vctf = _mm256_setr_pd(
+				(double)fctf[flat[k + 0]], (double)fctf[flat[k + 1]],
+				(double)fctf[flat[k + 2]], (double)fctf[flat[k + 3]]);
+			vcs = _mm256_mul_pd(vctf, vscale);
+		}
+		const __m256d cs01 = _mm256_permute4x64_pd(vcs, 0x50);
+		const __m256d cs23 = _mm256_permute4x64_pd(vcs, 0xFA);
+		const __m256d neg01 = _mm256_and_pd(_mm256_permute4x64_pd(neg_pd, 0x50), vim_sign);
+		const __m256d neg23 = _mm256_and_pd(_mm256_permute4x64_pd(neg_pd, 0xFA), vim_sign);
+		const __m256d valid_pd = _mm256_and_pd(in_sph, _mm256_castsi256_pd(_mm256_cvtepi32_epi64(ok_xyz)));
+		const __m256d vm01 = _mm256_permute4x64_pd(valid_pd, 0x50);
+		const __m256d vm23 = _mm256_permute4x64_pd(valid_pd, 0xFA);
+
+		const __m256d out01 = _mm256_and_pd(vm01, _mm256_mul_pd(_mm256_xor_pd(val01, neg01), cs01));
+		const __m256d out23 = _mm256_and_pd(vm23, _mm256_mul_pd(_mm256_xor_pd(val23, neg23), cs23));
+
+		_mm256_storeu_pd(A_out + 2 * k,     out01);
+		_mm256_storeu_pd(A_out + 2 * k + 4, out23);
+
+		const __m256d sq01 = _mm256_mul_pd(out01, out01);
+		const __m256d sq23 = _mm256_mul_pd(out23, out23);
+		vsum2_0 = _mm256_add_pd(vsum2_0, sq01);
+		vsum2_1 = _mm256_add_pd(vsum2_1, sq23);
+
+		const __m256d vw = _mm256_loadu_pd(w_half + k);
+		const __m256d w01 = _mm256_and_pd(vm01, _mm256_permute4x64_pd(vw, 0x50));
+		const __m256d w23 = _mm256_and_pd(vm23, _mm256_permute4x64_pd(vw, 0xFA));
+		vnorm_0 = _mm256_fmadd_pd(w01, sq01, vnorm_0);
+		vnorm_1 = _mm256_fmadd_pd(w23, sq23, vnorm_1);
+	}
+
+	double ref_norm = hsum256_pd(_mm256_add_pd(vnorm_0, vnorm_1));
+	double ref_sum2 = hsum256_pd(_mm256_add_pd(vsum2_0, vsum2_1));
+
+	// Tail (< 4 pixels)
+	for (; k < n_act; k++)
+	{
+		const double x = (double)px[k];
+		const double y = (double)py[k];
+		double xp = a00 * x + a01 * y;
+		double yp = a10 * x + a11 * y;
+		double zp = a20 * x + a21 * y;
+
+		const RFLOAT r_ref_2 = (RFLOAT)xp * (RFLOAT)xp + (RFLOAT)yp * (RFLOAT)yp + (RFLOAT)zp * (RFLOAT)zp;
+		if (r_ref_2 > r_max_ref_2)
+		{
+			A_out[2 * k] = 0.0;
+			A_out[2 * k + 1] = 0.0;
+			continue;
+		}
+
+		const bool is_neg_x = (xp < 0.0);
+		if (is_neg_x)
+		{
+			xp = -xp;
+			yp = -yp;
+			zp = -zp;
+		}
+
+		const int x0 = (int)std::floor(xp);
+		const double fx = xp - (double)x0;
+		const int y0 = (int)std::floor(yp) - starty;
+		const double fy = yp - (double)(y0 + starty);
+		const int z0 = (int)std::floor(zp) - startz;
+		const double fz = zp - (double)(z0 + startz);
+
+		if (x0 < 0 || x0 + 1 >= dim_x || y0 < 0 || y0 + 1 >= dim_y || z0 < 0 || z0 + 1 >= dim_z)
+		{
+			A_out[2 * k] = 0.0;
+			A_out[2 * k + 1] = 0.0;
+			continue;
+		}
+
+		const int64_t b00 = (int64_t)z0 * dyx + (int64_t)y0 * dx + (int64_t)x0;
+		const Complex *p00 = ref_data + b00;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d v00 = _mm256_cvtps_pd(_mm_loadu_ps(&p00[0].real));
+		const __m256d v01 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dx)[0].real));
+		const __m256d v10 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dyx)[0].real));
+		const __m256d v11 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dyx + dx)[0].real));
+#else
+		const __m256d v00 = _mm256_loadu_pd(&p00[0].real);
+		const __m256d v01 = _mm256_loadu_pd(&(p00 + dx)[0].real);
+		const __m256d v10 = _mm256_loadu_pd(&(p00 + dyx)[0].real);
+		const __m256d v11 = _mm256_loadu_pd(&(p00 + dyx + dx)[0].real);
+#endif
+		const __m256d vfy_t = _mm256_set1_pd(fy);
+		const __m256d vfz_t = _mm256_set1_pd(fz);
+		const __m256d vy0 = _mm256_fmadd_pd(_mm256_sub_pd(v01, v00), vfy_t, v00);
+		const __m256d vy1 = _mm256_fmadd_pd(_mm256_sub_pd(v11, v10), vfy_t, v10);
+		const __m256d vyz = _mm256_fmadd_pd(_mm256_sub_pd(vy1, vy0), vfz_t, vy0);
+		const __m128d lo = _mm256_castpd256_pd128(vyz);
+		const __m128d hi = _mm256_extractf128_pd(vyz, 1);
+		const __m128d val = _mm_fmadd_pd(_mm_sub_pd(hi, lo), _mm_set1_pd(fx), lo);
+		double vr = _mm_cvtsd_f64(val);
+		double vi = _mm_cvtsd_f64(_mm_unpackhi_pd(val, val));
+		if (is_neg_x)
+			vi = -vi;
+
+		const double cs = (fctf != nullptr) ? ((double)fctf[flat[k]] * myscale) : myscale;
+		vr *= cs;
+		vi *= cs;
+
+		A_out[2 * k]     = vr;
+		A_out[2 * k + 1] = vi;
+		const double m2 = vr * vr + vi * vi;
+		ref_norm += w_half[k] * m2;
+		ref_sum2 += m2;
+	}
+
+	out_ref_norm = ref_norm;
+	out_ref_sum2 = ref_sum2;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, unused, target("avx512f,avx512dq,avx512vl,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((noinline, unused, target("avx512f,avx512dq,avx512vl,fma")))
+#endif
+static void projectActiveFused3DAvx512(
+	double a00, double a01,
+	double a10, double a11,
+	double a20, double a21,
+	RFLOAT r_max_ref_2,
+	int starty, int startz,
+	int dim_x, int dim_y, int dim_z,
+	int64_t dx, int64_t dyx,
+	const Complex * __restrict__ ref_data,
+	int n_act,
+	const int * __restrict__ px,
+	const int * __restrict__ py,
+	const int * __restrict__ flat,
+	const double * __restrict__ w_half,
+	const RFLOAT * __restrict__ fctf,
+	double myscale,
+	double * __restrict__ A_out,
+	double &out_ref_norm,
+	double &out_ref_sum2)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	static const uint8_t dup4[16] = {
+		0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F,
+		0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF
+	};
+	static const uint8_t im4[16] = {
+		0x00, 0x02, 0x08, 0x0A, 0x20, 0x22, 0x28, 0x2A,
+		0x80, 0x82, 0x88, 0x8A, 0xA0, 0xA2, 0xA8, 0xAA
+	};
+
+	const __m512d va00 = _mm512_set1_pd(a00);
+	const __m512d va01 = _mm512_set1_pd(a01);
+	const __m512d va10 = _mm512_set1_pd(a10);
+	const __m512d va11 = _mm512_set1_pd(a11);
+	const __m512d va20 = _mm512_set1_pd(a20);
+	const __m512d va21 = _mm512_set1_pd(a21);
+	const __m512d vzero = _mm512_setzero_pd();
+	const __m512d vsign = _mm512_set1_pd(-0.0);
+	const __m512d vscale = _mm512_set1_pd(myscale);
+#ifdef RELION_SINGLE_PRECISION
+	const __m256 vrmax2_f = _mm256_set1_ps(r_max_ref_2);
+#else
+	const __m512d vrmax2 = _mm512_set1_pd(r_max_ref_2);
+#endif
+	const __m256i vstarty = _mm256_set1_epi32(starty);
+	const __m256i vstartz = _mm256_set1_epi32(startz);
+	const __m256i vlim_x = _mm256_set1_epi32(dim_x - 1);
+	const __m256i vlim_y = _mm256_set1_epi32(dim_y - 1);
+	const __m256i vlim_z = _mm256_set1_epi32(dim_z - 1);
+	const __m512i vdx = _mm512_set1_epi64(dx);
+	const __m512i vdyx = _mm512_set1_epi64(dyx);
+
+	const __m512i idx_lo = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+	const __m512i idx_hi = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+	const __m512i idx_d03 = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+	const __m512i idx_d47 = _mm512_setr_epi64(4, 4, 5, 5, 6, 6, 7, 7);
+
+	__m512d vnorm = _mm512_setzero_pd();
+	__m512d vsum2 = _mm512_setzero_pd();
+
+#ifdef RELION_SINGLE_PRECISION
+#define RELION_P3D_LOAD_PAIR512(OUT_YZ, PA, PB, FY0, FY1, FZ0, FZ1) \
+	const __m512d OUT_YZ##_00 = _mm512_cvtps_pd(_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&(PA)[0].real)), _mm_loadu_ps(&(PB)[0].real), 1)); \
+	const __m512d OUT_YZ##_01 = _mm512_cvtps_pd(_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&((PA) + dx)[0].real)), _mm_loadu_ps(&((PB) + dx)[0].real), 1)); \
+	const __m512d OUT_YZ##_10 = _mm512_cvtps_pd(_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&((PA) + dyx)[0].real)), _mm_loadu_ps(&((PB) + dyx)[0].real), 1)); \
+	const __m512d OUT_YZ##_11 = _mm512_cvtps_pd(_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&((PA) + dyx + dx)[0].real)), _mm_loadu_ps(&((PB) + dyx + dx)[0].real), 1)); \
+	const __m512d OUT_YZ##_fy = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_set1_pd(FY0)), _mm256_set1_pd(FY1), 1); \
+	const __m512d OUT_YZ##_fz = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_set1_pd(FZ0)), _mm256_set1_pd(FZ1), 1); \
+	const __m512d OUT_YZ##_y0 = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_01, OUT_YZ##_00), OUT_YZ##_fy, OUT_YZ##_00); \
+	const __m512d OUT_YZ##_y1 = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_11, OUT_YZ##_10), OUT_YZ##_fy, OUT_YZ##_10); \
+	const __m512d OUT_YZ = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_y1, OUT_YZ##_y0), OUT_YZ##_fz, OUT_YZ##_y0)
+#else
+#define RELION_P3D_LOAD_PAIR512(OUT_YZ, PA, PB, FY0, FY1, FZ0, FZ1) \
+	const __m512d OUT_YZ##_00 = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(&(PA)[0].real)), _mm256_loadu_pd(&(PB)[0].real), 1); \
+	const __m512d OUT_YZ##_01 = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(&((PA) + dx)[0].real)), _mm256_loadu_pd(&((PB) + dx)[0].real), 1); \
+	const __m512d OUT_YZ##_10 = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(&((PA) + dyx)[0].real)), _mm256_loadu_pd(&((PB) + dyx)[0].real), 1); \
+	const __m512d OUT_YZ##_11 = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(&((PA) + dyx + dx)[0].real)), _mm256_loadu_pd(&((PB) + dyx + dx)[0].real), 1); \
+	const __m512d OUT_YZ##_fy = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_set1_pd(FY0)), _mm256_set1_pd(FY1), 1); \
+	const __m512d OUT_YZ##_fz = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_set1_pd(FZ0)), _mm256_set1_pd(FZ1), 1); \
+	const __m512d OUT_YZ##_y0 = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_01, OUT_YZ##_00), OUT_YZ##_fy, OUT_YZ##_00); \
+	const __m512d OUT_YZ##_y1 = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_11, OUT_YZ##_10), OUT_YZ##_fy, OUT_YZ##_10); \
+	const __m512d OUT_YZ = _mm512_fmadd_pd(_mm512_sub_pd(OUT_YZ##_y1, OUT_YZ##_y0), OUT_YZ##_fz, OUT_YZ##_y0)
+#endif
+
+	int k = 0;
+	for (; k + 7 < n_act; k += 8)
+	{
+		const __m512d vx = _mm512_cvtepi32_pd(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(px + k)));
+		const __m512d vy = _mm512_cvtepi32_pd(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(py + k)));
+
+		__m512d xp = _mm512_add_pd(_mm512_mul_pd(va00, vx), _mm512_mul_pd(va01, vy));
+		__m512d yp = _mm512_add_pd(_mm512_mul_pd(va10, vx), _mm512_mul_pd(va11, vy));
+		__m512d zp = _mm512_add_pd(_mm512_mul_pd(va20, vx), _mm512_mul_pd(va21, vy));
+
+#ifdef RELION_SINGLE_PRECISION
+		const __m256 xpf = _mm512_cvtpd_ps(xp);
+		const __m256 ypf = _mm512_cvtpd_ps(yp);
+		const __m256 zpf = _mm512_cvtpd_ps(zp);
+		const __m256 r2f = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(xpf, xpf), _mm256_mul_ps(ypf, ypf)), _mm256_mul_ps(zpf, zpf));
+		__mmask8 valid_k = _mm256_cmp_ps_mask(r2f, vrmax2_f, _CMP_LE_OQ);
+#else
+		const __m512d r2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(xp, xp), _mm512_mul_pd(yp, yp)), _mm512_mul_pd(zp, zp));
+		__mmask8 valid_k = _mm512_cmp_pd_mask(r2, vrmax2, _CMP_LE_OQ);
+#endif
+		if (valid_k == 0)
+		{
+			_mm512_storeu_pd(A_out + 2 * k,     vzero);
+			_mm512_storeu_pd(A_out + 2 * k + 8, vzero);
+			continue;
+		}
+
+		const __mmask8 neg_k = _mm512_cmp_pd_mask(xp, vzero, _CMP_LT_OQ);
+		xp = _mm512_mask_xor_pd(xp, neg_k, xp, vsign);
+		yp = _mm512_mask_xor_pd(yp, neg_k, yp, vsign);
+		zp = _mm512_mask_xor_pd(zp, neg_k, zp, vsign);
+
+		const __m512d fl_x = _mm512_roundscale_pd(xp, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+		const __m512d fl_y = _mm512_roundscale_pd(yp, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+		const __m512d fl_z = _mm512_roundscale_pd(zp, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+		const __m512d vfx = _mm512_sub_pd(xp, fl_x);
+		const __m512d vfy = _mm512_sub_pd(yp, fl_y);
+		const __m512d vfz = _mm512_sub_pd(zp, fl_z);
+
+		const __m256i x0 = _mm512_cvttpd_epi32(fl_x);
+		const __m256i y0 = _mm256_sub_epi32(_mm512_cvttpd_epi32(fl_y), vstarty);
+		const __m256i z0 = _mm256_sub_epi32(_mm512_cvttpd_epi32(fl_z), vstartz);
+
+		valid_k &= _mm256_cmp_epu32_mask(x0, vlim_x, _MM_CMPINT_LT);
+		valid_k &= _mm256_cmp_epu32_mask(y0, vlim_y, _MM_CMPINT_LT);
+		valid_k &= _mm256_cmp_epu32_mask(z0, vlim_z, _MM_CMPINT_LT);
+		if (valid_k == 0)
+		{
+			_mm512_storeu_pd(A_out + 2 * k,     vzero);
+			_mm512_storeu_pd(A_out + 2 * k + 8, vzero);
+			continue;
+		}
+
+		const __m512i b00 = _mm512_maskz_add_epi64(
+			valid_k,
+			_mm512_add_epi64(
+				_mm512_mullo_epi64(_mm512_cvtepi32_epi64(z0), vdyx),
+				_mm512_mullo_epi64(_mm512_cvtepi32_epi64(y0), vdx)),
+			_mm512_cvtepi32_epi64(x0));
+		alignas(64) int64_t bases[8];
+		alignas(64) double fy_a[8], fz_a[8];
+		_mm512_store_si512(bases, b00);
+		_mm512_store_pd(fy_a, vfy);
+		_mm512_store_pd(fz_a, vfz);
+
+		// Group 0..3 -> val03
+		RELION_P3D_LOAD_PAIR512(ab_yz, ref_data + bases[0], ref_data + bases[1], fy_a[0], fy_a[1], fz_a[0], fz_a[1]);
+		RELION_P3D_LOAD_PAIR512(cd_yz, ref_data + bases[2], ref_data + bases[3], fy_a[2], fy_a[3], fz_a[2], fz_a[3]);
+		const __m512d lo03 = _mm512_permutex2var_pd(ab_yz, idx_lo, cd_yz);
+		const __m512d hi03 = _mm512_permutex2var_pd(ab_yz, idx_hi, cd_yz);
+		const __m512d fx03 = _mm512_permutexvar_pd(idx_d03, vfx);
+		const __m512d val03 = _mm512_fmadd_pd(_mm512_sub_pd(hi03, lo03), fx03, lo03);
+
+		// Group 4..7 -> val47
+		RELION_P3D_LOAD_PAIR512(ef_yz, ref_data + bases[4], ref_data + bases[5], fy_a[4], fy_a[5], fz_a[4], fz_a[5]);
+		RELION_P3D_LOAD_PAIR512(gh_yz, ref_data + bases[6], ref_data + bases[7], fy_a[6], fy_a[7], fz_a[6], fz_a[7]);
+		const __m512d lo47 = _mm512_permutex2var_pd(ef_yz, idx_lo, gh_yz);
+		const __m512d hi47 = _mm512_permutex2var_pd(ef_yz, idx_hi, gh_yz);
+		const __m512d fx47 = _mm512_permutexvar_pd(idx_d47, vfx);
+		const __m512d val47 = _mm512_fmadd_pd(_mm512_sub_pd(hi47, lo47), fx47, lo47);
+
+		// Conjugate sign + CTF/scale + NaN-safe valid-mask zeroing
+		__m512d vcs = vscale;
+		if (fctf != nullptr)
+		{
+			const __m512d vctf = _mm512_setr_pd(
+				(double)fctf[flat[k + 0]], (double)fctf[flat[k + 1]],
+				(double)fctf[flat[k + 2]], (double)fctf[flat[k + 3]],
+				(double)fctf[flat[k + 4]], (double)fctf[flat[k + 5]],
+				(double)fctf[flat[k + 6]], (double)fctf[flat[k + 7]]);
+			vcs = _mm512_mul_pd(vctf, vscale);
+		}
+		const __m512d cs03 = _mm512_permutexvar_pd(idx_d03, vcs);
+		const __m512d cs47 = _mm512_permutexvar_pd(idx_d47, vcs);
+		const __mmask8 vm03 = dup4[valid_k & 0x0Fu];
+		const __mmask8 vm47 = dup4[(valid_k >> 4) & 0x0Fu];
+		const __mmask8 nm03 = im4[neg_k & 0x0Fu];
+		const __mmask8 nm47 = im4[(neg_k >> 4) & 0x0Fu];
+
+		const __m512d out03 = _mm512_maskz_mul_pd(vm03, _mm512_mask_xor_pd(val03, nm03, val03, vsign), cs03);
+		const __m512d out47 = _mm512_maskz_mul_pd(vm47, _mm512_mask_xor_pd(val47, nm47, val47, vsign), cs47);
+
+		_mm512_storeu_pd(A_out + 2 * k,     out03);
+		_mm512_storeu_pd(A_out + 2 * k + 8, out47);
+
+		const __m512d sq03 = _mm512_mul_pd(out03, out03);
+		const __m512d sq47 = _mm512_mul_pd(out47, out47);
+		vsum2 = _mm512_add_pd(vsum2, _mm512_add_pd(sq03, sq47));
+
+		const __m512d vw = _mm512_loadu_pd(w_half + k);
+		const __m512d w03 = _mm512_permutexvar_pd(idx_d03, vw);
+		const __m512d w47 = _mm512_permutexvar_pd(idx_d47, vw);
+		vnorm = _mm512_mask3_fmadd_pd(w03, sq03, vnorm, vm03);
+		vnorm = _mm512_mask3_fmadd_pd(w47, sq47, vnorm, vm47);
+	}
+
+#undef RELION_P3D_LOAD_PAIR512
+
+	double ref_norm = _mm512_reduce_add_pd(vnorm);
+	double ref_sum2 = _mm512_reduce_add_pd(vsum2);
+
+	// Tail (< 8 pixels)
+	for (; k < n_act; k++)
+	{
+		const double x = (double)px[k];
+		const double y = (double)py[k];
+		double xp = a00 * x + a01 * y;
+		double yp = a10 * x + a11 * y;
+		double zp = a20 * x + a21 * y;
+
+		const RFLOAT r_ref_2 = (RFLOAT)xp * (RFLOAT)xp + (RFLOAT)yp * (RFLOAT)yp + (RFLOAT)zp * (RFLOAT)zp;
+		if (r_ref_2 > r_max_ref_2)
+		{
+			A_out[2 * k] = 0.0;
+			A_out[2 * k + 1] = 0.0;
+			continue;
+		}
+
+		const bool is_neg_x = (xp < 0.0);
+		if (is_neg_x)
+		{
+			xp = -xp;
+			yp = -yp;
+			zp = -zp;
+		}
+
+		const int x0 = (int)std::floor(xp);
+		const double fx = xp - (double)x0;
+		const int y0 = (int)std::floor(yp) - starty;
+		const double fy = yp - (double)(y0 + starty);
+		const int z0 = (int)std::floor(zp) - startz;
+		const double fz = zp - (double)(z0 + startz);
+
+		if (x0 < 0 || x0 + 1 >= dim_x || y0 < 0 || y0 + 1 >= dim_y || z0 < 0 || z0 + 1 >= dim_z)
+		{
+			A_out[2 * k] = 0.0;
+			A_out[2 * k + 1] = 0.0;
+			continue;
+		}
+
+		const int64_t b00 = (int64_t)z0 * dyx + (int64_t)y0 * dx + (int64_t)x0;
+		const Complex *p00 = ref_data + b00;
+#ifdef RELION_SINGLE_PRECISION
+		const __m256d v00 = _mm256_cvtps_pd(_mm_loadu_ps(&p00[0].real));
+		const __m256d v01 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dx)[0].real));
+		const __m256d v10 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dyx)[0].real));
+		const __m256d v11 = _mm256_cvtps_pd(_mm_loadu_ps(&(p00 + dyx + dx)[0].real));
+#else
+		const __m256d v00 = _mm256_loadu_pd(&p00[0].real);
+		const __m256d v01 = _mm256_loadu_pd(&(p00 + dx)[0].real);
+		const __m256d v10 = _mm256_loadu_pd(&(p00 + dyx)[0].real);
+		const __m256d v11 = _mm256_loadu_pd(&(p00 + dyx + dx)[0].real);
+#endif
+		const __m256d vfy_t = _mm256_set1_pd(fy);
+		const __m256d vfz_t = _mm256_set1_pd(fz);
+		const __m256d vy0 = _mm256_fmadd_pd(_mm256_sub_pd(v01, v00), vfy_t, v00);
+		const __m256d vy1 = _mm256_fmadd_pd(_mm256_sub_pd(v11, v10), vfy_t, v10);
+		const __m256d vyz = _mm256_fmadd_pd(_mm256_sub_pd(vy1, vy0), vfz_t, vy0);
+		const __m128d lo = _mm256_castpd256_pd128(vyz);
+		const __m128d hi = _mm256_extractf128_pd(vyz, 1);
+		const __m128d val = _mm_fmadd_pd(_mm_sub_pd(hi, lo), _mm_set1_pd(fx), lo);
+		double vr = _mm_cvtsd_f64(val);
+		double vi = _mm_cvtsd_f64(_mm_unpackhi_pd(val, val));
+		if (is_neg_x)
+			vi = -vi;
+
+		const double cs = (fctf != nullptr) ? ((double)fctf[flat[k]] * myscale) : myscale;
+		vr *= cs;
+		vi *= cs;
+
+		A_out[2 * k]     = vr;
+		A_out[2 * k + 1] = vi;
+		const double m2 = vr * vr + vi * vi;
+		ref_norm += w_half[k] * m2;
+		ref_sum2 += m2;
+	}
+
+	out_ref_norm = ref_norm;
+	out_ref_sum2 = ref_sum2;
+}
+
+#endif // RELION_CPU_SA_HAS_X86_DISPATCH
+
+// Project 3D reference onto 2D active pixel list (ref_dim == 3, data_dim == 2, TRILINEAR)
+// Outputs packed interleaved double[2*n_act] = [re0, im0, re1, im1, ...],
+// plus ref_norm = sum_k 0.5 * w_full[k] * (re^2 + im^2) and ref_sum2 = sum_k (re^2 + im^2).
+// Explicit SIMD tier overload (clamped to runtime CPUID support for zero-SIGILL safety).
+inline void projectActiveFused3D(
+	const Projector &PPref,
+	const Matrix2D<RFLOAT> &A,
+	const ActivePixelList &act,
+	const RFLOAT *fctf, // NULL if !apply_ctf
+	double myscale,
+	double * __restrict__ A_out,
+	double &out_ref_norm,
+	double &out_ref_sum2,
+	cpu_sa::SimdTier tier)
+{
+	const int n_act = act.n_act;
+	if (n_act <= 0)
+	{
+		out_ref_norm = 0.0;
+		out_ref_sum2 = 0.0;
+		return;
+	}
+
+	const int dim_x = (int)PPref.data.xdim;
+	const int dim_y = (int)PPref.data.ydim;
+	const int dim_z = (int)PPref.data.zdim;
+	const Complex * __restrict__ ref_data = PPref.data.data;
+	if (ref_data == nullptr || dim_x < 2 || dim_y < 2 || dim_z < 2)
+	{
+		std::memset(A_out, 0, sizeof(double) * 2 * (size_t)n_act);
+		out_ref_norm = 0.0;
+		out_ref_sum2 = 0.0;
+		return;
+	}
+
+	RFLOAT ainv[9];
+	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)PPref.padding_factor, ainv);
+	const double a00 = (double)ainv[0], a01 = (double)ainv[1];
+	const double a10 = (double)ainv[3], a11 = (double)ainv[4];
+	const double a20 = (double)ainv[6], a21 = (double)ainv[7];
+
+	const int r_max_ref = (int)(PPref.r_max * PPref.padding_factor);
+	const RFLOAT r_max_ref_2 = (RFLOAT)(r_max_ref * r_max_ref);
+	const int starty = (int)STARTINGY(PPref.data);
+	const int startz = (int)STARTINGZ(PPref.data);
+	const int64_t dx = (int64_t)dim_x;
+	const int64_t dyx = (int64_t)PPref.data.yxdim;
+
+	const int * __restrict__ px = act.px.data();
+	const int * __restrict__ py = act.py.data();
+	const int * __restrict__ flat = act.flat_idx.data();
+	const double * __restrict__ w_half = act.w_half.data();
+
+#if RELION_CPU_SA_HAS_X86_DISPATCH
+	if (tier == cpu_sa::SIMD_AVX512 && cpu_sa::cpuSupportsAvx512())
+	{
+		projectActiveFused3DAvx512(
+			a00, a01, a10, a11, a20, a21, r_max_ref_2,
+			starty, startz, dim_x, dim_y, dim_z, dx, dyx,
+			ref_data, n_act, px, py, flat, w_half, fctf, myscale,
+			A_out, out_ref_norm, out_ref_sum2);
+		return;
+	}
+	if (tier >= cpu_sa::SIMD_AVX2 && cpu_sa::cpuSupportsAvx2Fma())
+	{
+		projectActiveFused3DAvx2(
+			a00, a01, a10, a11, a20, a21, r_max_ref_2,
+			starty, startz, dim_x, dim_y, dim_z, dx, dyx,
+			ref_data, n_act, px, py, flat, w_half, fctf, myscale,
+			A_out, out_ref_norm, out_ref_sum2);
+		return;
+	}
+#else
+	(void)tier;
+#endif
+	projectActiveFused3DScalarImpl(
+		a00, a01, a10, a11, a20, a21, r_max_ref_2,
+		starty, startz, dim_x, dim_y, dim_z, dx, dyx,
+		ref_data, n_act, px, py, flat, w_half, fctf, myscale,
+		A_out, out_ref_norm, out_ref_sum2);
+}
+
+// Explicit scalar reference entrypoint for unit-test parity verification
+inline void projectActiveFused3DScalar(
+	const Projector &PPref,
+	const Matrix2D<RFLOAT> &A,
+	const ActivePixelList &act,
+	const RFLOAT *fctf,
+	double myscale,
+	double * __restrict__ A_out,
+	double &out_ref_norm,
+	double &out_ref_sum2)
+{
+	projectActiveFused3D(PPref, A, act, fctf, myscale, A_out, out_ref_norm, out_ref_sum2, cpu_sa::SIMD_SCALAR);
+}
+
+// Default runtime-dispatched entrypoint (honors RELION_STOCK_PARITY=1 and RELION_CPU_SIMD=scalar|avx2|avx512)
+inline void projectActiveFused3D(
+	const Projector &PPref,
+	const Matrix2D<RFLOAT> &A,
+	const ActivePixelList &act,
+	const RFLOAT *fctf, // NULL if !apply_ctf
+	double myscale,
+	double * __restrict__ A_out,
+	double &out_ref_norm,
+	double &out_ref_sum2)
+{
+	projectActiveFused3D(PPref, A, act, fctf, myscale, A_out, out_ref_norm, out_ref_sum2, simdTier());
 }
 
 // Rotate 2D reference onto 2D active pixel list (ref_dim == 2, TRILINEAR)
@@ -606,16 +1348,6 @@ inline void gemmDotRowsScalar(
 }
 
 #if RELION_CPU_SA_HAS_X86_DISPATCH
-static inline __attribute__((always_inline, target("avx2,fma")))
-double hsum256_pd(__m256d v)
-{
-	__m128d lo = _mm256_castpd256_pd128(v);
-	__m128d hi = _mm256_extractf128_pd(v, 1);
-	__m128d s = _mm_add_pd(lo, hi);
-	__m128d sh = _mm_unpackhi_pd(s, s);
-	return _mm_cvtsd_f64(_mm_add_sd(s, sh));
-}
-
 __attribute__((noinline, unused, target("avx2,fma")))
 static void gemmDotRowsAvx2(
 	const double * __restrict__ A,

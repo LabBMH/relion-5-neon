@@ -80,6 +80,8 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		{"RELION_MULTIBODY_GPU_OPT",      "1 (default ON)", "core"},
 		{"RELION_MULTIBODY_HOST_MEM",     "1 (default ON)", "core"},
 		{"RELION_MULTIBODY_MSTEP_PIPE",   "1 (default ON)", "core"},
+		{"RELION_MULTIBODY_BATCH",        "1 (default ON)", "core"},
+		{"RELION_MULTIBODY_STOCK_BUG_COMPAT", "0 (default OFF)", "core"},
 		{"RELION_BP_COMPACT",             "1 (default ON)", "core"},
 		{"RELION_CTF_REG_FAST",           "1 (default ON)", "core"},
 		{"RELION_CTF_GPU_OPT",            "1 (default ON)", "core"},

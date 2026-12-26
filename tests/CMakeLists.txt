@@ -17,6 +17,7 @@ add_executable(tests
 		v510_wave2_tests.cpp
 		v510_wave3_tests.cpp
 		v510_wave4_tests.cpp
+		v510_wave5_tests.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
@@ -110,6 +111,10 @@ if (Python3_FOUND)
 	add_test(NAME cli_wave4_perf_parity
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_wave4_perf_parity.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_wave4_perf_parity PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+	add_test(NAME cli_wave5_perf_parity
+		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_wave5_perf_parity.py ${RELION_TEST_BIN_DIR})
+	set_tests_properties(cli_wave5_perf_parity PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
 	if (CUDA)
 		add_test(NAME cli_refine_gpu_vs_cpu

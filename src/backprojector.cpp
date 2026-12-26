@@ -3889,6 +3889,7 @@ void BackProjector::getSecondMoment(
 	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
 	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
 	const RFLOAT one_minus_lambda = (RFLOAT)1. - lambda;
+	const bool has_other = (data_other.data != NULL && data_other.nzyxdim == data.nzyxdim);
 	const bool use_omp = (ZSIZE(data) > 1 && nr_threads > 1 && NZYXSIZE(data) > 65536)
 #ifdef _OPENMP
 		&& !omp_in_parallel()
@@ -3910,12 +3911,20 @@ void BackProjector::getSecondMoment(
 				if (r2 < max_r2)
 				{
 					const Complex d_val = A3D_ELEM(data, k, i, j);
-					const Complex do_val = A3D_ELEM(data_other, k, i, j);
-					Complex n = do_val - d_val;
-					Complex s = (do_val + d_val) / 2;
+					if (has_other)
+					{
+						const Complex do_val = A3D_ELEM(data_other, k, i, j);
+						Complex n = do_val - d_val;
+						Complex s = (do_val + d_val) / 2;
 
-					A3D_ELEM(mom, k, i, j).real = lambda * A3D_ELEM(mom, k, i, j).real +
-					                              one_minus_lambda * (norm(n) / (norm(s) + 1e-12));
+						A3D_ELEM(mom, k, i, j).real = lambda * A3D_ELEM(mom, k, i, j).real +
+						                              one_minus_lambda * (norm(n) / (norm(s) + 1e-12));
+					}
+					else
+					{
+						A3D_ELEM(mom, k, i, j).real = lambda * A3D_ELEM(mom, k, i, j).real +
+						                              one_minus_lambda * norm(d_val);
+					}
 					A3D_ELEM(mom, k, i, j).imag = 0.;
 				}
 				else if (j >= 0)

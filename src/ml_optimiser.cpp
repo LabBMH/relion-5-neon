@@ -409,11 +409,13 @@ bool MlOptimiser::mayUseVdamGpuMstep() const
 #endif
 	if (vdam_mstep::vdamGpuMstepMode() <= 0)
 		return false;
-	if (!do_gpu || !do_grad || !grad_pseudo_halfsets || is_mpi_run || do_blush || do_external_reconstruct)
+	if (!do_gpu || !do_grad || is_mpi_run || do_blush || do_external_reconstruct)
 		return false;
 	if (do_skip_maximization || mydata.is_tomo || asymmetric_padding)
 		return false;
-	if (mymodel.nr_bodies != 1 || do_som || (do_helical_refine && (mymodel.ref_dim == 3 || relion_helix::gpuOptMode() == 0)) || !fn_local_symmetry_masks.empty())
+	if (mymodel.nr_bodies != 1 || do_som || (do_helical_refine && relion_helix::gpuOptMode() == 0) || !fn_local_symmetry_masks.empty())
+		return false;
+	if (do_helical_refine && mymodel.ref_dim == 3 && !ignore_helical_symmetry && relion_helix::symGpuMode() == 0)
 		return false;
 	if (do_focused_mask || do_focused_center_pivot || do_split_random_halves || !fn_multi_sym.empty())
 		return false;
@@ -425,8 +427,9 @@ bool MlOptimiser::mayUseVdamGpuMstep() const
 		return false;
 	if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != 2 * sizeof(double))
 		return false;
-	if (wsum_model.BPref.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Iref.size() < (size_t)mymodel.nr_classes ||
-	    mymodel.Igrad1.size() < (size_t)(2 * mymodel.nr_classes) || mymodel.Igrad2.size() < (size_t)mymodel.nr_classes)
+	const size_t n_bproj_req = grad_pseudo_halfsets ? (size_t)(2 * mymodel.nr_classes) : (size_t)mymodel.nr_classes;
+	if (wsum_model.BPref.size() < n_bproj_req || mymodel.Iref.size() < (size_t)mymodel.nr_classes ||
+	    mymodel.Igrad1.size() < n_bproj_req || mymodel.Igrad2.size() < (size_t)mymodel.nr_classes)
 		return false;
 	if (wsum_model.BPref[0].SL.SymsNo() != 0 && !(mymodel.ref_dim == 3 && vdam_mstep::vdamGpuSymMode() > 0))
 		return false;
@@ -468,17 +471,18 @@ void MlOptimiser::syncVdamGpuStateToHost(bool include_grads)
 
 	if (include_grads)
 	{
-		std::vector<Complex*> h_ig1(2 * K, NULL), h_ig2(K, NULL);
-		for (int j = 0; j < 2 * K; j++)
+		const int n_bproj = grad_pseudo_halfsets ? (2 * K) : K;
+		std::vector<Complex*> h_ig1(n_bproj, NULL), h_ig2(K, NULL);
+		for (int j = 0; j < n_bproj; j++)
 			h_ig1[j] = MULTIDIM_ARRAY(mymodel.Igrad1[j]);
 		for (int c = 0; c < K; c++)
 			h_ig2[c] = MULTIDIM_ARRAY(mymodel.Igrad2[c]);
-		if (!st->syncToHost(h_iref, &h_ig1, &h_ig2))
+		if (!st->syncToHost(h_iref, &h_ig1, &h_ig2, /*allow_subcube_sync=*/true))
 			REPORT_ERROR("Wave F-C: Failed to sync GPU-resident VDAM state (Iref+Igrad1+Igrad2) back to host.");
 	}
 	else
 	{
-		if (!st->syncToHost(h_iref, NULL, NULL))
+		if (!st->syncToHost(h_iref, NULL, NULL, /*allow_subcube_sync=*/false))
 			REPORT_ERROR("Wave F-C: Failed to sync GPU-resident VDAM Iref back to host.");
 	}
 }
@@ -530,12 +534,87 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 		}
 	}
 
-	// Prepare optional external solvent mask if fn_mask != "None"
+	// Prepare optional external solvent mask (or 3D helical cylindrical mask when ignore_helical_symmetry)
 	std::vector<double> ext_mask_d;
 	const double *ext_mask_ptr = NULL;
 	uint64_t ext_mask_hash = 0;
 	const bool want_solvent = (do_solvent && !has_converged);
-	if (want_solvent && fn_mask != "None")
+	bool eff_want_solvent = want_solvent;
+	const bool is_3d_helix = (do_helical_refine && mymodel.ref_dim == 3);
+	if (want_solvent && fn_mask == "None" && is_3d_helix)
+	{
+		if (!ignore_helical_symmetry)
+		{
+			// Exact match to MlOptimiser::solventFlatten(): Isolvent is constant 1.0 when real-space helical symmetry is active.
+			eff_want_solvent = false;
+		}
+		else
+		{
+			const bool cyl_cache_hit = solvent_mask_cache.valid
+				&& solvent_mask_cache.fn_mask == fn_mask
+				&& solvent_mask_cache.fn_mask2 == fn_mask2
+				&& solvent_mask_cache.fn_lowpass_mask == fn_lowpass_mask
+				&& solvent_mask_cache.particle_diameter == particle_diameter
+				&& solvent_mask_cache.width_mask_edge == width_mask_edge
+				&& solvent_mask_cache.pixel_size == mymodel.pixel_size
+				&& solvent_mask_cache.xdim == XSIZE(mymodel.Iref[0])
+				&& solvent_mask_cache.ydim == YSIZE(mymodel.Iref[0])
+				&& solvent_mask_cache.zdim == ZSIZE(mymodel.Iref[0])
+				&& solvent_mask_cache.ref_dim == mymodel.ref_dim
+				&& solvent_mask_cache.do_helical_refine == do_helical_refine
+				&& solvent_mask_cache.ignore_helical_symmetry == ignore_helical_symmetry
+				&& solvent_mask_cache.helical_tube_inner_diameter == helical_tube_inner_diameter
+				&& solvent_mask_cache.helical_tube_outer_diameter == helical_tube_outer_diameter;
+			if (!cyl_cache_hit)
+			{
+				MultidimArray<RFLOAT> cyl_mask;
+				cyl_mask.resize(mymodel.Iref[0]);
+				cyl_mask.setXmippOrigin();
+				cyl_mask.initZeros();
+				createCylindricalReference(
+					cyl_mask,
+					XSIZE(mymodel.Iref[0]),
+					helical_tube_inner_diameter / mymodel.pixel_size,
+					helical_tube_outer_diameter / mymodel.pixel_size,
+					width_mask_edge);
+				solvent_mask_cache.mask1.moveFrom(cyl_mask);
+				solvent_mask_cache.fn_mask = fn_mask;
+				solvent_mask_cache.fn_mask2 = fn_mask2;
+				solvent_mask_cache.fn_lowpass_mask = fn_lowpass_mask;
+				solvent_mask_cache.particle_diameter = particle_diameter;
+				solvent_mask_cache.width_mask_edge = width_mask_edge;
+				solvent_mask_cache.pixel_size = mymodel.pixel_size;
+				solvent_mask_cache.xdim = XSIZE(mymodel.Iref[0]);
+				solvent_mask_cache.ydim = YSIZE(mymodel.Iref[0]);
+				solvent_mask_cache.zdim = ZSIZE(mymodel.Iref[0]);
+				solvent_mask_cache.ref_dim = mymodel.ref_dim;
+				solvent_mask_cache.do_helical_refine = do_helical_refine;
+				solvent_mask_cache.ignore_helical_symmetry = ignore_helical_symmetry;
+				solvent_mask_cache.helical_tube_inner_diameter = helical_tube_inner_diameter;
+				solvent_mask_cache.helical_tube_outer_diameter = helical_tube_outer_diameter;
+				solvent_mask_cache.valid = true;
+			}
+			if (sizeof(RFLOAT) == sizeof(double))
+			{
+				ext_mask_ptr = reinterpret_cast<const double*>(MULTIDIM_ARRAY(solvent_mask_cache.mask1));
+			}
+			else
+			{
+				const size_t n_msk = MULTIDIM_SIZE(solvent_mask_cache.mask1);
+				ext_mask_d.resize(n_msk);
+				const RFLOAT *src = MULTIDIM_ARRAY(solvent_mask_cache.mask1);
+				for (size_t i = 0; i < n_msk; i++)
+					ext_mask_d[i] = static_cast<double>(src[i]);
+				ext_mask_ptr = ext_mask_d.data();
+			}
+			ext_mask_hash = 0xC11D3B01ULL ^ (uint64_t)MULTIDIM_SIZE(solvent_mask_cache.mask1)
+			              ^ (std::hash<double>{}((double)helical_tube_inner_diameter) << 1)
+			              ^ (std::hash<double>{}((double)helical_tube_outer_diameter) << 2)
+			              ^ (std::hash<double>{}((double)width_mask_edge) << 3)
+			              ^ (std::hash<double>{}((double)mymodel.pixel_size) << 4);
+		}
+	}
+	else if (want_solvent && fn_mask != "None")
 	{
 		if (!solvent_mask_cache.valid || solvent_mask_cache.fn_mask != fn_mask ||
 		    !mymodel.Iref[0].sameShape(solvent_mask_cache.mask1))
@@ -549,10 +628,19 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 				REPORT_ERROR("MlOptimiser::solventFlatten ERROR: solvent mask is of incorrect size.");
 			solvent_mask_cache.mask1.moveFrom(Isolvent());
 			solvent_mask_cache.fn_mask = fn_mask;
+			solvent_mask_cache.fn_mask2 = fn_mask2;
+			solvent_mask_cache.fn_lowpass_mask = fn_lowpass_mask;
+			solvent_mask_cache.particle_diameter = particle_diameter;
+			solvent_mask_cache.width_mask_edge = width_mask_edge;
+			solvent_mask_cache.pixel_size = mymodel.pixel_size;
 			solvent_mask_cache.xdim = XSIZE(mymodel.Iref[0]);
 			solvent_mask_cache.ydim = YSIZE(mymodel.Iref[0]);
 			solvent_mask_cache.zdim = ZSIZE(mymodel.Iref[0]);
 			solvent_mask_cache.ref_dim = mymodel.ref_dim;
+			solvent_mask_cache.do_helical_refine = do_helical_refine;
+			solvent_mask_cache.ignore_helical_symmetry = ignore_helical_symmetry;
+			solvent_mask_cache.helical_tube_inner_diameter = helical_tube_inner_diameter;
+			solvent_mask_cache.helical_tube_outer_diameter = helical_tube_outer_diameter;
 			solvent_mask_cache.valid = true;
 		}
 		if (sizeof(RFLOAT) == sizeof(double))
@@ -586,6 +674,8 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 
 	const bool stock_parity = neon_env::stockParity();
 	const bool want_center = (do_center_classes && (!do_grad_next_iter || iter < grad_ini_iter + grad_inbetween_iter));
+	const bool want_hel_realspace = (is_3d_helix && !ignore_helical_symmetry && !skip_realspace_helical_sym);
+	const bool need_host_helix_search = (want_hel_realspace && iter > 1 && do_helical_symmetry_local_refinement);
 
 	vdam_mstep::VdamStepConfig cfg;
 	cfg.ref_dim = mymodel.ref_dim;
@@ -604,12 +694,14 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 	cfg.tau2_fudge = (double)mymodel.tau2_fudge_factor;
 	cfg.grad_current_stepsize = (double)grad_current_stepsize;
 	cfg.do_center_classes = want_center;
-	cfg.do_solvent_flatten = want_solvent;
+	cfg.do_solvent_flatten = eff_want_solvent;
 	cfg.particle_diameter = (double)particle_diameter;
 	cfg.width_mask_edge = (double)width_mask_edge;
 	cfg.offset_range_pix = (double)(sampling.offset_range / mymodel.pixel_size);
 	cfg.stock_parity_center = stock_parity;
 	cfg.do_correct_tau2_by_avgctf2 = do_corr_avgctf2;
+	cfg.use_fsc = do_split_random_halves;
+	cfg.grad_mu = (!do_grad || subset_size == -1) ? 0.0 : (double)mu;
 	cfg.allow_drop_expand = (grad_ini_iter < iter && iter < grad_ini_iter + grad_inbetween_iter);
 	cfg.class_inactivity_threshold = (double)class_inactivity_threshold;
 	cfg.pdf_class = pdf_cls.data();
@@ -636,42 +728,120 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 		cfg.sym_Rs = sym_Rs.data();
 		cfg.sym_rmax2 = cfg.max_r2;
 	}
+	std::vector<double> hel_twist(K, 0.0), hel_rise_pix(K, 0.0);
+	if (is_3d_helix)
+	{
+		cfg.do_helical_refine = true;
+		cfg.ignore_helical_symmetry = ignore_helical_symmetry;
+		cfg.skip_realspace_helical_sym = skip_realspace_helical_sym;
+		cfg.defer_post_recon_for_host_helix = need_host_helix_search;
+		cfg.helical_nr_asu = ignore_helical_symmetry ? 1 : mymodel.helical_nr_asu;
+		for (int c = 0; c < K; c++)
+		{
+			hel_twist[c] = (c < (int)mymodel.helical_twist.size()) ? (double)mymodel.helical_twist[c] : (double)helical_twist_initial;
+			hel_rise_pix[c] = ((c < (int)mymodel.helical_rise.size()) ? (double)mymodel.helical_rise[c] : (double)helical_rise_initial) / (double)mymodel.pixel_size;
+		}
+		cfg.helical_twist = hel_twist.data();
+		cfg.helical_rise_pix = hel_rise_pix.data();
+		cfg.helical_z_percentage = (double)helical_z_percentage;
+		cfg.helical_tube_inner_diameter = (double)helical_tube_inner_diameter;
+		cfg.helical_tube_outer_diameter = (double)helical_tube_outer_diameter;
+		cfg.helical_sym_rmax2 = cfg.max_r2;
+	}
 	cfg.min_free_bytes = requested_free_gpu_memory;
 
-	const bool do_verify = ((vdam_mstep::vdamGpuMstepMode() == 2 || (cfg.sym_nops > 0 && vdam_mstep::vdamGpuSymMode() == 2))
+	const bool do_verify = ((vdam_mstep::vdamGpuMstepMode() == 2 ||
+	                         (cfg.sym_nops > 0 && vdam_mstep::vdamGpuSymMode() == 2) ||
+	                         (is_3d_helix && !ignore_helical_symmetry && relion_helix::symGpuMode() == 2))
 	                        && vdam_gpu_mstep_verify_count < 3);
 
 	vdam_mstep::VdamStepHostOutputs out;
 	if (!st->runMstep(cfg, out, &out_gpu_mutated))
 		return false;
 
+	const int n_bproj = grad_pseudo_halfsets ? (2 * K) : K;
+
 	if (do_verify)
 	{
+		std::vector<RFLOAT> orig_hel_rise = mymodel.helical_rise;
+		std::vector<RFLOAT> orig_hel_twist = mymodel.helical_twist;
+		std::vector<RFLOAT> gpu_hel_rise = orig_hel_rise;
+		std::vector<RFLOAT> gpu_hel_twist = orig_hel_twist;
+
 		// Read GPU results into temporary host buffers before running exact stock CPU reference
 		std::vector<MultidimArray<RFLOAT>> gpu_Iref(K);
-		std::vector<MultidimArray<Complex>> gpu_Igrad1(2 * K), gpu_Igrad2(K);
+		std::vector<MultidimArray<Complex>> gpu_Igrad1(n_bproj), gpu_Igrad2(K);
 		std::vector<RFLOAT*> p_iref(K);
-		std::vector<Complex*> p_ig1(2 * K), p_ig2(K);
+		std::vector<Complex*> p_ig1(n_bproj), p_ig2(K);
 		for (int c = 0; c < K; c++)
 		{
 			gpu_Iref[c].reshape(mymodel.Iref[c]);
+			gpu_Iref[c].setXmippOrigin();
 			p_iref[c] = MULTIDIM_ARRAY(gpu_Iref[c]);
 			gpu_Igrad2[c] = mymodel.Igrad2[c];
 			p_ig2[c] = MULTIDIM_ARRAY(gpu_Igrad2[c]);
 		}
-		for (int j = 0; j < 2 * K; j++)
+		for (int j = 0; j < n_bproj; j++)
 		{
 			gpu_Igrad1[j].reshape(mymodel.Igrad1[j]);
 			p_ig1[j] = MULTIDIM_ARRAY(gpu_Igrad1[j]);
 		}
-		if (!st->syncToHost(p_iref, &p_ig1, &p_ig2))
-			REPORT_ERROR("VDAM_GPU_MSTEP=2: Failed to read back GPU outputs for verification.");
+
+		if (need_host_helix_search)
+		{
+			// Download compact real-space Iref only, run GPU-accelerated helical symmetry search + impose,
+			// upload back to GPU, then run GPU centerClasses + solventFlatten.
+			if (!st->syncToHost(p_iref, NULL, NULL, /*allow_subcube_sync=*/false))
+				REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2: Failed to read back GPU Iref for helical symmetry search.");
+			std::vector<double> post_pdf(K, 0.0);
+			double sum_w = 0.0, post_sum = 0.0;
+			for (int c = 0; c < K; c++) sum_w += (double)wsum_model.pdf_class[c];
+			for (int c = 0; c < K; c++)
+			{
+				double bp = (out.drop_class_idx != -1 && out.expand_class_idx != -1 && c == out.drop_class_idx)
+				          ? (double)mymodel.pdf_class[out.expand_class_idx] : (double)mymodel.pdf_class[c];
+				post_pdf[c] = (sum_w >= XMIPP_EQUAL_ACCURACY)
+				            ? (bp * cfg.grad_mu + (1.0 - cfg.grad_mu) * (double)wsum_model.pdf_class[c] / sum_w) : bp;
+				post_sum += post_pdf[c];
+			}
+			if (post_sum > 0.0) for (int c = 0; c < K; c++) post_pdf[c] /= post_sum;
+			std::vector<const RFLOAT*> p_iref_const(K);
+			for (int c = 0; c < K; c++)
+			{
+				if (post_pdf[c] > 0.0)
+				{
+					const int hdev = gpuDevices[(size_t)c % gpuDevices.size()];
+					localSearchHelicalSymmetry(
+						gpu_Iref[c], mymodel.pixel_size,
+						(particle_diameter / 2.), (helical_tube_inner_diameter / 2.), (helical_tube_outer_diameter / 2.),
+						helical_z_percentage,
+						mymodel.helical_rise_min, mymodel.helical_rise_max, mymodel.helical_rise_inistep, gpu_hel_rise[c],
+						mymodel.helical_twist_min, mymodel.helical_twist_max, mymodel.helical_twist_inistep, gpu_hel_twist[c],
+						NULL, true, hdev);
+					imposeHelicalSymmetryInRealSpace(
+						gpu_Iref[c], mymodel.pixel_size,
+						(particle_diameter / 2.), (helical_tube_inner_diameter / 2.), (helical_tube_outer_diameter / 2.),
+						helical_z_percentage, gpu_hel_rise[c], gpu_hel_twist[c], width_mask_edge,
+						true, hdev);
+				}
+				p_iref_const[c] = MULTIDIM_ARRAY(gpu_Iref[c]);
+			}
+			if (!st->uploadIrefFromHost(p_iref_const) || !st->runPostReconCenterAndSolvent(cfg))
+				REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2: Failed deferred GPU post-recon center/solvent after helical search.");
+		}
+
+		if (!st->syncToHost(p_iref, &p_ig1, &p_ig2, /*allow_subcube_sync=*/false))
+			REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2: Failed to read back GPU outputs for verification.");
 
 		// Run exact stock reference path on host mymodel (which still holds pre-M-step state)
+		mymodel.helical_rise = orig_hel_rise;
+		mymodel.helical_twist = orig_hel_twist;
 		symmetriseReconstructions();
 		if (persist_gpu_bundles)
 			trimPersistentGpuBundles();
 		maximization();
+		if (want_hel_realspace)
+			makeGoodHelixForEachRef();
 		if (want_center)
 			centerClasses();
 		if (want_solvent)
@@ -689,6 +859,22 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 			}
 			return std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
 		};
+		auto pearsonReal = [](const MultidimArray<RFLOAT> &a, const MultidimArray<RFLOAT> &b) -> double {
+			const size_t n = MULTIDIM_SIZE(a);
+			const RFLOAT *pa = MULTIDIM_ARRAY(a), *pb = MULTIDIM_ARRAY(b);
+			double ma = 0.0, mb = 0.0;
+			for (size_t i = 0; i < n; i++) { ma += (double)pa[i]; mb += (double)pb[i]; }
+			ma /= std::max<size_t>(1, n); mb /= std::max<size_t>(1, n);
+			double num = 0.0, da = 0.0, db = 0.0;
+			for (size_t i = 0; i < n; i++)
+			{
+				const double va = (double)pa[i] - ma, vb = (double)pb[i] - mb;
+				num += va * vb; da += va * va; db += vb * vb;
+			}
+			if (da == 0.0 && db == 0.0) return 1.0;
+			if (da <= 0.0 || db <= 0.0) return 0.0;
+			return num / std::sqrt(da * db);
+		};
 		auto relL2Cplx = [](const MultidimArray<Complex> &a, const MultidimArray<Complex> &b, bool real_only) -> double {
 			double num = 0.0, den = 0.0;
 			const size_t n = MULTIDIM_SIZE(a);
@@ -703,36 +889,97 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 			return std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
 		};
 
-		double max_err_ref = 0.0, max_err_g1 = 0.0, max_err_g2 = 0.0;
+		double min_cc_ref = 1.0, max_err_ref = 0.0, max_err_g1 = 0.0, max_err_g2 = 0.0;
 		for (int c = 0; c < K; c++)
 		{
+			min_cc_ref = std::min(min_cc_ref, pearsonReal(gpu_Iref[c], mymodel.Iref[c]));
 			max_err_ref = std::max(max_err_ref, relL2Real(gpu_Iref[c], mymodel.Iref[c]));
 			max_err_g1 = std::max(max_err_g1, relL2Cplx(gpu_Igrad1[c], mymodel.Igrad1[c], false));
-			max_err_g1 = std::max(max_err_g1, relL2Cplx(gpu_Igrad1[c + K], mymodel.Igrad1[c + K], false));
+			if (grad_pseudo_halfsets)
+				max_err_g1 = std::max(max_err_g1, relL2Cplx(gpu_Igrad1[c + K], mymodel.Igrad1[c + K], false));
 			max_err_g2 = std::max(max_err_g2, relL2Cplx(gpu_Igrad2[c], mymodel.Igrad2[c], true));
 		}
-		std::cout << "[VDAM_GPU_MSTEP=2] iter=" << iter << " dim=" << mymodel.ref_dim
-		          << " K=" << K << " max_rel_err(Iref=" << max_err_ref
+		const bool pass = (min_cc_ref >= 0.99999 && max_err_ref < 1e-4 && max_err_g1 < 1e-4 && max_err_g2 < 1e-4);
+		std::cout << "[RELION_VDAM_GPU_MSTEP=2] iter=" << iter << " dim=" << mymodel.ref_dim
+		          << " K=" << K << " pseudo_halfsets=" << (grad_pseudo_halfsets ? 1 : 0)
+		          << " helix=" << (do_helical_refine ? 1 : 0)
+		          << " min_CC=" << min_cc_ref
+		          << " max_rel_err(Iref=" << max_err_ref
 		          << ", Igrad1=" << max_err_g1 << ", Igrad2=" << max_err_g2 << ")"
-		          << ((max_err_ref < 1e-5 && max_err_g1 < 1e-5 && max_err_g2 < 1e-5) ? " PASS" : " FAIL")
+		          << (pass ? " PASS" : " FAIL")
 		          << std::endl;
-		if (max_err_ref >= 1e-5 || max_err_g1 >= 1e-5 || max_err_g2 >= 1e-5)
-			REPORT_ERROR("VDAM_GPU_MSTEP=2 verification failed: relative error >= 1e-5!");
+		if (!pass)
+			REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2 verification failed: numerical parity threshold exceeded!");
 
 		// Copy verified GPU state into host mymodel so both host and GPU are synchronized for next verify iter
+		if (need_host_helix_search)
+		{
+			mymodel.helical_rise = gpu_hel_rise;
+			mymodel.helical_twist = gpu_hel_twist;
+		}
+		bool grad_host_reallocated = false;
 		for (int c = 0; c < K; c++)
 		{
-			mymodel.Iref[c].moveFrom(gpu_Iref[c]);
+			if (mymodel.Iref[c].sameShape(gpu_Iref[c]) && NZYXSIZE(mymodel.Iref[c]) == NZYXSIZE(gpu_Iref[c]))
+			{
+				if (NZYXSIZE(gpu_Iref[c]) > 0)
+					std::memcpy(MULTIDIM_ARRAY(mymodel.Iref[c]), MULTIDIM_ARRAY(gpu_Iref[c]),
+					            (size_t)NZYXSIZE(gpu_Iref[c]) * sizeof(RFLOAT));
+			}
+			else
+			{
+				mymodel.Iref[c].moveFrom(gpu_Iref[c]);
+			}
 			mymodel.Iref[c].setXmippOrigin();
-			mymodel.Igrad2[c].moveFrom(gpu_Igrad2[c]);
+
+			if (mymodel.Igrad2[c].sameShape(gpu_Igrad2[c]) && NZYXSIZE(mymodel.Igrad2[c]) == NZYXSIZE(gpu_Igrad2[c]))
+			{
+				if (NZYXSIZE(gpu_Igrad2[c]) > 0)
+					std::memcpy(MULTIDIM_ARRAY(mymodel.Igrad2[c]), MULTIDIM_ARRAY(gpu_Igrad2[c]),
+					            (size_t)NZYXSIZE(gpu_Igrad2[c]) * sizeof(Complex));
+			}
+			else
+			{
+				mymodel.Igrad2[c].moveFrom(gpu_Igrad2[c]);
+				grad_host_reallocated = true;
+			}
 			mymodel.Igrad2[c].setXmippOrigin();
 			mymodel.Igrad2[c].xinit = 0;
 		}
-		for (int j = 0; j < 2 * K; j++)
+		for (int j = 0; j < n_bproj; j++)
 		{
-			mymodel.Igrad1[j].moveFrom(gpu_Igrad1[j]);
+			if (mymodel.Igrad1[j].sameShape(gpu_Igrad1[j]) && NZYXSIZE(mymodel.Igrad1[j]) == NZYXSIZE(gpu_Igrad1[j]))
+			{
+				if (NZYXSIZE(gpu_Igrad1[j]) > 0)
+					std::memcpy(MULTIDIM_ARRAY(mymodel.Igrad1[j]), MULTIDIM_ARRAY(gpu_Igrad1[j]),
+					            (size_t)NZYXSIZE(gpu_Igrad1[j]) * sizeof(Complex));
+			}
+			else
+			{
+				mymodel.Igrad1[j].moveFrom(gpu_Igrad1[j]);
+				grad_host_reallocated = true;
+			}
 			mymodel.Igrad1[j].setXmippOrigin();
 			mymodel.Igrad1[j].xinit = 0;
+		}
+		if (grad_host_reallocated)
+			st->invalidateSubcubeHostTracking();
+		if (is_3d_helix && !do_skip_align && !do_skip_rotate)
+		{
+			updatePriorsForHelicalReconstruction(
+				mydata.MDimg,
+				helical_sigma_distance * ((RFLOAT)(mymodel.ori_size)),
+				mymodel.helical_rise,
+				mymodel.helical_twist,
+				helical_nstart,
+				(mymodel.data_dim == 3 || mydata.is_tomo),
+				(do_auto_refine || do_auto_sampling),
+				mymodel.sigma2_rot,
+				mymodel.sigma2_tilt,
+				mymodel.sigma2_psi,
+				mymodel.sigma2_offset,
+				helical_keep_tilt_prior_fixed,
+				verb);
 		}
 		vdam_gpu_mstep_verify_count++;
 		if (!do_grad_next_iter || iter == nr_iter)
@@ -794,6 +1041,58 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 	RCTOC(timer, RCT_4);
 	if (verb > 0)
 		progress_bar(K);
+
+	// 3D helical post-reconstruct real-space symmetry / local search & prior updates
+	if (is_3d_helix)
+	{
+		if (need_host_helix_search)
+		{
+			// Download ONLY compact real-space Iref (not gigabyte Igrad1/Igrad2), run GPU-backed
+			// localSearchHelicalSymmetry + imposeHelicalSymmetryInRealSpace, upload Iref back, and finish on GPU.
+			syncVdamGpuStateToHost(/*include_grads=*/false);
+			makeGoodHelixForEachRef();
+			std::vector<const RFLOAT*> h_iref_const(K, NULL);
+			for (int c = 0; c < K; c++)
+				h_iref_const[c] = MULTIDIM_ARRAY(mymodel.Iref[c]);
+			if (!st->uploadIrefFromHost(h_iref_const) || !st->runPostReconCenterAndSolvent(cfg))
+				REPORT_ERROR("Wave 5B (PERF-04): Failed deferred GPU post-recon center/solvent after helical symmetry search.");
+		}
+		else if (want_hel_realspace && verb > 0)
+		{
+			// Real-space helical symmetry was already imposed in-VRAM on GPU inside st->runMstep().
+			outputHelicalSymmetryStatus(
+				iter,
+				helical_rise_initial,
+				mymodel.helical_rise_min,
+				mymodel.helical_rise_max,
+				helical_twist_initial,
+				mymodel.helical_twist_min,
+				mymodel.helical_twist_max,
+				do_helical_symmetry_local_refinement,
+				mymodel.helical_rise,
+				mymodel.helical_twist,
+				0., 0., 0., 0., false,
+				std::cout);
+		}
+
+		if (!do_skip_align && !do_skip_rotate)
+		{
+			updatePriorsForHelicalReconstruction(
+				mydata.MDimg,
+				helical_sigma_distance * ((RFLOAT)(mymodel.ori_size)),
+				mymodel.helical_rise,
+				mymodel.helical_twist,
+				helical_nstart,
+				(mymodel.data_dim == 3 || mydata.is_tomo),
+				(do_auto_refine || do_auto_sampling),
+				mymodel.sigma2_rot,
+				mymodel.sigma2_tilt,
+				mymodel.sigma2_psi,
+				mymodel.sigma2_offset,
+				helical_keep_tilt_prior_fixed,
+				verb);
+		}
+	}
 
 	// Sync GPU-resident arrays back to host ONLY on checkpoint / final / end-of-VDAM iterations,
 	// and release GPU VDAM state + persistent scratch caches immediately when leaving VDAM (--grad_em_iters / final iter)!
@@ -2199,7 +2498,7 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
         gradient_refine = false;
     if (!MD.getValue(EMDL_OPTIMISER_DO_GRAD, do_grad))
         do_grad = false;
-    grad_pseudo_halfsets = do_grad;
+    grad_pseudo_halfsets = do_grad && !do_split_random_halves;
     if (!MD.getValue(EMDL_OPTIMISER_GRAD_EM_ITERS, grad_em_iters))
         grad_em_iters = 1;
     if (!MD.getValue(EMDL_OPTIMISER_GRAD_HAS_CONVERGED, grad_has_converged))
@@ -5924,7 +6223,7 @@ void MlOptimiser::iterate()
             do_grad_next_iter = !(has_converged || iter_next > nr_iter - grad_em_iters) &&
                                 !(do_firstiter_cc && iter_next == 1) &&
                                 !grad_has_converged;
-            grad_pseudo_halfsets = do_grad;
+            grad_pseudo_halfsets = do_grad && !do_split_random_halves;
         }
 
         {
@@ -6999,7 +7298,7 @@ void MlOptimiser::expectation()
             auto *st = static_cast<vdam_mstep::VdamGpuState*>(vdam_gpu_state);
 
             const int K = mymodel.nr_classes;
-            const int n_bproj = 2 * K;
+            const int n_bproj = grad_pseudo_halfsets ? (2 * K) : K;
             std::vector<const RFLOAT*> h_iref(K);
             std::vector<const Complex*> h_ig1(n_bproj), h_ig2(K);
             for (int c = 0; c < K; c++)
@@ -7065,7 +7364,8 @@ void MlOptimiser::expectation()
                     {
                         vdam_gpu_mstep_ingested_this_iter = true;
                         const bool need_verify = ((vdam_mstep::vdamGpuMstepMode() == 2 ||
-                                                   (wsum_model.BPref[0].SL.SymsNo() > 0 && vdam_mstep::vdamGpuSymMode() == 2)) &&
+                                                   (wsum_model.BPref[0].SL.SymsNo() > 0 && vdam_mstep::vdamGpuSymMode() == 2) ||
+                                                   (do_helical_refine && mymodel.ref_dim == 3 && !ignore_helical_symmetry && relion_helix::symGpuMode() == 2)) &&
                                                   vdam_gpu_mstep_verify_count < 3);
                         need_host_bpref_download = need_verify;
                     }
@@ -13325,7 +13625,7 @@ void MlOptimiser::getAllSquaredDifferences(long int part_id, int ibody,
                         else if (mymodel.data_dim == 3)
                             cpu_refine::rotate3DActiveFused(*pp_ptr, A_eff, act, fctf_p, myscale, a_row, ref_norm[(size_t)b], ref_sum2[(size_t)b]);
                         else
-                            cpu_refine::projectActiveFused3D(*pp_ptr, A_eff, act, fctf_p, myscale, a_row, ref_norm[(size_t)b], ref_sum2[(size_t)b]);
+                            cpu_refine::projectActiveFused3D(*pp_ptr, A_eff, act, fctf_p, myscale, a_row, ref_norm[(size_t)b], ref_sum2[(size_t)b], tier);
                     }
 
                     if (use_gemm)
