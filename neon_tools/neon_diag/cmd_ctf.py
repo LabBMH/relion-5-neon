@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""``relion_neon_diag ctf`` — Defocus, astigmatism, optics groups & Huber 2D plane fits.
+"""``relion_neon_diag ctf``: Defocus, astigmatism, optics groups & Huber 2D plane fits.
 
 Implements:
 - Global and per-optics-group defocus ``0.5*(U+V)``, astigmatism ``|U-V|``,

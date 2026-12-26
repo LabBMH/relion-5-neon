@@ -3073,13 +3073,24 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 	const bool do_norm = baseMLO->do_norm_correction;
 	const int n_gpus = (int)baseMLO->accDataBundles.size();
 
-	// Fast GPU batched 2D FFT + softMask + CTF prep path when zero-masked, non-padded CTF, and no rec_img
+	// Fast GPU batched 2D FFT + softMask + CTF prep path when zero-masked, non-padded CTF,
+	// even box sizes across all optics groups (CenterFFTbySign requires even dimensions), and no rec_img.
 	const bool is_helical_seg = baseMLO->do_helical_refine ||
 	                            (baseMLO->mymodel.ref_dim == 2 && baseMLO->helical_tube_outer_diameter > 0.);
+	bool all_og_even_box = true;
+	for (int og = 0; og < baseMLO->mydata.obsModel.numberOfOpticsGroups(); og++)
+	{
+		if ((baseMLO->mydata.obsModel.getBoxSize(og) & 1) != 0)
+		{
+			all_og_even_box = false;
+			break;
+		}
+	}
 	const bool use_gpu_2d_prep = (baseMLO->do_zero_mask
 	                           && !baseMLO->do_ctf_padding
 	                           && !(baseMLO->has_converged && baseMLO->do_use_reconstruct_images)
 	                           && !is_helical_seg
+	                           && all_og_even_box
 	                           && baseMLO->mymodel.nr_bodies == 1
 	                           && !baseMLO->mydata.is_tomo
 	                           && baseMLO->mymodel.data_dim == 2

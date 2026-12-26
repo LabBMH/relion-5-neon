@@ -781,7 +781,7 @@ public:
 	}
 
 	// Single-shot atomic write when the complete stack payload is already assembled in RAM
-	// (zero offset-0 pwrite seek — 1 open, 1 header + sequential payload write, 1 close, 1 rename).
+	// (zero offset-0 pwrite seek: 1 open, 1 header + sequential payload write, 1 close, 1 rename).
 	static void writeFullStack(
 		const std::string &path,
 		int nx, int ny, int nz,

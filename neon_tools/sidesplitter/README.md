@@ -5,7 +5,7 @@ Standalone **GPL-3.0** build of [SideSplitter V1.2](https://github.com/Structura
 
 1. **CPU Modernization (`sidesplitter_neon.patch`):**
    - Replaces POSIX pthread stride-`nthreads` false-sharing loops with OpenMP static-block loops (`#pragma omp parallel for schedule(static)`).
-   - Replaces per-iteration `FFTW_MEASURE` stalls with `FFTW_ESTIMATE` plus optional `--wisdom <file>` / `SIDESPLITTER_WISDOM` cache import.
+   - Replaces unconditional `FFTW_MEASURE` stalls with `FFTW_ESTIMATE` on 7-smooth boxes (and automatic `FFTW_MEASURE` when any box dimension has a prime factor `> 7`, `PERF-15`), plus optional `--wisdom <file>` / `SIDESPLITTER_WISDOM` cache import.
    - Fixes 64-bit (`size_t` / `int64_t`) voxel and Fourier array indexing across all modules.
    - Fixes the `nom`/`dn1`/`dn2` memory leak in `fouriers.c::get_spectrum`.
    - Adds `fseek(f, header->nsymbt, SEEK_CUR)` in `read_mrc` and writes `nsymbt = 0` in `write_mrc` so extended MRC headers never corrupt data reads or outputs.

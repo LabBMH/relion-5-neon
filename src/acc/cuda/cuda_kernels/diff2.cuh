@@ -1965,7 +1965,7 @@ static __global__ void __launch_bounds__(128) cuda_kernel_shift_images_2d_compac
 	}
 }
 
-// High-throughput fine diff2 v2 — pure register pixel-parallel kernel (TWARPS == 1, TB = TW in {4, 8}).
+// High-throughput fine diff2 v2: pure register pixel-parallel kernel (TWARPS == 1, TB = TW in {4, 8}).
 // ZERO shared memory RMW and ZERO __syncthreads() in the pixel loop!
 template<int OG, int TW, int BLOCK_SZ = 128>
 __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
@@ -2212,7 +2212,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	}
 }
 
-// High-throughput fine diff2 v2 — shared-ref warp-tiled kernel for wide shift chunks
+// High-throughput fine diff2 v2: shared-ref warp-tiled kernel for wide shift chunks
 // (TWARPS in {2, 4}, TB = TWARPS * TW in {16, 32}): projects each orientation ONCE per pixel
 // across all TB shifts while accumulating acc[OG][TW] purely in registers!
 template<int OG, int TW, int TWARPS, int BLOCK_SZ = 128>

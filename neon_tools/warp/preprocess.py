@@ -272,7 +272,7 @@ def run_preprocess(args: argparse.Namespace) -> int:
       live shutil.disk_usage() free space (keeping >= --scratch-min-free-gb free, default 50 GiB) AND
       --scratch-max-gb (default 64 GiB) AND optional --batch-size (0 = auto byte budget).
     - Each rolling batch stages only its window, runs Motion+CTF -> BoxNet -> optional Masked CTF ->
-      Movie-Level Extraction, then IMMEDIATELY deletes its NVMe raw_cache/ before the next batch begins —
+      Movie-Level Extraction, then IMMEDIATELY deletes its NVMe raw_cache/ before the next batch begins -
       so even multi-TB movie datasets read each movie from NAS ONCE without ever filling local NVMe!
     - If local NVMe headroom is below the reserve (or hits ENOSPC mid-staging due to a concurrent job),
       automatically falls back to zero-copy NAS streaming (using --scratch_dir only for tiny --task_dir queues).
@@ -688,7 +688,7 @@ def run_preprocess(args: argparse.Namespace) -> int:
                             f"[relion_warp preprocess] Local NVMe staging budget insufficient "
                             f"(free={free_bytes / (1024**3):.1f} GiB, reserve={min_free_gb:.1f} GiB, "
                             f"cap={max_stage_gb:.1f} GiB, budget={budget_bytes / (1024**3):.2f} GiB, "
-                            f"next_movie={next_gib:.2f} GiB) — streaming remaining {len(batch_rows)} movie(s) "
+                            f"next_movie={next_gib:.2f} GiB): streaming remaining {len(batch_rows)} movie(s) "
                             "directly from NAS.",
                             flush=True,
                         )

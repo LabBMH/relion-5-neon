@@ -3031,14 +3031,19 @@ void verifyMultiBodyBatchMember(
 	}
 	ref_fpw.dual_free_all();
 
+	// Scale exp(-diff2) weight tolerances by the FP32 conditioning factor (~2e-6 * |min_diff2|):
+	// at 360^3 Nyquist (min_diff2 ~ 1e5), a 1-ULP (~1e-7) FP32 diff2 difference shifts exp(-diff2)
+	// by O(1e-2) while coarse_d2_rel and fine_d2_rel remain exact to <= 1e-5.
+	const double coarse_w_tol = std::max(1e-4, std::min(5e-2, 2e-6 * std::max(1.0, std::fabs((double)ref_d10.min_diff2))));
+	const double fine_w_tol   = std::max(1e-3, std::min(5e-2, 2e-6 * std::max(1.0, std::fabs((double)ref_op.min_diff2))));
 	const bool ok = std::isfinite(coarse_d2_rel) && std::isfinite(coarse_sw_rel) &&
 	                std::isfinite(fine_d2_rel) && std::isfinite(fine_sw_rel) && std::isfinite(fine_w_rel) &&
-	                (coarse_d2_rel <= 1e-4) && (coarse_sw_rel <= 1e-4) &&
-	                (fine_d2_rel <= 1e-4) && (fine_sw_rel <= 1e-4) && (fine_w_rel <= 1e-3);
+	                (coarse_d2_rel <= 1e-5) && (coarse_sw_rel <= coarse_w_tol) &&
+	                (fine_d2_rel <= 1e-5) && (fine_sw_rel <= fine_w_tol) && (fine_w_rel <= fine_w_tol);
 	std::fprintf(stderr,
-			"[RELION_MULTIBODY_BATCH=2] %s (part=%ld ibody=%d coarse_d2_rel=%.3e coarse_sw_rel=%.3e fine_d2_rel=%.3e fine_sw_rel=%.3e fine_w_rel=%.3e)\n",
+			"[RELION_MULTIBODY_BATCH=2] %s (part=%ld ibody=%d coarse_d2_rel=%.3e coarse_sw_rel=%.3e fine_d2_rel=%.3e fine_sw_rel=%.3e fine_w_rel=%.3e w_tol=%.3e)\n",
 			ok ? "PASS" : "FAIL", (long)part_id, ibody,
-			coarse_d2_rel, coarse_sw_rel, fine_d2_rel, fine_sw_rel, fine_w_rel);
+			coarse_d2_rel, coarse_sw_rel, fine_d2_rel, fine_sw_rel, fine_w_rel, fine_w_tol);
 	if (!ok)
 		REPORT_ERROR("RELION_MULTIBODY_BATCH=2 self-check FAILED vs legacy per-particle Multi-Body!");
 }

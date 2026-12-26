@@ -6,7 +6,11 @@ version: "5.1.0"
 date-released: "2026-12-26"
 license: GPL-2.0-or-later
 repository-code: "https://github.com/LabBMH/relion-5-neon"
+doi: "10.5281/zenodo.25616100"
 identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25616100"
+    description: "v5.1.0 validation archive (Archive v8)"
   - type: doi
     value: "10.5281/zenodo.25421024"
     description: "Open public benchmark & Gold-Standard validation archive (Concept DOI; always resolves to the latest version)"

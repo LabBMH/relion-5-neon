@@ -123,7 +123,7 @@ def make_asymmetric_blob(box=24, sym="C1"):
     return vol
 
 
-def generate_synthetic_dataset(bin_dir, work_dir, n_particles=48, box=24, angpix=2.0, sym="C1", seed=42):
+def generate_synthetic_dataset(bin_dir, work_dir, n_particles=48, box=24, angpix=2.0, sym="C1", seed=42, white_noise=0.05):
     """Generate reference.mrc, noisy projections stack particles.mrcs, and particles.star via relion_project."""
     os.makedirs(work_dir, exist_ok=True)
     ref_mrc = os.path.join(work_dir, "ref.mrc")
@@ -160,7 +160,7 @@ def generate_synthetic_dataset(bin_dir, work_dir, n_particles=48, box=24, angpix
         "--ang", ang_star,
         "--angpix", str(angpix),
         "--add_noise",
-        "--white_noise", "0.05",
+        "--white_noise", f"{white_noise:.4f}",
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
     if res.returncode != 0:

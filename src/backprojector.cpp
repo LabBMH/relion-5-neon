@@ -116,6 +116,11 @@ void BackProjector::initZeros(int current_size)
 	weight.initZeros();
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
   	                              const Matrix2D<RFLOAT> &A,
                                       const MultidimArray<RFLOAT> *Mweight,
@@ -123,6 +128,9 @@ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
                                       Matrix2D<RFLOAT>* magMatrix,
                                       bool thread_safe)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	RFLOAT m00, m10, m01, m11;
 
 	if (magMatrix != 0)
@@ -448,6 +456,9 @@ void BackProjector::backproject1Dto2D(const MultidimArray<Complex > &f1d,
                                       const MultidimArray<RFLOAT> *Mweight,
                                       bool thread_safe)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	Matrix2D<RFLOAT> Ainv = A.inv();
 	Ainv *= (RFLOAT)padding_factor;  // take scaling into account directly
 
@@ -593,6 +604,9 @@ void BackProjector::backrotate2D(const MultidimArray<Complex > &f2d,
                                  Matrix2D<RFLOAT>* magMatrix,
                                  bool thread_safe)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	Matrix2D<RFLOAT> Ainv = A.inv();
 	Ainv *= (RFLOAT)padding_factor;  // take scaling into account directly
 
@@ -822,6 +836,9 @@ void BackProjector::backrotate3D(const MultidimArray<Complex > &f3d,
                                  const MultidimArray<RFLOAT> *Mweight,
                                  bool thread_safe)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	// f3d should already be in the right size (ori_size,orihalfdim)
 	// AND the points outside max_r should already be zero.
 
@@ -1457,6 +1474,9 @@ inline void scatterCoreEntry(
 		RFLOAT dd100, RFLOAT dd101, RFLOAT dd110, RFLOAT dd111,
 		RFLOAT vr, RFLOAT vi, RFLOAT mw)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (!core.touched)
 		core.ensureAllocated();
 	const int dx = core.dim_x;
@@ -1493,6 +1513,9 @@ inline void flushShellTile(
 		int n_sig,
 		BPrefHybridContext *hybrid_ctx)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (cnt <= 0)
 		return;
 
@@ -1580,6 +1603,9 @@ bool BackProjector::set2DFourierTransformHybrid(
 		int thread_id,
 		bool inv)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (hybrid_ctx == nullptr || interpolator != TRILINEAR || data.data == NULL || weight.data == NULL)
 		return false;
 	if (bpref_idx < 0 || bpref_idx >= hybrid_ctx->n_classes || thread_id < 0 || thread_id >= hybrid_ctx->n_threads)
@@ -1944,12 +1970,21 @@ void BackProjector::backprojectMultiClass(
 		BPrefHybridContext *hybrid_ctx,
 		int thread_id)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (n_sig <= 0)
 		return;
 
 	const BackProjector &b0 = BPrefs[class_ids[0]];
 	RFLOAT a[9];
-	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)b0.padding_factor, a);
+	{
+		Matrix2D<RFLOAT> Ainv = A.inv();
+		Ainv *= (RFLOAT)b0.padding_factor;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				a[r * 3 + c] = Ainv(r, c);
+	}
 	const RFLOAT a00 = a[0], a01 = a[1];
 	const RFLOAT a10 = a[3], a11 = a[4];
 	const RFLOAT a20 = a[6], a21 = a[7];
@@ -2025,7 +2060,7 @@ void BackProjector::backprojectMultiClass(
 			RFLOAT yp = a10 * (RFLOAT)x + yp_y;
 			RFLOAT zp = a20 * (RFLOAT)x + zp_y;
 
-			const double r2_3D = (double)xp * (double)xp + (double)yp * (double)yp + (double)zp * (double)zp;
+			const double r2_3D = xp * xp + yp * yp + zp * zp;
 			if (r2_3D > (double)max_r2)
 				continue;
 
@@ -2125,12 +2160,21 @@ void BackProjector::backrotate3DMultiClass(
 		BPrefHybridContext *hybrid_ctx,
 		int thread_id)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (n_sig <= 0)
 		return;
 
 	const BackProjector &b0 = BPrefs[class_ids[0]];
 	RFLOAT a[9];
-	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)b0.padding_factor, a);
+	{
+		Matrix2D<RFLOAT> Ainv = A.inv();
+		Ainv *= (RFLOAT)b0.padding_factor;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				a[r * 3 + c] = Ainv(r, c);
+	}
 	const RFLOAT a00 = a[0], a01 = a[1], a02 = a[2];
 	const RFLOAT a10 = a[3], a11 = a[4], a12 = a[5];
 	const RFLOAT a20 = a[6], a21 = a[7], a22 = a[8];
@@ -2296,6 +2340,10 @@ void BackProjector::backrotate3DMultiClass(
 	if (shell_cnt > 0)
 		flushShellTile(shell_tile, shell_cnt, BPrefs, class_ids, class_weights, n_sig, hybrid_ctx);
 }
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 
 void BackProjector::getLowResDataAndWeight(MultidimArray<Complex > &lowres_data, MultidimArray<RFLOAT> &lowres_weight,
                                            int lowres_r_max)

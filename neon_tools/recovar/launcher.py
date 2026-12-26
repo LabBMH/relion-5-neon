@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MIT License — RELION-5 Neon VRAM- and persistence-safe RECOVAR CLI launcher.
+"""MIT License: RELION-5 Neon VRAM- and persistence-safe RECOVAR CLI launcher.
 
 Wraps the ``recovar`` CLI inside the isolated ``recovar-neon`` Python 3.11
 environment with:

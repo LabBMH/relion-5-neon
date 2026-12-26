@@ -1289,8 +1289,16 @@ void Projector::griddingCorrect(MultidimArray<RFLOAT> &vol_in)
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 void Projector::project(MultidimArray<Complex > &f2d, Matrix2D<RFLOAT> &A)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	// f2d should already be in the right size (ori_size,orihalfdim)
 	// AND the points outside r_max should already be zero...
 	// f2d.initZeros();
@@ -1459,6 +1467,9 @@ void Projector::project(MultidimArray<Complex > &f2d, Matrix2D<RFLOAT> &A)
 void Projector::projectAndPhaseShiftAdd(MultidimArray<Complex > &fsum, const Matrix2D<RFLOAT> &A,
                                         RFLOAT oridim, RFLOAT xshift, RFLOAT yshift)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	RFLOAT a00, a01, a10, a11, a20, a21;
 	computeScaledAinv3x2(A, (RFLOAT)padding_factor, a00, a01, a10, a11, a20, a21);
 
@@ -1866,6 +1877,9 @@ void Projector::project2Dto1D(MultidimArray<Complex > &f1d, Matrix2D<RFLOAT> &A)
 
 void Projector::rotate2D(MultidimArray<Complex > &f2d, Matrix2D<RFLOAT> &A)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	// f2d should already be in the right size (ori_size,orihalfdim)
 	// AND the points outside max_r should already be zero...
 	// f2d.initZeros();
@@ -1980,6 +1994,9 @@ void Projector::rotate2D(MultidimArray<Complex > &f2d, Matrix2D<RFLOAT> &A)
 
 void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	// f3d should already be in the right size (ori_size,orihalfdim)
 	// AND the points outside max_r should already be zero
 	// f3d.initZeros();
@@ -2117,3 +2134,7 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 		} // endif y-loop
 	} // endif z-loop
 }
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif

@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "version": "v5.0.9",
+    "version": "v5.1.0",
     "baseline": "Stock RELION 5.1.1 (3dem/relion ver5.1 @ e7823d26)",
     "datasets": [
       "EMPIAR-10028 (P. falciparum 80S Ribosome, 360^3, 1.34 A/px, 105,247 pts + 448^3/512^3 upsampled + 2-body/3-body Multi-Body)",
@@ -21,16 +21,18 @@
     },
     "public_runs_total": 1648,
     "public_runs_pass": 1640,
-    "edge_cases_pass": "70/70 Catch2 (18,490,936 assertions) + 16/16 Wave 1-5 live =2 self-checks + 54/54 adversarial across 4 GPU archs + AVX-512/AVX2 PASS",
+    "edge_cases_pass": "137 Catch2 (123 CPU + 14 GPU) + 16/16 CTest + 68/68 Python + 11/11 build/sanitizer + 5-host live verification PASS",
     "v503_delta_runs_total": 239,
     "v503_delta_runs_pass": 239,
     "v504_delta_runs_total": 73,
     "v504_delta_runs_pass": 73,
-    "stock51_jobstar_compat": "42/42 (22/22 SPA + 20/20 Tomo-mode, 0 stderr warnings)",
+    "stock51_jobstar_compat": "45/45 (22/22 SPA + 23/23 Tomo-mode, 0 stderr warnings)",
     "v507_delta_runs_total": 69,
     "v507_delta_runs_pass": 69,
     "v509_delta_runs_total": 478,
-    "v509_delta_runs_pass": 478
+    "v509_delta_runs_pass": 478,
+    "v510_audit_fixes_total": 120,
+    "v510_perf_engines_total": 18
   },
   "fig1_headline": {
     "workloads": [
@@ -85,14 +87,14 @@
       {
         "label": "Refine3D Std (80S 360^3, 105k full)",
         "stock_s": 8070.1,
-        "neon_s": 849.79,
-        "time_txt": "135m -> 14.2m"
+        "neon_s": 799.4,
+        "time_txt": "135m -> 13.3m"
       },
       {
         "label": "Refine3D + Blush (80S 360^3, 105k)",
         "stock_s": 19759.7,
-        "neon_s": 1349.5,
-        "time_txt": "329m -> 22.5m"
+        "neon_s": 1285.5,
+        "time_txt": "329m -> 21.4m"
       },
       {
         "label": "Class3D Align + Blush (80S 20k 5it)",
@@ -648,8 +650,8 @@
       },
       {
         "stage": "Refine3D + Blush (105k full)",
-        "sp": 14.64,
-        "time_txt": "5h29m -> 22.5m"
+        "sp": 15.37,
+        "time_txt": "5h29m -> 21.4m"
       },
       {
         "stage": "Class2D VDAM (2-GPU 200 it)",
@@ -667,6 +669,11 @@
         "time_txt": "34.0m -> 2.7m"
       },
       {
+        "stage": "Refine3D Std (105k full)",
+        "sp": 10.1,
+        "time_txt": "2h15m -> 13.3m"
+      },
+      {
         "stage": "Multi-Body 2-Body (5 it)",
         "sp": 9.97,
         "time_txt": "28.3m -> 2.8m"
@@ -675,11 +682,6 @@
         "stage": "InitialModel K=3 (1-GPU 200 it)",
         "sp": 9.65,
         "time_txt": "59.3m -> 6.1m"
-      },
-      {
-        "stage": "Refine3D Std (105k full)",
-        "sp": 9.5,
-        "time_txt": "2h15m -> 14.2m"
       },
       {
         "stage": "Refine3D + Blush (512^3 30k)",
@@ -3698,6 +3700,168 @@
         "tier": "q5000",
         "v508_s": 101.95,
         "v509_s": 24.38
+      }
+    ]
+  },
+  "fig18_v510_engines": {
+    "vs_stock_511": [
+      {
+        "label": "MotionCorr MPI Async (Beta-Gal 24 mov, 2G)",
+        "stock_s": 237.51,
+        "v510_s": 10.57,
+        "speedup_exact": 22.46,
+        "time_txt": "238s -> 10.6s"
+      },
+      {
+        "label": "helix_toolbox --search (TMV 260^3, 1G)",
+        "stock_s": 10.493,
+        "v510_s": 0.883,
+        "time_txt": "10.5s -> 0.88s"
+      },
+      {
+        "label": "InitialModel VDAM 1-set (Beta-Gal 50it, 1G)",
+        "stock_s": 46.85,
+        "v510_s": 4.59,
+        "time_txt": "46.9s -> 4.6s"
+      },
+      {
+        "label": "CtfRefine defocus+bfac (Beta-Gal 4.8k, 1G)",
+        "stock_s": 28.02,
+        "v510_s": 2.79,
+        "time_txt": "28.0s -> 2.8s"
+      },
+      {
+        "label": "tomo_reconstruct_tomo (HIV-1 5 tomos, 1G)",
+        "stock_s": 69.97,
+        "v510_s": 7.61,
+        "time_txt": "70.0s -> 7.6s"
+      },
+      {
+        "label": "Class3D --skip_rotate (Beta-Gal 256^3, 1G)",
+        "stock_s": 67.89,
+        "v510_s": 7.7,
+        "time_txt": "67.9s -> 7.7s"
+      },
+      {
+        "label": "tomo_catalogue_tomos (Yeast 80S, CPU)",
+        "stock_s": 10.52,
+        "v510_s": 1.6,
+        "speedup_exact": 6.55,
+        "time_txt": "10.5s -> 1.6s"
+      },
+      {
+        "label": "Multi-Body 2-Body (80S 10k 3it, 2G)",
+        "stock_s": 307.35,
+        "v510_s": 63.17,
+        "time_txt": "307s -> 63.2s"
+      },
+      {
+        "label": "CPU Class3D Aligned (CUDA=OFF 16T, PERF-09)",
+        "stock_s": 135.67,
+        "v510_s": 43.13,
+        "time_txt": "136s -> 43.1s"
+      },
+      {
+        "label": "Refine3D 80S 10k 3it (2x RTX 4090)",
+        "stock_s": 226.07,
+        "v510_s": 77.98,
+        "time_txt": "226s -> 78.0s"
+      }
+    ],
+    "vs_v5013_direct": [
+      {
+        "label": "suggest_tvalue Parseval (PERF-17)",
+        "v5013_s": 9.861,
+        "v510_s": 1.017,
+        "time_txt": "9.86s -> 1.02s"
+      },
+      {
+        "label": "tomo_catalogue_tomos bin4 (PERF-18)",
+        "v5013_s": 6.161,
+        "v510_s": 0.738,
+        "time_txt": "6.16s -> 0.74s"
+      },
+      {
+        "label": "estimate_gain OpenMP (PERF-17)",
+        "v5013_s": 10.629,
+        "v510_s": 3.662,
+        "time_txt": "10.6s -> 3.66s"
+      },
+      {
+        "label": "CPU Refine3D local 10k (16T AVX-512)",
+        "v5013_s": 244.504,
+        "v510_s": 143.524,
+        "time_txt": "245s -> 144s"
+      },
+      {
+        "label": "CtfRefine defocus+bfac (1G, PERF-05)",
+        "v5013_s": 4.5,
+        "v510_s": 2.811,
+        "time_txt": "4.50s -> 2.81s"
+      },
+      {
+        "label": "tomo_bin_stack TS_05 (PERF-14)",
+        "v5013_s": 6.279,
+        "v510_s": 4.147,
+        "time_txt": "6.28s -> 4.15s"
+      },
+      {
+        "label": "CPU Class3D aligned (4T AVX2-only)",
+        "v5013_s": 240.63,
+        "v510_s": 193.38,
+        "time_txt": "241s -> 193s"
+      },
+      {
+        "label": "CPU Class3D aligned (16T AVX-512)",
+        "v5013_s": 51.606,
+        "v510_s": 43.08,
+        "time_txt": "51.6s -> 43.1s"
+      },
+      {
+        "label": "MotionCorr MPI 24 mov (2G, PERF-01)",
+        "v5013_s": 11.34,
+        "v510_s": 10.44,
+        "time_txt": "11.3s -> 10.4s"
+      },
+      {
+        "label": "tomo_reconstruct_particle (job025, 2G)",
+        "v5013_s": 44.151,
+        "v510_s": 42.58,
+        "time_txt": "44.2s -> 42.6s"
+      },
+      {
+        "label": "Multi-Body 2-Body 10k (2G, COMPAT=1)",
+        "v5013_s": 58.449,
+        "v510_s": 58.062,
+        "time_txt": "58.4s -> 58.1s"
+      },
+      {
+        "label": "Refine3D 80S 10k 5it (2G parity gate)",
+        "v5013_s": 31.271,
+        "v510_s": 31.855,
+        "time_txt": "31.3s -> 31.9s"
+      }
+    ],
+    "memory_reductions": [
+      {
+        "label": "tomo_catalogue\nHost RSS\n(PERF-18)",
+        "before_gib": 15.103,
+        "after_gib": 0.687
+      },
+      {
+        "label": "tomo_bin_stack\nHost RSS\n(PERF-14)",
+        "before_gib": 7.192,
+        "after_gib": 2.737
+      },
+      {
+        "label": "MotionCorr MPI\nPeak VRAM\n(PERF-01)",
+        "before_gib": 7.872,
+        "after_gib": 3.801
+      },
+      {
+        "label": "Yeast 80S C1\nRefine3D RSS\n(vs PARITY=1)",
+        "before_gib": 4.181,
+        "after_gib": 2.714
       }
     ]
   }

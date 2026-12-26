@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""``relion_neon_diag scale`` — Per-particle scale diagnostics, GMM curation & comparison.
+"""``relion_neon_diag scale``: Per-particle scale diagnostics, GMM curation & comparison.
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by

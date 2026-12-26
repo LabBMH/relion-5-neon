@@ -238,9 +238,10 @@ def test_perf17_suggest_tvalue(bin_dir, tmp_root):
     p_fast = _parse_suggest_tvalue_output(out_fast)
     p_stock = _parse_suggest_tvalue_output(out_stock)
 
+    tval_tol = 1e-4 if binary_is_fp32_cpu(bin_dir) else 1e-5
     for key in ("sum_ori", "sum_msk", "t_masked", "t_other"):
         rel_err = abs(p_fast[key] - p_stock[key]) / max(1e-12, abs(p_stock[key]))
-        assert rel_err < 1e-5, (
+        assert rel_err < tval_tol, (
             f"relion_suggest_tvalue {key} mismatch: fast={p_fast[key]} stock={p_stock[key]} rel_err={rel_err}"
         )
 
@@ -251,7 +252,7 @@ def test_perf17_suggest_tvalue(bin_dir, tmp_root):
     )
     p_loop = _parse_suggest_tvalue_output(out_fast_loop)
     rel_masked = abs(p_loop["t_masked"] - p_stock["t_masked"]) / max(1e-12, abs(p_stock["t_masked"]))
-    assert rel_masked < 1e-5, f"relion_suggest_tvalue (--try 4) t_masked mismatch: rel_err={rel_masked}"
+    assert rel_masked < tval_tol, f"relion_suggest_tvalue (--try 4) t_masked mismatch: rel_err={rel_masked}"
 
     # Odd non-cubic 25x23x21 box check: verifies Parseval exactness on odd + non-cubic dimensions
     onx, ony, onz = 25, 23, 21
@@ -305,7 +306,7 @@ def test_perf17_suggest_tvalue(bin_dir, tmp_root):
     p_odd_stock = _parse_suggest_tvalue_output(out_odd_stock)
     for key in ("sum_ori", "sum_msk", "t_masked", "t_other"):
         rel_err = abs(p_odd_fast[key] - p_odd_stock[key]) / max(1e-12, abs(p_odd_stock[key]))
-        assert rel_err < 1e-5, (
+        assert rel_err < tval_tol, (
             f"relion_suggest_tvalue 25x23x21 {key} mismatch: "
             f"fast={p_odd_fast[key]} stock={p_odd_stock[key]} rel_err={rel_err}"
         )
@@ -687,6 +688,17 @@ def test_perf06_skip_rotate_gpu(bin_dir, tmp_root):
     )
 
 
+def binary_is_fp32_cpu(bin_dir):
+    """Detect whether RELION was compiled with DoublePrec_CPU=OFF (RELION_SINGLE_PRECISION)."""
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("DoublePrec_CPU:BOOL="):
+                    return line.strip().endswith("=OFF")
+    return False
+
+
 def binary_has_cuda(bin_dir, refine_bin):
     """Detect whether relion_refine was compiled with CUDA enabled."""
     cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
@@ -701,6 +713,43 @@ def binary_has_cuda(bin_dir, refine_bin):
         if r.returncode == 0:
             return ("libcudart" in r.stdout) or ("libcublas" in r.stdout) or ("libcufft" in r.stdout)
     return True
+
+
+def test_odd_box_skip_align_gpu(bin_dir, tmp_root):
+    """Regression: odd-box (31^3) GPU --skip_align must match CPU parity (CenterFFTbySign requires even box)."""
+    refine_bin = os.path.join(bin_dir, "relion_refine")
+    work = os.path.join(tmp_root, "odd_box_skip_align_gpu")
+    os.makedirs(work, exist_ok=True)
+    ref_mrc, part_star, _ = generate_synthetic_dataset(
+        bin_dir, work, n_particles=24, box=31, angpix=2.0, sym="C1"
+    )
+    out_cpu = os.path.join(work, "cpu_odd")
+    out_gpu = os.path.join(work, "gpu_odd")
+    base_args = [
+        refine_bin,
+        "--i", part_star,
+        "--ref", ref_mrc,
+        "--sym", "C1",
+        "--K", "1",
+        "--iter", "2",
+        "--skip_align",
+        "--zero_mask",
+        "--flatten_solvent",
+        "--particle_diameter", "48",
+        "--angpix", "2.0",
+        "--dont_check_norm",
+        "--random_seed", "42",
+        "--j", "2",
+        "--verb", "0",
+    ]
+    run_cmd(base_args + ["--o", out_cpu], env_extra={"RELION_STOCK_PARITY": "1"})
+    run_cmd(base_args + ["--o", out_gpu, "--gpu", "0"], env_extra={"RELION_STOCK_PARITY": "0"})
+
+    _, _, _, v_cpu = read_mrc(f"{out_cpu}_it002_class001.mrc")
+    _, _, _, v_gpu = read_mrc(f"{out_gpu}_it002_class001.mrc")
+    cc = pearson_cc(v_cpu, v_gpu)
+    assert cc >= 0.99999, f"Odd-box 31^3 GPU --skip_align parity regression: CC={cc:.8f}"
+    print(f"[OddBox] 31^3 GPU --skip_align vs CPU parity: CC={cc:.8f} PASS")
 
 
 def main():
@@ -726,6 +775,7 @@ def main():
             gpu_skip_or_fail("No usable CUDA GPU detected for PERF-06 (--skip_rotate --gpu 0)")
 
         test_perf06_skip_rotate_gpu(bin_dir, tmp_root)
+        test_odd_box_skip_align_gpu(bin_dir, tmp_root)
 
 
 if __name__ == "__main__":

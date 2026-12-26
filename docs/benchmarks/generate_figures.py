@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH)
 """
-Generate all 17 unified, publication-grade benchmark figures for RELION-5 Neon.
+Generate all 18 unified, publication-grade benchmark figures for RELION-5 Neon.
 Reads canonical 100% public measurements from benchmark_data.json in the same directory.
 
 Design rules:
 - Single immutable colorblind-safe palette (Okabe-Ito derived) across every figure.
 - Strictly linear axes for wall-time, speedup (<20x), and VRAM panels.
 - Explicit [Log10 Scale] badge for multi-order-of-magnitude log plots only.
-- Uniform figure geometry and 300 DPI across all 17 figures.
+- Uniform figure geometry and 300 DPI across all 18 figures.
 - Zero floating prose text boxes on any plot (provenance notes belong in BENCHMARKS.md captions).
 - Generic hardware specifications (no internal hostnames or unpublished datasets).
 - Zero em-dashes or en-dashes anywhere in labels, titles, or annotations.
@@ -1790,6 +1790,116 @@ def make_fig17(data):
     return out
 
 
+# ==============================================================================
+# FIGURE 18: v5.1.0 Audit-Hardening, Direct v5.0.13->v5.1.0 Gains & Gate Summary
+# ==============================================================================
+def make_fig18(data):
+    d18 = data["fig18_v510_engines"]
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(18.8, 11.4))
+
+    # Panel A: v5.1.0 High-ROI Engines vs Untouched Stock RELION 5.1.1
+    vs_st = d18["vs_stock_511"]
+    ya = np.arange(len(vs_st))
+    spa = [r.get("speedup_exact", r["stock_s"] / r["v510_s"]) for r in vs_st]
+    ax1.barh(ya, spa, 0.64, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.85, label="RELION-5 Neon v5.1.0")
+    ax1.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2, label="Stock RELION 5.1.1 (1.0x)")
+    for yi, (sp, r) in enumerate(zip(spa, vs_st)):
+        ax1.text(sp + 0.35, yi, f"{r2(sp)}x  ({r['time_txt']})", va="center", ha="left",
+                 fontsize=7.7, fontweight="bold", color=C_NEON_D)
+    ax1.set_yticks(ya)
+    ax1.set_yticklabels([r["label"] for r in vs_st], fontsize=8.0)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 31.5)
+    ax1.set_xlabel("Speedup vs Stock RELION 5.1.1 (linear scale, higher is faster)")
+    ax1.set_title("A. v5.1.0 Performance Engines vs Untouched Stock RELION 5.1.1")
+    ax1.grid(axis="x", alpha=0.7)
+    ax1.legend(loc="lower right", fontsize=8.0)
+
+    # Panel B: Direct Binary-to-Binary v5.1.0 vs v5.0.13 Head-to-Head
+    vs_13 = d18["vs_v5013_direct"]
+    yb = np.arange(len(vs_13))
+    spb = [r["v5013_s"] / r["v510_s"] for r in vs_13]
+    cols_b = [C_BLKW if sp >= 1.05 else C_STOCK_L for sp in spb]
+    edgs_b = [C_BLKW_D if sp >= 1.05 else C_STOCK_D for sp in spb]
+    ax2.barh(yb, spb, 0.64, color=cols_b, edgecolor=edgs_b, linewidth=0.85)
+    ax2.axvline(1.0, color=C_STOCK, linestyle="--", linewidth=1.2)
+    for yi, (sp, r, ec) in enumerate(zip(spb, vs_13, edgs_b)):
+        ax2.text(sp + 0.16, yi, f"{r2(sp)}x  ({r['time_txt']})", va="center", ha="left",
+                 fontsize=7.6, fontweight="bold", color=ec)
+    ax2.set_yticks(yb)
+    ax2.set_yticklabels([r["label"] for r in vs_13], fontsize=7.9)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 13.8)
+    ax2.set_xlabel("Direct Binary Speedup vs Neon v5.0.13 (linear scale)")
+    ax2.set_title("B. Direct Head-to-Head: v5.1.0 vs v5.0.13 (New Wins & Parity Gates)")
+    ax2.grid(axis="x", alpha=0.7)
+    ax2.legend(handles=[
+        mpatches.Patch(facecolor=C_BLKW, edgecolor=C_BLKW_D, label="New v5.1.0 engine gain (>= 1.05x vs v5.0.13)"),
+        mpatches.Patch(facecolor=C_STOCK_L, edgecolor=C_STOCK_D, label="Non-regression parity gate (~1.00x)"),
+        plt.Line2D([0], [0], color=C_STOCK, linestyle="--", linewidth=1.2, label="v5.0.13 baseline (1.00x)"),
+    ], loc="lower right", fontsize=7.6)
+
+    # Panel C: Host RAM & GPU VRAM Reductions in v5.1.0
+    mem = d18["memory_reductions"]
+    xc = np.arange(len(mem))
+    wc = 0.32
+    half_off = 0.21
+    bef = [r["before_gib"] for r in mem]
+    aft = [r["after_gib"] for r in mem]
+    b_bef = ax3.bar(xc - half_off, bef, wc, color=C_STOCK, edgecolor=C_STOCK_D, linewidth=0.75, label="v5.0.13 / STOCK_PARITY=1 baseline")
+    b_aft = ax3.bar(xc + half_off, aft, wc, color=C_NEON, edgecolor=C_NEON_D, linewidth=0.95, label="RELION-5 Neon v5.1.0")
+    annotate_vbars(ax3, b_bef, "{:.2f}G", fontsize=7.4, color=C_MUTED, dy=3)
+    for b, r in zip(b_aft, mem):
+        h = b.get_height()
+        red = r["before_gib"] / r["after_gib"]
+        ax3.annotate(f"{r2(h)}G\n({r1(red)}x less)", xy=(b.get_x() + b.get_width() / 2.0, h),
+                     xytext=(4, 3), textcoords="offset points", ha="center", va="bottom",
+                     fontsize=7.0, color=C_NEON_D, fontweight="bold")
+    ax3.set_ylim(0, 18.2)
+    ax3.set_xticks(xc)
+    ax3.set_xticklabels([r["label"] for r in mem], fontsize=8.1)
+    ax3.set_ylabel("Peak Memory Footprint (GiB, linear, lower is better)")
+    ax3.set_title("C. Peak Host RAM & GPU VRAM Reductions in v5.1.0 (Verified Parity)")
+    ax3.grid(axis="y", alpha=0.7)
+    ax3.legend(loc="upper right", fontsize=8.0)
+
+    # Panel D: v5.1.0 Whole-Dataset & Audit Verification Scorecard (clean structured rows)
+    ax4.axis("off")
+    ax4.set_title("D. RELION-5 Neon v5.1.0 Whole-Dataset & Quality Gate Scorecard", loc="left", pad=10)
+    rows_d = [
+        ("Dual-Model Audit & Live Hardening Fixes", "120+ Fixes", "49 Neon + 71 Stock (6/6 S0, STOCK-S1-05 40S: 6.18 -> 5.88 A)"),
+        ("Whole-Dataset EMPIAR-10028 (105,247 pts)", "3.26 A / 3.22 A", "Std 13.3m (10.1x), Blush 21.4m (15.4x), 2-Body 3.24 / 3.57 A"),
+        ("Whole-Dataset EMPIAR-10204 (sv_SE.UTF-8)", "2.92169 A Exact", "Full E2E chain; 641 STARs, 10.7M tokens, 0 comma-decimals"),
+        ("Whole-Dataset EMPIAR-10164 & 10045 STA", "3.32 A / 29.76 A", "HIV-1 Gag job078 3.32 A & bin1 3.93 A; Yeast 80S 2.18x C1"),
+        ("Whole-Dataset EMPIAR-10020 TMV Helical", "3,177 / 3,177 Segs", "3D VDAM 1.21x (CC=1.0), COMPAT=0 6.10 A vs COMPAT=1 8.87 A"),
+        ("Stock 5.1.1 job.star & Test Suite Coverage", "45/45 & 16/16 PASS", "22 SPA + 23 Tomo tabs (0 warn); 137 Catch2 + 68 Python tests"),
+        ("Build, Sanitizer & Multi-Host Portability", "11/11 & 0 Errors", "0 ASan/UBSan/compute-sanitizer errors, 0 leaked %zmm, 0 OOMs"),
+        ("POSIX /dev/shm IPC & Neon CLI Matrix", "0 Leaks / 100% PASS", "PPS, Dynamic Automask, Focused, Float16, Blush, SideSplitter, Warp"),
+    ]
+    y_top = 0.93
+    dy = 0.112
+    for i, (gate, status, detail) in enumerate(rows_d):
+        yc = y_top - i * dy
+        bg = C_BG_ALT if i % 2 == 0 else "#FFFFFF"
+        rect = mpatches.Rectangle((0.0, yc - 0.048), 1.0, 0.098,
+                                  facecolor=bg, edgecolor=C_BORDER, linewidth=0.6, transform=ax4.transAxes)
+        ax4.add_patch(rect)
+        ax4.text(0.02, yc + 0.016, gate, transform=ax4.transAxes, fontsize=8.3,
+                 fontweight="bold", color=C_TEXT, va="center")
+        ax4.text(0.02, yc - 0.020, detail, transform=ax4.transAxes, fontsize=7.25,
+                 color=C_MUTED, va="center")
+        ax4.text(0.98, yc + 0.002, status, transform=ax4.transAxes, fontsize=8.4,
+                 fontweight="bold", color=C_NEON_D, ha="right", va="center")
+
+    fig.suptitle("RELION-5 Neon v5.1.0: Performance Engines, Direct v5.0.13->v5.1.0 Gains & Whole-Dataset Validation",
+                 fontsize=13.4, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    out = HERE / "fig18_v510_engines_and_parity.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    return out
+
+
 def main():
     data = load_data()
     outs = [
@@ -1820,6 +1930,8 @@ def main():
         outs.append(make_fig16(data))
     if "fig17_v509_wave5_gpu" in data:
         outs.append(make_fig17(data))
+    if "fig18_v510_engines" in data:
+        outs.append(make_fig18(data))
     for p in outs:
         print(f"Generated {p.name} ({p.stat().st_size:,} B)")
 

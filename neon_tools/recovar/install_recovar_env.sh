@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MIT License
 #
-# RELION-5 Neon — Isolated RECOVAR v1.0.0b1 (Python 3.11 / JAX CUDA 12) Installer
+# RELION-5 Neon: Isolated RECOVAR v1.0.0b1 (Python 3.11 / JAX CUDA 12) Installer
 # Creates a dedicated conda environment (`recovar-neon` by default) without touching
 # `relion-5.0` or modifying the read-only upstream RECOVAR source tree, installs
 # RECOVAR with its `[gpu]` extra (`jax[cuda12]`), and prebuilds the custom CUDA
@@ -112,7 +112,7 @@ ENV_PREFIX="$(cd "${ENV_PARENT}" && pwd)/${ENV_LEAF}"
 
 # Hard safety guard: NEVER touch relion-5.0
 if [[ "${RECOVAR_ENV_NAME}" == "relion-5.0" || "${ENV_LEAF}" == "relion-5.0" ]]; then
-    echo "ERROR: Refusing to install RECOVAR into '${ENV_PREFIX}' — relion-5.0 must stay strictly isolated!" >&2
+    echo "ERROR: Refusing to install RECOVAR into '${ENV_PREFIX}': relion-5.0 must stay strictly isolated!" >&2
     exit 1
 fi
 
@@ -263,7 +263,7 @@ print(f"[recovar-neon]   jax version         : {jax.__version__}")
 print(f"[recovar-neon]   jax FFI include dir : {jax.ffi.include_dir()}")
 print(f"[recovar-neon]   jax_cuda12_plugin   : {'present' if cuda_plugin else 'MISSING'}")
 print(f"[recovar-neon]   RECOVAR_CUDA_LIB    : {os.environ.get('RECOVAR_CUDA_LIB')}")
-assert cuda_plugin is not None, "jax_cuda12_plugin not found — [gpu] extra may not have installed cleanly"
+assert cuda_plugin is not None, "jax_cuda12_plugin not found: [gpu] extra may not have installed cleanly"
 PY
 
 # Run live GPU device check unless explicitly skipped or caller hid GPUs

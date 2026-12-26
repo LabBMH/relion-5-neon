@@ -78,7 +78,8 @@
       "v5.0.0": 834.1,
       "v5.0.3": 768.69,
       "parity": "3.25946 A (exact vs Stock), run_class001 CC=0.99740, pp_masked CC=0.95631, 0/105,247 swaps",
-      "v5.0.7": 849.79
+      "v5.0.7": 849.79,
+      "v5.1.0": 799.4
     },
     {
       "id": "80s_it021_j8_2x4090",
@@ -870,6 +871,66 @@
       "stock_5.1.1": 226.07,
       "v5.1.0": 77.98,
       "parity": "2.90x vs Stock; exact Stock PP 2.68 A (Stock, Neon, STOCK_PARITY=1=199.40s); CC=0.999998 (PARITY=1: 0.999947)"
+    },
+    {
+      "id": "v510_full_80s_105k_blush_fp32_2x4090",
+      "dataset": "EMPIAR-10028 (360^3, full 105,247 pts, Blush FP32 converged)",
+      "hardware": "2x RTX 4090 MPI / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 19759.7,
+      "v5.0.7": 1349.5,
+      "v5.1.0": 1285.5,
+      "parity": "15.37x vs Stock; exact Stock PP 3.216 A (B=-132.7)"
+    },
+    {
+      "id": "v510_full_80s_105k_multibody_14it_2x4090",
+      "dataset": "EMPIAR-10028 (360^3, full 105,247 pts, 2-body converged 14 iters)",
+      "hardware": "2x RTX 4090 MPI / 24C",
+      "metric": "wall_s",
+      "v5.1.0": 1265.1,
+      "parity": "Stock PP 60S=3.238 A, 40S=3.573 A; COMPAT=0 vs COMPAT=1 CC=0.99946 / 0.99753"
+    },
+    {
+      "id": "v510_full_betagal_e2e_sv_se_2xada4k",
+      "dataset": "EMPIAR-10204 (24 K2 movies, 4,452 pts, post-polish Refine3D in full E2E under LC_ALL=sv_SE.UTF-8)",
+      "hardware": "2x RTX 4000 Ada / 12C (sv_SE.UTF-8)",
+      "metric": "wall_s",
+      "v5.1.0": 99.07,
+      "parity": "Exact Stock PP 2.921688 A (post-polish, 0.00000 A vs Tutorial 5.0 precalc); 641 STARs / 10.7M tokens / 0 comma-decimals"
+    },
+    {
+      "id": "v510_full_hiv_gag_10164_sta_2x4090",
+      "dataset": "EMPIAR-10164 (5 tomos, full bin-1 9,501 pts Refine3D + ReconPart job025/078)",
+      "hardware": "2x RTX 4090 MPI / 24C",
+      "metric": "wall_s",
+      "v5.1.0": 469.2,
+      "parity": "Exact Stock PP: bin-1 Refine3D 3.92727 A, ReconPart job025 3.98769 A (40.9s), job078 3.32308 A (40.7s)"
+    },
+    {
+      "id": "v510_full_yeast80s_10045_c1_2xblackwell",
+      "dataset": "EMPIAR-10045 (7 tomos incl. odd TS_05, 3,120 pts C1 converged 15 iters)",
+      "hardware": "2x RTX PRO 4000 Blackwell / 12C",
+      "metric": "wall_s",
+      "v5.1.0": 774.12,
+      "parity": "2.18x vs STOCK_PARITY=1 (1683.92s) and 1.54x lower RSS; identical Stock PP 29.76 A"
+    },
+    {
+      "id": "v510_direct_v5013_cpu_refine3d_local_16t",
+      "dataset": "EMPIAR-10028 (10k 360^3, -DCUDA=OFF 16T Zen 4 AVX-512 local Refine3D)",
+      "hardware": "16T Zen 4 CPU (NO GPU)",
+      "metric": "wall_s",
+      "v5.0.13": 244.5,
+      "v5.1.0": 143.52,
+      "parity": "1.704x faster than v5.0.13 (PERF-09); half1 CC=1.000000"
+    },
+    {
+      "id": "v510_direct_v5013_cpu_class3d_avx2_only_4t",
+      "dataset": "EMPIAR-10204 (1k K=2, -DCUDA=OFF 4T Core i7-7700K AVX2-only)",
+      "hardware": "4T AVX2-only CPU (NO GPU)",
+      "metric": "wall_s",
+      "v5.0.13": 240.63,
+      "v5.1.0": 193.38,
+      "parity": "1.244x vs v5.0.13 (1.530x vs scalar 295.91s); CC=[1.0, 1.0], 0 SIGILL, 0 leaked %zmm"
     }
   ]
 }

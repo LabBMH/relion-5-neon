@@ -868,7 +868,7 @@ private:
 		return (aStream != (cudaStream_t)0 && aStream == bStream);
 	}
 
-	// Device event pool helpers (caller holds mutex — zero secondary lock!)
+	// Device event pool helpers (caller holds mutex: zero secondary lock!)
 	cudaEvent_t _acquireEvent()
 	{
 		if (!eventPool.empty())
@@ -922,7 +922,7 @@ private:
 			DEBUG_HANDLE_ERROR(cudaEventDestroy(toDestroy[i]));
 	}
 
-	// Host event pool helpers (caller holds hostMutex — zero secondary lock!)
+	// Host event pool helpers (caller holds hostMutex: zero secondary lock!)
 	cudaEvent_t _acquireHostEvent()
 	{
 		if (!hostEventPool.empty())
@@ -2873,7 +2873,7 @@ public:
 					}
 					size_t headroom = (memFree > reserveBytes) ? (memFree - reserveBytes) : 0;
 
-					// Bug C fix — Shrink before shed:
+					// Bug C fix: Shrink before shed:
 					// When headroom already satisfies `size` (merely smaller than geometric `targetBytes`),
 					// clamp `targetBytes` to fit `headroom` and skip slab shedding & h8flushEpoch++!
 					if (!prevMallocFailed && !peerPressed && headroom < targetBytes && headroom >= size)

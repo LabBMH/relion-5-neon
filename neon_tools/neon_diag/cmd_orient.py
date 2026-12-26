@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""``relion_neon_diag orient`` — 3DFSC, cFAR, tFAR, SCF*, tilt sim & Friedel-ASU rebalancing.
+"""``relion_neon_diag orient``: 3DFSC, cFAR, tFAR, SCF*, tilt sim & Friedel-ASU rebalancing.
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -276,7 +276,7 @@ def _plot_orient_report(
         cfsc_min = np.min(fsc_res.cfsc, axis=1)
         cfsc_max = np.max(fsc_res.cfsc, axis=1)
 
-        ax.fill_between(f_inv, cfsc_min, cfsc_max, color="#4C78A8", alpha=0.14, label="cFSC min–max")
+        ax.fill_between(f_inv, cfsc_min, cfsc_max, color="#4C78A8", alpha=0.14, label="cFSC min-max")
         ax.fill_between(
             f_inv,
             np.clip(cfsc_mean - cfsc_std, -1.0, 1.0),
@@ -316,7 +316,7 @@ def _plot_orient_report(
         cb = fig.colorbar(sc, ax=ax, fraction=0.046, pad=0.04)
         cb.set_label("Directional Res (Å)")
         ax.set_title(
-            f"cFSC Resolution [{fsc_res.dir_res_stats_interp['min']:.2f}–"
+            f"cFSC Resolution [{fsc_res.dir_res_stats_interp['min']:.2f}-"
             f"{fsc_res.dir_res_stats_interp['max']:.2f} Å]"
         )
         ax.set_xlabel("Azimuth (deg)")

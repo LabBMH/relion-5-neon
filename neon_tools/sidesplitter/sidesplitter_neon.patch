@@ -2,9 +2,9 @@
 # License: GPL-3.0-or-later (Copyright (C) 2020 K. Ramlaul, C. M. Palmer, C. H. S. Aylett).
 # See neon_tools/sidesplitter/LICENSE for verbatim terms.
 
-diff -ruN tmp_orig/fouriers.c tmp_mod/fouriers.c
+diff -ruN a/fouriers.c b/fouriers.c
 --- a/fouriers.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/fouriers.c	2026-12-13 19:10:06.426399663 +0100
++++ b/fouriers.c	2026-12-26 09:44:17.110089636 +0100
 @@ -11,7 +11,7 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -676,9 +676,9 @@ diff -ruN tmp_orig/fouriers.c tmp_mod/fouriers.c
 -  }
 -  return;
 -}
-diff -ruN tmp_orig/fouriers.h tmp_mod/fouriers.h
+diff -ruN a/fouriers.h b/fouriers.h
 --- a/fouriers.h	2026-12-12 19:27:21.688899237 +0100
-+++ b/fouriers.h	2026-12-13 19:10:06.422399614 +0100
++++ b/fouriers.h	2026-12-26 09:44:17.110289798 +0100
 @@ -11,101 +11,17 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -787,9 +787,9 @@ diff -ruN tmp_orig/fouriers.h tmp_mod/fouriers.h
 -// Calculate spectrum over map
 -// pthread function
 +#endif /* SIDESPLITTER_FOURIERS_H_ */
-diff -ruN tmp_orig/interact.c tmp_mod/interact.c
+diff -ruN a/interact.c b/interact.c
 --- a/interact.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/interact.c	2026-12-13 19:10:44.160862118 +0100
++++ b/interact.c	2026-12-26 09:44:17.111588202 +0100
 @@ -11,7 +11,7 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -911,37 +911,36 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
 -    "                                                                                                                                                               \n"
 -    "                                                                                                                                                               \n";
 -
--
--  printf("\n%s\n\n", splash);
--
--  if (argc < 7){
--    printf("\n    Usage: %s --v1 half_map1.mrc --v2 half_map2.mrc --mask mask.mrc [ --spectrum || --rotfl ]\n\n", argv[0]);
--  }
--
 +static void print_usage(const char *prog){
 +  printf("\n    Usage: %s --v1 half_map1.mrc --v2 half_map2.mrc [--mask mask.mrc] [--spectrum | --rotfl] [--gpu [id]] [--j threads] [--wisdom file]\n\n", prog);
-   printf("    PLEASE NOTE: SIDESPLITTER requires the unfiltered halfmaps and mask from each iteration or your results will be invalid\n");
-   printf("                 Setting flag --spectrum outputs the natural SNR weighted spectrum rather than matching your input spectrum\n");
-   printf("                 Setting flag --rotfl performs SNR tapering, matching input density in real-space rather than Fourier-space\n");
++  printf("    PLEASE NOTE: SIDESPLITTER requires the unfiltered halfmaps and mask from each iteration or your results will be invalid\n");
++  printf("                 Setting flag --spectrum outputs the natural SNR weighted spectrum rather than matching your input spectrum\n");
++  printf("                 Setting flag --rotfl performs SNR tapering, matching input density in real-space rather than Fourier-space\n");
 +  printf("                 Setting flag --gpu [id] enables opt-in CUDA FP32 cuFFT + FP64 reduction acceleration (falls back to CPU OpenMP if VRAM insufficient)\n");
 +  printf("                 Setting flag --j <N> overrides OMP_NUM_THREADS for CPU OpenMP/FFTW execution\n");
 +  printf("                 Setting flag --wisdom <file> (or SIDESPLITTER_WISDOM) imports an optional FFTW3 wisdom file\n");
--  printf("                 Remember - Junk in = Junk out! Please report any bug or observation to c.aylett@imperial.ac.uk, good luck!\n\n");
 +  printf("                 Remember - Junk in = Junk out! Please report Neon build issues to https://github.com/LabBMH/relion-5-neon/issues\n\n");
--  printf("    SIDESPLITTER V1.2: LAFTER algorithm for halfmaps - 06-06-2020 GNU Public Licensed - K Ramlaul, CM Palmer and CHS Aylett\n\n");
 +  printf("    SIDESPLITTER V1.2 (Neon OpenMP + CUDA cuFFT): LAFTER algorithm for halfmaps - GNU GPLv3 - K Ramlaul, CM Palmer and CHS Aylett\n\n");
 +}
-+
+ 
+-  printf("\n%s\n\n", splash);
 +arguments *parse_args(int argc, char **argv){
-+
+ 
+-  if (argc < 7){
+-    printf("\n    Usage: %s --v1 half_map1.mrc --v2 half_map2.mrc --mask mask.mrc [ --spectrum || --rotfl ]\n\n", argv[0]);
 +  // Fast clean --help / -h exit (does not print huge ASCII splash or fail with exit(1))
 +  for (int i = 1; i < argc; i++){
 +    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")){
 +      print_usage(argv[0]);
 +      exit(0);
 +    }
-+  }
-+
+   }
+ 
+-  printf("    PLEASE NOTE: SIDESPLITTER requires the unfiltered halfmaps and mask from each iteration or your results will be invalid\n");
+-  printf("                 Setting flag --spectrum outputs the natural SNR weighted spectrum rather than matching your input spectrum\n");
+-  printf("                 Setting flag --rotfl performs SNR tapering, matching input density in real-space rather than Fourier-space\n");
+-  printf("                 Remember - Junk in = Junk out! Please report any bug or observation to c.aylett@imperial.ac.uk, good luck!\n\n");
+-  printf("    SIDESPLITTER V1.2: LAFTER algorithm for halfmaps - 06-06-2020 GNU Public Licensed - K Ramlaul, CM Palmer and CHS Aylett\n\n");
 +  // Print usage and disclaimer
 +  print_usage(argv[0]);
  
@@ -1207,13 +1206,30 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
 -  if (!header->data){
 -    printf("Error reading %s - map not allocated\n", filename);
 -    exit(1);
--  }
++  size_t total = (size_t) size * (size_t) size * (size_t) size;
++  for (size_t vi = 0; vi < total; vi++){
++    if (!isfinite(vol[vi])){
++      fprintf(stderr, "ERROR [SideSplitter]: Non-finite voxel (NaN/Inf) detected in output MRC '%s' (index %zu); refusing to write corrupt map.\n", filename, vi);
++      fflush(stderr);
++      exit(2);
++    }
+   }
 -
 -  for (i = 0; i < total; i++){
 -    // Convert double map to float for writing out
 -    header->data[i] = (float) vol[i];
--  }
--
++  double sum = 0.0;
++  float d_min = (total > 0) ? vol[0] : 0.0f;
++  float d_max = (total > 0) ? vol[0] : 0.0f;
++
++  #pragma omp parallel for schedule(static) reduction(min:d_min) reduction(max:d_max) reduction(+:sum)
++  for (int64_t i = 0; i < (int64_t) total; i++){
++    float v = vol[i];
++    if (v < d_min) d_min = v;
++    if (v > d_max) d_max = v;
++    sum += (double) v;
+   }
+ 
 -  // Calculate new min, max and mean figures for header
 -  header->d_min = header->data[0];
 -  header->d_max = header->data[0];
@@ -1228,26 +1244,6 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
 -    sum += current;
 -  }
 -  header->d_mean = (float) (sum / total);
-+  size_t total = (size_t) size * (size_t) size * (size_t) size;
-+  for (size_t vi = 0; vi < total; vi++){
-+    if (!isfinite(vol[vi])){
-+      fprintf(stderr, "ERROR [SideSplitter]: Non-finite voxel (NaN/Inf) detected in output MRC '%s' (index %zu); refusing to write corrupt map.\n", filename, vi);
-+      fflush(stderr);
-+      exit(2);
-+    }
-+  }
-+  double sum = 0.0;
-+  float d_min = (total > 0) ? vol[0] : 0.0f;
-+  float d_max = (total > 0) ? vol[0] : 0.0f;
-+
-+  #pragma omp parallel for schedule(static) reduction(min:d_min) reduction(max:d_max) reduction(+:sum)
-+  for (int64_t i = 0; i < (int64_t) total; i++){
-+    float v = vol[i];
-+    if (v < d_min) d_min = v;
-+    if (v > d_max) d_max = v;
-+    sum += (double) v;
-+  }
-+
 +  header->d_min = d_min;
 +  header->d_max = d_max;
 +  header->d_mean = (total > 0) ? (float) (sum / (double) total) : 0.0f;
@@ -1336,9 +1332,9 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
      *end = '\0';
    }
  }
-diff -ruN tmp_orig/main.c tmp_mod/main.c
+diff -ruN a/main.c b/main.c
 --- a/main.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/main.c	2026-12-13 19:10:06.416399541 +0100
++++ b/main.c	2026-12-26 09:44:17.111717067 +0100
 @@ -11,7 +11,7 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -1348,7 +1344,10 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
   *                                                                         
   * Authors: Chris Aylett                                                   
   *          Colin Palmer                                                   
-@@ -24,12 +24,27 @@
+@@ -21,15 +21,30 @@
+ // Library header inclusion for linking                                  
+ #include "sidesplitter.h"
+ 
 +// Return non-zero when box dimension n has a residual prime factor > 7
 +// (FFTW_ESTIMATE chooses degenerate O(p^2) plans on prime factors >= 11).
 +static int has_large_prime_factor(int32_t n){
@@ -1380,7 +1379,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    // Read MRC inputs
    r_mrc *vol1 = read_mrc(args->vol1);
    r_mrc *vol2 = read_mrc(args->vol2);
-@@ -37,46 +52,122 @@
+@@ -37,49 +52,125 @@
    if (args->mask){
      mask = read_mrc(args->mask);
    } else {
@@ -1418,7 +1417,9 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    }
 +  strip_ext(vol1_copy);
 +  strip_ext(vol2_copy);
-+
+ 
+-  size_t r_st = xyz * xyz * xyz * sizeof(double);
+-  size_t k_st = xyz * xyz * ((xyz / 2) + 1) * sizeof(fftw_complex);
 +  size_t name1_len = (size_t) snprintf(NULL, 0, "%s%s", vol1_copy, "_sidesplitter.mrc") + 1;
 +  char *name1 = (char *) malloc(name1_len);
 +  snprintf(name1, name1_len, "%s%s", vol1_copy, "_sidesplitter.mrc");
@@ -1460,9 +1461,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
 +    fflush(stdout);
 +#endif
 +  }
- 
--  size_t r_st = xyz * xyz * xyz * sizeof(double);
--  size_t k_st = xyz * xyz * ((xyz / 2) + 1) * sizeof(fftw_complex);
++
 +  size_t total = (size_t) xyz * (size_t) xyz * (size_t) xyz;
 +  size_t k_elems = (size_t) xyz * (size_t) xyz * (size_t) ((xyz / 2) + 1);
 +  size_t r_st = total * sizeof(double);
@@ -1524,6 +1523,9 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    fflush(stdout);
 -  fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, FFTW_ESTIMATE);
 +  fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, fftw_flags);
+   printf("#\n");
+   fflush(stdout);
+ 
 @@ -100,14 +191,14 @@
    // Apply masks in situ
    apply_mask(mask, ro1, nthread);
@@ -1875,9 +1877,9 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    // Over and out...
    printf("\n\n\n\t ++++ ++++ That's All Folks! ++++ ++++ \n\n\n");
  
-diff -ruN tmp_orig/realspace.c tmp_mod/realspace.c
+diff -ruN a/realspace.c b/realspace.c
 --- a/realspace.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/realspace.c	2026-12-13 19:10:35.777759337 +0100
++++ b/realspace.c	2026-12-26 09:44:17.110772158 +0100
 @@ -11,7 +11,7 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -2063,9 +2065,9 @@ diff -ruN tmp_orig/realspace.c tmp_mod/realspace.c
    }
    return;
  }
-diff -ruN tmp_orig/realspace.h tmp_mod/realspace.h
+diff -ruN a/realspace.h b/realspace.h
 --- a/realspace.h	2026-12-12 19:27:21.688899237 +0100
-+++ b/realspace.h	2026-12-13 19:10:35.773759288 +0100
++++ b/realspace.h	2026-12-26 09:44:17.110856115 +0100
 @@ -11,54 +11,17 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -2127,9 +2129,9 @@ diff -ruN tmp_orig/realspace.h tmp_mod/realspace.h
 -// Multiply out by in elementwise
 -// pthread function
 +#endif /* SIDESPLITTER_REALSPACE_H_ */
-diff -ruN tmp_orig/sidesplitter.h tmp_mod/sidesplitter.h
+diff -ruN a/sidesplitter.h b/sidesplitter.h
 --- a/sidesplitter.h	2026-12-12 19:27:21.688899237 +0100
-+++ b/sidesplitter.h	2026-12-13 19:10:06.412399492 +0100
++++ b/sidesplitter.h	2026-12-26 09:44:17.110941464 +0100
 @@ -11,13 +11,16 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -2273,9 +2275,9 @@ diff -ruN tmp_orig/sidesplitter.h tmp_mod/sidesplitter.h
 +#endif
 +
 +#endif /* SIDESPLITTER_H_ */
-diff -ruN tmp_orig/suppress.c tmp_mod/suppress.c
+diff -ruN a/suppress.c b/suppress.c
 --- a/suppress.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/suppress.c	2026-12-13 19:10:35.785759435 +0100
++++ b/suppress.c	2026-12-26 09:44:17.111049598 +0100
 @@ -1,5 +1,4 @@
  
 -
@@ -2502,9 +2504,9 @@ diff -ruN tmp_orig/suppress.c tmp_mod/suppress.c
    }
    return;
  }
-diff -ruN tmp_orig/suppress.h tmp_mod/suppress.h
+diff -ruN a/suppress.h b/suppress.h
 --- a/suppress.h	2026-12-12 19:27:21.688899237 +0100
-+++ b/suppress.h	2026-12-13 19:10:35.781759386 +0100
++++ b/suppress.h	2026-12-26 09:44:17.111125492 +0100
 @@ -11,61 +11,17 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     
@@ -2573,9 +2575,9 @@ diff -ruN tmp_orig/suppress.h tmp_mod/suppress.h
 -// Revert to original power
 -// pthread function
 +#endif /* SIDESPLITTER_SUPPRESS_H_ */
-diff -ruN tmp_orig/truncate.c tmp_mod/truncate.c
+diff -ruN a/truncate.c b/truncate.c
 --- a/truncate.c	2026-12-12 19:27:21.688899237 +0100
-+++ b/truncate.c	2026-12-13 19:10:35.793759533 +0100
++++ b/truncate.c	2026-12-26 09:44:17.111231423 +0100
 @@ -1,5 +1,4 @@
  
 -
@@ -2913,9 +2915,9 @@ diff -ruN tmp_orig/truncate.c tmp_mod/truncate.c
 -  return;
 +  return rcv / count;
  }
-diff -ruN tmp_orig/truncate.h tmp_mod/truncate.h
+diff -ruN a/truncate.h b/truncate.h
 --- a/truncate.h	2026-12-12 19:27:21.688899237 +0100
-+++ b/truncate.h	2026-12-13 19:10:35.789759484 +0100
++++ b/truncate.h	2026-12-26 09:44:17.111330302 +0100
 @@ -11,62 +11,17 @@
   * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the           
   * GNU General Public License for more details - YOU HAVE BEEN WARNED!     

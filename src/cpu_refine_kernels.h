@@ -1085,6 +1085,10 @@ inline void projectActiveFused3D(
 }
 
 // Rotate 2D reference onto 2D active pixel list (ref_dim == 2, TRILINEAR)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void rotate2DActiveFused(
 	const Projector &PPref,
 	const Matrix2D<RFLOAT> &A,
@@ -1095,6 +1099,9 @@ inline void rotate2DActiveFused(
 	double &out_ref_norm,
 	double &out_ref_sum2)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	RFLOAT ainv[4];
 	const bool is_block_2x2 = (MAT_XSIZE(A) == 2 && MAT_YSIZE(A) == 2) ||
 		(MAT_XSIZE(A) == 3 && MAT_YSIZE(A) == 3 &&
@@ -1203,6 +1210,9 @@ inline void rotate3DActiveFused(
 	double &out_ref_norm,
 	double &out_ref_sum2)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	RFLOAT ainv[9];
 	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)PPref.padding_factor, ainv);
 	const double a00 = (double)ainv[0], a01 = (double)ainv[1], a02 = (double)ainv[2];
@@ -1315,6 +1325,9 @@ inline void rotate3DActiveFused(
 	out_ref_norm = ref_norm;
 	out_ref_sum2 = ref_sum2;
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 
 // =========================================================================
 // 2. 3-Tier Runtime SIMD Cache-Blocked FP64 GEMM: C[M x N] = A[M x D] * B[N x D]^T

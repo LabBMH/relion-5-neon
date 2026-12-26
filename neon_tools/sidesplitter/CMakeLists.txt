@@ -55,7 +55,7 @@ if(SIDESPLITTER_STOCK_SRC)
     )
 endif()
 
-# Neon target (OpenMP + 64-bit fixes + FFTW_ESTIMATE + optional CUDA cuFFT backend)
+# Neon target (OpenMP + 64-bit fixes + FFTW_ESTIMATE/prime-factor FFTW_MEASURE + optional CUDA cuFFT backend)
 if(SIDESPLITTER_NEON_SRC)
     set(NEON_SRCS)
     foreach(F IN LISTS SIDESPLITTER_C_FILES)
@@ -102,7 +102,7 @@ if(SIDESPLITTER_NEON_SRC)
 
             list(APPEND NEON_SRCS "${SIDESPLITTER_NEON_SRC}/sidesplitter_gpu.cu")
         else()
-            message(WARNING "CUDA compiler not found — building sidesplitter_neon CPU-only (OpenMP + FFTW3).")
+            message(WARNING "CUDA compiler not found: building sidesplitter_neon CPU-only (OpenMP + FFTW3).")
         endif()
     endif()
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
-"""CLI test #5: Sweep failing the n-th CUDA allocation — must never SIGSEGV or produce corrupt maps."""
+"""CLI test #5: Sweep failing the n-th CUDA allocation: must never SIGSEGV or produce corrupt maps."""
 
 import math
 import os

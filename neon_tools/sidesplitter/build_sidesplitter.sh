@@ -85,6 +85,15 @@ cp -a "${GPU_SRC}" "${NEON_STAGE}/sidesplitter_gpu.cu"
 # ---------------------------------------------------------------------------
 # 2. Configure & build out-of-tree via CMake
 # ---------------------------------------------------------------------------
+if [[ "${ENABLE_CUDA}" == "ON" ]] && ! command -v nvcc >/dev/null 2>&1; then
+    for cuda_bin in /usr/local/cuda/bin /usr/local/cuda-*/bin; do
+        if [[ -x "${cuda_bin}/nvcc" ]]; then
+            export PATH="${cuda_bin}:${PATH}"
+            break
+        fi
+    done
+fi
+
 CMAKE_BLD="${BUILD_ROOT}/build"
 rm -rf "${CMAKE_BLD}"
 mkdir -p "${CMAKE_BLD}"

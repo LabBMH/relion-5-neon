@@ -2045,7 +2045,7 @@ std::vector<std::vector<d2Vector>> MotionEstimator::optimize(
 	const int fc = inTracks[0].size();
 	const int nthreads = (threads_override > 0) ? threads_override : nr_omp_threads;
 
-	// Read Image<float> CCs directly — zero float->double allocation/copy!
+	// Read Image<float> CCs directly: zero float->double allocation/copy!
 	GpMotionFit gpmf(movieCC, cc_pad, sig_vel_px, sig_div_px, sig_acc_px,
 					 maxEDs, positions, globComp, nthreads, expKer, cachedUnitDecomp);
 

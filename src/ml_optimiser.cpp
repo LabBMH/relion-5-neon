@@ -233,21 +233,27 @@ void MlOptimiser::cleanupAutoScratch() noexcept
 	const std::string dir = auto_scratch_parent_dir;
 	auto_scratch_parent_dir.clear();
 
-	// Non-owning ranks (keep_scratch==true, e.g. !do_parallel_disc_io followers) MUST NOT
-	// unlink .relion_auto.lock or remove files while the staging rank may still be active.
-	if (keep_scratch)
+	// Ranks that never registered a shared flock (held_fd < 0) and have keep_scratch==true
+	// (e.g. !do_parallel_disc_io followers) must not touch the staging directory.
+	// Ranks that DID hold LOCK_SH (held_fd >= 0) always participate in last-man-out cleanup
+	// even when ml_optimiser_mpi sets keep_scratch=true on co-located non-first ranks; otherwise,
+	// if the first rank exits while a peer still holds LOCK_SH, no rank would delete the directory.
+	if (held_fd < 0 && keep_scratch)
 		return;
 
-	// Last-man-out protocol for multi-rank shared --auto_scratch: acquire exclusive LOCK_EX
-	// on .relion_auto.lock before deleting; if any peer rank on this host still holds LOCK_SH,
-	// leave cleanup to the final exiting rank.
+	// Last-man-out protocol for multi-rank shared --auto_scratch: after closing our LOCK_SH fd,
+	// acquire exclusive LOCK_EX on .relion_auto.lock before deleting; if any peer rank on this
+	// host still holds LOCK_SH, that peer will win LOCK_EX when it closes its fd and delete dir.
 	const std::string lock_path = dir + "/.relion_auto.lock";
 	int check_fd = ::open(lock_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (check_fd >= 0)
 	{
 		if (::flock(check_fd, LOCK_EX | LOCK_NB) == 0)
 		{
-			try { mydata.deleteDataOnScratch(); } catch (...) {}
+			if (!keep_scratch)
+			{
+				try { mydata.deleteDataOnScratch(); } catch (...) {}
+			}
 			(void)removeAutoScratchTree(dir);
 		}
 		::close(check_fd);

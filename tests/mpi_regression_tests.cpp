@@ -175,7 +175,7 @@ void testTomoMpiWorkQueueNormal(int rank, int size)
 	}
 }
 
-// Test 3: TomoMpiWorkQueue unwind safety — throwing inside scope MUST NOT deadlock in ~TomoMpiWorkQueue()!
+// Test 3: TomoMpiWorkQueue unwind safety: throwing inside scope MUST NOT deadlock in ~TomoMpiWorkQueue()!
 // Every rank tests unwinding simultaneously so no rank hangs, AND we test that throwing does not call MPI_Barrier/Win_free.
 void testTomoMpiWorkQueueExceptionUnwind(int rank, int size)
 {

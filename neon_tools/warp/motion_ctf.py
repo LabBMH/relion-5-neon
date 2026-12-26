@@ -997,7 +997,7 @@ def run_ctf(args: argparse.Namespace) -> int:
             shutil.rmtree(mask_stage_dir / "masked_mics", ignore_errors=True)
 
         # Read masked CTF fits; only update warp_meta XMLs when called internally from
-        # MotionCorr/preprocess (<job_dir>/masked_ctf sibling of <job_dir>/warp_meta) —
+        # MotionCorr/preprocess (<job_dir>/masked_ctf sibling of <job_dir>/warp_meta) -
         # NEVER mutate an upstream job's warp_meta/*.xml from a standalone CtfFind job!
         can_update_xml = bool(
             warp_meta

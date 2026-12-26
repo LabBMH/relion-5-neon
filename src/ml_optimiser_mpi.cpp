@@ -1472,12 +1472,14 @@ void MlOptimiserMpi::initialiseWorkLoad()
 
 			if (!chosen_dir.empty())
 			{
+				const bool rank_stages = do_parallel_disc_io ? !node->isLeader() : node->isLeader();
 				fn_scratch = chosen_dir;
-				auto_scratch_parent_dir = chosen_dir;
-				// In !do_parallel_disc_io mode only leader stages & cleans up (prevents concurrent rm -rf race)
-				keep_scratch = (!do_parallel_disc_io && !node->isLeader());
-				if (do_parallel_disc_io || node->isLeader())
+				// In !do_parallel_disc_io mode only leader stages & cleans up; in do_parallel_disc_io
+				// mode only worker ranks stage on their local nodes and participate in last-man-out flock.
+				keep_scratch = !rank_stages;
+				if (rank_stages)
 				{
+					auto_scratch_parent_dir = chosen_dir;
 					registerAutoScratchCleanup(false);
 				}
 				if (node->isLeader())

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""``relion_neon_diag class3d`` — Class3D convergence, trajectory/population ESS & bounds.
+"""``relion_neon_diag class3d``: Class3D convergence, trajectory/population ESS & bounds.
 
 Implements:
 - Multi-iteration Class3D trajectory analysis: per-iteration class populations,

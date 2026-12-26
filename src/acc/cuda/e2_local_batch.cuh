@@ -4,7 +4,7 @@
 #define E2_LOCAL_BATCH_CUH_
 
 /*
- * RELION-5 Neon Version E — E2: Prior-Bucketed Tensor Core Local Coarse Search.
+ * RELION-5 Neon Version E: E2: Prior-Bucketed Tensor Core Local Coarse Search.
  *
  * Host-safe header: compiles cleanly with pure C++ (g++/mpicxx) when __CUDACC__ is not
  * defined, exposing e2 runtime controls, exact union-cone construction (e2::UnionCone),
@@ -660,7 +660,7 @@ __global__ void e2_combine_gather_kernel(
  *   Grid: blockIdx.y = b in [0, B), gridDim.x covers member b's own O_b * T entries.
  *   Direct prior-aware selection test:
  *     !(v >= seed_b) || (isfinite(nl_ori) && isfinite(nl_off) && (v - sb + nl_ori + nl_off <= d_ubound[b] + d_win[b]))
- *   where d_win[b] = base_win (30.0f only — zero prior_span or off_span bloat!).
+ *   where d_win[b] = base_win (30.0f only: zero prior_span or off_span bloat!).
  *   Appends local index (o_b * T + t) into d_list[b * cap + slot] up to cap, and increments d_cnt[b].
  */
 __global__ void e2_rescore_select_gather_kernel(

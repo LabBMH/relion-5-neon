@@ -21,6 +21,16 @@ def run_cmd(cmd, env, timeout=120):
     return res.stdout
 
 
+def binary_is_fp32_cpu(bin_dir):
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("DoublePrec_CPU:BOOL="):
+                    return line.strip().endswith("=OFF")
+    return False
+
+
 def main():
     bin_dir = sys.argv[1]
     mpiexec = sys.argv[2]
@@ -33,11 +43,19 @@ def main():
     try:
         # 1) Multi-body 3 vs 5 ranks map invariance (P2B-02)
         ref_mrc, part_star, _ = generate_synthetic_dataset(
-            bin_dir, tmp, n_particles=40, box=24, angpix=2.0, sym="C1"
+            bin_dir, tmp, n_particles=40, box=24, angpix=2.0, sym="C1", white_noise=0.35
         )
-        # Create 2 disjoint body masks
-        m1 = [[[1.0 if j < 12 else 0.0 for j in range(24)] for _ in range(24)] for _ in range(24)]
-        m2 = [[[1.0 if j >= 12 else 0.0 for j in range(24)] for _ in range(24)] for _ in range(24)]
+        # Create 2 disjoint cosine-feathered body masks
+        def _feather(x, lo, hi, w=2.0):
+            if lo <= x <= hi:
+                return 1.0
+            d = (lo - x) if x < lo else (x - hi)
+            if d >= w:
+                return 0.0
+            return 0.5 * (1.0 + math.cos(math.pi * d / w))
+
+        m1 = [[[_feather(j, 0.0, 10.0, 2.0) for j in range(24)] for _ in range(24)] for _ in range(24)]
+        m2 = [[[_feather(j, 13.0, 23.0, 2.0) for j in range(24)] for _ in range(24)] for _ in range(24)]
         m1_p = os.path.join(tmp, "m1.mrc")
         m2_p = os.path.join(tmp, "m2.mrc")
         write_mrc(m1_p, m1, angpix=2.0)
@@ -66,8 +84,8 @@ def main():
                 "data_\nloop_\n"
                 "_rlnBodyMaskName #1\n_rlnBodyRotateRelativeTo #2\n"
                 "_rlnBodySigmaAngles #3\n_rlnBodySigmaOffset #4\n"
-                f"{m1_p} 2 10 2\n"
-                f"{m2_p} 1 10 2\n"
+                f"{m1_p} 2 25 2\n"
+                f"{m2_p} 1 25 2\n"
             )
 
         out3 = os.path.join(tmp, "mb3")
@@ -81,24 +99,27 @@ def main():
                 "--healpix_order", "1", "--auto_local_healpix_order", "1",
                 "--offset_range", "2", "--offset_step", "2",
                 "--reconstruct_subtracted_bodies",
+                "--iter", "2", "--auto_iter_max", "2",
                 "--o", outp,
                 "--random_seed", "1", "--perturb", "0",
                 "--j", "1", "--dont_combine_weights_via_disc", "--no_parallel_disc_io",
                 "--verb", "0",
             ], env=env)
 
+        rel_l2_tol = 1e-4 if binary_is_fp32_cpu(bin_dir) else 1e-5
         for body in ("body001", "body002"):
-            f3 = f"{out3}_{body}.mrc"
-            f5 = f"{out5}_{body}.mrc"
-            assert os.path.isfile(f3) and os.path.isfile(f5), f"Missing final {body} maps: {os.listdir(tmp)}"
-            _, _, _, v3 = read_mrc(f3)
-            _, _, _, v5 = read_mrc(f5)
-            cc = pearson_cc(v3, v5)
-            num = math.sqrt(sum((a - b) ** 2 for a, b in zip(v3, v5)))
-            den = max(1e-12, math.sqrt(sum(a * a for a in v3)))
-            rel_l2 = num / den
-            print(f"[mpi_rank_inv] {body} 3 vs 5 ranks: CC={cc:.8f} relL2={rel_l2:.3e}")
-            assert cc > 0.999999 and rel_l2 < 1e-5, f"P2B-02 regression: {body} 3 vs 5 ranks diverged (CC={cc}, relL2={rel_l2})"
+            for half in ("half1", "half2"):
+                f3 = f"{out3}_it002_{half}_{body}_unfil.mrc"
+                f5 = f"{out5}_it002_{half}_{body}_unfil.mrc"
+                assert os.path.isfile(f3) and os.path.isfile(f5), f"Missing {half} {body} maps: {os.listdir(tmp)}"
+                _, _, _, v3 = read_mrc(f3)
+                _, _, _, v5 = read_mrc(f5)
+                cc = pearson_cc(v3, v5)
+                num = math.sqrt(sum((a - b) ** 2 for a, b in zip(v3, v5)))
+                den = max(1e-12, math.sqrt(sum(a * a for a in v3)))
+                rel_l2 = num / den
+                print(f"[mpi_rank_inv] {body} {half} 3 vs 5 ranks: CC={cc:.8f} relL2={rel_l2:.3e}")
+                assert cc > 0.999999 and rel_l2 < rel_l2_tol, f"P2B-02 regression: {body} {half} 3 vs 5 ranks diverged (CC={cc}, relL2={rel_l2})"
 
         # 2) Verify P3B-02 reconstruct_particle_mpi refuses 2->4 rank resume AND succeeds on 2->2 resume
         if os.path.isfile(recon_part_mpi):
@@ -228,6 +249,27 @@ def main():
             rp_err = r_num / r_den
             print(f"[mpi_rank_inv] P3B-02 2->4 refused (rc={r_mismatch.returncode}), 2->2 resume relL2={rp_err:.3e} PASS")
             assert rp_err < 1e-6, f"P3B-02 2->2 resume diverged: relL2={rp_err}"
+
+        # 3) Verify MPI --auto_scratch last-man-out flock leaves 0 leaked scratch dirs across 5 trials
+        auto_root = os.path.join(tmp, "auto_scratch_root")
+        os.makedirs(auto_root, exist_ok=True)
+        as_env = env.copy()
+        as_env["RELION_AUTO_SCRATCH_ROOT"] = auto_root
+        for trial in range(5):
+            as_out = os.path.join(tmp, f"as_t{trial}")
+            out_as = run_cmd([
+                mpiexec, "-n", "3", refine_mpi,
+                "--i", part_star, "--ref", ref_mrc, "--o", as_out,
+                "--sym", "C1", "--K", "1", "--iter", "1", "--skip_align",
+                "--particle_diameter", "40", "--angpix", "2.0",
+                "--dont_check_norm", "--flatten_solvent", "--zero_mask",
+                "--random_seed", "1", "--j", "1",
+                "--dont_combine_weights_via_disc", "--auto_scratch", "--verb", "0",
+            ], env=as_env)
+            assert "Auto-scratch enabled" in out_as, f"MPI --auto_scratch did not activate on trial {trial}:\n{out_as[-1000:]}"
+            leftovers = [x for x in os.listdir(auto_root) if x.startswith("relion_auto_")]
+            assert not leftovers, f"MPI --auto_scratch leaked scratch dirs on trial {trial}: {leftovers}"
+        print("[mpi_rank_inv] MPI --auto_scratch 5/5 trials zero-leak PASS")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -518,7 +518,7 @@ endif()
 
 # Experimental deep joint pose+scale refinement binaries (relion_refine_pps_exp / _mpi).
 # Reuses relion_base_objs / relion_gpu_base_objs via internal STATIC archives and
-# compiles ONLY the 4 refine TUs with -DRELION_PPS_EXP — never linking relion_lib,
+# compiles ONLY the 4 refine TUs with -DRELION_PPS_EXP: never linking relion_lib,
 # relion_gpu_util, or relion_jaz_gpu_util (strict zero-ODR isolation for both
 # BUILD_SHARED_LIBS=ON and OFF).
 option(BUILD_PPS_EXP "Build experimental deep joint pose+scale relion_refine_pps_exp binaries" OFF)

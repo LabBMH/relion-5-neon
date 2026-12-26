@@ -1142,7 +1142,7 @@ extern "C" int run_sidesplitter_gpu(
         tail = tail->prv;
     } while (1);
 
-    // Stage 4: Pass 3 — Reapplying spectrum (reverse_norm)
+    // Stage 4: Pass 3: Reapplying spectrum (reverse_norm)
     CHECK_CUFFT_FALLBACK(cufftExecR2C(res.plan_r2c, res.d_ro1, res.d_ki1));
     CHECK_CUFFT_FALLBACK(cufftExecR2C(res.plan_r2c, res.d_ro2, res.d_ki2));
 
