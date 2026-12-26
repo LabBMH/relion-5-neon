@@ -47,16 +47,19 @@ if(NOT APPLE)
     # (but later on when installing)
     SET(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 
-    SET(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
+    SET(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib;${CMAKE_INSTALL_PREFIX}/lib")
 
     # add the automatically determined parts of the RPATH
     # which point to directories outside the build tree to the install RPATH
     SET(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
-    # the RPATH to be used when installing, but only if it's not a system directory
+    # Keep $ORIGIN/../lib so installed GUI/CLI binaries always find bundled libraries
+    # (such as libfltk.so.1.3) even when relocated or installed via --prefix.
     LIST(FIND CMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES "${CMAKE_INSTALL_PREFIX}/lib" isSystemDir)
     IF("${isSystemDir}" STREQUAL "-1")
-        SET(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
+        SET(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib;${CMAKE_INSTALL_PREFIX}/lib")
+    ELSE()
+        SET(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib")
     ENDIF("${isSystemDir}" STREQUAL "-1")
 endif(NOT APPLE)
 
@@ -904,7 +907,7 @@ endif()
 
 # install fltk if we built our own version
 if(INSTALL_OWN_FLTK)
-    install(DIRECTORY external/fltk/lib/ DESTINATION lib FILES_MATCHING PATTERN "*")
+    install(DIRECTORY "${CMAKE_BINARY_DIR}/external/fltk/lib/" DESTINATION lib FILES_MATCHING PATTERN "*")
 endif()
 
 # -----------------------------------------------------------------RELION COMPONENTS--

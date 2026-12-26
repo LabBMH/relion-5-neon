@@ -18,6 +18,7 @@ add_executable(tests
 		v510_wave3_tests.cpp
 		v510_wave4_tests.cpp
 		v510_wave5_tests.cpp
+		v511_gui_tests.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
@@ -116,7 +117,15 @@ if (Python3_FOUND)
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_wave5_perf_parity.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_wave5_perf_parity PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
+	add_test(NAME cli_v511_nonrefine_regressions
+		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_v511_nonrefine_regressions.py ${RELION_TEST_BIN_DIR})
+	set_tests_properties(cli_v511_nonrefine_regressions PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+
 	if (CUDA)
+		add_test(NAME cli_v511_refine_regressions
+			COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_v511_refine_regressions.py ${RELION_TEST_BIN_DIR})
+		set_tests_properties(cli_v511_refine_regressions PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+
 		add_test(NAME cli_refine_gpu_vs_cpu
 			COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_refine_gpu_vs_cpu.py ${RELION_TEST_BIN_DIR})
 		set_tests_properties(cli_refine_gpu_vs_cpu PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)

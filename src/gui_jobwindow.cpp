@@ -52,7 +52,27 @@ void JobWindow::rescaleLayout(int gx, int gy, int gw, int gh, double scale)
 	const int scaled_tab_h = relion_neon::scaled(TABHEIGHT);
 	const int tab_y = gy + scaled_tab_h;
 	const int tab_h = std::max(60, gh - scaled_tab_h);
-	const int tab_font = relion_neon::scaledFont(13);
+	int tab_font = relion_neon::scaledFont(13);
+
+	// Keep the Fl_Tabs header strip within gw so 9-tab jobs (AutoPick, Class3D, AutoRefine)
+	// never overflow or squash the Running tab at 140% scale or narrow viewports.
+	if (tabs->children() > 0 && gw > 120)
+	{
+		while (tab_font > 9)
+		{
+			fl_font(tabs->labelfont(), tab_font);
+			double total_tw = 8.0;
+			for (int ci = 0; ci < tabs->children(); ci++)
+			{
+				Fl_Widget *ch = tabs->child(ci);
+				const char *lbl = (ch && ch->label()) ? ch->label() : "";
+				total_tw += fl_width(lbl) + 18.0;
+			}
+			if (total_tw <= (double)(gw - 4))
+				break;
+			tab_font--;
+		}
+	}
 
 	tabs->resize(gx, gy, gw, gh);
 	tabs->labelsize(tab_font);
@@ -77,11 +97,34 @@ void JobWindow::rescaleLayout(int gx, int gy, int gw, int gh, double scale)
 		}
 	}
 
-	const int base_panel_w = (int)std::lround((double)(GUIWIDTH - WCOL0 - 10) * scale);
+	// Clamp horizontal scale if gw is narrower than the logical form width so Browse/? buttons stay inside gw
+	const double x_scale = std::max(0.65, std::min(scale, (double)std::max(120, gw - 12) / 570.0));
+	const int base_panel_w = (int)std::lround((double)(GUIWIDTH - WCOL0 - 10) * x_scale);
 	const int extra_w = gw - base_panel_w;
+
+	// Compute per-tab logical bottom coordinate so only tabs that exceed tab_h compress vertically
+	auto findOwningTab = [&](Fl_Widget *w) -> Fl_Widget* {
+		while (w != NULL && w->parent() != tabs)
+			w = w->parent();
+		return w;
+	};
+	std::map<Fl_Widget*, int> tab_max_rel_y;
 	for (std::map<std::string, GuiEntry>::iterator it = guientries.begin(); it != guientries.end(); ++it)
 	{
-		it->second.applyScale(scale, gx, tab_y, extra_w);
+		Fl_Widget *owner = findOwningTab(it->second.inp);
+		int rel_bot = it->second.base_y - (2 + TABHEIGHT) + it->second.base_h;
+		if (rel_bot > tab_max_rel_y[owner])
+			tab_max_rel_y[owner] = rel_bot;
+	}
+
+	for (std::map<std::string, GuiEntry>::iterator it = guientries.begin(); it != guientries.end(); ++it)
+	{
+		Fl_Widget *owner = findOwningTab(it->second.inp);
+		int max_rel = tab_max_rel_y[owner];
+		double y_scale = scale;
+		if (max_rel > 0 && (double)max_rel * scale > (double)(tab_h - 6))
+			y_scale = std::max(0.55, (double)(tab_h - 6) / (double)max_rel);
+		it->second.applyScale(x_scale, gx, tab_y, extra_w, y_scale);
 	}
 }
 
@@ -355,13 +398,15 @@ void JobWindow::resetHeight()
 // Update all values in the Fl_Input entries from the corresponding job_options
 void JobWindow::updateMyGui()
 {
-
 	for (std::map<std::string,GuiEntry>::iterator it=guientries.begin(); it!=guientries.end(); ++it)
 	{
-		if (myjob.joboptions.find(it->first) == myjob.joboptions.end())
-			std::cerr << "WARNING: cannot find " << it->first << " in the defined joboptions!" <<std::endl;
-
-		(it->second).setValue((myjob.joboptions[it->first]).value);
+		std::map<std::string,JobOption>::iterator jit = myjob.joboptions.find(it->first);
+		if (jit == myjob.joboptions.end())
+		{
+			std::cerr << "WARNING: cannot find " << it->first << " in the defined joboptions!" << std::endl;
+			continue;
+		}
+		(it->second).setValue(jit->second.value);
 	}
 }
 
@@ -370,13 +415,13 @@ void JobWindow::updateMyJob()
 {
 	for (std::map<std::string,JobOption>::iterator it=myjob.joboptions.begin(); it!=myjob.joboptions.end(); ++it)
 	{
-		if (guientries.find(it->first) == guientries.end())
+		std::map<std::string,GuiEntry>::iterator git = guientries.find(it->first);
+		if (git == guientries.end() || git->second.inp == NULL)
 		{
-			std::cerr << "ERROR: cannot find " << it->first << " in the defined joboptions!" <<std::endl;
-			REPORT_ERROR("Stopping now...");
+			std::cerr << "WARNING: cannot find GUI widget for joboption " << it->first << ", preserving its value." << std::endl;
+			continue;
 		}
-
-		it->second.value = std::string(((guientries[it->first]).inp)->value());
+		it->second.value = std::string(git->second.inp->value());
 	}
 }
 

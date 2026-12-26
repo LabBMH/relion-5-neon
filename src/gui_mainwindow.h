@@ -222,6 +222,7 @@ public:
     void layoutWidgets(int W, int H);
     void applyScale(double new_scale, bool resize_win = false);
     void syncNeonMenuState();
+    std::string formatActiveNeonSettings() const;
 
     // Clear stuff
     void clear();

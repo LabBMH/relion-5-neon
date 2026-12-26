@@ -5389,13 +5389,37 @@ void getAllSquaredDifferencesFine(
 		// FD1 + H13-S4 + H13-FD3 + Wave 2B (B2-2 fd2fine + Mode A T > 256 OOM fix & compact/chunked fd2_v2):
 		// Strictly disabled when use_pps_fine is active (diff2_pps_exp requires contiguous trans_idx).
 #ifdef _CUDA_ENABLED
+		// Compute effective maxR shared across active projectors (matching AccProjectorKernel::makeKernel):
+		// for multi-OG datasets with larger box*angpix than mymodel, imgMaxR can exceed mdlMaxR.
+		const int fine_img_maxR = (int)op.local_Minvsigma2.xdim - 1;
+		int fine_shift_maxR = fine_img_maxR;
+		bool fine_uniform_maxR = true;
+		bool fine_has_maxR = false;
+		for (unsigned long ic = sp.iclass_min; ic <= sp.iclass_max; ic++)
+		{
+			if (baseMLO->mymodel.pdf_class[ic] <= 0. || FineProjectionData.class_entries[ic] == 0)
+				continue;
+			const int ip = (baseMLO->mymodel.nr_bodies > 1) ? ibody : (int)ic;
+			const int pm = accMLO->bundle->projectors[ip].getMdlMaxR();
+			const int cm = (pm >= fine_img_maxR) ? fine_img_maxR : pm;
+			if (!fine_has_maxR)
+			{
+				fine_shift_maxR = cm;
+				fine_has_maxR = true;
+			}
+			else if (cm != fine_shift_maxR)
+			{
+				fine_uniform_maxR = false;
+				break;
+			}
+		}
 		const bool fd1 = NEON_ENV_CACHED_FLAG("RELION_FD1", true);
 		const int fd3_mode = NEON_ENV_CACHED_MODE("RELION_H13_FD3", 1, 2);
 		const int fd3_chunk_env = NEON_ENV_CACHED_INT("RELION_H13_FD3_CHUNK", 16, 1, 1024, false);
 #ifdef ACC_DOUBLE_PRECISION
 		const int fd2_mode = 0;
 		const bool tomo_large_t_fd2 = false;
-		const bool use_fd1 = fd1 && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
+		const bool use_fd1 = fd1 && fine_uniform_maxR && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
 				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 				!(tomoRefineOptMode() > 0 && translation_num > 256);
 		const bool use_fd3 = use_fd1 && fd3_mode != 0;
@@ -5406,7 +5430,7 @@ void getAllSquaredDifferencesFine(
 		const bool tomo_large_t_fd2 = (tomoRefineOptMode() > 0 && translation_num > 256 &&
 				translation_num < 0xFFFEu && fd2_mode > 0 && image_size > 0 &&
 				(fd3_mode != 2 || fd2_mode == 2));
-		const bool use_fd1 = fd1 && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
+		const bool use_fd1 = fd1 && fine_uniform_maxR && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
 				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 				!(tomoRefineOptMode() > 0 && translation_num > 256 && !tomo_large_t_fd2);
 		bool use_fd3 = use_fd1 && fd3_mode != 0;
@@ -5428,7 +5452,7 @@ void getAllSquaredDifferencesFine(
 				&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
 				&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 				~shifted, (unsigned)image_size, (unsigned)translation_num,
-				(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
+				(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
 			LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 		}
 		const size_t n_cls_fd3 = (size_t)(sp.iclass_max - sp.iclass_min + 1);
@@ -5748,7 +5772,7 @@ void getAllSquaredDifferencesFine(
 					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
 					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 					~shifted, (unsigned)image_size, sl,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
+					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 			}
 		}
@@ -5893,7 +5917,7 @@ void getAllSquaredDifferencesFine(
 					fd2_alloc_sl,
 					(int)op.local_Minvsigma2.xdim,
 					(int)op.local_Minvsigma2.ydim,
-					(int)op.local_Minvsigma2.xdim - 1,
+					fine_shift_maxR,
 					cudaStreamPerThread);
 				LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
 			}
@@ -5908,7 +5932,7 @@ void getAllSquaredDifferencesFine(
 					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
 					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 					~shifted, (unsigned)image_size, (unsigned)translation_num,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
+					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 			}
 			else if (!use_fd2_v2 && tomo_large_t_fd2 && use_fd3 && newDataSize > 0)
@@ -5989,7 +6013,7 @@ void getAllSquaredDifferencesFine(
 		bool ran_fine_2d = false;
 		const bool do_cc_fine = ((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc);
 		if (!accMLO->refIs3D && !accMLO->dataIs3D && sp.nr_images == 1 && !do_cc_fine && !use_pps_fine &&
-		    fine2d::enabled() && newDataSize > 0 && image_size > 0 &&
+		    fine_uniform_maxR && fine2d::enabled() && newDataSize > 0 && image_size > 0 &&
 		    FinePassWeights.rot_idx.getHostPtr() != nullptr &&
 		    FinePassWeights.trans_idx.getHostPtr() != nullptr &&
 		    newDataSize <= (size_t)UINT32_MAX)
@@ -6024,7 +6048,7 @@ void getAllSquaredDifferencesFine(
 					~f2_sids, f2_act, ~corr_img, ~f2_shifted, ~f2_pxy, ~f2_chalf,
 					(unsigned)image_size, f2_act_n, f2_sl_n,
 					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim,
-					(int)op.local_Minvsigma2.xdim - 1, cudaStreamPerThread);
+					fine_shift_maxR, cudaStreamPerThread);
 				LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
 
 				const float f2_seed = (float)(op.highres_Xi2_img[img_id] / 2.);
@@ -6244,7 +6268,7 @@ void getAllSquaredDifferencesFine(
 						c_len,
 						(int)op.local_Minvsigma2.xdim,
 						(int)op.local_Minvsigma2.ydim,
-						(int)op.local_Minvsigma2.xdim - 1,
+						fine_shift_maxR,
 						cudaStreamPerThread);
 					LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
 				}
@@ -6500,7 +6524,7 @@ void getAllSquaredDifferencesFine(
 					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
 					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
 					tmp_ref_shifted, (unsigned)image_size, (unsigned)translation_num,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, (int)op.local_Minvsigma2.xdim - 1);
+					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 			}
 			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)

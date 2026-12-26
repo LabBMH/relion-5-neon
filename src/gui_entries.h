@@ -82,7 +82,7 @@ extern bool create_scheduler_gui;
 //environment variable RELION_QSUB_EXTRA_COUNT
 #define GUIEXTRA \
 	( (getenv ("RELION_QSUB_EXTRA_COUNT"))? \
-	(std::max(0,(atoi(getenv ("RELION_QSUB_EXTRA_COUNT"))-4))*STEPY) : 0 )
+	(std::max(0,(atoi(getenv ("RELION_QSUB_EXTRA_COUNT"))-4))*(STEPY + 2)) : 0 )
 #define MENUHEIGHT 30
 #define TABHEIGHT 25
 #define GUIWIDTH 800
@@ -231,7 +231,7 @@ public:
 		base_wcol3 = WCOL3;
     };
 
-    void applyScale(double scale, int tab_x, int tab_y, int extra_w = 0);
+    void applyScale(double scale, int tab_x, int tab_y, int extra_w = 0, double y_scale = -1.0);
 
     /** Empty destructor
      */

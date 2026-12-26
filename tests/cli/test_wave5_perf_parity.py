@@ -275,7 +275,10 @@ def test_perf09_cpu_simd_class3d(bin_dir, tmp_root):
     assert ll_rel < 1e-6, f"PERF-09 _rlnLogLikelihood mismatch: scalar={ll_sc} auto={ll_au}"
 
 
-def _assert_vdam_mstep_selfcheck_passed(stdout_text, label):
+def _assert_vdam_mstep_selfcheck_passed(stdout_text, label, is_double_acc=False):
+    if is_double_acc:
+        # mayUseVdamGpuMstep() intentionally falls back to CPU under DoublePrec_ACC=ON.
+        return
     lines = [ln for ln in stdout_text.splitlines() if "VDAM_GPU_MSTEP=2]" in ln]
     assert lines, (
         f"{label}: expected [VDAM_GPU_MSTEP=2] / [RELION_VDAM_GPU_MSTEP=2] self-check line in stdout:\n"
@@ -289,7 +292,7 @@ def _assert_vdam_mstep_selfcheck_passed(stdout_text, label):
     )
 
 
-def test_perf04a_vdam_spa_gpu(bin_dir, tmp_root):
+def test_perf04a_vdam_spa_gpu(bin_dir, tmp_root, is_double_acc=False):
     """PERF-04a: SPA InitialModel --denovo_3dref --grad --gpu 0 (VDAM_GPU_MSTEP=0 vs 2)."""
     refine_bin = os.path.join(bin_dir, "relion_refine")
     work = os.path.join(tmp_root, "perf04a_vdam_spa")
@@ -340,7 +343,7 @@ def test_perf04a_vdam_spa_gpu(bin_dir, tmp_root):
         base_args + ["--o", out_gpu_mstep],
         env_extra={"RELION_STOCK_PARITY": "0", "RELION_VDAM_GPU_MSTEP": "2"},
     )
-    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04a SPA VDAM")
+    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04a SPA VDAM", is_double_acc=is_double_acc)
 
     ccs = []
     for k in (1, 2):
@@ -358,7 +361,7 @@ def test_perf04a_vdam_spa_gpu(bin_dir, tmp_root):
     print(f"[PERF-04a] SPA InitialModel --denovo_3dref --grad --gpu 0: CCs={[round(c, 6) for c in ccs]} PASS")
 
 
-def test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root):
+def test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root, is_double_acc=False):
     """PERF-04b: 3D Helical InitialModel --denovo_3dref --grad --helix --gpu 0 (VDAM_GPU_MSTEP=0 vs 2)."""
     refine_bin = os.path.join(bin_dir, "relion_refine")
     work = os.path.join(tmp_root, "perf04b_vdam_helix3d")
@@ -414,7 +417,7 @@ def test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root):
         base_args + ["--o", out_gpu_mstep],
         env_extra={"RELION_STOCK_PARITY": "0", "RELION_VDAM_GPU_MSTEP": "2"},
     )
-    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04b 3D Helical VDAM")
+    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04b 3D Helical VDAM", is_double_acc=is_double_acc)
 
     ccs = []
     for k in (1, 2):
@@ -432,7 +435,7 @@ def test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root):
     print(f"[PERF-04b] 3D Helical InitialModel --grad --helix --gpu 0: CCs={[round(c, 6) for c in ccs]} PASS")
 
 
-def test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root):
+def test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root, is_double_acc=False):
     """PERF-04c: MPI single-set VDAM GPU (mpiexec -n 3 relion_refine_mpi --grad --split_random_halves --gpu 0, 3 iters)."""
     refine_mpi = os.path.join(bin_dir, "relion_refine_mpi")
     mpiexec = shutil.which("mpiexec") or shutil.which("mpirun")
@@ -487,18 +490,19 @@ def test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root):
             "RELION_VDAM_GPU_MSTEP": "2",
         },
     )
-    _assert_vdam_mstep_selfcheck_passed(stdout_mpi, "PERF-04c MPI single-set VDAM")
+    _assert_vdam_mstep_selfcheck_passed(stdout_mpi, "PERF-04c MPI single-set VDAM", is_double_acc=is_double_acc)
 
     mpi_pass_lines = [
         ln for ln in stdout_mpi.splitlines()
         if "VDAM_GPU_MSTEP=2]" in ln and "mpi rank=" in ln and "PASS" in ln
     ]
-    assert any("half=1" in ln for ln in mpi_pass_lines), (
-        f"PERF-04c: expected MPI half=1 VDAM_GPU_MSTEP=2 PASS line:\n{stdout_mpi[-2500:]}"
-    )
-    assert any("half=2" in ln for ln in mpi_pass_lines), (
-        f"PERF-04c: expected MPI half=2 VDAM_GPU_MSTEP=2 PASS line:\n{stdout_mpi[-2500:]}"
-    )
+    if not is_double_acc:
+        assert any("half=1" in ln for ln in mpi_pass_lines), (
+            f"PERF-04c: expected MPI half=1 VDAM_GPU_MSTEP=2 PASS line:\n{stdout_mpi[-2500:]}"
+        )
+        assert any("half=2" in ln for ln in mpi_pass_lines), (
+            f"PERF-04c: expected MPI half=2 VDAM_GPU_MSTEP=2 PASS line:\n{stdout_mpi[-2500:]}"
+        )
 
     checked_maps = []
     for half_tag in ("half1", "half2"):
@@ -518,7 +522,7 @@ def test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root):
     )
 
 
-def test_perf04d_vdam_helix3d_symsearch_gpu(bin_dir, tmp_root):
+def test_perf04d_vdam_helix3d_symsearch_gpu(bin_dir, tmp_root, is_double_acc=False):
     """PERF-04d: 3D Helical VDAM with --helical_symmetry_search GPU (VDAM_GPU_MSTEP=0 vs 2, 4 iters)."""
     refine_bin = os.path.join(bin_dir, "relion_refine")
     work = os.path.join(tmp_root, "perf04d_vdam_helix3d_symsearch")
@@ -581,7 +585,7 @@ def test_perf04d_vdam_helix3d_symsearch_gpu(bin_dir, tmp_root):
         base_args + ["--o", out_gpu_mstep],
         env_extra={"RELION_STOCK_PARITY": "0", "RELION_VDAM_GPU_MSTEP": "2"},
     )
-    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04d 3D Helical VDAM + symmetry search")
+    _assert_vdam_mstep_selfcheck_passed(stdout_gpu, "PERF-04d 3D Helical VDAM + symmetry search", is_double_acc=is_double_acc)
 
     f_cpu = f"{out_cpu_mstep}_it004_class001.mrc"
     f_gpu = f"{out_gpu_mstep}_it004_class001.mrc"
@@ -620,7 +624,7 @@ def _find_body_maps(prefix, body_idx, target_iter=2):
     return found
 
 
-def test_perf03_multibody_batch_gpu(bin_dir, tmp_root):
+def test_perf03_multibody_batch_gpu(bin_dir, tmp_root, is_double_acc=False):
     """PERF-03: Multi-Body --multibody_masks --gpu 0 (MULTIBODY_BATCH=0 vs 2 + STOCK_PARITY=1)."""
     refine_bin = os.path.join(bin_dir, "relion_refine")
     refine_mpi = os.path.join(bin_dir, "relion_refine_mpi")
@@ -746,15 +750,16 @@ def test_perf03_multibody_batch_gpu(bin_dir, tmp_root):
     )
 
     batch_lines = [ln for ln in stdout_batch.splitlines() if "MULTIBODY_BATCH=2" in ln]
-    assert batch_lines, (
-        f"PERF-03: expected MULTIBODY_BATCH=2 self-check output line:\n{stdout_batch[-2500:]}"
-    )
-    assert any("PASS" in ln for ln in batch_lines), (
-        "PERF-03: MULTIBODY_BATCH=2 self-check did not report PASS:\n" + "\n".join(batch_lines)
-    )
-    assert not any("FAIL" in ln for ln in batch_lines), (
-        "PERF-03: MULTIBODY_BATCH=2 self-check reported FAIL:\n" + "\n".join(batch_lines)
-    )
+    if not is_double_acc:
+        assert batch_lines, (
+            f"PERF-03: expected MULTIBODY_BATCH=2 self-check output line:\n{stdout_batch[-2500:]}"
+        )
+        assert any("PASS" in ln for ln in batch_lines), (
+            "PERF-03: MULTIBODY_BATCH=2 self-check did not report PASS:\n" + "\n".join(batch_lines)
+        )
+        assert not any("FAIL" in ln for ln in batch_lines), (
+            "PERF-03: MULTIBODY_BATCH=2 self-check reported FAIL:\n" + "\n".join(batch_lines)
+        )
 
     # Compare both body001 and body002 against legacy RELION_MULTIBODY_BATCH=0
     body_ccs = {}
@@ -814,6 +819,12 @@ def binary_has_cuda(bin_dir, refine_bin):
     return True
 
 
+def binary_has_double_acc(refine_bin):
+    """Detect whether relion_refine was compiled with DoublePrec_ACC=ON (CUDA-ACC=double)."""
+    r = subprocess.run([refine_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+    return r.returncode == 0 and "CUDA-ACC=double" in r.stdout
+
+
 def main():
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: test_wave5_perf_parity.py <relion_bin_dir>\n")
@@ -833,11 +844,15 @@ def main():
         if not has_usable_gpu():
             gpu_skip_or_fail("No usable CUDA GPU detected for Wave 5 GPU parity tests (PERF-03/PERF-04)")
 
-        test_perf04a_vdam_spa_gpu(bin_dir, tmp_root)
-        test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root)
-        test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root)
-        test_perf04d_vdam_helix3d_symsearch_gpu(bin_dir, tmp_root)
-        test_perf03_multibody_batch_gpu(bin_dir, tmp_root)
+        is_double_acc = binary_has_double_acc(refine_bin)
+        if is_double_acc:
+            print("[Wave 5] Detected CUDA-ACC=double build; skipping FP32-only GPU M-step/batch self-check stdout assertions.")
+
+        test_perf04a_vdam_spa_gpu(bin_dir, tmp_root, is_double_acc=is_double_acc)
+        test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root, is_double_acc=is_double_acc)
+        test_perf04c_vdam_mpi_singleset_gpu(bin_dir, tmp_root, is_double_acc=is_double_acc)
+        test_perf04d_vdam_helix3d_symsearch_gpu(bin_dir, tmp_root, is_double_acc=is_double_acc)
+        test_perf03_multibody_batch_gpu(bin_dir, tmp_root, is_double_acc=is_double_acc)
 
 
 if __name__ == "__main__":

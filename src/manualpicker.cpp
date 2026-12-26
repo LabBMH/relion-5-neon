@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "src/manualpicker.h"
+#include "src/neon_env_registry.h"
 
 std::vector<int> imics;
 std::vector<FileName> global_fn_mics;
@@ -128,8 +129,8 @@ void cb_viewmic(Fl_Widget* w, void* data)
 
 		int rad = ROUND(global_particle_diameter/(2. * global_angpix));
 		std::string command;
-		command =  "relion_display --pick  --i " + global_fn_mics[mymic];
-		command += "  --coords " + fn_coord;
+		command =  "relion_display --pick  --i " + neon_env::shellSingleQuote(std::string(global_fn_mics[mymic]));
+		command += "  --coords " + neon_env::shellSingleQuote(std::string(fn_coord));
 		command += " --scale " + floatToString(global_micscale);
 		command += " --coord_scale " + floatToString(global_coord_scale);
 		command += " --black "  + floatToString(global_black_val);
@@ -158,11 +159,11 @@ void cb_viewmic(Fl_Widget* w, void* data)
 			command += " --blue " + floatToString(global_blue_value);
 			command += " --red " + floatToString(global_red_value);
 			if (global_fn_color != "")
-				command += " --color_star " + global_fn_color;
+				command += " --color_star " + neon_env::shellSingleQuote(std::string(global_fn_color));
 		}
         if (global_fn_foms.size() > 0)
         {
-            command += " --fom_img " + global_fn_foms[mymic];
+            command += " --fom_img " + neon_env::shellSingleQuote(std::string(global_fn_foms[mymic]));
             command += " --fom_min " + floatToString(global_blue_value);
             command += " --fom_max " + floatToString(global_red_value);
         }
@@ -194,7 +195,7 @@ void cb_viewctf(Fl_Widget* w, void* data)
 	int imic = *iptr;
 
 	std::string command;
-	command =  "relion_display --i " + global_fn_ctfs[imic];
+	command =  "relion_display --i " + neon_env::shellSingleQuote(std::string(global_fn_ctfs[imic]));
 	command += " --scale " + floatToString(global_ctfscale);
 	command += " --sigma_contrast " + floatToString(global_ctfsigma);
     command += " &";

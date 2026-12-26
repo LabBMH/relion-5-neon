@@ -1195,7 +1195,10 @@ void PipeLine::deleteNodesAndProcesses(std::vector<bool> &deleteNodes, std::vect
 			FileName fn_tree="Trash/" + firstdirs;
 			int res = mktree(fn_tree);
 			// Remove existing Trash directory if it exists, otherwise mv will fail
-			std::string command = "rm -rf Trash/" + alldirs + "; mv -f " + alldirs + " " + "Trash/" + firstdirs + "/. ; rm -rf " + alldirs;
+			std::string q_trash_all = pipelinerShellQuote("Trash/" + std::string(alldirs));
+			std::string q_all = pipelinerShellQuote(std::string(alldirs));
+			std::string q_trash_first = pipelinerShellQuote("Trash/" + std::string(firstdirs) + "/.");
+			std::string command = "rm -rf " + q_trash_all + "; mv -f " + q_all + " " + q_trash_first + " ; rm -rf " + q_all;
 			res = system(command.c_str());
 			// Also remove the symlink if it exists
 			FileName fn_alias = (processList[i]).alias;
@@ -1468,7 +1471,7 @@ void PipeLine::undeleteJob(FileName fn_undel)
 		{
 			mktree(fn_dir_dest);
 		}
-		std::string command = "mv Trash/" + fn_dest + " " + fn_dest;
+		std::string command = "mv " + pipelinerShellQuote("Trash/" + std::string(fn_dest)) + " " + pipelinerShellQuote(std::string(fn_dest));
 		std::cout << command << std::endl;
 		int res = system(command.c_str());
 
@@ -1710,7 +1713,7 @@ bool PipeLine::cleanupJob(int this_job, bool do_harsh, std::string &error_messag
 		// by removing entire directories, it could be the file is gone already
 		if (exists(fns_del[idel]))
 		{
-			std::string command = "mv -f " + fns_del[idel] + " "+ fn_dir;
+			std::string command = "mv -f " + pipelinerShellQuote(std::string(fns_del[idel])) + " " + pipelinerShellQuote(std::string(fn_dir));
 			int res = system(command.c_str());
 		}
 	} // end loop over all files to be deleted
@@ -1759,7 +1762,7 @@ void PipeLine::replaceFilesForImportExportOfScheduledJobs(FileName fn_in_dir, Fi
 			{
 				mktree(outfile.beforeLastOf("/"));
 			}
-			command =  "sed 's|" + find_pattern[ipatt] + "|" + replace_pattern[ipatt] + "|g' < " + infile + " > " + outfile;
+			command =  "sed " + pipelinerShellQuote("s|" + find_pattern[ipatt] + "|" + replace_pattern[ipatt] + "|g") + " < " + pipelinerShellQuote(std::string(infile)) + " > " + pipelinerShellQuote(std::string(outfile));
 			//std::cerr << " Executing: " << command<<std::endl;
 			res = system(command.c_str());
 			if (ipatt+1 < find_pattern.size())

@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include "src/ctffind_runner.h"
 #include "src/neon_env.h"
+#include "src/pipeline_jobs.h"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -942,22 +943,43 @@ void CtffindRunner::resolveCtffindExecutable()
 			fn_ctffind_exe = std::string(penv);
 	}
 
+	const bool is_lmb_gui_default = (fn_ctffind_exe == DEFAULTCTFFINDLOCATION);
+
 	// If user explicitly supplied --ctffind_exe (or RELION_CTFFIND_EXECUTABLE), validate it
 	// directly and fail fast if missing/non-executable rather than silently hijacking to ctffind5_neon.
+	// When the GUI passes the stock LMB placeholder DEFAULTCTFFINDLOCATION and it does not exist on
+	// disk (and RELION_STOCK_PARITY is off), fall through to bundled ctffind5_neon/ctffind5/ctffind.
 	if (!fn_ctffind_exe.empty())
 	{
 		if (isExecutableFile(fn_ctffind_exe) || !findInPath(fn_ctffind_exe).empty())
 			return;
-		if (!do_only_join_results)
-			REPORT_ERROR("ERROR: Specified CTFFIND executable does not exist or is not executable: " + fn_ctffind_exe);
-		return;
+		if (is_lmb_gui_default && !neon_env::stockParity())
+		{
+			const char *penv = std::getenv("RELION_CTFFIND_EXECUTABLE");
+			if (penv != NULL && penv[0] != '\0' && std::string(penv) != DEFAULTCTFFINDLOCATION)
+			{
+				fn_ctffind_exe = std::string(penv);
+				if (isExecutableFile(fn_ctffind_exe) || !findInPath(fn_ctffind_exe).empty())
+					return;
+				if (!do_only_join_results)
+					REPORT_ERROR("ERROR: Specified CTFFIND executable does not exist or is not executable: " + fn_ctffind_exe);
+				return;
+			}
+			fn_ctffind_exe = "";
+		}
+		else
+		{
+			if (!do_only_join_results)
+				REPORT_ERROR("ERROR: Specified CTFFIND executable does not exist or is not executable: " + fn_ctffind_exe);
+			return;
+		}
 	}
 
 	// Under RELION_STOCK_PARITY=1, never auto-discover ctffind5_neon when no executable was specified.
 	if (neon_env::stockParity())
 		return;
 
-	// Auto-discover sibling ctffind5_neon / ctffind5 when default exe is empty
+	// Auto-discover sibling ctffind5_neon / ctffind5 / ctffind when default exe is empty
 	std::vector<std::string> candidates;
 #ifdef __linux__
 	char self_exe[PATH_MAX];
@@ -975,6 +997,7 @@ void CtffindRunner::resolveCtffindExecutable()
 			candidates.push_back(bin_dir + "/../ctffind5-neon/bin/ctffind5_neon");
 			candidates.push_back(bin_dir + "/../../ctffind5-neon/bin/ctffind5_neon");
 			candidates.push_back(bin_dir + "/../../../ctffind5-neon/bin/ctffind5_neon");
+			candidates.push_back(bin_dir + "/ctffind");
 		}
 	}
 #endif
@@ -989,8 +1012,17 @@ void CtffindRunner::resolveCtffindExecutable()
 
 	std::string on_path = findInPath("ctffind5_neon");
 	if (on_path.empty()) on_path = findInPath("ctffind5");
+	if (on_path.empty()) on_path = findInPath("ctffind");
 	if (!on_path.empty())
+	{
 		fn_ctffind_exe = on_path;
+		return;
+	}
+	if (is_lmb_gui_default && !do_only_join_results)
+	{
+		REPORT_ERROR("ERROR: Default CTFFIND executable (" + std::string(DEFAULTCTFFINDLOCATION) +
+		             ") does not exist and no bundled ctffind5_neon/ctffind5/ctffind was found.");
+	}
 }
 
 void CtffindRunner::probeCtffindExecutable()

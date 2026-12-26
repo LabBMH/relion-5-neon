@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "src/displayer.h"
+#include "src/neon_env_registry.h"
 #include <FL/Fl_Value_Slider.H>
 #include <FL/Fl_Choice.H>
 //#define DEBUG
@@ -1918,7 +1919,7 @@ void multiViewerCanvas::showOriginalImage(int ipos)
 	FileName fn_img;
 	boxes[ipos]->MDimg.getValue(display_label, fn_img);
 
-	std::string cl = "relion_display  --i " + fn_img + " --scale " + floatToString(ori_scale);
+	std::string cl = "relion_display  --i " + neon_env::shellSingleQuote(std::string(fn_img)) + " --scale " + floatToString(ori_scale);
 	cl += " --sigma_contrast " + floatToString(sigma_contrast);
 	cl += " --black " + floatToString(minval);
 	cl += " --white " + floatToString(maxval);
@@ -2009,7 +2010,7 @@ void multiViewerCanvas::showFourierAmplitudes(int ipos)
 		 return;
 	}
 
-	std::string cl = "relion_display  --i " + fn_img + " --scale " + floatToString(ori_scale);
+	std::string cl = "relion_display  --i " + neon_env::shellSingleQuote(std::string(fn_img)) + " --scale " + floatToString(ori_scale);
 	if (sigma_contrast > 0.)
     		cl += " --sigma_contrast " + floatToString(sigma_contrast);
 	cl += " --show_fourier_amplitudes";
@@ -2032,7 +2033,7 @@ void multiViewerCanvas::showFourierPhaseAngles(int ipos)
 		return;
 	}
 
-	std::string cl = "relion_display  --i " + fn_img + " --scale " + floatToString(ori_scale);
+	std::string cl = "relion_display  --i " + neon_env::shellSingleQuote(std::string(fn_img)) + " --scale " + floatToString(ori_scale);
 	cl += " --show_fourier_phase_angles";
 	// send job in the background
 	cl += " &";
@@ -2060,13 +2061,13 @@ void multiViewerCanvas::showHelicalLayerLineProfile(int ipos)
 	fn_out = "layerlineprofile.eps";
 	if (exists(fn_out))
 	{
-		command = "rm -rf " + fn_out;
+		command = "rm -rf " + neon_env::shellSingleQuote(std::string(fn_out));
 		int res = system(command.c_str());
 	}
 
 	helicalLayerLineProfile(img(), fn_img, fn_out);
 
-	command = mydefault + " " + fn_out + " &";
+	command = mydefault + " " + neon_env::shellSingleQuote(std::string(fn_out)) + " &";
 	int res = system(command.c_str());
 }
 
@@ -2293,7 +2294,7 @@ void multiViewerCanvas::saveTrainingSet()
 	std::replace( fn_projdir.begin(), fn_projdir.end(), '/', '_');
 	fn_projdir += "/" + (fn_selected_parts.afterFirstOf("/")).beforeLastOf("/");
 	FileName fn_odir = fn_rootdir + fn_projdir;
-	std::string command = "mkdir -p " + fn_odir + " ; chmod 777 " + fn_odir;
+	std::string command = "mkdir -p " + neon_env::shellSingleQuote(std::string(fn_odir)) + " ; chmod 777 " + neon_env::shellSingleQuote(std::string(fn_odir));
 	int res = system(command.c_str());
 
 	// Now save the selected images in a MetaData file.
@@ -2950,7 +2951,7 @@ void pickerViewerCanvas::saveCoordinates(bool ask_filename)
 	FileName fn_dirs = fn_coords.beforeLastOf("/");
 	if (!(exists(fn_dirs)))
 	{
-		std::string command = "mkdir -p " + fn_dirs;
+		std::string command = "mkdir -p " + neon_env::shellSingleQuote(std::string(fn_dirs));
 		int res = system(command.c_str());
 	}
 	// Never write out columns that come from the fn_color file....
@@ -3214,7 +3215,7 @@ void maskerViewerCanvas::saveMask()
     FileName fn_dirs = fn_mask.beforeLastOf("/");
     if (!(exists(fn_dirs)))
     {
-        std::string command = "mkdir -p " + fn_dirs;
+        std::string command = "mkdir -p " + neon_env::shellSingleQuote(std::string(fn_dirs));
         int res = system(command.c_str());
     }
 
@@ -3509,7 +3510,7 @@ void displayerGuiWindow::cb_display_i()
 	// This is a rather ugly system call to the relion_display program again,
 	// but I do not know how to get back to the original Displayer class from here...
 	std::string cl = "relion_display ";
-	cl += " --i " + fn_in;
+	cl += " --i " + neon_env::shellSingleQuote(std::string(fn_in));
 
 	// Always
 	cl += " --scale " + (std::string)scale_input->value();
@@ -3587,12 +3588,12 @@ void displayerGuiWindow::cb_display_i()
 		cl += " --allow_save ";
 		if (fn_parts != "")
 		{
-			cl += " --fn_parts " + fn_parts;
+			cl += " --fn_parts " + neon_env::shellSingleQuote(std::string(fn_parts));
 			if ( textToInteger(max_parts_per_class_input->value()) > 0)
 				cl += " --max_nr_parts_per_class " + (std::string)max_parts_per_class_input->value();
 		}
 		if (fn_imgs != "")
-			cl += " --fn_imgs " + fn_imgs;
+			cl += " --fn_imgs " + neon_env::shellSingleQuote(std::string(fn_imgs));
 	}
 
 	if (nr_regroups > 0)
@@ -3607,7 +3608,7 @@ void displayerGuiWindow::cb_display_i()
 
 	if (pipeline_control != "")
 	{
-		cl += " --pipeline_control " + pipeline_control;
+		cl += " --pipeline_control " + neon_env::shellSingleQuote(std::string(pipeline_control));
 	}
 
 	// send job in the background
@@ -3625,7 +3626,7 @@ void Displayer::topazDenoiseMap(FileName fn_in, FileName fn_odir, Image<RFLOAT> 
 
 	if (!(exists(fn_odir)))
 	{
-		std::string command = "mkdir -p " + fn_odir;
+		std::string command = "mkdir -p " + neon_env::shellSingleQuote(std::string(fn_odir));
 		int res = system(command.c_str());
 	}
 
@@ -3642,8 +3643,8 @@ void Displayer::topazDenoiseMap(FileName fn_in, FileName fn_odir, Image<RFLOAT> 
 
 	// Call Topaz to train the network
 	fh << "relion_python_topaz denoise ";
-	fh << fn_in;
-	fh << " --output " << fn_odir;
+	fh << neon_env::shellSingleQuote(std::string(fn_in));
+	fh << " --output " << neon_env::shellSingleQuote(std::string(fn_odir));
 	fh << " --device 0"; // pyTorch threads
 	fh << " --patch-size 1024";
 	fh << " --patch-padding 256";
@@ -3651,7 +3652,7 @@ void Displayer::topazDenoiseMap(FileName fn_in, FileName fn_odir, Image<RFLOAT> 
 	fh << std::endl;
 	fh.close();
 
-	std::string command = fn_shell + " " + fn_script + " >> " + fn_log + " 2>&1";
+	std::string command = fn_shell + " " + neon_env::shellSingleQuote(std::string(fn_script)) + " >> " + neon_env::shellSingleQuote(std::string(fn_log)) + " 2>&1";
 	if (system(command.c_str()))
 	{
 		std::string warning = "WARNING: there was an error in executing: " + fn_script + "\nWARNING: skipping topaz denoising...";

@@ -427,9 +427,10 @@ inline void prependExecutableDirToPath(const char *argv0)
 // Display-free theme setup: safe to call before X11 display connection!
 inline void applyRelionNeonTheme()
 {
-	// Enforce POSIX decimal-point formatting ('.') regardless of host desktop locale
-	// (e.g. sv_SE / de_DE where ',' breaks sscanf/floatToString/STAR parsing).
+	// Enforce POSIX decimal-point formatting ('.') in this process and spawned children
+	// regardless of host desktop locale (e.g. LANG=de_DE.UTF-8 or LC_NUMERIC=sv_SE.UTF-8).
 	std::setlocale(LC_NUMERIC, "C");
+	setenv("LC_NUMERIC", "C", 1);
 
 	// "none" ("base") avoids plastic's XTranslateCoordinates sync round-trips and
 	// gtk+/gleam's light-bevel washout on dark themes.
@@ -476,6 +477,7 @@ inline void applyRelionNeonDisplayInit(const char *argv0 = NULL)
 {
 	static bool initialized = false;
 	std::setlocale(LC_NUMERIC, "C");
+	setenv("LC_NUMERIC", "C", 1);
 	applyRelionNeonTheme();
 	if (initialized)
 		return;

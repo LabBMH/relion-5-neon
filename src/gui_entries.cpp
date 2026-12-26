@@ -254,12 +254,14 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 	}
 }
 
-void GuiEntry::applyScale(double scale, int tab_x, int tab_y, int extra_w)
+void GuiEntry::applyScale(double scale, int tab_x, int tab_y, int extra_w, double y_scale)
 {
-	const int font_sz = relion_neon::scaledFont(ENTRY_FONTSIZE);
+	const double ys = (y_scale > 0.0) ? y_scale : scale;
+	const int rh = std::max(14, (int)std::lround((double)base_h * ys));
+	const int base_font = std::max(9, (int)std::lround((double)ENTRY_FONTSIZE * std::min(scale, ys)));
+	const int font_sz = std::min(base_font, std::max(9, rh - 4));
 	const int rx = tab_x + (int)std::lround((double)(base_x - WCOL0) * scale);
-	const int ry = tab_y + (int)std::lround((double)(base_y - (2 + TABHEIGHT)) * scale);
-	const int rh = (int)std::lround((double)base_h * scale);
+	const int ry = tab_y + (int)std::lround((double)(base_y - (2 + TABHEIGHT)) * ys);
 	const int grow = (base_x == XCOL2 && base_wcol2 == WCOL2)
 	                 ? std::max(0, std::min(extra_w, (int)std::lround(380.0 * scale)))
 	                 : 0;

@@ -1870,7 +1870,9 @@ class MovieLoader
 			{
 				const std::string tag = "MovieLoader::readDense: ";
 				gain_ptr_ = NULL;
-				gain_f32_ptr_ = neon_env::stockParity() ? NULL : gain_f32;
+				// Keep gain_f32 under RELION_STOCK_PARITY=1 when no FP64 gainRef is supplied
+				// (e.g. MotionCorr, where stock uses Image<float> Igain).
+				gain_f32_ptr_ = (gainRef != NULL && neon_env::stockParity()) ? NULL : gain_f32;
 				negate_ = negate;
 				defect_mask_ptr_ = NULL;
 				hot_ = isEER_ ? static_cast<RFLOAT>(-1.0) : hot;

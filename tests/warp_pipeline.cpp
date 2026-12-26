@@ -363,7 +363,7 @@ TEST_CASE("PostProcess Neon auto-masking command generation, chaining, and Stock
 		CHECK(cmds[1].find("relion_neon_gui_tool") != std::string::npos);
 		CHECK(cmds[1].find("--in_mask PostProcess/job013/postprocess_automask.mrc") != std::string::npos);
 		CHECK(cmds[1].find("--pipeline_control PostProcess/job013/") != std::string::npos);
-		CHECK(final_cmd.find("RELION_ABORT_CHECK_DIR=\"PostProcess/job013/\"") != std::string::npos);
+		CHECK(final_cmd.find("RELION_ABORT_CHECK_DIR='PostProcess/job013/'") != std::string::npos);
 		CHECK(final_cmd.find("RELION_JOB_EXIT_ABORTED") != std::string::npos);
 	}
 }

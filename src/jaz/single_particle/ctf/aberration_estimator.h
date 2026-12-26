@@ -71,9 +71,6 @@ class AberrationEstimator
 		std::vector<Image<RFLOAT>> AxxAcc_ram, AxyAcc_ram, AyyAcc_ram, bxAcc_ram, byAcc_ram;
 		std::vector<int> groupUsed_ram;
 
-		// Persistent per-thread workspaces reused across micrographs
-		std::vector<Image<RFLOAT>> tl_Axx, tl_Axy, tl_Ayy, tl_bx, tl_by;
-
 		ReferenceMap* reference;
 		ObservationModel* obsModel;
 

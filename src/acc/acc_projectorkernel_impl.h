@@ -99,8 +99,8 @@ public:
 #endif
 	void sample3D(XFLOAT xp, XFLOAT yp, XFLOAT zp, XFLOAT &real, XFLOAT &imag) const
 	{
-		XFLOAT r2 = xp*xp + yp*yp + zp*zp;
-		if (r2 <= (XFLOAT)maxR2_padded)
+		int r2 = xp*xp + yp*yp + zp*zp;
+		if (r2 <= maxR2_padded)
 		{
 #ifdef PROJECTOR_NO_TEXTURES
 			bool invers(xp < 0);
@@ -161,8 +161,8 @@ public:
 #endif
 	void sample2D(XFLOAT xp, XFLOAT yp, XFLOAT &real, XFLOAT &imag) const
 	{
-		XFLOAT r2 = xp*xp + yp*yp;
-		if (r2 <= (XFLOAT)maxR2_padded)
+		int r2 = xp*xp + yp*yp;
+		if (r2 <= maxR2_padded)
 		{
 #ifdef PROJECTOR_NO_TEXTURES
 			bool invers(xp < 0);

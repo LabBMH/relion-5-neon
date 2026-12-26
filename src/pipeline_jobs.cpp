@@ -1004,25 +1004,19 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 		std::string env_prefix;
 		for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
 		{
-			std::string kclean, vclean;
+			std::string kclean;
 			for (size_t ci = 0; ci < eit->first.size(); ci++)
 			{
 				unsigned char ch = (unsigned char)eit->first[ci];
 				if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
 					kclean.push_back((char)ch);
 			}
-			for (size_t ci = 0; ci < eit->second.size(); ci++)
-			{
-				unsigned char ch = (unsigned char)eit->second[ci];
-				if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-				    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
-					vclean.push_back((char)ch);
-			}
-			if (!kclean.empty() && !vclean.empty())
+			const std::string vquoted = neon_env::shellSingleQuote(eit->second);
+			if (!kclean.empty() && vquoted.size() > 2)
 			{
 				if (env_prefix.empty())
 					env_prefix = "env ";
-				env_prefix += kclean + "=\"" + vclean + "\" ";
+				env_prefix += kclean + "=" + vquoted + " ";
 			}
 		}
 
@@ -2056,6 +2050,13 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 	}
 	else
 	{
+		if (joboptions.find("do_own_motioncor_gpu") != joboptions.end() &&
+		    joboptions["do_own_motioncor_gpu"].getBoolean())
+		{
+			error_message = "ERROR: GPU acceleration for RELION's own MotionCorr requires 'Use RELION's own implementation? = Yes'.";
+			return false;
+		}
+
 		label += ".motioncor2";
 
 		command += " --use_motioncor2 ";
@@ -2377,6 +2378,8 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
 			cmd_mask += (fmode.find("noise") != std::string::npos) ? " --fill_mode noise" : " --fill_mode mean";
 			if (joboptions["neon_warp_gpu_ids"].getString() != "")
 				cmd_mask += " --gpu " + joboptions["neon_warp_gpu_ids"].getString();
+			if (is_continue)
+				cmd_mask += " --only_do_unfinished";
 			commands.push_back(cmd_mask);
 
 			if (joboptions["nr_mpi"].getNumber(error_message) > 1)
@@ -2886,6 +2889,12 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
         if (joboptions["do_log"].getBoolean() || joboptions["do_topaz"].getBoolean() || joboptions["do_refs"].getBoolean() || joboptions["do_amyloid"].getBoolean())
         {
             error_message = "ERROR: Warp BoxNet picking cannot be combined with LoG, Topaz, Template, or Amyloid picking in the same job.";
+            return false;
+        }
+        if (joboptions.find("do_neon_warp_mask_filter") != joboptions.end() &&
+            joboptions["do_neon_warp_mask_filter"].getBoolean())
+        {
+            error_message = "ERROR: Warp BoxNet already filters contaminants internally via 'Mask exclusion distance (px)'. 'Filter picks with Warp masks?' applies only to LoG, Topaz, or Reference picking; set it to No for Warp BoxNet jobs.";
             return false;
         }
         if (joboptions["fn_input_autopick"].getString() == "")

@@ -1858,19 +1858,25 @@ __device__ __forceinline__ void project3D_premul_bf(
 		pk.sample3D(e0 * fx + e1 * fy, e3 * fx + e4 * fy, e6 * fx + e7 * fy, real, imag);
 		return;
 	}
-	float xp = __fmaf_rn(e0, fx, __fmul_rn(e1, fy));
-	float yp = __fmaf_rn(e3, fx, __fmul_rn(e4, fy));
-	float zp = __fmaf_rn(e6, fx, __fmul_rn(e7, fy));
+	// Match AccProjectorKernel::project3Dmodel / sample3D exact coordinate and r2 rounding:
+	// explicit FMA order for xp/yp/zp and r2 plus two-step (yp - mdlInitY) + 0.5f so boundary
+	// pixels near r2 == maxR2_padded + 1 and hardware tex3D 1/256 quantization boundaries
+	// agree with the legacy kernel while staying branch-free.
+	(void)offY;
+	(void)offZ;
+	const float xp = __fmaf_rn(e0, fx, __fmul_rn(e1, fy));
+	const float yp = __fmaf_rn(e3, fx, __fmul_rn(e4, fy));
+	const float zp = __fmaf_rn(e6, fx, __fmul_rn(e7, fy));
 #ifdef PROJECTOR_NO_TEXTURES
 	pk.sample3D(xp, yp, zp, real, imag);
 #else
-	int r2 = (int)__fmaf_rn(zp, zp, __fmaf_rn(yp, yp, __fmul_rn(xp, xp)));
+	const int r2 = (int)__fmaf_rn(zp, zp, __fmaf_rn(yp, yp, __fmul_rn(xp, xp)));
 	if (r2 <= pk.maxR2_padded)
 	{
 		const float sgn = (xp < 0.0f) ? -1.0f : 1.0f;
-		const float tx = __fmaf_rn(xp, sgn, 0.5f);
-		const float ty = __fmaf_rn(yp, sgn, offY);
-		const float tz = __fmaf_rn(zp, sgn, offZ);
+		const float tx = __fadd_rn(__fmul_rn(xp, sgn), 0.5f);
+		const float ty = __fadd_rn(__fsub_rn(__fmul_rn(yp, sgn), (float)pk.mdlInitY), 0.5f);
+		const float tz = __fadd_rn(__fsub_rn(__fmul_rn(zp, sgn), (float)pk.mdlInitZ), 0.5f);
 #ifdef RELION_CUDA_FLOAT2_TEX
 		const float2 v = tex3D<float2>(pk.mdlComplex, tx, ty, tz);
 		real = v.x;

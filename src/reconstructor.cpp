@@ -1961,21 +1961,63 @@ void Reconstructor::reconstruct()
 	bool do_use_fsc = false;
 	MultidimArray<RFLOAT> fsc, dummy;
 	Image<RFLOAT> vol;
-	fsc.resize(output_boxsize/2+1);
+	fsc.initZeros(output_boxsize/2+1);
 
 	if (fn_fsc != "")
 	{
 		do_map = true;
-		do_use_fsc =true;
+		do_use_fsc = true;
 		MetaDataTable MDfsc;
-		MDfsc.read(fn_fsc);
+		MDfsc.read(fn_fsc, "fsc");
+		if (MDfsc.numberOfObjects() == 0)
+		{
+			MDfsc.clear();
+			MDfsc.read(fn_fsc);
+		}
+		if (MDfsc.numberOfObjects() == 0)
+		{
+			REPORT_ERROR("Reconstructor::reconstruct ERROR: FSC table in " + fn_fsc + " is empty or unreadable.");
+		}
+		if (!MDfsc.containsLabel(EMDL_SPECTRAL_IDX))
+		{
+			REPORT_ERROR("Reconstructor::reconstruct ERROR: missing rlnSpectralIndex column in FSC file " + fn_fsc);
+		}
+		EMDLabel fsc_label = EMDL_UNDEFINED;
+		if (MDfsc.containsLabel(EMDL_MLMODEL_FSC_HALVES_REF))
+			fsc_label = EMDL_MLMODEL_FSC_HALVES_REF;
+		else if (MDfsc.containsLabel(EMDL_POSTPROCESS_FSC_TRUE))
+			fsc_label = EMDL_POSTPROCESS_FSC_TRUE;
+		else if (MDfsc.containsLabel(EMDL_POSTPROCESS_FSC_UNMASKED))
+			fsc_label = EMDL_POSTPROCESS_FSC_UNMASKED;
+		else if (MDfsc.containsLabel(EMDL_POSTPROCESS_FSC_GENERAL))
+			fsc_label = EMDL_POSTPROCESS_FSC_GENERAL;
+		else
+		{
+			REPORT_ERROR("Reconstructor::reconstruct ERROR: missing FSC value column in " + fn_fsc);
+		}
+		const long int fsc_size = XSIZE(fsc);
+		long int n_valid = 0;
 		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDfsc)
 		{
-			int idx;
-			RFLOAT val;
-			MDfsc.getValue(EMDL_SPECTRAL_IDX, idx);
-			MDfsc.getValue(EMDL_MLMODEL_FSC_HALVES_REF, val);
-			fsc(idx) = val;
+			int idx = -1;
+			RFLOAT val = 0.0;
+			if (!MDfsc.getValue(EMDL_SPECTRAL_IDX, idx) || !MDfsc.getValue(fsc_label, val))
+			{
+				REPORT_ERROR("Reconstructor::reconstruct ERROR: invalid FSC entry in " + fn_fsc);
+			}
+			if (idx < 0)
+			{
+				REPORT_ERROR("Reconstructor::reconstruct ERROR: negative spectral index in " + fn_fsc);
+			}
+			if (idx < fsc_size)
+			{
+				fsc(idx) = val;
+				n_valid++;
+			}
+		}
+		if (n_valid == 0)
+		{
+			REPORT_ERROR("Reconstructor::reconstruct ERROR: no in-range spectral indices found in " + fn_fsc);
 		}
 	}
 

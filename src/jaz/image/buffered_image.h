@@ -66,7 +66,7 @@ BufferedImage<T>& BufferedImage<T>::operator = (const BufferedImage<T>& other)
 	RawImage<T>::operator=(other);
 	
 	dataVec = other.dataVec;
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 
 	return *this;
 }
@@ -81,7 +81,7 @@ BufferedImage<T>::BufferedImage(size_t xdim, size_t ydim, size_t zdim)
 	:   RawImage<T>(xdim, ydim, zdim, 0)
 {
 	dataVec.resize(xdim*ydim*zdim);
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 }
 
 template <class T>
@@ -89,7 +89,7 @@ BufferedImage<T>::BufferedImage(const BufferedImage<T>& vi)
 	:   RawImage<T>(vi),
 	  dataVec(vi.dataVec)
 {
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 }
 
 template <class T>
@@ -105,7 +105,7 @@ BufferedImage<T>::BufferedImage(const RawImage<T>& vi)
 		dataVec[i] = vi[i];
 	}
 
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 }
 
 template <class T>
@@ -125,7 +125,7 @@ BufferedImage<T>::BufferedImage(const Image<T>& vi)
 		dataVec[i] = vi.data.data[i];
 	}
 
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 }
 
 template<typename T>
@@ -142,7 +142,7 @@ void BufferedImage<T>::resize(size_t xdim, size_t ydim, size_t zdim)
 	this->zdim = zdim;
 	
 	dataVec.resize(xdim*ydim*zdim);
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 }
 
 template <class T>
@@ -153,7 +153,7 @@ void BufferedImage<T>::resize(const RawImage<T>& example)
 	this->zdim = example.zdim;
 	
 	dataVec.resize(this->xdim * this->ydim * this->zdim);
-	this->data = &(dataVec[0]);
+	this->data = dataVec.data();
 }
 
 template <class T>
@@ -192,7 +192,7 @@ inline void BufferedImage<T>::copyDataAndSizeFrom(const gravis::tImage<T2>& img)
 	this->zdim = 1;
 	
 	dataVec.resize(this->xdim * this->ydim * this->zdim);
-	RawImage<T>::data = &(dataVec[0]);
+	RawImage<T>::data = dataVec.data();
 	
 	for (size_t y = 0; y < this->ydim; y++)
 	for (size_t x = 0; x < this->xdim; x++)
@@ -213,7 +213,7 @@ inline void BufferedImage<T>::copyDataAndSizeFrom(const Image<T2>& img)
 		this->zdim = img.data.zdim;
 		
 		dataVec.resize(this->xdim * this->ydim * this->zdim);
-		RawImage<T>::data = &(dataVec[0]);
+		RawImage<T>::data = dataVec.data();
 		
 		for (size_t z = 0; z < this->zdim; z++)
 		for (size_t y = 0; y < this->ydim; y++)
@@ -228,7 +228,7 @@ inline void BufferedImage<T>::copyDataAndSizeFrom(const Image<T2>& img)
 		this->zdim = img.data.ndim;
 		
 		dataVec.resize(this->xdim * this->ydim * this->zdim);
-		RawImage<T>::data = &(dataVec[0]);
+		RawImage<T>::data = dataVec.data();
 		
 		for (size_t z = 0; z < this->zdim; z++)
 		for (size_t y = 0; y < this->ydim; y++)

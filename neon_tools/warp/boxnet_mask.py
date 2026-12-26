@@ -274,6 +274,18 @@ def _probe_mrc_dims_angpix(mrc_path: Path, fallback_angpix: float) -> tuple[int,
     return nx, ny, angpix
 
 
+def _probe_mrc_mode(mrc_path: Path) -> int:
+    """Read MRC2014 header mode (offset 12, int32); returns 12 for float16, 2 for float32, -1 on error."""
+    try:
+        with open(mrc_path, "rb") as fh:
+            hdr = fh.read(16)
+        if len(hdr) >= 16:
+            return int(np.frombuffer(hdr, dtype="<i4")[3])
+    except OSError:
+        pass
+    return -1
+
+
 def _read_mrc_2d(mrc_path: Path) -> tuple[np.ndarray, float]:
     import mrcfile  # type: ignore
 
@@ -1420,6 +1432,7 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
         )
         return 0
 
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
     mask_map, _ = _load_mask_map(args.masks_star, args.mask_dir)
     if not mask_map and args.generate_if_missing:
         gen_dir = out_dir / "warp_masks_gen"
@@ -1440,6 +1453,7 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
             perdevice=args.perdevice,
             scratch_dir=args.scratch_dir,
             pipeline_control=None,
+            only_do_unfinished=only_unfinished,
             neon_dry_run=False,
             telemetry_json=None,
         )
@@ -1468,20 +1482,55 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
     mask_pcts: list[float] = []
     n_masked = 0
 
+    prev_mask_pct: dict[str, float] = {}
+    if only_unfinished and (out_dir / "mask_map.json").is_file():
+        try:
+            prev_data = json.loads((out_dir / "mask_map.json").read_text(encoding="utf-8"))
+            prev_mask_pct = {str(k): float(v) for k, v in prev_data.get("mask_pct_by_stem", {}).items()}
+        except Exception:
+            prev_mask_pct = {}
+
     with TelemetryTracker("mask_micrographs", task_dir_local=True) as tel:
         def _replace_symlink(link_path: Path, target: Path) -> None:
             if link_path.is_symlink() or link_path.exists():
                 link_path.unlink()
             os.symlink(target, link_path)
 
+        def _passthrough_mrc(
+            src_mrc: Path,
+            dst_mrc: Path,
+            row: dict[str, str],
+            preloaded: tuple[np.ndarray, float] | None = None,
+        ) -> None:
+            # Convert float16 (MRC mode 12) passthroughs to float32 (mode 2) for CTFFIND-4.1/5 compatibility;
+            # preserve zero-copy symlinks when input is already non-float16 (e.g. mode 2 float32).
+            if _probe_mrc_mode(src_mrc) == 12:
+                if preloaded is not None:
+                    img, apix = preloaded
+                else:
+                    img, mrc_apix = _read_mrc_2d(src_mrc)
+                    apix = _angpix_for_mic_row(row, opt_by_id) or mrc_apix
+                if dst_mrc.is_symlink():
+                    dst_mrc.unlink()
+                _write_mrc_2d(dst_mrc, img, apix)
+            else:
+                _replace_symlink(dst_mrc, src_mrc.resolve())
+
         def _mask_one(idx_row: tuple[int, dict[str, str]]) -> tuple[dict[str, str], str, str, float, bool]:
             idx, row = idx_row
             orig_rel = row.get("_rlnMicrographName", "")
+            src_mrc = Path(orig_rel)
             stem = movie_stem(orig_rel)
             mpath = mask_map.get(stem)
             dst_mrc = masked_dir / f"{stem}.mrc"
+            if only_unfinished and dst_mrc.exists() and _probe_mrc_mode(dst_mrc) != 12:
+                new_row = dict(row)
+                new_rel = relion_project_relpath(dst_mrc)
+                new_row["_rlnMicrographName"] = new_rel
+                prior_pct = prev_mask_pct.get(stem, 0.0)
+                return new_row, new_rel, orig_rel, prior_pct, (0.0 < prior_pct < args.max_mask_pct and not dst_mrc.is_symlink())
             if mpath and mpath.is_file():
-                img, mrc_apix = _read_mrc_2d(Path(orig_rel))
+                img, mrc_apix = _read_mrc_2d(src_mrc)
                 apix = _angpix_for_mic_row(row, opt_by_id) or mrc_apix
                 mask_arr = load_mask_tif(mpath)
                 masked_img, mpct, applied = apply_soft_contaminant_mask(
@@ -1494,17 +1543,19 @@ def run_mask_micrographs(args: argparse.Namespace) -> int:
                     rng_seed=idx,
                 )
                 if applied:
+                    if dst_mrc.is_symlink():
+                        dst_mrc.unlink()
                     _write_mrc_2d(dst_mrc, masked_img, apix)
                     new_row = dict(row)
                     new_rel = relion_project_relpath(dst_mrc)
                     new_row["_rlnMicrographName"] = new_rel
                     return new_row, new_rel, orig_rel, mpct, True
-                _replace_symlink(dst_mrc, Path(orig_rel).resolve())
+                _passthrough_mrc(src_mrc, dst_mrc, row, preloaded=(img, apix))
                 new_row = dict(row)
                 new_rel = relion_project_relpath(dst_mrc)
                 new_row["_rlnMicrographName"] = new_rel
                 return new_row, new_rel, orig_rel, mpct, False
-            _replace_symlink(dst_mrc, Path(orig_rel).resolve())
+            _passthrough_mrc(src_mrc, dst_mrc, row)
             new_row = dict(row)
             new_rel = relion_project_relpath(dst_mrc)
             new_row["_rlnMicrographName"] = new_rel

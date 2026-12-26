@@ -61,12 +61,6 @@ void AberrationEstimator::init(
 	angpix = obsModel->getPixelSizes();
 	obsModel->getBoxSizes(s, sh);
 
-	tl_Axx.resize(this->nr_omp_threads);
-	tl_Axy.resize(this->nr_omp_threads);
-	tl_Ayy.resize(this->nr_omp_threads);
-	tl_bx.resize(this->nr_omp_threads);
-	tl_by.resize(this->nr_omp_threads);
-
 	const int ogc = obsModel->numberOfOpticsGroups();
 	if (!this->write_temp_files)
 	{
@@ -170,7 +164,6 @@ void AberrationEstimator::processMicrograph(
 		const int pc = partIndices.size();
 		const int so = s[og];
 		const int sho = sh[og];
-		const size_t nPix = static_cast<size_t>(so) * static_cast<size_t>(sho);
 		const int nt = nr_omp_threads;
 		const double as = static_cast<double>(so) * angpix[og];
 
@@ -184,149 +177,115 @@ void AberrationEstimator::processMicrograph(
 			m10 = M(1, 0); m11 = M(1, 1);
 		}
 
-		int actual_nt = 1;
-
-		#pragma omp parallel num_threads(nt)
+		// Hoist per-particle CTF parameters and data pointers so the pixel loop can
+		// accumulate particles in ascending order, making CPU results bit-deterministic
+		// across all OpenMP thread counts and matching the GPU accumulation order.
+		std::vector<CTF> ctfs(pc);
+		std::vector<const Complex*> obsPtrs(pc);
+		std::vector<const Complex*> predPtrs(pc);
+		for (int pp = 0; pp < pc; pp++)
 		{
-#ifdef _OPENMP
-			#pragma omp single
+			const int p = partIndices[pp];
+			ctfs[pp].readByGroup(mdt, obsModel, p);
+			obsPtrs[pp]  = MULTIDIM_ARRAY(obs[p].data);
+			predPtrs[pp] = MULTIDIM_ARRAY(pred[p].data);
+		}
+
+		Image<RFLOAT> AxxSum, AxySum, AyySum, bxSum, bySum;
+		RFLOAT *dstAxx = nullptr, *dstAxy = nullptr, *dstAyy = nullptr;
+		RFLOAT *dstBx  = nullptr, *dstBy  = nullptr;
+
+		if (!write_temp_files)
+		{
+			dstAxx = MULTIDIM_ARRAY(AxxAcc_ram[og].data);
+			dstAxy = MULTIDIM_ARRAY(AxyAcc_ram[og].data);
+			dstAyy = MULTIDIM_ARRAY(AyyAcc_ram[og].data);
+			dstBx  = MULTIDIM_ARRAY(bxAcc_ram[og].data);
+			dstBy  = MULTIDIM_ARRAY(byAcc_ram[og].data);
+		}
+		else
+		{
+			AxxSum = Image<RFLOAT>(sho, so);
+			AxySum = Image<RFLOAT>(sho, so);
+			AyySum = Image<RFLOAT>(sho, so);
+			bxSum  = Image<RFLOAT>(sho, so);
+			bySum  = Image<RFLOAT>(sho, so);
+			dstAxx = MULTIDIM_ARRAY(AxxSum.data);
+			dstAxy = MULTIDIM_ARRAY(AxySum.data);
+			dstAyy = MULTIDIM_ARRAY(AyySum.data);
+			dstBx  = MULTIDIM_ARRAY(bxSum.data);
+			dstBy  = MULTIDIM_ARRAY(bySum.data);
+		}
+
+		const bool accumulateIntoRam = !write_temp_files;
+
+		#pragma omp parallel for num_threads(nt) schedule(static)
+		for (int y = 0; y < so; y++)
+		{
+			// Exact stock Nyquist convention: y < sh[og] ? y : y - s[og]
+			const double yf_as = static_cast<double>(y < sho ? y : y - so) / as;
+			const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(sho);
+
+			for (int x = 0; x < sho; x++)
 			{
-				actual_nt = omp_get_num_threads();
-			}
-			const int t = omp_get_thread_num();
-#else
-			const int t = 0;
-#endif
-
-			auto prepBuf = [&](Image<RFLOAT>& img)
-			{
-				if (img.data.ydim != so || img.data.xdim != sho)
-					img.data.resizeNoCp(1, 1, so, sho);
-				img.data.initZeros();
-			};
-			prepBuf(tl_Axx[t]);
-			prepBuf(tl_Axy[t]);
-			prepBuf(tl_Ayy[t]);
-			prepBuf(tl_bx[t]);
-			prepBuf(tl_by[t]);
-
-			RFLOAT* Axx_t = MULTIDIM_ARRAY(tl_Axx[t].data);
-			RFLOAT* Axy_t = MULTIDIM_ARRAY(tl_Axy[t].data);
-			RFLOAT* Ayy_t = MULTIDIM_ARRAY(tl_Ayy[t].data);
-			RFLOAT* bx_t  = MULTIDIM_ARRAY(tl_bx[t].data);
-			RFLOAT* by_t  = MULTIDIM_ARRAY(tl_by[t].data);
-
-			#pragma omp for
-			for (long pp = 0; pp < pc; pp++)
-			{
-				const int p = partIndices[pp];
-
-				CTF ctf;
-				ctf.readByGroup(mdt, obsModel, p);
-
-				const Complex* obsPtr  = MULTIDIM_ARRAY(obs[p].data);
-				const Complex* predPtr = MULTIDIM_ARRAY(pred[p].data);
-
-				for (int y = 0; y < so; y++)
+				double X = static_cast<double>(x) / as;
+				double Y = yf_as;
+				if (hasMag)
 				{
-					// Exact stock Nyquist convention: y < sh[og] ? y : y - s[og]
-					const double yf_as = static_cast<double>(y < sho ? y : y - so) / as;
-					const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(sho);
+					const double XX = m00 * X + m01 * Y;
+					const double YY = m10 * X + m11 * Y;
+					X = XX;
+					Y = YY;
+				}
 
-					for (int x = 0; x < sho; x++)
-					{
-						double X = static_cast<double>(x) / as;
-						double Y = yf_as;
-						if (hasMag)
-						{
-							const double XX = m00 * X + m01 * Y;
-							const double YY = m10 * X + m11 * Y;
-							X = XX;
-							Y = YY;
-						}
+				const size_t idx = rowOff + static_cast<size_t>(x);
+				RFLOAT mAxx = 0.0, mAxy = 0.0, mAyy = 0.0, mBx = 0.0, mBy = 0.0;
 
-						const double gamma_i = ctf.getLowOrderGammaNoMag(X, Y);
-						double sg, cg;
-						SINCOS(gamma_i, &sg, &cg);
+				for (int pp = 0; pp < pc; pp++)
+				{
+					const double gamma_i = ctfs[pp].getLowOrderGammaNoMag(X, Y);
+					double sg, cg;
+					SINCOS(gamma_i, &sg, &cg);
 
-						const size_t idx = rowOff + static_cast<size_t>(x);
-						const Complex zobs = obsPtr[idx];
-						const Complex zprd = predPtr[idx];
+					const Complex zobs = obsPtrs[pp][idx];
+					const Complex zprd = predPtrs[pp][idx];
 
-						const double zz = zobs.real * zprd.real + zobs.imag * zprd.imag;
-						const double nr = zprd.real * zprd.real + zprd.imag * zprd.imag;
+					const double zz = zobs.real * zprd.real + zobs.imag * zprd.imag;
+					const double nr = zprd.real * zprd.real + zprd.imag * zprd.imag;
 
-						Axx_t[idx] += nr * sg * sg;
-						Axy_t[idx] += nr * cg * sg;
-						Ayy_t[idx] += nr * cg * cg;
+					mAxx += nr * sg * sg;
+					mAxy += nr * cg * sg;
+					mAyy += nr * cg * cg;
 
-						bx_t[idx] -= zz * sg;
-						by_t[idx] -= zz * cg;
-					}
+					mBx -= zz * sg;
+					mBy -= zz * cg;
+				}
+
+				if (accumulateIntoRam)
+				{
+					dstAxx[idx] += mAxx;
+					dstAxy[idx] += mAxy;
+					dstAyy[idx] += mAyy;
+					dstBx[idx]  += mBx;
+					dstBy[idx]  += mBy;
+				}
+				else
+				{
+					dstAxx[idx] = mAxx;
+					dstAxy[idx] = mAxy;
+					dstAyy[idx] = mAyy;
+					dstBx[idx]  = mBx;
+					dstBy[idx]  = mBy;
 				}
 			}
 		}
 
 		if (!write_temp_files)
 		{
-			RFLOAT* dstAxx = MULTIDIM_ARRAY(AxxAcc_ram[og].data);
-			RFLOAT* dstAxy = MULTIDIM_ARRAY(AxyAcc_ram[og].data);
-			RFLOAT* dstAyy = MULTIDIM_ARRAY(AyyAcc_ram[og].data);
-			RFLOAT* dstBx  = MULTIDIM_ARRAY(bxAcc_ram[og].data);
-			RFLOAT* dstBy  = MULTIDIM_ARRAY(byAcc_ram[og].data);
-
-			#pragma omp parallel for num_threads(nt)
-			for (size_t i = 0; i < nPix; i++)
-			{
-				RFLOAT sAxx = dstAxx[i], sAxy = dstAxy[i], sAyy = dstAyy[i];
-				RFLOAT sBx  = dstBx[i],  sBy  = dstBy[i];
-				for (int t = 0; t < actual_nt; t++)
-				{
-					sAxx += MULTIDIM_ARRAY(tl_Axx[t].data)[i];
-					sAxy += MULTIDIM_ARRAY(tl_Axy[t].data)[i];
-					sAyy += MULTIDIM_ARRAY(tl_Ayy[t].data)[i];
-					sBx  += MULTIDIM_ARRAY(tl_bx[t].data)[i];
-					sBy  += MULTIDIM_ARRAY(tl_by[t].data)[i];
-				}
-				dstAxx[i] = sAxx;
-				dstAxy[i] = sAxy;
-				dstAyy[i] = sAyy;
-				dstBx[i]  = sBx;
-				dstBy[i]  = sBy;
-			}
 			groupUsed_ram[og] = 1;
 		}
 		else
 		{
-			Image<RFLOAT>
-				AxxSum(sho, so), AxySum(sho, so), AyySum(sho, so),
-				bxSum(sho, so), bySum(sho, so);
-
-			RFLOAT* dstAxx = MULTIDIM_ARRAY(AxxSum.data);
-			RFLOAT* dstAxy = MULTIDIM_ARRAY(AxySum.data);
-			RFLOAT* dstAyy = MULTIDIM_ARRAY(AyySum.data);
-			RFLOAT* dstBx  = MULTIDIM_ARRAY(bxSum.data);
-			RFLOAT* dstBy  = MULTIDIM_ARRAY(bySum.data);
-
-			#pragma omp parallel for num_threads(nt)
-			for (size_t i = 0; i < nPix; i++)
-			{
-				RFLOAT sAxx = 0.0, sAxy = 0.0, sAyy = 0.0, sBx = 0.0, sBy = 0.0;
-				for (int t = 0; t < actual_nt; t++)
-				{
-					sAxx += MULTIDIM_ARRAY(tl_Axx[t].data)[i];
-					sAxy += MULTIDIM_ARRAY(tl_Axy[t].data)[i];
-					sAyy += MULTIDIM_ARRAY(tl_Ayy[t].data)[i];
-					sBx  += MULTIDIM_ARRAY(tl_bx[t].data)[i];
-					sBy  += MULTIDIM_ARRAY(tl_by[t].data)[i];
-				}
-				dstAxx[i] = sAxx;
-				dstAxy[i] = sAxy;
-				dstAyy[i] = sAyy;
-				dstBx[i]  = sBx;
-				dstBy[i]  = sBy;
-			}
-
 			writeMicrographResults(mdt, og, AxxSum, AxySum, AyySum, bxSum, bySum);
 		}
 	}

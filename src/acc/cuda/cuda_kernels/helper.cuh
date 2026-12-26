@@ -145,6 +145,8 @@ __global__ void cuda_kernel_collect2jobs(	XFLOAT *g_oo_otrans_x,          // otr
 		g_thr_wsum_prior_offsety_class[bid] = oy_acc;
 		if (DATA3D)
 			g_thr_wsum_prior_offsetz_class[bid] = oz_acc;
+		else
+			g_thr_wsum_prior_offsetz_class[bid] = (XFLOAT)0;
 	}
 }
 
