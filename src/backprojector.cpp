@@ -2960,8 +2960,8 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 			my_exec = default_exec;
 		std::string command = std::string(my_exec) + " " + fn_star;
 		// Auto-forward active --gpu device IDs to SIDESPLITTER_GPU when unset (CLI convenience, thread-safe prefix).
-		// Set RELION_SIDESPLITTER_AUTO_GPU=0 to disable, or set SIDESPLITTER_GPU explicitly (e.g. SIDESPLITTER_GPU=none).
-		const bool allow_auto_gpu = neon_env::flag("RELION_SIDESPLITTER_AUTO_GPU", true);
+		// Boolean 0|1 switch (honors RELION_STOCK_PARITY=1 -> 0); set SIDESPLITTER_GPU explicitly (e.g. none) to override.
+		const bool allow_auto_gpu = (neon_env::mode("RELION_SIDESPLITTER_AUTO_GPU", 1, 1) > 0);
 		if (allow_auto_gpu && !ext_gpu_spec.empty() && getenv("SIDESPLITTER_GPU") == NULL)
 		{
 			bool safe_spec = (ext_gpu_spec.front() >= '0' && ext_gpu_spec.front() <= '9' &&

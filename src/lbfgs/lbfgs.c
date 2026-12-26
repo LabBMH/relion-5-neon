@@ -279,6 +279,11 @@ int lbfgs(
     cd.proc_evaluate = proc_evaluate;
     cd.proc_progress = proc_progress;
 
+#ifdef LBFGS_ANSI_HAS_OPT_REFRESH
+    /* Refresh cached L-BFGS OpenMP env switch once per lbfgs() call (zero hot-path getenv). */
+    lbfgs_ansi_opt_refresh();
+#endif
+
 #if     defined(USE_SSE) && (defined(__SSE__) || defined(__SSE2__))
     /* Round out the number of variables. */
     n = round_out_variables(n);

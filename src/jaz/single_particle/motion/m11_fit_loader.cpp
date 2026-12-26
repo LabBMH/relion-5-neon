@@ -31,12 +31,6 @@ namespace
 		return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	}
 
-	bool envIs(const char* name, const char* value)
-	{
-		const char* v = std::getenv(name);
-		return v && std::strcmp(v, value) == 0;
-	}
-
 	uint64_t splitmix64(uint64_t x)
 	{
 		x += 0x9E3779B97F4A7C15ULL;
@@ -808,11 +802,11 @@ bool M11FitLoader::loadImpl(
 
 	const RFLOAT hot = mh.hotCutoff;
 	const float* gainF = 0;
-	if (gain && !(hot > 0.0) && !envIs("RELION_M11_GAINF", "0") && mh.cpuGainEntry())
+	if (gain && !(hot > 0.0) && neon_env::flag("RELION_M11_GAINF", true) && mh.cpuGainEntry())
 	{
 		gainF = mh.cpuGainEntry()->floatCopy(nthreads);
 	}
-	const bool stockRng = envIs("RELION_M11_STOCK_RNG", "1");
+	const bool stockRng = neon_env::stockParity() || neon_env::flagNonParity("RELION_M11_STOCK_RNG", false);
 	const bool fastFFT = fastOut != 0 || fastExtraction();
 
 	const int T = std::max(1, nthreads);
@@ -1176,11 +1170,11 @@ bool M11FitLoader::recombine(
 
 	const RFLOAT hot = mh.hotCutoff;
 	const float* gainF = 0;
-	if (gain && !(hot > 0.0) && !envIs("RELION_M11_GAINF", "0") && mh.cpuGainEntry())
+	if (gain && !(hot > 0.0) && neon_env::flag("RELION_M11_GAINF", true) && mh.cpuGainEntry())
 	{
 		gainF = mh.cpuGainEntry()->floatCopy(nthreads);
 	}
-	const bool stockRng = envIs("RELION_M11_STOCK_RNG", "1");
+	const bool stockRng = neon_env::stockParity() || neon_env::flagNonParity("RELION_M11_STOCK_RNG", false);
 	const uint64_t movieKey = hashString(mh.cpuMovieName());
 
 	// window origins without the track (SpaExtraction::extractMovieStackFS)

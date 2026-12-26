@@ -527,8 +527,8 @@ CMAKE_ARGS=(
     -B "${BUILD_DIR}"
     "${CMAKE_GEN_ARGS[@]}"
     -DCMAKE_BUILD_TYPE=Release
-    "-DCMAKE_C_FLAGS_RELEASE=-O3 -march=native"
-    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -march=native"
+    "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -march=native"
+    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -march=native"
     "-DGUI=$([[ "${BUILD_GUI}" -eq 1 ]] && echo ON || echo OFF)"
 )
 
@@ -592,12 +592,23 @@ FINAL_BIN="${FINAL_BIN:-${BUILD_DIR}/bin}"
 if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
     echo ""
     echo "=== Step $([[ "${WITH_TOOLS}" -eq 1 ]] && echo "3/3" || echo "2/2"): Validating Installation ==="
+    HAS_GPU_RUNTIME=0
+    if [[ "${CPU_ONLY}" -eq 0 ]] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+        HAS_GPU_RUNTIME=1
+    fi
     if [[ "${BUILD_TESTS}" -eq 1 ]]; then
-        run_cmd "${BUILD_DIR}/bin/tests"
+        if [[ "${HAS_GPU_RUNTIME}" -eq 1 ]]; then
+            run_cmd "${BUILD_DIR}/bin/tests"
+        else
+            run_cmd "${BUILD_DIR}/bin/tests" "~[gpu]"
+        fi
     fi
     VERIFY_ARGS=()
-    if [[ "${CPU_ONLY}" -eq 1 ]]; then
+    if [[ "${CPU_ONLY}" -eq 1 || "${HAS_GPU_RUNTIME}" -eq 0 ]]; then
         VERIFY_ARGS+=(--no-gpu)
+    fi
+    if [[ "${BUILD_GUI}" -eq 0 ]]; then
+        VERIFY_ARGS+=(--no-gui)
     fi
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "[dry-run] NEON_BIN=${FINAL_BIN} ${REPO_DIR}/neon_tools/verify_relion_neon.sh ${VERIFY_ARGS[*]}"

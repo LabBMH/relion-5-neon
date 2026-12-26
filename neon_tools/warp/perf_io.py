@@ -175,12 +175,21 @@ def _read_proc_io() -> tuple[int, int]:
 
 
 def _query_max_gpu_used_mib() -> float:
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip().lower() in ("", "nodevfiles", "-1", "none"):
+        return 0.0
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
         return 0.0
     try:
+        cmd = [nvidia_smi]
+        if cvd is not None and cvd.strip():
+            devs = ",".join(tok.strip() for tok in cvd.split(",") if tok.strip())
+            if devs:
+                cmd.extend(["-i", devs])
+        cmd.extend(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
         proc = subprocess.run(
-            [nvidia_smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=3,

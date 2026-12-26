@@ -40,7 +40,7 @@ namespace cpu_refine
 
 // Runtime toggles (all forced to 0 under RELION_STOCK_PARITY=1)
 inline int alignDiff2Mode() { return cpu_sa::readEnvMode("RELION_CPU_ALIGN_DIFF2", 1); }
-inline int alignWsumMode()  { return cpu_sa::readEnvMode("RELION_CPU_ALIGN_WSUM", 1); }
+inline int alignWsumMode()  { return neon_env::mode("RELION_CPU_ALIGN_WSUM", 1, 1); }
 inline int hybridBpMode()   { return cpu_sa::readEnvMode("RELION_CPU_HYBRID_BP", 1); }
 inline int weightOptMode()  { return cpu_sa::readEnvMode("RELION_CPU_WEIGHT_OPT", 1); }
 
@@ -53,7 +53,7 @@ inline double clampNonNegativeDiff2(double d2)
 		return (d2 > 0.0) ? d2 : std::numeric_limits<double>::quiet_NaN();
 	return (d2 > 0.0) ? d2 : 0.0;
 }
-inline int mstepOptMode()   { return cpu_sa::readEnvMode("RELION_CPU_MSTEP_OPT", 1); }
+inline int mstepOptMode()   { return neon_env::mode("RELION_CPU_MSTEP_OPT", 1, 1); }
 
 // Exact analytic 2x2 inverse scaled by `scale`: Ainv = scale * A^{-1}
 inline bool computeScaledAinv2x2(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT a[4])

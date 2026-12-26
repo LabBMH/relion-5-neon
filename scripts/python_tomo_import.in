@@ -26,6 +26,31 @@ if [ ! -x "$python_executable" ]; then
     fi
 fi
 
+# Prefer installed or source RELION-5 Neon tomography_python_programs unless RELION_STOCK_PARITY is set
+_neon_stock_parity() {
+    local v="${RELION_STOCK_PARITY:-}"
+    v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$v" in
+        ""|"0"|"false"|"no"|"off"|"n"|"f") return 1 ;;
+        "1"|"true"|"yes"|"on"|"y"|"t") return 0 ;;
+        *)
+            if [[ "$v" =~ ^[+-]?[0-9]+$ ]] && [[ "${v#[+-]}" =~ [1-9] ]]; then
+                return 0
+            fi
+            return 1
+            ;;
+    esac
+}
+if ! _neon_stock_parity; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -d "@CMAKE_SOURCE_DIR@/src/tomography_python_programs" ]; then
+        export PYTHONPATH="@CMAKE_SOURCE_DIR@/src${PYTHONPATH:+:$PYTHONPATH}"
+    fi
+    if [ -d "${SCRIPT_DIR}/../share/relion/python/tomography_python_programs" ]; then
+        export PYTHONPATH="${SCRIPT_DIR}/../share/relion/python${PYTHONPATH:+:$PYTHONPATH}"
+    fi
+fi
+
 # Run the Python script with forwarded arguments
 "$python_executable" -c "from tomography_python_programs.import_tilt_series import cli; exit(cli())" "$@"
 

@@ -45,26 +45,59 @@ def _set_pdeathsig():
 
 
 def _resolve_devices(gpu_arg):
-    """Resolve assigned GPU device list strictly adhering to RELION's --gpu specification."""
+    """Resolve assigned GPU device list adhering to RELION's --gpu specification and SLURM masks."""
+    raw = "" if gpu_arg is None else str(gpu_arg).strip()
+    if raw.lower() in ("cpu", "none", "nodevfiles", "off"):
+        return ["cpu"]
+    numbers = re.findall(r"-?\d+", raw) if raw else []
+    if any(int(n_str) < 0 for n_str in numbers):
+        return ["cpu"]
+
     if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        print(
+            f"WARNING [relion_blush.daemon]: Requested GPU '{raw or 'auto'}' but CUDA is unavailable "
+            "(0 visible devices); falling back to CPU.",
+            file=sys.stderr,
+            flush=True,
+        )
         return ["cpu"]
 
     device_count = torch.cuda.device_count()
-    if gpu_arg is None or gpu_arg == "":
+    if raw == "":
         return [f"cuda:{i}" for i in range(device_count)]
 
-    numbers = re.findall(r"-?\d+", str(gpu_arg))
     devices = []
     seen = set()
+    oob = []
     for n_str in numbers:
         n = int(n_str)
-        if n < 0:
-            return ["cpu"]
-        if n < device_count and n not in seen:
-            seen.add(n)
-            devices.append(f"cuda:{n}")
+        if n < device_count:
+            if n not in seen:
+                seen.add(n)
+                devices.append(f"cuda:{n}")
+        else:
+            oob.append(n)
 
-    return devices if devices else ["cpu"]
+    if not devices and oob and device_count == 1:
+        print(
+            f"NOTE [relion_blush.daemon]: Requested GPU {oob[0]} exceeds visible CUDA device "
+            f"count (1; CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')!r}); "
+            "remapping cleanly to cuda:0.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ["cuda:0"]
+
+    if not devices:
+        print(
+            f"WARNING [relion_blush.daemon]: Requested GPU '{raw}' matched no visible CUDA devices "
+            f"(device_count={device_count}); falling back to CPU.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ["cpu"]
+
+    return devices
 
 
 class _ModelCache:

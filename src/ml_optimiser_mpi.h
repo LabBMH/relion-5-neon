@@ -56,11 +56,14 @@ public:
     int mpi_max_follower_gpu_thr = 0;
     int mpi_local_node_ranks = 0;
 
-	/** Destructor, calls MPI_Finalize */
+	/** Destructor, releases persistent MPI pinned staging before MPI_Finalize */
     ~MlOptimiserMpi()
     {
+        releaseMpiPinnedStage();
         delete node;
     }
+
+    void releaseMpiPinnedStage();
 
     /** Read
      * This could take care of mpi-parallelisation-dependent variables

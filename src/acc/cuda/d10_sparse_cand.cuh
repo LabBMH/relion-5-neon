@@ -39,12 +39,8 @@ inline int mode()
 
 inline float window()
 {
-	static const float w = []() {
-		const char *e = std::getenv("RELION_D10_WINDOW");
-		float v = (e && *e) ? (float)std::atof(e) : 40.0f;
-		return (v >= 20.0f) ? v : 40.0f;
-	}();
-	return w;
+	const double v = NEON_ENV_CACHED_DOUBLE("RELION_D10_WINDOW", 40.0, -1e9, 1e9, false);
+	return (v >= 20.0) ? static_cast<float>(v) : 40.0f;
 }
 
 struct ClassSlice

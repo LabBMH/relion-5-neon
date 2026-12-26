@@ -19,6 +19,7 @@
  ***************************************************************************/
 #include "src/ctffind_runner_mpi.h"
 #include "src/mpi_shm_util.h"
+#include "src/neon_env.h"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -254,7 +255,8 @@ void CtffindRunnerMpi::run()
 		MPI_Comm_rank(shm_comm, &local_rank);
 		MPI_Comm_size(shm_comm, &local_size);
 
-		const bool shm_ready           = relion_mpi::canAllocateSharedWindow(shm_comm, sizeof(CtffindShmSharedState));
+		const bool shm_ready           = !neon_env::stockParity()
+		                               && relion_mpi::canAllocateSharedWindow(shm_comm, sizeof(CtffindShmSharedState));
 		const int  io_slots            = getCtffindIoThreads();
 
 		MPI_Win shm_win = MPI_WIN_NULL;

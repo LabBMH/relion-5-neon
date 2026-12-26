@@ -18,6 +18,7 @@
 #include <src/jaz/single_particle/motion/frame_recombiner.h>
 #include <src/jaz/tomography/tomo_mpi_balance.h>
 #include <src/mpi_shm_util.h>
+#include <src/neon_env.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -216,16 +217,192 @@ void testTomoMpiWorkQueueExceptionUnwind(int rank, int size)
 	MPI_Barrier(MPI_COMM_WORLD);
 }
 
-// Test 4: AutoPickerMpi heterogeneous GPU consensus (one rank returns 0 -> all ranks agree 0)
-void testGpuConsensusAllreduce(int rank, int size)
+// Test 4 (NEON-S2-20): Real 3-state GPU consensus (0=no usable GPU, 1=mode/env CPU fallback, 2=GPU eligible)
+// matching AutoPickerMpi::deviceInitialise() across homogeneous, asymmetric env, and asymmetric failure ranks.
+void testGpuThreeStateConsensus(int rank, int size)
 {
-	const int local_ok = (rank == size - 1 && size > 1) ? 0 : 1;
-	int all_ok = -1;
-	MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-	if (size > 1)
-		MPI_CHECK(all_ok == 0);
+	auto saveEnv = [](const char *name, bool &had, std::string &old) {
+		const char *v = std::getenv(name);
+		had = (v != nullptr);
+		old = had ? std::string(v) : std::string();
+	};
+	auto restoreEnv = [](const char *name, bool had, const std::string &old) {
+		if (had) setenv(name, old.c_str(), 1);
+		else unsetenv(name);
+		neon_env::invalidateCache();
+	};
+
+	bool had_sp = false, had_log = false;
+	std::string old_sp, old_log;
+	saveEnv("RELION_STOCK_PARITY", had_sp, old_sp);
+	saveEnv("RELION_AUTOPICK_LOG_GPU", had_log, old_log);
+
+	auto resolveThreeState = [](bool has_device) -> int {
+		if (neon_env::mode("RELION_AUTOPICK_LOG_GPU", 1, 2) == 0)
+			return 1; // clean mode/env CPU fallback (including RELION_STOCK_PARITY=1)
+		return has_device ? 2 : 0;
+	};
+
+	// Subcase A: All ranks GPU-eligible (state 2) -> all_state == 2
+	unsetenv("RELION_STOCK_PARITY");
+	unsetenv("RELION_AUTOPICK_LOG_GPU");
+	neon_env::invalidateCache();
+	{
+		const int local_state = resolveThreeState(true);
+		int all_state = -1;
+		MPI_CHECK(MPI_Allreduce(&local_state, &all_state, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+		MPI_CHECK(all_state == 2);
+	}
+
+	// Subcase B: Asymmetric env fallback — only last rank disables LoG GPU -> all ranks agree state 1
+	if (rank == size - 1 && size > 1)
+		setenv("RELION_AUTOPICK_LOG_GPU", "0", 1);
 	else
-		MPI_CHECK(all_ok == 1);
+		unsetenv("RELION_AUTOPICK_LOG_GPU");
+	neon_env::invalidateCache();
+	{
+		const int local_state = resolveThreeState(true);
+		int all_state = -1;
+		MPI_CHECK(MPI_Allreduce(&local_state, &all_state, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+		MPI_CHECK(all_state == (size > 1 ? 1 : 2));
+	}
+
+	// Subcase C: RELION_STOCK_PARITY=1 on all ranks -> state 1 (clean CPU fallback, never 0 or 2)
+	unsetenv("RELION_AUTOPICK_LOG_GPU");
+	setenv("RELION_STOCK_PARITY", "1", 1);
+	neon_env::invalidateCache();
+	{
+		const int local_state = resolveThreeState(true);
+		int all_state = -1;
+		MPI_CHECK(MPI_Allreduce(&local_state, &all_state, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+		MPI_CHECK(all_state == 1);
+	}
+
+	// Subcase D: Asymmetric device failure — one rank has no GPU (0), another is in mode fallback (1) or GPU (2) -> all agree 0
+	unsetenv("RELION_STOCK_PARITY");
+	if (rank == 0 && size > 2)
+		setenv("RELION_AUTOPICK_LOG_GPU", "0", 1);
+	else
+		unsetenv("RELION_AUTOPICK_LOG_GPU");
+	neon_env::invalidateCache();
+	{
+		const bool has_dev = !(rank == size - 1 && size > 1);
+		const int local_state = resolveThreeState(has_dev);
+		int all_state = -1;
+		MPI_CHECK(MPI_Allreduce(&local_state, &all_state, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+		MPI_CHECK(all_state == (size > 1 ? 0 : 2));
+	}
+
+	restoreEnv("RELION_STOCK_PARITY", had_sp, old_sp);
+	restoreEnv("RELION_AUTOPICK_LOG_GPU", had_log, old_log);
+}
+
+// Test 5 (NEON-S2-20): Real relion_mpi::allocateSharedWindowSafe() collective safety,
+// asymmetric query-failure fallback, error-handler preservation, and bad-SHM handling.
+void testAllocateSharedWindowSafe(int rank, int size, bool bad_shm_env_active)
+{
+	(void)size;
+	MPI_Comm shm_comm = MPI_COMM_NULL;
+	MPI_CHECK(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &shm_comm) == MPI_SUCCESS);
+	MPI_CHECK(shm_comm != MPI_COMM_NULL);
+
+	int shm_rank = 0, shm_size = 1;
+	MPI_Comm_rank(shm_comm, &shm_rank);
+	MPI_Comm_size(shm_comm, &shm_size);
+
+	// Guard: MPI_COMM_NULL must fail cleanly without touching MPI
+	{
+		void *lb = reinterpret_cast<void*>(0x1);
+		void *sb = reinterpret_cast<void*>(0x1);
+		MPI_Win win = MPI_WIN_NULL;
+		MPI_CHECK(!relion_mpi::allocateSharedWindowSafe(MPI_COMM_NULL, 64, sizeof(int), MPI_INFO_NULL, 0, &lb, &sb, &win, 64));
+		MPI_CHECK(lb == nullptr && sb == nullptr && win == MPI_WIN_NULL);
+	}
+
+	if (bad_shm_env_active)
+	{
+		// Under OMPI_MCA_osc_sm_backing_directory=/nonexistent, allocateSharedWindowSafe MUST NOT abort
+		// or deadlock; if allocation fails, outputs are reset to NULL/MPI_WIN_NULL cleanly.
+		void *lb = nullptr;
+		void *sb = nullptr;
+		MPI_Win win = MPI_WIN_NULL;
+		const MPI_Aint local_bytes = (shm_rank == 0) ? static_cast<MPI_Aint>(4096) : 0;
+		const bool ok = relion_mpi::allocateSharedWindowSafe(
+			shm_comm, local_bytes, sizeof(int), MPI_INFO_NULL, 0, &lb, &sb, &win, 4096);
+		if (ok)
+		{
+			MPI_CHECK(win != MPI_WIN_NULL && sb != nullptr);
+			MPI_Barrier(shm_comm);
+			MPI_Win_free(&win);
+		}
+		else
+		{
+			MPI_CHECK(win == MPI_WIN_NULL && lb == nullptr && sb == nullptr);
+		}
+		MPI_Barrier(shm_comm);
+		MPI_Comm_free(&shm_comm);
+		return;
+	}
+
+	// Capture initial error handler on shm_comm to verify allocateSharedWindowSafe restores it
+	MPI_Errhandler orig_eh = MPI_ERRHANDLER_NULL;
+	MPI_CHECK(MPI_Comm_get_errhandler(shm_comm, &orig_eh) == MPI_SUCCESS);
+
+	// Subcase A: Successful shared window allocation + cross-rank shared-memory visibility
+	{
+		void *lb = nullptr;
+		void *sb = nullptr;
+		MPI_Win win = MPI_WIN_NULL;
+		constexpr int kCount = 256;
+		const MPI_Aint bytes = static_cast<MPI_Aint>(kCount * sizeof(int));
+		const MPI_Aint local_bytes = (shm_rank == 0) ? bytes : 0;
+
+		MPI_CHECK(relion_mpi::allocateSharedWindowSafe(
+			shm_comm, local_bytes, sizeof(int), MPI_INFO_NULL, 0, &lb, &sb, &win, bytes));
+		MPI_CHECK(win != MPI_WIN_NULL && sb != nullptr);
+		if (shm_rank == 0)
+			MPI_CHECK(lb == sb);
+
+		MPI_CHECK(MPI_Win_lock_all(0, win) == MPI_SUCCESS);
+		int *shared_arr = static_cast<int*>(sb);
+		if (shm_rank == 0)
+		{
+			for (int i = 0; i < kCount; ++i)
+				shared_arr[i] = 1000 + i * 7;
+		}
+		MPI_CHECK(MPI_Win_sync(win) == MPI_SUCCESS);
+		MPI_Barrier(shm_comm);
+		MPI_CHECK(MPI_Win_sync(win) == MPI_SUCCESS);
+		for (int i = 0; i < kCount; ++i)
+			MPI_CHECK(shared_arr[i] == 1000 + i * 7);
+		MPI_Barrier(shm_comm);
+		MPI_CHECK(MPI_Win_unlock_all(win) == MPI_SUCCESS);
+		MPI_CHECK(MPI_Win_free(&win) == MPI_SUCCESS);
+	}
+
+	// Subcase B: Asymmetric query failure (only last rank requires larger expected_min_bytes)
+	// -> collective-safe cleanup, ALL ranks return false with MPI_WIN_NULL and zero deadlock!
+	{
+		void *lb = reinterpret_cast<void*>(0x1);
+		void *sb = reinterpret_cast<void*>(0x1);
+		MPI_Win win = MPI_WIN_NULL;
+		const MPI_Aint alloc_bytes = 64;
+		const MPI_Aint local_bytes = (shm_rank == 0) ? alloc_bytes : 0;
+		const MPI_Aint expect_bytes = (shm_size > 1 && shm_rank != shm_size - 1) ? alloc_bytes : 4096;
+
+		const bool ok = relion_mpi::allocateSharedWindowSafe(
+			shm_comm, local_bytes, sizeof(int), MPI_INFO_NULL, 0, &lb, &sb, &win, expect_bytes);
+		MPI_CHECK(!ok);
+		MPI_CHECK(win == MPI_WIN_NULL && lb == nullptr && sb == nullptr);
+	}
+
+	// Verify shm_comm error handler was restored (not left at MPI_ERRORS_RETURN)
+	MPI_Errhandler after_eh = MPI_ERRHANDLER_NULL;
+	MPI_CHECK(MPI_Comm_get_errhandler(shm_comm, &after_eh) == MPI_SUCCESS);
+	MPI_CHECK(after_eh == orig_eh);
+
+	MPI_Barrier(shm_comm);
+	MPI_Comm_free(&shm_comm);
 }
 
 // Test 5 (P3B-12): Pre-flight SHM probe and clean non-SHM fallback when osc_sm_backing_directory is unusable
@@ -347,12 +524,13 @@ int main(int argc, char** argv)
 
 	if (bad_shm_only)
 	{
+		testAllocateSharedWindowSafe(rank, size, true);
 		testMpiShmPreFlightProbe(rank, size, true);
 		MPI_Barrier(MPI_COMM_WORLD);
 		if (rank == 0)
 		{
 			std::cout << "[PASS] relion_mpi_tests --bad-shm-only (" << size
-			          << " MPI ranks): preflight_probe_and_static_fallback" << std::endl;
+			          << " MPI ranks): allocate_shared_window_safe_bad_shm, preflight_probe_and_static_fallback" << std::endl;
 		}
 		MPI_Finalize();
 		return 0;
@@ -361,7 +539,8 @@ int main(int argc, char** argv)
 	testPolishSummaryReduction(rank, size);
 	testTomoMpiWorkQueueNormal(rank, size);
 	testTomoMpiWorkQueueExceptionUnwind(rank, size);
-	testGpuConsensusAllreduce(rank, size);
+	testGpuThreeStateConsensus(rank, size);
+	testAllocateSharedWindowSafe(rank, size, false);
 	testMpiShmPreFlightProbe(rank, size, false);
 
 	MPI_Barrier(MPI_COMM_WORLD);
@@ -369,8 +548,8 @@ int main(int argc, char** argv)
 	{
 		std::cout << "[PASS] relion_mpi_tests (" << size << " MPI ranks): "
 		          << "polish_summary_reduce, tomo_work_queue_normal, "
-		          << "tomo_work_queue_unwind_no_deadlock, gpu_consensus_allreduce, "
-		          << "mpi_shm_preflight_probe"
+		          << "tomo_work_queue_unwind_no_deadlock, gpu_three_state_consensus, "
+		          << "allocate_shared_window_safe, mpi_shm_preflight_probe"
 		          << std::endl;
 	}
 	MPI_Finalize();

@@ -69,6 +69,60 @@ struct Cache
 	double cmax_sig = 0, cmax_rel = 0, cmax_all = 0;
 	unsigned long long cequal = 0, cuntouched = 0, cequal2 = 0;
 	double cmax_rel2 = 0, fmax_sig = 0, fmax_rel = 0;
+	void releaseDevice(int dev)
+	{
+		int cur_dev = -1;
+		cudaError_t err = cudaGetDevice(&cur_dev);
+		if (err == cudaErrorCudartUnloading)
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			for (auto it = lists.begin(); it != lists.end(); )
+			{
+				if (dev < 0 || std::get<0>(it->first) == dev)
+					it = lists.erase(it);
+				else
+					++it;
+			}
+			return;
+		}
+		if (err != cudaSuccess)
+		{
+			cudaGetLastError();
+			cur_dev = -1;
+		}
+		std::lock_guard<std::mutex> lk(mu);
+		for (auto it = lists.begin(); it != lists.end(); )
+		{
+			const int entry_dev = std::get<0>(it->first);
+			if (dev < 0 || entry_dev == dev)
+			{
+				if (it->second.d != nullptr)
+				{
+					bool switched = false;
+					if (entry_dev >= 0 && entry_dev != cur_dev)
+					{
+						if (cudaSetDevice(entry_dev) == cudaSuccess)
+							switched = true;
+						else
+							cudaGetLastError();
+					}
+					(void)cudaFree(const_cast<unsigned *>(it->second.d));
+					cudaGetLastError();
+					if (switched && cur_dev >= 0)
+					{
+						(void)cudaSetDevice(cur_dev);
+						cudaGetLastError();
+					}
+				}
+				it = lists.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+
 	~Cache()
 	{
 		if (calls + bypass > 0)
@@ -83,10 +137,17 @@ struct Cache
 			std::fprintf(stderr, "I93_%s_CHECK calls=%llu consumed_values=%llu bitwise_equal=%llu max_dev/max=%.6g untouched_nonzero=%llu"
 			             " floor(full vs full): bitwise_equal=%llu max_dev/max=%.6g\n",
 			             name, ccalls, cvalues, cequal, cmax_rel, cuntouched, cequal2, cmax_rel2);
+		releaseDevice(-1);
 	}
 };
 inline Cache &cache() { static Cache c("D2CACT", d2cMode); return c; }
 inline Cache &wcache() { static Cache c("WAVGACT", wavgMode); return c; }
+
+inline void releaseDevice(int dev)
+{
+	cache().releaseDevice(dev);
+	wcache().releaseDevice(dev);
+}
 
 // Active pixels {i < P : act(arr[i])}, packed in increasing order. Returns nullptr when compaction does not apply.
 template <typename R, typename Pred>

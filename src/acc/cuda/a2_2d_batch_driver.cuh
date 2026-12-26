@@ -61,14 +61,12 @@ namespace a2_2d {
 
 inline int envInt(const char *name, int dflt)
 {
-	const char *s = std::getenv(name);
-	return (s && *s) ? std::atoi(s) : dflt;
+	return neon_env::intVal(name, dflt, -1000000000, 1000000000, false);
 }
 
 inline double envDouble(const char *name, double dflt)
 {
-	const char *s = std::getenv(name);
-	return (s && *s) ? std::atof(s) : dflt;
+	return neon_env::doubleVal(name, dflt, -1e300, 1e300, false);
 }
 
 inline int mode()
@@ -87,34 +85,25 @@ inline bool e1Checking() { return e1Mode() == 2; }
 
 inline int batchSize()
 {
-	static const int b = []() {
-		int v = envInt("RELION_A2_2D_BATCH", 16);
-		if (v < 2) v = 2;
-		if (v > 32) v = 32;
-		return v;
-	}();
-	return b;
+	return NEON_ENV_CACHED_INT("RELION_A2_2D_BATCH", 16, 2, 32, false);
 }
 
 // Optional explicit MiB cap (0 = auto-dynamic against actual free VRAM so 24 GiB+ GPUs keep
 // the full (K_active * O) x Pk matrix resident without unnecessary tiling while 11-12 GiB GPUs tile cleanly).
 inline size_t maxCacheBytes()
 {
-	static const size_t b = []() {
-		const int mb = envInt("RELION_A2_2D_MAX_MB", 0);
-		return (mb > 0) ? ((size_t)mb << 20) : (size_t)0;
-	}();
-	return b;
+	const int mb = NEON_ENV_CACHED_INT("RELION_A2_2D_MAX_MB", 0, 0, 1048576, false);
+	return (mb > 0) ? ((size_t)mb << 20) : (size_t)0;
 }
 
 inline int tf32On()      { return neon_env::mode("RELION_A2_2D_TF32", 1, 1); }
-inline int tf32MinPk()   { static const int v = envInt("RELION_A2_2D_TF32_MIN_PK", 3072); return v; }
+inline int tf32MinPk()   { return NEON_ENV_CACHED_INT("RELION_A2_2D_TF32_MIN_PK", 3072, 0, 100000000, false); }
 inline int ccTf32On()    { return neon_env::mode("RELION_A2_2D_CC_TF32", 0, 1); }
 inline int rescoreOn()   { return neon_env::mode("RELION_A2_2D_RESCORE", 1, 1); }
-inline float window()    { static const float v = (float)envDouble("RELION_A2_2D_WINDOW", 30.0); return v; }
-inline int rescoreCap()  { static const int v = std::max(256, envInt("RELION_A2_2D_RESCORE_CAP", 32768)); return v; }
+inline float window()    { return static_cast<float>(NEON_ENV_CACHED_DOUBLE("RELION_A2_2D_WINDOW", 30.0, 0.0, 1e9, false)); }
+inline int rescoreCap()  { return NEON_ENV_CACHED_INT("RELION_A2_2D_RESCORE_CAP", 32768, 256, 100000000, false); }
 inline int kcompactOn()  { return neon_env::mode("RELION_A2_2D_KCOMPACT", 1, 1); }
-inline int verbose()     { static const int v = envInt("RELION_A2_2D_VERBOSE", 0); return v; }
+inline int verbose()     { return NEON_ENV_CACHED_INT("RELION_A2_2D_VERBOSE", 0, 0, 100, false); }
 
 inline bool stockParityOn()
 {

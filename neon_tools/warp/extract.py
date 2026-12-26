@@ -28,6 +28,7 @@ from .perf_io import (
     run_subprocess_checked,
     select_next_staging_batch,
     stage_gain_corrected_movie_streaming,
+    verify_mrcs_integrity,
     wait_for_mrcs_ready,
 )
 from .star_io import (
@@ -62,11 +63,21 @@ def _stage_per_micrograph_coord_stars(
     in_particles: str | None,
     stage_dir: Path,
     mic_by_stem: dict[str, dict[str, str]],
+    mic_px: float = 1.0,
+    recenter: bool = False,
+    skip_stems: set[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, str]]], dict[str, str], StarBlock | None]:
     """Normalize RELION autopick.star, coords dir, or particles.star into clean per-micrograph STARs.
 
     Returns (rows_by_stem, original_mic_name_by_stem, input_optics_block).
-    Using exact <stem>_warpcoords.star files avoids Warp <= dev41 single-STAR and _1/_10 matching bugs.
+    When ``in_particles`` is provided and ``recenter`` is True, applies integer recentering
+    shifts ``dx = round(ox_ang / mic_px)``, ``dy = round(oy_ang / mic_px)`` to
+    ``_rlnCoordinateX/Y`` and updates each staged row's ``_rlnOriginXAngst/_rlnOriginYAngst``
+    to the exact sub-pixel residual ``ox_ang - dx * mic_px``.
+    Temporary ``<stem>_coords.star`` files written for WarpTools omit ``_rlnOrigin*`` columns
+    so WarpTools never double-applies residual sub-pixel shifts or fails on legacy origins,
+    while ``rows_by_stem`` retains exact coordinates and origins for post-export restoration.
+    Using exact <stem>_coords.star files avoids Warp <= dev41 single-STAR and _1/_10 matching bugs.
     """
     stage_dir.mkdir(parents=True, exist_ok=True)
     rows_by_stem: dict[str, list[dict[str, str]]] = {}
@@ -126,22 +137,49 @@ def _stage_per_micrograph_coord_stars(
         raise ValueError("Specify either --coords (autopick.star) or --reextract (particles.star).")
 
     # Write clean per-movie STAR files with exact _rlnMicrographName = <stem>.mrc
-    for st, rows in rows_by_stem.items():
+    eff_px = float(mic_px) if float(mic_px) > 1e-9 else 1.0
+    for st, rows in list(rows_by_stem.items()):
         if not rows:
             continue
         cols: list[str] = []
-        for r in rows:
-            for k in r.keys():
-                if k not in cols:
-                    cols.append(k)
-        if "_rlnMicrographName" not in cols:
-            cols.append("_rlnMicrographName")
-        clean_rows = []
+        clean_rows: list[dict[str, str]] = []
         for r in rows:
             nr = dict(r)
             nr["_rlnMicrographName"] = f"{st}.mrc"
+            if in_particles and ("_rlnOriginXAngst" in nr or "_rlnOriginYAngst" in nr):
+                ox_ang = float(nr.get("_rlnOriginXAngst", "0") or 0.0)
+                oy_ang = float(nr.get("_rlnOriginYAngst", "0") or 0.0)
+                if recenter:
+                    x_val = float(nr.get("_rlnCoordinateX", "0") or 0.0)
+                    y_val = float(nr.get("_rlnCoordinateY", "0") or 0.0)
+                    dx = round(ox_ang / eff_px)
+                    dy = round(oy_ang / eff_px)
+                    x_new = x_val - dx
+                    y_new = y_val - dy
+                    ox_new = ox_ang - dx * eff_px
+                    oy_new = oy_ang - dy * eff_px
+                    nr["_rlnCoordinateX"] = f"{x_new:.6f}"
+                    nr["_rlnCoordinateY"] = f"{y_new:.6f}"
+                    nr["_rlnOriginXAngst"] = f"{ox_new:.6f}"
+                    nr["_rlnOriginYAngst"] = f"{oy_new:.6f}"
+                else:
+                    nr["_rlnOriginXAngst"] = f"{ox_ang:.6f}"
+                    nr["_rlnOriginYAngst"] = f"{oy_ang:.6f}"
+            for k in nr.keys():
+                if k not in cols:
+                    cols.append(k)
             clean_rows.append(nr)
-        write_star_blocks(stage_dir / f"{st}_coords.star", [StarBlock(name="", columns=cols, rows=clean_rows)])
+        if "_rlnMicrographName" not in cols:
+            cols.append("_rlnMicrographName")
+        rows_by_stem[st] = clean_rows
+        if skip_stems and st in skip_stems:
+            continue
+        # Omit _rlnOrigin* from temporary <stem>_coords.star consumed by WarpTools so it never
+        # double-applies residual sub-pixel shifts (or crashes on legacy _rlnOriginX/Y).
+        origin_strip_cols = {"_rlnOriginXAngst", "_rlnOriginYAngst", "_rlnOriginX", "_rlnOriginY"}
+        warp_cols = [c for c in cols if c not in origin_strip_cols]
+        warp_rows = [{k: v for k, v in nr.items() if k not in origin_strip_cols} for nr in clean_rows]
+        write_star_blocks(stage_dir / f"{st}_coords.star", [StarBlock(name="", columns=warp_cols, rows=warp_rows)])
 
     orig_mic_by_stem = {st: r.get("_rlnMicrographName", f"{st}.mrc") for st, r in mic_by_stem.items()}
     return rows_by_stem, orig_mic_by_stem, in_optics
@@ -258,6 +296,8 @@ def run_extract(args: argparse.Namespace) -> int:
             cmd.append("--invert_contrast")
         if not args.dont_normalize:
             cmd.append("--norm")
+        if bool(getattr(args, "only_do_unfinished", False)):
+            cmd.append("--only_do_unfinished")
         if eff_out_box != box_extract:
             cmd.extend(["--scale", str(eff_out_box)])
         if caps.gpus:
@@ -309,13 +349,38 @@ def run_extract(args: argparse.Namespace) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     has_gain_ref = bool(manifest.get("gain_path"))
 
-    # Stage clean per-micrograph STARs
+    out_particles_dir_override = getattr(args, "out_particles_dir", None)
+    particles_out_dir = Path(out_particles_dir_override) if out_particles_dir_override else (out_dir / "Particles")
+    particles_out_dir.mkdir(parents=True, exist_ok=True)
+    raw_warp_star = out_dir / "warp_raw_particles.star"
+
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
+    existing_rows_by_stem: dict[str, list[dict[str, str]]] = {}
+    existing_cols: list[str] = []
+    if only_unfinished and (out_dir / "particles.star").is_file():
+        try:
+            prev_blks = read_star_blocks(out_dir / "particles.star")
+            prev_ptbl = get_primary_table(prev_blks, ("particles", ""))
+            if prev_ptbl and prev_ptbl.rows:
+                existing_cols = list(prev_ptbl.columns)
+                for pr in prev_ptbl.rows:
+                    img_n = pr.get("_rlnImageName", "")
+                    pst = movie_stem(img_n.split("@", 1)[1]) if "@" in img_n else movie_stem(pr.get("_rlnMicrographName", ""))
+                    if pst:
+                        existing_rows_by_stem.setdefault(pst, []).append(dict(pr))
+        except Exception:
+            existing_rows_by_stem = {}
+            existing_cols = []
+
+    # Stage clean per-micrograph STARs (applying integer recentering on --reextract unless --dont_center)
     coord_stage = out_dir / "warp_extract_coords"
     rows_by_stem, orig_mic_by_stem, in_part_optics = _stage_per_micrograph_coord_stars(
         in_coords=args.in_coords,
         in_particles=args.in_particles,
         stage_dir=coord_stage,
         mic_by_stem=mic_by_stem,
+        mic_px=mic_px,
+        recenter=bool(args.in_particles and not args.dont_center),
     )
     n_total_coords = sum(len(v) for v in rows_by_stem.values())
     if n_total_coords == 0:
@@ -324,6 +389,31 @@ def run_extract(args: argparse.Namespace) -> int:
             print("[relion_warp extract] Zero matching particle coordinates in batch; skipping extraction.", flush=True)
             return 0
         raise RuntimeError("Zero matching particle coordinates found for input micrographs.")
+
+    # Under --only_do_unfinished, skip stems whose .mrcs stack and prior particles.star rows are already complete
+    reused_rows_by_stem: dict[str, list[dict[str, str]]] = {}
+    active_rows_by_stem: dict[str, list[dict[str, str]]] = {}
+    for st, srows in rows_by_stem.items():
+        if (
+            only_unfinished
+            and st in existing_rows_by_stem
+            and len(existing_rows_by_stem[st]) == len(srows)
+            and verify_mrcs_integrity(particles_out_dir / f"{st}.mrcs", expected_particles=len(srows), expected_box=box_out)[0]
+        ):
+            reused_rows_by_stem[st] = existing_rows_by_stem[st]
+            try:
+                (coord_stage / f"{st}_coords.star").unlink()
+            except OSError:
+                pass
+        else:
+            active_rows_by_stem[st] = srows
+
+    if only_unfinished and reused_rows_by_stem:
+        print(
+            f"[relion_warp extract] --only_do_unfinished: skipping {len(reused_rows_by_stem)} completed micrograph(s), "
+            f"extracting {len(active_rows_by_stem)} remaining.",
+            flush=True,
+        )
 
     # Check whether <= dev41 gain-safe staging is needed
     need_gain_stage = False
@@ -339,13 +429,8 @@ def run_extract(args: argparse.Namespace) -> int:
     elif args.gain_safe_stage == "force" and has_gain_ref:
         need_gain_stage = True
 
-    out_particles_dir_override = getattr(args, "out_particles_dir", None)
-    particles_out_dir = Path(out_particles_dir_override) if out_particles_dir_override else (out_dir / "Particles")
-    particles_out_dir.mkdir(parents=True, exist_ok=True)
-    raw_warp_star = out_dir / "warp_raw_particles.star"
-
     gpu_ids = [g.logical_index for g in caps.gpus]
-    perdevice = choose_safe_perdevice(caps.gpus, len(rows_by_stem), "extract", args.perdevice)
+    perdevice = choose_safe_perdevice(caps.gpus, max(1, len(active_rows_by_stem)), "extract", args.perdevice)
 
     def _run_fs_export_once(
         active_settings: Path,
@@ -395,7 +480,9 @@ def run_extract(args: argparse.Namespace) -> int:
             cmd.append("--dont_invert")
         if args.dont_normalize:
             cmd.append("--dont_normalize")
-        if args.dont_center:
+        # Always pass --dont_center during re-extraction: Python already applied RELION-exact
+        # integer recentering (when not args.dont_center) or intentionally disabled it.
+        if args.dont_center or args.in_particles:
             cmd.append("--dont_center")
         if args.keep_ctf:
             cmd.append("--keep_ctf")
@@ -420,6 +507,18 @@ def run_extract(args: argparse.Namespace) -> int:
         if p.returncode != 0:
             raise RuntimeError(f"WarpTools fs_export_particles failed (rc={p.returncode})")
 
+        blks = read_star_blocks(star_out)
+        ptbl = get_primary_table(blks, ("particles", ""))
+        if ptbl is None or not ptbl.rows:
+            raise RuntimeError(f"Warp fs_export_particles produced an empty STAR file: {star_out}")
+
+        exported_count_by_stem: dict[str, int] = {}
+        for pr in ptbl.rows:
+            img_n = pr.get("_rlnImageName", "")
+            pst = movie_stem(img_n.split("@", 1)[1]) if "@" in img_n else movie_stem(pr.get("_rlnMicrographName", ""))
+            if pst:
+                exported_count_by_stem[pst] = exported_count_by_stem.get(pst, 0) + 1
+
         # Verify every .mrcs stack is completely flushed and move cleanly into Extract/jobXXX/Particles/
         src_parts_dir = active_proc_dir / "particles"
         mrcs_prog = ProgressReporter("extract/verify-mrcs", len(batch_stems))
@@ -427,8 +526,17 @@ def run_extract(args: argparse.Namespace) -> int:
             mrcs_prog.update(idx_r, st)
             if not rows:
                 continue
+            exp_n = exported_count_by_stem.get(st, 0)
+            if exp_n <= 0:
+                print(
+                    f"[relion_warp extract] WARNING: WarpTools exported 0/{len(rows)} particles for '{st}' "
+                    "(all particles dropped, e.g. near micrograph edge).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             src_mrcs = src_parts_dir / f"{st}.mrcs"
-            ok, reason = wait_for_mrcs_ready(src_mrcs, expected_particles=len(rows), expected_box=box_out, timeout_s=30.0)
+            ok, reason = wait_for_mrcs_ready(src_mrcs, expected_particles=exp_n, expected_box=box_out, timeout_s=30.0)
             if not ok:
                 raise RuntimeError(f"Particle stack integrity check failed for {st}: {reason}")
             dst_mrcs = particles_out_dir / f"{st}.mrcs"
@@ -439,10 +547,6 @@ def run_extract(args: argparse.Namespace) -> int:
                 except OSError:
                     pass
 
-        blks = read_star_blocks(star_out)
-        ptbl = get_primary_table(blks, ("particles", ""))
-        if ptbl is None or not ptbl.rows:
-            raise RuntimeError(f"Warp fs_export_particles produced an empty STAR file: {star_out}")
         return ptbl
 
     merged_w_cols: list[str] = []
@@ -450,13 +554,15 @@ def run_extract(args: argparse.Namespace) -> int:
 
     with TelemetryTracker("extract_movie", task_dir_local=caps.has_task_dir) as tel:
         with local_task_dir(args.scratch_dir, prefix="warp_ext_q_") as qdir:
-            if not need_gain_stage:
+            if not active_rows_by_stem:
+                print("[relion_warp extract] --only_do_unfinished: all particle stacks already complete; skipping WarpTools.", flush=True)
+            elif not need_gain_stage:
                 w_ptbl = _run_fs_export_once(
                     active_settings=settings_path,
                     active_proc_dir=warp_meta,
                     coord_dir=coord_stage,
                     star_out=raw_warp_star,
-                    batch_stems=rows_by_stem,
+                    batch_stems=active_rows_by_stem,
                     queue_dir=qdir / "queue",
                 )
                 merged_w_cols = list(w_ptbl.columns)
@@ -471,7 +577,7 @@ def run_extract(args: argparse.Namespace) -> int:
                 dose_pf = float(manifest.get("dose_per_frame", 1.0))
                 bin_f = float(manifest.get("bin_factor", 1.0))
 
-                stem_list = list(rows_by_stem.keys())
+                stem_list = list(active_rows_by_stem.keys())
                 raw_links_dir = warp_meta / "raw_links"
                 raw_index: dict[str, Path] = {}
                 if raw_links_dir.is_dir():
@@ -596,9 +702,9 @@ def run_extract(args: argparse.Namespace) -> int:
 
     # Post-process Warp output STAR into strict RELION-5 (# version 50001) particles.star
     # Preserving multi-optics, exact micrograph names (for direct Polishing!), subset & pose columns,
-    # and setting rlnCtfDataAreCtfPremultiplied = 0 (Warp --flip_phases is sign(CTF) only!).
+    # residual/preserved particle translations, and setting rlnCtfDataAreCtfPremultiplied = 0.
     w_ptbl = StarBlock(name="particles", columns=merged_w_cols, rows=merged_w_rows)
-    if not w_ptbl.rows:
+    if not w_ptbl.rows and not reused_rows_by_stem:
         raise RuntimeError("Warp fs_export_particles produced an empty particle table.")
 
     # Build strict RELION-5 data_optics block (preserving multi-optics from input particles or micrographs)
@@ -646,10 +752,26 @@ def run_extract(args: argparse.Namespace) -> int:
     # Rewrite particle paths -> Extract/jobXXX/Particles/<stem>.mrcs and exact _rlnMicrographName for direct Polishing.
     # Strip legacy RELION-2/3 optics columns that belong exclusively in data_optics.
     legacy_drop = {"_rlnVoltage", "_rlnSphericalAberration", "_rlnAmplitudeContrast", "_rlnDetectorPixelSize", "_rlnMagnification"}
-    p_cols = [c for c in w_ptbl.columns if c not in legacy_drop]
+    p_cols = [c for c in (w_ptbl.columns or existing_cols) if c not in legacy_drop]
+    for col_e in existing_cols:
+        if col_e not in legacy_drop and col_e not in p_cols:
+            p_cols.append(col_e)
     for req_col in ("_rlnCoordinateX", "_rlnCoordinateY", "_rlnImageName", "_rlnMicrographName", "_rlnOpticsGroup", "_rlnDefocusU", "_rlnDefocusV", "_rlnDefocusAngle", "_rlnCtfMaxResolution", "_rlnCtfFigureOfMerit"):
         if req_col not in p_cols:
             p_cols.append(req_col)
+
+    has_reextract_origins = bool(
+        args.in_particles
+        and any(
+            ("_rlnOriginXAngst" in r or "_rlnOriginYAngst" in r)
+            for srows in rows_by_stem.values()
+            for r in srows
+        )
+    )
+    if has_reextract_origins:
+        for ocol in ("_rlnOriginXAngst", "_rlnOriginYAngst"):
+            if ocol not in p_cols:
+                p_cols.append(ocol)
 
     # Load FOM & optics group per micrograph
     fom_by_stem: dict[str, str] = {}
@@ -664,21 +786,102 @@ def run_extract(args: argparse.Namespace) -> int:
                 fom_by_stem[st] = f"{read_warp_movie_xml(xml_p).ctf_fom:.4f}"
 
     final_rows: list[dict[str, str]] = []
+    for st in rows_by_stem.keys():
+        if st in reused_rows_by_stem:
+            final_rows.extend(reused_rows_by_stem[st])
+
+    def _parse_xy(rec: dict[str, str]) -> tuple[float | None, float | None]:
+        try:
+            xs = rec.get("_rlnCoordinateX")
+            ys = rec.get("_rlnCoordinateY")
+            if xs is None or ys is None or xs == "" or ys == "":
+                return None, None
+            return float(xs), float(ys)
+        except (TypeError, ValueError):
+            return None, None
+
+    staged_coords_by_stem: dict[str, list[tuple[float | None, float | None]]] = {
+        st: [_parse_xy(sr) for sr in srows] for st, srows in rows_by_stem.items()
+    }
+    used_staged_by_stem: dict[str, set[int]] = {}
     for row in w_ptbl.rows:
         nr = {k: v for k, v in row.items() if k not in legacy_drop}
         img_name = nr.get("_rlnImageName", "")
+        idx_0: int | None = None
         if "@" in img_name:
             idx_str, stack_str = img_name.split("@", 1)
             st = movie_stem(stack_str)
             dst_mrcs = particles_out_dir / f"{st}.mrcs"
             nr["_rlnImageName"] = f"{idx_str}@{relion_project_relpath(dst_mrcs)}"
+            if idx_str.strip().isdigit():
+                idx_0 = int(idx_str.strip()) - 1
         else:
             st = movie_stem(nr.get("_rlnMicrographName", ""))
 
+        staged_list = rows_by_stem.get(st, [])
+        staged_xy = staged_coords_by_stem.get(st, [])
+        used_staged = used_staged_by_stem.setdefault(st, set())
+        matched_src: dict[str, str] | None = None
+        if staged_list:
+            cx, cy = _parse_xy(nr)
+            matched_idx: int | None = None
+            if cx is not None and cy is not None:
+                if idx_0 is not None and 0 <= idx_0 < len(staged_list) and idx_0 not in used_staged:
+                    sx, sy = staged_xy[idx_0]
+                    if sx is not None and sy is not None and math.hypot(cx - sx, cy - sy) <= 0.5:
+                        matched_idx = idx_0
+                if matched_idx is None:
+                    best_idx: int | None = None
+                    best_dist = math.inf
+                    for j, (sx, sy) in enumerate(staged_xy):
+                        if j in used_staged or sx is None or sy is None:
+                            continue
+                        d = math.hypot(cx - sx, cy - sy)
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = j
+                    if best_idx is not None and best_dist <= 0.5:
+                        matched_idx = best_idx
+                    elif best_idx is not None and best_dist <= 1.0:
+                        matched_idx = best_idx
+            if matched_idx is not None:
+                used_staged.add(matched_idx)
+                matched_src = staged_list[matched_idx]
+            else:
+                print(
+                    f"[relion_warp extract] WARNING: Could not coordinate-match exported particle "
+                    f"({nr.get('_rlnCoordinateX', '?')}, {nr.get('_rlnCoordinateY', '?')}) in '{st}' "
+                    "to any unused staged particle within 1.0 px; skipping staged metadata restoration.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         if st in orig_mic_by_stem:
             nr["_rlnMicrographName"] = orig_mic_by_stem[st]
-        if not nr.get("_rlnOpticsGroup"):
-            nr["_rlnOpticsGroup"] = og_by_stem.get(st, "1")
+
+        # Restore exact staged coordinates (avoiding WarpTools F3 rounding loss)
+        if matched_src is not None:
+            if "_rlnCoordinateX" in matched_src:
+                nr["_rlnCoordinateX"] = matched_src["_rlnCoordinateX"]
+            if "_rlnCoordinateY" in matched_src:
+                nr["_rlnCoordinateY"] = matched_src["_rlnCoordinateY"]
+
+        # NEON-S1-07: Never let WarpTools' hardcoded "1" shadow multi-optics AFIS groups 2..N.
+        matched_og = matched_src.get("_rlnOpticsGroup") if matched_src else None
+        if args.in_particles and matched_og:
+            nr["_rlnOpticsGroup"] = matched_og
+        elif st in og_by_stem:
+            nr["_rlnOpticsGroup"] = og_by_stem[st]
+        else:
+            nr["_rlnOpticsGroup"] = nr.get("_rlnOpticsGroup") or "1"
+
+        # NEON-S1-08: Carry residual (when recentered) or preserved (when --dont_center) origins.
+        if args.in_particles and matched_src is not None:
+            if "_rlnOriginXAngst" in matched_src:
+                nr["_rlnOriginXAngst"] = matched_src["_rlnOriginXAngst"]
+            if "_rlnOriginYAngst" in matched_src:
+                nr["_rlnOriginYAngst"] = matched_src["_rlnOriginYAngst"]
+
         if not nr.get("_rlnCtfFigureOfMerit"):
             nr["_rlnCtfFigureOfMerit"] = fom_by_stem.get(st, "0.0")
         final_rows.append(nr)

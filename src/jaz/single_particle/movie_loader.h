@@ -117,6 +117,8 @@ class MovieLoader
 				int num_threads)
 		{
 			if (!plan.has_any_defect || defect_mask == NULL) return;
+			if (neon_env::stockParity())
+				num_threads = 1;
 
 			const long int w0 = plan.w0;
 			const long int h0 = plan.h0;
@@ -1868,7 +1870,7 @@ class MovieLoader
 			{
 				const std::string tag = "MovieLoader::readDense: ";
 				gain_ptr_ = NULL;
-				gain_f32_ptr_ = gain_f32;
+				gain_f32_ptr_ = neon_env::stockParity() ? NULL : gain_f32;
 				negate_ = negate;
 				defect_mask_ptr_ = NULL;
 				hot_ = isEER_ ? static_cast<RFLOAT>(-1.0) : hot;
@@ -2540,7 +2542,7 @@ class MovieLoader
 				const uint64_t frame_bytes = static_cast<uint64_t>(std::max<long int>(1, w0_))
 				                           * static_cast<uint64_t>(std::max<long int>(1, h0_))
 				                           * sizeof(float);
-				if (saveMem_ || fc_ <= 1)
+				if (saveMem_ || fc_ <= 1 || neon_env::stockParity())
 				{
 					batch_size_ = 1;
 				}

@@ -452,12 +452,29 @@ TEST_CASE("AlignedPlanCache2D and AlignedFloatPlanCache2D preserve FFTW plan thr
 #endif
 }
 
+namespace
+{
+struct ScopedRmDirIoHygiene
+{
+	std::string path;
+	~ScopedRmDirIoHygiene()
+	{
+		if (!path.empty())
+		{
+			int rc = ::system(("rm -rf " + path).c_str());
+			(void)rc;
+		}
+	}
+};
+} // namespace
+
 TEST_CASE("P5-01 openExclusiveTempFile never overwrites existing file and flock guards sweeper", "[v5011][p501][io_cache]")
 {
 	char tmpl[] = "/tmp/relion_p501_XXXXXX";
 	char *dir = ::mkdtemp(tmpl);
 	REQUIRE(dir != nullptr);
 	const std::string root(dir);
+	ScopedRmDirIoHygiene guard{root};
 
 	// 1. Two rapid exclusive temp files with the same prefix MUST get distinct paths
 	std::string p1, p2;
@@ -484,8 +501,6 @@ TEST_CASE("P5-01 openExclusiveTempFile never overwrites existing file and flock 
 	REQUIRE(probe >= 0);
 	CHECK(::flock(probe, LOCK_EX | LOCK_NB) == 0);
 	::close(probe);
-
-	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
 }
 
 TEST_CASE("P5-03 Disk-full / RLIMIT_FSIZE STAR write throws and preserves pre-existing valid file", "[v5011][p503][io_cache]")
@@ -494,6 +509,7 @@ TEST_CASE("P5-03 Disk-full / RLIMIT_FSIZE STAR write throws and preserves pre-ex
 	char *dir = ::mkdtemp(tmpl);
 	REQUIRE(dir != nullptr);
 	const std::string root(dir);
+	ScopedRmDirIoHygiene guard{root};
 	const std::string star_path = root + "/particles.star";
 
 	// Pre-populate a known valid STAR file
@@ -548,8 +564,6 @@ TEST_CASE("P5-03 Disk-full / RLIMIT_FSIZE STAR write throws and preserves pre-ex
 	ss << ifs.rdbuf();
 	CHECK(ss.str() == orig_content);
 	CHECK_FALSE(exists(star_path + ".tmp"));
-
-	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
 }
 
 TEST_CASE("P5-05 sweepStaleAutoScratchDirs removes unlocked stale dirs and preserves locked live dirs", "[v5011][p505][io_cache]")
@@ -558,6 +572,7 @@ TEST_CASE("P5-05 sweepStaleAutoScratchDirs removes unlocked stale dirs and prese
 	char *dir = ::mkdtemp(tmpl);
 	REQUIRE(dir != nullptr);
 	const std::string root(dir);
+	ScopedRmDirIoHygiene guard{root};
 
 	const std::string stale_dir = root + "/relion_auto_stale_test";
 	const std::string live_dir = root + "/relion_auto_live_test";
@@ -585,6 +600,4 @@ TEST_CASE("P5-05 sweepStaleAutoScratchDirs removes unlocked stale dirs and prese
 	// Now that live_fd is closed, next sweep removes live_dir too
 	MlOptimiser::sweepStaleAutoScratchDirs(root);
 	CHECK(::stat(live_dir.c_str(), &st) != 0);
-
-	REQUIRE(::system(("rm -rf " + root).c_str()) == 0);
 }

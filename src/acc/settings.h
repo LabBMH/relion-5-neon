@@ -32,15 +32,7 @@ inline int getRefineThrOptMode()
 
 inline int getMaxGpuScorers(int dev_id = -1, int ranks_on_gpu = 1)
 {
-	static const int env_cap = []() -> int {
-		const char *env = std::getenv("RELION_MAX_GPU_SCORERS");
-		if (env == NULL || env[0] == '\0')
-			return 0;
-		int v = std::atoi(env);
-		if (v < 1) return 1;
-		if (v > 32) return 32;
-		return v;
-	}();
+	const int env_cap = NEON_ENV_CACHED_INT("RELION_MAX_GPU_SCORERS", 0, 1, 32, false);
 	if (env_cap > 0)
 		return env_cap;
 
@@ -113,15 +105,7 @@ inline int getVdamMgpuOptMode()
 // cards (e.g. 80-SM RTX 3080 Ti 12 GiB) remain saturated; on multi-GPU (nr_gpus >= 2), uses 4/GPU (3 on <= 9 GiB).
 inline int getMaxGpuScorers2D(int dev_id = -1, int ranks_on_gpu = 1, int nr_gpus = 1)
 {
-	static const int env_cap = []() -> int {
-		const char *env = std::getenv("RELION_MAX_GPU_SCORERS");
-		if (env == NULL || env[0] == '\0')
-			return 0;
-		int v = std::atoi(env);
-		if (v < 1) return 1;
-		if (v > 32) return 32;
-		return v;
-	}();
+	const int env_cap = NEON_ENV_CACHED_INT("RELION_MAX_GPU_SCORERS", 0, 1, 32, false);
 	if (env_cap > 0)
 		return env_cap;
 

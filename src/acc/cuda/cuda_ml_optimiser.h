@@ -123,6 +123,7 @@ public:
 	void clearSkipAlignCache();
 	void a2ReleaseCache();
 	void a2_2dReleaseCache();
+	void releaseStaticCudaCaches();
 
 	~MlDeviceBundle()
 	{
@@ -149,6 +150,7 @@ public:
 		clearSkipAlignCache();
 		a2ReleaseCache();
 		a2_2dReleaseCache();
+		releaseStaticCudaCaches();
 #ifdef RELION_CUDA_FLOAT2_TEX
 		clearLayered2DProjector();
 #endif

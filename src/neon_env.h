@@ -11,12 +11,15 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <locale>
+#include <sstream>
 #include <string>
 #ifndef _WIN32
 #include <unistd.h>
@@ -237,6 +240,12 @@ inline int mode(const char *name, int default_val = 1, int max_val = 2, bool hon
 	return v;
 }
 
+// Parse a positive/enable boolean feature switch ignoring RELION_STOCK_PARITY (e.g. logging/RNG).
+inline bool flagNonParity(const char *name, bool default_on) noexcept
+{
+	return flag(name, default_on, false);
+}
+
 // Parse a bounded integer parameter (not forced to 0 by stock parity unless caller opts in).
 inline int intVal(const char *name, int default_val, int min_val, int max_val, bool parity_zero = false) noexcept
 {
@@ -255,6 +264,49 @@ inline int intVal(const char *name, int default_val, int min_val, int max_val, b
 	return v;
 }
 
+// Parse a locale-independent bounded floating-point parameter (always parses '.' decimal
+// separator via std::locale::classic(), even under comma-decimal LC_NUMERIC locales).
+inline double doubleVal(const char *name, double default_val, double min_val, double max_val, bool parity_default = false) noexcept
+{
+	if (parity_default && stockParity())
+		return default_val;
+	if (name == nullptr)
+		return default_val;
+	const char *raw = std::getenv(name);
+	if (raw == nullptr)
+		return default_val;
+	while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw)))
+		raw++;
+	const char *end = raw + std::strlen(raw);
+	while (end > raw && std::isspace(static_cast<unsigned char>(*(end - 1))))
+		end--;
+	const std::size_t len = static_cast<std::size_t>(end - raw);
+	if (len == 0)
+		return default_val;
+	try
+	{
+		std::istringstream iss(std::string(raw, len));
+		iss.imbue(std::locale::classic());
+		double v = 0.0;
+		if (!(iss >> v))
+			return default_val;
+		char trailing = '\0';
+		if (iss >> trailing)
+			return default_val;
+		if (!std::isfinite(v))
+			return default_val;
+		if (v < min_val)
+			return min_val;
+		if (v > max_val)
+			return max_val;
+		return v;
+	}
+	catch (...)
+	{
+		return default_val;
+	}
+}
+
 } // namespace neon_env
 
 // Zero-overhead thread-safe epoch-cached macros for hot loops (single atomic load on fast path;
@@ -266,6 +318,34 @@ inline int intVal(const char *name, int default_val, int min_val, int max_val, b
 		const uint32_t _cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire); \
 		if (_ne_ep.load(std::memory_order_acquire) != _cur) { \
 			const bool _v = ::neon_env::flag((name), (default_on)); \
+			_ne_val.store(_v ? 1 : 0, std::memory_order_relaxed); \
+			_ne_ep.store(_cur, std::memory_order_release); \
+			return _v; \
+		} \
+		return _ne_val.load(std::memory_order_relaxed) != 0; \
+	}())
+
+#define NEON_ENV_CACHED_FLAG_NOPARITY(name, default_on) \
+	([&]() noexcept -> bool { \
+		static std::atomic<uint32_t> _ne_ep{0u}; \
+		static std::atomic<int> _ne_val{0}; \
+		const uint32_t _cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire); \
+		if (_ne_ep.load(std::memory_order_acquire) != _cur) { \
+			const bool _v = ::neon_env::flag((name), (default_on), false); \
+			_ne_val.store(_v ? 1 : 0, std::memory_order_relaxed); \
+			_ne_ep.store(_cur, std::memory_order_release); \
+			return _v; \
+		} \
+		return _ne_val.load(std::memory_order_relaxed) != 0; \
+	}())
+
+#define NEON_ENV_CACHED_DISABLE(name) \
+	([&]() noexcept -> bool { \
+		static std::atomic<uint32_t> _ne_ep{0u}; \
+		static std::atomic<int> _ne_val{0}; \
+		const uint32_t _cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire); \
+		if (_ne_ep.load(std::memory_order_acquire) != _cur) { \
+			const bool _v = ::neon_env::disableFlag((name)); \
 			_ne_val.store(_v ? 1 : 0, std::memory_order_relaxed); \
 			_ne_ep.store(_cur, std::memory_order_release); \
 			return _v; \
@@ -299,6 +379,25 @@ inline int intVal(const char *name, int default_val, int min_val, int max_val, b
 			return _v; \
 		} \
 		return _ne_val.load(std::memory_order_relaxed); \
+	}())
+
+#define NEON_ENV_CACHED_DOUBLE(name, default_val, min_val, max_val, parity_default) \
+	([&]() noexcept -> double { \
+		static std::atomic<uint32_t> _ne_ep{0u}; \
+		static std::atomic<uint64_t> _ne_bits{0u}; \
+		const uint32_t _cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire); \
+		if (_ne_ep.load(std::memory_order_acquire) != _cur) { \
+			const double _v = ::neon_env::doubleVal((name), (default_val), (min_val), (max_val), (parity_default)); \
+			uint64_t _b = 0u; \
+			std::memcpy(&_b, &_v, sizeof(_b)); \
+			_ne_bits.store(_b, std::memory_order_relaxed); \
+			_ne_ep.store(_cur, std::memory_order_release); \
+			return _v; \
+		} \
+		const uint64_t _b = _ne_bits.load(std::memory_order_relaxed); \
+		double _v = 0.0; \
+		std::memcpy(&_v, &_b, sizeof(_v)); \
+		return _v; \
 	}())
 
 #endif // RELION_NEON_ENV_H_

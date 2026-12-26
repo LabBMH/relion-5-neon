@@ -43,23 +43,13 @@ inline int mode()
 
 inline bool rExplicitlySet()
 {
-	static const bool set = []() {
-		const char *e = std::getenv("RELION_E3_BP8_INNER_R");
-		return (e != nullptr && *e != '\0');
-	}();
-	return set;
+	const int v = NEON_ENV_CACHED_INT("RELION_E3_BP8_INNER_R", -1, 0, 32, false);
+	return v >= 0;
 }
 
 inline int requestedR()
 {
-	static const int r = []() {
-		const char *e = std::getenv("RELION_E3_BP8_INNER_R");
-		int v = (e != nullptr && *e != '\0') ? std::atoi(e) : 16;
-		if (v < 0) v = 0;
-		if (v > 32) v = 32;
-		return v;
-	}();
-	return r;
+	return NEON_ENV_CACHED_INT("RELION_E3_BP8_INNER_R", 16, 0, 32, false);
 }
 
 inline int cachedL2Bytes(int device_id)
@@ -87,23 +77,16 @@ inline int cachedL2Bytes(int device_id)
 
 inline bool repExplicitlySet()
 {
-	static const bool set = []() {
-		const char *e = std::getenv("RELION_E3_BP8_INNER_REP");
-		return (e != nullptr && *e != '\0');
-	}();
-	return set;
+	const int v = NEON_ENV_CACHED_INT("RELION_E3_BP8_INNER_REP", -1, 1, 4, false);
+	return v >= 1;
 }
 
 inline int requestedRep()
 {
-	static const int rep = []() {
-		const char *e = std::getenv("RELION_E3_BP8_INNER_REP");
-		int v = (e != nullptr && *e != '\0') ? std::atoi(e) : 1;
-		if (v >= 4) return 4;
-		if (v >= 2) return 2;
-		return 1;
-	}();
-	return rep;
+	const int v = NEON_ENV_CACHED_INT("RELION_E3_BP8_INNER_REP", 1, 1, 4, false);
+	if (v >= 4) return 4;
+	if (v >= 2) return 2;
+	return 1;
 }
 
 inline size_t innerVolumeSize(int R)

@@ -205,7 +205,8 @@ void MotioncorrRunnerMpi::run()
 	const int64_t total_mics = static_cast<int64_t>(fn_micrographs.size());
 	const size_t hdr_bytes = sizeof(ShmWorkStateHeader);
 	const size_t total_shm_bytes = hdr_bytes + static_cast<size_t>(shm_size) * sizeof(int);
-	const bool shm_ready = relion_mpi::canAllocateSharedWindow(shm_comm, total_shm_bytes);
+	const bool shm_ready = !neon_env::stockParity()
+	                     && relion_mpi::canAllocateSharedWindow(shm_comm, total_shm_bytes);
 
 	// Allocate intra-node shared-memory window on shm_comm when backing storage is available:
 	//  - Single-node (shm_size == world_size): holds atomic<int64_t> dynamic counter + gpu_alloc_counters[shm_size]

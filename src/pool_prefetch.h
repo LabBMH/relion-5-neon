@@ -59,26 +59,18 @@ inline uint64_t queryAvailableRamBytes()
 
 inline size_t getPoolReaderThreads()
 {
-	static const size_t cached = []() -> size_t {
-		const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-		// Scale reader concurrency with host cores (avoids 4-core oversubscription while
-		// overlapping warm/cold NFS open+read RPCs across 4-8 threads on multi-core hosts).
-		size_t n = (MrcsFastReader::getIoNfsOptMode() > 0)
-		           ? std::max<size_t>(2, std::min<size_t>(8, hw / 2))
-		           : 4;
-		if (hw <= 4)
-			n = std::min<size_t>(n, std::max<size_t>(1, hw / 2));
-		const char *env = std::getenv("RELION_POOL_READER_THREADS");
-		if (env != NULL && env[0] != '\0')
-		{
-			long v = std::strtol(env, NULL, 10);
-			if (v < 1) n = 1;
-			else if (v > 16) n = 16;
-			else n = static_cast<size_t>(v);
-		}
-		return n;
-	}();
-	return cached;
+	const int explicit_n = NEON_ENV_CACHED_INT("RELION_POOL_READER_THREADS", 0, 1, 16, false);
+	if (explicit_n > 0)
+		return static_cast<size_t>(explicit_n);
+	const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+	// Scale reader concurrency with host cores (avoids 4-core oversubscription while
+	// overlapping warm/cold NFS open+read RPCs across 4-8 threads on multi-core hosts).
+	size_t n = (MrcsFastReader::getIoNfsOptMode() > 0)
+	           ? std::max<size_t>(2, std::min<size_t>(8, hw / 2))
+	           : 4;
+	if (hw <= 4)
+		n = std::min<size_t>(n, std::max<size_t>(1, hw / 2));
+	return n;
 }
 
 // Persistent lightweight I/O worker pool for loadPoolImagesFast() to eliminate

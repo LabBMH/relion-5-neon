@@ -23,7 +23,7 @@ if [ -x "$target_path" ]; then
     trap 'exit_with_error' EXIT
   fi
 else
-  echo "Error: $target_binary not found or not executable in $script_dir."
+  echo "Error: $target_path not found or not executable in $script_dir."
   exit 1
 fi
 
@@ -41,8 +41,12 @@ if [ -x "$target_path" ]; then
   fi
   # Execute the target binary for amy-v1.0
   "$target_path" -m amy-v1.0
+  if [ $? -ne 0 ]; then
+    # Unsuccessful, trap the EXIT signal to call the custom exit function
+    trap 'exit_with_error' EXIT
+  fi
 else
-  echo "Error: $target_binary not found or not executable in $script_dir."
+  echo "Error: $target_path not found or not executable in $script_dir."
   exit 1
 fi
 
@@ -61,7 +65,7 @@ if [ -x "$target_path" ]; then
   # Uncomment in case one also wanted to download the older amytracer-v1.0 weights.... 
   #"$target_path" -m amytracer-v1.0
 else
-  echo "Error: $target_binary not found or not executable in $script_dir."
+  echo "Error: $target_path not found or not executable in $script_dir."
   exit 1
 fi
 
@@ -78,7 +82,7 @@ if [ -x "$target_path" ]; then
     trap 'exit_with_error' EXIT
   fi
 else
-  echo "Error: $target_binary not found or not executable in $script_dir."
+  echo "Error: $target_path not found or not executable in $script_dir."
   exit 1
 fi
 

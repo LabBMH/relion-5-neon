@@ -210,6 +210,19 @@ inline bool allocateSharedWindowSafe(
 	if (shm_comm == MPI_COMM_NULL || win_out == NULL || local_bytes < 0 || expected_min_bytes < 0)
 		return false;
 
+	// Pre-flight check backing directory writability & space BEFORE invoking OpenMPI's
+	// osc/sm MPI_Win_allocate_shared (which can hang internally when the backing directory
+	// is missing or out of space on a subset of ranks).
+	{
+		long long local_b = static_cast<long long>(local_bytes);
+		long long total_b = 0;
+		if (MPI_Allreduce(&local_b, &total_b, 1, MPI_LONG_LONG, MPI_SUM, shm_comm) != MPI_SUCCESS || total_b < 0)
+			return false;
+		const size_t probe_bytes = (total_b > 0) ? static_cast<size_t>(total_b) : static_cast<size_t>(4096);
+		if (!canAllocateSharedWindow(shm_comm, probe_bytes))
+			return false;
+	}
+
 	auto freeCustomErrhandler = [](MPI_Errhandler &eh) {
 		if (eh != MPI_ERRHANDLER_NULL &&
 		    eh != MPI_ERRORS_ARE_FATAL &&

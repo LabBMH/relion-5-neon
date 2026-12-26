@@ -500,6 +500,31 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
     flip_x, flip_y, transpose = _relion_gain_flags_to_warp(args.gain_rot, args.gain_flip)
     bin_times = math.log2(max(1.0, float(args.bin_factor)))
 
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
+    rows_to_run = list(mov_blk.rows)
+    active_raw_links = raw_links
+    if only_unfinished:
+        rows_to_run = [
+            r
+            for r in mov_blk.rows
+            if not (
+                (warp_meta / f"{movie_stem(r.get('_rlnMicrographMovieName', ''))}.xml").is_file()
+                and (warp_meta / "average" / f"{movie_stem(r.get('_rlnMicrographMovieName', ''))}.mrc").is_file()
+            )
+        ]
+        n_skipped = len(mov_blk.rows) - len(rows_to_run)
+        if n_skipped > 0:
+            print(
+                f"[relion_warp motion-ctf] --only_do_unfinished: skipping {n_skipped} completed movie(s), "
+                f"processing {len(rows_to_run)} remaining.",
+                flush=True,
+            )
+        if rows_to_run and n_skipped > 0:
+            active_raw_links = warp_meta / "raw_links_unfinished"
+            if active_raw_links.exists():
+                shutil.rmtree(active_raw_links, ignore_errors=True)
+            _prepare_warp_movie_links(rows_to_run, active_raw_links, args.gainref, args.defect_file)
+
     settings_path = warp_meta / "warp_frameseries.settings"
     # NOTE: In Warp CreateSettings, negative --exposure specifies per-frame exposure (e-/A^2/frame),
     # which CreateSettings stores as positive DosePerAngstromFrame. That works identically regardless
@@ -510,7 +535,7 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
         "--output",
         str(settings_path),
         "--folder_data",
-        str(raw_links.resolve()),
+        str(active_raw_links.resolve()),
         "--folder_processing",
         str(warp_meta.resolve()),
         "--extension",
@@ -537,76 +562,84 @@ def run_motion_ctf(args: argparse.Namespace) -> int:
         cs_cmd.extend(["--eer_ngroups", str(-abs(int(args.eer_grouping)))])
 
     gpu_ids = [g.logical_index for g in caps.gpus]
-    perdevice = choose_safe_perdevice(caps.gpus, len(mov_blk.rows), "motion_ctf", args.perdevice)
+    perdevice = choose_safe_perdevice(caps.gpus, max(1, len(rows_to_run)), "motion_ctf", args.perdevice)
 
     with TelemetryTracker("motion_ctf", task_dir_local=caps.has_task_dir) as tel:
-        print(f"[relion_warp motion-ctf] [Stage 1/3] Writing Warp settings for {len(mov_blk.rows)} movie(s)...", flush=True)
-        p_cs = run_subprocess_checked(cs_cmd, env=_sanitized_env())
-        if p_cs.returncode != 0:
-            raise RuntimeError(f"WarpTools create_settings failed (rc={p_cs.returncode})")
+        if rows_to_run:
+            print(f"[relion_warp motion-ctf] [Stage 1/3] Writing Warp settings for {len(rows_to_run)} movie(s)...", flush=True)
+            p_cs = run_subprocess_checked(cs_cmd, env=_sanitized_env())
+            if p_cs.returncode != 0:
+                raise RuntimeError(f"WarpTools create_settings failed (rc={p_cs.returncode})")
 
-        with local_task_dir(args.scratch_dir, prefix="warp_mc_q_") as qdir:
-            mc_cmd = [
-                caps.warp_tools,
-                "fs_motion_and_ctf",
-                "--settings",
-                str(settings_path),
-                "--m_grid",
-                args.m_grid,
-                "--c_window",
-                str(int(args.c_window)),
-                "--c_range_min",
-                f"{args.c_range_min:.3f}",
-                "--c_range_max",
-                f"{args.c_range_max:.3f}",
-                "--c_defocus_min",
-                f"{args.c_defocus_min:.3f}",
-                "--c_defocus_max",
-                f"{args.c_defocus_max:.3f}",
-                "--c_voltage",
-                f"{int(round(voltage))}",
-                "--c_cs",
-                f"{cs:.4f}",
-                "--c_amplitude",
-                f"{amp:.4f}",
-                "--out_averages",
-                "--out_skip_first",
-                str(int(args.skip_first)),
-                "--out_skip_last",
-                str(int(args.skip_last)),
-                "--perdevice",
-                str(int(perdevice)),
-            ]
-            if args.c_grid:
-                # Warp main uses XxY; older dev41 accepts XxYx1 or XxY
-                cg = args.c_grid.strip()
-                if not caps.has_stack_resident and cg.count("x") == 1:
-                    cg = f"{cg}x1"
-                mc_cmd.extend(["--c_grid", cg])
-            if args.c_fit_phase:
-                mc_cmd.append("--c_fit_phase")
-            if args.out_halves:
-                mc_cmd.append("--out_average_halves")
-            if gpu_ids:
-                mc_cmd.append("--device_list")
-                mc_cmd.extend(str(g) for g in gpu_ids)
-            if caps.has_task_dir:
-                mc_cmd.extend(["--task_dir", str(qdir)])
+            with local_task_dir(args.scratch_dir, prefix="warp_mc_q_") as qdir:
+                mc_cmd = [
+                    caps.warp_tools,
+                    "fs_motion_and_ctf",
+                    "--settings",
+                    str(settings_path),
+                    "--m_grid",
+                    args.m_grid,
+                    "--c_window",
+                    str(int(args.c_window)),
+                    "--c_range_min",
+                    f"{args.c_range_min:.3f}",
+                    "--c_range_max",
+                    f"{args.c_range_max:.3f}",
+                    "--c_defocus_min",
+                    f"{args.c_defocus_min:.3f}",
+                    "--c_defocus_max",
+                    f"{args.c_defocus_max:.3f}",
+                    "--c_voltage",
+                    f"{int(round(voltage))}",
+                    "--c_cs",
+                    f"{cs:.4f}",
+                    "--c_amplitude",
+                    f"{amp:.4f}",
+                    "--out_averages",
+                    "--out_skip_first",
+                    str(int(args.skip_first)),
+                    "--out_skip_last",
+                    str(int(args.skip_last)),
+                    "--perdevice",
+                    str(int(perdevice)),
+                ]
+                if args.c_grid:
+                    # Warp main uses XxY; older dev41 accepts XxYx1 or XxY
+                    cg = args.c_grid.strip()
+                    if not caps.has_stack_resident and cg.count("x") == 1:
+                        cg = f"{cg}x1"
+                    mc_cmd.extend(["--c_grid", cg])
+                if args.c_fit_phase:
+                    mc_cmd.append("--c_fit_phase")
+                if args.out_halves:
+                    mc_cmd.append("--out_average_halves")
+                if gpu_ids:
+                    mc_cmd.append("--device_list")
+                    mc_cmd.extend(str(g) for g in gpu_ids)
+                if caps.has_task_dir:
+                    mc_cmd.extend(["--task_dir", str(qdir)])
 
-            print(
-                f"[relion_warp motion-ctf] [Stage 2/3] Running WarpTools fs_motion_and_ctf "
-                f"({len(mov_blk.rows)} movie(s), perdevice={perdevice})...",
-                flush=True,
-            )
-            p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
-            if p_mc.returncode != 0 and perdevice > 1:
-                # Safe OOM fallback to --perdevice 1
-                print("[relion_warp motion-ctf] Retrying fs_motion_and_ctf with --perdevice 1...", flush=True)
-                idx_pd = mc_cmd.index("--perdevice") + 1
-                mc_cmd[idx_pd] = "1"
+                print(
+                    f"[relion_warp motion-ctf] [Stage 2/3] Running WarpTools fs_motion_and_ctf "
+                    f"({len(rows_to_run)} movie(s), perdevice={perdevice})...",
+                    flush=True,
+                )
                 p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
-            if p_mc.returncode != 0:
-                raise RuntimeError(f"WarpTools fs_motion_and_ctf failed (rc={p_mc.returncode})")
+                if p_mc.returncode != 0 and perdevice > 1:
+                    # Safe OOM fallback to --perdevice 1
+                    print("[relion_warp motion-ctf] Retrying fs_motion_and_ctf with --perdevice 1...", flush=True)
+                    idx_pd = mc_cmd.index("--perdevice") + 1
+                    mc_cmd[idx_pd] = "1"
+                    p_mc = run_subprocess_checked(mc_cmd, env=_sanitized_env())
+                if p_mc.returncode != 0:
+                    raise RuntimeError(f"WarpTools fs_motion_and_ctf failed (rc={p_mc.returncode})")
+            if active_raw_links != raw_links:
+                shutil.rmtree(active_raw_links, ignore_errors=True)
+                # Restore full settings pointing to complete raw_links for downstream extract
+                full_cs_cmd = [str(raw_links.resolve()) if tok == str(active_raw_links.resolve()) else tok for tok in cs_cmd]
+                run_subprocess_checked(full_cs_cmd, env=_sanitized_env())
+        else:
+            print("[relion_warp motion-ctf] --only_do_unfinished: all movies already processed; skipping WarpTools.", flush=True)
 
         print(f"[relion_warp motion-ctf] [Stage 3/3] Translating Warp XMLs to RELION-5 STARs & Polishing metadata...", flush=True)
         corr_star, ctf_star, pdf_path, _ = emit_relion_motion_and_ctf_stars(
@@ -1043,81 +1076,98 @@ def run_ctf(args: argparse.Namespace) -> int:
     ensure_warp_runtime_ready(caps)
     wmeta = out_dir / "warp_meta"
     wmeta.mkdir(parents=True, exist_ok=True)
-    raw_links = wmeta / "mic_links"
-    raw_links.mkdir(parents=True, exist_ok=True)
-    for row in mic_blk.rows:
-        mn = row.get("_rlnMicrographName", "")
-        src = Path(mn).resolve()
-        dst_l = raw_links / src.name
-        if src.is_file():
-            if dst_l.is_symlink() and not dst_l.exists():
-                dst_l.unlink()
-            if not dst_l.exists():
-                os.symlink(src, dst_l)
-    o0 = resolve_uniform_warp_optics(
-        opt_blk,
-        mic_blk.rows,
-        pixel_keys=("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize"),
-        check_ctf_params=True,
-        context="relion_warp ctf",
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
+    rows_ctf_run = (
+        [r for r in mic_blk.rows if not (wmeta / f"{movie_stem(r.get('_rlnMicrographName', ''))}.xml").is_file()]
+        if only_unfinished
+        else list(mic_blk.rows)
     )
-    apix = float(o0.get("_rlnMicrographPixelSize") or o0.get("_rlnMicrographOriginalPixelSize") or 1.0)
-    voltage = float(o0.get("_rlnVoltage", "300.0") or 300.0)
-    cs = float(o0.get("_rlnSphericalAberration", "2.7") or 2.7)
-    amp = float(o0.get("_rlnAmplitudeContrast", "0.07") or 0.07)
+    if only_unfinished and len(rows_ctf_run) < len(mic_blk.rows):
+        print(
+            f"[relion_warp ctf] --only_do_unfinished: skipping {len(mic_blk.rows) - len(rows_ctf_run)} completed micrograph(s), "
+            f"processing {len(rows_ctf_run)} remaining.",
+            flush=True,
+        )
+    if rows_ctf_run:
+        raw_links = wmeta / "mic_links"
+        if raw_links.exists():
+            shutil.rmtree(raw_links, ignore_errors=True)
+        raw_links.mkdir(parents=True, exist_ok=True)
+        for row in rows_ctf_run:
+            mn = row.get("_rlnMicrographName", "")
+            src = Path(mn).resolve()
+            dst_l = raw_links / src.name
+            if src.is_file():
+                if dst_l.is_symlink() and not dst_l.exists():
+                    dst_l.unlink()
+                if not dst_l.exists():
+                    os.symlink(src, dst_l)
+        o0 = resolve_uniform_warp_optics(
+            opt_blk,
+            mic_blk.rows,
+            pixel_keys=("_rlnMicrographPixelSize", "_rlnMicrographOriginalPixelSize"),
+            check_ctf_params=True,
+            context="relion_warp ctf",
+        )
+        apix = float(o0.get("_rlnMicrographPixelSize") or o0.get("_rlnMicrographOriginalPixelSize") or 1.0)
+        voltage = float(o0.get("_rlnVoltage", "300.0") or 300.0)
+        cs = float(o0.get("_rlnSphericalAberration", "2.7") or 2.7)
+        amp = float(o0.get("_rlnAmplitudeContrast", "0.07") or 0.07)
 
-    settings_p = wmeta / "warp_ctf.settings"
-    write_warp_settings_xml(
-        settings_p,
-        data_folder=str(raw_links.resolve()),
-        processing_folder=str(wmeta.resolve()),
-        extension="*.mrc",
-        pixel_size=apix,
-        bin_times=0.0,
-    )
-    gpu_ids = [g.logical_index for g in caps.gpus]
-    perdevice = choose_safe_perdevice(caps.gpus, len(mic_blk.rows), "ctf", args.perdevice)
-    with local_task_dir(args.scratch_dir, prefix="warp_ctf_q_") as qdir:
-        cmd = [
-            caps.warp_tools,
-            "fs_ctf",
-            "--settings",
-            str(settings_p),
-            "--window",
-            str(int(args.c_window)),
-            "--range_min",
-            f"{args.c_range_min:.3f}",
-            "--range_max",
-            f"{args.c_range_max:.3f}",
-            "--defocus_min",
-            f"{args.c_defocus_min:.3f}",
-            "--defocus_max",
-            f"{args.c_defocus_max:.3f}",
-            "--voltage",
-            f"{int(round(voltage))}",
-            "--cs",
-            f"{cs:.4f}",
-            "--amplitude",
-            f"{amp:.4f}",
-            "--perdevice",
-            str(int(perdevice)),
-        ]
-        if args.c_grid:
-            cg = args.c_grid.strip()
-            if not caps.has_stack_resident and cg.count("x") == 1:
-                cg = f"{cg}x1"
-            cmd.extend(["--grid", cg])
-        if args.c_fit_phase:
-            cmd.append("--fit_phase")
-        if gpu_ids:
-            cmd.append("--device_list")
-            cmd.extend(str(g) for g in gpu_ids)
-        if caps.has_task_dir:
-            cmd.extend(["--task_dir", str(qdir)])
-        print(f"[relion_warp ctf] Running WarpTools fs_ctf on {len(mic_blk.rows)} micrograph(s)...", flush=True)
-        p = run_subprocess_checked(cmd, env=_sanitized_env())
-        if p.returncode != 0:
-            raise RuntimeError(f"WarpTools fs_ctf failed (rc={p.returncode})")
+        settings_p = wmeta / "warp_ctf.settings"
+        write_warp_settings_xml(
+            settings_p,
+            data_folder=str(raw_links.resolve()),
+            processing_folder=str(wmeta.resolve()),
+            extension="*.mrc",
+            pixel_size=apix,
+            bin_times=0.0,
+        )
+        gpu_ids = [g.logical_index for g in caps.gpus]
+        perdevice = choose_safe_perdevice(caps.gpus, len(rows_ctf_run), "ctf", args.perdevice)
+        with local_task_dir(args.scratch_dir, prefix="warp_ctf_q_") as qdir:
+            cmd = [
+                caps.warp_tools,
+                "fs_ctf",
+                "--settings",
+                str(settings_p),
+                "--window",
+                str(int(args.c_window)),
+                "--range_min",
+                f"{args.c_range_min:.3f}",
+                "--range_max",
+                f"{args.c_range_max:.3f}",
+                "--defocus_min",
+                f"{args.c_defocus_min:.3f}",
+                "--defocus_max",
+                f"{args.c_defocus_max:.3f}",
+                "--voltage",
+                f"{int(round(voltage))}",
+                "--cs",
+                f"{cs:.4f}",
+                "--amplitude",
+                f"{amp:.4f}",
+                "--perdevice",
+                str(int(perdevice)),
+            ]
+            if args.c_grid:
+                cg = args.c_grid.strip()
+                if not caps.has_stack_resident and cg.count("x") == 1:
+                    cg = f"{cg}x1"
+                cmd.extend(["--grid", cg])
+            if args.c_fit_phase:
+                cmd.append("--fit_phase")
+            if gpu_ids:
+                cmd.append("--device_list")
+                cmd.extend(str(g) for g in gpu_ids)
+            if caps.has_task_dir:
+                cmd.extend(["--task_dir", str(qdir)])
+            print(f"[relion_warp ctf] Running WarpTools fs_ctf on {len(rows_ctf_run)} micrograph(s)...", flush=True)
+            p = run_subprocess_checked(cmd, env=_sanitized_env())
+            if p.returncode != 0:
+                raise RuntimeError(f"WarpTools fs_ctf failed (rc={p.returncode})")
+    else:
+        print("[relion_warp ctf] --only_do_unfinished: all micrographs already have CTF XMLs; skipping WarpTools.", flush=True)
 
     # Reuse the freshly written XMLs
     reuse_args = argparse.Namespace(**vars(args))

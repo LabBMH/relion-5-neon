@@ -38,6 +38,7 @@
 #include <sched.h>
 #endif
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #ifdef _CUDA_ENABLED
 	#include "src/acc/cuda/cuda_ml_optimiser.h"
@@ -108,8 +109,7 @@ static bool i102PprefRelease()
 
 static int i102LogLevel()
 {
-	static const int lvl = []() { const char *e = getenv("RELION_MULTIBODY_HOST_MEM_LOG"); return (e != NULL) ? atoi(e) : 0; }();
-	return lvl;
+	return NEON_ENV_CACHED_INT("RELION_MULTIBODY_HOST_MEM_LOG", 0, 0, 2, false);
 }
 
 static bool i102MemLogOn()
@@ -219,9 +219,89 @@ void MlOptimiserMpi::read(int argc, char **argv)
 #endif
 
 }
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+namespace {
+struct PersistentBPrefStage
+{
+	XFLOAT *reals = NULL, *imags = NULL, *weights = NULL;
+	unsigned long cap = 0;
+	bool pinned = false;
+	void release()
+	{
+		if (pinned)
+		{
+#ifdef _CUDA_ENABLED
+			int dev = -1;
+			const cudaError_t derr = cudaGetDevice(&dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (derr != cudaSuccess)
+					cudaGetLastError();
+				if (reals)   cudaFreeHost(reals);
+				if (imags)   cudaFreeHost(imags);
+				if (weights) cudaFreeHost(weights);
+				cudaGetLastError();
+			}
+#endif
+		}
+		else
+		{
+			delete [] reals;
+			delete [] imags;
+			delete [] weights;
+		}
+		reals = imags = weights = NULL;
+		cap = 0;
+		pinned = false;
+	}
+	void ensure(unsigned long s)
+	{
+		if (s <= cap) return;
+		release();
+#ifdef _CUDA_ENABLED
+		if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+			cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+			cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess)
+		{
+			pinned = true;
+		}
+		else
+		{
+			cudaGetLastError();
+			if (reals)   { cudaFreeHost(reals);   reals = NULL; }
+			if (imags)   { cudaFreeHost(imags);   imags = NULL; }
+			if (weights) { cudaFreeHost(weights); weights = NULL; }
+		}
+#endif
+		if (!pinned)
+		{
+			reals   = new XFLOAT[s];
+			imags   = new XFLOAT[s];
+			weights = new XFLOAT[s];
+		}
+		cap = s;
+	}
+	~PersistentBPrefStage() { release(); }
+};
+
+std::mutex g_persist_bpref_stage_mu;
+static PersistentBPrefStage g_persist_bpref_stage;
+} // anonymous namespace
+#endif
+
+void MlOptimiserMpi::releaseMpiPinnedStage()
+{
+#if defined _CUDA_ENABLED || defined _HIP_ENABLED
+	std::lock_guard<std::mutex> lk(g_persist_bpref_stage_mu);
+	g_persist_bpref_stage.release();
+#endif
+}
+
 void MlOptimiserMpi::finalise()
 {
+	releaseMpiPinnedStage();
 	delete node;
+	node = NULL;
 }
 
 // BB6: Open MPI commonly binds each rank to 1 core (2 hardware threads) for small -np,
@@ -3230,66 +3310,12 @@ void MlOptimiserMpi::expectation()
 					for (int j = 0; j < b->projectors.size(); j++)
 						b->projectors[j].clear();
 
-					struct PersistentBPrefStage
-					{
-						XFLOAT *reals = NULL, *imags = NULL, *weights = NULL;
-						unsigned long cap = 0;
-						bool pinned = false;
-						void release()
-						{
-							if (pinned)
-							{
-#ifdef _CUDA_ENABLED
-								if (reals)   cudaFreeHost(reals);
-								if (imags)   cudaFreeHost(imags);
-								if (weights) cudaFreeHost(weights);
-#endif
-							}
-							else
-							{
-								delete [] reals;
-								delete [] imags;
-								delete [] weights;
-							}
-							reals = imags = weights = NULL;
-							cap = 0;
-							pinned = false;
-						}
-						void ensure(unsigned long s)
-						{
-							if (s <= cap) return;
-							release();
-#ifdef _CUDA_ENABLED
-							if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
-								cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
-								cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess)
-							{
-								pinned = true;
-							}
-							else
-							{
-								cudaGetLastError();
-								if (reals)   { cudaFreeHost(reals);   reals = NULL; }
-								if (imags)   { cudaFreeHost(imags);   imags = NULL; }
-								if (weights) { cudaFreeHost(weights); weights = NULL; }
-							}
-#endif
-							if (!pinned)
-							{
-								reals   = new XFLOAT[s];
-								imags   = new XFLOAT[s];
-								weights = new XFLOAT[s];
-							}
-							cap = s;
-						}
-						~PersistentBPrefStage() { release(); }
-					};
-					// Immortal persistent pinned staging buffer when RELION_REFINE_THR_OPT > 0
-					// (avoids re-pinning/unpinning hundreds of MB of host RAM every MPI iteration)
-					static PersistentBPrefStage *g_persist_stage = new PersistentBPrefStage();
+					// Persistent pinned staging buffer when RELION_REFINE_THR_OPT > 0
+					// (avoids re-pinning/unpinning hundreds of MB of host RAM every MPI iteration;
+					// released cleanly in MlOptimiserMpi::finalise() / ~MlOptimiserMpi() before exit)
 					PersistentBPrefStage local_stage;
 					const int refine_thr_opt = getRefineThrOptMode();
-					PersistentBPrefStage &stage = (refine_thr_opt > 0) ? *g_persist_stage : local_stage;
+					PersistentBPrefStage &stage = (refine_thr_opt > 0) ? g_persist_bpref_stage : local_stage;
 
 					const bool overwrite_bpref = (i == 0 && bpref_needs_overwrite);
 					for (int j = 0; j < b->backprojectors.size(); j++)
@@ -3313,7 +3339,13 @@ void MlOptimiserMpi::expectation()
 									max_d = std::max(max_d, std::fabs((double)stage.weights[k] - (double)ref_w[k]));
 								}
 								if (max_d > 0.0 || !std::isfinite(max_d))
-									REPORT_ERROR("RELION_REFINE_THR_OPT=2 self-check FAILED in persistent BPref D2H: max_diff=" + std::to_string(max_d));
+								{
+									char err_buf[160];
+									std::snprintf(err_buf, sizeof(err_buf),
+										"RELION_REFINE_THR_OPT=2 self-check FAILED in persistent BPref D2H: max_diff=%.6e",
+										max_d);
+									REPORT_ERROR(err_buf);
+								}
 								if (node->rank == 1)
 									std::cout << " [RELION_REFINE_THR_OPT=2] PASS: verified persistent pinned BPref D2H (" << dl_elems
 									          << " voxels, max_diff=0, eff_gpu_thr=" << gpuOptimisers.size() << "/" << nr_threads << ")" << std::endl;

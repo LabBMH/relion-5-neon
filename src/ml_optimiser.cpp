@@ -292,8 +292,7 @@ struct VdamTimingStats {
     double esp_s = 0.0;
     double mon_s = 0.0;
     void reset() {
-        const char *e = std::getenv("RELION_VDAM_TIMING");
-        enabled = (e && *e && std::atoi(e) != 0);
+        enabled = neon_env::flagNonParity("RELION_VDAM_TIMING", false);
         iters = 0;
         exp_setup_s = gpu_prep_s = bpref_xfer_s = mstep_s = write_s = iter_total_s = 0.0;
         io_wait_s = meta_s = esp_s = mon_s = 0.0;

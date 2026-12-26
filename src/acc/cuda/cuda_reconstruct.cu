@@ -17,17 +17,20 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <cufft.h>
+#include <fcntl.h>
 #include <iostream>
 #include <locale>
 #include <memory>
 #include <mutex>
 #include <sstream>
-#include <sys/ipc.h>
-#include <sys/sem.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -35,70 +38,145 @@
 #include <omp.h>
 #endif
 
-// Hash physical PCI bus ID (matching GpuPressureShm) so CUDA_VISIBLE_DEVICES remapping
+// Sanitize physical PCI bus ID (matching GpuPressureShm) so CUDA_VISIBLE_DEVICES remapping
 // never causes unrelated GPUs to serialize or shared physical GPUs to skip serialization.
-static uint32_t cudaHashPhysicalGpuId(int dev_id, uint32_t magic)
+static std::string cudaSanitizePhysicalGpuTag(int dev_id)
 {
-	uint32_t h = magic ^ (static_cast<uint32_t>(::getuid()) * 2654435761u);
 	char pci_buf[64];
 	std::memset(pci_buf, 0, sizeof(pci_buf));
 	if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), dev_id) == cudaSuccess && pci_buf[0] != '\0')
 	{
-		// FNV-1a mix over PCI bus ID string
-		uint32_t fnv = 2166136261u;
+		std::string tag;
 		for (size_t i = 0; pci_buf[i] != '\0' && i < sizeof(pci_buf); i++)
 		{
-			fnv ^= static_cast<uint8_t>(pci_buf[i]);
-			fnv *= 16777619u;
+			unsigned char c = static_cast<unsigned char>(pci_buf[i]);
+			if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+			if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+				tag.push_back(static_cast<char>(c));
+			else
+				tag.push_back('_');
 		}
-		h ^= fnv;
+		if (!tag.empty())
+			return tag;
 	}
 	else
 	{
 		cudaGetLastError();
-		h += static_cast<uint32_t>(dev_id);
 	}
-	return h;
+	return "dev" + std::to_string(dev_id);
 }
 
 bool CudaDeviceSemGuard::lock(int dev_id, uint32_t magic)
 {
 	unlock();
-	const uint32_t mixed = cudaHashPhysicalGpuId(dev_id, magic);
-	key_t key = static_cast<key_t>(mixed & 0x7FFFFFFFu);
-	if (key == IPC_PRIVATE) key = 1;
-	semid_ = ::semget(key, 1, IPC_CREAT | 0600);
-	if (semid_ < 0)
+	const std::string bus_tag = cudaSanitizePhysicalGpuTag(dev_id);
+	char magic_hex[16];
+	std::snprintf(magic_hex, sizeof(magic_hex), "%08x", static_cast<unsigned int>(magic));
+
+	int fd = -1;
+	const char *dirs[2] = {"/dev/shm", "/tmp"};
+	static std::atomic<uint64_t> tmp_seq{0};
+	for (int di = 0; di < 2 && fd < 0; di++)
+	{
+		const std::string path = std::string(dirs[di]) + "/relion_neon_gpu_sem_" + bus_tag + "_" + magic_hex + ".lock";
+		// Open without O_CREAT first so cross-UID open succeeds under Linux fs.protected_regular=2.
+		fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+		if (fd >= 0)
+		{
+			struct stat st;
+			if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+			{
+				::close(fd);
+				fd = -1;
+			}
+			break;
+		}
+		const int open_err = errno;
+		if (open_err == ENOENT)
+		{
+			const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+			const std::size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+			char tmp_suffix[96];
+			std::snprintf(tmp_suffix, sizeof(tmp_suffix), ".tmp.%ld.%zu.%llu",
+			              static_cast<long>(::getpid()),
+			              tid_hash,
+			              static_cast<unsigned long long>(seq));
+			const std::string tmp = path + tmp_suffix;
+			const int tmp_fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+			if (tmp_fd < 0)
+			{
+				const int tmp_err = errno;
+				if (tmp_err == ENOENT || tmp_err == EROFS || tmp_err == ENOSPC ||
+				    tmp_err == ENOTDIR || tmp_err == EACCES)
+					continue;
+				break;
+			}
+			(void)::fchmod(tmp_fd, 0666);
+			const int link_rc = ::link(tmp.c_str(), path.c_str());
+			const int link_err = errno;
+			(void)::unlink(tmp.c_str());
+			if (link_rc == 0)
+			{
+				fd = tmp_fd;
+				break;
+			}
+			::close(tmp_fd);
+			if (link_err == EEXIST)
+			{
+				fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+				if (fd >= 0)
+				{
+					struct stat st;
+					if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+					{
+						::close(fd);
+						fd = -1;
+					}
+				}
+				break;
+			}
+			if (link_err == ENOENT || link_err == EROFS || link_err == ENOSPC ||
+			    link_err == ENOTDIR || link_err == EACCES)
+				continue;
+			break;
+		}
+		// Only fall back to /tmp when /dev/shm itself is unavailable; never split-brain
+		// on EACCES for an existing /dev/shm file.
+		if (open_err == EROFS || open_err == ENOSPC || open_err == ENOTDIR)
+			continue;
+		break;
+	}
+	if (fd < 0)
 		return false;
 
-	struct sembuf op_lock[2];
-	op_lock[0].sem_num = 0; op_lock[0].sem_op = 0; op_lock[0].sem_flg = 0;
-	op_lock[1].sem_num = 0; op_lock[1].sem_op = 1; op_lock[1].sem_flg = SEM_UNDO;
-	while (::semop(semid_, op_lock, 2) < 0)
+	while (::flock(fd, LOCK_EX) < 0)
 	{
 		if (errno == EINTR)
 			continue;
+		::close(fd);
 		return false;
 	}
+	fd_ = fd;
 	locked_ = true;
 	return true;
 }
 
 void CudaDeviceSemGuard::unlock()
 {
-	if (locked_ && semid_ >= 0)
+	if (fd_ >= 0)
 	{
-		struct sembuf op_unlock[1];
-		op_unlock[0].sem_num = 0;
-		op_unlock[0].sem_op = -1;
-		op_unlock[0].sem_flg = IPC_NOWAIT | SEM_UNDO;
-		while (::semop(semid_, op_unlock, 1) < 0)
+		if (locked_)
 		{
-			if (errno == EINTR)
-				continue;
-			break;
+			while (::flock(fd_, LOCK_UN) < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			locked_ = false;
 		}
-		locked_ = false;
+		::close(fd_);
+		fd_ = -1;
 	}
 }
 
@@ -3014,10 +3092,18 @@ bool cudaResolveGpuDevices(const std::string &gpu_ids, std::vector<int> &devices
 		while (end < gpu_ids.size() && gpu_ids[end] != ':' && gpu_ids[end] != ',' && gpu_ids[end] != ' ' && gpu_ids[end] != '\t')
 			end++;
 		std::string tok = gpu_ids.substr(pos, end - pos);
+		errno = 0;
 		char *eptr = NULL;
 		long val = std::strtol(tok.c_str(), &eptr, 10);
-		if (eptr != tok.c_str() && *eptr == '\0' && val >= 0 && val < dev_count)
+		if (errno == 0 && eptr != tok.c_str() && *eptr == '\0' && val >= 0 && val < dev_count)
+		{
 			devices_out.push_back(static_cast<int>(val));
+		}
+		else
+		{
+			std::cerr << "WARNING: ignoring invalid or out-of-range --gpu device token '" << tok
+			          << "' (visible CUDA devices: 0.." << (dev_count - 1) << ")." << std::endl;
+		}
 		pos = end;
 	}
 

@@ -68,11 +68,8 @@ inline bool bp8ColFits(unsigned long T) { return T * 128 * 8 <= kBp8ColMaxBytes;
 
 inline size_t maxBytes()
 {
-	static const size_t b = [] {
-		const char *e = std::getenv("RELION_I86_TAB_MAXMB");
-		return (size_t)((e && *e) ? std::atol(e) : 128) << 20;
-	}();
-	return b;
+	const int mb = NEON_ENV_CACHED_INT("RELION_I86_TAB_MAXMB", 128, 0, 1048576, false);
+	return static_cast<size_t>(mb) << 20;
 }
 
 struct Totals

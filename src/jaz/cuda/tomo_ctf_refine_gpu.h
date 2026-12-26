@@ -35,8 +35,7 @@ inline int ctfRefineCacheMode()
 	{
 		return 0;
 	}
-	static const int mode = parseToggleEnv("RELION_TOMO_CTF_CACHE", 1);
-	return mode;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_CTF_CACHE", 1, 2);
 }
 
 #ifdef _CUDA_ENABLED

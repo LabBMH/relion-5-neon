@@ -5639,7 +5639,7 @@ diff -ruN a/spIsoNet/util/utils.py b/spIsoNet/util/utils.py
 -        gpuID_list = list(map(int,gpuID_list))
 -        ngpus = len(gpuID_list)
 +    if isinstance(gpuID, str):
-+        tokens = [tok.strip() for tok in gpuID.split(',') if tok.strip() != ""]
++        tokens = [tok.strip() for tok in gpuID.replace(':', ',').split(',') if tok.strip() != ""]
 +        raw_list = [int(tok) for tok in tokens]
 +    elif isinstance(gpuID, (tuple, list)):
 +        raw_list = [int(x) for x in gpuID]

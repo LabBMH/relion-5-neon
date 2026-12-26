@@ -164,7 +164,36 @@ class TopazDaemonServer:
             set_num_threads(self.num_threads)
         # Strictly respect device < 0 as CPU (zero silent GPU hijack!)
         if self.device >= 0:
-            self.use_cuda = topaz.cuda.set_device(self.device)
+            has_cuda = bool(getattr(torch.cuda, "is_available", lambda: False)())
+            dev_count = int(getattr(torch.cuda, "device_count", lambda: 0)()) if has_cuda else 0
+            target_dev = self.device
+            if dev_count == 1 and target_dev >= 1:
+                print(
+                    f"NOTE [topaz.daemon]: Requested GPU {target_dev} exceeds visible CUDA device "
+                    f"count (1; CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')!r}); "
+                    "remapping cleanly to cuda:0.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                target_dev = 0
+                self.device = 0
+            elif dev_count == 0:
+                print(
+                    f"WARNING [topaz.daemon]: Requested GPU {target_dev} but CUDA is unavailable "
+                    "(0 visible devices); falling back to CPU.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.use_cuda = False
+                return
+            self.use_cuda = bool(topaz.cuda.set_device(target_dev))
+            if not self.use_cuda:
+                print(
+                    f"WARNING [topaz.daemon]: Failed to initialize CUDA device {target_dev} "
+                    f"(visible={dev_count}); falling back to CPU.",
+                    file=sys.stderr,
+                    flush=True,
+                )
         else:
             self.use_cuda = False
 

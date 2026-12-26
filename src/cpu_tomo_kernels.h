@@ -30,9 +30,9 @@ namespace cpu_util
 
 // Wave 4 runtime toggles (all forced to 0 under RELION_STOCK_PARITY=1)
 inline int autopickCpuOptMode() { return cpu_sa::readEnvMode("RELION_AUTOPICK_CPU_OPT", 1); }
-inline int reconCpuOptMode()    { return cpu_sa::readEnvMode("RELION_RECON_CPU_OPT", 1); }
+inline int reconCpuOptMode()    { return neon_env::mode("RELION_RECON_CPU_OPT", 1, 1); }
 inline int localsymOptMode()    { return cpu_sa::readEnvMode("RELION_LOCALSYM_OPT", 1); }
-inline int cpuUtilOptMode()     { return cpu_sa::readEnvMode("RELION_CPU_UTIL_OPT", 1); }
+inline int cpuUtilOptMode()     { return neon_env::mode("RELION_CPU_UTIL_OPT", 1, 1); }
 
 // Cache-line-padded 2x64 Z-slab lock array for lock-striped Cryo-ET particle reconstruction
 // Guarantees 100% Gold-Standard half-set isolation (separate lock banks for half 0 and half 1).

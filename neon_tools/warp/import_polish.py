@@ -68,21 +68,54 @@ def run_import_polish(args: argparse.Namespace) -> int:
     bin_f = float(args.bin_factor)
     mic_px = orig_px * bin_f
 
-    # Pre-read input particles STAR (if provided) and first matching XML to recover recorded optics
-    # instead of silently overwriting voltage / Cs / amplitude contrast with hardcoded defaults.
-    p_in: Path | None = Path(args.in_particles) if args.in_particles else None
-    p_opt: StarBlock | None = None
-    p_tbl: StarBlock | None = None
+    # Pre-read input movies STAR (if provided) and input particles STAR (if provided) to recover
+    # multi-optics groups, per-micrograph optics assignments, and recorded microscope optics.
+    in_movies_arg = getattr(args, "in_movies", None)
+    m_in: Path | None = Path(in_movies_arg) if in_movies_arg else None
+    m_opt: StarBlock | None = None
+    og_by_stem: dict[str, str] = {}
     star_voltage: float | None = None
     star_cs: float | None = None
     star_amp: float | None = None
     star_premul: str | None = None
+
+    if m_in is not None:
+        m_blks = read_star_blocks(m_in)
+        m_opt = m_blks.get("optics")
+        m_tbl = get_primary_table(m_blks, ("movies", "micrographs", ""))
+        if m_tbl and m_tbl.rows:
+            for mr in m_tbl.rows:
+                mname = mr.get("_rlnMicrographMovieName") or mr.get("_rlnMicrographName", "")
+                if mname and mr.get("_rlnOpticsGroup"):
+                    og_by_stem[movie_stem(mname)] = str(mr["_rlnOpticsGroup"]).strip()
+            if m_opt and m_opt.rows:
+                m_o0 = resolve_uniform_warp_optics(
+                    m_opt,
+                    m_tbl.rows,
+                    pixel_keys=("_rlnMicrographOriginalPixelSize", "_rlnMicrographPixelSize"),
+                    check_ctf_params=False,
+                    context="relion_warp import-polish",
+                )
+                if m_o0.get("_rlnVoltage"):
+                    star_voltage = float(m_o0["_rlnVoltage"])
+                if m_o0.get("_rlnSphericalAberration"):
+                    star_cs = float(m_o0["_rlnSphericalAberration"])
+                if m_o0.get("_rlnAmplitudeContrast"):
+                    star_amp = float(m_o0["_rlnAmplitudeContrast"])
+
+    p_in: Path | None = Path(args.in_particles) if args.in_particles else None
+    p_opt: StarBlock | None = None
+    p_tbl: StarBlock | None = None
     if p_in is not None:
         p_blks = read_star_blocks(p_in)
         p_opt = p_blks.get("optics")
         p_tbl = get_primary_table(p_blks, ("particles", ""))
         if p_tbl is None or not p_tbl.rows:
             raise ValueError(f"No particles found in {p_in}")
+        for pr in p_tbl.rows:
+            mname = pr.get("_rlnMicrographName", "")
+            if mname and pr.get("_rlnOpticsGroup"):
+                og_by_stem.setdefault(movie_stem(mname), str(pr["_rlnOpticsGroup"]).strip())
         if p_opt and p_opt.rows:
             p_o0_pre = resolve_uniform_warp_optics(
                 p_opt,
@@ -91,21 +124,21 @@ def run_import_polish(args: argparse.Namespace) -> int:
                 check_ctf_params=False,
                 context="relion_warp import-polish",
             )
-            if p_o0_pre.get("_rlnVoltage"):
+            if star_voltage is None and p_o0_pre.get("_rlnVoltage"):
                 star_voltage = float(p_o0_pre["_rlnVoltage"])
-            if p_o0_pre.get("_rlnSphericalAberration"):
+            if star_cs is None and p_o0_pre.get("_rlnSphericalAberration"):
                 star_cs = float(p_o0_pre["_rlnSphericalAberration"])
-            if p_o0_pre.get("_rlnAmplitudeContrast"):
+            if star_amp is None and p_o0_pre.get("_rlnAmplitudeContrast"):
                 star_amp = float(p_o0_pre["_rlnAmplitudeContrast"])
             if p_o0_pre.get("_rlnCtfDataAreCtfPremultiplied") is not None:
                 star_premul = str(p_o0_pre["_rlnCtfDataAreCtfPremultiplied"])
         else:
             r0 = p_tbl.rows[0]
-            if r0.get("_rlnVoltage"):
+            if star_voltage is None and r0.get("_rlnVoltage"):
                 star_voltage = float(r0["_rlnVoltage"])
-            if r0.get("_rlnSphericalAberration"):
+            if star_cs is None and r0.get("_rlnSphericalAberration"):
                 star_cs = float(r0["_rlnSphericalAberration"])
-            if r0.get("_rlnAmplitudeContrast"):
+            if star_amp is None and r0.get("_rlnAmplitudeContrast"):
                 star_amp = float(r0["_rlnAmplitudeContrast"])
             if r0.get("_rlnCtfDataAreCtfPremultiplied") is not None:
                 star_premul = str(r0["_rlnCtfDataAreCtfPremultiplied"])
@@ -144,15 +177,64 @@ def run_import_polish(args: argparse.Namespace) -> int:
     eff_cs = _resolve_optic(args.cs, star_cs, xml_cs, 2.7, "cs")
     eff_amp = _resolve_optic(args.amplitude_contrast, star_amp, xml_amp, 0.07, "amplitude-contrast")
 
-    opt_blk = make_default_optics_block(
-        pixel_size=mic_px,
-        original_pixel_size=orig_px,
-        voltage=eff_voltage,
-        cs=eff_cs,
-        amplitude_contrast=eff_amp,
-        micrograph_pixel_size=mic_px,
-        is_particles=False,
-    )
+    # Propagate multi-optics data_optics from --in-movies or --in-particles when provided
+    src_mic_opt = m_opt if (m_opt and m_opt.rows) else (p_opt if (p_opt and p_opt.rows) else None)
+    if src_mic_opt is not None:
+        particle_only_cols = {
+            "_rlnImagePixelSize",
+            "_rlnImageSize",
+            "_rlnImageDimensionality",
+            "_rlnCtfDataAreCtfPremultiplied",
+        }
+        mic_opt_cols = [c for c in src_mic_opt.columns if c not in particle_only_cols]
+        for req in (
+            "_rlnOpticsGroupName",
+            "_rlnOpticsGroup",
+            "_rlnMicrographOriginalPixelSize",
+            "_rlnMicrographPixelSize",
+            "_rlnVoltage",
+            "_rlnSphericalAberration",
+            "_rlnAmplitudeContrast",
+        ):
+            if req not in mic_opt_cols:
+                mic_opt_cols.append(req)
+        mic_opt_rows: list[dict[str, str]] = []
+        for idx_o, orow in enumerate(src_mic_opt.rows, start=1):
+            nr = {k: v for k, v in orow.items() if k not in particle_only_cols}
+            og_id = str(nr.get("_rlnOpticsGroup", str(idx_o))).strip() or str(idx_o)
+            nr["_rlnOpticsGroup"] = og_id
+            nr.setdefault("_rlnOpticsGroupName", f"opticsGroup{og_id}")
+            nr["_rlnMicrographOriginalPixelSize"] = f"{float(nr.get('_rlnMicrographOriginalPixelSize', orig_px)):.6f}"
+            nr["_rlnMicrographPixelSize"] = f"{mic_px:.6f}"
+            if args.voltage is not None:
+                nr["_rlnVoltage"] = f"{eff_voltage:.6f}"
+            else:
+                nr.setdefault("_rlnVoltage", f"{eff_voltage:.6f}")
+            if args.cs is not None:
+                nr["_rlnSphericalAberration"] = f"{eff_cs:.6f}"
+            else:
+                nr.setdefault("_rlnSphericalAberration", f"{eff_cs:.6f}")
+            if args.amplitude_contrast is not None:
+                nr["_rlnAmplitudeContrast"] = f"{eff_amp:.6f}"
+            else:
+                nr.setdefault("_rlnAmplitudeContrast", f"{eff_amp:.6f}")
+            mic_opt_rows.append(nr)
+        opt_blk = StarBlock(name="optics", columns=mic_opt_cols, rows=mic_opt_rows)
+        default_og_id = mic_opt_rows[0]["_rlnOpticsGroup"]
+    else:
+        opt_blk = make_default_optics_block(
+            pixel_size=mic_px,
+            original_pixel_size=orig_px,
+            voltage=eff_voltage,
+            cs=eff_cs,
+            amplitude_contrast=eff_amp,
+            micrograph_pixel_size=mic_px,
+            is_particles=False,
+        )
+        default_og_id = "1"
+
+    cli_eer_grouping = int(getattr(args, "eer_grouping", 0) or 0)
+    cli_eer_upsampling = int(getattr(args, "eer_upsampling", 0) or 0)
 
     corr_rows = []
     ctf_rows = []
@@ -170,8 +252,15 @@ def run_import_polish(args: argparse.Namespace) -> int:
         if not avg_src.is_file():
             continue
 
+        is_eer = raw_movie.suffix.lower() == ".eer"
+        eff_eer_grp = (cli_eer_grouping if cli_eer_grouping > 0 else 40) if is_eer else 0
+        eff_eer_up = (cli_eer_upsampling if cli_eer_upsampling > 0 else 1) if is_eer else 0
+
         meta = read_warp_movie_xml(xml_p)
-        nx, ny, n_frames = _probe_movie_dims(raw_movie)
+        nx, ny, n_frames = _probe_movie_dims(raw_movie, eer_grouping=(eff_eer_grp or 40))
+        if is_eer and eff_eer_up > 1:
+            nx <<= (eff_eer_up - 1)
+            ny <<= (eff_eer_up - 1)
         if args.n_frames and args.n_frames > 0:
             n_frames = int(args.n_frames)
         if n_frames < 3:
@@ -190,6 +279,7 @@ def run_import_polish(args: argparse.Namespace) -> int:
             os.symlink(avg_src, mic_link)
         mic_rel = relion_project_relpath(mic_link)
         mic_rel_by_stem[stem] = mic_rel
+        mic_og = og_by_stem.get(stem, default_og_id)
 
         shifts_px = meta.global_shifts_unbinned_px(n_frames=n_frames, original_pixel_size=orig_px, start_frame=1)
         tot_m, early_m, late_m = meta.motion_summary_angst(n_frames=n_frames)
@@ -210,12 +300,14 @@ def run_import_polish(args: argparse.Namespace) -> int:
             voltage=eff_voltage,
             start_frame=1,
             global_shifts_px=shifts_px,
+            eer_upsampling=eff_eer_up,
+            eer_grouping=eff_eer_grp,
         )
         corr_rows.append(
             {
                 "_rlnMicrographName": mic_rel,
                 "_rlnMicrographMetadata": relion_project_relpath(pol_star),
-                "_rlnOpticsGroup": "1",
+                "_rlnOpticsGroup": mic_og,
                 "_rlnAccumMotionTotal": f"{tot_m:.4f}",
                 "_rlnAccumMotionEarly": f"{early_m:.4f}",
                 "_rlnAccumMotionLate": f"{late_m:.4f}",
@@ -225,7 +317,7 @@ def run_import_polish(args: argparse.Namespace) -> int:
         ctf_rows.append(
             {
                 "_rlnMicrographName": mic_rel,
-                "_rlnOpticsGroup": "1",
+                "_rlnOpticsGroup": mic_og,
                 "_rlnDefocusU": f"{du:.2f}",
                 "_rlnDefocusV": f"{dv:.2f}",
                 "_rlnDefocusAngle": f"{meta.defocus_angle_deg:.2f}",
@@ -335,8 +427,63 @@ def run_import_polish(args: argparse.Namespace) -> int:
                         img_sz = int(hdr[0])
                         break
 
-        # Preserve multi-optics data_optics if present; otherwise synthesize single RELION-5 optics group
-        if p_opt and p_opt.rows:
+        # Preserve multi-optics data_optics if present; when --in-movies supplies multi-optics
+        # and --in-particles has 0 or 1 optics group (e.g. raw Warp export), build out_p_opt from
+        # m_opt so particle and micrograph optics groups stay synchronized.
+        sync_og_from_movies = bool(m_opt and len(m_opt.rows) > 1 and (not p_opt or len(p_opt.rows) <= 1))
+        if sync_og_from_movies and m_opt is not None:
+            p_o0_single = p_opt.rows[0] if (p_opt and p_opt.rows) else {}
+            eff_img_px = float(p_o0_single.get("_rlnImagePixelSize", img_px) or img_px)
+            eff_img_sz = int(float(p_o0_single.get("_rlnImageSize", img_sz) or img_sz))
+            eff_img_dim = str(p_o0_single.get("_rlnImageDimensionality", "2") or "2")
+            eff_premul = str(
+                p_o0_single.get("_rlnCtfDataAreCtfPremultiplied")
+                if p_o0_single.get("_rlnCtfDataAreCtfPremultiplied") is not None
+                else (star_premul if star_premul is not None else "0")
+            )
+            opt_cols = list(m_opt.columns)
+            for req in (
+                "_rlnOpticsGroupName",
+                "_rlnOpticsGroup",
+                "_rlnMicrographOriginalPixelSize",
+                "_rlnMicrographPixelSize",
+                "_rlnVoltage",
+                "_rlnSphericalAberration",
+                "_rlnAmplitudeContrast",
+                "_rlnImagePixelSize",
+                "_rlnImageSize",
+                "_rlnImageDimensionality",
+                "_rlnCtfDataAreCtfPremultiplied",
+            ):
+                if req not in opt_cols:
+                    opt_cols.append(req)
+            out_opt_rows = []
+            for idx_o, orow in enumerate(m_opt.rows, start=1):
+                nr = dict(orow)
+                og_id = str(nr.get("_rlnOpticsGroup", str(idx_o))).strip() or str(idx_o)
+                nr["_rlnOpticsGroup"] = og_id
+                nr.setdefault("_rlnOpticsGroupName", f"opticsGroup{og_id}")
+                nr["_rlnMicrographOriginalPixelSize"] = f"{float(nr.get('_rlnMicrographOriginalPixelSize', orig_px)):.6f}"
+                nr["_rlnMicrographPixelSize"] = f"{mic_px:.6f}"
+                if args.voltage is not None:
+                    nr["_rlnVoltage"] = f"{eff_voltage:.6f}"
+                else:
+                    nr.setdefault("_rlnVoltage", f"{eff_voltage:.6f}")
+                if args.cs is not None:
+                    nr["_rlnSphericalAberration"] = f"{eff_cs:.6f}"
+                else:
+                    nr.setdefault("_rlnSphericalAberration", f"{eff_cs:.6f}")
+                if args.amplitude_contrast is not None:
+                    nr["_rlnAmplitudeContrast"] = f"{eff_amp:.6f}"
+                else:
+                    nr.setdefault("_rlnAmplitudeContrast", f"{eff_amp:.6f}")
+                nr["_rlnImagePixelSize"] = f"{eff_img_px:.6f}"
+                nr["_rlnImageSize"] = str(eff_img_sz)
+                nr["_rlnImageDimensionality"] = eff_img_dim
+                nr["_rlnCtfDataAreCtfPremultiplied"] = eff_premul
+                out_opt_rows.append(nr)
+            out_p_opt = StarBlock(name="optics", columns=opt_cols, rows=out_opt_rows)
+        elif p_opt and p_opt.rows:
             opt_cols = list(p_opt.columns)
             for req in (
                 "_rlnOpticsGroupName",
@@ -441,7 +588,10 @@ def run_import_polish(args: argparse.Namespace) -> int:
                     else:
                         linked_stacks[stack_s] = stack_s
                 nr["_rlnImageName"] = f"{idx_s}@{linked_stacks[stack_s]}"
-            nr.setdefault("_rlnOpticsGroup", "1")
+            if sync_og_from_movies:
+                nr["_rlnOpticsGroup"] = og_by_stem.get(st, nr.get("_rlnOpticsGroup", "1"))
+            else:
+                nr.setdefault("_rlnOpticsGroup", "1")
             if convert_origin:
                 ox = float(r.get("_rlnOriginX", "0") or 0) * img_px
                 oy = float(r.get("_rlnOriginY", "0") or 0) * img_px

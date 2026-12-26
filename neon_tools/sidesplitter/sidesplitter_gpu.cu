@@ -630,6 +630,20 @@ static bool compute_max_noise_gpu(
     return true;
 }
 
+static bool check_finite_voxels(const float *data, int64_t nvox, const char *label) {
+    if (!data) return false;
+    for (int64_t i = 0; i < nvox; i++) {
+        if (!std::isfinite(data[i])) {
+            fprintf(stderr,
+                    "\nERROR [SideSplitter Neon GPU]: Non-finite voxel (NaN/Inf) detected in %s at voxel %lld.\n",
+                    label, (long long)i);
+            fflush(stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // anonymous namespace
 
 extern "C" int run_sidesplitter_gpu(
@@ -644,6 +658,13 @@ extern "C" int run_sidesplitter_gpu(
     const size_t r_bytes = (size_t)nvox * sizeof(float);
     const size_t k_bytes = (size_t)nk * sizeof(cufftComplex);
     const double inv_N3 = 1.0 / (double)nvox;
+
+    // 0. Validate all input voxels are finite (fail fast with rc=2; never emit NaN maps)
+    if (!check_finite_voxels(vol1->data, nvox, args->vol1 ? args->vol1 : "vol1") ||
+        !check_finite_voxels(vol2->data, nvox, args->vol2 ? args->vol2 : "vol2") ||
+        !check_finite_voxels(mask->data, nvox, args->mask ? args->mask : "mask")) {
+        return -2;
+    }
 
     // 1. Validate CUDA device
     int dev_count = 0;
@@ -1072,8 +1093,10 @@ extern "C" int run_sidesplitter_gpu(
         // d_ro1 and d_ro2 are already normalized by 1/N^3 via fused d_ori filter weights
         std::vector<float> h_out((size_t)nvox);
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ro1, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name1)) return -2;
         write_mrc_float(vol1, h_out.data(), name1, N);
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ro2, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name2)) return -2;
         write_mrc_float(vol2, h_out.data(), name2, N);
 
         return 0;
@@ -1221,14 +1244,18 @@ extern "C" int run_sidesplitter_gpu(
         CHECK_CUFFT_FALLBACK(cufftExecC2R(res.plan_c2r, res.d_ki2, res.d_ri2));
 
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ri1, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name1)) return -2;
         write_mrc_float(vol1, h_out.data(), name1, N);
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ri2, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name2)) return -2;
         write_mrc_float(vol2, h_out.data(), name2, N);
     } else {
         // --spectrum mode: d_ro1, d_ro2 are already normalized by 1/N^3
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ro1, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name1)) return -2;
         write_mrc_float(vol1, h_out.data(), name1, N);
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ro2, r_bytes, cudaMemcpyDeviceToHost));
+        if (!check_finite_voxels(h_out.data(), nvox, name2)) return -2;
         write_mrc_float(vol2, h_out.data(), name2, N);
     }
 

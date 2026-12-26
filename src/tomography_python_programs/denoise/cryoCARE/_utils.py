@@ -1,11 +1,28 @@
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional, Union
 
+import os
 import pandas as pd
 import starfile
 import typer
 import json
 import shutil
+
+
+def is_stock_parity() -> bool:
+    """Return True when RELION_STOCK_PARITY is set to a truthy keyword or non-zero integer."""
+    val = os.environ.get("RELION_STOCK_PARITY", "").strip().lower()
+    if not val:
+        return False
+    if val in ("1", "true", "yes", "on", "y", "t"):
+        return True
+    if val in ("0", "false", "no", "off", "n", "f"):
+        return False
+    try:
+        return int(val) != 0
+    except ValueError:
+        return False
+
 
 def create_denoising_directory_structure(
         output_directory: Path,

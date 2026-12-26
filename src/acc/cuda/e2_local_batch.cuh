@@ -38,14 +38,12 @@ namespace e2 {
 
 inline int envInt(const char *name, int dflt)
 {
-	const char *s = std::getenv(name);
-	return (s && *s) ? std::atoi(s) : dflt;
+	return neon_env::intVal(name, dflt, -1000000000, 1000000000, false);
 }
 
 inline double envDouble(const char *name, double dflt)
 {
-	const char *s = std::getenv(name);
-	return (s && *s) ? std::atof(s) : dflt;
+	return neon_env::doubleVal(name, dflt, -1e300, 1e300, false);
 }
 
 // RELION_E2_LOCAL_BATCH: 0 = off, 1 = on (default), 2 = live self-check vs d2c_tiled + D10 sig_pairs
@@ -63,13 +61,7 @@ inline int extendedMode()
 // RELION_E2_BATCH: target local coarse batch size (default 16, clamped to [4, 32])
 inline int batchSize()
 {
-	static const int v = []() {
-		int b = envInt("RELION_E2_BATCH", 16);
-		if (b < 4) b = 4;
-		if (b > 32) b = 32;
-		return b;
-	}();
-	return v;
+	return NEON_ENV_CACHED_INT("RELION_E2_BATCH", 16, 4, 32, false);
 }
 
 // SPA-2: Device-aware standalone E1 coarse Fourier pixel cap P = (box/2 + 1) * box.
@@ -80,23 +72,15 @@ inline long e1MaxStandaloneP(int dev_id = -1)
 	if (neon_env::stockParity())
 		return 14000L;
 
-	static const long explicit_override = []() {
-		const char *e = std::getenv("RELION_E1_MAX_P");
-		if (e == nullptr || e[0] == '\0')
-			return 0L;
-		long v = std::atol(e);
-		return (v < 1L) ? 1L : v;
-	}();
+	const long explicit_override = static_cast<long>(
+		NEON_ENV_CACHED_INT("RELION_E1_MAX_P", 0, 1, 100000000, false));
 	if (explicit_override > 0L)
 		return explicit_override;
 
 #ifdef _CUDA_ENABLED
-	static const double scale_factor = []() {
-		double s = envDouble("RELION_E1_MAX_P_SCALE", 1.0);
-		return (std::isfinite(s) && s > 0.0) ? std::min(4.0, std::max(0.25, s)) : 1.0;
-	}();
+	const double scale_factor = NEON_ENV_CACHED_DOUBLE("RELION_E1_MAX_P_SCALE", 1.0, 0.25, 4.0, false);
 
-	static std::atomic<long> cached_per_dev[64];
+	static std::atomic<int> cached_raw_box[64];
 	int dev = dev_id;
 	if (dev < 0)
 	{
@@ -106,56 +90,55 @@ inline long e1MaxStandaloneP(int dev_id = -1)
 			return 14000L;
 		}
 	}
+	int raw_box = 0;
 	if (dev >= 0 && dev < 64)
+		raw_box = cached_raw_box[dev].load(std::memory_order_relaxed);
+	if (raw_box <= 0)
 	{
-		const long cached = cached_per_dev[dev].load(std::memory_order_relaxed);
-		if (cached > 0L)
-			return cached;
-	}
-
-	int sm_count = 0;
-	if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0)
-	{
-		cudaGetLastError();
-		sm_count = 32;
-	}
-	int l2_bytes = 0;
-	if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_bytes <= 0)
-	{
-		cudaGetLastError();
-		l2_bytes = 4 * 1024 * 1024;
-	}
-	size_t free_vram = 0, total_vram = 0;
-	{
-		int prev_dev = -1;
-		const bool switched = (dev_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
-		if (switched)
-			cudaSetDevice(dev);
-		if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess)
+		int sm_count = 0;
+		if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0)
 		{
 			cudaGetLastError();
-			free_vram = 8ULL << 30;
+			sm_count = 32;
 		}
-		if (switched)
-			cudaSetDevice(prev_dev);
-		cudaGetLastError();
+		int l2_bytes = 0;
+		if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_bytes <= 0)
+		{
+			cudaGetLastError();
+			l2_bytes = 4 * 1024 * 1024;
+		}
+		size_t free_vram = 0, total_vram = 0;
+		{
+			int prev_dev = -1;
+			const bool switched = (dev_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
+			if (switched)
+				cudaSetDevice(dev);
+			if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess)
+			{
+				cudaGetLastError();
+				free_vram = 8ULL << 30;
+			}
+			if (switched)
+				cudaSetDevice(prev_dev);
+			cudaGetLastError();
+		}
+
+		const int box_sm = std::min(512, std::max(166, sm_count * 4));
+		const int l2_mib = l2_bytes / (1024 * 1024);
+		const int box_l2 = std::min(512, std::max(256, 192 + l2_mib * 8));
+		const size_t free_gib = free_vram >> 30;
+		const int box_vram = (free_gib >= 28ULL) ? 512
+		                   : (free_gib >= 16ULL) ? 384
+		                   : (free_gib >= 8ULL)  ? 256
+		                   : 166;
+
+		raw_box = std::max(166, std::min(512, std::min(box_sm, std::min(box_l2, box_vram))));
+		if (dev >= 0 && dev < 64)
+			cached_raw_box[dev].store(raw_box, std::memory_order_relaxed);
 	}
 
-	const int box_sm = std::min(512, std::max(166, sm_count * 4));
-	const int l2_mib = l2_bytes / (1024 * 1024);
-	const int box_l2 = std::min(512, std::max(256, 192 + l2_mib * 8));
-	const size_t free_gib = free_vram >> 30;
-	const int box_vram = (free_gib >= 28ULL) ? 512
-	                   : (free_gib >= 16ULL) ? 384
-	                   : (free_gib >= 8ULL)  ? 256
-	                   : 166;
-
-	const int raw_box = std::max(166, std::min(512, std::min(box_sm, std::min(box_l2, box_vram))));
 	const int box_cap = std::max(166, std::min(512, (int)std::llround((double)raw_box * scale_factor)));
 	const long max_p = std::max(14000L, ((long)box_cap / 2L + 1L) * (long)box_cap);
-
-	if (dev >= 0 && dev < 64)
-		cached_per_dev[dev].store(max_p, std::memory_order_relaxed);
 	return max_p;
 #else
 	(void)dev_id;
@@ -166,50 +149,35 @@ inline long e1MaxStandaloneP(int dev_id = -1)
 // RELION_E2_MIN_REUSE: minimum sum(O_b)/O_u reuse ratio to dispatch E2 GEMM instead of d2c_tiled
 inline float minReuse()
 {
-	static const float v = []() {
-		float r = (float)envDouble("RELION_E2_MIN_REUSE", 2.5);
-		return (r > 0.0f && std::isfinite(r)) ? r : 2.5f;
-	}();
-	return v;
+	const double r = NEON_ENV_CACHED_DOUBLE("RELION_E2_MIN_REUSE", 2.5, -1e9, 1e9, false);
+	return (r > 0.0 && std::isfinite(r)) ? static_cast<float>(r) : 2.5f;
 }
 
 // RELION_E2_MIN_N: minimum N = B * T to keep Tensor Core GEMM compute-bound over fused d2c_tiled
 inline int minN()
 {
-	static const int v = []() {
-		int n = envInt("RELION_E2_MIN_N", 128);
-		return (n < 1) ? 1 : n;
-	}();
-	return v;
+	return NEON_ENV_CACHED_INT("RELION_E2_MIN_N", 128, 1, 100000000, false);
 }
 
 // RELION_E2_MAX_P: maximum Fourier pixel count P for E2 local GEMM (default 14000, ~box_c 166 px).
 // Above this, TF32 scoreBound + d_proj/d_rhs/rescore DRAM traffic exceeds fused register-tiled d2c_tiled.
 inline long maxP()
 {
-	static const long v = []() {
-		long p = (long)envInt("RELION_E2_MAX_P", 14000);
-		return (p < 1) ? 1 : p;
-	}();
-	return v;
+	return static_cast<long>(NEON_ENV_CACHED_INT("RELION_E2_MAX_P", 14000, 1, 100000000, false));
 }
 
 // RELION_E2_MAX_RESC_FRAC: adaptive per-iteration rescore-fraction circuit breaker (default 0.05 = 5%).
 // Empirically, E2 slows below fused d2c_tiled around ~7-8% rescore while clean local-search jobs stay <1-3%.
 inline float maxRescoreFrac()
 {
-	static const float v = []() {
-		float f = (float)envDouble("RELION_E2_MAX_RESC_FRAC", 0.05);
-		return (f > 0.0f && std::isfinite(f)) ? f : 0.05f;
-	}();
-	return v;
+	const double f = NEON_ENV_CACHED_DOUBLE("RELION_E2_MAX_RESC_FRAC", 0.05, -1e9, 1e9, false);
+	return (f > 0.0 && std::isfinite(f)) ? static_cast<float>(f) : 0.05f;
 }
 
 // RELION_E2_ALLOW_FP32: allow FP32 local GEMM when TF32 is unavailable (default 0: fused d2c_tiled is faster in FP32).
 inline bool allowFp32()
 {
-	static const bool v = (envInt("RELION_E2_ALLOW_FP32", 0) != 0);
-	return v;
+	return NEON_ENV_CACHED_FLAG("RELION_E2_ALLOW_FP32", false);
 }
 
 // RELION_E2_GRAD_BUCKET: within-subset E2 prior bucketing for do_grad / subset_size > 0
@@ -229,13 +197,7 @@ inline int gradResilient()
 // RELION_E2_CACHE_SLOTS: per-thread/class union-projection cache slots (default 2, clamped to [0, 8])
 inline int cacheSlots()
 {
-	static const int v = []() {
-		int c = envInt("RELION_E2_CACHE_SLOTS", 2);
-		if (c < 0) c = 0;
-		if (c > 8) c = 8;
-		return c;
-	}();
-	return v;
+	return NEON_ENV_CACHED_INT("RELION_E2_CACHE_SLOTS", 2, 0, 8, false);
 }
 
 // RELION_E2_TWOBAND: exact 2-band mixed-precision E2 (Band L FP32 low-res ~25%, Band H TF32 high-res ~75%).
@@ -247,7 +209,7 @@ inline int twoband()
 
 inline int twobandMinPk()
 {
-	static const int v = envInt("RELION_E2_TWOBAND_MIN_PK", 4096);
+	const int v = NEON_ENV_CACHED_INT("RELION_E2_TWOBAND_MIN_PK", 4096, -1000000, 100000000, false);
 	return v > 0 ? v : 4096;
 }
 

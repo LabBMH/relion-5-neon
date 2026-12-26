@@ -5268,8 +5268,8 @@ void Preprocessing::runOperateOnInputFile()
 	if (do_rescale && in_nx > 0)
 		output_angpix *= static_cast<RFLOAT>(in_nx) / static_cast<RFLOAT>(scale);
 
-	// Fallback cleanly for 3D volumes or empty input
-	if (in_nz > 1 || Nimg <= 0)
+	// Fallback cleanly for 3D volumes, empty input, or RELION_STOCK_PARITY=1 (Stock RFLOAT per-image loop)
+	if (in_nz > 1 || Nimg <= 0 || neon_env::stockParity())
 	{
 		Image<RFLOAT> Ipart;
 		RFLOAT all_avg = 0, all_stddev = 0, all_minval = LARGE_NUMBER, all_maxval = -LARGE_NUMBER;

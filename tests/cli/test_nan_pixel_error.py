@@ -4,14 +4,13 @@
 """CLI test #3: A single NaN pixel in a particle stack must error cleanly on CPU and GPU (P2A-01)."""
 
 import os
-import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from synth_helper import generate_synthetic_dataset, has_usable_gpu
+from synth_helper import generate_synthetic_dataset, gpu_skip_or_fail, has_usable_gpu
 
 
 def inject_nan_pixel(mrcs_path):
@@ -23,8 +22,7 @@ def inject_nan_pixel(mrcs_path):
 def main():
     bin_dir = sys.argv[1]
     refine_bin = os.path.join(bin_dir, "relion_refine")
-    tmp = tempfile.mkdtemp(prefix="relion_cli_nan_")
-    try:
+    with tempfile.TemporaryDirectory(prefix="relion_cli_nan_") as tmp:
         ref_mrc, part_star, mrcs_path = generate_synthetic_dataset(
             bin_dir, tmp, n_particles=16, box=24, angpix=2.0, sym="C1"
         )
@@ -56,15 +54,15 @@ def main():
         assert r_cpu.returncode != 0, f"CPU refine silently succeeded on NaN pixel!\n{r_cpu.stdout[-1000:]}"
 
         h = subprocess.run([refine_bin, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if "--gpu" in h.stdout and has_usable_gpu():
-            r_gpu = subprocess.run(
-                base + ["--o", os.path.join(tmp, "out_gpu"), "--gpu", "0"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
-            )
-            print(f"[nan_pixel] GPU rc={r_gpu.returncode}")
-            assert r_gpu.returncode != 0, f"GPU refine silently succeeded on NaN pixel!\n{r_gpu.stdout[-1000:]}"
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if "--gpu" not in h.stdout or not has_usable_gpu():
+            gpu_skip_or_fail("No usable CUDA GPU detected; GPU NaN pixel check skipped")
+
+        r_gpu = subprocess.run(
+            base + ["--o", os.path.join(tmp, "out_gpu"), "--gpu", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+        )
+        print(f"[nan_pixel] GPU rc={r_gpu.returncode}")
+        assert r_gpu.returncode != 0, f"GPU refine silently succeeded on NaN pixel!\n{r_gpu.stdout[-1000:]}"
 
 
 if __name__ == "__main__":

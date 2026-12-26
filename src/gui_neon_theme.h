@@ -32,7 +32,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <locale>
 #include <sstream>
+#include "src/neon_env.h"
 #include <string>
 #include <vector>
 
@@ -169,14 +171,9 @@ inline std::string getNeonRcPath()
 inline double loadPersistedUiScale()
 {
 	// 1. Explicit environment override takes precedence (also propagates to child GUIs)
-	const char *env_scale = getenv("RELION_GUI_SCALE");
-	if (env_scale != NULL && env_scale[0] != '\0')
-	{
-		char *endp = NULL;
-		double v = std::strtod(env_scale, &endp);
-		if (endp != env_scale && std::isfinite(v) && v >= 0.8 && v <= 2.5)
-			return clampUiScale(v);
-	}
+	const double env_v = neon_env::doubleVal("RELION_GUI_SCALE", -1.0, -1e9, 1e9, false);
+	if (std::isfinite(env_v) && env_v >= 0.8 && env_v <= 2.5)
+		return clampUiScale(env_v);
 	// 2. Otherwise check ~/.relion_neon_rc (ONLY stores ui_scale, never Blush precision!)
 	std::string rc = getNeonRcPath();
 	if (!rc.empty())
@@ -187,9 +184,10 @@ inline double loadPersistedUiScale()
 		{
 			if (line.compare(0, 9, "ui_scale=") == 0)
 			{
-				char *endp = NULL;
-				double v = std::strtod(line.c_str() + 9, &endp);
-				if (endp != line.c_str() + 9 && std::isfinite(v) && v >= 0.8 && v <= 2.5)
+				std::istringstream iss(line.substr(9));
+				iss.imbue(std::locale::classic());
+				double v = 0.0;
+				if ((iss >> v) && std::isfinite(v) && v >= 0.8 && v <= 2.5)
 					return clampUiScale(v);
 			}
 		}
@@ -207,12 +205,7 @@ inline const char *scaleToLiteral(double s)
 
 inline bool envFlagIsTrue(const char *name)
 {
-	const char *v = getenv(name);
-	if (v == NULL || v[0] == '\0')
-		return false;
-	std::string s(v);
-	std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return (char)std::tolower(c); });
-	return (s == "1" || s == "true" || s == "yes" || s == "on");
+	return neon_env::flagNonParity(name, false);
 }
 
 inline bool isSafeRcPath(const std::string &p)
@@ -247,22 +240,37 @@ inline bool isSafeRcPath(const std::string &p)
 	return has_nonempty_seg;
 }
 
-inline bool isSafeRcGb(const std::string &s)
+inline bool parseClassicRcDouble(const std::string &s, double &out)
 {
 	if (s.empty() || s.size() > 16)
 		return false;
-	char *endp = NULL;
-	double v = std::strtod(s.c_str(), &endp);
-	return (endp != s.c_str() && *endp == '\0' && std::isfinite(v) && v >= 1.0 && v <= 100000.0);
+	if (std::isspace(static_cast<unsigned char>(s.front())) ||
+	    std::isspace(static_cast<unsigned char>(s.back())))
+		return false;
+	std::istringstream iss(s);
+	iss.imbue(std::locale::classic());
+	double v = 0.0;
+	if (!(iss >> v))
+		return false;
+	char trailing = '\0';
+	if (iss >> trailing)
+		return false;
+	if (!std::isfinite(v))
+		return false;
+	out = v;
+	return true;
+}
+
+inline bool isSafeRcGb(const std::string &s)
+{
+	double v = 0.0;
+	return parseClassicRcDouble(s, v) && v >= 1.0 && v <= 100000.0;
 }
 
 inline bool isSafeRcScale(const std::string &s)
 {
-	if (s.empty() || s.size() > 16)
-		return false;
-	char *endp = NULL;
-	double v = std::strtod(s.c_str(), &endp);
-	return (endp != s.c_str() && *endp == '\0' && std::isfinite(v) && v >= 0.8 && v <= 2.5);
+	double v = 0.0;
+	return parseClassicRcDouble(s, v) && v >= 0.8 && v <= 2.5;
 }
 
 inline void readNeonRc(std::string &out_scale, std::string &out_cache_dir, std::string &out_cache_gb)

@@ -24,6 +24,7 @@
 #include <src/image.h>
 #include <src/metadata_table.h>
 #include <src/mrcs_writer.h>
+#include <src/neon_env.h>
 #include <src/jaz/gravis/t2Vector.h>
 #include <src/jaz/gravis/t3Vector.h>
 #include <algorithm>
@@ -153,7 +154,7 @@ AlignmentSet<T>::AlignmentSet(
     const uint64_t double_uv_bytes = static_cast<uint64_t>(total_pf) * static_cast<uint64_t>(accPix) * 16ULL;
     const uint64_t avail_ram = relion_io::getAvailableRamBytes();
     const uint64_t uv_budget = std::min<uint64_t>(2ULL << 30, static_cast<uint64_t>(avail_ram * 0.15));
-    useDoubleUV = (double_uv_bytes <= uv_budget);
+    useDoubleUV = neon_env::stockParity() ? true : (double_uv_bytes <= uv_budget);
 
     CCs.resize(mc);
     obs.resize(mc);

@@ -544,18 +544,21 @@ void Reconstructor::backproject(int rank, int size)
 		active.push_back(ap);
 	}
 
-	std::stable_sort(active.begin(), active.end(), [](const ActivePart &a, const ActivePart &b) {
-		if (a.fast_mrcs != b.fast_mrcs)
-			return a.fast_mrcs > b.fast_mrcs;
-		if (a.fast_mrcs)
-		{
-			if (a.fn_stack != b.fn_stack)
-				return a.fn_stack < b.fn_stack;
-			if (a.slice_idx != b.slice_idx)
-				return a.slice_idx < b.slice_idx;
-		}
-		return a.particle_id < b.particle_id;
-	});
+	if (!neon_env::stockParity())
+	{
+		std::stable_sort(active.begin(), active.end(), [](const ActivePart &a, const ActivePart &b) {
+			if (a.fast_mrcs != b.fast_mrcs)
+				return a.fast_mrcs > b.fast_mrcs;
+			if (a.fast_mrcs)
+			{
+				if (a.fn_stack != b.fn_stack)
+					return a.fn_stack < b.fn_stack;
+				if (a.slice_idx != b.slice_idx)
+					return a.slice_idx < b.slice_idx;
+			}
+			return a.particle_id < b.particle_id;
+		});
+	}
 
 	// Deterministic contiguous slice per MPI rank (preserves stack locality and exact +/-1 balance)
 	const size_t total_active = active.size();

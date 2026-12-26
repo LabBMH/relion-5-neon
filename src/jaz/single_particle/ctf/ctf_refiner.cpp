@@ -67,13 +67,7 @@ namespace
 
 bool isEnvFlagEnabled(const char* name)
 {
-	const char* val = std::getenv(name);
-	if (!val || val[0] == '\0')
-		return false;
-	std::string s(val);
-	for (char& c : s)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return (s == "1" || s == "true" || s == "yes" || s == "on");
+	return neon_env::flagNonParity(name, false);
 }
 
 void ensureDirectoryExists(const std::string& dir)
@@ -141,7 +135,7 @@ struct ScopedCudaCtfRefineCtx
 
 
 CtfRefiner::CtfRefiner()
-	:	verb(1), only_do_unfinished(false), write_temp_files(false),
+	:	verb(1), only_do_unfinished(false), write_temp_files(neon_env::stockParity()),
 		do_defocus_fit(false), do_bfac_fit(false), do_tilt_fit(false),
 		do_aberr_fit(false), do_mag_fit(false), do_ctf_padding(false),
 		debug(false), diag(false), do_gpu(false),
@@ -170,7 +164,7 @@ void CtfRefiner::read(int argc, char **argv)
 		"Skip those steps for which output files already exist.");
 	write_temp_files = parser.checkOption("--write_temp_files",
 		"Write per-micrograph intermediate .mrc/.star checkpoint files to disk (automatically enabled by --only_do_unfinished)");
-	if (!write_temp_files && isEnvFlagEnabled("RELION_CTF_WRITE_TEMP"))
+	if (!write_temp_files && (neon_env::stockParity() || isEnvFlagEnabled("RELION_CTF_WRITE_TEMP")))
 	{
 		write_temp_files = true;
 	}

@@ -646,15 +646,26 @@ def run_ctf_command(args, ctx: ComputeContext) -> int:
 
     # Terminal summary
     print(f"=== relion_neon_diag ctf (N={n}, OGs={len(per_og)}) ===")
-    print(
-        f"  Defocus   : med={defocus_stats['median']:.1f} Å ({defocus_stats['median']/1e4:.3f} μm) | "
-        f"p05–p95=[{defocus_stats['p05']:.0f}, {defocus_stats['p95']:.0f}] Å | "
-        f"astig med={astig_stats['median']:.1f} Å (p95={astig_stats['p95']:.1f} Å)"
-    )
-    if maxres_stats is not None:
+    if defocus_stats.get("n_finite", 0) > 0 and astig_stats.get("n_finite", 0) > 0:
         print(
-            f"  CtfMaxRes : med={maxres_stats['median']:.2f} Å | p95={maxres_stats['p95']:.2f} Å"
+            f"  Defocus   : med={defocus_stats['median']:.1f} Å ({defocus_stats['median']/1e4:.3f} μm) | "
+            f"p05–p95=[{defocus_stats['p05']:.0f}, {defocus_stats['p95']:.0f}] Å | "
+            f"astig med={astig_stats['median']:.1f} Å (p95={astig_stats['p95']:.1f} Å)"
         )
+    else:
+        print(
+            f"  Defocus   : N/A (n={defocus_stats.get('n', n)}, "
+            f"finite={defocus_stats.get('n_finite', 0)})"
+        )
+    if maxres_stats is not None:
+        if maxres_stats.get("n_finite", 0) > 0:
+            print(
+                f"  CtfMaxRes : med={maxres_stats['median']:.2f} Å | p95={maxres_stats['p95']:.2f} Å"
+            )
+        else:
+            print(
+                f"  CtfMaxRes : N/A (n={maxres_stats.get('n', n)}, finite=0)"
+            )
     if plane_summary is not None:
         if plane_summary["n_micrographs_fitted"] > 0:
             print(

@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -1919,8 +1920,13 @@ bool cudaMotionPass1Stage1aBatch(
 				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
 				computeParityStats(vf64.data(), vf32.data(), cmp_elems * 2, r, rms_rel, max_rel);
 				if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
-					REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1a: pearson_r="
-						+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+				{
+					char err_buf[192];
+					std::snprintf(err_buf, sizeof(err_buf),
+						"RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1a: pearson_r=%.6e rms_rel=%.6e",
+						r, rms_rel);
+					REPORT_ERROR(err_buf);
+				}
 				std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass1 Stage1a (n_p=" << n_p
 				          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
 			}
@@ -1954,7 +1960,13 @@ bool cudaMotionPass1Stage1aBatch(
 				                   reinterpret_cast<const double*>(h_sub.data()),
 				                   cmp_elems * 2, r, rms_rel, max_rel);
 				if (!std::isfinite(max_rel) || max_rel > 1e-13)
-					REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1a: max_rel=" + std::to_string(max_rel));
+				{
+					char err_buf[160];
+					std::snprintf(err_buf, sizeof(err_buf),
+						"RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1a: max_rel=%.6e",
+						max_rel);
+					REPORT_ERROR(err_buf);
+				}
 				std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass1 Stage1a (n_p=" << n_p
 				          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
 			}
@@ -2401,15 +2413,26 @@ bool cudaMotionPass1RunStage1b(
 					if (ctx->fp32_mode == 2)
 					{
 						if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
-							REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1b: pearson_r="
-								+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+						{
+							char err_buf[192];
+							std::snprintf(err_buf, sizeof(err_buf),
+								"RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1b: pearson_r=%.6e rms_rel=%.6e",
+								r, rms_rel);
+							REPORT_ERROR(err_buf);
+						}
 						std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass1 Stage1b (n_p=" << n_p
 						          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
 					}
 					else
 					{
 						if (!std::isfinite(max_rel) || max_rel > 1e-13)
-							REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1b: max_rel=" + std::to_string(max_rel));
+						{
+							char err_buf[160];
+							std::snprintf(err_buf, sizeof(err_buf),
+								"RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1b: max_rel=%.6e",
+								max_rel);
+							REPORT_ERROR(err_buf);
+						}
 						std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass1 Stage1b (n_p=" << n_p
 						          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
 					}
@@ -3035,8 +3058,13 @@ bool cudaMotionPass2AccumFrameBatch(
 				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
 				computeParityStats(vf64.data(), vf32.data(), cmp_elems * 2, r, rms_rel, max_rel);
 				if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
-					REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass2 Accum: pearson_r="
-						+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+				{
+					char err_buf[192];
+					std::snprintf(err_buf, sizeof(err_buf),
+						"RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass2 Accum: pearson_r=%.6e rms_rel=%.6e",
+						r, rms_rel);
+					REPORT_ERROR(err_buf);
+				}
 				std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass2 Accum (n_p=" << n_p
 				          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
 			}
@@ -3070,7 +3098,13 @@ bool cudaMotionPass2AccumFrameBatch(
 				                   reinterpret_cast<const double*>(h_sub.data()),
 				                   cmp_elems * 2, r, rms_rel, max_rel);
 				if (!std::isfinite(max_rel) || max_rel > 1e-13)
-					REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass2 Accum: max_rel=" + std::to_string(max_rel));
+				{
+					char err_buf[160];
+					std::snprintf(err_buf, sizeof(err_buf),
+						"RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass2 Accum: max_rel=%.6e",
+						max_rel);
+					REPORT_ERROR(err_buf);
+				}
 				std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass2 Accum (n_p=" << n_p
 				          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
 			}

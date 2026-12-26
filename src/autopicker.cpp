@@ -20,6 +20,7 @@
  ***************************************************************************/
 #include "src/autopicker.h"
 #include "src/neon_env.h"
+#include "src/neon_env_registry.h"
 #include "src/helix.h"
 #include "src/topaz_daemon.h"
 #include "src/fftw_plan_cache.h"
@@ -4168,6 +4169,86 @@ std::string AutoPicker::prepareTopazTrainStaging(
 	return stage_dir;
 }
 
+namespace {
+std::string formatTopazExtraArgsSafe(const std::string &raw)
+{
+	std::vector<std::string> tokens;
+	std::string cur;
+	bool in_token = false;
+	bool in_single = false;
+	bool in_double = false;
+	for (size_t i = 0; i < raw.size(); i++)
+	{
+		const char c = raw[i];
+		if (in_single)
+		{
+			if (c == '\'')
+				in_single = false;
+			else
+				cur.push_back(c);
+		}
+		else if (in_double)
+		{
+			if (c == '"')
+				in_double = false;
+			else if (c == '\\' && i + 1 < raw.size() &&
+			         (raw[i + 1] == '"' || raw[i + 1] == '\\' || raw[i + 1] == '$' || raw[i + 1] == '`'))
+			{
+				cur.push_back(raw[++i]);
+			}
+			else
+			{
+				cur.push_back(c);
+			}
+		}
+		else
+		{
+			if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			{
+				if (in_token)
+				{
+					tokens.push_back(cur);
+					cur.clear();
+					in_token = false;
+				}
+			}
+			else if (c == '\'')
+			{
+				in_single = true;
+				in_token = true;
+			}
+			else if (c == '"')
+			{
+				in_double = true;
+				in_token = true;
+			}
+			else if (c == '\\' && i + 1 < raw.size())
+			{
+				cur.push_back(raw[++i]);
+				in_token = true;
+			}
+			else
+			{
+				cur.push_back(c);
+				in_token = true;
+			}
+		}
+	}
+	if (in_single || in_double)
+		REPORT_ERROR("ERROR: Unclosed quote in --topaz_args: " + raw);
+	if (in_token)
+		tokens.push_back(cur);
+
+	std::string out;
+	for (size_t i = 0; i < tokens.size(); i++)
+	{
+		out.push_back(' ');
+		out += neon_env::shellSingleQuote(tokens[i]);
+	}
+	return out;
+}
+} // anonymous namespace
+
 void AutoPicker::executeTopazTrainScript(const std::string &stage_dir, bool own_stage)
 {
 	TrainStageCleanupGuard stage_guard(stage_dir, own_stage);
@@ -4195,7 +4276,7 @@ void AutoPicker::executeTopazTrainScript(const std::string &stage_dir, bool own_
 	fh << " --train-targets=" << fn_odir << "proc/target_list_train.txt";
 	fh << " --test-targets=" << fn_odir << "proc/target_list_test.txt";
 	fh << " --save-prefix=" << fn_odir << "model";
-	fh << " " << topaz_additional_args;
+	fh << formatTopazExtraArgsSafe(std::string(topaz_additional_args));
 	fh << std::endl;
 	fh.close();
 
@@ -4316,7 +4397,7 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 		fh << " -m " << topaz_model;
 	fh << " -o " << fn_local_pick;
 	fh << " " << fn_local_mic;
-	fh << " " << topaz_additional_args;
+	fh << formatTopazExtraArgsSafe(std::string(topaz_additional_args));
 	fh << std::endl;
 	fh.close();
 
@@ -5470,8 +5551,11 @@ void AutoPicker::autoPickOneMicrograph(FileName &fn_mic, long int imic)
 						const double tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 1e-4;
 						if (!(max_ccf_err <= tol))
 						{
-							REPORT_ERROR("RELION_AUTOPICK_CPU_OPT=2 self-check FAILED: max_ccf_err=" +
-							             std::to_string(max_ccf_err));
+							char errbuf[128];
+							std::snprintf(errbuf, sizeof(errbuf),
+							              "RELION_AUTOPICK_CPU_OPT=2 self-check FAILED: max_ccf_err=%.6e",
+							              max_ccf_err);
+							REPORT_ERROR(errbuf);
 						}
 					}
 				}

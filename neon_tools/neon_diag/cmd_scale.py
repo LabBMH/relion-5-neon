@@ -563,20 +563,34 @@ def run_scale_command(args, ctx: ComputeContext) -> int:
 
     # Human-readable terminal summary
     print(f"=== relion_neon_diag scale ({col_name}) ===")
-    print(
-        f"  Particles : {global_stats['n']} (finite={global_stats['n_finite']}) | "
-        f"mean={global_stats['mean']:.4f} ± {global_stats['std']:.4f} | "
-        f"p05={global_stats['p05']:.4f} p50={global_stats['p50']:.4f} p95={global_stats['p95']:.4f} | "
-        f"<0.5: {100.0 * global_stats['frac_lt_0_5']:.2f}%"
-    )
+    if global_stats.get("n_finite", 0) > 0:
+        print(
+            f"  Particles : {global_stats['n']} (finite={global_stats['n_finite']}) | "
+            f"mean={global_stats['mean']:.4f} ± {global_stats['std']:.4f} | "
+            f"p05={global_stats['p05']:.4f} p50={global_stats['p50']:.4f} p95={global_stats['p95']:.4f} | "
+            f"<0.5: {100.0 * global_stats['frac_lt_0_5']:.2f}%"
+        )
+    else:
+        print(f"  Particles : {global_stats['n']} (finite=0) | N/A")
     if unique_og.size > 1:
         og_str = ", ".join(
-            f"OG{k}: {d['mean']:.3f}±{d['std']:.3f} (n={d['n']})"
+            (
+                f"OG{k}: {d['mean']:.3f}±{d['std']:.3f} (n={d['n']})"
+                if d.get("n_finite", 0) > 0
+                else f"OG{k}: N/A (n={d['n']}, finite=0)"
+            )
             for k, d in per_og_stats.items()
         )
         print(f"  OpticsGrp : {og_str}")
     if per_half_stats:
-        hs_str = ", ".join(f"half{k}: {d['mean']:.5f}" for k, d in per_half_stats.items())
+        hs_str = ", ".join(
+            (
+                f"half{k}: {d['mean']:.5f}"
+                if d.get("n_finite", 0) > 0
+                else f"half{k}: N/A (finite=0)"
+            )
+            for k, d in per_half_stats.items()
+        )
         print(f"  Half-sets : {hs_str}")
     verdict = "BIMODAL" if gmm_global.is_bimodal else f"UNIMODAL ({'; '.join(gmm_global.unimodal_reasons)})"
     b_str = f"{gmm_global.boundary:.4g}" if gmm_global.boundary is not None else "None"

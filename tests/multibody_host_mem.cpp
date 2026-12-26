@@ -140,7 +140,9 @@ TEST_CASE("Multibody host mem: compactBodyMask and floatBodyMask bit-exact round
 		{
 			REQUIRE(promoted);
 			REQUIRE(model.bodyMaskKind(0) == 1);
+			REQUIRE(NZYXSIZE(model.masks_bodies[0]) == 0);
 			REQUIRE(MULTIDIM_SIZE(model.masks_bodies[0]) == 0);
+			REQUIRE(MULTIDIM_ARRAY(model.masks_bodies[0]) == nullptr);
 			REQUIRE(MULTIDIM_SIZE(model.masks_bodies_f[0]) == 6 * 4 * 5);
 			REQUIRE(model.bodyMaskBytes() < orig_bytes / 10.0);
 		}
@@ -346,7 +348,9 @@ TEST_CASE("Multibody host mem: 5 overlapping bodies bit-exact vs stock initialis
 		for (size_t e = B; e < compact.masks_bodies.size(); e++)
 		{
 			REQUIRE(compact.bodyMaskKind(static_cast<int>(e)) == 2);
+			REQUIRE(NZYXSIZE(compact.masks_bodies[e]) == 0);
 			REQUIRE(MULTIDIM_SIZE(compact.masks_bodies[e]) == 0);
+			REQUIRE(MULTIDIM_ARRAY(compact.masks_bodies[e]) == nullptr);
 		}
 		REQUIRE(compact.bodyMaskBytes() < stock.bodyMaskBytes() * 0.25);
 
@@ -404,4 +408,45 @@ TEST_CASE("Multibody host mem: 5 overlapping bodies bit-exact vs stock initialis
 			requireBitExact(view, stock.masks_bodies[b]);
 		}
 	}
+}
+
+TEST_CASE("Multibody host mem: PPref host buffer release deallocates buffers and resets NZYXSIZE to 0", "[multibody_host_mem]")
+{
+	// Allocate 3 body projectors (~16.25 MiB each in FP64 => ~48.75 MiB total; ~24.38 MiB in FP32)
+	// and assert deterministic structural & pointer deallocation (NZYXSIZE == 0, data == nullptr)
+	// rather than relying on loose process-RSS slack.
+	constexpr int B = 3;
+	constexpr long int Z = 128;
+	constexpr long int Y = 128;
+	constexpr long int X = 65;
+
+	MlModel model;
+	model.nr_bodies = B;
+	model.PPref.resize(B);
+
+	for (int b = 0; b < B; ++b)
+	{
+		model.PPref[b].data.initZeros(Z, Y, X);
+		REQUIRE(NZYXSIZE(model.PPref[b].data) == Z * Y * X);
+		REQUIRE(MULTIDIM_SIZE(model.PPref[b].data) == Z * Y * X);
+		REQUIRE(MULTIDIM_ARRAY(model.PPref[b].data) != nullptr);
+		DIRECT_MULTIDIM_ELEM(model.PPref[b].data, 0) = Complex(static_cast<RFLOAT>(b + 1), static_cast<RFLOAT>(-b));
+		DIRECT_MULTIDIM_ELEM(model.PPref[b].data, NZYXSIZE(model.PPref[b].data) - 1) = Complex(static_cast<RFLOAT>(2.5), static_cast<RFLOAT>(0.5));
+	}
+
+	// Early host projector release (same operation as RELION_MULTIBODY_HOST_MEM after GPU upload)
+	for (int b = 0; b < B; ++b)
+	{
+		model.PPref[b].data.clear();
+		REQUIRE(NZYXSIZE(model.PPref[b].data) == 0);
+		REQUIRE(MULTIDIM_SIZE(model.PPref[b].data) == 0);
+		REQUIRE(MULTIDIM_ARRAY(model.PPref[b].data) == nullptr);
+	}
+
+	// Full model teardown clears PPref vector and all body-mask storage cleanly
+	model.clear();
+	REQUIRE(model.PPref.empty());
+	REQUIRE(model.masks_bodies.empty());
+	REQUIRE(model.masks_bodies_f.empty());
+	REQUIRE(model.bodyMaskBytes() == 0.0);
 }

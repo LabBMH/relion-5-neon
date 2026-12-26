@@ -50,8 +50,7 @@ struct A2PriorCache
 	}
 	~A2PriorCache()
 	{
-		const char *e = std::getenv("RELION_A2_PRIOR_CACHE_STATS");
-		if (e != nullptr && e[0] == '1' && (hits + builds) > 0)
+		if (neon_env::flagNonParity("RELION_A2_PRIOR_CACHE_STATS", false) && (hits + builds) > 0)
 			fprintf(stderr, "A2_PRIOR_CACHE hits %llu builds %llu\n", hits, builds);
 		release();
 	}

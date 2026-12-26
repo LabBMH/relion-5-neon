@@ -22,6 +22,7 @@
 #include "src/npy.hpp"
 #include "src/class_ranker.h"
 #include "src/fftw_plan_cache.h"
+#include "src/neon_env.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -733,7 +734,8 @@ void ClassRanker::initialise()
 				const int nrefs = static_cast<int>(mymodel.Iref.size());
 				int eff_threads = 1;
 #ifdef _OPENMP
-				eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
+				if (!neon_env::stockParity())
+					eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
 #endif
 				if (eff_threads > nrefs) eff_threads = nrefs;
 				if (eff_threads < 1) eff_threads = 1;
@@ -2048,7 +2050,8 @@ void ClassRanker::getFeatures()
 
 		int eff_threads = 1;
 #ifdef _OPENMP
-		eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
+		if (!neon_env::stockParity())
+			eff_threads = (nr_threads > 0) ? nr_threads : std::min(omp_get_max_threads(), 16);
 #endif
 		if (debug > 0) eff_threads = 1;
 		if (eff_threads > static_cast<int>(nr_tasks)) eff_threads = static_cast<int>(nr_tasks);

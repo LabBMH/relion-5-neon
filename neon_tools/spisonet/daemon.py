@@ -55,18 +55,24 @@ def _set_pdeathsig():
 
 def _resolve_device(gpu_arg) -> str:
     """Resolve target PyTorch device without mutating CUDA_VISIBLE_DEVICES."""
-    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-        return "cpu"
-    device_count = torch.cuda.device_count()
-    if gpu_arg is None:
-        return "cuda:0"
-    raw = str(gpu_arg).strip()
-    if raw == "":
-        return "cuda:0"
+    raw = "" if gpu_arg is None else str(gpu_arg).strip()
     if raw.lower() in ("cpu", "none", "nodevfiles", "off"):
         return "cpu"
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        if raw and not re.fullmatch(r"-\d+", raw):
+            print(
+                f"WARNING [spisonet.daemon]: Requested GPU '{raw}' but CUDA is unavailable "
+                "(0 visible devices); falling back to CPU.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return "cpu"
+    device_count = torch.cuda.device_count()
+    if raw == "":
+        return "cuda:0"
     # Match ONLY standalone signed integer tokens (never hyphens inside Slurm GPU UUIDs!)
-    for tok in re.split(r"[,\s]+", raw):
+    requested_nonneg: list[int] = []
+    for tok in re.split(r"[:,\s]+", raw):
         tok = tok.strip()
         if not tok:
             continue
@@ -76,6 +82,16 @@ def _resolve_device(gpu_arg) -> str:
                 return "cpu"
             if n < device_count:
                 return f"cuda:{n}"
+            requested_nonneg.append(n)
+    if requested_nonneg and device_count == 1:
+        print(
+            f"NOTE [spisonet.daemon]: Requested GPU {requested_nonneg[0]} exceeds visible CUDA device "
+            f"count (1; CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')!r}); "
+            "remapping cleanly to cuda:0.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "cuda:0"
     return "cuda:0"
 
 
@@ -306,7 +322,7 @@ class SpIsoNetDaemonServer:
         self.idle_timeout = float(idle_timeout)
         self.detached = bool(detached)
 
-        self.shm_dir = _create_shm_scratch_dir()
+        self.shm_dir: str | None = None
         self.stop_event = threading.Event()
         self._gpu_lock = threading.Lock()
         self._activity_lock = threading.Lock()
@@ -742,11 +758,19 @@ class SpIsoNetDaemonServer:
                 pass
             self.server_sock = None
         if self.socket_path:
-            # Unlink only the listening socket. Preserve .lock (prevents startup lock-inode races
-            # across concurrent peer clients), .log (preserves crash tracebacks), and sock_dir.
-            if os.path.exists(self.socket_path):
+            # Clean up socket plus sidecar .lock and .log files, then remove dedicated sock_dir if empty.
+            for p in (self.socket_path, f"{self.socket_path}.lock", f"{self.socket_path}.log"):
+                if os.path.exists(p) or os.path.islink(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+            sock_dir = os.path.dirname(os.path.abspath(self.socket_path))
+            if sock_dir and os.path.basename(sock_dir).startswith("spisonet_"):
+                shutil.rmtree(sock_dir, ignore_errors=True)
+            elif sock_dir:
                 try:
-                    os.unlink(self.socket_path)
+                    os.rmdir(sock_dir)
                 except OSError:
                     pass
         if self.shm_dir and os.path.isdir(self.shm_dir):

@@ -50,18 +50,8 @@ inline int mode()
 
 inline int envMinTOverride()
 {
-	static const int env_override = []() -> int {
-		const char *e = std::getenv("RELION_D9_MIN_T");
-		if (e && *e)
-		{
-			char *end = nullptr;
-			long parsed = std::strtol(e, &end, 10);
-			if (end != e && parsed > 0 && parsed <= 1000000L)
-				return (int)parsed;
-		}
-		return 0;
-	}();
-	return env_override;
+	const int v = NEON_ENV_CACHED_INT("RELION_D9_MIN_T", 0, -1000000, 1000000, false);
+	return (v > 0) ? v : 0;
 }
 
 inline bool hasExplicitMinT()

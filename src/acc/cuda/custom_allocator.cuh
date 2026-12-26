@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,8 +23,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #ifndef _WIN32
-#include <sys/ipc.h>
-#include <sys/shm.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #endif
 
@@ -171,9 +173,10 @@ class CudaCustomAllocator
 #if !defined(_WIN32) && defined(__ATOMIC_RELAXED) && defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && (__GCC_ATOMIC_LLONG_LOCK_FREE == 2)
 			if (devId < 0)
 				return;
-			// Hash (uid, physical PCI bus ID) so CUDA_VISIBLE_DEVICES remapping maps to the exact same physical GPU
-			uint32_t h = 2166136261u ^ (static_cast<uint32_t>(::getuid()) * 16777619u);
-			char busId[32];
+			// Key by physical PCI bus ID (cross-UID via /dev/shm 0666, fallback /tmp) so
+			// CUDA_VISIBLE_DEVICES remapping maps to the exact same physical GPU with zero SysV shmmni leaks.
+			std::string busTag;
+			char busId[64];
 			std::memset(busId, 0, sizeof(busId));
 			if (cudaDeviceGetPCIBusId(busId, (int)sizeof(busId), devId) == cudaSuccess && busId[0] != '\0')
 			{
@@ -181,24 +184,132 @@ class CudaCustomAllocator
 				{
 					unsigned char c = static_cast<unsigned char>(busId[i]);
 					if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-					h ^= static_cast<uint32_t>(c);
-					h *= 16777619u;
+					if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+						busTag.push_back(static_cast<char>(c));
+					else
+						busTag.push_back('_');
 				}
 			}
 			else
 			{
 				cudaGetLastError();
-				h ^= (0x5652414Du + static_cast<uint32_t>(devId));
-				h *= 16777619u;
+				busTag = "dev" + std::to_string(devId);
 			}
-			key_t key = static_cast<key_t>(h & 0x7FFFFFFFu);
-			if (key == IPC_PRIVATE)
-				key = 1;
-			int shmid = ::shmget(key, sizeof(ShmState), IPC_CREAT | 0600);
-			if (shmid < 0)
+
+			int fd = -1;
+			const char *dirs[2] = {"/dev/shm", "/tmp"};
+			static std::atomic<uint64_t> tmp_seq{0};
+			for (int di = 0; di < 2 && fd < 0; di++)
+			{
+				const std::string path = std::string(dirs[di]) + "/relion_neon_gpu_pressure_" + busTag;
+				// Open without O_CREAT first so cross-UID open succeeds under Linux fs.protected_regular=2.
+				fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+				if (fd >= 0)
+				{
+					struct stat st;
+					if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+					{
+						::close(fd);
+						fd = -1;
+					}
+					break;
+				}
+				const int open_err = errno;
+				if (open_err == ENOENT)
+				{
+					const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+					const std::size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+					char tmp_suffix[96];
+					std::snprintf(tmp_suffix, sizeof(tmp_suffix), ".tmp.%ld.%zu.%llu",
+					              static_cast<long>(::getpid()),
+					              tid_hash,
+					              static_cast<unsigned long long>(seq));
+					const std::string tmp = path + tmp_suffix;
+					const int tmp_fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+					if (tmp_fd < 0)
+					{
+						const int tmp_err = errno;
+						if (tmp_err == ENOENT || tmp_err == EROFS || tmp_err == ENOSPC ||
+						    tmp_err == ENOTDIR || tmp_err == EACCES)
+							continue;
+						break;
+					}
+					if (::ftruncate(tmp_fd, static_cast<off_t>(sizeof(ShmState))) != 0)
+					{
+						const int trunc_err = errno;
+						::close(tmp_fd);
+						(void)::unlink(tmp.c_str());
+						if (trunc_err == ENOENT || trunc_err == EROFS || trunc_err == ENOSPC ||
+						    trunc_err == ENOTDIR || trunc_err == EACCES)
+							continue;
+						break;
+					}
+					(void)::fchmod(tmp_fd, 0666);
+					const int link_rc = ::link(tmp.c_str(), path.c_str());
+					const int link_err = errno;
+					(void)::unlink(tmp.c_str());
+					if (link_rc == 0)
+					{
+						fd = tmp_fd;
+						break;
+					}
+					::close(tmp_fd);
+					if (link_err == EEXIST)
+					{
+						fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+						if (fd >= 0)
+						{
+							struct stat st;
+							if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+							{
+								::close(fd);
+								fd = -1;
+							}
+						}
+						break;
+					}
+					if (link_err == ENOENT || link_err == EROFS || link_err == ENOSPC ||
+					    link_err == ENOTDIR || link_err == EACCES)
+						continue;
+					break;
+				}
+				// Only fall back to /tmp when /dev/shm itself is unavailable; never split-brain
+				// on EACCES for an existing /dev/shm file.
+				if (open_err == EROFS || open_err == ENOSPC || open_err == ENOTDIR)
+					continue;
+				break;
+			}
+			if (fd < 0)
 				return;
-			void *addr = ::shmat(shmid, NULL, 0);
-			if (addr == (void*)-1 || addr == NULL)
+			struct stat st;
+			if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+			{
+				::close(fd);
+				return;
+			}
+			if (st.st_size < static_cast<off_t>(sizeof(ShmState)))
+			{
+				for (int wi = 0; wi < 10 && st.st_size < static_cast<off_t>(sizeof(ShmState)); wi++)
+				{
+					::usleep(1000);
+					if (::fstat(fd, &st) != 0)
+					{
+						::close(fd);
+						return;
+					}
+				}
+				if (st.st_size < static_cast<off_t>(sizeof(ShmState)))
+				{
+					if (::ftruncate(fd, static_cast<off_t>(sizeof(ShmState))) != 0)
+					{
+						::close(fd);
+						return;
+					}
+				}
+			}
+			void *addr = ::mmap(NULL, sizeof(ShmState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			::close(fd);
+			if (addr == MAP_FAILED || addr == NULL)
 				return;
 			state_.store(reinterpret_cast<ShmState*>(addr), std::memory_order_release);
 #else
@@ -211,7 +322,7 @@ class CudaCustomAllocator
 #if !defined(_WIN32) && defined(__ATOMIC_RELAXED) && defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && (__GCC_ATOMIC_LLONG_LOCK_FREE == 2)
 			ShmState *s = state_.exchange(NULL, std::memory_order_acq_rel);
 			if (s != NULL)
-				::shmdt(reinterpret_cast<void*>(s));
+				::munmap(reinterpret_cast<void*>(s), sizeof(ShmState));
 #endif
 		}
 
@@ -356,16 +467,7 @@ public:
 
 	static inline bool useStaticAllocatorEnv()
 	{
-		const char *v = std::getenv("RELION_STATIC_GPU_ALLOC");
-		if (v == NULL || v[0] == '\0')
-			return false;
-		std::string s(v);
-		for (size_t i = 0; i < s.size(); i++)
-		{
-			if (s[i] >= 'A' && s[i] <= 'Z')
-				s[i] = static_cast<char>(s[i] - 'A' + 'a');
-		}
-		return (s == "1" || s == "true" || s == "yes" || s == "on");
+		return NEON_ENV_CACHED_FLAG_NOPARITY("RELION_STATIC_GPU_ALLOC", false);
 	}
 
 private:
@@ -608,22 +710,13 @@ private:
 
 	static inline bool _h8TcEnvExplicit()
 	{
-		static const bool hasEnv = [] {
-			const char *e = std::getenv("RELION_H8_TCACHE_MB");
-			return (e != nullptr && *e != '\0');
-		}();
-		return hasEnv;
+		return NEON_ENV_CACHED_INT("RELION_H8_TCACHE_MB", -1, 0, 1048576, false) >= 0;
 	}
 
 	static inline size_t _h8TcMaxBytes()
 	{
-		static const size_t cap = [] {
-			const char *e = std::getenv("RELION_H8_TCACHE_MB");
-			long mb = (e && *e) ? std::atol(e) : 32L;
-			if (mb < 0) mb = 0;
-			return (size_t)mb << 20;
-		}();
-		return cap;
+		const int mb = NEON_ENV_CACHED_INT("RELION_H8_TCACHE_MB", 32, 0, 1048576, false);
+		return static_cast<size_t>(mb) << 20;
 	}
 
 	static inline size_t _computeH8TcCap(size_t perRankFree, int shares = 1)
@@ -641,12 +734,8 @@ private:
 
 	inline size_t _h8TcMaxBlock() const
 	{
-		static const size_t envCap = [] {
-			const char *e = std::getenv("RELION_H8_TCACHE_MAXBLOCK_MB");
-			long mb = (e && *e) ? std::atol(e) : 4L;
-			if (mb < 0) mb = 0;
-			return (size_t)mb << 20;
-		}();
+		const int mb = NEON_ENV_CACHED_INT("RELION_H8_TCACHE_MAXBLOCK_MB", 4, 0, 1048576, false);
+		const size_t envCap = static_cast<size_t>(mb) << 20;
 		const size_t smallCap = (POOL_SMALL_MAX > alignmentSize) ? (POOL_SMALL_MAX - alignmentSize) : alignmentSize;
 		return std::min(envCap, smallCap);
 	}

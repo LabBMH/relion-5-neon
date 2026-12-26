@@ -16,6 +16,7 @@ from ._utils import (
     find_tomogram_halves,
     generate_train_config_json,
     generate_train_data_config_json,
+    is_stock_parity,
     save_json,
     save_tilt_series_stars,
     save_global_star,
@@ -32,7 +33,7 @@ _MIN_LOCAL_STAGE_FREE_BYTES = 20 * 1024 * 1024 * 1024
 
 def _resolve_local_stage_base(output_directory: Path) -> Optional[Path]:
     """Return a local staging directory if enabled, on a different filesystem, and >= 20 GiB free."""
-    if os.environ.get("RELION_STOCK_PARITY", "").strip().lower() in ("1", "true", "yes", "on", "y", "t"):
+    if is_stock_parity():
         return None
     if os.environ.get("RELION_LOCAL_STAGE_OUT", "1").strip().lower() in ("0", "false", "no", "off", "n", "f"):
         return None

@@ -38,15 +38,16 @@ inline int cudaReconBpSlabMode()
 }
 
 /**
- * Per-physical-GPU RAII System V semaphore serializing heavy cuFFT operations on the same
- * physical GPU across processes/MPI ranks belonging to the same UID.
- * Hashes cudaDeviceGetPCIBusId (never logical dev_id) so CUDA_VISIBLE_DEVICES remapping
+ * Per-physical-GPU RAII flock guard serializing heavy cuFFT/VRAM-budgeting operations
+ * on the same physical GPU across processes/MPI ranks (cross-UID via /dev/shm 0666 lockfile,
+ * automatically released by the kernel on crash/exit with zero SysV semaphore leaks).
+ * Keys on cudaDeviceGetPCIBusId (never logical dev_id) so CUDA_VISIBLE_DEVICES remapping
  * never causes false serialization or missed contention.
  */
 class CudaDeviceSemGuard
 {
 public:
-	CudaDeviceSemGuard() : semid_(-1), locked_(false) {}
+	CudaDeviceSemGuard() : fd_(-1), locked_(false) {}
 	~CudaDeviceSemGuard();
 	CudaDeviceSemGuard(const CudaDeviceSemGuard &) = delete;
 	CudaDeviceSemGuard &operator=(const CudaDeviceSemGuard &) = delete;
@@ -56,7 +57,7 @@ public:
 	bool locked() const { return locked_; }
 
 private:
-	int semid_;
+	int fd_;
 	bool locked_;
 };
 

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <algorithm>
 #include <type_traits>
@@ -177,13 +178,29 @@ void peerAddF64Avx2(double *__restrict__ dst, const double *__restrict__ src, si
 
 inline int peerSimdTier()
 {
-	static const int tier = []() -> int {
-		__builtin_cpu_init();
-		if (__builtin_cpu_supports("avx512f")) return 2;
-		if (__builtin_cpu_supports("avx2"))    return 1;
+	if (neon_env::stockParity())
 		return 0;
+	static const bool has512 = []() -> bool {
+		__builtin_cpu_init();
+		return __builtin_cpu_supports("avx512f") != 0;
 	}();
-	return tier;
+	static const bool has2 = []() -> bool {
+		__builtin_cpu_init();
+		return __builtin_cpu_supports("avx2") != 0;
+	}();
+	const char *env = std::getenv("RELION_CPU_SIMD");
+	if (env != nullptr && env[0] != '\0')
+	{
+		if (std::strcmp(env, "scalar") == 0)
+			return 0;
+		if (std::strcmp(env, "avx2") == 0)
+			return has2 ? 1 : 0;
+		if (std::strcmp(env, "avx512") == 0)
+			return has512 ? 2 : (has2 ? 1 : 0);
+	}
+	if (has512) return 2;
+	if (has2)   return 1;
+	return 0;
 }
 #endif
 

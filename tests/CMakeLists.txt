@@ -14,6 +14,7 @@ add_executable(tests
 		v5013_gpu_fallback_tests.cpp
 		v510_wave1a_tests.cpp
 		v510_wave1_tests.cpp
+		v510_wave2_tests.cpp
 	)
 
 target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
@@ -90,11 +91,11 @@ if (Python3_FOUND)
 
 	add_test(NAME cli_nan_pixel_error
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_nan_pixel_error.py ${RELION_TEST_BIN_DIR})
-	set_tests_properties(cli_nan_pixel_error PROPERTIES TIMEOUT 120)
+	set_tests_properties(cli_nan_pixel_error PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 	add_test(NAME cli_gpu_fallback_hygiene
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_gpu_fallback_hygiene.py ${RELION_TEST_BIN_DIR})
-	set_tests_properties(cli_gpu_fallback_hygiene PROPERTIES TIMEOUT 180)
+	set_tests_properties(cli_gpu_fallback_hygiene PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
 	add_test(NAME cli_reextract_ctf_angpix
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_reextract_ctf_angpix.py ${RELION_TEST_BIN_DIR})

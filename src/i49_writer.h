@@ -59,17 +59,8 @@ inline bool enabled()
 
 inline size_t maxQueuedBytes()
 {
-	static const size_t cap = []() -> size_t {
-		size_t mb = 2048ULL;
-		if (const char *e = std::getenv("RELION_ASYNC_WRITE_MAX_MB"))
-		{
-			long v = std::strtol(e, NULL, 10);
-			if (v >= 64 && v <= 32768)
-				mb = static_cast<size_t>(v);
-		}
-		return mb << 20;
-	}();
-	return cap;
+	const int mb = NEON_ENV_CACHED_INT("RELION_ASYNC_WRITE_MAX_MB", 2048, 64, 32768, false);
+	return static_cast<size_t>(mb) << 20;
 }
 
 struct Writer {

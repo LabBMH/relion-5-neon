@@ -64,6 +64,8 @@ def format_star_value(val: Any) -> str:
 
 def _tokenize_star_line(line: str) -> list[str]:
     """Tokenize a STAR data line preserving quoted strings and bracketed arrays (e.g. Zernike)."""
+    if "#" not in line and '"' not in line and "'" not in line and "[" not in line:
+        return line.split()
     tokens: list[str] = []
     i = 0
     n = len(line)

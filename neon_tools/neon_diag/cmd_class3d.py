@@ -442,7 +442,7 @@ def run_class3d_command(args, ctx: ComputeContext) -> int:
         frac_history[t_i] = c / tot if tot > 0.0 else 0.0
         pop_ess_history.append(_population_ess(c))
         if t_i > 0:
-            switch_rates.append(float(np.mean(cls != class_series[t_i - 1])))
+            switch_rates.append(float(np.mean(cls != class_series[t_i - 1])) if cls.size > 0 else 0.0)
 
     # Trajectory ESS, modal stability & Markov transition matrix over last --window iters
     window = max(2, int(args.window))
@@ -451,7 +451,7 @@ def run_class3d_command(args, ctx: ComputeContext) -> int:
     traj_ess_arr: Optional[np.ndarray] = None
     traj_stab_arr: Optional[np.ndarray] = None
 
-    if T >= 2:
+    if T >= 2 and n_particles > 0 and n_classes > 0:
         w_eff = min(T, window)
         win_cls = np.stack(class_series[-w_eff:], axis=0)  # (W, N)
         # Count visits per particle to each class k in 1..K
@@ -487,7 +487,7 @@ def run_class3d_command(args, ctx: ComputeContext) -> int:
         }
 
     # Single-iteration --skip_align sharp ESS bounds
-    if last_pmax is not None:
+    if last_pmax is not None and last_pmax.size > 0 and n_classes > 0:
         single_ess = compute_skip_align_ess_bounds(
             pmax=last_pmax,
             n_classes=n_classes,
@@ -497,7 +497,7 @@ def run_class3d_command(args, ctx: ComputeContext) -> int:
     else:
         single_ess = {
             "valid": False,
-            "reason": "missing_rlnMaxValueProbDistribution",
+            "reason": "no_particles" if n_particles == 0 else "missing_rlnMaxValueProbDistribution",
             "do_skip_align": do_skip_align,
         }
 

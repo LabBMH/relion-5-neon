@@ -42,6 +42,7 @@ exec "$python_executable" -u - "$script_dir" "$@" <<'PYEOF'
 import argparse
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -158,22 +159,45 @@ def extract_raw_flag(argv, flags):
 
 
 def resolve_cuda_env(gpu_str: str):
-    """Map logical GPU ID(s) without clobbering a scheduler-assigned CUDA_VISIBLE_DEVICES."""
+    """Map logical GPU ID(s) without clobbering a scheduler-assigned CUDA_VISIBLE_DEVICES.
+
+    Accepts colon-, comma-, or whitespace-separated multi-GPU specs (e.g. '0:1', '1:2', '0,1'),
+    maps them cleanly against any pre-existing CUDA_VISIBLE_DEVICES, sets CUDA_VISIBLE_DEVICES
+    to the resolved subset, and returns comma-joined logical IDs ('0', '0,1', ...).
+    """
     env = os.environ.copy()
     gpu_str = str(gpu_str or "").strip()
+    raw_tokens = [tok.strip() for tok in re.split(r"[:,\s]+", gpu_str) if tok.strip()]
     existing = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if existing:
         devs = [d.strip() for d in existing.split(",") if d.strip()]
-        if gpu_str.isdigit():
-            idx = int(gpu_str)
-            if 0 <= idx < len(devs):
-                env["CUDA_VISIBLE_DEVICES"] = devs[idx]
-                return env, "0"
-        return env, (gpu_str or "0")
-    if gpu_str and "," not in gpu_str and gpu_str.isdigit():
-        env["CUDA_VISIBLE_DEVICES"] = gpu_str
-        return env, "0"
-    return env, (gpu_str or "0")
+        if raw_tokens and all(re.fullmatch(r"\d+", t) for t in raw_tokens):
+            mapped = []
+            seen = set()
+            for t in raw_tokens:
+                idx = int(t)
+                if 0 <= idx < len(devs):
+                    d = devs[idx]
+                    if d not in seen:
+                        seen.add(d)
+                        mapped.append(d)
+                elif len(devs) == 1:
+                    if devs[0] not in seen:
+                        seen.add(devs[0])
+                        mapped.append(devs[0])
+            if mapped:
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(mapped)
+                logical = ",".join(str(i) for i in range(len(mapped)))
+                return env, logical
+        return env, (",".join(raw_tokens) if raw_tokens else "0")
+    if raw_tokens:
+        if all(re.fullmatch(r"\d+", t) for t in raw_tokens):
+            dedup = list(dict.fromkeys(raw_tokens))
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(dedup)
+            logical = ",".join(str(i) for i in range(len(dedup)))
+            return env, logical
+        return env, ",".join(raw_tokens)
+    return env, "0"
 
 
 def main():

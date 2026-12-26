@@ -15,6 +15,10 @@
 #include "src/metadata_table.h"
 #include "src/jaz/single_particle/obs_model.h"
 #include "src/peer_memory.h"
+#include "src/neon_env.h"
+#ifdef _CUDA_ENABLED
+#include <cuda_runtime.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -46,6 +50,7 @@ struct ScopedHelixEnv
 			setenv(n, val, 1);
 		else
 			unsetenv(n);
+		neon_env::invalidateCache();
 	}
 	~ScopedHelixEnv()
 	{
@@ -53,8 +58,22 @@ struct ScopedHelixEnv
 			setenv(name.c_str(), old_val.c_str(), 1);
 		else
 			unsetenv(name.c_str());
+		neon_env::invalidateCache();
 	}
 };
+
+#ifdef _CUDA_ENABLED
+bool hasUsableCudaDevice()
+{
+	int count = 0;
+	if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
+	{
+		cudaGetLastError();
+		return false;
+	}
+	return true;
+}
+#endif
 
 std::string readFileText(const std::string &path)
 {
@@ -537,6 +556,9 @@ TEST_CASE("W2: imposeHelicalSymmetryInRealSpace & localSearchHelicalSymmetry CPU
 #ifdef _CUDA_ENABLED
 TEST_CASE("W2: imposeHelicalSymmetryInRealSpace & localSearchHelicalSymmetry GPU exact parity", "[v509][helix][w2][gpu]")
 {
+	REQUIRE(hasUsableCudaDevice());
+
+	const RFLOAT tol_v = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-11 : (RFLOAT)1e-4;
 	const int N = 49;
 	MultidimArray<RFLOAT> vol(N, N, N);
 	vol.setXmippOrigin();
@@ -552,15 +574,80 @@ TEST_CASE("W2: imposeHelicalSymmetryInRealSpace & localSearchHelicalSymmetry GPU
 				const double axial = 1.0 + 0.5 * cos(2.0 * PI * (double)k / rise_true);
 				A3D_ELEM(vol, k, i, j) = (RFLOAT)(env_r * axial * (1.0 + 0.6 * cos(phase) + 0.3 * sin(2.0 * phase)));
 			}
+
+	// Explicit Stock CPU references for both imposeHelicalSymmetryInRealSpace and localSearchHelicalSymmetry
+	MultidimArray<RFLOAT> v_stock = vol;
 	RFLOAT r_stock = 0., t_stock = 0.;
 	{
-		ScopedHelixEnv env("RELION_HELIX_CPU_OPT", "0");
+		ScopedHelixEnv env_cpu("RELION_HELIX_CPU_OPT", "0");
+		ScopedHelixEnv env_gpu("RELION_HELIX_SYM_GPU", "0");
+		imposeHelicalSymmetryInRealSpace(v_stock, 1.0, 22.0, 4.0, 18.0, 0.3, rise_true, twist_true, 4.0, false, -1);
 		localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
 			2.2, 2.8, 0.15, r_stock, 20.0, 24.0, 1.0, t_stock, NULL, false, -1);
 	}
+
+	// Directly invoke CUDA kernels and assert true (prevents silent CPU fallback from passing!)
+	MultidimArray<RFLOAT> v_gpu_direct;
+	v_gpu_direct.reshape(vol);
+	const double z_max = ((double)N * 0.3) * 0.5;
+	const bool impose_gpu_ran = relion_helix::cudaImposeHelicalSymmetryInRealSpaceFP64(
+		MULTIDIM_ARRAY(vol), MULTIDIM_ARRAY(v_gpu_direct),
+		(int)XSIZE(vol), (int)YSIZE(vol), (int)ZSIZE(vol),
+		STARTINGX(vol), STARTINGY(vol), STARTINGZ(vol),
+		/*r_min=*/22.0, /*r_max=*/26.0,
+		/*d_min=*/0.0, /*d_max=*/4.0,
+		/*D_min=*/18.0, /*D_max=*/22.0,
+		/*z_min=*/-z_max, /*z_max=*/z_max,
+		rise_true, twist_true, /*cosine_width_pix=*/4.0, /*gpu_dev_id=*/0);
+	REQUIRE(impose_gpu_ran);
+
+	RFLOAT max_direct_vox = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(v_stock)
+	{
+		const RFLOAT gv = DIRECT_MULTIDIM_ELEM(v_gpu_direct, n);
+		REQUIRE(std::isfinite(static_cast<double>(gv)));
+		max_direct_vox = std::max(max_direct_vox, fabs(DIRECT_MULTIDIM_ELEM(v_stock, n) - gv));
+	}
+	CHECK(max_direct_vox <= tol_v);
+
+	// Direct batched CC CUDA kernel execution check
+	const double cand_rise[2] = {rise_true, 2.2};
+	const double cand_twist[2] = {twist_true, 20.0};
+	double gpu_dev[2] = {-1.0, -1.0};
+	int gpu_nvox[2] = {0, 0};
+	int startZ_g = FLOOR((-1.) * ((RFLOAT)ZSIZE(vol) * (RFLOAT)0.3 * (RFLOAT)0.5));
+	int finishZ_g = CEIL(((RFLOAT)ZSIZE(vol)) * (RFLOAT)0.3 * (RFLOAT)0.5);
+	if (startZ_g <= STARTINGZ(vol)) startZ_g = STARTINGZ(vol) + 1;
+	if (finishZ_g >= FINISHINGZ(vol)) finishZ_g = FINISHINGZ(vol) - 1;
+	const bool cc_gpu_ran = relion_helix::cudaCalcCCofHelicalSymmetryBatchFP64(
+		MULTIDIM_ARRAY(vol), (int)XSIZE(vol), (int)YSIZE(vol), (int)ZSIZE(vol),
+		STARTINGX(vol), STARTINGY(vol), STARTINGZ(vol),
+		/*r_min_pix=*/4.0, /*r_max_eff=*/18.0, startZ_g, finishZ_g,
+		cand_rise, cand_twist, 2, gpu_dev, gpu_nvox, /*gpu_dev_id=*/0);
+	REQUIRE(cc_gpu_ran);
+	for (int ci = 0; ci < 2; ci++)
+	{
+		RFLOAT cpu_dev = 0.;
+		int cpu_nv = 0;
+		REQUIRE(calcCCofHelicalSymmetry(vol, 4.0, 18.0, 0.3, cand_rise[ci], cand_twist[ci], cpu_dev, cpu_nv));
+		CHECK(gpu_nvox[ci] == cpu_nv);
+		const double tol_cc = (sizeof(RFLOAT) == sizeof(double)) ? 1e-10 : 1e-4;
+		CHECK(std::fabs(gpu_dev[ci] - (double)cpu_dev) / std::max(1.0, std::fabs((double)cpu_dev)) < tol_cc);
+	}
+
+	// End-to-end public API check under RELION_HELIX_SYM_GPU=2 with direct v_gpu voxel verification
 	ScopedHelixEnv env("RELION_HELIX_SYM_GPU", "2");
 	MultidimArray<RFLOAT> v_gpu = vol;
 	imposeHelicalSymmetryInRealSpace(v_gpu, 1.0, 22.0, 4.0, 18.0, 0.3, rise_true, twist_true, 4.0, true, 0);
+	RFLOAT max_api_vox = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(v_stock)
+	{
+		const RFLOAT gv = DIRECT_MULTIDIM_ELEM(v_gpu, n);
+		REQUIRE(std::isfinite(static_cast<double>(gv)));
+		max_api_vox = std::max(max_api_vox, fabs(DIRECT_MULTIDIM_ELEM(v_stock, n) - gv));
+	}
+	CHECK(max_api_vox <= tol_v);
+
 	RFLOAT r_gpu = 0., t_gpu = 0.;
 	localSearchHelicalSymmetry(vol, 1.0, 22.0, 4.0, 18.0, 0.3,
 		2.2, 2.8, 0.15, r_gpu, 20.0, 24.0, 1.0, t_gpu, NULL, true, 0);
@@ -612,17 +699,76 @@ TEST_CASE("W2: BackProjector::applyHelicalSymmetry CPU (and opt-in GPU) exact pa
 #ifdef _CUDA_ENABLED
 TEST_CASE("W2: BackProjector::applyHelicalSymmetry GPU exact parity with Stock", "[v509][helix][w2][gpu]")
 {
+	REQUIRE(hasUsableCudaDevice());
+
+	const RFLOAT tol = (sizeof(RFLOAT) == sizeof(double)) ? (RFLOAT)1e-11 : (RFLOAT)1e-4;
 	const int ori_sz = 32;
+	BackProjector bp_stock(ori_sz, 3, "C1", TRILINEAR, 2, 10, 0, 1.9, 15, 2, false);
 	BackProjector bp_gpu(ori_sz, 3, "C1", TRILINEAR, 2, 10, 0, 1.9, 15, 2, false);
+	bp_stock.initialiseDataAndWeight(ori_sz);
 	bp_gpu.initialiseDataAndWeight(ori_sz);
 	FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(bp_gpu.data)
 	{
-		DIRECT_A3D_ELEM(bp_gpu.data, k, i, j) = Complex(sin(0.13 * k + 0.21 * i + 0.07 * j), cos(0.09 * k - 0.17 * i + 0.11 * j));
-		DIRECT_A3D_ELEM(bp_gpu.weight, k, i, j) = (RFLOAT)(1.0 + 0.5 * fabs(sin(0.19 * k + 0.11 * j)));
+		const Complex c(sin(0.13 * k + 0.21 * i + 0.07 * j), cos(0.09 * k - 0.17 * i + 0.11 * j));
+		const RFLOAT w = (RFLOAT)(1.0 + 0.5 * fabs(sin(0.19 * k + 0.11 * j)));
+		DIRECT_A3D_ELEM(bp_stock.data, k, i, j) = c;
+		DIRECT_A3D_ELEM(bp_gpu.data, k, i, j) = c;
+		DIRECT_A3D_ELEM(bp_stock.weight, k, i, j) = w;
+		DIRECT_A3D_ELEM(bp_gpu.weight, k, i, j) = w;
 	}
+
+	// Explicit Stock CPU reference
+	{
+		ScopedHelixEnv env_cpu("RELION_HELIX_CPU_OPT", "0");
+		ScopedHelixEnv env_gpu("RELION_HELIX_SYM_GPU", "0");
+		bp_stock.applyHelicalSymmetry(5, 22.03, 1.408, ori_sz / 2, false, -1);
+	}
+
+	// Direct CUDA kernel invocation check (proves GPU kernel executed, not silent CPU fallback!)
+	MultidimArray<Complex> direct_data;
+	MultidimArray<RFLOAT> direct_weight;
+	direct_data.reshape(bp_gpu.data);
+	direct_weight.reshape(bp_gpu.weight);
+	const int rmax2 = ROUND(bp_gpu.r_max * bp_gpu.padding_factor) * ROUND(bp_gpu.r_max * bp_gpu.padding_factor);
+	const bool bp_gpu_ran = relion_helix::cudaApplyHelicalSymmetry3D(
+		MULTIDIM_ARRAY(bp_gpu.data), MULTIDIM_ARRAY(bp_gpu.weight),
+		MULTIDIM_ARRAY(direct_data), MULTIDIM_ARRAY(direct_weight),
+		(int)XSIZE(bp_gpu.data), (int)YSIZE(bp_gpu.data), (int)ZSIZE(bp_gpu.data),
+		STARTINGX(bp_gpu.data), STARTINGY(bp_gpu.data), STARTINGZ(bp_gpu.data),
+		rmax2, bp_gpu.ori_size, (double)bp_gpu.padding_factor,
+		/*nr_helical_asu=*/5, /*helical_twist=*/22.03, /*helical_rise=*/1.408,
+		/*gpu_dev_id=*/0);
+	REQUIRE(bp_gpu_ran);
+
+	RFLOAT max_direct_d = 0., max_direct_w = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(bp_stock.data)
+	{
+		const Complex &cs = DIRECT_MULTIDIM_ELEM(bp_stock.data, n);
+		const Complex &cg = DIRECT_MULTIDIM_ELEM(direct_data, n);
+		REQUIRE(std::isfinite(static_cast<double>(cg.real)));
+		REQUIRE(std::isfinite(static_cast<double>(cg.imag)));
+		max_direct_d = std::max(max_direct_d, fabs(cs.real - cg.real));
+		max_direct_d = std::max(max_direct_d, fabs(cs.imag - cg.imag));
+		max_direct_w = std::max(max_direct_w, fabs(DIRECT_MULTIDIM_ELEM(bp_stock.weight, n) - DIRECT_MULTIDIM_ELEM(direct_weight, n)));
+	}
+	CHECK(max_direct_d <= tol);
+	CHECK(max_direct_w <= tol);
+
+	// End-to-end BackProjector::applyHelicalSymmetry under RELION_HELIX_SYM_GPU=2
 	ScopedHelixEnv env("RELION_HELIX_SYM_GPU", "2");
 	bp_gpu.applyHelicalSymmetry(5, 22.03, 1.408, ori_sz / 2, true, 0);
-	CHECK(XSIZE(bp_gpu.data) > 0);
+	REQUIRE(XSIZE(bp_gpu.data) == XSIZE(bp_stock.data));
+	RFLOAT max_api_d = 0., max_api_w = 0.;
+	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(bp_stock.data)
+	{
+		const Complex &cs = DIRECT_MULTIDIM_ELEM(bp_stock.data, n);
+		const Complex &cg = DIRECT_MULTIDIM_ELEM(bp_gpu.data, n);
+		max_api_d = std::max(max_api_d, fabs(cs.real - cg.real));
+		max_api_d = std::max(max_api_d, fabs(cs.imag - cg.imag));
+		max_api_w = std::max(max_api_w, fabs(DIRECT_MULTIDIM_ELEM(bp_stock.weight, n) - DIRECT_MULTIDIM_ELEM(bp_gpu.weight, n)));
+	}
+	CHECK(max_api_d <= tol);
+	CHECK(max_api_w <= tol);
 }
 #endif
 

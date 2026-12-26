@@ -363,7 +363,26 @@ def run_preprocess(args: argparse.Namespace) -> int:
     settings_path = warp_meta / "warp_frameseries.settings"
     gpu_ids = [g.logical_index for g in caps.gpus]
     all_rows = list(mov_blk.rows)
-    perdevice = choose_safe_perdevice(caps.gpus, len(all_rows), "preprocess", args.perdevice)
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
+    mc_pending_rows = (
+        [
+            r
+            for r in all_rows
+            if not (
+                (warp_meta / f"{movie_stem(r.get('_rlnMicrographMovieName', ''))}.xml").is_file()
+                and (warp_meta / "average" / f"{movie_stem(r.get('_rlnMicrographMovieName', ''))}.mrc").is_file()
+            )
+        ]
+        if only_unfinished
+        else list(all_rows)
+    )
+    if only_unfinished and len(mc_pending_rows) < len(all_rows):
+        print(
+            f"[relion_warp preprocess] --only_do_unfinished: skipping {len(all_rows) - len(mc_pending_rows)} "
+            f"already motion-corrected movie(s), {len(mc_pending_rows)} remaining.",
+            flush=True,
+        )
+    perdevice = choose_safe_perdevice(caps.gpus, max(1, len(mc_pending_rows)), "preprocess", args.perdevice)
 
     staging_batches = 0
     staging_fallback_nas = False
@@ -395,21 +414,51 @@ def run_preprocess(args: argparse.Namespace) -> int:
                 # =====================================================================
                 # Path A: Zero-Copy NAS Streaming (0 movies copied to NVMe!)
                 # =====================================================================
-                _run_fs_motion_and_ctf(
-                    warp_tools=caps.warp_tools,
-                    settings_path=settings_path,
-                    args=args,
-                    voltage=voltage,
-                    cs=cs,
-                    amp=amp,
-                    perdevice=perdevice,
-                    gpu_ids=gpu_ids,
-                    has_stack_resident=caps.has_stack_resident,
-                    has_task_dir=caps.has_task_dir,
-                    queue_dir=qdir / "mc",
-                    n_movies=len(all_rows),
-                    label="Stage 2",
-                )
+                if mc_pending_rows:
+                    active_mc_settings = settings_path
+                    unfin_links_dir = warp_meta / "raw_links_unfinished"
+                    if len(mc_pending_rows) < len(all_rows):
+                        if unfin_links_dir.exists():
+                            shutil.rmtree(unfin_links_dir, ignore_errors=True)
+                        _prepare_warp_movie_links(mc_pending_rows, unfin_links_dir, args.gainref, args.defect_file)
+                        active_mc_settings = qdir / "warp_unfinished.settings"
+                        _create_warp_settings(
+                            warp_tools=caps.warp_tools,
+                            settings_path=active_mc_settings,
+                            folder_data=unfin_links_dir,
+                            folder_processing=warp_meta,
+                            ext_pat=ext_pat,
+                            orig_px=orig_px,
+                            dose_per_frame=args.dose_per_frame,
+                            bin_times=bin_times,
+                            gain_rel=gain_rel,
+                            flip_x=flip_x,
+                            flip_y=flip_y,
+                            transpose=transpose,
+                            defect_rel=defect_rel,
+                            eer_grouping=args.eer_grouping,
+                        )
+                    try:
+                        _run_fs_motion_and_ctf(
+                            warp_tools=caps.warp_tools,
+                            settings_path=active_mc_settings,
+                            args=args,
+                            voltage=voltage,
+                            cs=cs,
+                            amp=amp,
+                            perdevice=perdevice,
+                            gpu_ids=gpu_ids,
+                            has_stack_resident=caps.has_stack_resident,
+                            has_task_dir=caps.has_task_dir,
+                            queue_dir=qdir / "mc",
+                            n_movies=len(mc_pending_rows),
+                            label="Stage 2",
+                        )
+                    finally:
+                        if unfin_links_dir.exists():
+                            shutil.rmtree(unfin_links_dir, ignore_errors=True)
+                else:
+                    print("[relion_warp preprocess] --only_do_unfinished: all movies already motion-corrected; skipping Stage 2.", flush=True)
 
                 print("[relion_warp preprocess] [Stage 3] Emitting RELION-5 MotionCorr, CTF & Polishing STARs...", flush=True)
                 corr_star, ctf_star, mc_pdf, _ = emit_relion_motion_and_ctf_stars(
@@ -456,6 +505,7 @@ def run_preprocess(args: argparse.Namespace) -> int:
                         perdevice=args.perdevice,
                         scratch_dir=args.scratch_dir,
                         pipeline_control=None,
+                        only_do_unfinished=only_unfinished,
                         neon_dry_run=False,
                         telemetry_json=None,
                     )
@@ -555,6 +605,7 @@ def run_preprocess(args: argparse.Namespace) -> int:
                         perdevice=args.perdevice,
                         scratch_dir=args.scratch_dir,
                         pipeline_control=None,
+                        only_do_unfinished=only_unfinished,
                         neon_dry_run=False,
                         telemetry_json=None,
                     )

@@ -78,12 +78,6 @@ namespace
 		else
 			exit(RELION_EXIT_ABORTED);
 	}
-
-	bool envIs(const char* name, const char* value)
-	{
-		const char* e = std::getenv(name);
-		return e && std::string(e) == value;
-	}
 }
 
 int MotionEstimator::cpuEngineMode()
@@ -212,7 +206,8 @@ bool MotionEstimator::processListCpu(
 	if (my_nr_micrographs <= 0) return true;
 
 	const int cpuMode = cpuEngineMode();
-	const bool exactEnv = envIs("RELION_M11_EXACT", "1") || envIs("RELION_M11_STOCK_RNG", "1");
+	const bool stockRng = neon_env::stockParity() || neon_env::flagNonParity("RELION_M11_STOCK_RNG", false);
+	const bool exactEnv = stockRng || neon_env::flagNonParity("RELION_M11_EXACT", false);
 
 	int activeWorkers = resolveWorkerCount(mg_workers, nr_omp_threads, local_mpi_ranks, my_nr_micrographs);
 
@@ -228,7 +223,7 @@ bool MotionEstimator::processListCpu(
 
 	// the stock rand()/rnd_gaus() defect repair (RELION_M11_STOCK_RNG=1, the
 	// bitwise-reference mode) is process-global state in stock movie order
-	if (envIs("RELION_M11_STOCK_RNG", "1") && activeWorkers > 1)
+	if (stockRng && activeWorkers > 1)
 	{
 		if (verb > 0)
 		{

@@ -15,15 +15,17 @@ export LC_NUMERIC=C
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 NO_GPU=0
+NO_GUI=0
 MIN_FREE_MIB=1500
 FORCED_GPU=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-gpu) NO_GPU=1; shift ;;
+        --no-gui) NO_GUI=1; shift ;;
         --gpu) FORCED_GPU="$2"; shift 2 ;;
         --min-free-mib) MIN_FREE_MIB="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--no-gpu] [--gpu ID] [--min-free-mib N]"
+            echo "Usage: $0 [--no-gpu] [--no-gui] [--gpu ID] [--min-free-mib N]"
             exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -37,6 +39,10 @@ fi
 if [[ ! -x "${NEON_BIN}/relion_refine" ]]; then
     echo "[FAIL] RELION-5 Neon binaries not found at ${NEON_BIN} (set NEON_BIN=/path/to/build/bin)" >&2
     exit 1
+fi
+# Auto-detect headless -DGUI=OFF builds when bin/relion is absent
+if [[ "${NO_GUI}" -eq 0 && ! -x "${NEON_BIN}/relion" ]]; then
+    NO_GUI=1
 fi
 
 PASS=0
@@ -52,24 +58,41 @@ echo "================================================================"
 
 # 1. PATH default check (interactive shell)
 echo "[1/8] Interactive shell PATH check"
-TERM_RELION="$(bash -lic 'command -v relion 2>/dev/null || true' 2>/dev/null | tail -n 1)"
-if [[ "${TERM_RELION}" == "${NEON_BIN}/relion" ]] || [[ "$(readlink -f "${TERM_RELION}" 2>/dev/null || true)" == "$(readlink -f "${NEON_BIN}/relion")" ]]; then
-    ok "Default terminal 'relion' -> ${TERM_RELION}"
+CHECK_BIN_NAME="relion"
+if [[ "${NO_GUI}" -eq 1 ]]; then
+    CHECK_BIN_NAME="relion_refine"
+fi
+TERM_RELION="$(bash -lic "command -v ${CHECK_BIN_NAME} 2>/dev/null || true" 2>/dev/null | tail -n 1)"
+if [[ "${TERM_RELION}" == "${NEON_BIN}/${CHECK_BIN_NAME}" ]] || [[ "$(readlink -f "${TERM_RELION}" 2>/dev/null || true)" == "$(readlink -f "${NEON_BIN}/${CHECK_BIN_NAME}")" ]]; then
+    ok "Default terminal '${CHECK_BIN_NAME}' -> ${TERM_RELION}"
 else
-    warn "Default terminal 'relion' is '${TERM_RELION:-<not found>}' (expected ${NEON_BIN}/relion)"
+    warn "Default terminal '${CHECK_BIN_NAME}' is '${TERM_RELION:-<not found>}' (expected ${NEON_BIN}/${CHECK_BIN_NAME})"
 fi
 
 # 2. Binary versions & shared library check (0 GPU, 0 load)
 echo "[2/8] Binary versions & shared library resolution"
-VER="$(DISPLAY="" "${NEON_BIN}/relion" --version 2>&1 | grep -m1 'RELION version' || true)"
-if [[ -n "${VER}" ]]; then
-    ok "GUI binary: ${VER}"
+if [[ "${NO_GUI}" -eq 1 ]]; then
+    VER="$("${NEON_BIN}/relion_refine" --version 2>&1 | grep -m1 'RELION version' || true)"
+    if [[ -n "${VER}" ]]; then
+        ok "Headless CLI binary (-DGUI=OFF): ${VER}"
+    else
+        fail "Could not run ${NEON_BIN}/relion_refine --version"
+    fi
 else
-    fail "Could not run ${NEON_BIN}/relion --version"
+    VER="$(DISPLAY="" "${NEON_BIN}/relion" --version 2>&1 | grep -m1 'RELION version' || true)"
+    if [[ -n "${VER}" ]]; then
+        ok "GUI binary: ${VER}"
+    else
+        fail "Could not run ${NEON_BIN}/relion --version"
+    fi
 fi
 
+CHECK_BINS=(relion_refine relion_refine_mpi relion_reconstruct relion_reconstruct_mpi relion_flex_analyse relion_image_handler)
+if [[ "${NO_GUI}" -eq 0 ]]; then
+    CHECK_BINS=(relion "${CHECK_BINS[@]}")
+fi
 MISSING_LIBS=""
-for bin in relion relion_refine relion_refine_mpi relion_reconstruct relion_reconstruct_mpi relion_flex_analyse relion_image_handler; do
+for bin in "${CHECK_BINS[@]}"; do
     miss="$(ldd "${NEON_BIN}/${bin}" 2>&1 | grep 'not found' || true)"
     if [[ -n "${miss}" ]]; then
         MISSING_LIBS="${MISSING_LIBS}${bin}: ${miss}\n"
@@ -89,7 +112,11 @@ else
     CUOBJ="$(command -v cuobjdump || ls /usr/local/cuda*/bin/cuobjdump 2>/dev/null | head -n 1 || true)"
     if [[ -n "${CUOBJ}" ]]; then
         BUILT_ARCHS="$("${CUOBJ}" --list-elf "${NEON_BIN}/relion_refine" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-        GPU_CAPS="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'none')"
+        if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+            GPU_CAPS="$(nvidia-smi -i "${CUDA_VISIBLE_DEVICES}" --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'none')"
+        else
+            GPU_CAPS="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'none')"
+        fi
         if [[ -n "${BUILT_ARCHS}" ]]; then
             ok "Compiled cubins: [${BUILT_ARCHS}] | Node GPUs: ${GPU_CAPS}"
         else
@@ -144,10 +171,45 @@ echo "[6/8] Featherweight 3D GPU refinement smoke test (8x 32px synthetic partic
 if [[ "${NO_GPU}" -eq 1 ]]; then
     warn "Skipped GPU test (--no-gpu requested)"
 else
-    # Pick requested GPU or GPU with maximum free VRAM
+    # Respect caller / SLURM CUDA_VISIBLE_DEVICES whenever already set and non-empty!
+    # Only auto-select a physical GPU across the host when CUDA_VISIBLE_DEVICES is unset/empty.
+    CALLER_CVD="${CUDA_VISIBLE_DEVICES:-}"
+    USE_CALLER_CVD=0
+    SMOKE_LOGICAL_GPU="0"
+    FREE_MIB=""
+    BEST_GPU=""
     if [[ -n "${FORCED_GPU}" ]]; then
         FREE_MIB="$(nvidia-smi -i "${FORCED_GPU}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' | head -n 1 || true)"
         BEST_GPU="${FORCED_GPU}"
+    elif [[ -n "${CALLER_CVD}" ]]; then
+        USE_CALLER_CVD=1
+        case "${CALLER_CVD,,}" in
+            "none"|"nodevfiles"|"-1")
+                FREE_MIB="0"
+                BEST_GPU="${CALLER_CVD}"
+                ;;
+            *)
+                IFS=',' read -r -a _cvd_list <<< "${CALLER_CVD}"
+                _best_free=-1
+                _best_idx=0
+                _best_tok="${_cvd_list[0]}"
+                for _i in "${!_cvd_list[@]}"; do
+                    _tok="${_cvd_list[$_i]// /}"
+                    [[ -z "${_tok}" ]] && continue
+                    _f="$(nvidia-smi -i "${_tok}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' | head -n 1 || true)"
+                    if [[ "${_f}" =~ ^[0-9]+$ && "${_f}" -gt "${_best_free}" ]]; then
+                        _best_free="${_f}"
+                        _best_idx="${_i}"
+                        _best_tok="${_tok}"
+                    fi
+                done
+                if [[ "${_best_free}" -ge 0 ]]; then
+                    FREE_MIB="${_best_free}"
+                    SMOKE_LOGICAL_GPU="${_best_idx}"
+                    BEST_GPU="${_best_tok}"
+                fi
+                ;;
+        esac
     else
         BEST_GPU_LINE="$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null | awk -F',' '{gsub(/ /,""); print $2, $1}' | sort -nr | head -n 1 || true)"
         FREE_MIB="$(echo "${BEST_GPU_LINE}" | awk '{print $1}')"
@@ -248,17 +310,32 @@ PYGEN
 
         T0=$(LC_ALL=C date +%s.%N)
         # Run 1-iter single-process GPU refinement (0 --free_gpu_memory, --j 1, dynamic VRAM!)
-        CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_refine" \
-            --i "${SMOKE_DIR}/parts.star" \
-            --ref "${SMOKE_DIR}/ref.mrc" \
-            --o "${SMOKE_DIR}/run" \
-            --iter 1 --K 1 --pad 1 \
-            --particle_diameter 48 \
-            --healpix_order 1 --offset_range 2 --offset_step 2 \
-            --sym C1 --j 1 --gpu 0 --pool 8 \
-            --dont_combine_weights_via_disc \
-            --random_seed 42 \
-            > "${SMOKE_DIR}/run.out" 2>&1 &
+        # Preserve caller/SLURM CUDA_VISIBLE_DEVICES untouched when set.
+        if [[ "${USE_CALLER_CVD}" -eq 1 ]]; then
+            "${NEON_BIN}/relion_refine" \
+                --i "${SMOKE_DIR}/parts.star" \
+                --ref "${SMOKE_DIR}/ref.mrc" \
+                --o "${SMOKE_DIR}/run" \
+                --iter 1 --K 1 --pad 1 \
+                --particle_diameter 48 \
+                --healpix_order 1 --offset_range 2 --offset_step 2 \
+                --sym C1 --j 1 --gpu "${SMOKE_LOGICAL_GPU}" --pool 8 \
+                --dont_combine_weights_via_disc \
+                --random_seed 42 \
+                > "${SMOKE_DIR}/run.out" 2>&1 &
+        else
+            CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_refine" \
+                --i "${SMOKE_DIR}/parts.star" \
+                --ref "${SMOKE_DIR}/ref.mrc" \
+                --o "${SMOKE_DIR}/run" \
+                --iter 1 --K 1 --pad 1 \
+                --particle_diameter 48 \
+                --healpix_order 1 --offset_range 2 --offset_step 2 \
+                --sym C1 --j 1 --gpu 0 --pool 8 \
+                --dont_combine_weights_via_disc \
+                --random_seed 42 \
+                > "${SMOKE_DIR}/run.out" 2>&1 &
+        fi
         RPID=$!
 
         PEAK_MIB=0
@@ -287,11 +364,19 @@ PYGEN
         echo "[7/8] Featherweight standalone relion_reconstruct --gpu check"
         T0_R=$(LC_ALL=C date +%s.%N)
         set +e
-        CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_reconstruct" \
-            --i "${SMOKE_DIR}/parts.star" \
-            --o "${SMOKE_DIR}/recon.mrc" \
-            --sym C1 --j 1 --gpu 0 \
-            > "${SMOKE_DIR}/recon.out" 2>&1
+        if [[ "${USE_CALLER_CVD}" -eq 1 ]]; then
+            "${NEON_BIN}/relion_reconstruct" \
+                --i "${SMOKE_DIR}/parts.star" \
+                --o "${SMOKE_DIR}/recon.mrc" \
+                --sym C1 --j 1 --gpu "${SMOKE_LOGICAL_GPU}" \
+                > "${SMOKE_DIR}/recon.out" 2>&1
+        else
+            CUDA_VISIBLE_DEVICES="${BEST_GPU}" "${NEON_BIN}/relion_reconstruct" \
+                --i "${SMOKE_DIR}/parts.star" \
+                --o "${SMOKE_DIR}/recon.mrc" \
+                --sym C1 --j 1 --gpu 0 \
+                > "${SMOKE_DIR}/recon.out" 2>&1
+        fi
         RC_R=$?
         set -e
         T1_R=$(LC_ALL=C date +%s.%N)

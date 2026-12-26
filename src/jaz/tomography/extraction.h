@@ -748,7 +748,7 @@ void TomoExtraction::griddingPreCorrect(
 	const double crop_rad = mx - boundary;
 	const double eps = 1.0;
 
-	static const int subtomo_opt = relion_tomo::parseToggleEnv("RELION_TOMO_SUBTOMO_OPT", 1);
+	const int subtomo_opt = NEON_ENV_CACHED_MODE("RELION_TOMO_SUBTOMO_OPT", 1, 2);
 	const int cpu_opt = relion_tomo::cpuOptMode();
 	const int opt_mode = (cpu_opt == 0 || subtomo_opt == 0) ? 0 : std::max(cpu_opt, subtomo_opt);
 

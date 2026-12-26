@@ -4,11 +4,13 @@
 
 --- a/topaz/algorithms.py
 +++ b/topaz/algorithms.py
-@@ -1,10 +1,256 @@
+@@ -1,10 +1,272 @@
  from __future__ import absolute_import, print_function, division
  
 +import math
 +import os
++import stat
++import tempfile
  import numpy as np
  from scipy.optimize import linear_sum_assignment
  from typing import Tuple
@@ -42,10 +44,24 @@
 +        try:
 +            _uid = os.getuid() if hasattr(os, 'getuid') else 0
 +            _user_cache = os.path.join('/tmp', f'topaz_numba_cache_{_uid}')
-+            os.makedirs(_user_cache, exist_ok=True)
-+            if os.access(_user_cache, os.W_OK):
-+                os.environ['NUMBA_CACHE_DIR'] = _user_cache
-+                _resolved_numba_cache_dir = _user_cache
++            _safe_dir = None
++            if not os.path.lexists(_user_cache):
++                _old_umask = os.umask(0o077)
++                try:
++                    os.makedirs(_user_cache, mode=0o700, exist_ok=True)
++                finally:
++                    os.umask(_old_umask)
++            if not os.path.islink(_user_cache):
++                _st = os.lstat(_user_cache)
++                if stat.S_ISDIR(_st.st_mode) and _st.st_uid == _uid:
++                    os.chmod(_user_cache, 0o700)
++                    _safe_dir = _user_cache
++            if _safe_dir is None:
++                _safe_dir = tempfile.mkdtemp(prefix='topaz_numba_')
++                os.chmod(_safe_dir, 0o700)
++            if os.access(_safe_dir, os.W_OK):
++                os.environ['NUMBA_CACHE_DIR'] = _safe_dir
++                _resolved_numba_cache_dir = _safe_dir
 +                _NUMBA_CACHE = True
 +        except OSError:
 +            _NUMBA_CACHE = False
@@ -262,7 +278,7 @@
      d2 = np.sum((preds[:,np.newaxis] - targets[np.newaxis])**2, 2)
      cost = d2 - radius*radius
      cost[cost > 0] = 0
-@@ -22,82 +268,61 @@
+@@ -22,82 +284,61 @@
      return assignment, dist
  
  

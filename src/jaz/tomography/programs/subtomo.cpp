@@ -59,8 +59,7 @@ namespace
 //   2 = live self-check comparing fast paths vs stock reference
 inline int subtomoOptMode()
 {
-	static const int mode = relion_tomo::parseToggleEnv("RELION_TOMO_SUBTOMO_OPT", 1);
-	return mode;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_SUBTOMO_OPT", 1, 2);
 }
 
 // Atomic temp+rename MRC/MRCS writer for P3B-04: preserves .mrc/.mrcs suffix so Image::write
@@ -1809,11 +1808,7 @@ struct CpuSubtomoThreadWorkspace
 // STA-6 env toggle: RELION_TOMO_ASYNC_IO=0|1 (default 1, forced 0 under RELION_STOCK_PARITY=1)
 inline int tomoAsyncIoMode()
 {
-	static const int mode = []() {
-		const int v = relion_tomo::parseToggleEnv("RELION_TOMO_ASYNC_IO", 1);
-		return (v > 0) ? 1 : 0;
-	}();
-	return mode;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_ASYNC_IO", 1, 1);
 }
 
 size_t queryAvailableSystemRamBytes()

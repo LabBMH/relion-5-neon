@@ -1,4 +1,5 @@
 #include "Zernike_helper.h"
+#include "src/macros.h"
 #include "src/neon_env.h"
 #include <src/jaz/optimization/nelder_mead.h>
 #include <src/ctf.h>
@@ -759,7 +760,7 @@ double ZernikeHelper::MultiAnisoBasisOptimisation::gradAndValue(const std::vecto
 			const ActiveAstigPix& p = list[k];
 			const double r = x0 * p.b0 + x1 * p.b1 + x2 * p.b2;
 			double sr, cr;
-			sincos(r, &sr, &cr);
+			SINCOS(r, &sr, &cr);
 			const double er = cr - p.xy_r;
 			const double ei = sr - p.xy_i;
 

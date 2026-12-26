@@ -892,24 +892,92 @@ def run_boxnet(args: argparse.Namespace) -> int:
 
     mic_rows, opt_by_id, _ = _resolve_micrographs_from_star(in_mics)
     gpu_ids = [g.logical_index for g in caps.gpus]
-    perdevice = choose_safe_perdevice(caps.gpus, len(mic_rows), "boxnet", args.perdevice)
 
     bn3_presets = [p for p in presets if p.engine == "boxnet3"]
     bn2_presets = [p for p in presets if p.engine == "boxnet2"]
 
-    all_coords: dict[str, dict[str, list[tuple[float, float, float]]]] = {}
+    all_coords: dict[str, dict[str, list[tuple[float, float, float]]]] = {p.preset_id: {} for p in presets}
     bn3_masks: dict[str, Path] = {}
     bn3_pcts: dict[str, float] = {}
     bn2_masks: dict[str, Path] = {}
     bn2_pcts: dict[str, float] = {}
 
+    only_unfinished = bool(getattr(args, "only_do_unfinished", False))
+    rows_to_pick = list(mic_rows)
+    if only_unfinished and (out_dir / "coords").is_dir():
+        prev_masks_map, prev_pcts_map = _load_mask_map(
+            str(out_dir / "warp_masks.star") if (out_dir / "warp_masks.star").is_file() else None,
+            str(warp_meta / "mask") if (warp_meta / "mask").is_dir() else None,
+        )
+        prev_bn2_masks, prev_bn2_pcts = _load_mask_map(
+            str(out_dir / "warp_masks_boxnet2.star") if (out_dir / "warp_masks_boxnet2.star").is_file() else None,
+            str(warp_meta / "mask_boxnet2") if (warp_meta / "mask_boxnet2").is_dir() else None,
+        )
+        primary_id = presets[0].preset_id
+        pending: list[dict[str, str]] = []
+        for row in mic_rows:
+            st = movie_stem(row.get("_rlnMicrographName", ""))
+            # Check if every preset already has a saved coordinate star for this micrograph
+            loaded_for_mic: dict[str, list[tuple[float, float, float]]] = {}
+            all_present = True
+            for p in presets:
+                cfile = (
+                    (out_dir / "coords" / f"{st}_autopick.star")
+                    if (len(presets) == 1 and p.preset_id == primary_id)
+                    else (out_dir / "pick_presets" / p.preset_id / "coords" / f"{st}_autopick.star")
+                )
+                if not cfile.is_file() and p.preset_id == primary_id:
+                    cfile = out_dir / "coords" / f"{st}_autopick.star"
+                if not cfile.is_file():
+                    all_present = False
+                    break
+                try:
+                    cblks = read_star_blocks(cfile)
+                    ctbl = get_primary_table(cblks, ("coordinates", ""))
+                    pts: list[tuple[float, float, float]] = []
+                    if ctbl and ctbl.rows:
+                        for cr in ctbl.rows:
+                            pts.append(
+                                (
+                                    float(cr.get("_rlnCoordinateX", "0") or 0.0),
+                                    float(cr.get("_rlnCoordinateY", "0") or 0.0),
+                                    float(cr.get("_rlnAutopickFigureOfMerit", "0") or 0.0),
+                                )
+                            )
+                    loaded_for_mic[p.preset_id] = pts
+                except Exception:
+                    all_present = False
+                    break
+            if all_present:
+                for pid, pts in loaded_for_mic.items():
+                    all_coords[pid][st] = pts
+                if st in prev_masks_map:
+                    bn3_masks[st] = prev_masks_map[st]
+                    if st in prev_pcts_map:
+                        bn3_pcts[st] = prev_pcts_map[st]
+                if st in prev_bn2_masks:
+                    bn2_masks[st] = prev_bn2_masks[st]
+                    if st in prev_bn2_pcts:
+                        bn2_pcts[st] = prev_bn2_pcts[st]
+            else:
+                pending.append(row)
+        if len(pending) < len(mic_rows):
+            print(
+                f"[relion_warp boxnet] --only_do_unfinished: skipping {len(mic_rows) - len(pending)} completed micrograph(s), "
+                f"picking {len(pending)} remaining.",
+                flush=True,
+            )
+        rows_to_pick = pending
+
+    perdevice = choose_safe_perdevice(caps.gpus, max(1, len(rows_to_pick)), "boxnet", args.perdevice)
+
     with TelemetryTracker("boxnet", task_dir_local=True) as tel:
-        if bn3_presets:
+        if rows_to_pick and bn3_presets:
             ensure_warp_runtime_ready(caps)
             if not caps.boxnet3_model:
                 raise RuntimeError("BoxNet3 model (.pt) not found. Set RELION_WARP_MODEL_DIR or pass --boxnet3-model.")
-            c3, bn3_masks, bn3_pcts = _run_boxnet3_on_micrographs(
-                mic_rows=mic_rows,
+            c3, m3, p3 = _run_boxnet3_on_micrographs(
+                mic_rows=rows_to_pick,
                 opt_by_id=opt_by_id,
                 warp_meta_dir=warp_meta,
                 warp_tools=Path(caps.warp_tools),
@@ -922,15 +990,18 @@ def run_boxnet(args: argparse.Namespace) -> int:
                 scratch_dir=args.scratch_dir,
                 has_task_dir=caps.has_task_dir,
             )
-            all_coords.update(c3)
+            for pid, cmap in c3.items():
+                all_coords.setdefault(pid, {}).update(cmap)
+            bn3_masks.update(m3)
+            bn3_pcts.update(p3)
 
-        if bn2_presets:
+        if rows_to_pick and bn2_presets:
             if not caps.boxnet2_model:
                 raise RuntimeError(
                     "BoxNet2 model (.onnx/.pt) not found. Run `relion_warp boxnet2-import` or set --boxnet2-model."
                 )
-            c2, bn2_masks, bn2_pcts = _run_boxnet2_on_micrographs(
-                mic_rows=mic_rows,
+            c2, m2, p2 = _run_boxnet2_on_micrographs(
+                mic_rows=rows_to_pick,
                 opt_by_id=opt_by_id,
                 warp_meta_dir=warp_meta,
                 model_path=Path(caps.boxnet2_model),
@@ -938,7 +1009,10 @@ def run_boxnet(args: argparse.Namespace) -> int:
                 gpu_id=(gpu_ids[0] if gpu_ids else None),
                 negative=args.negative,
             )
-            all_coords.update(c2)
+            for pid, cmap in c2.items():
+                all_coords.setdefault(pid, {}).update(cmap)
+            bn2_masks.update(m2)
+            bn2_pcts.update(p2)
 
     ap_path, masks_star, pdf_path, primary_counts = finalize_boxnet_outputs(
         out_dir=out_dir,

@@ -52,14 +52,14 @@ inline int envInt(const char *name, int dflt)
 	return neon_env::intVal(name, dflt, -1000000000, 1000000000, false);
 }
 inline int impl()      { return NEON_ENV_CACHED_MODE("RELION_D2C_IMPL", D2C_IMPL_DEFAULT, 2); }
-inline int forcedCfg() { static const int v = envInt("RELION_D2C_CFG", -1); return v; }
-inline int forcedKsplit() { static const int v = envInt("RELION_D2C_KSPLIT", 0); return v; }
-inline int checkMode() { static const int v = envInt("RELION_D2C_CHECK", 0); return v; }
-inline int dbgMode() { static const int v = envInt("RELION_D2C_DBG", 0); return v; }   // tuning only: 1 = skip projection, 2 = skip FMA loop
+inline int forcedCfg() { return NEON_ENV_CACHED_INT("RELION_D2C_CFG", -1, -1, 1000, false); }
+inline int forcedKsplit() { return NEON_ENV_CACHED_INT("RELION_D2C_KSPLIT", 0, 0, 10000, false); }
+inline int checkMode() { return NEON_ENV_CACHED_INT("RELION_D2C_CHECK", 0, 0, 100, false); }
+inline int dbgMode() { return NEON_ENV_CACHED_INT("RELION_D2C_DBG", 0, 0, 100, false); }   // tuning only: 1 = skip projection, 2 = skip FMA loop
 // B2-1: Wide-T direct-form specialization for T in (21, 64]:
 //   0 = off (legacy cfg=50), 1 = on (default), 2 = live self-check vs cfg=50 (max_rel <= 5e-5)
 inline int wideTMode() { return NEON_ENV_CACHED_MODE("RELION_D2C_WIDET", 1, 2); }
-inline int wideTForcedCfg() { static const int v = envInt("RELION_D2C_WIDET_CFG", -1); return v; }
+inline int wideTForcedCfg() { return NEON_ENV_CACHED_INT("RELION_D2C_WIDET_CFG", -1, -1, 1000, false); }
 
 // Scratch layout (in XFLOATs): [ img_t : float2[P][T] ][ pxy : float2[P] (x, y as exact floats) ][ fp : P ][ Bt : T ]
 // pxy follows img_t (2*T*P floats, always even) so it is 8-byte aligned for any P. A3: float coordinates remove the
@@ -1147,7 +1147,7 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	// H13: scale pixel-split cap with SM count (16 on <=64 SM GPUs, up to 42 on 170-SM GPUs)
 	// so high-SM GPUs (L40S/H100/RTX 5090/B200) saturate on small local searches while avoiding
 	// excess partial-sum atomics on mid/low SM cards. RELION_H13_KSPLIT_CAP=<n> (0 = uncapped).
-	static const int env_ksplit_cap = envInt("RELION_H13_KSPLIT_CAP", -1);
+	const int env_ksplit_cap = NEON_ENV_CACHED_INT("RELION_H13_KSPLIT_CAP", -1, 0, 10000, false);
 	const int ksplit_cap = (env_ksplit_cap >= 0) ? env_ksplit_cap : std::max(16, numSMs() / 4);
 	const int l2_opt = getSmallL2OptMode();
 	const relion_cuda::DeviceProfile &dev_prof = relion_cuda::getDeviceProfile(dev);
@@ -1324,13 +1324,9 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 	int ksplit = forcedKsplit() > 0 ? forcedKsplit() : (target + base - 1) / base;
 	// With gz=1, scale pixel-split cap with SM count (>=32, up to 42+ on 170-SM GPUs);
 	// explicit RELION_D2C_WIDET_KSPLIT_CAP or RELION_H13_KSPLIT_CAP overrides.
-	static const int env_widet_ksplit_cap = []() {
-		if (const char *s = getenv("RELION_D2C_WIDET_KSPLIT_CAP"))
-			if (*s) return atoi(s);
-		if (const char *s = getenv("RELION_H13_KSPLIT_CAP"))
-			if (*s) return atoi(s);
-		return -1;
-	}();
+	int env_widet_ksplit_cap = NEON_ENV_CACHED_INT("RELION_D2C_WIDET_KSPLIT_CAP", -1, 0, 10000, false);
+	if (env_widet_ksplit_cap < 0)
+		env_widet_ksplit_cap = NEON_ENV_CACHED_INT("RELION_H13_KSPLIT_CAP", -1, 0, 10000, false);
 	const int widet_ksplit_cap = (env_widet_ksplit_cap >= 0) ? env_widet_ksplit_cap : std::max(32, numSMs() / 4);
 	if (forcedKsplit() <= 0 && widet_ksplit_cap > 0 && ksplit > widet_ksplit_cap)
 		ksplit = widet_ksplit_cap;

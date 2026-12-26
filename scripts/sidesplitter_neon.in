@@ -208,9 +208,29 @@ if [[ -z "$ss_threads" ]]; then
     fi
 fi
 
-# Resolve opt-in GPU ID(s) — NEVER silently hijacks a GPU on CPU-only runs!
+# Check RELION_STOCK_PARITY (truthy keyword or non-zero integer disables CUDA sidesplitter_gpu)
+_neon_stock_parity() {
+    local v="${RELION_STOCK_PARITY:-}"
+    v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$v" in
+        ""|"0"|"false"|"no"|"off"|"n"|"f") return 1 ;;
+        "1"|"true"|"yes"|"on"|"y"|"t") return 0 ;;
+        *)
+            if [[ "$v" =~ ^[+-]?[0-9]+$ ]] && [[ "${v#[+-]}" =~ [1-9] ]]; then
+                return 0
+            fi
+            return 1
+            ;;
+    esac
+}
+
+# Resolve opt-in GPU ID(s) — NEVER silently hijacks a GPU on CPU-only runs,
+# and NEVER invokes CUDA sidesplitter_gpu when RELION_STOCK_PARITY is enabled!
 gpu_spec=""
-if [[ "${SIDESPLITTER_GPU+x}" == "x" ]]; then
+if _neon_stock_parity; then
+    gpu_spec=""
+    log_dbg "RELION_STOCK_PARITY enabled: disabling GPU/CUDA SideSplitter dispatch."
+elif [[ "${SIDESPLITTER_GPU+x}" == "x" ]]; then
     gpu_spec="${SIDESPLITTER_GPU}"
 elif [[ -f "$job_star" ]]; then
     use_gpu_job="$(star_get_key "$job_star" "use_gpu")"
@@ -399,6 +419,7 @@ fi
 # while Half 1 reads Half 2's published ready_half2 path directly from shared_stage (zero /dev/shm mismatch!).
 stage_dir=""
 stage_host=""
+orig_umask="$(umask)"
 if [[ "$half_id" -eq 1 ]]; then
     shm_free=0
     if [[ -d /dev/shm && -w /dev/shm ]]; then
@@ -410,10 +431,15 @@ if [[ "$half_id" -eq 1 ]]; then
     else
         stage_dir="${TMPDIR:-/tmp}/sidesplitter_neon_${UID}_${job_hash}"
     fi
+    # Enforce strict private permissions (0700 dir) in shared /dev/shm or /tmp, then restore
+    # the caller's umask so project-directory outputs honor the lab's group permissions.
+    umask 077
     mkdir -p -- "$stage_dir"
+    chmod 700 -- "$stage_dir" 2>/dev/null || true
     stage_host="$local_host"
     printf '%s\n%s\n' "$stage_dir" "$stage_host" > "${sync_dir}/stage_path.$$"
     mv -f -- "${sync_dir}/stage_path.$$" "${sync_dir}/stage_path"
+    umask "$orig_umask"
     log_dbg "Half 1 selected stage_dir=$stage_dir (shm_free=$shm_free needed=$needed_bytes)"
 else
     # Half 2 waits briefly (up to 3s) for Half 1 to publish stage_path; if Half 1 is on
@@ -432,7 +458,10 @@ else
     done
     if [[ -z "$stage_dir" || ( -n "$stage_host" && "$stage_host" != "$local_host" ) ]]; then
         stage_dir="${sync_dir}/shared_stage"
+        umask 077
         mkdir -p -- "$stage_dir"
+        chmod 700 -- "$stage_dir" 2>/dev/null || true
+        umask "$orig_umask"
     fi
     log_dbg "Half 2 using stage_dir=$stage_dir"
 fi
@@ -452,7 +481,7 @@ peer_is_dead() {
     return 1
 }
 
-# Cleanup / error propagation trap
+# Cleanup / error propagation trap (flock-serialized so concurrent SIGTERM always removes stage_dir)
 completed_ok=0
 cleanup_on_exit() {
     local rc=$?
@@ -466,13 +495,30 @@ cleanup_on_exit() {
         if [[ -n "${staged_orig:-}" && -f "${staged_orig:-}" ]]; then
             rm -f -- "$staged_orig" 2>/dev/null || true
         fi
-        if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
-            if [[ -f "${sync_dir}/ready_half${peer_half}" ]] || peer_is_dead; then
-                rm -rf -- "$stage_dir" 2>/dev/null || true
+        _do_locked_cleanup() {
+            rm -f -- "${sync_dir}/pid_half${half_id}" 2>/dev/null || true
+            local peer_pf="${sync_dir}/pid_half${peer_half}"
+            local peer_gone=0
+            if [[ ! -f "$peer_pf" ]] || peer_is_dead; then
+                peer_gone=1
             fi
-        fi
-        if [[ "$peer_reported_err" -eq 1 ]] && peer_is_dead; then
-            rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
+                if [[ "$peer_gone" -eq 1 || -f "${sync_dir}/ready_half${peer_half}" ]]; then
+                    rm -rf -- "$stage_dir" 2>/dev/null || true
+                fi
+            fi
+            if [[ "$peer_gone" -eq 1 ]]; then
+                rm -rf -- "$stage_dir" "$sync_dir" 2>/dev/null || true
+            fi
+        }
+        if [[ -d "$sync_dir" ]] && command -v flock >/dev/null 2>&1; then
+            local lockfile="${sync_dir}/.cleanup.lock"
+            (
+                flock -x 9 2>/dev/null || true
+                _do_locked_cleanup
+            ) 9>"$lockfile" 2>/dev/null || _do_locked_cleanup
+        else
+            _do_locked_cleanup
         fi
     fi
 }

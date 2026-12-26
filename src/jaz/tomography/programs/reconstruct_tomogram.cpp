@@ -44,23 +44,16 @@ namespace
 // RELION_TOMO_RECON_TOMO_OPT=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1 or RELION_TOMO_RECON_TOMO_GPU=0)
 inline int reconTomoOptMode()
 {
-    static const int mode = []() {
-        if (relion_tomo::reconTomoGpuMode() == 0)
-            return 0;
-        return relion_tomo::parseToggleEnv("RELION_TOMO_RECON_TOMO_OPT", 1);
-    }();
-    return mode;
+    if (relion_tomo::reconTomoGpuMode() == 0)
+        return 0;
+    return NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_TOMO_OPT", 1, 2);
 }
 #endif
 
 // RELION_TOMO_ASYNC_IO=0|1 (default 1; forced 0 under RELION_STOCK_PARITY=1)
 inline int tomoAsyncIoMode()
 {
-    static const int mode = []() {
-        const int v = relion_tomo::parseToggleEnv("RELION_TOMO_ASYNC_IO", 1);
-        return (v > 0) ? 1 : 0;
-    }();
-    return mode;
+    return NEON_ENV_CACHED_MODE("RELION_TOMO_ASYNC_IO", 1, 1);
 }
 
 size_t queryAvailableSystemRamBytes()

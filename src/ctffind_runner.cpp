@@ -775,17 +775,14 @@ CtffindRunner::~CtffindRunner()
 
 int CtffindRunner::getCtffindIoThreads()
 {
-	const char *env = std::getenv("RELION_CTFFIND_IO_THREADS");
-	if (env != NULL && env[0] != '\0')
-	{
-		int v = std::atoi(env);
-		if (v >= 1 && v <= 64) return v;
-	}
-	return 4;
+	if (neon_env::stockParity())
+		return 1;
+	return NEON_ENV_CACHED_INT("RELION_CTFFIND_IO_THREADS", 4, 1, 64, false);
 }
 
 void CtffindRunner::initStageDir()
 {
+	if (neon_env::stockParity()) return;
 	if (!stage_dir.empty()) return;
 	installCtffindSignalHandlers();
 

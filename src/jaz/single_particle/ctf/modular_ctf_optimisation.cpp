@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <iostream>
 #include <omp.h>
 
@@ -567,8 +568,11 @@ double ModularCtfOptimisation::gradAndValue(
 					const bool grad_ok = std::isfinite(max_gdiff) && (max_gdiff <= 1e-15 + 1e-9 * max_gref);
 					if (!cost_ok || !grad_ok)
 					{
-						REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in gradAndValue: cost_rel="
-							+ std::to_string(cost_rel) + " grad_rel=" + std::to_string(grad_rel));
+						char err_buf[160];
+						std::snprintf(err_buf, sizeof(err_buf),
+							"RELION_CTF_REG_FAST=2 self-check FAILED in gradAndValue: cost_rel=%.6e grad_rel=%.6e",
+							cost_rel, grad_rel);
+						REPORT_ERROR(err_buf);
 					}
 					static std::atomic<int> gv_logs(0);
 					if (gv_logs.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -1072,8 +1076,11 @@ void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 				const bool okV = (aV <= 1e-18 + 1e-10 * std::fabs(ref_V[p]));
 				if (!okE || !okH || !okV)
 				{
-					REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in computeStage1DefocusDiagnostics: rE="
-						+ std::to_string(rE) + " rH=" + std::to_string(rH) + " rV=" + std::to_string(rV));
+					char err_buf[192];
+					std::snprintf(err_buf, sizeof(err_buf),
+						"RELION_CTF_REG_FAST=2 self-check FAILED in computeStage1DefocusDiagnostics: rE=%.6e rH=%.6e rV=%.6e",
+						rE, rH, rV);
+					REPORT_ERROR(err_buf);
 				}
 				max_rel = std::max(max_rel, std::max(rE, std::max(rH, rV)));
 			}
@@ -1257,7 +1264,11 @@ void ModularCtfOptimisation::evaluateParticles1DCost(
 			const double rel = ad / std::max(1e-30, std::fabs(ref));
 			if (!std::isfinite(ad) || ad > 1e-18 + 1e-10 * std::fabs(ref))
 			{
-				REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in evaluateParticles1DCost: max_rel=" + std::to_string(rel));
+				char err_buf[160];
+				std::snprintf(err_buf, sizeof(err_buf),
+					"RELION_CTF_REG_FAST=2 self-check FAILED in evaluateParticles1DCost: max_rel=%.6e",
+					rel);
+				REPORT_ERROR(err_buf);
 			}
 			if (rel > max_rel) max_rel = rel;
 		}

@@ -470,21 +470,25 @@ class TestWarpPipelines(unittest.TestCase):
 
         env = os.environ.copy()
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-        for sub_argv in (
-            ["probe", "--json", "--allow-missing"],
-            ["preprocess", "--i", "a.star", "--o", "/tmp/x", "--neon-dry-run"],
-            ["motion-ctf", "--i", "a.star", "--o", "/tmp/x", "--neon-dry-run"],
-            ["ctf", "--i", "a.star", "--o", "/tmp/x", "--reuse-from-warp", "--neon-dry-run"],
-            ["boxnet", "--i", "a.star", "--o", "/tmp/x", "--engine", "both", "--presets", "t=0.5,0.7;d=150;m=20", "--neon-dry-run"],
-            ["mask-filter", "--i", "a.star", "--o", "/tmp/x", "--neon-dry-run"],
-            ["mask-micrographs", "--i", "a.star", "--o", "/tmp/x", "--neon-dry-run"],
-            ["extract", "--i", "a.star", "--coords", "b.star", "--o", "/tmp/x", "--box-size", "256", "--source", "movie", "--neon-dry-run"],
-            ["import-polish", "--warp-dir", "/tmp/w", "--movies-dir", "/tmp/m", "--o", "/tmp/x", "--angpix", "0.885", "--dose-per-frame", "1.2", "--neon-dry-run"],
-        ):
-            proc = subprocess.run([sys.executable, "-m", "warp", *sub_argv], capture_output=True, text=True, env=env, check=False)
-            self.assertEqual(proc.returncode, 0, f"Failed {sub_argv}: {proc.stderr}")
-            parsed = json.loads(proc.stdout)
-            self.assertIsInstance(parsed, dict)
+        with tempfile.TemporaryDirectory() as td_cli:
+            out_x = str(Path(td_cli) / "x")
+            warp_w = str(Path(td_cli) / "w")
+            movies_m = str(Path(td_cli) / "m")
+            for sub_argv in (
+                ["probe", "--json", "--allow-missing"],
+                ["preprocess", "--i", "a.star", "--o", out_x, "--neon-dry-run"],
+                ["motion-ctf", "--i", "a.star", "--o", out_x, "--neon-dry-run"],
+                ["ctf", "--i", "a.star", "--o", out_x, "--reuse-from-warp", "--neon-dry-run"],
+                ["boxnet", "--i", "a.star", "--o", out_x, "--engine", "both", "--presets", "t=0.5,0.7;d=150;m=20", "--neon-dry-run"],
+                ["mask-filter", "--i", "a.star", "--o", out_x, "--neon-dry-run"],
+                ["mask-micrographs", "--i", "a.star", "--o", out_x, "--neon-dry-run"],
+                ["extract", "--i", "a.star", "--coords", "b.star", "--o", out_x, "--box-size", "256", "--source", "movie", "--neon-dry-run"],
+                ["import-polish", "--warp-dir", warp_w, "--movies-dir", movies_m, "--o", out_x, "--angpix", "0.885", "--dose-per-frame", "1.2", "--neon-dry-run"],
+            ):
+                proc = subprocess.run([sys.executable, "-m", "warp", *sub_argv], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(proc.returncode, 0, f"Failed {sub_argv}: {proc.stderr}")
+                parsed = json.loads(proc.stdout)
+                self.assertIsInstance(parsed, dict)
 
     def test_nvme_staging_batch_planner_multi_tb_and_concurrent_shrink(self) -> None:
         from collections import namedtuple

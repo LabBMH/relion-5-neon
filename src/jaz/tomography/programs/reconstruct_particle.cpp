@@ -113,8 +113,7 @@ void verifyRealParity(
 
 inline bool tomoAsyncBackupEnabled()
 {
-	static const bool enabled = (relion_tomo::parseToggleEnv("RELION_TOMO_ASYNC_BACKUP", 1) != 0);
-	return enabled;
+	return NEON_ENV_CACHED_FLAG("RELION_TOMO_ASYNC_BACKUP", true);
 }
 
 size_t queryHostMemAvailableBytes()

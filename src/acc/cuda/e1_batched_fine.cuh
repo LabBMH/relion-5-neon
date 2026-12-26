@@ -41,6 +41,7 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 #include "src/neon_env.h"
@@ -796,8 +797,32 @@ static __global__ void cuda_kernel_shift_images_2d_compact_ptr(
 // 4. Thread-local pinned host scratch (keyed by CUDA device)
 // ---------------------------------------------------------------------------
 
+struct E1HostScratch;
+
+struct E1HostScratchRegistry
+{
+	std::mutex mu;
+	std::vector<E1HostScratch *> items;
+};
+
+inline E1HostScratchRegistry &hostScratchRegistry()
+{
+	// Immortal heap singleton so thread_local destructors can safely unregister even after static teardown
+	static E1HostScratchRegistry *reg = new E1HostScratchRegistry();
+	return *reg;
+}
+
 struct E1HostScratch
 {
+	E1HostScratch()
+	{
+		E1HostScratchRegistry &reg = hostScratchRegistry();
+		std::lock_guard<std::mutex> lk(reg.mu);
+		reg.items.push_back(this);
+	}
+	E1HostScratch(const E1HostScratch &) = delete;
+	E1HostScratch &operator=(const E1HostScratch &) = delete;
+
 	int dev = -1;
 	size_t cap_batch = 0;
 	size_t cap_sig = 0;
@@ -976,8 +1001,29 @@ struct E1HostScratch
 		cudaGetLastError();
 	}
 
-	~E1HostScratch() { releaseAll(); }
+	~E1HostScratch()
+	{
+		E1HostScratchRegistry &reg = hostScratchRegistry();
+		std::lock_guard<std::mutex> lk(reg.mu);
+		auto it = std::find(reg.items.begin(), reg.items.end(), this);
+		if (it != reg.items.end())
+			reg.items.erase(it);
+		releaseAll();
+	}
 };
+
+// Release all registered thread_local pinned buffers cleanly before CUDA context teardown
+// (must be called only when no E-step worker threads are actively executing).
+inline void releaseAllHostScratches(int dev = -1)
+{
+	E1HostScratchRegistry &reg = hostScratchRegistry();
+	std::lock_guard<std::mutex> lk(reg.mu);
+	for (E1HostScratch *s : reg.items)
+	{
+		if (s != nullptr && (dev < 0 || s->dev == dev))
+			s->releaseAll();
+	}
+}
 
 inline E1HostScratch &tlsScratch()
 {

@@ -285,7 +285,7 @@ inline ThreadState *threadState(MlOptimiserCuda *inst)
 		else
 		{
 			const size_t wsBytes = (size_t)4 << 20;
-			static const size_t wsKeep = (size_t) envInt("RELION_A2_WS_KEEP_FREE_MB", (int) (stageKeepFreeBytes() >> 20)) * (size_t) 1048576;
+			const size_t wsKeep = (size_t) NEON_ENV_CACHED_INT("RELION_A2_WS_KEEP_FREE_MB", (int) (stageKeepFreeBytes() >> 20), 0, 1048576, false) * (size_t) 1048576;
 			ts->ws = inst->allocator->tryAlloc(wsBytes + 256, wsKeep);
 			if (ts->ws == nullptr ||
 					cublasSetStream(ts->h, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS ||

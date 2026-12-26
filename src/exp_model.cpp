@@ -962,13 +962,9 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 				});
 		}
 
-		int n_readers = 4;
-		if (const char *env_thr = std::getenv("RELION_SCRATCH_READER_THREADS"))
-		{
-			int v = std::atoi(env_thr);
-			if (v >= 1 && v <= 16)
-				n_readers = v;
-		}
+		int n_readers = neon_env::stockParity()
+			? 1
+			: NEON_ENV_CACHED_INT("RELION_SCRATCH_READER_THREADS", 4, 1, 16, false);
 		if ((size_t)n_readers > stack_groups.size())
 			n_readers = std::max(1, (int)stack_groups.size());
 
@@ -2034,12 +2030,12 @@ void Experiment::prereadImages(int verb, int nr_reader_threads)
 			});
 	}
 
-	int n_threads = std::max(1, nr_reader_threads);
-	if (const char *env_thr = std::getenv("RELION_PREREAD_THREADS"))
+	int n_threads = neon_env::stockParity() ? 1 : std::max(1, nr_reader_threads);
+	if (!neon_env::stockParity())
 	{
-		int v = std::atoi(env_thr);
-		if (v >= 1 && v <= 16)
-			n_threads = v;
+		const int env_thr = NEON_ENV_CACHED_INT("RELION_PREREAD_THREADS", 0, 1, 16, false);
+		if (env_thr > 0)
+			n_threads = env_thr;
 	}
 	if ((size_t)n_threads > stack_groups.size())
 		n_threads = std::max(1, (int)stack_groups.size());

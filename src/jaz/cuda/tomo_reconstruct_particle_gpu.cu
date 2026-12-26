@@ -44,8 +44,7 @@ constexpr double kPi = 3.14159265358979323846;
 // 2 = run optimized and verify against legacy kernel on scratch buffer
 inline int reconPartExtractOptMode()
 {
-	static const int mode = parseToggleEnv("RELION_TOMO_RECON_PART_EXTRACT_OPT", 1);
-	return mode;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_PART_EXTRACT_OPT", 1, 2);
 }
 
 inline bool checkCudaOk(cudaError_t err, const char* what, bool verbose)
@@ -2767,6 +2766,9 @@ bool TomoReconPartGpuContext::processTomogram(
 	{
 		if (maxFreq_batch < 0) return;
 
+		// NOTE: reconPartPlaneMode() == 2 (or RELION_TOMO_RECON_PART_PLANE_FORCE=1) is a
+		// dispatch override forcing plane-slab on small boxes (s < 128); GPU-vs-CPU parity
+		// self-check is controlled separately by RELION_TOMO_RECON_PART_GPU=2.
 		const int plane_mode = reconPartPlaneMode();
 		const bool use_plane = plane_normals_ok && ((plane_mode == 2) || (plane_mode == 1 && s >= 128));
 		if (use_plane)

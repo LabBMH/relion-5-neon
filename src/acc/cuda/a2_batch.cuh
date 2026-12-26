@@ -50,34 +50,33 @@ inline int envInt(const char *name, int dflt)
 }
 inline double envDouble(const char *name, double dflt)
 {
-	const char *s = getenv(name);
-	return (s && *s) ? atof(s) : dflt;
+	return neon_env::doubleVal(name, dflt, -1e300, 1e300, false);
 }
 #if A2_COMPILED
 inline int batchSize()   { return NEON_ENV_CACHED_INT("RELION_A2_BATCH", 8, 0, 128, true); }
 #else
 inline int batchSize()   { return 0; }
 #endif
-inline int minGroup()    { static const int v = envInt("RELION_A2_MIN_GROUP", 2); return v; }
+inline int minGroup()    { return NEON_ENV_CACHED_INT("RELION_A2_MIN_GROUP", 2, 1, 1000000, false); }
 // Tiny-mini-batch guard: skip global A2 ProjEntry cache build when O * P > 8,000,000 and my_nr_particles / n_gpus < minPartsPerGpu.
-inline int minPartsPerGpu() { static const int v = envInt("RELION_A2_MIN_PARTS_PER_GPU", 64); return v; }
-inline size_t keepFreeBytes() { static const size_t v = (size_t)envInt("RELION_A2_KEEP_FREE_MB", 1024) * (size_t)1048576; return v; }
+inline int minPartsPerGpu() { return NEON_ENV_CACHED_INT("RELION_A2_MIN_PARTS_PER_GPU", 64, 0, 100000000, false); }
+inline size_t keepFreeBytes() { return (size_t)NEON_ENV_CACHED_INT("RELION_A2_KEEP_FREE_MB", 1024, 0, 1048576, false) * (size_t)1048576; }
 // Headroom that staging one more block member must leave free in the allocator (admission control).
-inline size_t stageKeepFreeBytes() { static const size_t v = (size_t)envInt("RELION_A2_STAGE_KEEP_FREE_MB", 256) * (size_t)1048576; return v; }
-inline int verbose()     { static const int v = envInt("RELION_A2_VERBOSE", 0); return v; }
+inline size_t stageKeepFreeBytes() { return (size_t)NEON_ENV_CACHED_INT("RELION_A2_STAGE_KEEP_FREE_MB", 256, 0, 1048576, false) * (size_t)1048576; }
+inline int verbose()     { return NEON_ENV_CACHED_INT("RELION_A2_VERBOSE", 0, 0, 100, false); }
 // Exact direct-form rescoring of ill-conditioned expanded-form entries (1 = on, default; 0 = off, diagnostics only)
 inline int rescoreOn()   { return NEON_ENV_CACHED_MODE("RELION_A2_RESCORE", 1, 1); }
 // Extra window (diff2 units) added to the rescoring criterion; 0 = only entries that the rounding bound lets compete.
-inline float rescoreWindow() { static const float v = (float)envDouble("RELION_A2_RESCORE_WINDOW", 0.0); return v; }
+inline float rescoreWindow() { return static_cast<float>(NEON_ENV_CACHED_DOUBLE("RELION_A2_RESCORE_WINDOW", 0.0, -1e9, 1e9, false)); }
 // Per-member capacity of the rescoring list; beyond it, the member's whole class slice is rescored (direct form).
 // A0 slice 1 (default on; RELION_A0_TF32=0 = FP32 GEMM): the cross-term GEMM runs on TF32 tensor cores. Every entry whose score can
 // lie within RELION_A0_WINDOW (default 30) of the slice minimum under a rigorous TF32 error bound is rescored with
 // the FP32 direct form, so the minimum and every entry carrying more than e^-30 of the peak weight are exact; the
 // rest keep TF32-based values whose weights are below e^-30 of the peak (never significant, see Issues/A0.md).
 inline int a0Tf32()      { return NEON_ENV_CACHED_MODE("RELION_A0_TF32", 1, 1); }
-inline int a0FallbackBatches() { static const int v = envInt("RELION_A0_FALLBACK_BATCHES", 16); return v; }
+inline int a0FallbackBatches() { return NEON_ENV_CACHED_INT("RELION_A0_FALLBACK_BATCHES", 16, 0, 1000000, false); }
 constexpr int kA0MaxB = 256;
-inline float a0Window()  { static const float v = (float)envDouble("RELION_A0_WINDOW", 30.0); return v; }
+inline float a0Window()  { return static_cast<float>(NEON_ENV_CACHED_DOUBLE("RELION_A0_WINDOW", 30.0, 0.0, 1e9, false)); }
 // A9 (default on; RELION_A9_CC_BATCH=0 = production per-particle CC kernel): --firstiter_cc / --always_cc iterations are
 // scored by the batched GEMMs. cuda_kernel_diff2_CC_coarse accumulates s_weight = sum c (ref . img_t) and
 // s_norm = sum c |ref|^2 (c = corr_img, which buildCorrImage sets to CTF^2/Xi2 for CC); the direct-form prep stores
@@ -91,20 +90,20 @@ constexpr bool requestTf32(int computeMajor, bool cc, bool rescore, int batch, b
 {
 	return relion_cuda::allowsTf32(computeMajor) && (cc ? ccTf32 : (rescore && likelihoodTf32 && batch <= kA0MaxB));
 }
-inline int rescoreCap()  { static const int v = envInt("RELION_A2_RESCORE_CAP", 16384); return v > 0 ? v : 16384; }
+inline int rescoreCap()  { const int v = NEON_ENV_CACHED_INT("RELION_A2_RESCORE_CAP", 16384, -1000000, 100000000, false); return v > 0 ? v : 16384; }
 // Orientations per projection-build launch (1D grid; tests use small values to exercise the chunking)
-inline int projChunk()   { static const int v = envInt("RELION_A2_PROJ_CHUNK", 16384); return v > 0 ? v : 16384; }
+inline int projChunk()   { const int v = NEON_ENV_CACHED_INT("RELION_A2_PROJ_CHUNK", 16384, -1000000, 100000000, false); return v > 0 ? v : 16384; }
 // Slice 2a: compact the GEMM K dimension to the pixels whose projection can be nonzero for some orientation of the
 // set (structural radius test, see keptPixels()). 1 = on (default), 0 = full pixel table (the slice-1 layout).
 inline int kcompactOn()  { return NEON_ENV_CACHED_MODE("RELION_A2_KCOMPACT", 1, 1); }
 // Diagnostics: at every projection build also project ALL P pixels for all orientations and report the dropped pixels
 // that are nonzero (must be 0; a nonzero count turns compaction off for that matrix) and the real dims that are
 // identically zero over the orientation set.
-inline int kcheck()      { static const int v = envInt("RELION_A2_KCHECK", 0); return v; }
+inline int kcheck()      { return NEON_ENV_CACHED_INT("RELION_A2_KCHECK", 0, 0, 100, false); }
 // Diagnostics: dump the batched coarse diff2 slice (after combine + rescoring) of up to RELION_A2_DUMP_MAX
 // (particle, class) pairs as <dir>/it<iter>_p<part_id>_c<class>.f32 (O*T float32). Adds host syncs; never for timing.
-inline const char *dumpDir() { static const char *v = getenv("RELION_A2_DUMP_DIR"); return (v && *v) ? v : nullptr; }
-inline int dumpMax()     { static const int v = envInt("RELION_A2_DUMP_MAX", 64); return v; }
+inline const char *dumpDir() { const char *v = std::getenv("RELION_A2_DUMP_DIR"); return (v && *v) ? v : nullptr; }
+inline int dumpMax()     { return NEON_ENV_CACHED_INT("RELION_A2_DUMP_MAX", 64, 0, 100000000, false); }
 
 // Process-wide counters (printed at exit when batching was enabled). Every particle that reaches the CUDA thread
 // loop while B > 1 is counted exactly once in particles_{batched, v3_in_block, full_fallback, singleton_v3}.

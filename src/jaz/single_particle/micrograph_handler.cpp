@@ -737,7 +737,7 @@ void MicrographHandler::openMovieStream(
 
 	RawImage<RFLOAT>* gainRefToUse = mgHasGain ? &gainRef_new : NULL;
 	RawImage<bool>* defectMaskToUse = (activeDefectMask != NULL) ? &defectMask_new : NULL;
-	const float* gainF32ToUse = (mgHasGain && !isEER && streamGain && !(hotCutoff > 0.0))
+	const float* gainF32ToUse = (!neon_env::stockParity() && mgHasGain && !isEER && streamGain && !(hotCutoff > 0.0))
 		? streamGain->floatCopy(num_threads)
 		: NULL;
 

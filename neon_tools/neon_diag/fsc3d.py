@@ -167,6 +167,8 @@ def _load_mrc_writable_fp32(path: str) -> Tuple[np.ndarray, float]:
                     raw = np.fromfile(fh, dtype="<f4", count=count)
                 if raw.size == count:
                     vol = raw.astype(np.float32, copy=False).reshape((nz, ny, nx))
+                    if not np.isfinite(vol).all():
+                        raise ValueError(f"Non-finite voxel(s) (NaN/Inf) detected in MRC volume '{path}'.")
                     return vol, vx
         except ValueError:
             raise
@@ -183,6 +185,8 @@ def _load_mrc_writable_fp32(path: str) -> Tuple[np.ndarray, float]:
         raise ValueError(f"Expected 3D MRC volume in '{path}', got shape {vol.shape}.")
     if not (vol.shape[0] == vol.shape[1] == vol.shape[2]):
         raise ValueError(f"Expected cubic MRC volume in '{path}', got shape {vol.shape}.")
+    if not np.isfinite(vol).all():
+        raise ValueError(f"Non-finite voxel(s) (NaN/Inf) detected in MRC volume '{path}'.")
     return vol, vx
 
 
@@ -192,6 +196,8 @@ def _rescale_in_place_fp32(vol: np.ndarray, label: str) -> None:
     max_val = 0.0
     for iz in range(vol.shape[0]):
         s = vol[iz]
+        if not np.isfinite(s).all():
+            raise ValueError(f"Non-finite voxel(s) (NaN/Inf) detected in volume '{label}'.")
         v_min = float(s.min())
         v_max = float(s.max())
         m = max(-v_min, v_max)

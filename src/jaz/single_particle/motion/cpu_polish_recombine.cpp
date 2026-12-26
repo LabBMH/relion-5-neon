@@ -75,12 +75,6 @@ using namespace gravis;
 
 namespace
 {
-	bool r1EnvIs(const char* name, const char* value)
-	{
-		const char* v = std::getenv(name);
-		return v && std::strcmp(v, value) == 0;
-	}
-
 	double r1Since(std::chrono::steady_clock::time_point a)
 	{
 		return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
@@ -124,7 +118,9 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	const RFLOAT ref_angpix = reference->angpix;
 	const RFLOAT coords_angpix = micrographHandler->coords_angpix;
 	const int cpuMode = MotionEstimator::cpuEngineMode();
-	const bool exactEnv = neon_env::stockParity() || neon_env::flag("RELION_M11_EXACT", false, /*honor_parity=*/false) || neon_env::flag("RELION_M11_STOCK_RNG", false, /*honor_parity=*/false);
+	const bool exactEnv = neon_env::stockParity()
+		|| neon_env::flagNonParity("RELION_M11_EXACT", false)
+		|| neon_env::flagNonParity("RELION_M11_STOCK_RNG", false);
 
 	// exact mode: stock per-movie arithmetic (bitwise = stock --j 1 with
 	// RELION_M11_STOCK_RNG=1), still concurrent across movies otherwise
@@ -186,7 +182,7 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	}
 	if (K < 0) K = mg_workers_fit;
 	K = MotionEstimator::resolveWorkerCount(K, nr_omp_threads, local_ranks, my_nr_micrographs);
-	const bool stockRng = r1EnvIs("RELION_M11_STOCK_RNG", "1");
+	const bool stockRng = neon_env::stockParity() || neon_env::flagNonParity("RELION_M11_STOCK_RNG", false);
 	if (stockRng || micrographHandler->saveMem || !firstMovieFastOk) K = 1;
 
 	// The stock loop checks each movie's optics, then updates the shared

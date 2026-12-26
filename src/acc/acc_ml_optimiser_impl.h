@@ -7850,10 +7850,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
 	// so that there are not too many mutex locks below
 	// Wave 14A (D3, adapted from moritztng/tt-cryo relion5-sparse-pdf-dir):
 	// Sparse per-particle direction weights avoid O(NrDirections) alloc/zero and serial dense critical-section adds.
-	static const bool d3_sparse_pdf_dir = []() {
-		const char *e = std::getenv("RELION_SPARSE_PDF_DIR");
-		return !(e && *e && std::atoi(e) == 0);
-	}();
+	const bool d3_sparse_pdf_dir = NEON_ENV_CACHED_FLAG("RELION_SPARSE_PDF_DIR", true);
 	std::vector<MultidimArray<RFLOAT> > thr_wsum_pdf_direction;
 	std::vector<std::vector<std::pair<long int, RFLOAT> > > thr_wsum_pdf_dir_sparse;
 	std::vector<RFLOAT> thr_wsum_norm_correction, thr_wsum_pdf_class, thr_wsum_prior_offsetx_class, thr_wsum_prior_offsety_class;

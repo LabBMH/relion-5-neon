@@ -49,19 +49,8 @@ inline int getIoNfsOptMode()
 
 inline size_t getMaxCoalesceGapBytes()
 {
-	static const size_t cached = []() -> size_t {
-		size_t bytes = (1ULL << 20); // 1 MiB default gap tolerance for sparse subsets on NFS
-		const char *env = std::getenv("RELION_MRCS_MAX_GAP_KB");
-		if (env != NULL && env[0] != '\0')
-		{
-			long kb = std::strtol(env, NULL, 10);
-			if (kb <= 0) bytes = 0;
-			else if (kb > 4096) bytes = (4ULL << 20);
-			else bytes = static_cast<size_t>(kb) << 10;
-		}
-		return bytes;
-	}();
-	return cached;
+	const int kb = NEON_ENV_CACHED_INT("RELION_MRCS_MAX_GAP_KB", 1024, 0, 4096, false);
+	return static_cast<size_t>(kb) << 10;
 }
 
 struct MrcsStackMeta
@@ -84,6 +73,8 @@ struct SliceRequest
 
 inline bool isFastMrcsEligible(const FileName &fn_stack, long int imgno_1based)
 {
+	if (neon_env::stockParity())
+		return false;
 	if (imgno_1based <= 0 || fn_stack.empty())
 		return false;
 	if (fn_stack.find('#') != std::string::npos || fn_stack.find('%') != std::string::npos)

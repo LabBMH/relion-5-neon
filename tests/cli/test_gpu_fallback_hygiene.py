@@ -4,7 +4,6 @@
 """CLI regression tests for v5.0.13 Wave 1 & Wave 2 GPU fallback hygiene."""
 
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from synth_helper import (
     generate_synthetic_dataset,
+    gpu_skip_or_fail,
+    has_usable_gpu,
     write_mrc,
 )
 
@@ -25,17 +26,6 @@ def run_cmd(cmd, env_extra=None, timeout=120):
     if res.returncode != 0:
         raise AssertionError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-2500:]}")
     return res.stdout
-
-
-def has_nvidia_smi():
-    try:
-        res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
-        )
-        return res.returncode == 0 and bool(res.stdout.strip())
-    except Exception:
-        return False
 
 
 def poll_process_gpu_pids(cmd, env_extra=None, timeout=120):
@@ -82,10 +72,9 @@ def main():
     helix_bin = os.path.join(bin_dir, "relion_helix_toolbox")
     mask_bin = os.path.join(bin_dir, "relion_mask_create")
     post_bin = os.path.join(bin_dir, "relion_postprocess")
-    tmp = tempfile.mkdtemp(prefix="relion_cli_gpu_fallback_")
-    gpu_present = has_nvidia_smi()
+    gpu_present = has_usable_gpu()
 
-    try:
+    with tempfile.TemporaryDirectory(prefix="relion_cli_gpu_fallback_") as tmp:
         # 1. Wave 1: relion_refine --skip_align & --skip_rotate fallback reasons + zero idle GPU context
         # Run on CUDA+GPU hosts (or -DCUDA=OFF builds where --gpu is cleanly ignored with warning).
         case_dir = os.path.join(tmp, "refine_fallback")
@@ -268,8 +257,8 @@ def main():
             assert "--ampl_corr runs on CPU" in out_pp_ac, f"Missing --ampl_corr CPU note:\n{out_pp_ac}"
             print("[gpu_fallback] postprocess STOCK_PARITY=1 & --ampl_corr --gpu 0 PASS")
 
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    if not gpu_present:
+        gpu_skip_or_fail("No usable CUDA GPU detected; CUDA-device fallback checks skipped")
 
 
 if __name__ == "__main__":

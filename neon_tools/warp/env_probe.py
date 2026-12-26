@@ -61,6 +61,7 @@ def _sanitized_env(warp_bin: str | Path | None = None) -> dict[str, str]:
     env["LC_NUMERIC"] = "C"
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env.setdefault("MPLBACKEND", "Agg")
+    env.setdefault("DOTNET_EnableDiagnostics", "0")
     env.setdefault("DOTNET_LTTNG", "0")
     env.setdefault("DOTNET_MULTILEVEL_LOOKUP", "0")
     env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")

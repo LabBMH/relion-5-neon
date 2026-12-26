@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/pipeline_jobs.h"
+#include "src/neon_env_registry.h"
 #include <cstdlib>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -626,10 +627,17 @@ void RelionJob::write(std::string fn)
 	// Now make a table with all the values.
 	// Omit Neon-only options when they are at their Stock-equivalent default value so
 	// default Neon job.star / .gui_*job.star files open in Stock RELION 5.1.1 with zero warnings.
+	// For Neon-only nr_threads, compare against Stock literal "1" (not RELION_QSUB_NRTHREADS-mutated default_value).
 	for (std::map<std::string,JobOption>::iterator it=joboptions.begin(); it!=joboptions.end(); ++it)
 	{
-		if (isNeonOnlyJobOption(type, it->first) && (it->second).value == (it->second).default_value)
-			continue;
+		if (isNeonOnlyJobOption(type, it->first))
+		{
+			const bool is_stock_default = (it->first == "nr_threads")
+				? ((it->second).value == "1")
+				: ((it->second).value == (it->second).default_value);
+			if (is_stock_default)
+				continue;
+		}
 		(it->second).writeToMetaDataTable(MDvals);
 	}
 	MDvals.setName("joboptions_values");
@@ -793,72 +801,20 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			if (uses_relion_cmd && !emitted_neon_env)
 			{
 				emitted_neon_env = true;
-				static const char *neon_env_vars[] = {
-					"RELION_LOCAL_CACHE",
-					"RELION_LOCAL_CACHE_DIR",
-					"RELION_LOCAL_CACHE_GB",
-					"RELION_LOCAL_CACHE_MIN_FREE_GB",
-					"RELION_LOCAL_CACHE_MAX_FILE_GB",
-					"RELION_ASYNC_3D_WRITE",
-					"RELION_MOVIE_PREFETCH",
-					"RELION_MOVIE_PREFETCH_MAX_MB",
-					"RELION_LOCAL_STAGE_OUT",
-					"RELION_BLUSH_NO_DAEMON",
-					"RELION_BLUSH_KEEP_FILES",
-					"RELION_BLUSH_PRECISION",
-					"RELION_BLUSH_AUTO_BENCH",
-					"RELION_BLUSH_BATCH_SIZE",
-					"RELION_BLUSH_COMPILE",
-					"RELION_BLUSH_MPI_PARALLEL",
-					"RELION_IO_NFS_OPT",
-					"RELION_AUTO_SCRATCH_ROOT",
-					"RELION_SIDESPLITTER_AUTO_GPU",
-					"SIDESPLITTER_GPU",
-					"RELION_VDAM_PIPE_OPT",
-					"RELION_VDAM_MGPU_OPT",
-					"RELION_REFINE_THR_OPT",
-					"RELION_MAX_GPU_SCORERS",
-					"RELION_RECON_SLAB_GPU",
-					"RELION_RECON_SLAB_2STREAM",
-					"RELION_MULTIBODY_GPU_OPT",
-					"RELION_CTF_REG_FAST",
-					"RELION_POLISH_GPU_ASYNC",
-					"RELION_POLISH_GPU_FP32",
-					"RELION_SMALL_L2_OPT",
-					"RELION_WARP_BIN",
-					"RELION_WARP_MODEL_DIR",
-					"RELION_WARP_SCRATCH_DIR",
-					"RELION_WARP_SCRATCH_MAX_GB",
-					"RELION_WARP_SCRATCH_MIN_FREE_GB",
-					"RELION_WARP_STAGE_MOVIES",
-					"RELION_WARP_PYTHON",
-					"WARP_ENV_PREFIX",
-					"WARP_MODELS",
-					"WARP_BOXNET3_DIR",
-					"WARP_BOXNET2_DIR"
-				};
-				for (size_t iv = 0; iv < sizeof(neon_env_vars) / sizeof(neon_env_vars[0]); iv++)
+				std::size_t reg_count = 0;
+				const neon_env::RegistryEntry *reg = neon_env::registryEntries(reg_count);
+				for (std::size_t iv = 0; iv < reg_count; iv++)
 				{
-					const char *val = getenv(neon_env_vars[iv]);
+					const char *val = getenv(reg[iv].name);
 					if (val != NULL && val[0] != '\0')
 					{
-						std::string sv(val);
-						// Strict allowlist for scalar/enum/path/gpu-list values (zero shell/csh injection)
-						std::string clean;
-						clean.reserve(sv.size());
-						for (size_t ci = 0; ci < sv.size(); ci++)
-						{
-							unsigned char ch = (unsigned char)sv[ci];
-							if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-							    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
-								clean.push_back((char)ch);
-						}
-						if (!clean.empty())
+						const std::string quoted = neon_env::shellSingleQuote(std::string(val));
+						if (quoted.size() > 2)
 						{
 							if (is_csh)
-								fo << "setenv " << neon_env_vars[iv] << " \"" << clean << "\"" << std::endl;
+								fo << "setenv " << reg[iv].name << " " << quoted << std::endl;
 							else
-								fo << "export " << neon_env_vars[iv] << "=\"" << clean << "\"" << std::endl;
+								fo << "export " << reg[iv].name << "=" << quoted << std::endl;
 						}
 					}
 				}
@@ -869,26 +825,20 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 				emitted_job_env = true;
 				for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
 				{
-					std::string kclean, vclean;
+					std::string kclean;
 					for (size_t ci = 0; ci < eit->first.size(); ci++)
 					{
 						unsigned char ch = (unsigned char)eit->first[ci];
 						if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
 							kclean.push_back((char)ch);
 					}
-					for (size_t ci = 0; ci < eit->second.size(); ci++)
-					{
-						unsigned char ch = (unsigned char)eit->second[ci];
-						if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-						    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
-							vclean.push_back((char)ch);
-					}
-					if (!kclean.empty() && !vclean.empty())
+					const std::string vquoted = neon_env::shellSingleQuote(eit->second);
+					if (!kclean.empty() && vquoted.size() > 2)
 					{
 						if (is_csh)
-							fo << "setenv " << kclean << " \"" << vclean << "\"" << std::endl;
+							fo << "setenv " << kclean << " " << vquoted << std::endl;
 						else
-							fo << "export " << kclean << "=\"" << vclean << "\"" << std::endl;
+							fo << "export " << kclean << "=" << vquoted << std::endl;
 					}
 				}
 			}
@@ -900,15 +850,36 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			{
 				emitNeonAndJobEnv();
 			}
-			line = tpl_lines[li];
-			if (line.find("XXXcommandXXX") == std::string::npos)
+			// Coalesce any backslash-continued launcher lines preceding XXXcommandXXX into one
+			// logical ori_cmd string so multi-step jobs apply the MPI launcher prefix ONLY to *_mpi steps.
+			size_t blk_end = li;
+			while (blk_end + 1 < tpl_lines.size() &&
+			       tpl_lines[blk_end].find("XXXcommandXXX") == std::string::npos &&
+			       endsWithLineContinuation(tpl_lines[blk_end]))
 			{
-				fo << line << std::endl;;
+				blk_end++;
+			}
+			if (tpl_lines[blk_end].find("XXXcommandXXX") == std::string::npos)
+			{
+				fo << tpl_lines[li] << std::endl;
 			}
 			else
 			{
+				// Also coalesce any trailing backslash continuation on or after XXXcommandXXX
+				// so fail_fast is never spliced immediately after a trailing '\'.
+				while (blk_end + 1 < tpl_lines.size() && endsWithLineContinuation(tpl_lines[blk_end]))
+				{
+					blk_end++;
+				}
+				std::string ori_cmd = tpl_lines[li];
+				for (size_t bk = li + 1; bk <= blk_end; bk++)
+				{
+					ori_cmd += "\n";
+					ori_cmd += tpl_lines[bk];
+				}
+				li = blk_end;
+
 				// Append the commands
-				std::string ori_line = line;
 				for (int icom = 0; icom < commands.size(); icom++)
 				{
 					// Fail-fast suffix on non-final commands in multi-step jobs so a failed pre-step
@@ -921,11 +892,10 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 					if ((commands[icom]).find("relion_") != std::string::npos &&
 							((commands[icom]).find("_mpi`") != std::string::npos || nmpi==1) ) // if there are no MPI programs, then still use XXXcommandXXX once
 					{
-						std::string from = "XXXcommandXXX";
-						std::string to = commands[icom];
-						line.replace(line.find(from), from.length(), to);
-						fo << line << fail_fast << std::endl;
-						line = ori_line;
+						std::string expanded = ori_cmd;
+						const std::string from = "XXXcommandXXX";
+						expanded.replace(expanded.find(from), from.length(), commands[icom]);
+						fo << expanded << fail_fast << std::endl;
 					}
 					else
 					{
@@ -2026,6 +1996,8 @@ bool RelionJob::getCommandsMotioncorrJob(std::string &outputname, std::vector<st
 			}
 		}
 
+		if (is_continue)
+			cmd += " --only_do_unfinished";
 		cmd += " " + joboptions["other_args"].getString();
 		commands.push_back(cmd);
 		return prepareFinalCommand(outputname, commands, final_command, do_makedir, error_message);
@@ -2372,6 +2344,8 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
 				cmd += " --c_fit_phase";
 			if (joboptions["neon_warp_gpu_ids"].getString() != "")
 				cmd += " --gpu " + joboptions["neon_warp_gpu_ids"].getString();
+			if (is_continue)
+				cmd += " --only_do_unfinished";
 			cmd += " " + joboptions["other_args"].getString();
 			commands.push_back(cmd);
 			return prepareFinalCommand(outputname, commands, final_command, do_makedir, error_message);
@@ -2967,6 +2941,8 @@ bool RelionJob::getCommandsAutopickJob(std::string &outputname, std::vector<std:
         }
         if (joboptions["neon_warp_gpu_ids"].getString() != "")
             command += " --gpu " + joboptions["neon_warp_gpu_ids"].getString();
+        if (is_continue)
+            command += " --only_do_unfinished";
         command += " " + joboptions["other_args"].getString();
         commands.push_back(command);
         return prepareFinalCommand(outputname, commands, final_command, do_makedir, error_message);
@@ -3530,6 +3506,8 @@ bool RelionJob::getCommandsExtractJob(std::string &outputname, std::vector<std::
 		cmd += " --skip_last " + joboptions["neon_warp_skip_last"].getString();
 		if (joboptions["neon_warp_gpu_ids"].getString() != "")
 			cmd += " --gpu " + joboptions["neon_warp_gpu_ids"].getString();
+		if (is_continue)
+			cmd += " --only_do_unfinished";
 		cmd += " " + joboptions["other_args"].getString();
 
 		Node node_out(outputname + "particles.star", LABEL_EXTRACT_PARTS);
@@ -5018,7 +4996,7 @@ This will affect the time it takes between the progress-bar in the expectation s
 		joboptions["do_neon_early_stop"] = JobOption("Enable Class3D early-stop (Neon)?", false, "Automatically stop Class3D once particle class-assignment switching drops below the threshold for the configured patience window.");
 		joboptions["neon_early_stop_pct"] = JobOption("Early-stop switch threshold (%):", std::string("2.0"), "Stop Class3D when fewer than this percentage of particles switch classes per iteration (default 2.0%).");
 		joboptions["neon_early_stop_min_iter"] = JobOption("Early-stop minimum iteration:", std::string("10"), "Do not trigger early-stop before completing at least this many iterations (default 10).");
-		joboptions["neon_early_stop_patience"] = JobOption("Early-stop patience (iters):", std::string("3"), "Class3D early stopping: Field 1 = max class-switching % threshold (default 2.0%); Field 2 = minimum iteration before checking (default 10); Field 3 = consecutive iterations below threshold required to stop (default 3).");
+		joboptions["neon_early_stop_patience"] = JobOption("Early-stop patience (iters):", std::string("2"), "Class3D early stopping: Field 1 = max class-switching % threshold (default 2.0%); Field 2 = minimum iteration before checking (default 10); Field 3 = consecutive iterations below threshold required to stop (default 2).");
 	}
 }
 
@@ -5606,8 +5584,8 @@ This will affect the time it takes between the progress-bar in the expectation s
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (default 4.0; 0 = pure ML).");
 		joboptions["neon_pps_start_iter"] = JobOption("Scale start iteration:", std::string("2"), "First iteration at which per-particle scales are updated (default 2).");
 		joboptions["neon_pps_freeze_iter"] = JobOption("Freeze scale after iter (-1=never):", std::string("-1"), "Per-Particle Scale (PPS): Field 1 = prior precision (default 4.0); Field 2 = start iteration (default 2); Field 3 = freeze scale after iteration (-1 = update throughout refinement).");
-		joboptions["neon_pps_min"] = JobOption("Scale minimum clamp:", std::string("0.2"), "Minimum allowed per-particle scale factor (default 0.2).");
-		joboptions["neon_pps_max"] = JobOption("Scale maximum clamp:", std::string("5.0"), "Per-Particle Scale clamp bounds: Field 1 = minimum allowed scale factor (default 0.2); Field 2 = maximum allowed scale factor (default 5.0).");
+		joboptions["neon_pps_min"] = JobOption("Scale minimum clamp:", std::string("0.1"), "Minimum allowed per-particle scale factor (default 0.1).");
+		joboptions["neon_pps_max"] = JobOption("Scale maximum clamp:", std::string("4.0"), "Per-Particle Scale clamp bounds: Field 1 = minimum allowed scale factor (default 0.1); Field 2 = maximum allowed scale factor (default 4.0).");
 
 		joboptions["do_neon_dynmask"] = JobOption("Dynamic auto-masking (Neon)?", false, "Enable on-the-fly dynamic solvent auto-masking from the gold-standard half-maps once resolution passes the minimum threshold.");
 		joboptions["fn_neon_dynmask_env"] = JobOption("Dynamic mask envelope (optional):", LABEL_MASK_CPIPE, 1, "", "Image Files (*.{spi,vol,msk,mrc})", "Optional outer envelope 3D mask constraining the dynamic auto-mask (prevents mask leakage into micelles/membrane/neighboring particles).");
@@ -7702,7 +7680,7 @@ This option cannot be done simultaneously with higher-order aberration estimatio
 	// RELION-5 Neon Version B (Spatially Regularized Defocus) & Wave 7 opt-in GPU
 	joboptions["neon_reg_defocus_mode"] = JobOption("Spatially regularized defocus (Neon):", job_neon_reg_defocus_options, 0, "RELION-5 Neon Version B micrograph tilt-plane regularized per-particle defocus estimation (requires Fit defocus = Per-particle).\n- Off (Stock independent): independent per-particle fits.\n- Soft Tilt-Plane Prior (Recommended): Huber-IRLS micrograph tilt-plane fit with Gaussian prior sigma (A) shrinking noisy outliers toward the local ice plane.\n- Strict Tilt-Plane Fit: projects per-particle defoci onto the micrograph's fitted 2D tilt plane.");
 	joboptions["neon_reg_defocus_sigma"] = JobOption("Defocus prior sigma (A, 0=auto):", 300, 0, 2000, 50, "Gaussian prior standard deviation (in Angstroms) around the fitted micrograph tilt plane when using Soft Tilt-Plane Prior mode (default 300 A; 0 = auto-estimate from CTFFIND-5 ice thickness).");
-	joboptions["neon_reg_defocus_min_parts"] = JobOption("Min particles per micrograph:", 5, 3, 30, 1, "Minimum particles required on a micrograph to fit a local 2D tilt plane (default 5; falls back cleanly to independent fits below this count).");
+	joboptions["neon_reg_defocus_min_parts"] = JobOption("Min particles per micrograph:", 6, 3, 30, 1, "Minimum particles required on a micrograph to fit a local 2D tilt plane (default 6; falls back cleanly to independent fits below this count).");
 	joboptions["do_neon_tilt_prior"] = JobOption("Use CTFFIND5 tilt prior?", false, "Initialize/regularize the micrograph tilt plane using CTFFIND-5 estimated sample tilt angles (if present in the STAR metadata).");
 
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT reference FFT/slicing) for relion_ctf_refine. Defaults to No.");

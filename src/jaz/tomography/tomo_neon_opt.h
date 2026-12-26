@@ -42,9 +42,16 @@ inline int reconPartGpuMode()
 }
 
 // Analytical dominant-axis plane-slab FP64 backprojection kernel for reconstruct_particle --gpu:
-// 0 = force gather kernel, 1 = auto (plane-slab for boxSize >= 128, gather otherwise), 2 = always plane-slab
+//   0 = force gather kernel (also forced under RELION_STOCK_PARITY=1)
+//   1 = auto (plane-slab for boxSize >= 128, gather otherwise) [default]
+//   2 = dispatch override: always force plane-slab for all box sizes (legacy alias for RELION_TOMO_RECON_PART_PLANE_FORCE=1;
+//       NOTE: =2 is NOT a CPU self-check — use RELION_TOMO_RECON_PART_GPU=2 for GPU-vs-CPU parity self-check)
 inline int reconPartPlaneMode()
 {
+	if (neon_env::stockParity())
+		return 0;
+	if (neon_env::flag("RELION_TOMO_RECON_PART_PLANE_FORCE", false))
+		return 2;
 	return parseToggleEnv("RELION_TOMO_RECON_PART_PLANE", 1);
 }
 

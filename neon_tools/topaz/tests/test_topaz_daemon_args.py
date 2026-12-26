@@ -115,8 +115,10 @@ class TestTopazDaemonArgs(unittest.TestCase):
     def test_main_accepts_extra_args_starting_with_main_flags(self):
         # Verify --extra-args=-p 512 --unknown parses as value of --extra-args (not main()'s -p)
         # and returns 2 from strict _parse_extra_extract_args rather than SystemExit from argparse.
-        rc = self.daemon.main(["--socket", "/tmp/unused.sock", "--extra-args=-p 512 --unknown 1"])
-        self.assertEqual(rc, 2)
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "unused.sock")
+            rc = self.daemon.main(["--socket", sock_path, "--extra-args=-p 512 --unknown 1"])
+            self.assertEqual(rc, 2)
 
     def test_unknown_flag_raises_value_error(self):
         with self.assertRaises(ValueError):
@@ -133,27 +135,29 @@ class TestTopazDaemonArgs(unittest.TestCase):
             self.daemon._parse_extra_extract_args("--model 'unterminated")
 
     def test_main_exits_nonzero_on_unsupported_extra_args(self):
-        rc = self.daemon.main(["--socket", "/tmp/unused.sock", "--extra-args", "--unsupported-opt 1"])
-        self.assertNotEqual(rc, 0)
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "unused.sock")
+            rc = self.daemon.main(["--socket", sock_path, "--extra-args", "--unsupported-opt 1"])
+            self.assertNotEqual(rc, 0)
 
     def test_handle_extract_applies_extra_args_overrides(self):
         # model_name="none" bypasses PyTorch inference and uses input image directly as score map
-        srv = self.daemon.TopazDaemonServer(
-            socket_path="/tmp/unused.sock",
-            device=-1,
-            model_name="none",
-            override_threshold=0.0,
-            override_radius=7,
-            override_up_scale=8.0,
-            override_down_scale=2.0,
-        )
-        arr = np.full((8, 8), -2.0, dtype=np.float32)
-        arr[2, 3] = 1.5
-        arr[5, 6] = -0.5  # above req threshold -6.0, below override threshold 0.0
-        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
-            arr.tofile(tf.name)
-            shm_path = tf.name
-        try:
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "unused.sock")
+            srv = self.daemon.TopazDaemonServer(
+                socket_path=sock_path,
+                device=-1,
+                model_name="none",
+                override_threshold=0.0,
+                override_radius=7,
+                override_up_scale=8.0,
+                override_down_scale=2.0,
+            )
+            arr = np.full((8, 8), -2.0, dtype=np.float32)
+            arr[2, 3] = 1.5
+            arr[5, 6] = -0.5  # above req threshold -6.0, below override threshold 0.0
+            shm_path = os.path.join(td, "input.bin")
+            arr.tofile(shm_path)
             packed = srv._handle_extract({
                 "shm_path": shm_path,
                 "height": 8,
@@ -164,9 +168,6 @@ class TestTopazDaemonArgs(unittest.TestCase):
                 "up_scale": 1.0,
                 "down_scale": 1.0,
             })
-        finally:
-            if os.path.exists(shm_path):
-                os.unlink(shm_path)
 
         # Override threshold=0.0 filters out the -0.5 pixel; scale = 8/2 = 4 scales (3, 2) -> (12, 8)
         self.assertEqual(packed.shape, (1, 3))
@@ -178,16 +179,18 @@ class TestTopazDaemonArgs(unittest.TestCase):
         self.assertEqual(self.daemon._test_nms_calls[0]["threshold"], 0.0)
 
     def test_ping_advertises_extra_args_v2(self):
-        srv = self.daemon.TopazDaemonServer(socket_path="/tmp/unused.sock", device=-1, model_name="none")
-        s1, s2 = socket.socketpair()
-        try:
-            t = threading.Thread(target=srv._serve_connection, args=(s1,))
-            t.start()
-            s2.sendall(b'{"cmd":"ping"}\n')
-            data = s2.recv(4096)
-            t.join(timeout=5.0)
-        finally:
-            s2.close()
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "unused.sock")
+            srv = self.daemon.TopazDaemonServer(socket_path=sock_path, device=-1, model_name="none")
+            s1, s2 = socket.socketpair()
+            try:
+                t = threading.Thread(target=srv._serve_connection, args=(s1,))
+                t.start()
+                s2.sendall(b'{"cmd":"ping"}\n')
+                data = s2.recv(4096)
+                t.join(timeout=5.0)
+            finally:
+                s2.close()
         resp = json.loads(data.decode("utf-8").strip())
         self.assertEqual(resp.get("status"), "ok")
         self.assertTrue(resp.get("extra_args_v2"))

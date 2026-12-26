@@ -12,6 +12,7 @@ from ._utils import (
     create_denoising_directory_structure,
     find_tomogram_halves,
     generate_predict_json,
+    is_stock_parity,
     save_json,
     rename_predicted_tomograms,
     save_tilt_series_stars,
@@ -109,7 +110,7 @@ def cryoCARE_predict(
     even_tomos, odd_tomos = find_tomogram_halves(global_star, tomogram_name)
     unique_gpus = list(dict.fromkeys(gpu)) if gpu else []
 
-    if len(unique_gpus) > 1 and len(even_tomos) > 1:
+    if not is_stock_parity() and len(unique_gpus) > 1 and len(even_tomos) > 1:
         n_workers = min(len(unique_gpus), len(even_tomos))
         active_gpus = unique_gpus[:n_workers]
         shard_cmds: List[List[str]] = []

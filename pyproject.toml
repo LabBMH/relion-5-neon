@@ -144,7 +144,10 @@ ignore = "D100,D213,D401,D413,D107"
 # https://docs.pytest.org/en/6.2.x/customize.html
 [tool.pytest.ini_options]
 minversion = "6.0"
-testpaths = ["src/tomography_python_programs/tests"]
+testpaths = [
+    "src/tomography_python_programs/_tests",
+    "src/tomography_python_programs/tests",
+]
 filterwarnings = [
     "error",
 ]

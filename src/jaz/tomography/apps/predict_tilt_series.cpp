@@ -146,8 +146,10 @@ void run(int argc, char *argv[])
 
 		if (spacing != 1.0)
 		{
+			// Already inside an outer OpenMP parallel loop over tilt frames: use 1 inner thread
+			// to avoid nested OpenMP oversubscription (also honors RELION_STOCK_PARITY=1).
 			BufferedImage<float> binned_slice = Resampling::FourierCrop_fullStack(
-						full_slice, spacing, n_threads, true);
+						full_slice, spacing, 1, true);
 
 			new_stack.getSliceRef(f).copyFrom(binned_slice);
 		}

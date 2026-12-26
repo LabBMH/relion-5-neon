@@ -1498,6 +1498,14 @@ void MlDeviceBundle::clearSkipAlignCache()
 	}
 }
 
+void MlDeviceBundle::releaseStaticCudaCaches()
+{
+	i93act::releaseDevice(device_id);
+#if A2_COMPILED
+	e1::releaseAllHostScratches(device_id);
+#endif
+}
+
 namespace {
 
 struct TomoSkipAlignMeta

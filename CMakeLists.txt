@@ -18,7 +18,19 @@ add_definitions(-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/src/)
 # message(STATUS "SOURCE_DIR set to ${CMAKE_SOURCE_DIR}/src/")
 
 # -------------------------------------------------------------RANDOM123 --
+set(RELION_RANDOM123_DIR "" CACHE PATH "Optional local Random123 source directory for air-gapped builds")
 include(FetchContent)
+if(RELION_RANDOM123_DIR)
+    if(EXISTS "${RELION_RANDOM123_DIR}/include")
+        set(FETCHCONTENT_SOURCE_DIR_RANDOM123 "${RELION_RANDOM123_DIR}" CACHE PATH "" FORCE)
+        message(STATUS "Using local Random123 directory: ${RELION_RANDOM123_DIR}")
+    else()
+        message(FATAL_ERROR "RELION_RANDOM123_DIR='${RELION_RANDOM123_DIR}' does not contain an include/ directory.")
+    endif()
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/external/random123/include")
+    set(FETCHCONTENT_SOURCE_DIR_RANDOM123 "${CMAKE_SOURCE_DIR}/external/random123" CACHE PATH "" FORCE)
+    message(STATUS "Using local vendored Random123 directory: ${CMAKE_SOURCE_DIR}/external/random123")
+endif()
 FetchContent_Declare(
 		Random123
 		DOWNLOAD_EXTRACT_TIMESTAMP TRUE
@@ -852,6 +864,13 @@ install( DIRECTORY ${CMAKE_BINARY_DIR}/bin
 	 DESTINATION ${CMAKE_INSTALL_PREFIX}
          USE_SOURCE_PERMISSIONS
          FILES_MATCHING PATTERN "*")
+
+if (EXISTS "${CMAKE_SOURCE_DIR}/src/tomography_python_programs/__init__.py")
+    install( DIRECTORY ${CMAKE_SOURCE_DIR}/src/tomography_python_programs
+             DESTINATION share/relion/python
+             PATTERN "__pycache__" EXCLUDE
+             PATTERN "*.pyc" EXCLUDE)
+endif()
 
 if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/neon_diag/__main__.py")
     install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/neon_diag

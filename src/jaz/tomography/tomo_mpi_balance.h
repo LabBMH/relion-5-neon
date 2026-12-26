@@ -26,8 +26,7 @@ namespace relion_tomo
 //   2 = Static Weighted LPT + verbose per-rank work-balance diagnostic & exactness verification
 inline int tomoMpiBalanceMode()
 {
-	static const int mode = parseToggleEnv("RELION_TOMO_MPI_BALANCE", 1);
-	return mode;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_MPI_BALANCE", 1, 2);
 }
 
 struct WeightedWorkItem

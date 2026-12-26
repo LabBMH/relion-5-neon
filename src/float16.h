@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "src/neon_env.h"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
 #define RELION_FLOAT16_HAS_X86_DISPATCH 1
@@ -241,17 +242,32 @@ namespace relion_f16
 inline bool cpuSupportsAvx2F16c()
 {
 #if RELION_FLOAT16_HAS_X86_DISPATCH
-	static const bool supported = []() -> bool {
-		const char *env = std::getenv("RELION_CPU_SIMD");
-		if (env != NULL && env[0] != '\0')
-		{
-			if (std::strcmp(env, "0") == 0 || std::strcmp(env, "scalar") == 0 || std::strcmp(env, "SCALAR") == 0)
-				return false;
-		}
+	static const bool hw_supported = []() -> bool {
 		__builtin_cpu_init();
 		return (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("f16c") != 0);
 	}();
-	return supported;
+	if (!hw_supported)
+		return false;
+	static std::atomic<uint32_t> cached_epoch{0u};
+	static std::atomic<int> cached_allowed{1};
+	const uint32_t cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire);
+	if (cached_epoch.load(std::memory_order_acquire) != cur)
+	{
+		bool allowed = !::neon_env::stockParity();
+		if (allowed)
+		{
+			const char *env = std::getenv("RELION_CPU_SIMD");
+			if (env != NULL && env[0] != '\0')
+			{
+				if (std::strcmp(env, "0") == 0 || std::strcmp(env, "scalar") == 0 || std::strcmp(env, "SCALAR") == 0)
+					allowed = false;
+			}
+		}
+		cached_allowed.store(allowed ? 1 : 0, std::memory_order_relaxed);
+		cached_epoch.store(cur, std::memory_order_release);
+		return allowed;
+	}
+	return cached_allowed.load(std::memory_order_relaxed) != 0;
 #else
 	return false;
 #endif

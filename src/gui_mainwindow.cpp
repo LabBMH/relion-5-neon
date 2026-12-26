@@ -21,6 +21,8 @@
 
 #include "src/gui_mainwindow.h"
 #include "src/local_cache.h"
+#include "src/neon_env.h"
+#include "src/neon_env_registry.h"
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
@@ -667,7 +669,7 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	browse_grp[nr_browse_tabs] = new Fl_Group(WCOL0, 2, 550, 615-MENUHEIGHT);
 	browser->add("3D multi-body");
 	gui_jobwindows[nr_browse_tabs] = new JobWindow();
-	gui_jobwindows[nr_browse_tabs]->initialise(PROC_MULTIBODY);
+	gui_jobwindows[nr_browse_tabs]->initialise(PROC_MULTIBODY, _do_tomo);
 	browse_grp[nr_browse_tabs]->end();
 	nr_browse_tabs++;
 
@@ -1254,19 +1256,15 @@ void GuiMainWindow::syncNeonMenuState()
 		}
 	};
 
-	const char *cache_mode_env = getenv("RELION_LOCAL_CACHE");
-	int cache_mode = (cache_mode_env != NULL && cache_mode_env[0] != '\0') ? std::atoi(cache_mode_env) : 1;
+	neon_env::invalidateCache();
+	const int cache_mode = neon_env::mode("RELION_LOCAL_CACHE", 1, 2);
 	setToggle("Neon/Storage and Cache/Cache Mode: Auto on NFS (Default)", cache_mode == 1);
 	setToggle("Neon/Storage and Cache/Cache Mode: Off (Legacy Scratch Only)", cache_mode <= 0);
 	setToggle("Neon/Storage and Cache/Cache Mode: Live Self-Check (=2)", cache_mode >= 2);
 
-	auto envDefaultOn = [](const char *name) -> bool {
-		const char *v = getenv(name);
-		return (v == NULL || v[0] == '\0') ? true : (std::atoi(v) > 0);
-	};
-	setToggle("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", envDefaultOn("RELION_ASYNC_3D_WRITE"));
-	setToggle("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", envDefaultOn("RELION_MOVIE_PREFETCH"));
-	setToggle("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", envDefaultOn("RELION_LOCAL_STAGE_OUT"));
+	setToggle("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", neon_env::flag("RELION_ASYNC_3D_WRITE", true));
+	setToggle("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", neon_env::flag("RELION_MOVIE_PREFETCH", true));
+	setToggle("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", neon_env::flag("RELION_LOCAL_STAGE_OUT", true));
 
 	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"));
 	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"));
@@ -1631,6 +1629,8 @@ void GuiMainWindow::loadJobFromPipeline(int this_job)
 	// Set the "static int" to which job we're currently pointing
 	current_job = this_job;
 	int itype = pipeline.processList[current_job].type;
+	// Map legacy ExcludeTiltImages jobs onto the SelectTiltSeries GUI tab (STOCK-S3-06)
+	const int tab_type = (itype == PROC_TOMO_EXCLUDE_TILT_IMAGES) ? PROC_TOMO_SELECT_TILTSERIES : itype;
 	// The following line allows certain browse buttons to only open the current directory (using CURRENT_ODIR)
 	current_browse_directory = pipeline.processList[current_job].name;
 
@@ -1638,11 +1638,16 @@ void GuiMainWindow::loadJobFromPipeline(int this_job)
 	bool found_tab = false;
 	for ( int t=0; t<nr_browse_tabs; t++ )
 	{
-		if ( gui_jobwindows[t] != NULL && gui_jobwindows[t]->myjob.type == itype )
+		if ( gui_jobwindows[t] != NULL )
 		{
-			browser->value(t+1);
-			found_tab = true;
-			break;
+			const int win_type = (gui_jobwindows[t]->myjob.type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
+			                     ? PROC_TOMO_SELECT_TILTSERIES : gui_jobwindows[t]->myjob.type;
+			if ( win_type == tab_type )
+			{
+				browser->value(t+1);
+				found_tab = true;
+				break;
+			}
 		}
 	}
 
@@ -1660,6 +1665,11 @@ void GuiMainWindow::loadJobFromPipeline(int this_job)
 		if (iwin >= 0 && iwin < nr_browse_tabs && gui_jobwindows[iwin] != NULL &&
 		    gui_jobwindows[iwin]->myjob.read(pipeline.processList[current_job].name, is_main_continue))
 		{
+			if (gui_jobwindows[iwin]->myjob.type == PROC_TOMO_EXCLUDE_TILT_IMAGES)
+			{
+				gui_jobwindows[iwin]->myjob.type = PROC_TOMO_SELECT_TILTSERIES;
+				gui_jobwindows[iwin]->myjob.hidden_name = ".gui_tomo_select_tilt_series";
+			}
 			gui_jobwindows[iwin]->updateMyGui();
 
 			// Any job loaded from the pipeline will initially be set as a continuation job
@@ -1967,7 +1977,7 @@ void GuiMainWindow::cb_display_io_node_i()
                   " --i " + pipeline.nodeList[mynode].name;
 
         RelionJob selecttiltseriesjob;
-        FileName fn_job = ".gui_tomo_select_tiltseries";
+        FileName fn_job = ".gui_tomo_select_tilt_series";
         bool iscont = false;
 
         if (exists(fn_job + "job.star") || exists(fn_job + "run.job"))
@@ -3562,8 +3572,7 @@ void GuiMainWindow::cb_neon_toggle_async_3d_write(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
 	if (T == NULL) return;
-	const char *cur = getenv("RELION_ASYNC_3D_WRITE");
-	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+	if (!neon_env::flag("RELION_ASYNC_3D_WRITE", true))
 		unsetenv("RELION_ASYNC_3D_WRITE");
 	else
 		setenv("RELION_ASYNC_3D_WRITE", "0", 1);
@@ -3574,8 +3583,7 @@ void GuiMainWindow::cb_neon_toggle_movie_prefetch(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
 	if (T == NULL) return;
-	const char *cur = getenv("RELION_MOVIE_PREFETCH");
-	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+	if (!neon_env::flag("RELION_MOVIE_PREFETCH", true))
 		unsetenv("RELION_MOVIE_PREFETCH");
 	else
 		setenv("RELION_MOVIE_PREFETCH", "0", 1);
@@ -3586,8 +3594,7 @@ void GuiMainWindow::cb_neon_toggle_local_stage_out(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
 	if (T == NULL) return;
-	const char *cur = getenv("RELION_LOCAL_STAGE_OUT");
-	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+	if (!neon_env::flag("RELION_LOCAL_STAGE_OUT", true))
 		unsetenv("RELION_LOCAL_STAGE_OUT");
 	else
 		setenv("RELION_LOCAL_STAGE_OUT", "0", 1);
@@ -3650,55 +3657,24 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n\n";
 
 	oss << "Neon Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
-	auto showOpt = [&](const char *name, const char *def_label) {
-		const char *val = getenv(name);
-		oss << "  " << name << ": " << ((val && val[0]) ? val : def_label) << "\n";
+	std::size_t reg_count = 0;
+	const neon_env::RegistryEntry *reg = neon_env::registryEntries(reg_count);
+	auto showCategory = [&](const char *cat) {
+		for (std::size_t i = 0; i < reg_count; i++)
+		{
+			if (std::strcmp(reg[i].category, cat) != 0)
+				continue;
+			const char *val = getenv(reg[i].name);
+			oss << "  " << reg[i].name << ": " << ((val && val[0]) ? val : reg[i].default_label) << "\n";
+		}
 	};
-	showOpt("RELION_STOCK_PARITY", "0 (default OFF; 1 disables Neon runtime opts)");
-	showOpt("RELION_ALLOC_OPT", "1 (default ON, O(1) GPU allocator)");
-	showOpt("RELION_LOCAL_CACHE", "1 (default ON for remote mounts)");
-	showOpt("RELION_LOCAL_CACHE_DIR", "(not set)");
-	showOpt("RELION_LOCAL_CACHE_GB", "(auto 50% up to 500 GiB)");
-	showOpt("RELION_ASYNC_3D_WRITE", "1 (default ON)");
-	showOpt("RELION_MOVIE_PREFETCH", "1 (default ON)");
-	showOpt("RELION_LOCAL_STAGE_OUT", "1 (default ON)");
-	showOpt("RELION_IO_NFS_OPT", "1 (default ON)");
-	showOpt("RELION_AUTO_SCRATCH_ROOT", "(auto /tmp or $TMPDIR)");
-	showOpt("RELION_SIDESPLITTER_AUTO_GPU", "1 (default ON)");
-	showOpt("RELION_VDAM_PIPE_OPT", "1 (default ON)");
-	showOpt("RELION_VDAM_MGPU_OPT", "1 (default ON)");
-	showOpt("RELION_REFINE_THR_OPT", "1 (default ON)");
-	showOpt("RELION_MAX_GPU_SCORERS", "8 (default)");
-	showOpt("RELION_RECON_SLAB_GPU", "1 (default ON)");
-	showOpt("RELION_RECON_SLAB_2STREAM", "1 (default ON)");
-	showOpt("RELION_MULTIBODY_GPU_OPT", "1 (default ON)");
-	showOpt("RELION_MULTIBODY_HOST_MEM", "1 (default ON)");
-	showOpt("RELION_BP_COMPACT", "1 (default ON)");
-	showOpt("RELION_CTF_REG_FAST", "1 (default ON)");
-	showOpt("RELION_CTF_GPU_OPT", "1 (default ON)");
-	showOpt("RELION_PREPROCESS_OPT", "1 (default ON)");
-	showOpt("RELION_SUBTRACT_OPT", "1 (default ON)");
-	showOpt("RELION_LOCRES_GPU_FAST", "1 (default ON)");
-	showOpt("RELION_SKIP_ALIGN_DBUF", "1 (default ON)");
-	showOpt("RELION_TOMO_REFINE_OPT", "1 (default ON)");
-	showOpt("RELION_POLISH_GPU_ASYNC", "1 (default ON)");
-	showOpt("RELION_POLISH_GPU_FP32", "0 (default OFF, exact FP64)");
-	showOpt("RELION_SMALL_L2_OPT", "1 (default ON)");
-	showOpt("RELION_HELIX_OPT", "1 (default ON)");
-	showOpt("RELION_HELIX_SYM_GPU", "1 (default ON)");
-	showOpt("RELION_HELIX_STOCK_BUG_COMPAT", "0 (default OFF, 5 upstream helical fixes ON)");
-	showOpt("RELION_CPU_SIMD", "auto (runtime AVX-512 -> AVX2+FMA -> scalar)");
-	showOpt("RELION_AUTOPICK_LOG_GPU", "1 (default ON with --gpu)");
-	showOpt("RELION_VDAM_GPU_SYM", "1 (default ON)");
-	showOpt("RELION_SKIP_ALIGN_EXT", "1 (default ON)");
-	showOpt("RELION_E2_EXTENDED", "1 (default ON)");
+	showCategory("core");
+	oss << "\nCryo-ET / STA Runtime Controls:\n";
+	showCategory("sta");
+	oss << "\nCompanion Daemons & Regularizers:\n";
+	showCategory("companion");
 	oss << "\nWarp / WarpTools Out-of-Process Bridge:\n";
-	showOpt("WARP_ENV_PREFIX", "(auto-discovered)");
-	showOpt("RELION_WARP_BIN", "(auto-discovered)");
-	showOpt("RELION_WARP_MODEL_DIR", "(auto-discovered)");
-	showOpt("RELION_WARP_SCRATCH_DIR", "(auto local NVMe / tmp)");
-	showOpt("RELION_WARP_PYTHON", "(auto-discovered)");
-	showOpt("WARP_MODELS", "(not set)");
+	showCategory("warp");
 	oss << "\n";
 
 	int iwin = browser->value() - 1;

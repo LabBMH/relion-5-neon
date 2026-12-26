@@ -1034,7 +1034,7 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
    }
    node->prv = current;
    node->nxt = NULL;
-@@ -201,57 +146,114 @@
+@@ -201,57 +146,123 @@
    return node;
  }
  
@@ -1172,6 +1172,15 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
 +    free(header);
 +    exit(1);
 +  }
++  for (size_t vi = 0; vi < nvox; vi++){
++    if (!isfinite(header->data[vi])){
++      fprintf(stderr, "ERROR [SideSplitter]: Non-finite voxel (NaN/Inf) detected in input MRC '%s' (index %zu).\n", filename, vi);
++      fflush(stderr);
++      free(header->data);
++      free(header);
++      exit(2);
++    }
++  }
 +  if (header->n_xyz[0] <= 0) header->n_xyz[0] = header->n_crs[0];
 +  if (header->n_xyz[1] <= 0) header->n_xyz[1] = header->n_crs[1];
 +  if (header->n_xyz[2] <= 0) header->n_xyz[2] = header->n_crs[2];
@@ -1179,7 +1188,7 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
      header->length_xyz[0] = (float) header->n_xyz[0];
      header->length_xyz[1] = (float) header->n_xyz[1];
      header->length_xyz[2] = (float) header->n_xyz[2];
-@@ -259,52 +261,39 @@
+@@ -259,52 +270,46 @@
    return header;
  }
  
@@ -1220,6 +1229,13 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
 -  }
 -  header->d_mean = (float) (sum / total);
 +  size_t total = (size_t) size * (size_t) size * (size_t) size;
++  for (size_t vi = 0; vi < total; vi++){
++    if (!isfinite(vol[vi])){
++      fprintf(stderr, "ERROR [SideSplitter]: Non-finite voxel (NaN/Inf) detected in output MRC '%s' (index %zu); refusing to write corrupt map.\n", filename, vi);
++      fflush(stderr);
++      exit(2);
++    }
++  }
 +  double sum = 0.0;
 +  float d_min = (total > 0) ? vol[0] : 0.0f;
 +  float d_max = (total > 0) ? vol[0] : 0.0f;
@@ -1262,7 +1278,7 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
    if (!f){
      printf("Error writing %s - bad file handle\n", filename);
      exit(1);
-@@ -324,7 +313,7 @@
+@@ -324,7 +329,7 @@
    fwrite(&header->d_max,      4, 1,   f);
    fwrite(&header->d_mean,     4, 1,   f);
    fwrite(&header->ispg,       4, 1,   f);
@@ -1271,7 +1287,7 @@ diff -ruN tmp_orig/interact.c tmp_mod/interact.c
    fwrite(&header->extra,      4, 25,  f);
    fwrite(&header->ori_xyz,    4, 3,   f);
    fwrite(&header->map,        1, 4,   f);
-@@ -334,21 +323,42 @@
+@@ -334,21 +339,42 @@
    fwrite(&header->label,      1, 800, f);
  
    // Write data to file
@@ -1332,7 +1348,18 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
   *                                                                         
   * Authors: Chris Aylett                                                   
   *          Colin Palmer                                                   
-@@ -24,12 +24,16 @@
+@@ -24,12 +24,27 @@
++// Return non-zero when box dimension n has a residual prime factor > 7
++// (FFTW_ESTIMATE chooses degenerate O(p^2) plans on prime factors >= 11).
++static int has_large_prime_factor(int32_t n){
++  if (n <= 1) return 0;
++  while ((n % 2) == 0) n /= 2;
++  while ((n % 3) == 0) n /= 3;
++  while ((n % 5) == 0) n /= 5;
++  while ((n % 7) == 0) n /= 7;
++  return (n > 1);
++}
++
  // Main algorithm function
  int main(int argc, char **argv){
  
@@ -1353,7 +1380,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    // Read MRC inputs
    r_mrc *vol1 = read_mrc(args->vol1);
    r_mrc *vol2 = read_mrc(args->vol2);
-@@ -37,46 +41,121 @@
+@@ -37,46 +52,122 @@
    if (args->mask){
      mask = read_mrc(args->mask);
    } else {
@@ -1424,7 +1451,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
 +      free_mrc(vol2);
 +      free_mrc(mask);
 +      free(args);
-+      return 1;
++      return -gpu_rc;
 +    }
 +    printf("\n\t [SideSplitter Neon] Falling back to CPU OpenMP execution.\n");
 +    fflush(stdout);
@@ -1479,22 +1506,25 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
 +    return 1;
 +  }
 +
-+  // Make FFTW plans using FFTW_ESTIMATE (eliminates slow per-iteration FFTW_MEASURE stalls)
++  // Use FFTW_MEASURE when box has prime factors > 7 to avoid O(p^2) FFTW_ESTIMATE plans
++  const unsigned fftw_flags = has_large_prime_factor(xyz) ? FFTW_MEASURE : FFTW_ESTIMATE;
    printf("\n\t FFTW doing its thing - ");
    fflush(stdout);
 -  fftw_plan fft_ro1_ki1 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro1, ki1, FFTW_MEASURE);
-+  fftw_plan fft_ro1_ki1 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro1, ki1, FFTW_ESTIMATE);
++  fftw_plan fft_ro1_ki1 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro1, ki1, fftw_flags);
    printf("#");
    fflush(stdout);
-   fftw_plan fft_ro2_ki2 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro2, ki2, FFTW_ESTIMATE);
+-  fftw_plan fft_ro2_ki2 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro2, ki2, FFTW_ESTIMATE);
++  fftw_plan fft_ro2_ki2 = fftw_plan_dft_r2c_3d(xyz, xyz, xyz, ro2, ki2, fftw_flags);
    printf("#");
    fflush(stdout);
 -  fftw_plan fft_ko1_ri1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko1, ri1, FFTW_MEASURE);
-+  fftw_plan fft_ko1_ri1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko1, ri1, FFTW_ESTIMATE);
++  fftw_plan fft_ko1_ri1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko1, ri1, fftw_flags);
    printf("#");
    fflush(stdout);
-   fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, FFTW_ESTIMATE);
-@@ -100,14 +179,14 @@
+-  fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, FFTW_ESTIMATE);
++  fftw_plan fft_ko2_ri2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, ko2, ri2, fftw_flags);
+@@ -100,14 +191,14 @@
    // Apply masks in situ
    apply_mask(mask, ro1, nthread);
    apply_mask(mask, ro2, nthread);
@@ -1512,7 +1542,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    double maxres = get_spectrum(ki1, ki2, spec1, spec2, xyz, nthread);
  
    // Report FSC cut-off
-@@ -130,29 +209,31 @@
+@@ -130,29 +221,31 @@
    fftw_complex *inpk2 = NULL;
  
    if (args->rotf){
@@ -1552,7 +1582,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    double mean_p;
  
    // Noise suppression loop
-@@ -162,9 +243,8 @@
+@@ -162,9 +255,8 @@
    printf("\n\t # FSC indicates the Fourier Shell Correlation between half sets -\n\n");
    fflush(stdout);
  
@@ -1563,7 +1593,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
        lowpass_filter(ki1, ko1, tail, xyz, nthread);
        lowpass_filter(ki2, ko2, tail, xyz, nthread);
      } else {
-@@ -173,19 +253,22 @@
+@@ -173,19 +265,22 @@
      }
  
      tail->fsc = calc_fsc(ko1, ko2, xyz, nthread);
@@ -1592,7 +1622,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
      fflush(stdout);
  
      tail = extend_list(tail, mean_p);
-@@ -206,34 +289,26 @@
+@@ -206,34 +301,26 @@
    printf("\n\t # This should reach at least 1.0 but will preferably end up considerably higher -\n\n");
    fflush(stdout);
  
@@ -1629,14 +1659,16 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
      memset(oki1, 0, k_st);
      memset(oki2, 0, k_st);
  
-     fftw_plan fft_oki1_ori1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki1, ori1, FFTW_ESTIMATE);
-     fftw_plan fft_oki2_ori2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki2, ori2, FFTW_ESTIMATE);
+-    fftw_plan fft_oki1_ori1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki1, ori1, FFTW_ESTIMATE);
+-    fftw_plan fft_oki2_ori2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki2, ori2, FFTW_ESTIMATE);
 -  
++    fftw_plan fft_oki1_ori1 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki1, ori1, fftw_flags);
++    fftw_plan fft_oki2_ori2 = fftw_plan_dft_c2r_3d(xyz, xyz, xyz, oki2, ori2, fftw_flags);
 +
      do {
  
        lowpass_filter(ki1, ko1, tail, xyz, nthread);
-@@ -250,34 +325,66 @@
+@@ -250,34 +337,66 @@
  
        mean_p = taper_map(ri1, ri2, ro1, ro2, ori1, ori2, mask, tail, args, xyz, nthread);
  
@@ -1714,7 +1746,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    } else {
      do {
  
-@@ -289,13 +396,14 @@
+@@ -289,13 +408,14 @@
  
        mean_p = truncate_map(ri1, ri2, ro1, ro2, mask, tail, args, xyz, nthread);
  
@@ -1734,7 +1766,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
        }
  
      } while (1);
-@@ -314,9 +422,8 @@
+@@ -314,9 +434,8 @@
    printf("\n\t # Spectrum indicates the spectral power reapplied at the current resolution\n\n");
    fflush(stdout);
  
@@ -1745,7 +1777,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
        lowpass_filter(ki1, ko1, tail, xyz, nthread);
        lowpass_filter(ki2, ko2, tail, xyz, nthread);
      } else {
-@@ -329,15 +436,16 @@
+@@ -329,15 +448,16 @@
  
      reverse_norm(ri1, ri2, ro1, ro2, mask, tail, xyz, nthread);
  
@@ -1765,7 +1797,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    } while (1);
  
    // Apply masks in situ
-@@ -347,7 +455,8 @@
+@@ -347,7 +467,8 @@
    // Output final volume
    printf("\n\t Writing noise truncated MRC files\n");
    fflush(stdout);
@@ -1775,7 +1807,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
    if (!args->spec){
  
      fftw_execute(fft_ro1_ki1);
-@@ -360,13 +469,15 @@
+@@ -360,13 +481,15 @@
  
      fftw_execute(fft_ki1_ri1);
      fftw_execute(fft_ki2_ri2);
@@ -1797,7 +1829,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
      }
  
      write_mrc(vol1, ri1, name1, xyz);
-@@ -375,11 +486,10 @@
+@@ -375,11 +498,10 @@
    } else {
  
      // Renormalise maps
@@ -1813,7 +1845,7 @@ diff -ruN tmp_orig/main.c tmp_mod/main.c
      }
  
      write_mrc(vol1, ro1, name1, xyz);
-@@ -387,6 +497,29 @@
+@@ -387,6 +509,29 @@
  
    }
  
