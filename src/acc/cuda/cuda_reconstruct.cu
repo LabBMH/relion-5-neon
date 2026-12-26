@@ -7,6 +7,9 @@
  ***************************************************************************/
 #include "src/neon_env.h"
 #include "src/acc/cuda/cuda_reconstruct.h"
+#ifdef _CUDA_ENABLED
+#include "src/acc/cuda/cuda_ctf_optics.cuh"
+#endif
 #include "src/acc/settings.h"
 #include "src/error.h"
 
@@ -2780,7 +2783,7 @@ static constexpr double RECON_BP_PI = 3.141592653589793238462643383279502884;
 
 __device__ __forceinline__ int recon_round_away_from_zero(double x)
 {
-	return (x > 0.0) ? static_cast<int>(x + 0.5) : static_cast<int>(x - 0.5);
+	return cuda_optics::roundAwayFromZero(x);
 }
 
 __device__ __forceinline__ void recon_atomic_add_complex(cufftDoubleComplex *dst, double re, double im)
@@ -2922,15 +2925,7 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 
 	// shiftImageInFourierTransform
 	if (p.has_shift)
-	{
-		const double dotp = p.twopi_xshift * static_cast<double>(j) + p.twopi_yshift * static_cast<double>(y);
-		double sb, ca;
-		sincos(dotp, &sb, &ca);
-		const double nr = ca * val.x - sb * val.y;
-		const double ni = ca * val.y + sb * val.x;
-		val.x = nr;
-		val.y = ni;
-	}
+		cuda_optics::shiftPhaseCpx(val, p.twopi_xshift, p.twopi_yshift, j, y);
 
 	double weight_val = 1.0;
 	if (do_ctf)
@@ -2941,82 +2936,20 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 		// obsModel.demodulatePhase and divideByMtf (run inside if(do_ctf), before F2D *= Fctf)
 		if (valid_og)
 		{
-			if (d_phase_ptrs != NULL)
-			{
-				const cufftDoubleComplex *corr_arr = d_phase_ptrs[og];
-				if (corr_arr != NULL)
-				{
-					// Already pre-conjugated on upload: val *= conj(corr)
-					const cufftDoubleComplex c = corr_arr[idx2d];
-					const double nr = val.x * c.x - val.y * c.y;
-					const double ni = val.x * c.y + val.y * c.x;
-					val.x = nr;
-					val.y = ni;
-				}
-			}
-			if (d_mtf_ptrs != NULL && d_avg_mtf != NULL)
-			{
-				const double *mtf_arr = d_mtf_ptrs[og];
-				if (mtf_arr != NULL)
-				{
-					const double m = mtf_arr[idx2d];
-					const double am = d_avg_mtf[idx2d];
-					const double scale_mtf = (m > 0.0) ? (am / m) : 1.0;
-					val.x *= scale_mtf;
-					val.y *= scale_mtf;
-				}
-			}
+			cuda_optics::applyOddZernikeFP64(val, og, idx2d, d_phase_ptrs);
+			cuda_optics::applyMtfRatioFP64(val, og, idx2d, d_mtf_ptrs, d_avg_mtf, false);
 		}
 
 		// Exact FP64 CTF::getFftwImage(do_damping = true)
-		double fx_u = static_cast<double>(j) * p.inv_s_angpix;
-		double fy_u = static_cast<double>(y) * p.inv_s_angpix;
-		if (valid_og && d_og_has_mag != NULL && d_og_has_mag[og])
-		{
-			const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
-			const double xd = M[0] * fx_u + M[1] * fy_u;
-			const double yd = M[2] * fx_u + M[3] * fy_u;
-			fx_u = xd;
-			fy_u = yd;
-		}
-		const double u2 = fx_u * fx_u + fy_u * fy_u;
-		double gamma = p.K1_Axx * fx_u * fx_u + p.K1_2Axy * fx_u * fy_u + p.K1_Ayy * fy_u * fy_u
-		             + p.K2 * (u2 * u2) + p.gamma_const;
-		if (valid_og && d_gamma_ptrs != NULL)
-		{
-			const double *g_arr = d_gamma_ptrs[og];
-			if (g_arr != NULL)
-				gamma += g_arr[idx2d];
-		}
-
-		double ctf_val;
-		if (intact_ctf_first_peak && fabs(gamma) < (0.5 * RECON_BP_PI))
-			ctf_val = 1.0;
-		else
-			ctf_val = -sin(gamma);
-
-		if (p.dose >= 0.0)
-		{
-			if (u2 > 0.0)
-			{
-				const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-				ctf_val *= exp(-0.5 * p.dose / d0);
-			}
-		}
-		else if (p.K4 != 0.0)
-		{
-			ctf_val *= exp(p.K4 * u2);
-		}
-
-		if (ctf_phase_flipped)
-			ctf_val = fabs(ctf_val);
-		else if (only_flip_phases)
-			ctf_val = (ctf_val < 0.0) ? -1.0 : 1.0;
-
-		ctf_val *= p.scale;
-		// Exact match to RELION SGN(x) = ((x >= 0) ? 1 : -1) including -0.0 -> +1e-8
-		if (fabs(ctf_val) < 1e-8)
-			ctf_val = (ctf_val >= 0.0) ? 1e-8 : -1e-8;
+		const unsigned int ctf_flags = cuda_optics::CTF_FLAG_DAMPING
+		                             | cuda_optics::CTF_FLAG_APPLY_SCALE
+		                             | (intact_ctf_first_peak ? cuda_optics::CTF_FLAG_INTACT_FIRST_PEAK : 0u)
+		                             | (ctf_phase_flipped ? cuda_optics::CTF_FLAG_PHASE_FLIPPED : 0u)
+		                             | (only_flip_phases ? cuda_optics::CTF_FLAG_ONLY_FLIP_PHASES : 0u);
+		const double ctf_val = cuda_optics::evalCtf2DFp64(
+			cuda_optics::makeCtfEvalParamsFrom(p),
+			j, y, idx2d, og, valid_og,
+			d_gamma_ptrs, d_og_has_mag, d_og_mag, ctf_flags);
 
 		if (!p.ctf_premultiplied)
 		{
@@ -3157,15 +3090,7 @@ struct CudaBackproject2DContext
 	CudaBp2DParticleParams *h_params[2];
 
 	// Optics LUT device arrays
-	std::vector<double *> d_gamma_vec;
-	std::vector<cufftDoubleComplex *> d_phase_vec;
-	std::vector<double *> d_mtf_vec;
-	double **d_gamma_ptrs;
-	cufftDoubleComplex **d_phase_ptrs;
-	double **d_mtf_ptrs;
-	double *d_avg_mtf;
-	int *d_og_has_mag;
-	double *d_og_mag;
+	cuda_optics::CudaOpticsLutTable optics_luts;
 
 	CudaBackproject2DContext()
 		: sh(0), batch_cap(0), num_optics(0), vol_elems(0), slice_elems(0),
@@ -3173,9 +3098,7 @@ struct CudaBackproject2DContext
 		  has_prev_dev(false), prev_dev(0),
 		  stream(NULL), has_stream(false),
 		  plan_2d(0), has_plan(false), d_work(NULL),
-		  d_data(NULL), d_weight(NULL), d_real(NULL), d_fft(NULL), d_params(NULL),
-		  d_gamma_ptrs(NULL), d_phase_ptrs(NULL), d_mtf_ptrs(NULL),
-		  d_avg_mtf(NULL), d_og_has_mag(NULL), d_og_mag(NULL)
+		  d_data(NULL), d_weight(NULL), d_real(NULL), d_fft(NULL), d_params(NULL)
 	{
 		h2d_done[0] = h2d_done[1] = NULL;
 		has_event[0] = has_event[1] = false;
@@ -3209,15 +3132,7 @@ void cudaBackproject2DDestroy(CudaBackproject2DContext *ctx)
 	if (ctx->d_weight) { cudaFree(ctx->d_weight); ctx->d_weight = NULL; }
 	if (ctx->d_data) { cudaFree(ctx->d_data); ctx->d_data = NULL; }
 
-	for (double *p : ctx->d_gamma_vec) if (p) cudaFree(p);
-	for (cufftDoubleComplex *p : ctx->d_phase_vec) if (p) cudaFree(p);
-	for (double *p : ctx->d_mtf_vec) if (p) cudaFree(p);
-	if (ctx->d_gamma_ptrs) cudaFree(ctx->d_gamma_ptrs);
-	if (ctx->d_phase_ptrs) cudaFree(ctx->d_phase_ptrs);
-	if (ctx->d_mtf_ptrs) cudaFree(ctx->d_mtf_ptrs);
-	if (ctx->d_avg_mtf) cudaFree(ctx->d_avg_mtf);
-	if (ctx->d_og_has_mag) cudaFree(ctx->d_og_has_mag);
-	if (ctx->d_og_mag) cudaFree(ctx->d_og_mag);
+	ctx->optics_luts.freeAll();
 
 	if (ctx->has_stream) { cudaStreamDestroy(ctx->stream); ctx->has_stream = false; }
 
@@ -3485,127 +3400,24 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 		}
 	}
 
-	// Upload compact optics-group LUTs if needed
+	// Upload compact optics-group LUTs if needed (pre-conjugating phase_corr for demodulatePhase)
 	if (cfg.do_ctf && !cfg.do_ignore_optics && optics != NULL && ctx->num_optics > 0)
 	{
-		std::vector<int> h_has_mag(ctx->num_optics, 0);
-		std::vector<double> h_mag(static_cast<size_t>(ctx->num_optics) * 4, 0.0);
+		std::vector<cuda_optics::CudaOpticsHostView> views(static_cast<size_t>(ctx->num_optics));
 		for (int og = 0; og < ctx->num_optics; og++)
 		{
-			h_has_mag[og] = optics[og].has_mag;
-			h_mag[og * 4 + 0] = optics[og].m00;
-			h_mag[og * 4 + 1] = optics[og].m01;
-			h_mag[og * 4 + 2] = optics[og].m10;
-			h_mag[og * 4 + 3] = optics[og].m11;
+			views[og].gamma_offset = optics[og].gamma_offset;
+			views[og].phase_corr   = optics[og].phase_corr;
+			views[og].mtf_img      = optics[og].mtf_img;
+			views[og].has_mag      = optics[og].has_mag;
+			views[og].m00          = optics[og].m00;
+			views[og].m01          = optics[og].m01;
+			views[og].m10          = optics[og].m10;
+			views[og].m11          = optics[og].m11;
 		}
-		if (cudaMalloc(&ctx->d_og_has_mag, ctx->num_optics * sizeof(int)) != cudaSuccess ||
-			cudaMalloc(&ctx->d_og_mag, h_mag.size() * sizeof(double)) != cudaSuccess ||
-			cudaMemcpyAsync(ctx->d_og_has_mag, h_has_mag.data(), ctx->num_optics * sizeof(int), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-			cudaMemcpyAsync(ctx->d_og_mag, h_mag.data(), h_mag.size() * sizeof(double), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+		if (!ctx->optics_luts.upload(
+				views.data(), ctx->num_optics, lut_elems, true, true, cfg.avg_mtf, fail_reason))
 		{
-			fail_reason = "optics mag matrix upload failed";
-			cudaBackproject2DDestroy(ctx);
-			return NULL;
-		}
-
-		auto uploadRealLut = [&](const RFLOAT *src, double **dst_ptr) -> bool {
-			if (cudaMalloc(dst_ptr, lut_elems * sizeof(double)) != cudaSuccess)
-				return false;
-			if (sizeof(RFLOAT) == sizeof(double))
-			{
-				return cudaMemcpy(*dst_ptr, src, lut_elems * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-			}
-			std::vector<double> tmp(lut_elems);
-			for (size_t k = 0; k < lut_elems; k++)
-				tmp[k] = static_cast<double>(src[k]);
-			return cudaMemcpy(*dst_ptr, tmp.data(), lut_elems * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-		};
-
-		if (any_gamma)
-		{
-			ctx->d_gamma_vec.assign(ctx->num_optics, NULL);
-			for (int og = 0; og < ctx->num_optics; og++)
-			{
-				if (optics[og].gamma_offset && !uploadRealLut(optics[og].gamma_offset, &ctx->d_gamma_vec[og]))
-				{
-					fail_reason = "gammaOffset LUT upload failed";
-					cudaBackproject2DDestroy(ctx);
-					return NULL;
-				}
-			}
-			if (cudaMalloc(&ctx->d_gamma_ptrs, ctx->num_optics * sizeof(double *)) != cudaSuccess ||
-				cudaMemcpy(ctx->d_gamma_ptrs, ctx->d_gamma_vec.data(), ctx->num_optics * sizeof(double *), cudaMemcpyHostToDevice) != cudaSuccess)
-			{
-				fail_reason = "gammaOffset pointer table upload failed";
-				cudaBackproject2DDestroy(ctx);
-				return NULL;
-			}
-		}
-
-		if (any_phase)
-		{
-			ctx->d_phase_vec.assign(ctx->num_optics, NULL);
-			std::vector<cufftDoubleComplex> tmp_conj(lut_elems);
-			for (int og = 0; og < ctx->num_optics; og++)
-			{
-				if (optics[og].phase_corr)
-				{
-					// Pre-conjugate on upload to match obsModel.demodulatePhase: val *= corr.conj()
-					for (size_t k = 0; k < lut_elems; k++)
-					{
-						tmp_conj[k].x = static_cast<double>(optics[og].phase_corr[k].real);
-						tmp_conj[k].y = -static_cast<double>(optics[og].phase_corr[k].imag);
-					}
-					if (cudaMalloc(&ctx->d_phase_vec[og], lut_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
-						cudaMemcpy(ctx->d_phase_vec[og], tmp_conj.data(), lut_elems * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice) != cudaSuccess)
-					{
-						fail_reason = "phaseCorr LUT upload failed";
-						cudaBackproject2DDestroy(ctx);
-						return NULL;
-					}
-				}
-			}
-			if (cudaMalloc(&ctx->d_phase_ptrs, ctx->num_optics * sizeof(cufftDoubleComplex *)) != cudaSuccess ||
-				cudaMemcpy(ctx->d_phase_ptrs, ctx->d_phase_vec.data(), ctx->num_optics * sizeof(cufftDoubleComplex *), cudaMemcpyHostToDevice) != cudaSuccess)
-			{
-				fail_reason = "phaseCorr pointer table upload failed";
-				cudaBackproject2DDestroy(ctx);
-				return NULL;
-			}
-		}
-
-		if (any_mtf && cfg.avg_mtf)
-		{
-			if (!uploadRealLut(cfg.avg_mtf, &ctx->d_avg_mtf))
-			{
-				fail_reason = "avgMtf LUT upload failed";
-				cudaBackproject2DDestroy(ctx);
-				return NULL;
-			}
-			ctx->d_mtf_vec.assign(ctx->num_optics, NULL);
-			for (int og = 0; og < ctx->num_optics; og++)
-			{
-				if (optics[og].mtf_img && !uploadRealLut(optics[og].mtf_img, &ctx->d_mtf_vec[og]))
-				{
-					fail_reason = "mtf LUT upload failed";
-					cudaBackproject2DDestroy(ctx);
-					return NULL;
-				}
-			}
-			if (cudaMalloc(&ctx->d_mtf_ptrs, ctx->num_optics * sizeof(double *)) != cudaSuccess ||
-				cudaMemcpy(ctx->d_mtf_ptrs, ctx->d_mtf_vec.data(), ctx->num_optics * sizeof(double *), cudaMemcpyHostToDevice) != cudaSuccess)
-			{
-				fail_reason = "mtf pointer table upload failed";
-				cudaBackproject2DDestroy(ctx);
-				return NULL;
-			}
-		}
-
-		// Ensure all default-stream LUT uploads AND ctx->stream async mag-matrix copies finish
-		// before stack-local host vectors are destroyed and before non-blocking ctx->stream launches kernels.
-		if (cudaStreamSynchronize(0) != cudaSuccess || cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-		{
-			fail_reason = "optics LUT stream synchronization failed";
 			cudaBackproject2DDestroy(ctx);
 			return NULL;
 		}
@@ -3716,12 +3528,12 @@ bool cudaBackproject2DSubmitSlot(
 			ctx->d_params,
 			ctx->d_data,
 			ctx->d_weight,
-			ctx->d_gamma_ptrs,
-			ctx->d_phase_ptrs,
-			ctx->d_mtf_ptrs,
-			ctx->d_avg_mtf,
-			ctx->d_og_has_mag,
-			ctx->d_og_mag,
+			ctx->optics_luts.d_gamma_ptrs,
+			ctx->optics_luts.d_phase_ptrs,
+			ctx->optics_luts.d_mtf_ptrs,
+			ctx->optics_luts.d_avg_mtf,
+			ctx->optics_luts.d_og_has_mag,
+			ctx->optics_luts.d_og_mag,
 			ctx->num_optics,
 			n_particles,
 			ctx->cfg.box_size,
@@ -3750,12 +3562,12 @@ bool cudaBackproject2DSubmitSlot(
 			ctx->d_params,
 			ctx->d_data,
 			ctx->d_weight,
-			ctx->d_gamma_ptrs,
-			ctx->d_phase_ptrs,
-			ctx->d_mtf_ptrs,
-			ctx->d_avg_mtf,
-			ctx->d_og_has_mag,
-			ctx->d_og_mag,
+			ctx->optics_luts.d_gamma_ptrs,
+			ctx->optics_luts.d_phase_ptrs,
+			ctx->optics_luts.d_mtf_ptrs,
+			ctx->optics_luts.d_avg_mtf,
+			ctx->optics_luts.d_og_has_mag,
+			ctx->optics_luts.d_og_mag,
 			ctx->num_optics,
 			n_particles,
 			ctx->cfg.box_size,

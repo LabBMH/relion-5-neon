@@ -28,7 +28,7 @@
 #include "src/neon_env.h"
 #include "motion_helper.h"
 #include "motion_refiner.h"
-#include "m11_gp_motion_fit.h"
+#include "gp_motion_fit.h"
 #include "m11_fit_timers.h"
 #include "m11_fit_loader.h"
 #include "m11_fit_kernels.h"
@@ -1198,6 +1198,62 @@ void MotionEstimator::prepMicrographInternal(
 	}
 }
 
+namespace
+{
+	template <typename CcRealT>
+	std::vector<std::vector<d2Vector>> optimizeTracksWithGp(
+			const std::vector<std::vector<Image<CcRealT>>>& movieCC,
+			const std::vector<std::vector<d2Vector>>& inTracks,
+			double cc_pad,
+			double sig_vel_px, double sig_acc_px, double sig_div_px,
+			int maxEDs,
+			const std::vector<d2Vector>& positions,
+			const std::vector<d2Vector>& globComp,
+			int nthreads,
+			bool expKer,
+			int maxIters,
+			bool debugOpt,
+			double optEps,
+			const std::vector<std::vector<t2Vector<int>>>* cropOrigins,
+			bool* outOfBounds)
+	{
+		if (outOfBounds) *outOfBounds = false;
+		if (maxIters == 0) return inTracks;
+
+		const double eps = 1e-20;
+		if (sig_vel_px < eps) sig_vel_px = eps;
+		if (sig_div_px < eps) sig_div_px = eps;
+
+		const int pc = static_cast<int>(inTracks.size());
+		if (pc == 0) return std::vector<std::vector<d2Vector>>(0);
+
+		const int fc = static_cast<int>(inTracks[0].size());
+
+		GpMotionFit gpmf(movieCC, cc_pad, sig_vel_px, sig_div_px, sig_acc_px,
+		                 maxEDs, positions, globComp, nthreads, expKer, NULL, cropOrigins);
+
+		std::vector<double> initialCoeffs;
+		gpmf.posToParams(inTracks, initialCoeffs);
+
+		std::vector<double> optCoeffs = LBFGS::optimize(
+				initialCoeffs, gpmf, debugOpt, maxIters, optEps);
+		m11::fitStats().evals.fetch_add(gpmf.evaluations());
+
+		if (outOfBounds) *outOfBounds = gpmf.hadCropOutOfBounds();
+
+		std::vector<std::vector<d2Vector>> out(pc, std::vector<d2Vector>(fc));
+		gpmf.paramsToPos(optCoeffs, out);
+
+		for (int p = 0; p < pc; p++)
+		for (int f = 0; f < fc; f++)
+		{
+			out[p][f] += globComp[f];
+		}
+
+		return out;
+	}
+}
+
 std::vector<std::vector<d2Vector>> MotionEstimator::optimizeInternal(
 		const std::vector<std::vector<Image<double>>>& movieCC,
 		const std::vector<std::vector<gravis::d2Vector>>& inTracks,
@@ -1208,50 +1264,10 @@ std::vector<std::vector<d2Vector>> MotionEstimator::optimizeInternal(
 		const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins,
 		bool* outOfBounds) const
 {
-	if (outOfBounds) *outOfBounds = false;
-	if (maxIters == 0) return inTracks;
-
-	const double eps = 1e-20;
-
-	if (sig_vel_px < eps)
-	{
-		sig_vel_px = eps;
-	}
-
-	if (sig_div_px < eps)
-	{
-		sig_div_px = eps;
-	}
-
-	const int pc = inTracks.size();
-
-	if (pc == 0) return std::vector<std::vector<d2Vector>>(0);
-
-	const int fc = inTracks[0].size();
-
-	M11GpMotionFit gpmf(movieCC, cc_pad, sig_vel_px, sig_div_px, sig_acc_px,
-	                    maxEDs, positions, globComp, nthreads, expKer, cropOrigins);
-
-	std::vector<double> initialCoeffs;
-
-	gpmf.posToParams(inTracks, initialCoeffs);
-
-	std::vector<double> optCoeffs = LBFGS::optimize(
-				initialCoeffs, gpmf, debugOpt, maxIters, optEps);
-	m11::fitStats().evals.fetch_add(gpmf.evaluations());
-
-	if (outOfBounds) *outOfBounds = gpmf.hadCropOutOfBounds();
-
-	std::vector<std::vector<d2Vector>> out(pc, std::vector<d2Vector>(fc));
-	gpmf.paramsToPos(optCoeffs, out);
-
-	for (int p = 0; p < pc; p++)
-	for (int f = 0; f < fc; f++)
-	{
-		out[p][f] += globComp[f];
-	}
-
-	return out;
+	return optimizeTracksWithGp(
+		movieCC, inTracks, cc_pad, sig_vel_px, sig_acc_px, sig_div_px,
+		maxEDs, positions, globComp, nthreads, expKer, maxIters, debugOpt, optEps,
+		cropOrigins, outOfBounds);
 }
 
 std::vector<std::vector<d2Vector>> MotionEstimator::optimizeInternal(
@@ -1264,38 +1280,8 @@ std::vector<std::vector<d2Vector>> MotionEstimator::optimizeInternal(
 		const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins,
 		bool* outOfBounds) const
 {
-	if (outOfBounds) *outOfBounds = false;
-	if (maxIters == 0) return inTracks;
-
-	const double eps = 1e-20;
-	if (sig_vel_px < eps) sig_vel_px = eps;
-	if (sig_div_px < eps) sig_div_px = eps;
-
-	const int pc = inTracks.size();
-	if (pc == 0) return std::vector<std::vector<d2Vector>>(0);
-
-	const int fc = inTracks[0].size();
-
-	M11GpMotionFit gpmf(movieCC, cc_pad, sig_vel_px, sig_div_px, sig_acc_px,
-	                    maxEDs, positions, globComp, nthreads, expKer, cropOrigins);
-
-	std::vector<double> initialCoeffs;
-	gpmf.posToParams(inTracks, initialCoeffs);
-
-	std::vector<double> optCoeffs = LBFGS::optimize(
-				initialCoeffs, gpmf, debugOpt, maxIters, optEps);
-	m11::fitStats().evals.fetch_add(gpmf.evaluations());
-
-	if (outOfBounds) *outOfBounds = gpmf.hadCropOutOfBounds();
-
-	std::vector<std::vector<d2Vector>> out(pc, std::vector<d2Vector>(fc));
-	gpmf.paramsToPos(optCoeffs, out);
-
-	for (int p = 0; p < pc; p++)
-	for (int f = 0; f < fc; f++)
-	{
-		out[p][f] += globComp[f];
-	}
-
-	return out;
+	return optimizeTracksWithGp(
+		movieCC, inTracks, cc_pad, sig_vel_px, sig_acc_px, sig_div_px,
+		maxEDs, positions, globComp, nthreads, expKer, maxIters, debugOpt, optEps,
+		cropOrigins, outOfBounds);
 }

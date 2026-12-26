@@ -7,7 +7,7 @@
 #include "src/jaz/single_particle/interpolation.h"
 #include "src/jaz/single_particle/motion/m11_affinity.h"
 #include "src/jaz/single_particle/motion/m11_fit_loader.h"
-#include "src/jaz/single_particle/motion/m11_gp_motion_fit.h"
+#include "src/jaz/single_particle/motion/gp_motion_fit.h"
 #include "src/jaz/single_particle/motion/motion_estimator.h"
 #include "src/jaz/single_particle/motion/frame_recombiner.h"
 #include "tests/test_helpers.h"
@@ -301,15 +301,15 @@ TEST_CASE("CPU polishing engine: cropped-CC cubic eval & extreme coords safety",
 		const double refVal = Interpolation::cubicXY(fullD, x, y, 0, 0, true);
 		const gravis::d2Vector refGrad = Interpolation::cubicXYgrad(fullD, x, y, 0, 0, true);
 
-		const double gotValD = M11GpMotionFit::evalCubicCroppedSafe(cropD, x, y, ox, oy, oobD);
-		const gravis::d2Vector gotGradD = M11GpMotionFit::evalCubicGradCroppedSafe(cropD, x, y, ox, oy, oobD);
+		const double gotValD = GpMotionFit::evalCubicCroppedSafe(cropD, x, y, ox, oy, oobD);
+		const gravis::d2Vector gotGradD = GpMotionFit::evalCubicGradCroppedSafe(cropD, x, y, ox, oy, oobD);
 		REQUIRE_FALSE(oobD.load());
 		REQUIRE(std::abs(gotValD - refVal) < 1e-12);
 		REQUIRE(std::abs(gotGradD.x - refGrad.x) < 1e-12);
 		REQUIRE(std::abs(gotGradD.y - refGrad.y) < 1e-12);
 
-		const double gotValF = M11GpMotionFit::evalCubicCroppedSafe(cropF, x, y, ox, oy, oobF);
-		const gravis::d2Vector gotGradF = M11GpMotionFit::evalCubicGradCroppedSafe(cropF, x, y, ox, oy, oobF);
+		const double gotValF = GpMotionFit::evalCubicCroppedSafe(cropF, x, y, ox, oy, oobF);
+		const gravis::d2Vector gotGradF = GpMotionFit::evalCubicGradCroppedSafe(cropF, x, y, ox, oy, oobF);
 		REQUIRE_FALSE(oobF.load());
 		REQUIRE(std::abs(gotValF - refVal) < 1e-5);
 		REQUIRE(std::abs(gotGradF.x - refGrad.x) < 1e-5);
@@ -319,7 +319,7 @@ TEST_CASE("CPU polishing engine: cropped-CC cubic eval & extreme coords safety",
 	// Out-of-bounds stencil sets oob=true without crashing
 	{
 		std::atomic<bool> oob(false);
-		const double v = M11GpMotionFit::evalCubicCroppedSafe(cropD, ox + cropDim - 0.5, oy + 4.2, ox, oy, oob);
+		const double v = GpMotionFit::evalCubicCroppedSafe(cropD, ox + cropDim - 0.5, oy + 4.2, ox, oy, oob);
 		REQUIRE(oob.load());
 		REQUIRE(std::isfinite(v));
 	}
@@ -331,8 +331,8 @@ TEST_CASE("CPU polishing engine: cropped-CC cubic eval & extreme coords safety",
 	for (double bad : extremes)
 	{
 		std::atomic<bool> oob1(false), oob2(false);
-		const double v = M11GpMotionFit::evalCubicCroppedSafe(cropD, bad, 10.0, ox, oy, oob1);
-		const gravis::d2Vector g = M11GpMotionFit::evalCubicGradCroppedSafe(cropF, 10.0, bad, ox, oy, oob2);
+		const double v = GpMotionFit::evalCubicCroppedSafe(cropD, bad, 10.0, ox, oy, oob1);
+		const gravis::d2Vector g = GpMotionFit::evalCubicGradCroppedSafe(cropF, 10.0, bad, ox, oy, oob2);
 		REQUIRE(oob1.load());
 		REQUIRE(oob2.load());
 		REQUIRE(std::isnan(v));

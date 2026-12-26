@@ -72,8 +72,6 @@ void MlOptimiserCuda::a2ReleaseThread()
 		a2::stats().rescore_entries_total += h[2];
 		a2::stats().rescore_negative += h[3];
 	}
-	if (ts->lt != nullptr)
-		cublasLtDestroy(ts->lt);
 	if (ts->a0_hcnt != nullptr)
 		cudaFreeHost(ts->a0_hcnt);
 	if (ts->a0_ev != nullptr)
@@ -297,9 +295,6 @@ inline ThreadState *threadState(MlOptimiserCuda *inst)
 			{
 				ts->dstats = reinterpret_cast<unsigned long long *>(ts->ws->getPtr() + wsBytes);
 				HANDLE_ERROR(cudaMemsetAsync(ts->dstats, 0, 4 * sizeof(unsigned long long), cudaStreamPerThread));
-				if (relion_cuda::allowsVoltaPaths(inst->bundle->compute_capability_major) &&
-					a7::enabled() && cublasLtCreate(&ts->lt) != CUBLAS_STATUS_SUCCESS)
-					ts->lt = nullptr;
 			}
 		}
 		if (ts->failed)
@@ -1228,43 +1223,23 @@ void stageB(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, AccPtrFact
 						image_norm_kernel<<<T, 256, 0, st>>>(img_t, d_I, (int)T, (int)P, b);
 				}
 				LAUNCH_HANDLE_ERROR(cudaGetLastError());
-				const a7::Key k1{ts->device, (int)N, (int)O, (int)(2 * Pk), (int)(2 * Pk), (int)(2 * Pk), (int)N};
-				const a7::Key k2{ts->device, B, (int)O, (int)Pk, (int)Pk, (int)Pk, B};
-				const size_t a7ws = (size_t)4 << 20;
-				auto a7gemm = [&](const a7::Key &k, const float *A, const float *Bm, float *C) {
-					a7::Entry *en = nullptr, *ex = nullptr;
-					const a7::Plan p = ts->lt == nullptr ? a7::Plan::Default : a7::plan(k, en, ex);
-					switch (p)
-					{
-					case a7::Plan::Lt:
-						return a7::gemmLt(ts->h, ts->lt, en, k, A, Bm, C, ts->ws->getPtr(), a7ws, st);
-					case a7::Plan::Tune:
-					case a7::Plan::Verify:
-					{
-						CudaCustomAllocator::Alloc *scr = ts->allocator->tryAlloc(((size_t)k.ldc * k.n + 1) * sizeof(float), keepFreeBytes());
-						float *sp = scr ? reinterpret_cast<float *>(scr->getPtr()) : nullptr;
-						cublasStatus_t s = (p == a7::Plan::Tune) ?
-								a7::gemmTune(ts->h, ts->lt, en, ex, k, A, Bm, C, ts->ws->getPtr(), a7ws, st, sp) :
-								a7::gemmVerify(ts->h, ts->lt, en, ex, k, A, Bm, C, ts->ws->getPtr(), a7ws, st, sp);
-						if (scr) ts->allocator->deferFree(scr, st);
-						return s;
-					}
-					default:
-						a7::reg().callsDef += (ts->lt != nullptr);
-						return a7::gemmDefault(ts->h, k, A, Bm, C);
-					}
-				};
-				cublasStatus_t s1;
-				if (tf)
-				{
-					const float one = 1.f, zero = 0.f;
-					s1 = cublasGemmEx(ts->h, CUBLAS_OP_T, CUBLAS_OP_N, k1.m, k1.n, k1.k, &one, d_rhs, CUDA_R_32F, k1.lda,
-							pe->proj, CUDA_R_32F, k1.ldb, &zero, d_X, CUDA_R_32F, k1.ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT);
-					stats().a0_tf32_gemms++;
-				}
-				else
-					s1 = a7gemm(k1, reinterpret_cast<const float *>(d_rhs), reinterpret_cast<const float *>(pe->proj), d_X);
-				cublasStatus_t s2 = (s1 == CUBLAS_STATUS_SUCCESS) ? a7gemm(k2, d_w, pe->q, d_R) : s1;
+				const float one = 1.f, zero = 0.f;
+				const cublasComputeType_t ctype1 = tf ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+				cublasStatus_t s1 = cublasGemmEx(ts->h, CUBLAS_OP_T, CUBLAS_OP_N,
+						(int)N, (int)O, (int)(2 * Pk), &one,
+						d_rhs, CUDA_R_32F, (int)(2 * Pk),
+						pe->proj, CUDA_R_32F, (int)(2 * Pk),
+						&zero, d_X, CUDA_R_32F, (int)N,
+						ctype1, CUBLAS_GEMM_DEFAULT);
+				if (tf) stats().a0_tf32_gemms++;
+				cublasStatus_t s2 = (s1 == CUBLAS_STATUS_SUCCESS)
+						? cublasGemmEx(ts->h, CUBLAS_OP_T, CUBLAS_OP_N,
+								B, (int)O, (int)Pk, &one,
+								d_w, CUDA_R_32F, (int)Pk,
+								pe->q, CUDA_R_32F, (int)Pk,
+								&zero, d_R, CUDA_R_32F, B,
+								CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+						: s1;
 				if (s1 != CUBLAS_STATUS_SUCCESS || s2 != CUBLAS_STATUS_SUCCESS)
 				{
 					ok = false;
@@ -2658,7 +2633,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 					HANDLE_ERROR(cudaMemcpyAsync(d_fps,  h_fps.data(),     sizeof(const XFLOAT *) * (size_t)B, cudaMemcpyHostToDevice, st));
 				}
 
-				// Bypass a7::Registry for variable-O_u E2 GEMMs so autotuner is never thrashed
+				// Variable-O_u E2 GEMMs use default cuBLAS directly
 				const float one = 1.f, zero = 0.f;
 				cublasStatus_t gemm_st = CUBLAS_STATUS_SUCCESS;
 				if (use_twoband)

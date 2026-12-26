@@ -162,7 +162,6 @@ inline void logOnce(std::atomic<int> &flag, const char *msg)
 
 #if A2_COMPILED
 #include <cublas_v2.h>
-#include "src/acc/cuda/a7_lt.cuh"
 #include <mutex>
 #include <vector>
 #include <memory>
@@ -550,7 +549,6 @@ struct BundleCache
 struct ThreadState
 {
 	cublasHandle_t h = nullptr;
-	cublasLtHandle_t lt = nullptr;   // A7: tuned GEMM kernels (a7_lt.cuh); nullptr = default GEMM only
 	// A0 speed policy (results are exact either way): per-member rescoring counts of the last TF32 batch are copied
 	// to pinned memory; if >= 2 members overflowed the rescoring list (whole-slice direct rescoring, slower than the
 	// FP32 GEMM), the next a0FallbackBatches() batches of this thread use the FP32 GEMM, then TF32 is probed again.

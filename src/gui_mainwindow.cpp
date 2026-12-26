@@ -28,6 +28,127 @@
 #define STR(x) STR_HELPER(x)
 bool show_expand_stdout;
 
+namespace {
+
+struct NeonPresetParam
+{
+	const char *label;
+	const char *value;
+};
+
+struct NeonExternalPreset
+{
+	const char *menu_path;
+	int menu_flags;
+	bool is_warp_submenu;
+	const char *preset_title;
+	const char *tool_name;
+	const char *usage_hint;
+	NeonPresetParam params[10];
+};
+
+static const NeonExternalPreset kNeonExternalPresets[] = {
+	{
+		"Neon/Tools and Diagnostics/RECOVAR Continuous Heterogeneity...",
+		0, false,
+		"RECOVAR Continuous Heterogeneity", "recovar",
+		"1. On the Input tab, select Input particles (refined _data.star) and optional Input 3D mask (defaults to from_halfmaps if omitted).\n"
+		"2. On the Params tab, adjust zdim (>= 4 enforced automatically) and GPU ID (extra CLI flags can be placed in Running -> Additional arguments).\n"
+		"3. Click Run! Runs inside the isolated Python 3.11 recovar-neon JAX/CUDA environment.",
+		{{"zdim", "4"}, {"gpu", "0"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Orientation Rebalance (orient --rebalance)...",
+		0, false,
+		"Orientation Rebalance (orient --rebalance)", "rebalance",
+		"1. On the Input tab, select Input particles (refined _data.star).\n"
+		"2. On the Params tab, set sym, cap_multiplier (default 1.5), and optional target_n (0 = auto).\n"
+		"3. Click Run! Outputs particles_rebalanced.star as a pipeline Particle node.",
+		{{"sym", "C1"}, {"rank_by", "auto"}, {"bins", "200"}, {"cap_multiplier", "1.5"}, {"target_n", "0"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Post-Hoc spIsoNet Anisotropy Restore...",
+		FL_MENU_DIVIDER, false,
+		"Post-Hoc spIsoNet Anisotropy Restore", "posthoc_spisonet",
+		"1. On the Input tab, select Input 3D reference (*half1*.mrc - half2 is auto-paired!) and Input 3D mask.\n"
+		"2. On the Params tab, adjust epochs (default 5), n_subvolume (200), GPU ID, and optional calibrated angpix.\n"
+		"3. Click Run! Tip: you can also enable this directly inside any PostProcess job's Neon tab.",
+		{{"epochs", "5"}, {"n_subvolume", "200"}, {"gpu", "0"}, {"angpix", "-1"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Diagnostics: 3DFSC and Orientation Audit...",
+		0, false,
+		"3DFSC and Orientation Diagnostics", "diag_orient",
+		"1. On the Input tab, select Input 3D reference (*half1*.mrc), Input 3D mask, and/or Input particles (_data.star).\n"
+		"2. On the Params tab, set point-group symmetry (sym) and optional angpix.\n"
+		"3. Click Run! Writes neon_orient_diag.json and neon_orient_diag.png.",
+		{{"sym", "C1"}, {"angpix", "-1"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Diagnostics: Class3D Convergence Audit...",
+		0, false,
+		"Class3D Convergence Diagnostics", "diag_class3d",
+		"1. Select Input particles from a Class3D job (its directory is used automatically), OR fill class3d_dir on the Params tab.\n"
+		"2. Click Run! Computes per-iteration class switching, entropy, and P_max plots.",
+		{{"class3d_dir", ""}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Diagnostics: Per-Particle Scale Audit...",
+		0, false,
+		"Per-Particle Scale Audit", "diag_scale",
+		"1. On the Input tab, select Input particles (_data.star from a per-particle-scale run).\n"
+		"2. Click Run! Audits _rlnCtfScalefactor distribution, clustering, and correlation with defocus/class.",
+		{{NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/Diagnostics: CTF and Tilted-Ice Plane Audit...",
+		FL_MENU_DIVIDER, false,
+		"CTF and Tilted-Ice Plane Diagnostics", "diag_ctf",
+		"1. On the Input tab, select Input particles (particles.star or CtfRefine output).\n"
+		"2. On the Params tab, choose whether to fit robust Huber 2D tilted-ice planes (fit_planes=Yes/No), minimum particles per micrograph, and optional pixel size (-1 = from STAR).\n"
+		"3. Click Run! Writes ctf_diag.json and ctf_diag.png.",
+		{{"fit_planes", "Yes"}, {"min_particles_per_mic", "15"}, {"apix", "-1"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Tools and Diagnostics/CryoSPARC to STAR (pyem v0.69)...",
+		0, false,
+		"CryoSPARC to STAR (pyem v0.69)", "csparc2star",
+		"1. On the Params tab, enter cs_file (path to CryoSPARC .cs file) and optional passthrough .cs file (leave blank if unused).\n"
+		"2. Set copy_alpha / copy_anisomag to Yes if converting CryoSPARC per-particle scales or anisotropic mag.\n"
+		"3. Click Run! Outputs particles_converted.star as a pipeline Particle node.",
+		{{"cs_file", ""}, {"passthrough", ""}, {"copy_alpha", "No"}, {"copy_anisomag", "No"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Warp Tools/Standalone Contaminant-Masked Micrographs...",
+		0, true,
+		"Standalone Contaminant-Masked Micrographs", "warp_mask_micrographs",
+		"1. On the Input tab, select Input micrographs (corrected_micrographs.star).\n"
+		"2. On the Params tab, optionally provide masks_star (leave empty to auto-generate BoxNet3 contaminant masks), feather_angst (40 A cosine taper), fill_mode (mean or noise), and GPU ID.\n"
+		"3. Click Run! Outputs masked_micrographs.star + mask_map.json for external CTF estimation (CTFFIND / CryoSPARC) without altering original micrographs.",
+		{{"masks_star", ""}, {"mask_engine", "boxnet3"}, {"feather_angst", "40"}, {"fill_mode", "mean"}, {"max_mask_pct", "95"}, {"gpu", "0"}, {NULL, NULL}}
+	},
+	{
+		"Neon/Warp Tools/Import External Warp Folder for Polishing...",
+		0, true,
+		"Import External Warp Folder for Bayesian Polishing", "warp_import_polish",
+		"1. On the Params tab, enter warp_dir (external Windows Warp 1.0.9 or Linux WarpTools folder with *.xml & average/), movies_dir (raw movies), raw pixel size (angpix), and dose_per_frame.\n"
+		"2. Optionally select an external Warp particles.star on the Input tab (Input particles) to upgrade it to RELION-5 data_optics format.\n"
+		"3. Click Run! Emits corrected_micrographs.star + per-movie *_shifts.star ready directly for RELION Bayesian Polishing.",
+		{{"warp_dir", ""}, {"movies_dir", ""}, {"angpix", "0.885"}, {"dose_per_frame", "1.0"}, {"bin_factor", "1.0"}, {"voltage", "300"}, {"cs", "2.7"}, {"gainref", ""}, {NULL, NULL}}
+	},
+	{
+		"Neon/Warp Tools/Import Windows Warp 1.0.9 BoxNet2 Model...",
+		0, true,
+		"Import Windows Warp 1.0.9 BoxNet2 Model", "warp_boxnet2_import",
+		"1. On the Params tab, specify one source: import_dir (existing Windows Warp boxnet2models/ folder), msi (local Warp_1.0.9.msi), or url (direct archive/ONNX URL).\n"
+		"2. Leave target_dir blank to install into RELION_WARP_MODEL_DIR/boxnet2 (or ~/.cache/relion_neon/warp_models/boxnet2).\n"
+		"3. Click Run! Converts TensorFlow FrozenGraph/SavedModel to ONNXRuntime-GPU format asynchronously.",
+		{{"import_dir", ""}, {"msi", ""}, {"url", ""}, {"target_dir", ""}, {"model_name", "BoxNet2Mask_20180918"}, {"overwrite", "No"}, {NULL, NULL}}
+	}
+};
+
+} // anonymous namespace
+
 // The StdOutDisplay allows looking at the entire stdout or stderr file
 int StdOutDisplay::handle(int ev)
 {
@@ -490,19 +611,14 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar->add("Neon/Current Job Flags/Toggle Reuse Scratch (--reuse_scratch)", 0, cb_neon_toggle_reuse_scratch, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Current Job Flags/Toggle Blush Skip Spectral Trailing (Unsafe)...", 0, cb_neon_toggle_blush_skip_spectral, this);
 
-	menubar->add("Neon/Tools and Diagnostics/RECOVAR Continuous Heterogeneity...", 0, cb_neon_preset_recovar, this);
-	menubar->add("Neon/Tools and Diagnostics/Orientation Rebalance (orient --rebalance)...", 0, cb_neon_preset_rebalance, this);
-	menubar->add("Neon/Tools and Diagnostics/Post-Hoc spIsoNet Anisotropy Restore...", 0, cb_neon_preset_posthoc_spisonet, this, FL_MENU_DIVIDER);
-	menubar->add("Neon/Tools and Diagnostics/Diagnostics: 3DFSC and Orientation Audit...", 0, cb_neon_preset_diag_orient, this);
-	menubar->add("Neon/Tools and Diagnostics/Diagnostics: Class3D Convergence Audit...", 0, cb_neon_preset_diag_class3d, this);
-	menubar->add("Neon/Tools and Diagnostics/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this);
-	menubar->add("Neon/Tools and Diagnostics/Diagnostics: CTF and Tilted-Ice Plane Audit...", 0, cb_neon_preset_diag_ctf, this, FL_MENU_DIVIDER);
-	menubar->add("Neon/Tools and Diagnostics/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
+	for (const NeonExternalPreset &preset : kNeonExternalPresets)
+		if (!preset.is_warp_submenu)
+			menubar->add(preset.menu_path, 0, cb_neon_preset, this, preset.menu_flags);
 
 	menubar->add("Neon/Warp Tools/Probe Warp Environment and Models...", 0, cb_neon_warp_probe, this, FL_MENU_DIVIDER);
-	menubar->add("Neon/Warp Tools/Standalone Contaminant-Masked Micrographs...", 0, cb_neon_preset_warp_mask_mics, this);
-	menubar->add("Neon/Warp Tools/Import External Warp Folder for Polishing...", 0, cb_neon_preset_warp_import_polish, this);
-	menubar->add("Neon/Warp Tools/Import Windows Warp 1.0.9 BoxNet2 Model...", 0, cb_neon_preset_warp_boxnet2_import, this);
+	for (const NeonExternalPreset &preset : kNeonExternalPresets)
+		if (preset.is_warp_submenu)
+			menubar->add(preset.menu_path, 0, cb_neon_preset, this, preset.menu_flags);
 
 	menubar->add("Neon/UI Scale/100% (Compact)", 0, cb_neon_set_scale_100, this, FL_MENU_RADIO);
 	menubar->add("Neon/UI Scale/120% (Comfortable)", 0, cb_neon_set_scale_120, this, FL_MENU_RADIO);
@@ -3787,111 +3903,40 @@ void GuiMainWindow::loadNeonExternalPreset(const char *preset_title, const char 
 		fl_message("Loaded RELION-5 Neon preset: %s\n\n%s", preset_title, usage_hint);
 }
 
-void GuiMainWindow::cb_neon_preset_recovar(Fl_Widget*, void* v)
+void GuiMainWindow::cb_neon_preset(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("zdim", "4"));
-	params.push_back(std::make_pair("gpu", "0"));
-	T->loadNeonExternalPreset(
-		"RECOVAR Continuous Heterogeneity", "recovar", params,
-		"1. On the Input tab, select Input particles (refined _data.star) and optional Input 3D mask (defaults to from_halfmaps if omitted).\n"
-		"2. On the Params tab, adjust zdim (>= 4 enforced automatically) and GPU ID (extra CLI flags can be placed in Running -> Additional arguments).\n"
-		"3. Click Run! Runs inside the isolated Python 3.11 recovar-neon JAX/CUDA environment.");
-}
+	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL)
+		return;
+	char path_buf[512];
+	path_buf[0] = '\0';
+	const char *clicked_path = NULL;
+	if (T->menubar->item_pathname(path_buf, sizeof(path_buf), T->menubar->mvalue()) == 0)
+		clicked_path = (path_buf[0] == '/') ? (path_buf + 1) : path_buf;
+	const char *clicked_label = T->menubar->mvalue()->label();
 
-void GuiMainWindow::cb_neon_preset_rebalance(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("sym", "C1"));
-	params.push_back(std::make_pair("rank_by", "auto"));
-	params.push_back(std::make_pair("bins", "200"));
-	params.push_back(std::make_pair("cap_multiplier", "1.5"));
-	params.push_back(std::make_pair("target_n", "0"));
-	T->loadNeonExternalPreset(
-		"Orientation Rebalance (orient --rebalance)", "rebalance", params,
-		"1. On the Input tab, select Input particles (refined _data.star).\n"
-		"2. On the Params tab, set sym, cap_multiplier (default 1.5), and optional target_n (0 = auto).\n"
-		"3. Click Run! Outputs particles_rebalanced.star as a pipeline Particle node.");
-}
-
-void GuiMainWindow::cb_neon_preset_posthoc_spisonet(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("epochs", "5"));
-	params.push_back(std::make_pair("n_subvolume", "200"));
-	params.push_back(std::make_pair("gpu", "0"));
-	params.push_back(std::make_pair("angpix", "-1"));
-	T->loadNeonExternalPreset(
-		"Post-Hoc spIsoNet Anisotropy Restore", "posthoc_spisonet", params,
-		"1. On the Input tab, select Input 3D reference (*half1*.mrc - half2 is auto-paired!) and Input 3D mask.\n"
-		"2. On the Params tab, adjust epochs (default 5), n_subvolume (200), GPU ID, and optional calibrated angpix.\n"
-		"3. Click Run! Tip: you can also enable this directly inside any PostProcess job's Neon tab.");
-}
-
-void GuiMainWindow::cb_neon_preset_diag_orient(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("sym", "C1"));
-	params.push_back(std::make_pair("angpix", "-1"));
-	T->loadNeonExternalPreset(
-		"3DFSC and Orientation Diagnostics", "diag_orient", params,
-		"1. On the Input tab, select Input 3D reference (*half1*.mrc), Input 3D mask, and/or Input particles (_data.star).\n"
-		"2. On the Params tab, set point-group symmetry (sym) and optional angpix.\n"
-		"3. Click Run! Writes neon_orient_diag.json and neon_orient_diag.png.");
-}
-
-void GuiMainWindow::cb_neon_preset_diag_class3d(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("class3d_dir", ""));
-	T->loadNeonExternalPreset(
-		"Class3D Convergence Diagnostics", "diag_class3d", params,
-		"1. Select Input particles from a Class3D job (its directory is used automatically), OR fill class3d_dir on the Params tab.\n"
-		"2. Click Run! Computes per-iteration class switching, entropy, and P_max plots.");
-}
-
-void GuiMainWindow::cb_neon_preset_diag_scale(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	T->loadNeonExternalPreset(
-		"Per-Particle Scale Audit", "diag_scale", params,
-		"1. On the Input tab, select Input particles (_data.star from a per-particle-scale run).\n"
-		"2. Click Run! Audits _rlnCtfScalefactor distribution, clustering, and correlation with defocus/class.");
-}
-
-void GuiMainWindow::cb_neon_preset_diag_ctf(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("fit_planes", "Yes"));
-	params.push_back(std::make_pair("min_particles_per_mic", "15"));
-	params.push_back(std::make_pair("apix", "-1"));
-	T->loadNeonExternalPreset(
-		"CTF and Tilted-Ice Plane Diagnostics", "diag_ctf", params,
-		"1. On the Input tab, select Input particles (particles.star or CtfRefine output).\n"
-		"2. On the Params tab, choose whether to fit robust Huber 2D tilted-ice planes (fit_planes=Yes/No), minimum particles per micrograph, and optional pixel size (-1 = from STAR).\n"
-		"3. Click Run! Writes ctf_diag.json and ctf_diag.png.");
-}
-
-void GuiMainWindow::cb_neon_preset_csparc2star(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("cs_file", ""));
-	params.push_back(std::make_pair("passthrough", ""));
-	params.push_back(std::make_pair("copy_alpha", "No"));
-	params.push_back(std::make_pair("copy_anisomag", "No"));
-	T->loadNeonExternalPreset(
-		"CryoSPARC to STAR (pyem v0.69)", "csparc2star", params,
-		"1. On the Params tab, enter cs_file (path to CryoSPARC .cs file) and optional passthrough .cs file (leave blank if unused).\n"
-		"2. Set copy_alpha / copy_anisomag to Yes if converting CryoSPARC per-particle scales or anisotropic mag.\n"
-		"3. Click Run! Outputs particles_converted.star as a pipeline Particle node.");
+	for (const NeonExternalPreset &preset : kNeonExternalPresets)
+	{
+		bool matched = (clicked_path != NULL && std::strcmp(clicked_path, preset.menu_path) == 0);
+		if (!matched && clicked_label != NULL)
+		{
+			const char *slash = std::strrchr(preset.menu_path, '/');
+			const char *leaf = slash ? (slash + 1) : preset.menu_path;
+			matched = (std::strcmp(clicked_label, leaf) == 0);
+		}
+		if (matched)
+		{
+			std::vector<std::pair<std::string, std::string> > params;
+			for (const NeonPresetParam &p : preset.params)
+			{
+				if (p.label == NULL)
+					break;
+				params.push_back(std::make_pair(p.label, p.value));
+			}
+			T->loadNeonExternalPreset(preset.preset_title, preset.tool_name, params, preset.usage_hint);
+			return;
+		}
+	}
 }
 
 void GuiMainWindow::cb_neon_warp_probe(Fl_Widget*, void* v)
@@ -3918,59 +3963,6 @@ void GuiMainWindow::cb_neon_warp_probe(Fl_Widget*, void* v)
 	    << "  ./scripts/install_relion_neon.sh --tools warp\n"
 	    << "or ./neon_tools/warp/install_warp_env.sh --from-source\n";
 	ShowHelpText info(oss.str().c_str());
-}
-
-void GuiMainWindow::cb_neon_preset_warp_mask_mics(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("masks_star", ""));
-	params.push_back(std::make_pair("mask_engine", "boxnet3"));
-	params.push_back(std::make_pair("feather_angst", "40"));
-	params.push_back(std::make_pair("fill_mode", "mean"));
-	params.push_back(std::make_pair("max_mask_pct", "95"));
-	params.push_back(std::make_pair("gpu", "0"));
-	T->loadNeonExternalPreset(
-		"Standalone Contaminant-Masked Micrographs", "warp_mask_micrographs", params,
-		"1. On the Input tab, select Input micrographs (corrected_micrographs.star).\n"
-		"2. On the Params tab, optionally provide masks_star (leave empty to auto-generate BoxNet3 contaminant masks), feather_angst (40 A cosine taper), fill_mode (mean or noise), and GPU ID.\n"
-		"3. Click Run! Outputs masked_micrographs.star + mask_map.json for external CTF estimation (CTFFIND / CryoSPARC) without altering original micrographs.");
-}
-
-void GuiMainWindow::cb_neon_preset_warp_import_polish(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("warp_dir", ""));
-	params.push_back(std::make_pair("movies_dir", ""));
-	params.push_back(std::make_pair("angpix", "0.885"));
-	params.push_back(std::make_pair("dose_per_frame", "1.0"));
-	params.push_back(std::make_pair("bin_factor", "1.0"));
-	params.push_back(std::make_pair("voltage", "300"));
-	params.push_back(std::make_pair("cs", "2.7"));
-	params.push_back(std::make_pair("gainref", ""));
-	T->loadNeonExternalPreset(
-		"Import External Warp Folder for Bayesian Polishing", "warp_import_polish", params,
-		"1. On the Params tab, enter warp_dir (external Windows Warp 1.0.9 or Linux WarpTools folder with *.xml & average/), movies_dir (raw movies), raw pixel size (angpix), and dose_per_frame.\n"
-		"2. Optionally select an external Warp particles.star on the Input tab (Input particles) to upgrade it to RELION-5 data_optics format.\n"
-		"3. Click Run! Emits corrected_micrographs.star + per-movie *_shifts.star ready directly for RELION Bayesian Polishing.");
-}
-
-void GuiMainWindow::cb_neon_preset_warp_boxnet2_import(Fl_Widget*, void* v)
-{
-	GuiMainWindow *T = (GuiMainWindow*)v;
-	std::vector<std::pair<std::string, std::string> > params;
-	params.push_back(std::make_pair("import_dir", ""));
-	params.push_back(std::make_pair("msi", ""));
-	params.push_back(std::make_pair("url", ""));
-	params.push_back(std::make_pair("target_dir", ""));
-	params.push_back(std::make_pair("model_name", "BoxNet2Mask_20180918"));
-	params.push_back(std::make_pair("overwrite", "No"));
-	T->loadNeonExternalPreset(
-		"Import Windows Warp 1.0.9 BoxNet2 Model", "warp_boxnet2_import", params,
-		"1. On the Params tab, specify one source: import_dir (existing Windows Warp boxnet2models/ folder), msi (local Warp_1.0.9.msi), or url (direct archive/ONNX URL).\n"
-		"2. Leave target_dir blank to install into RELION_WARP_MODEL_DIR/boxnet2 (or ~/.cache/relion_neon/warp_models/boxnet2).\n"
-		"3. Click Run! Converts TensorFlow FrozenGraph/SavedModel to ONNXRuntime-GPU format asynchronously.");
 }
 
 void GuiMainWindow::cb_quit(Fl_Widget* o, void* v)

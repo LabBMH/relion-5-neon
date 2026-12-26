@@ -95,6 +95,9 @@ endif()
 set(CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Prevent Eigen internal OpenMP GEMM from oversubscribing concurrent micrograph workers
+# or changing GEMM blocking across --j thread counts (RELION manages OpenMP explicitly).
+add_definitions(-DEIGEN_DONT_PARALLELIZE)
 
 set(C_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 99)
@@ -228,17 +231,17 @@ if(CUDA)
 
         add_definitions(-D_CUDA_ENABLED)
 
-        option(A2_BATCH "Compile the A2 batched global coarse scorer (cuBLAS/cuBLASLt)" ON)
+        option(A2_BATCH "Compile the A2 batched global coarse scorer (cuBLAS)" ON)
         option(PASCAL_FP32_GEMM "Opt in to experimental FP32 batched coarse scoring on Pascal" OFF)
         set(RELION_A2_BATCH_ENABLED OFF)
-        if (A2_BATCH AND NOT DoublePrec_ACC AND TARGET CUDA::cublas AND TARGET CUDA::cublasLt
+        if (A2_BATCH AND NOT DoublePrec_ACC AND TARGET CUDA::cublas
             AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.1")
             set(RELION_A2_BATCH_ENABLED ON)
             add_definitions(-DRELION_A2_BATCH_ENABLED)
             if (PASCAL_FP32_GEMM)
                 add_definitions(-DRELION_PASCAL_FP32_GEMM)
             endif()
-            message(STATUS "A2 batched coarse scorer compiled in (cuBLAS + cuBLASLt, runtime GPU dispatch)")
+            message(STATUS "A2 batched coarse scorer compiled in (cuBLAS, runtime GPU dispatch)")
         else()
             message(STATUS "A2 batched coarse scorer compiled out (A2_BATCH=${A2_BATCH}, DoublePrec_ACC=${DoublePrec_ACC}, CUDA ${CUDAToolkit_VERSION})")
         endif()
@@ -886,6 +889,10 @@ if (EXISTS "${CMAKE_SOURCE_DIR}/src/tomography_python_programs/__init__.py")
              PATTERN "*.pyc" EXCLUDE)
 endif()
 
+if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/gui_tool.py")
+    install( FILES ${CMAKE_SOURCE_DIR}/neon_tools/gui_tool.py
+             DESTINATION share/relion/neon_tools)
+endif()
 if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/neon_diag/__main__.py")
     install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/neon_diag
              DESTINATION share/relion/neon_tools

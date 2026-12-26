@@ -20,7 +20,6 @@
 
 #include "motion_estimator.h"
 #include "motion_helper.h"
-#include "m11_gp_motion_fit.h"
 #include "m11_fit_loader.h"
 #include "m11_fit_timers.h"
 #include "m11_omp_error.h"

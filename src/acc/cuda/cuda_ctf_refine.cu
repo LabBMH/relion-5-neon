@@ -11,6 +11,7 @@
 
 #ifdef _CUDA_ENABLED
 
+#include "src/acc/cuda/cuda_ctf_optics.cuh"
 #include "src/acc/cuda/cuda_reconstruct.h"
 #include "src/acc/settings.h"
 #include "src/error.h"
@@ -44,136 +45,6 @@ __device__ __forceinline__ double ctf_atomic_add_double(double *addr, double val
 	} while (assumed != old);
 	return __longlong_as_double(old);
 #endif
-}
-
-__device__ __forceinline__ cufftDoubleComplex ldg_cpx(const cufftDoubleComplex *ptr)
-{
-	cufftDoubleComplex v;
-	v.x = __ldg(&ptr->x);
-	v.y = __ldg(&ptr->y);
-	return v;
-}
-
-__device__ __forceinline__ cufftDoubleComplex lin_interp_cpx(
-	double a, const cufftDoubleComplex &l, const cufftDoubleComplex &h)
-{
-	cufftDoubleComplex out;
-	out.x = l.x + (h.x - l.x) * a;
-	out.y = l.y + (h.y - l.y) * a;
-	return out;
-}
-
-__device__ __forceinline__ cufftDoubleComplex sub_cpx(
-	const cufftDoubleComplex &a, const cufftDoubleComplex &b)
-{
-	cufftDoubleComplex out;
-	out.x = a.x - b.x;
-	out.y = a.y - b.y;
-	return out;
-}
-
-__device__ __forceinline__ cufftDoubleComplex mul_cpx(
-	const cufftDoubleComplex &a, const cufftDoubleComplex &b)
-{
-	cufftDoubleComplex out;
-	out.x = a.x * b.x - a.y * b.y;
-	out.y = a.x * b.y + a.y * b.x;
-	return out;
-}
-
-// Exact IEEE-754 FP64 match to CTF::getFftwImage(do_abs=false, do_only_flip=false,
-// do_intact_until=false, do_damping=true, do_ctf_padding=false, do_intact_after=false)
-__device__ __forceinline__ double eval_ctf_fp64(
-	const CudaCtfParticleParams &p,
-	int xi, int yi, int box_size, int sh, int idx2d,
-	const double * const *d_gamma_ptrs,
-	const int *d_og_has_mag,
-	const double *d_og_mag)
-{
-	const int og = p.og_idx;
-	const int y_log = (yi <= box_size / 2) ? yi : (yi - box_size);
-	double fx = static_cast<double>(xi) * p.inv_s_angpix;
-	double fy = static_cast<double>(y_log) * p.inv_s_angpix;
-
-	if (d_og_has_mag != NULL && d_og_has_mag[og])
-	{
-		const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
-		const double xd = M[0] * fx + M[1] * fy;
-		const double yd = M[2] * fx + M[3] * fy;
-		fx = xd;
-		fy = yd;
-	}
-
-	const double u2 = fx * fx + fy * fy;
-	double gamma = p.K1_Axx * fx * fx + p.K1_2Axy * fx * fy + p.K1_Ayy * fy * fy
-	             + p.K2 * (u2 * u2) + p.gamma_const;
-	if (d_gamma_ptrs != NULL)
-	{
-		const double *g_arr = d_gamma_ptrs[og];
-		if (g_arr != NULL)
-			gamma += __ldg(&g_arr[idx2d]);
-	}
-
-	double retval = -sin(gamma);
-
-	if (p.dose >= 0.0)
-	{
-		if (u2 > 0.0)
-		{
-			const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-			retval *= exp(-0.5 * p.dose / d0);
-		}
-	}
-	else if (p.K4 != 0.0)
-	{
-		retval *= exp(p.K4 * u2);
-	}
-
-	retval *= p.scale;
-
-	// Exact match to RELION SGN(x) = ((x >= 0) ? 1 : -1)
-	if (fabs(retval) < 1e-8)
-		retval = (retval >= 0.0) ? 1e-8 : -1e-8;
-
-	return retval;
-}
-
-// Exact IEEE-754 FP64 match to CTF::getFftwImage(do_damping=false, scale=1.0) used by BFactorRefiner
-__device__ __forceinline__ double eval_ctf_bfac_fp64(
-	const CudaCtfParticleParams &p,
-	int xi, int yi, int box_size, int idx2d,
-	const double * const *d_gamma_ptrs,
-	const int *d_og_has_mag,
-	const double *d_og_mag)
-{
-	const int og = p.og_idx;
-	const int y_log = (yi <= box_size / 2) ? yi : (yi - box_size);
-	double fx = static_cast<double>(xi) * p.inv_s_angpix;
-	double fy = static_cast<double>(y_log) * p.inv_s_angpix;
-
-	if (d_og_has_mag != NULL && d_og_has_mag[og])
-	{
-		const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
-		const double xd = M[0] * fx + M[1] * fy;
-		const double yd = M[2] * fx + M[3] * fy;
-		fx = xd;
-		fy = yd;
-	}
-
-	const double u2 = fx * fx + fy * fy;
-	double gamma = p.K1_Axx * fx * fx + p.K1_2Axy * fx * fy + p.K1_Ayy * fy * fy
-	             + p.K2 * (u2 * u2) + p.gamma_const;
-	if (d_gamma_ptrs != NULL)
-	{
-		const double *g_arr = d_gamma_ptrs[og];
-		if (g_arr != NULL)
-			gamma += __ldg(&g_arr[idx2d]);
-	}
-
-	double retval = -sin(gamma);
-	if (fabs(retval) < 1e-8)
-		retval = (retval >= 0.0) ? 1e-8 : -1e-8;
-	return retval;
 }
 
 // PERF-05: Patch only the updated per-particle CTF scalar fields in resident d_params.
@@ -249,9 +120,13 @@ __global__ void k_accumulateBfactorRadialFP64(
 		}
 		const int yi = idx / sh;
 		const int xi = idx - yi * sh;
-		const double c = eval_ctf_bfac_fp64(p, xi, yi, box_size, idx, d_gamma_ptrs, d_og_has_mag, d_og_mag);
-		const cufftDoubleComplex zobs = ldg_cpx(&obs_p[idx]);
-		const cufftDoubleComplex zprd = ldg_cpx(&prd_p[idx]);
+		const int y_log = (yi <= box_size / 2) ? yi : (yi - box_size);
+		const double c = cuda_optics::evalCtf2DFp64(
+			cuda_optics::makeCtfEvalParamsFrom(p),
+			xi, y_log, idx, p.og_idx, true,
+			d_gamma_ptrs, d_og_has_mag, d_og_mag, cuda_optics::CTF_FLAG_NONE);
+		const cufftDoubleComplex zobs = cuda_optics::ldgCpx(&obs_p[idx]);
+		const cufftDoubleComplex zprd = cuda_optics::ldgCpx(&prd_p[idx]);
 		const double pr = c * zprd.x;
 		const double pi = c * zprd.y;
 		ctf_atomic_add_double(&t_out[ri], wp * (pr * pr + pi * pi));
@@ -287,14 +162,7 @@ __global__ void k_normalizeAndShiftObsFP64(
 	if (p.has_shift)
 	{
 		const int y = (yi < sh) ? yi : (yi - box_size);
-		const double dotp = p.twopi_xshift * static_cast<double>(xi)
-		                  + p.twopi_yshift * static_cast<double>(y);
-		double sb, ca;
-		sincos(dotp, &sb, &ca);
-		const double nr = ca * v.x - sb * v.y;
-		const double ni = ca * v.y + sb * v.x;
-		v.x = nr;
-		v.y = ni;
+		cuda_optics::shiftPhaseCpx(v, p.twopi_xshift, p.twopi_yshift, xi, y);
 	}
 
 	d_obs[flat] = v;
@@ -348,61 +216,9 @@ __global__ void k_project3DSliceFP64(
 		const double r_ref_2 = xp * xp + yp * yp + zp * zp;
 		if (r_ref_2 <= static_cast<double>(r_max_ref_2))
 		{
-			const bool is_neg_x = (xp < 0.0);
-			if (is_neg_x)
-			{
-				xp = -xp;
-				yp = -yp;
-				zp = -zp;
-			}
-
-			const double x_fl = floor(xp);
-			const int x0 = static_cast<int>(x_fl);
-			const double fx = xp - x_fl;
-			const int x1 = x0 + 1;
-
-			const double y_fl = floor(yp);
-			const double fy = yp - y_fl;
-			const int y0 = static_cast<int>(y_fl) - vol_start_y;
-			const int y1 = y0 + 1;
-
-			const double z_fl = floor(zp);
-			const double fz = zp - z_fl;
-			const int z0 = static_cast<int>(z_fl) - vol_start_z;
-			const int z1 = z0 + 1;
-
-			if (x0 >= 0 && x1 < vol_xdim && y0 >= 0 && y1 < vol_ydim && z0 >= 0 && z1 < vol_zdim)
-			{
-				const cufftDoubleComplex *vol = (p.half_idx == 0) ? d_proj0 : d_proj1;
-				const size_t xs = static_cast<size_t>(vol_xdim);
-				const size_t ys = static_cast<size_t>(vol_ydim);
-
-				const size_t z0y0 = (static_cast<size_t>(z0) * ys + static_cast<size_t>(y0)) * xs;
-				const size_t z0y1 = (static_cast<size_t>(z0) * ys + static_cast<size_t>(y1)) * xs;
-				const size_t z1y0 = (static_cast<size_t>(z1) * ys + static_cast<size_t>(y0)) * xs;
-				const size_t z1y1 = (static_cast<size_t>(z1) * ys + static_cast<size_t>(y1)) * xs;
-
-				const cufftDoubleComplex d000 = ldg_cpx(&vol[z0y0 + static_cast<size_t>(x0)]);
-				const cufftDoubleComplex d001 = ldg_cpx(&vol[z0y0 + static_cast<size_t>(x1)]);
-				const cufftDoubleComplex d010 = ldg_cpx(&vol[z0y1 + static_cast<size_t>(x0)]);
-				const cufftDoubleComplex d011 = ldg_cpx(&vol[z0y1 + static_cast<size_t>(x1)]);
-				const cufftDoubleComplex d100 = ldg_cpx(&vol[z1y0 + static_cast<size_t>(x0)]);
-				const cufftDoubleComplex d101 = ldg_cpx(&vol[z1y0 + static_cast<size_t>(x1)]);
-				const cufftDoubleComplex d110 = ldg_cpx(&vol[z1y1 + static_cast<size_t>(x0)]);
-				const cufftDoubleComplex d111 = ldg_cpx(&vol[z1y1 + static_cast<size_t>(x1)]);
-
-				const cufftDoubleComplex dx00 = lin_interp_cpx(fx, d000, d001);
-				const cufftDoubleComplex dx01 = lin_interp_cpx(fx, d100, d101);
-				const cufftDoubleComplex dx10 = lin_interp_cpx(fx, d010, d011);
-				const cufftDoubleComplex dx11 = lin_interp_cpx(fx, d110, d111);
-				const cufftDoubleComplex dxy0 = lin_interp_cpx(fy, dx00, dx10);
-				const cufftDoubleComplex dxy1 = lin_interp_cpx(fy, dx01, dx11);
-				raw = lin_interp_cpx(fz, dxy0, dxy1);
-
-				// Exact Friedel conjugate (re, -im)
-				if (is_neg_x)
-					raw.y = -raw.y;
-			}
+			const cufftDoubleComplex *vol = (p.half_idx == 0) ? d_proj0 : d_proj1;
+			cuda_optics::sample3DTrilinearFP64(
+				vol, xp, yp, zp, vol_xdim, vol_ydim, vol_zdim, vol_start_y, vol_start_z, raw);
 		}
 	}
 
@@ -417,7 +233,7 @@ __global__ void k_project3DSliceFP64(
 	{
 		cufftDoubleComplex valT = raw;
 		if (corr_arr != NULL)
-			valT = mul_cpx(valT, ldg_cpx(&corr_arr[idx2d]));
+			valT = cuda_optics::mulCpx(valT, cuda_optics::ldgCpx(&corr_arr[idx2d]));
 		if (mtf_arr != NULL)
 		{
 			valT.x *= mtf_val;
@@ -1370,12 +1186,7 @@ __global__ __launch_bounds__(256, 2) void k_accumulateTiltPixelStationaryFP64(
 			double fx = dxi * cur_inv_s_ap;
 			double fy = dy_log * cur_inv_s_ap;
 			if (has_mag_cur)
-			{
-				const double xd = m00_cur * fx + m01_cur * fy;
-				const double yd = m10_cur * fx + m11_cur * fy;
-				fx = xd;
-				fy = yd;
-			}
+				cuda_optics::applyAnisoMagFP64(fx, fy, m00_cur, m01_cur, m10_cur, m11_cur);
 			fx2 = fx * fx;
 			fxfy = fx * fy;
 			fy2 = fy * fy;
@@ -1384,30 +1195,10 @@ __global__ __launch_bounds__(256, 2) void k_accumulateTiltPixelStationaryFP64(
 			d0_valid = false;
 		}
 
-		double gamma = p.K1_Axx * fx2 + p.K1_2Axy * fxfy + p.K1_Ayy * fy2
-		             + p.K2 * u4 + p.gamma_const + goff_cur;
-		double c = -sin(gamma);
-
-		if (p.dose >= 0.0)
-		{
-			if (u2 > 0.0)
-			{
-				if (!d0_valid)
-				{
-					d0_cur = 0.245 * pow(u2, -0.8325) + 2.81;
-					d0_valid = true;
-				}
-				c *= exp(-0.5 * p.dose / d0_cur);
-			}
-		}
-		else if (p.K4 != 0.0)
-		{
-			c *= exp(p.K4 * u2);
-		}
-
-		c *= p.scale;
-		if (fabs(c) < 1e-8)
-			c = (c >= 0.0) ? 1e-8 : -1e-8;
+		const double c = cuda_optics::evalCtfFromPrecomputedFreqFP64(
+			cuda_optics::makeCtfEvalParamsFrom(p),
+			fx2, fxfy, fy2, u2, u4, goff_cur, d0_cur, d0_valid,
+			cuda_optics::CTF_FLAG_DAMPING | cuda_optics::CTF_FLAG_APPLY_SCALE);
 
 		const size_t flat = static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d);
 		const cufftDoubleComplex vx = d_predNT[flat];
@@ -1492,12 +1283,7 @@ __global__ __launch_bounds__(256, 2) void k_accumulateAberrPixelStationaryFP64(
 			double fx = dxi * cur_inv_s_ap;
 			double fy = dyf * cur_inv_s_ap;
 			if (has_mag_cur)
-			{
-				const double xd = m00_cur * fx + m01_cur * fy;
-				const double yd = m10_cur * fx + m11_cur * fy;
-				fx = xd;
-				fy = yd;
-			}
+				cuda_optics::applyAnisoMagFP64(fx, fy, m00_cur, m01_cur, m10_cur, m11_cur);
 			fx2 = fx * fx;
 			fxfy = fx * fy;
 			fy2 = fy * fy;
@@ -1505,8 +1291,8 @@ __global__ __launch_bounds__(256, 2) void k_accumulateAberrPixelStationaryFP64(
 			u4 = u2 * u2;
 		}
 
-		const double gamma_i = p.K1_Axx * fx2 + p.K1_2Axy * fxfy + p.K1_Ayy * fy2
-		                     + p.K2 * u4 + p.gamma_const;
+		const double gamma_i = cuda_optics::evalCtfGammaFromFreqFP64(
+			cuda_optics::makeCtfEvalParamsFrom(p), fx2, fxfy, fy2, u4, 0.0);
 		double sg, cg;
 		sincos(gamma_i, &sg, &cg);
 
@@ -1612,7 +1398,7 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 			goff_cur = (g_arr != NULL) ? __ldg(&g_arr[idx2d]) : 0.0;
 			const cufftDoubleComplex *corr_arr = (d_phase_ptrs != NULL) ? d_phase_ptrs[og] : NULL;
 			has_corr_cur = (corr_arr != NULL);
-			if (has_corr_cur) corr_cur = ldg_cpx(&corr_arr[idx2d]);
+			if (has_corr_cur) corr_cur = cuda_optics::ldgCpx(&corr_arr[idx2d]);
 			const double *mtf_arr = (d_mtf_ptrs != NULL) ? d_mtf_ptrs[og] : NULL;
 			has_mtf_cur = (mtf_arr != NULL);
 			if (has_mtf_cur) mtf_cur = __ldg(&mtf_arr[idx2d]);
@@ -1663,36 +1449,36 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 		const size_t z1y0 = (static_cast<size_t>(z1) * ys + static_cast<size_t>(y0)) * xs;
 		const size_t z1y1 = (static_cast<size_t>(z1) * ys + static_cast<size_t>(y1)) * xs;
 
-		const cufftDoubleComplex v000 = ldg_cpx(&vol[z0y0 + static_cast<size_t>(x0)]);
-		const cufftDoubleComplex v001 = ldg_cpx(&vol[z0y0 + static_cast<size_t>(x1)]);
-		const cufftDoubleComplex v010 = ldg_cpx(&vol[z0y1 + static_cast<size_t>(x0)]);
-		const cufftDoubleComplex v011 = ldg_cpx(&vol[z0y1 + static_cast<size_t>(x1)]);
-		const cufftDoubleComplex v100 = ldg_cpx(&vol[z1y0 + static_cast<size_t>(x0)]);
-		const cufftDoubleComplex v101 = ldg_cpx(&vol[z1y0 + static_cast<size_t>(x1)]);
-		const cufftDoubleComplex v110 = ldg_cpx(&vol[z1y1 + static_cast<size_t>(x0)]);
-		const cufftDoubleComplex v111 = ldg_cpx(&vol[z1y1 + static_cast<size_t>(x1)]);
+		const cufftDoubleComplex v000 = cuda_optics::ldgCpx(&vol[z0y0 + static_cast<size_t>(x0)]);
+		const cufftDoubleComplex v001 = cuda_optics::ldgCpx(&vol[z0y0 + static_cast<size_t>(x1)]);
+		const cufftDoubleComplex v010 = cuda_optics::ldgCpx(&vol[z0y1 + static_cast<size_t>(x0)]);
+		const cufftDoubleComplex v011 = cuda_optics::ldgCpx(&vol[z0y1 + static_cast<size_t>(x1)]);
+		const cufftDoubleComplex v100 = cuda_optics::ldgCpx(&vol[z1y0 + static_cast<size_t>(x0)]);
+		const cufftDoubleComplex v101 = cuda_optics::ldgCpx(&vol[z1y0 + static_cast<size_t>(x1)]);
+		const cufftDoubleComplex v110 = cuda_optics::ldgCpx(&vol[z1y1 + static_cast<size_t>(x0)]);
+		const cufftDoubleComplex v111 = cuda_optics::ldgCpx(&vol[z1y1 + static_cast<size_t>(x1)]);
 
-		const cufftDoubleComplex v00 = lin_interp_cpx(fx_i, v000, v001);
-		const cufftDoubleComplex v10 = lin_interp_cpx(fx_i, v100, v101);
-		const cufftDoubleComplex v01 = lin_interp_cpx(fx_i, v010, v011);
-		const cufftDoubleComplex v11 = lin_interp_cpx(fx_i, v110, v111);
+		const cufftDoubleComplex v00 = cuda_optics::linInterpCpx(fx_i, v000, v001);
+		const cufftDoubleComplex v10 = cuda_optics::linInterpCpx(fx_i, v100, v101);
+		const cufftDoubleComplex v01 = cuda_optics::linInterpCpx(fx_i, v010, v011);
+		const cufftDoubleComplex v11 = cuda_optics::linInterpCpx(fx_i, v110, v111);
 
-		const cufftDoubleComplex v0 = lin_interp_cpx(fy_i, v00, v01);
-		const cufftDoubleComplex v1 = lin_interp_cpx(fy_i, v10, v11);
+		const cufftDoubleComplex v0 = cuda_optics::linInterpCpx(fy_i, v00, v01);
+		const cufftDoubleComplex v1 = cuda_optics::linInterpCpx(fy_i, v10, v11);
 
-		const cufftDoubleComplex v00_dx = sub_cpx(v001, v000);
-		const cufftDoubleComplex v10_dx = sub_cpx(v101, v100);
-		const cufftDoubleComplex v01_dx = sub_cpx(v011, v010);
-		const cufftDoubleComplex v11_dx = sub_cpx(v111, v110);
-		const cufftDoubleComplex v0_dx = lin_interp_cpx(fy_i, v00_dx, v01_dx);
-		const cufftDoubleComplex v1_dx = lin_interp_cpx(fy_i, v10_dx, v11_dx);
-		cufftDoubleComplex v_dx = lin_interp_cpx(fz_i, v0_dx, v1_dx);
+		const cufftDoubleComplex v00_dx = cuda_optics::subCpx(v001, v000);
+		const cufftDoubleComplex v10_dx = cuda_optics::subCpx(v101, v100);
+		const cufftDoubleComplex v01_dx = cuda_optics::subCpx(v011, v010);
+		const cufftDoubleComplex v11_dx = cuda_optics::subCpx(v111, v110);
+		const cufftDoubleComplex v0_dx = cuda_optics::linInterpCpx(fy_i, v00_dx, v01_dx);
+		const cufftDoubleComplex v1_dx = cuda_optics::linInterpCpx(fy_i, v10_dx, v11_dx);
+		cufftDoubleComplex v_dx = cuda_optics::linInterpCpx(fz_i, v0_dx, v1_dx);
 
-		const cufftDoubleComplex v0_dy = sub_cpx(v01, v00);
-		const cufftDoubleComplex v1_dy = sub_cpx(v11, v10);
-		cufftDoubleComplex v_dy = lin_interp_cpx(fz_i, v0_dy, v1_dy);
+		const cufftDoubleComplex v0_dy = cuda_optics::subCpx(v01, v00);
+		const cufftDoubleComplex v1_dy = cuda_optics::subCpx(v11, v10);
+		cufftDoubleComplex v_dy = cuda_optics::linInterpCpx(fz_i, v0_dy, v1_dy);
 
-		cufftDoubleComplex v_dz = sub_cpx(v1, v0);
+		cufftDoubleComplex v_dz = cuda_optics::subCpx(v1, v0);
 
 		if (is_neg_x)
 		{
@@ -1709,8 +1495,8 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 
 		if (has_corr_cur)
 		{
-			gx = mul_cpx(gx, corr_cur);
-			gy = mul_cpx(gy, corr_cur);
+			gx = cuda_optics::mulCpx(gx, corr_cur);
+			gy = cuda_optics::mulCpx(gy, corr_cur);
 		}
 		if (has_mtf_cur)
 		{
@@ -1724,12 +1510,7 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 			double fx = x * cur_inv_s_ap;
 			double fy = dy_log * cur_inv_s_ap;
 			if (has_mag_cur)
-			{
-				const double xd = m00_cur * fx + m01_cur * fy;
-				const double yd = m10_cur * fx + m11_cur * fy;
-				fx = xd;
-				fy = yd;
-			}
+				cuda_optics::applyAnisoMagFP64(fx, fy, m00_cur, m01_cur, m10_cur, m11_cur);
 			fx2 = fx * fx;
 			fxfy = fx * fy;
 			fy2 = fy * fy;
@@ -1738,30 +1519,10 @@ __global__ __launch_bounds__(256, 2) void k_accumulateMagPixelStationaryFP64(
 			d0_valid = false;
 		}
 
-		double gamma = p.K1_Axx * fx2 + p.K1_2Axy * fxfy + p.K1_Ayy * fy2
-		             + p.K2 * u4 + p.gamma_const + goff_cur;
-		double c = -sin(gamma);
-
-		if (p.dose >= 0.0)
-		{
-			if (u2 > 0.0)
-			{
-				if (!d0_valid)
-				{
-					d0_cur = 0.245 * pow(u2, -0.8325) + 2.81;
-					d0_valid = true;
-				}
-				c *= exp(-0.5 * p.dose / d0_cur);
-			}
-		}
-		else if (p.K4 != 0.0)
-		{
-			c *= exp(p.K4 * u2);
-		}
-
-		c *= p.scale;
-		if (fabs(c) < 1e-8)
-			c = (c >= 0.0) ? 1e-8 : -1e-8;
+		const double c = cuda_optics::evalCtfFromPrecomputedFreqFP64(
+			cuda_optics::makeCtfEvalParamsFrom(p),
+			fx2, fxfy, fy2, u2, u4, goff_cur, d0_cur, d0_valid,
+			cuda_optics::CTF_FLAG_DAMPING | cuda_optics::CTF_FLAG_APPLY_SCALE);
 
 		const size_t flat = static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d);
 		const cufftDoubleComplex vx = d_predT[flat];
@@ -1921,14 +1682,7 @@ struct CudaCtfRefineContext
 	bool h2d_pending[2] = {false, false};
 
 	// Optics LUTs
-	std::vector<double *> d_gamma_vec;
-	std::vector<cufftDoubleComplex *> d_phase_vec;
-	std::vector<double *> d_mtf_vec;
-	double **d_gamma_ptrs = NULL;
-	cufftDoubleComplex **d_phase_ptrs = NULL;
-	double **d_mtf_ptrs = NULL;
-	int *d_og_has_mag = NULL;
-	double *d_og_mag = NULL;
+	cuda_optics::CudaOpticsLutTable optics_luts;
 
 	// Defocus compact extraction & optional GPU L-BFGS
 	int *d_og_n_active = NULL;
@@ -2032,14 +1786,7 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	if (ctx->d_ctf_updates) cudaFree(ctx->d_ctf_updates);
 	if (ctx->d_params) cudaFree(ctx->d_params);
 
-	for (double *p : ctx->d_gamma_vec) if (p) cudaFree(p);
-	for (cufftDoubleComplex *p : ctx->d_phase_vec) if (p) cudaFree(p);
-	for (double *p : ctx->d_mtf_vec) if (p) cudaFree(p);
-	if (ctx->d_gamma_ptrs) cudaFree(ctx->d_gamma_ptrs);
-	if (ctx->d_phase_ptrs) cudaFree(ctx->d_phase_ptrs);
-	if (ctx->d_mtf_ptrs) cudaFree(ctx->d_mtf_ptrs);
-	if (ctx->d_og_has_mag) cudaFree(ctx->d_og_has_mag);
-	if (ctx->d_og_mag) cudaFree(ctx->d_og_mag);
+	ctx->optics_luts.freeAll();
 
 	if (ctx->d_og_n_active) cudaFree(ctx->d_og_n_active);
 	for (int *p : ctx->d_active_pix_vec) if (p) cudaFree(p);
@@ -2417,65 +2164,25 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 	}
 
 	// Upload optics LUTs
-	ctx->d_gamma_vec.assign(num_optics, NULL);
-	ctx->d_phase_vec.assign(num_optics, NULL);
-	ctx->d_mtf_vec.assign(num_optics, NULL);
-	std::vector<int> h_has_mag(num_optics, 0);
-	std::vector<double> h_mag(static_cast<size_t>(num_optics) * 4, 0.0);
-
-	for (int og = 0; og < num_optics; og++)
 	{
-		if (optics[og].gamma_offset)
+		std::vector<cuda_optics::CudaOpticsHostView> views(static_cast<size_t>(num_optics));
+		for (int og = 0; og < num_optics; og++)
 		{
-			if (cudaMalloc(&ctx->d_gamma_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(double)) != cudaSuccess ||
-			    !uploadRfloatToDouble(ctx->d_gamma_vec[og], optics[og].gamma_offset, static_cast<size_t>(ctx->n2d), ctx->stream))
-			{
-				fail_reason = "failed to upload gamma_offset LUT";
-				cudaCtfRefineDestroy(ctx);
-				return NULL;
-			}
+			views[og].gamma_offset = optics[og].gamma_offset;
+			views[og].phase_corr   = optics[og].phase_corr;
+			views[og].mtf_img      = optics[og].mtf_img;
+			views[og].has_mag      = optics[og].has_mag;
+			views[og].m00          = optics[og].m00;
+			views[og].m01          = optics[og].m01;
+			views[og].m10          = optics[og].m10;
+			views[og].m11          = optics[og].m11;
 		}
-		if (optics[og].phase_corr)
+		if (!ctx->optics_luts.upload(
+				views.data(), num_optics, static_cast<size_t>(ctx->n2d), false, false, NULL, fail_reason))
 		{
-			if (cudaMalloc(&ctx->d_phase_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(cufftDoubleComplex)) != cudaSuccess ||
-			    !uploadComplexToDouble(ctx->d_phase_vec[og], optics[og].phase_corr, static_cast<size_t>(ctx->n2d), ctx->stream))
-			{
-				fail_reason = "failed to upload phase_corr LUT";
-				cudaCtfRefineDestroy(ctx);
-				return NULL;
-			}
+			cudaCtfRefineDestroy(ctx);
+			return NULL;
 		}
-		if (optics[og].mtf_img)
-		{
-			if (cudaMalloc(&ctx->d_mtf_vec[og], static_cast<size_t>(ctx->n2d) * sizeof(double)) != cudaSuccess ||
-			    !uploadRfloatToDouble(ctx->d_mtf_vec[og], optics[og].mtf_img, static_cast<size_t>(ctx->n2d), ctx->stream))
-			{
-				fail_reason = "failed to upload mtf_img LUT";
-				cudaCtfRefineDestroy(ctx);
-				return NULL;
-			}
-		}
-		h_has_mag[og] = optics[og].has_mag;
-		h_mag[static_cast<size_t>(og) * 4 + 0] = optics[og].m00;
-		h_mag[static_cast<size_t>(og) * 4 + 1] = optics[og].m01;
-		h_mag[static_cast<size_t>(og) * 4 + 2] = optics[og].m10;
-		h_mag[static_cast<size_t>(og) * 4 + 3] = optics[og].m11;
-	}
-
-	if (cudaMalloc(&ctx->d_gamma_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
-	    cudaMalloc(&ctx->d_phase_ptrs, static_cast<size_t>(num_optics) * sizeof(cufftDoubleComplex *)) != cudaSuccess ||
-	    cudaMalloc(&ctx->d_mtf_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
-	    cudaMalloc(&ctx->d_og_has_mag, static_cast<size_t>(num_optics) * sizeof(int)) != cudaSuccess ||
-	    cudaMalloc(&ctx->d_og_mag, static_cast<size_t>(num_optics) * 4ULL * sizeof(double)) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_gamma_ptrs, ctx->d_gamma_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_phase_ptrs, ctx->d_phase_vec.data(), static_cast<size_t>(num_optics) * sizeof(cufftDoubleComplex *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_mtf_ptrs, ctx->d_mtf_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_og_has_mag, h_has_mag.data(), static_cast<size_t>(num_optics) * sizeof(int), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_og_mag, h_mag.data(), static_cast<size_t>(num_optics) * 4ULL * sizeof(double), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
-	{
-		fail_reason = "failed to upload optics pointer tables";
-		cudaCtfRefineDestroy(ctx);
-		return NULL;
 	}
 
 	// Upload Defocus compact extraction tables (+ GPU L-BFGS / diagnostics buffers)
@@ -2935,7 +2642,7 @@ bool cudaCtfRefineRunObsAndPred(
 	{
 		k_project3DSliceFP64<<<grid, block_x, 0, ctx->stream>>>(
 			ctx->d_proj0, ctx->d_proj1, ctx->d_params,
-			ctx->d_phase_ptrs, ctx->d_mtf_ptrs,
+			ctx->optics_luts.d_phase_ptrs, ctx->optics_luts.d_mtf_ptrs,
 			dst_predT, dst_predNT,
 			n_particles, ctx->cfg.box_size, ctx->sh,
 			ctx->cfg.vol_xdim, ctx->cfg.vol_ydim, ctx->cfg.vol_zdim,
@@ -3049,9 +2756,9 @@ bool cudaCtfRefineAccumulateBfactor(
 		ctx->d_obs,
 		ctx->d_predT,
 		ctx->d_params,
-		ctx->d_gamma_ptrs,
-		ctx->d_og_has_mag,
-		ctx->d_og_mag,
+		ctx->optics_luts.d_gamma_ptrs,
+		ctx->optics_luts.d_og_has_mag,
+		ctx->optics_luts.d_og_mag,
 		ctx->d_bfac_fw_ptrs,
 		ctx->d_bfac_ri_ptrs,
 		ctx->d_bfac_r_ptrs,
@@ -3537,7 +3244,7 @@ bool cudaCtfRefineAccumulateEstimators(
 		const cufftDoubleComplex *pred_for_tilt = ctx->any_odd_zernike ? ctx->d_predNT : ctx->d_predT;
 		k_accumulateTiltPixelStationaryFP64<<<grid, block_x, 0, ctx->stream>>>(
 			ctx->d_obs, pred_for_tilt, ctx->d_params,
-			ctx->d_gamma_ptrs, ctx->d_og_has_mag, ctx->d_og_mag,
+			ctx->optics_luts.d_gamma_ptrs, ctx->optics_luts.d_og_has_mag, ctx->optics_luts.d_og_mag,
 			ctx->d_tilt_xy_ptrs, ctx->d_tilt_w_ptrs,
 			n_particles, ctx->cfg.box_size, ctx->sh);
 	}
@@ -3546,7 +3253,7 @@ bool cudaCtfRefineAccumulateEstimators(
 	{
 		k_accumulateAberrPixelStationaryFP64<<<grid, block_x, 0, ctx->stream>>>(
 			ctx->d_obs, ctx->d_predT, ctx->d_params,
-			ctx->d_og_has_mag, ctx->d_og_mag,
+			ctx->optics_luts.d_og_has_mag, ctx->optics_luts.d_og_mag,
 			ctx->d_aberr_ptrs,
 			n_particles, ctx->cfg.box_size, ctx->sh);
 	}
@@ -3556,8 +3263,8 @@ bool cudaCtfRefineAccumulateEstimators(
 		k_accumulateMagPixelStationaryFP64<<<grid, block_x, 0, ctx->stream>>>(
 			ctx->d_proj0, ctx->d_proj1,
 			ctx->d_obs, ctx->d_predT, ctx->d_params,
-			ctx->d_gamma_ptrs, ctx->d_phase_ptrs, ctx->d_mtf_ptrs,
-			ctx->d_og_has_mag, ctx->d_og_mag,
+			ctx->optics_luts.d_gamma_ptrs, ctx->optics_luts.d_phase_ptrs, ctx->optics_luts.d_mtf_ptrs,
+			ctx->optics_luts.d_og_has_mag, ctx->optics_luts.d_og_mag,
 			ctx->d_mag_ptrs,
 			n_particles, ctx->cfg.box_size, ctx->sh,
 			ctx->cfg.vol_xdim, ctx->cfg.vol_ydim, ctx->cfg.vol_zdim,

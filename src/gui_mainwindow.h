@@ -379,18 +379,8 @@ private:
     void loadNeonExternalPreset(const char *preset_title, const char *tool_name,
                                 const std::vector<std::pair<std::string, std::string> > &params,
                                 const char *usage_hint);
-    static void cb_neon_preset_recovar(Fl_Widget*, void*);
-    static void cb_neon_preset_rebalance(Fl_Widget*, void*);
-    static void cb_neon_preset_diag_orient(Fl_Widget*, void*);
-    static void cb_neon_preset_diag_class3d(Fl_Widget*, void*);
-    static void cb_neon_preset_diag_scale(Fl_Widget*, void*);
-    static void cb_neon_preset_diag_ctf(Fl_Widget*, void*);
-    static void cb_neon_preset_posthoc_spisonet(Fl_Widget*, void*);
-    static void cb_neon_preset_csparc2star(Fl_Widget*, void*);
+    static void cb_neon_preset(Fl_Widget*, void*);
     static void cb_neon_warp_probe(Fl_Widget*, void*);
-    static void cb_neon_preset_warp_mask_mics(Fl_Widget*, void*);
-    static void cb_neon_preset_warp_import_polish(Fl_Widget*, void*);
-    static void cb_neon_preset_warp_boxnet2_import(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_daemon(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_keep_files(Fl_Widget*, void*);
     static void cb_neon_set_blush_precision(Fl_Widget*, void*);

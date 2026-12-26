@@ -5172,15 +5172,13 @@ void getAllSquaredDifferencesFine(
 	}
 
 #ifdef _CUDA_ENABLED
-	const bool fd1_top = NEON_ENV_CACHED_FLAG("RELION_FD1", true);
-	const int fd3_mode_top = NEON_ENV_CACHED_MODE("RELION_H13_FD3", 1, 2);
 #ifndef ACC_DOUBLE_PRECISION
 	const int fd2_mode_top = fd2fine::mode();
 #else
 	const int fd2_mode_top = 0;
 #endif
 	const bool tomo_reuse_jobs_fine = (op.is_tomo && sp.nr_images > 1 && tomoRefineOptMode() > 0 &&
-			!use_pps_fine && !(fd1_top && fd3_mode_top == 2));
+			!use_pps_fine);
 	const size_t per_img_eulers_bytes_fine = 9 * FineProjectionData.orientationNumAllClasses * sizeof(XFLOAT);
 	const bool tomo_batch_eulers_fine = (tomo_batch_trans_fine && tomo_reuse_jobs_fine &&
 			per_img_eulers_bytes_fine > 0 &&
@@ -5192,7 +5190,7 @@ void getAllSquaredDifferencesFine(
 		tomoAllEulersFine.allAlloc();
 	}
 	const bool tomo_no_inter_tilt_sync_fine = (tomo_batch_trans_fine && tomo_batch_eulers_fine &&
-			fd2_mode_top != 2 && fd3_mode_top != 2 && tomoRefineOptMode() == 1);
+			fd2_mode_top != 2 && tomoRefineOptMode() == 1);
 #ifndef ACC_DOUBLE_PRECISION
 	std::vector<uint16_t> tomo_cached_shift_ids;
 	std::vector<uint16_t> tomo_cached_orig_to_compact;
@@ -5386,7 +5384,7 @@ void getAllSquaredDifferencesFine(
 			CTOC(accMLO->timer,"kernel_init_1");
 		}
 
-		// FD1 + H13-S4 + H13-FD3 + Wave 2B (B2-2 fd2fine + Mode A T > 256 OOM fix & compact/chunked fd2_v2):
+		// B2-2 fd2fine + Mode A T > 256 compact/chunked fd2_v2 (anchored directly against stock diff2_fine):
 		// Strictly disabled when use_pps_fine is active (diff2_pps_exp requires contiguous trans_idx).
 #ifdef _CUDA_ENABLED
 		// Compute effective maxR shared across active projectors (matching AccProjectorKernel::makeKernel):
@@ -5413,54 +5411,17 @@ void getAllSquaredDifferencesFine(
 				break;
 			}
 		}
-		const bool fd1 = NEON_ENV_CACHED_FLAG("RELION_FD1", true);
-		const int fd3_mode = NEON_ENV_CACHED_MODE("RELION_H13_FD3", 1, 2);
-		const int fd3_chunk_env = NEON_ENV_CACHED_INT("RELION_H13_FD3_CHUNK", 16, 1, 1024, false);
-#ifdef ACC_DOUBLE_PRECISION
-		const int fd2_mode = 0;
-		const bool tomo_large_t_fd2 = false;
-		const bool use_fd1 = fd1 && fine_uniform_maxR && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
-				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
-				!(tomoRefineOptMode() > 0 && translation_num > 256);
-		const bool use_fd3 = use_fd1 && fd3_mode != 0;
-		const int fd3_chunk = use_fd3 ? 16 : 0;
-		const bool use_fd2_v2 = false;
-#else
-		const int fd2_mode = fd2fine::mode();
-		const bool tomo_large_t_fd2 = (tomoRefineOptMode() > 0 && translation_num > 256 &&
-				translation_num < 0xFFFEu && fd2_mode > 0 && image_size > 0 &&
-				(fd3_mode != 2 || fd2_mode == 2));
-		const bool use_fd1 = fd1 && fine_uniform_maxR && !use_pps_fine && accMLO->refIs3D && !accMLO->dataIs3D &&
-				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
-				!(tomoRefineOptMode() > 0 && translation_num > 256 && !tomo_large_t_fd2);
-		bool use_fd3 = use_fd1 && fd3_mode != 0;
-		int fd3_chunk = use_fd3 ? (fd3_chunk_env > 16 ? 32 : 16) : 0;
-		bool use_fd2_v2 = (fd2_mode > 0) && use_fd1 && (translation_num <= 256 || tomo_large_t_fd2) && image_size > 0 &&
-				(fd3_mode != 2 || fd2_mode == 2);
-#endif
-		const bool need_legacy_shifted = use_fd1 && !tomo_large_t_fd2 &&
-				(!use_fd2_v2 || fd2_mode == 2 || (use_fd3 && fd3_mode == 2));
-		AccPtr<XFLOAT> shifted = ptrFactory.make<XFLOAT>(need_legacy_shifted ? (size_t)translation_num * image_size * 2 : (size_t)0);
-		const bool h13_shiftlist = NEON_ENV_CACHED_FLAG("RELION_H13_SHIFTLIST", true);
-		const bool use_shiftlist = need_legacy_shifted && h13_shiftlist && translation_num <= H13_SHIFT_LIST_MAX;
-		if (need_legacy_shifted)
-			shifted.deviceAlloc();
-		if (need_legacy_shifted && !use_shiftlist)
-		{
-			dim3 sgrid((image_size + 127) / 128, translation_num);
-			cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
-				&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-				&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
-				~shifted, (unsigned)image_size, (unsigned)translation_num,
-				(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
-			LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-		}
-		const size_t n_cls_fd3 = (size_t)(sp.iclass_max - sp.iclass_min + 1);
-		std::vector< AccPtr<size_t> > fd3_ref_origin(use_fd3 && fd3_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<size_t>());
-		std::vector< AccPtr<size_t> > fd3_ref_extent(use_fd3 && fd3_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<size_t>());
-		std::vector< AccPtr<XFLOAT> > fd3_ref_w(use_fd3 && fd3_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<XFLOAT>());
 #ifndef ACC_DOUBLE_PRECISION
-		std::vector< AccPtr<XFLOAT> > fd2_v2_w(use_fd2_v2 && !tomo_large_t_fd2 && fd2_mode == 2 ? n_cls_fd3 : 0, ptrFactory.make<XFLOAT>());
+		const int fd2_mode = fd2fine::mode();
+		const bool fd2_eligible = (fd2_mode > 0) && fine_uniform_maxR && !use_pps_fine &&
+				accMLO->refIs3D && !accMLO->dataIs3D &&
+				!((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
+				image_size > 0;
+		const bool tomo_large_t_fd2 = (fd2_eligible && tomoRefineOptMode() > 0 &&
+				translation_num > fd2fine::kShiftChunkMax && translation_num < 0xFFFEu);
+		bool use_fd2_v2 = fd2_eligible && (translation_num <= fd2fine::kShiftChunkMax || tomo_large_t_fd2);
+		const size_t n_cls_fd2 = (size_t)(sp.iclass_max - sp.iclass_min + 1);
+		std::vector< AccPtr<XFLOAT> > fd2_v2_w(use_fd2_v2 && !tomo_large_t_fd2 && fd2_mode == 2 ? n_cls_fd2 : 0, ptrFactory.make<XFLOAT>());
 		AccPtr<float2>   fd2_shifted_compact = ptrFactory.make<float2>();
 		AccPtr<float2>   fd2_pxy = ptrFactory.make<float2>();
 		AccPtr<float>    fd2_corr_half_act = ptrFactory.make<float>();
@@ -5471,9 +5432,6 @@ void getAllSquaredDifferencesFine(
 		std::vector<uint16_t> fd2_h_orig_to_compact;
 		unsigned fd2_sl_n = 0;
 #endif
-#else
-		const bool use_fd3 = false;
-		const int fd3_chunk = 0, fd3_mode = 0;
 #endif
 
 		std::vector< AccPtr<XFLOAT> > eulers((size_t)(sp.iclass_max-sp.iclass_min+1), ptrFactory.make<XFLOAT>());
@@ -5585,9 +5543,6 @@ void getAllSquaredDifferencesFine(
                     chunkSize = D2F_CHUNK_REF3D;
                 else
                     chunkSize = D2F_CHUNK_2D;
-                const int refChunkSize = chunkSize;
-                if (use_fd3)
-                    chunkSize = fd3_chunk;
 
                 auto &fine_mask = FPCMasks[exp_iclass];
                 auto legacy_jobs = [&]() {
@@ -5601,7 +5556,7 @@ void getAllSquaredDifferencesFine(
                                                 fine_mask,
                                                 chunkSize,
                                                 class_start,
-                                                use_fd3);
+                                                false);
                 };
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
                 if (d10_sig_pairs != nullptr)
@@ -5609,7 +5564,7 @@ void getAllSquaredDifferencesFine(
                     significant_num = d10MakeJobsForDiff2FineSparse(
                         *d10_sig_pairs, sp, orientation_num, translation_num,
                         FineProjectionData, nr_over_orient, nr_over_trans,
-                        FinePassWeights, fine_mask, chunkSize, class_start, use_fd3);
+                        FinePassWeights, fine_mask, chunkSize, class_start, false);
                 }
                 else
                 {
@@ -5629,7 +5584,7 @@ void getAllSquaredDifferencesFine(
                     auto run_bitmap = [&]() {
                         return makeJobsForDiff2FineRuns(op, sp, orientation_num, translation_num,
                                 FineProjectionData, nr_over_orient, nr_over_trans,
-                                FinePassWeights, fine_mask, chunkSize, class_start, use_fd3);
+                                FinePassWeights, fine_mask, chunkSize, class_start, false);
                     };
                     if (fine_jobs_mode == 2)
                     {
@@ -5666,28 +5621,6 @@ void getAllSquaredDifferencesFine(
 #endif
                     significant_num = legacy_jobs();
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-                }
-#endif
-#ifdef _CUDA_ENABLED
-                if (use_fd3 && fd3_mode == 2 && significant_num > 0)
-                {
-                    const size_t c = exp_iclass - sp.iclass_min, fp = FPCMasks[exp_iclass].firstPos;
-                    std::vector<size_t> ro, rx;
-                    size_t prev_r = 0, prev_t = 0; int tk = 0;
-                    for (long int w = 0; w < (long int)significant_num; w++)
-                    {
-                        const size_t r = FinePassWeights.rot_idx[fp + w], t = FinePassWeights.trans_idx[fp + w];
-                        if (w == 0 || r != prev_r || t != prev_t + 1 || tk >= refChunkSize)
-                        {
-                            ro.push_back((size_t)w); rx.push_back(0); tk = 0;
-                        }
-                        rx.back()++; tk++; prev_r = r; prev_t = t;
-                    }
-                    fd3_ref_origin[c].setSize(ro.size()); fd3_ref_origin[c].hostAlloc();
-                    fd3_ref_extent[c].setSize(rx.size()); fd3_ref_extent[c].hostAlloc();
-                    for (size_t k = 0; k < ro.size(); k++) { fd3_ref_origin[c][k] = ro[k]; fd3_ref_extent[c][k] = rx[k]; }
-                    fd3_ref_origin[c].deviceAlloc(); fd3_ref_origin[c].cpToDevice();
-                    fd3_ref_extent[c].deviceAlloc(); fd3_ref_extent[c].cpToDevice();
                 }
 #endif
 
@@ -5751,32 +5684,7 @@ void getAllSquaredDifferencesFine(
 			}
 		}
 
-#ifdef _CUDA_ENABLED
-		if (use_shiftlist)
-		{
-			// H13-S4: shift only candidate translations referenced by any fine-pass entry of this image
-			std::vector<char> need(translation_num, 0);
-			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
-			{
-				const size_t fp = FPCMasks[iclass].firstPos, nw = FPCMasks[iclass].weightNum;
-				for (size_t w = 0; w < nw; w++)
-					need[FinePassWeights.trans_idx[fp + w]] = 1;
-			}
-			H13ShiftList sl; sl.n = 0;
-			for (unsigned t = 0; t < translation_num; t++)
-				if (need[t]) sl.t[sl.n++] = (unsigned short)t;
-			if (sl.n > 0)
-			{
-				dim3 sgrid((image_size + 127) / 128, sl.n);
-				cuda_kernel_shift_images_2d_list<<<sgrid, 128, 0, cudaStreamPerThread>>>(
-					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
-					~shifted, (unsigned)image_size, sl,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
-				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-			}
-		}
-#ifndef ACC_DOUBLE_PRECISION
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 		const uint16_t *fd2_d_shift_ids_ptr = nullptr;
 		const std::vector<uint16_t> *fd2_h_shift_ids_ptr = &fd2_h_shift_ids;
 		const std::vector<uint16_t> *fd2_h_orig_to_compact_ptr = &fd2_h_orig_to_compact;
@@ -5891,9 +5799,9 @@ void getAllSquaredDifferencesFine(
 
 			if (use_fd2_v2 && fd2_sl_n > 0 && d2f_act_n > 0 && fd2_d_shift_ids_ptr != nullptr)
 			{
-				// Strictly bound compact shift buffer to <= H13_SHIFT_LIST_MAX (256) shifts per chunk!
-				const unsigned fd2_alloc_sl = (tomo_large_t_fd2 && fd2_sl_n > (unsigned)H13_SHIFT_LIST_MAX)
-					? (unsigned)H13_SHIFT_LIST_MAX : fd2_sl_n;
+				// Strictly bound compact shift buffer to <= fd2fine::kShiftChunkMax (256) shifts per chunk!
+				const unsigned fd2_alloc_sl = (tomo_large_t_fd2 && fd2_sl_n > fd2fine::kShiftChunkMax)
+					? fd2fine::kShiftChunkMax : fd2_sl_n;
 				fd2_shifted_compact.setSize((size_t)fd2_alloc_sl * (size_t)d2f_act_n);
 				fd2_shifted_compact.deviceAlloc();
 				fd2_pxy.setSize((size_t)d2f_act_n);
@@ -5921,67 +5829,7 @@ void getAllSquaredDifferencesFine(
 					cudaStreamPerThread);
 				LAUNCH_PRIVATE_ERROR(sh_err, accMLO->errorStatus);
 			}
-
-			// If B2-2 could not engage and legacy shifted was skipped, allocate & shift now before mainEvent
-			if (!use_fd2_v2 && use_fd1 && !need_legacy_shifted && !tomo_large_t_fd2)
-			{
-				shifted.setSize((size_t)translation_num * image_size * 2);
-				shifted.deviceAlloc();
-				dim3 sgrid((image_size + 127) / 128, translation_num);
-				cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
-					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
-					~shifted, (unsigned)image_size, (unsigned)translation_num,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
-				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-			}
-			else if (!use_fd2_v2 && tomo_large_t_fd2 && use_fd3 && newDataSize > 0)
-			{
-				// Wave 2B P1(a) guard: fd2_v2 disabled after use_fd3 built wide (> D2F_CHUNK_REF3D) jobs
-				// without allocating legacy shifted. Re-partition FPCMasks into contiguous runs <= D2F_CHUNK_REF3D
-				// so stock diff2_fine<true, false, D2F_BLOCK_SIZE_REF3D, D2F_CHUNK_REF3D> is 100% in-bounds.
-				if (build_jobs_this_img)
-				{
-					for (unsigned long ic = sp.iclass_min; ic <= sp.iclass_max; ic++)
-					{
-						const size_t snum = FPCMasks[ic].weightNum;
-						if (FineProjectionData.class_entries[ic] == 0 || snum == 0)
-							continue;
-						const size_t fp = FPCMasks[ic].firstPos;
-						std::vector<size_t> ro, rx;
-						size_t prev_r = 0, prev_t = 0;
-						int tk = 0;
-						for (size_t w = 0; w < snum; w++)
-						{
-							const size_t r = FinePassWeights.rot_idx[fp + w];
-							const size_t t = FinePassWeights.trans_idx[fp + w];
-							if (w == 0 || r != prev_r || t != prev_t + 1 || tk >= D2F_CHUNK_REF3D)
-							{
-								ro.push_back(w);
-								rx.push_back(0);
-								tk = 0;
-							}
-							rx.back()++;
-							tk++;
-							prev_r = r;
-							prev_t = t;
-						}
-						FPCMasks[ic].jobOrigin.freeIfSet();
-						FPCMasks[ic].jobExtent.freeIfSet();
-						FPCMasks[ic].setNumberOfJobs(ro.size());
-						FPCMasks[ic].jobOrigin.allAlloc();
-						FPCMasks[ic].jobExtent.allAlloc();
-						std::memcpy(FPCMasks[ic].jobOrigin.getHostPtr(), ro.data(), ro.size() * sizeof(size_t));
-						std::memcpy(FPCMasks[ic].jobExtent.getHostPtr(), rx.data(), rx.size() * sizeof(size_t));
-						FPCMasks[ic].jobOrigin.cpToDevice();
-						FPCMasks[ic].jobExtent.cpToDevice();
-					}
-				}
-				fd3_chunk = D2F_CHUNK_REF3D;
-				use_fd3 = false;
-			}
 		}
-#endif
 #endif
 //		bundleD2.cpToDevice();
 		if (FineProjectionData.orientationNumAllClasses > 0)
@@ -6239,8 +6087,8 @@ void getAllSquaredDifferencesFine(
 					newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
 			}
 		}
-		const unsigned fd2_num_chunks = (use_fd2_v2 && tomo_large_t_fd2 && fd2_sl_n > (unsigned)H13_SHIFT_LIST_MAX)
-			? ((fd2_sl_n + (unsigned)H13_SHIFT_LIST_MAX - 1u) / (unsigned)H13_SHIFT_LIST_MAX)
+		const unsigned fd2_num_chunks = (use_fd2_v2 && tomo_large_t_fd2 && fd2_sl_n > fd2fine::kShiftChunkMax)
+			? ((fd2_sl_n + fd2fine::kShiftChunkMax - 1u) / fd2fine::kShiftChunkMax)
 			: 1u;
 		std::vector<uint16_t> fd2_chunk_orig_to_compact;
 		for (unsigned fd2_chunk_i = 0; fd2_chunk_i < fd2_num_chunks; fd2_chunk_i++)
@@ -6248,8 +6096,8 @@ void getAllSquaredDifferencesFine(
 			const uint16_t *fd2_active_map_ptr = fd2_h_orig_to_compact_ptr->data();
 			if (fd2_num_chunks > 1u)
 			{
-				const unsigned c0 = fd2_chunk_i * (unsigned)H13_SHIFT_LIST_MAX;
-				const unsigned c_len = std::min<unsigned>((unsigned)H13_SHIFT_LIST_MAX, fd2_sl_n - c0);
+				const unsigned c0 = fd2_chunk_i * fd2fine::kShiftChunkMax;
+				const unsigned c_len = std::min<unsigned>(fd2fine::kShiftChunkMax, fd2_sl_n - c0);
 				if (fd2_chunk_i > 0u)
 				{
 					cudaError_t sh_err = fd2fine::launchShiftImages2DCompactAct(
@@ -6358,16 +6206,7 @@ void getAllSquaredDifferencesFine(
 				else
 #endif
 				{
-#ifdef _CUDA_ENABLED
-					if (use_fd3 && fd3_mode == 2)
-					{
-						const size_t c = iclass - sp.iclass_min;
-						fd3_ref_w[c].setSize(significant_num);
-						fd3_ref_w[c].deviceAlloc();
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(~fd3_ref_w[c], ~thisClassFinePassWeights.weights, significant_num * sizeof(XFLOAT),
-								cudaMemcpyDeviceToDevice, accMLO->classStreams[sidx]));
-					}
-#ifndef ACC_DOUBLE_PRECISION
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 					Fd2FineV2Args fd2_args;
 					const bool run_v2_this_class = use_fd2_v2 && fd2_sl_n > 0 && (~fd2_shifted_compact != nullptr);
 					if (run_v2_this_class)
@@ -6394,7 +6233,6 @@ void getAllSquaredDifferencesFine(
 						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(~fd2_v2_w[c], ~thisClassFinePassWeights.weights, significant_num * sizeof(XFLOAT),
 								cudaMemcpyDeviceToDevice, accMLO->classStreams[sidx]));
 					}
-#endif
 #endif
 					runDiff2KernelFine(
 							projKernel,
@@ -6424,8 +6262,8 @@ void getAllSquaredDifferencesFine(
 							((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc),
 							accMLO->dataIs3D
 #ifdef _CUDA_ENABLED
-							, (shifted.getSize() > 0) ? ~shifted : (XFLOAT *)nullptr
-							, fd3_chunk
+							, (XFLOAT *)nullptr
+							, 0
 #ifndef ACC_DOUBLE_PRECISION
 							, (run_v2_this_class && (tomo_large_t_fd2 || fd2_mode != 2)) ? &fd2_args : (const Fd2FineV2Args *)nullptr
 #endif
@@ -6462,20 +6300,9 @@ void getAllSquaredDifferencesFine(
 								FPCMasks[iclass].jobOrigin.getSize(),
 								((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc),
 								accMLO->dataIs3D,
-								(shifted.getSize() > 0) ? ~shifted : (XFLOAT *)nullptr,
-								fd3_chunk,
+								(XFLOAT *)nullptr,
+								0,
 								&fd2_args);
-					}
-#endif
-#ifdef _CUDA_ENABLED
-					if (use_fd3 && fd3_mode == 2)
-					{
-						const size_t c = iclass - sp.iclass_min;
-						cuda_kernel_diff2_fine_pre<D2F_BLOCK_SIZE_REF3D,D2F_CHUNK_REF3D><<<fd3_ref_origin[c].getSize(),D2F_BLOCK_SIZE_REF3D,0,accMLO->classStreams[sidx]>>>(
-							~eulers[iclass-sp.iclass_min], ~shifted, projKernel, ~corr_img, ~fd3_ref_w[c], (unsigned)image_size,
-							(XFLOAT)(op.highres_Xi2_img[img_id] / 2.), ~thisClassFinePassWeights.rot_idx, ~thisClassFinePassWeights.trans_idx,
-							~fd3_ref_origin[c], ~fd3_ref_extent[c]);
-						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 					}
 #endif
 				}
@@ -6508,25 +6335,7 @@ void getAllSquaredDifferencesFine(
 		} // end loop fd2_chunk_i
 		if (do_tomo_fd2_chk)
 		{
-			// Compare compact/chunked fd2_v2 output against stock need_legacy_shifted (or stock diff2_fine if shifted > VRAM/2)
-			size_t free_b = 0, total_b = 0;
-			const size_t full_sh_b = (size_t)translation_num * (size_t)image_size * 2 * sizeof(XFLOAT);
-			XFLOAT *tmp_ref_shifted = nullptr;
-			const bool use_legacy_sh_ref = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-			                                full_sh_b < free_b / 2 &&
-			                                cudaMalloc(&tmp_ref_shifted, full_sh_b) == cudaSuccess);
-			if (!use_legacy_sh_ref)
-				cudaGetLastError();
-			if (use_legacy_sh_ref)
-			{
-				dim3 sgrid((image_size + 127) / 128, translation_num);
-				cuda_kernel_shift_images_2d<<<sgrid, 128, 0, cudaStreamPerThread>>>(
-					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-					&(~trans_xyz)[t_slice_base_f + trans_x_offset], &(~trans_xyz)[t_slice_base_f + trans_y_offset],
-					tmp_ref_shifted, (unsigned)image_size, (unsigned)translation_num,
-					(int)op.local_Minvsigma2.xdim, (int)op.local_Minvsigma2.ydim, fine_shift_maxR);
-				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-			}
+			// Compare compact/chunked T > 256 fd2_v2 output directly against stock diff2_fine
 			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
 			{
 				const long unsigned onum = FineProjectionData.class_entries[iclass];
@@ -6538,59 +6347,20 @@ void getAllSquaredDifferencesFine(
 					op.local_Minvsigma2.xdim, op.local_Minvsigma2.ydim, op.local_Minvsigma2.zdim,
 					op.local_Minvsigma2.xdim - 1);
 				IndexedDataArray tcFPW(FinePassWeights, FPCMasks[iclass]);
-				if (use_legacy_sh_ref)
-				{
-					runDiff2KernelFine(
-						pk, ~corr_img, &(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_x_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_y_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_z_offset],
-						~eulers[iclass - sp.iclass_min],
-						~tcFPW.rot_id, ~tcFPW.rot_idx, ~tcFPW.trans_idx,
-						~FPCMasks[iclass].jobOrigin, ~FPCMasks[iclass].jobExtent,
-						&(~tomo_fd2_ref_w)[FPCMasks[iclass].firstPos],
-						op, baseMLO, onum, translation_num, snum, image_size, img_id, iclass,
-						cudaStreamPerThread, FPCMasks[iclass].jobOrigin.getSize(),
-						false, false, tmp_ref_shifted, fd3_chunk, nullptr);
-				}
-				else
-				{
-					// Re-partition jobs into contiguous runs of <= D2F_CHUNK_REF3D for stock diff2_fine
-					const size_t fp = FPCMasks[iclass].firstPos;
-					std::vector<size_t> ro, rx;
-					size_t prev_r = 0, prev_t = 0; int tk = 0;
-					for (size_t w = 0; w < snum; w++)
-					{
-						const size_t r = FinePassWeights.rot_idx[fp + w], t = FinePassWeights.trans_idx[fp + w];
-						if (w == 0 || r != prev_r || t != prev_t + 1 || tk >= D2F_CHUNK_REF3D)
-						{
-							ro.push_back(w); rx.push_back(0); tk = 0;
-						}
-						rx.back()++; tk++; prev_r = r; prev_t = t;
-					}
-					AccPtr<size_t> d_ro = ptrFactory.make<size_t>(ro.size());
-					AccPtr<size_t> d_rx = ptrFactory.make<size_t>(rx.size());
-					d_ro.allAlloc(); d_rx.allAlloc();
-					std::memcpy(d_ro.getHostPtr(), ro.data(), ro.size() * sizeof(size_t));
-					std::memcpy(d_rx.getHostPtr(), rx.data(), rx.size() * sizeof(size_t));
-					d_ro.cpToDevice(); d_rx.cpToDevice();
-					AccUtilities::diff2_fine<true, false, D2F_BLOCK_SIZE_REF3D, D2F_CHUNK_REF3D>(
-						ro.size(), D2F_BLOCK_SIZE_REF3D, ~eulers[iclass - sp.iclass_min],
-						&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_x_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_y_offset],
-						&(~trans_xyz)[t_slice_base_f + trans_z_offset],
-						pk, ~corr_img, &(~tomo_fd2_ref_w)[fp], image_size,
-						(XFLOAT)(op.highres_Xi2_img[img_id] / 2.), onum, translation_num, ro.size(),
-						~tcFPW.rot_idx, ~tcFPW.trans_idx, ~d_ro, ~d_rx, cudaStreamPerThread);
-				}
+				AccUtilities::diff2_fine<true, false, D2F_BLOCK_SIZE_REF3D, D2F_CHUNK_REF3D>(
+					FPCMasks[iclass].jobOrigin.getSize(), D2F_BLOCK_SIZE_REF3D, ~eulers[iclass - sp.iclass_min],
+					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_x_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_y_offset],
+					&(~trans_xyz)[t_slice_base_f + trans_z_offset],
+					pk, ~corr_img, &(~tomo_fd2_ref_w)[FPCMasks[iclass].firstPos], image_size,
+					(XFLOAT)(op.highres_Xi2_img[img_id] / 2.), onum, translation_num, FPCMasks[iclass].jobOrigin.getSize(),
+					~tcFPW.rot_idx, ~tcFPW.trans_idx, ~FPCMasks[iclass].jobOrigin, ~FPCMasks[iclass].jobExtent, cudaStreamPerThread);
 			}
 			std::vector<XFLOAT> h_got(newDataSize), h_ref(newDataSize);
 			DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_got.data(), ~FinePassWeights.weights, newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
 			DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_ref.data(), ~tomo_fd2_ref_w, newDataSize * sizeof(XFLOAT), cudaMemcpyDeviceToHost, cudaStreamPerThread));
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
-			if (tmp_ref_shifted != nullptr)
-				cudaFree(tmp_ref_shifted);
 			double max_rel = 0.0;
 			size_t worst_i = 0;
 			bool non_fin = false;
@@ -6609,33 +6379,6 @@ void getAllSquaredDifferencesFine(
 				REPORT_ERROR("RELION_TOMO_REFINE_OPT=2 self-check: compact/chunked T>256 fd2_v2 differs from stock");
 			}
 		}
-#endif
-		if (use_fd3 && fd3_mode == 2)
-		{
-			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
-			static std::atomic<long> fd3_calls(0), fd3_scores(0);
-			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
-			{
-				const size_t c = iclass - sp.iclass_min;
-				const size_t n = FPCMasks[iclass].weightNum;
-				if (n == 0 || fd3_ref_w[c].getSize() == 0)
-					continue;
-				std::vector<XFLOAT> a(n), b(n);
-				DEBUG_HANDLE_ERROR(cudaMemcpy(a.data(), &(~FinePassWeights.weights)[FPCMasks[iclass].firstPos], n * sizeof(XFLOAT), cudaMemcpyDeviceToHost));
-				DEBUG_HANDLE_ERROR(cudaMemcpy(b.data(), ~fd3_ref_w[c], n * sizeof(XFLOAT), cudaMemcpyDeviceToHost));
-				for (size_t i = 0; i < n; i++)
-					if (std::memcmp(&a[i], &b[i], sizeof(XFLOAT)) != 0)
-					{
-						std::fprintf(stderr, "FD3_CHECK MISMATCH part %ld class %lu score %zu of %zu: grouped %.9g reference %.9g\n",
-								(long)op.part_id, iclass, i, n, (double)a[i], (double)b[i]);
-						REPORT_ERROR("H13-FD3 check: grouped fine diff2 differs from the reference");
-					}
-				const long nc = ++fd3_calls, ns = (fd3_scores += (long)n);
-				if ((nc & (nc - 1)) == 0)
-					std::fprintf(stderr, "FD3_CHECK ok %ld calls %ld scores\n", nc, ns);
-			}
-		}
-#ifndef ACC_DOUBLE_PRECISION
 		if (use_fd2_v2 && !tomo_large_t_fd2 && fd2_mode == 2)
 		{
 			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
@@ -6672,9 +6415,9 @@ void getAllSquaredDifferencesFine(
 				}
 				if (non_finite || max_rel > 5e-5)
 				{
-					std::fprintf(stderr, "FD2_FINE_CHECK MISMATCH part %ld class %lu score %zu of %zu: v2 %.9g legacy %.9g max_rel %.3e\n",
+					std::fprintf(stderr, "FD2_FINE_CHECK MISMATCH part %ld class %lu score %zu of %zu: v2 %.9g stock %.9g max_rel %.3e\n",
 							(long)op.part_id, iclass, worst_i, n, (double)v2_v[worst_i], (double)ref_v[worst_i], max_rel);
-					REPORT_ERROR("B2-2 RELION_FD2_FINE=2 check: diff2_fine_v2 differs from legacy pre_g beyond 5e-5");
+					REPORT_ERROR("B2-2 RELION_FD2_FINE=2 check: diff2_fine_v2 differs from stock diff2_fine beyond 5e-5");
 				}
 				const long nc = ++fd2_calls, ns = (fd2_scores += (long)n);
 				if ((nc & (nc - 1)) == 0)

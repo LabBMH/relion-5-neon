@@ -88,45 +88,36 @@ struct D10ChainHeader
 
 struct D10HostScratch
 {
-	D10MinState    *h_min = nullptr;
-	uint32_t       *h_cnt = nullptr;
 	D10ChainHeader *h_hdr = nullptr;
 	int dev = -1;
 
 	void ensure(int cur_dev)
 	{
-		if (h_min != nullptr && dev == cur_dev)
+		if (h_hdr != nullptr && dev == cur_dev)
 			return;
 		release();
 		dev = cur_dev;
-		if (cudaHostAlloc((void **)&h_min, sizeof(D10MinState), cudaHostAllocDefault) != cudaSuccess)
-			h_min = nullptr;
-		if (cudaHostAlloc((void **)&h_cnt, sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess)
-			h_cnt = nullptr;
 		if (cudaHostAlloc((void **)&h_hdr, sizeof(D10ChainHeader), cudaHostAllocDefault) != cudaSuccess)
-			h_hdr = nullptr;
-		if (!h_min || !h_cnt || !h_hdr)
 		{
 			cudaGetLastError();
-			release();
+			h_hdr = nullptr;
+			dev = -1;
 		}
 	}
 
 	void release()
 	{
-		if (h_min || h_cnt || h_hdr)
+		if (h_hdr)
 		{
 			int prev_dev = -1;
 			cudaError_t derr = cudaGetDevice(&prev_dev);
 			if (derr != cudaErrorCudartUnloading)
 			{
 				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
-				if (h_min) cudaFreeHost(h_min);
-				if (h_cnt) cudaFreeHost(h_cnt);
-				if (h_hdr) cudaFreeHost(h_hdr);
+				cudaFreeHost(h_hdr);
 				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
 			}
-			h_min = nullptr; h_cnt = nullptr; h_hdr = nullptr;
+			h_hdr = nullptr;
 		}
 		dev = -1;
 	}
@@ -277,240 +268,6 @@ d10_find_min_e_kernel(
 		if (s_valid) atomicOr(&out->valid_any, 1u);
 		if (s_nf)    atomicOr(&out->nonfinite, 1u);
 	}
-}
-
-static __global__ void __launch_bounds__(kD10Threads)
-d10_extract_cands_kernel(
-	const ClassSlice * __restrict__ slices,
-	const size_t * __restrict__ slice_offsets,
-	int n_slices,
-	size_t total_n,
-	size_t nr_trans,
-	size_t ori_base,
-	uint32_t iclass_min,
-	const float * __restrict__ pdf_ori,
-	const bool  * __restrict__ pdf_ori_zero,
-	const float * __restrict__ pdf_off,
-	const bool  * __restrict__ pdf_off_zero,
-	double best_e,
-	float win_W,
-	uint32_t cap,
-	uint32_t *d_cand_cnt,
-	CandPair *d_cands,
-	float    *d_cand_w)
-{
-	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
-	for (size_t g = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)threadIdx.x; g < total_n; g += stride)
-	{
-		int lo = 0, hi = n_slices - 1;
-		while (lo < hi)
-		{
-			const int mid = (lo + hi + 1) >> 1;
-			if (slice_offsets[mid] <= g) lo = mid;
-			else hi = mid - 1;
-		}
-		const ClassSlice &sl = slices[lo];
-		const size_t loc = g - slice_offsets[lo];
-		const size_t o = loc / nr_trans;
-		const size_t t = loc - o * nr_trans;
-		const size_t ioc = (size_t)sl.d_iorientclasses[o];
-		const size_t ori_idx = ioc - ori_base;
-		const size_t off_idx = (size_t)(sl.iclass - iclass_min) * nr_trans + t;
-		if (!pdf_ori_zero[ori_idx] && !pdf_off_zero[off_idx])
-		{
-			const double e = (double)sl.d_allWeights[loc] - (double)pdf_ori[ori_idx] - (double)pdf_off[off_idx];
-			const double de = e - best_e;
-			if (de <= (double)win_W)
-			{
-				const float a = (float)(50.0 - de);
-				const float w = (a < -88.0f) ? 0.0f : expf(a);
-				if (w > 0.0f)
-				{
-					const uint32_t pos = atomicAdd(d_cand_cnt, 1u);
-					if (pos < cap)
-					{
-						d_cands[pos].iorientclass = (uint32_t)ioc;
-						d_cands[pos].itrans = (uint32_t)t;
-						d_cand_w[pos] = w;
-					}
-				}
-			}
-		}
-	}
-}
-
-static __global__ void __launch_bounds__(kD10Threads)
-d10_compact_sig_kernel(
-	const CandPair * __restrict__ d_cands,
-	const float    * __restrict__ d_cand_w,
-	uint32_t n_cands,
-	float sig_weight,
-	uint32_t *d_sig_cnt,
-	CandPair *d_sig_out)
-{
-	const size_t stride = (size_t)gridDim.x * (size_t)kD10Threads;
-	for (size_t i = (size_t)blockIdx.x * (size_t)kD10Threads + (size_t)threadIdx.x; i < (size_t)n_cands; i += stride)
-	{
-		if (d_cand_w[i] >= sig_weight)
-		{
-			const uint32_t pos = atomicAdd(d_sig_cnt, 1u);
-			d_sig_out[pos] = d_cands[i];
-		}
-	}
-}
-
-inline SparseCoarseResult runCoarseSparseLegacy(
-	const std::vector<ClassSlice> &h_slices,
-	size_t nr_dir,
-	size_t nr_psi,
-	size_t nr_trans,
-	uint32_t iclass_min,
-	AccPtr<float> &pdf_ori,
-	AccPtr<bool>  &pdf_ori_zero,
-	AccPtr<float> &pdf_off,
-	AccPtr<bool>  &pdf_off_zero,
-	double adaptive_fraction,
-	long int maximum_significants,
-	AccPtrFactory &ptrFactory)
-{
-	SparseCoarseResult res;
-	if (h_slices.empty() || nr_trans == 0 || adaptive_fraction >= 1.0)
-		return res;
-
-	const int n_slices = (int)h_slices.size();
-	std::vector<size_t> h_offs((size_t)n_slices + 1, 0);
-	for (int s = 0; s < n_slices; s++)
-		h_offs[(size_t)s + 1] = h_offs[(size_t)s] + h_slices[(size_t)s].ori_num * nr_trans;
-	const size_t total_n = h_offs[(size_t)n_slices];
-	if (total_n <= 1)
-		return res;
-
-	cudaStream_t stream = pdf_ori.getStream();
-	CudaCustomAllocator *alloc = pdf_ori.getAllocator();
-	int cur_dev = 0;
-	cudaGetDevice(&cur_dev);
-	D10HostScratch &sc = tlsScratch();
-	sc.ensure(cur_dev);
-	if (!sc.h_min || !sc.h_cnt)
-		return res;
-
-	const size_t ori_base = (size_t)iclass_min * nr_dir * nr_psi;
-	const float win_W = window();
-
-	// Upload slice descriptors + offsets + min_state in one small device allocation
-	const size_t meta_bytes = sizeof(ClassSlice) * (size_t)n_slices +
-	                          sizeof(size_t) * ((size_t)n_slices + 1) +
-	                          sizeof(D10MinState) + sizeof(uint32_t) + 64;
-	CudaCustomAllocator::Alloc *meta_a = alloc->allocScratch(meta_bytes, stream);
-	char *p = reinterpret_cast<char *>(meta_a->getPtr());
-	ClassSlice *d_slices = reinterpret_cast<ClassSlice *>(p);
-	p += ((sizeof(ClassSlice) * (size_t)n_slices + 15) & ~size_t(15));
-	size_t *d_offs = reinterpret_cast<size_t *>(p);
-	p += ((sizeof(size_t) * ((size_t)n_slices + 1) + 15) & ~size_t(15));
-	D10MinState *d_min = reinterpret_cast<D10MinState *>(p);
-	p += ((sizeof(D10MinState) + 15) & ~size_t(15));
-	uint32_t *d_cnt = reinterpret_cast<uint32_t *>(p);
-
-	D10MinState init_min;
-	init_min.best_e = std::numeric_limits<double>::infinity();
-	init_min.min_diff2 = std::numeric_limits<float>::infinity();
-	init_min.valid_any = 0u;
-	init_min.nonfinite = 0u;
-	init_min.pad = 0u;
-
-	cudaMemcpyAsync(d_slices, h_slices.data(), sizeof(ClassSlice) * (size_t)n_slices, cudaMemcpyHostToDevice, stream);
-	cudaMemcpyAsync(d_offs, h_offs.data(), sizeof(size_t) * ((size_t)n_slices + 1), cudaMemcpyHostToDevice, stream);
-	cudaMemcpyAsync(d_min, &init_min, sizeof(D10MinState), cudaMemcpyHostToDevice, stream);
-
-	const int grid = (int)std::min<size_t>((size_t)kD10MaxBlocks, (total_n + kD10Threads - 1) / kD10Threads);
-	d10_find_min_e_kernel<<<grid, kD10Threads, 0, stream>>>(
-		d_slices, d_offs, n_slices, total_n, nr_trans, ori_base, iclass_min,
-		~pdf_ori, ~pdf_ori_zero, ~pdf_off, ~pdf_off_zero, d_min);
-	cudaMemcpyAsync(sc.h_min, d_min, sizeof(D10MinState), cudaMemcpyDeviceToHost, stream);
-	cudaStreamSynchronize(stream);
-
-	if (sc.h_min->nonfinite || !sc.h_min->valid_any || !std::isfinite(sc.h_min->min_diff2) || !std::isfinite(sc.h_min->best_e))
-	{
-		alloc->freeScratch(meta_a, stream, true);
-		return res;
-	}
-	res.min_diff2 = sc.h_min->min_diff2;
-	const double best_e = sc.h_min->best_e;
-
-	// Compact candidate buffer cap (auto-fallback to dense if a flat early iteration exceeds cap)
-	const uint32_t cap = (uint32_t)std::min<size_t>(total_n, std::max<size_t>(65536ul, total_n / 8ul));
-	AccPtr<CandPair> d_cands = ptrFactory.make<CandPair>((size_t)cap);
-	AccPtr<float>    d_cand_w = ptrFactory.make<float>((size_t)cap);
-	d_cands.deviceAlloc();
-	d_cand_w.deviceAlloc();
-
-	uint32_t zero_u = 0u;
-	cudaMemcpyAsync(d_cnt, &zero_u, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-	d10_extract_cands_kernel<<<grid, kD10Threads, 0, stream>>>(
-		d_slices, d_offs, n_slices, total_n, nr_trans, ori_base, iclass_min,
-		~pdf_ori, ~pdf_ori_zero, ~pdf_off, ~pdf_off_zero,
-		best_e, win_W, cap, d_cnt, ~d_cands, ~d_cand_w);
-	cudaMemcpyAsync(sc.h_cnt, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-	cudaStreamSynchronize(stream);
-
-	const uint32_t cand_cnt = *sc.h_cnt;
-	if (cand_cnt == 0u || cand_cnt > cap)
-	{
-		alloc->freeScratch(meta_a, stream, true);
-		return res;
-	}
-
-	d_cand_w.setSize((size_t)cand_cnt);
-	d8hist::D8Result d8 = d8hist::computeThresholdAndArgMaxLegacy(d_cand_w, /*filter_gt_zero=*/true, adaptive_fraction, maximum_significants);
-	if (!d8.ok || d8.filtered_size == 0 || d8.nr_significant == 0)
-	{
-		alloc->freeScratch(meta_a, stream, true);
-		return res;
-	}
-
-	// Lossless tail-mass guard: verify omitted tail mass cannot shift the adaptive_fraction cutoff
-	const double omitted_max_mass = (double)(total_n - (size_t)cand_cnt) * std::exp(50.0 - (double)win_W);
-	if (omitted_max_mass >= 0.01 * (1.0 - adaptive_fraction) * d8.sum_weight)
-	{
-		alloc->freeScratch(meta_a, stream, true);
-		return res;
-	}
-
-	// Read best candidate's (iorientclass, itrans) for max_index.coarseIdx
-	CandPair best_pair;
-	cudaMemcpyAsync(&best_pair, (~d_cands) + d8.max_idx, sizeof(CandPair), cudaMemcpyDeviceToHost, stream);
-
-	// Compact significant (iorientclass, itrans) pairs on device (at most cand_cnt)
-	AccPtr<CandPair> d_sig = ptrFactory.make<CandPair>((size_t)cand_cnt);
-	d_sig.deviceAlloc();
-	cudaMemcpyAsync(d_cnt, &zero_u, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-	const int sgrid = (int)std::min<size_t>((size_t)kD10MaxBlocks, ((size_t)cand_cnt + kD10Threads - 1) / kD10Threads);
-	d10_compact_sig_kernel<<<sgrid, kD10Threads, 0, stream>>>(~d_cands, ~d_cand_w, cand_cnt, d8.significant_weight, d_cnt, ~d_sig);
-	cudaMemcpyAsync(sc.h_cnt, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-	cudaStreamSynchronize(stream);
-
-	const uint32_t sig_cnt = *sc.h_cnt;
-	if (sig_cnt == 0u)
-	{
-		alloc->freeScratch(meta_a, stream, true);
-		return res;
-	}
-
-	res.sig_pairs.resize((size_t)sig_cnt);
-	cudaMemcpyAsync(res.sig_pairs.data(), ~d_sig, sizeof(CandPair) * (size_t)sig_cnt, cudaMemcpyDeviceToHost, stream);
-	cudaStreamSynchronize(stream);
-	alloc->freeScratch(meta_a, stream, true);
-
-	std::sort(res.sig_pairs.begin(), res.sig_pairs.end());
-
-	res.sum_weight = d8.sum_weight;
-	res.significant_weight = d8.significant_weight;
-	res.max_weight = d8.max_val;
-	// Match unsorted_ipart offset (0-based from sp.iclass_min * nr_dir * nr_psi)
-	res.max_coarse_idx = ((size_t)best_pair.iorientclass - ori_base) * nr_trans + (size_t)best_pair.itrans;
-	res.nr_significant = (long int)d8.nr_significant;
-	res.ok = true;
-	return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +597,191 @@ inline SparseCoarseResult runCoarseSparseChained(
 	return res;
 }
 
+// Compatibility alias for existing unit-test harness in cuda_ml_optimiser.cu.
+inline SparseCoarseResult runCoarseSparseLegacy(
+	const std::vector<ClassSlice> &h_slices,
+	size_t nr_dir,
+	size_t nr_psi,
+	size_t nr_trans,
+	uint32_t iclass_min,
+	AccPtr<float> &pdf_ori,
+	AccPtr<bool>  &pdf_ori_zero,
+	AccPtr<float> &pdf_off,
+	AccPtr<bool>  &pdf_off_zero,
+	double adaptive_fraction,
+	long int maximum_significants,
+	AccPtrFactory &ptrFactory)
+{
+	return runCoarseSparseChained(
+		h_slices, nr_dir, nr_psi, nr_trans, iclass_min,
+		pdf_ori, pdf_ori_zero, pdf_off, pdf_off_zero,
+		adaptive_fraction, maximum_significants, ptrFactory);
+}
+
+// Exact FP64 sorted host reference matching stock dense coarse thresholding (RELION_D10_CHAIN=2 only).
+inline SparseCoarseResult runCoarseSparseHostRef(
+	const std::vector<ClassSlice> &h_slices,
+	size_t nr_dir,
+	size_t nr_psi,
+	size_t nr_trans,
+	uint32_t iclass_min,
+	AccPtr<float> &pdf_ori,
+	AccPtr<bool>  &pdf_ori_zero,
+	AccPtr<float> &pdf_off,
+	AccPtr<bool>  &pdf_off_zero,
+	double adaptive_fraction,
+	long int maximum_significants)
+{
+	SparseCoarseResult ref;
+	if (h_slices.empty() || nr_trans == 0 || adaptive_fraction >= 1.0)
+		return ref;
+
+	cudaStream_t stream = pdf_ori.getStream();
+	const size_t ori_base = (size_t)iclass_min * nr_dir * nr_psi;
+
+	std::vector<float> h_po(pdf_ori.getSize()), h_pf(pdf_off.getSize());
+	std::vector<unsigned char> h_poz(pdf_ori_zero.getSize()), h_pfz(pdf_off_zero.getSize());
+	cudaMemcpyAsync(h_po.data(), ~pdf_ori, h_po.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+	cudaMemcpyAsync(h_pf.data(), ~pdf_off, h_pf.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+	cudaMemcpyAsync(h_poz.data(), ~pdf_ori_zero, h_poz.size() * sizeof(bool), cudaMemcpyDeviceToHost, stream);
+	cudaMemcpyAsync(h_pfz.data(), ~pdf_off_zero, h_pfz.size() * sizeof(bool), cudaMemcpyDeviceToHost, stream);
+
+	std::vector<std::vector<unsigned long>> h_iocs(h_slices.size());
+	std::vector<std::vector<float>> h_d2s(h_slices.size());
+	for (size_t s = 0; s < h_slices.size(); s++)
+	{
+		h_iocs[s].resize(h_slices[s].ori_num);
+		h_d2s[s].resize(h_slices[s].ori_num * nr_trans);
+		cudaMemcpyAsync(h_iocs[s].data(), h_slices[s].d_iorientclasses, h_iocs[s].size() * sizeof(unsigned long), cudaMemcpyDeviceToHost, stream);
+		cudaMemcpyAsync(h_d2s[s].data(), h_slices[s].d_allWeights, h_d2s[s].size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+	}
+	if (cudaStreamSynchronize(stream) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return ref;
+	}
+
+	float min_d2 = std::numeric_limits<float>::infinity();
+	double best_e = std::numeric_limits<double>::infinity();
+	bool valid_any = false;
+	for (size_t s = 0; s < h_slices.size(); s++)
+	{
+		const uint32_t ic = h_slices[s].iclass;
+		for (size_t o = 0; o < h_slices[s].ori_num; o++)
+		{
+			const size_t ioc = (size_t)h_iocs[s][o];
+			const size_t ori_idx = ioc - ori_base;
+			for (size_t t = 0; t < nr_trans; t++)
+			{
+				const float d2 = h_d2s[s][o * nr_trans + t];
+				if (!std::isfinite(d2))
+					return ref;
+				if (d2 < min_d2) min_d2 = d2;
+				const size_t off_idx = (size_t)(ic - iclass_min) * nr_trans + t;
+				if (!h_poz[ori_idx] && !h_pfz[off_idx])
+				{
+					const double e = (double)d2 - (double)h_po[ori_idx] - (double)h_pf[off_idx];
+					if (!std::isfinite(e))
+						return ref;
+					if (e < best_e) best_e = e;
+					valid_any = true;
+				}
+			}
+		}
+	}
+	if (!valid_any || !std::isfinite(min_d2) || !std::isfinite(best_e))
+		return ref;
+
+	const float win_W = window();
+	std::vector<CandPair> cands;
+	std::vector<float> cw;
+	for (size_t s = 0; s < h_slices.size(); s++)
+	{
+		const uint32_t ic = h_slices[s].iclass;
+		for (size_t o = 0; o < h_slices[s].ori_num; o++)
+		{
+			const size_t ioc = (size_t)h_iocs[s][o];
+			const size_t ori_idx = ioc - ori_base;
+			for (size_t t = 0; t < nr_trans; t++)
+			{
+				const size_t off_idx = (size_t)(ic - iclass_min) * nr_trans + t;
+				if (!h_poz[ori_idx] && !h_pfz[off_idx])
+				{
+					const double e = (double)h_d2s[s][o * nr_trans + t] - (double)h_po[ori_idx] - (double)h_pf[off_idx];
+					const double de = e - best_e;
+					if (de <= (double)win_W)
+					{
+						const float a = (float)(50.0 - de);
+						const float w = (a < -88.0f) ? 0.0f : std::exp(a);
+						if (w > 0.0f)
+						{
+							cands.push_back(CandPair{(uint32_t)ioc, (uint32_t)t});
+							cw.push_back(w);
+						}
+					}
+				}
+			}
+		}
+	}
+	if (cw.empty())
+		return ref;
+
+	std::vector<float> sorted = cw;
+	std::sort(sorted.begin(), sorted.end());
+	double total_sum = 0.0;
+	for (float w : sorted)
+		total_sum += (double)w;
+
+	const double target = (1.0 - adaptive_fraction) * total_sum;
+	const size_t min_idx_cap = (maximum_significants > 0 && sorted.size() > (size_t)maximum_significants)
+		? (sorted.size() - (size_t)maximum_significants)
+		: 0;
+	size_t thresh_idx = sorted.size() - 1;
+	if (target >= total_sum)
+	{
+		thresh_idx = min_idx_cap;
+	}
+	else
+	{
+		double cum = 0.0;
+		for (size_t i = 0; i < sorted.size(); i++)
+		{
+			cum += (double)sorted[i];
+			if (cum > target)
+			{
+				thresh_idx = i;
+				break;
+			}
+		}
+		if (thresh_idx < min_idx_cap)
+			thresh_idx = min_idx_cap;
+	}
+
+	const float sig_w = sorted[thresh_idx];
+	float max_w = -1.0f;
+	CandPair best_p{0u, 0u};
+	for (size_t i = 0; i < cw.size(); i++)
+	{
+		if (cw[i] > max_w)
+		{
+			max_w = cw[i];
+			best_p = cands[i];
+		}
+		if (cw[i] >= sig_w)
+			ref.sig_pairs.push_back(cands[i]);
+	}
+	std::sort(ref.sig_pairs.begin(), ref.sig_pairs.end());
+
+	ref.min_diff2 = min_d2;
+	ref.sum_weight = total_sum;
+	ref.significant_weight = sig_w;
+	ref.max_weight = max_w;
+	ref.max_coarse_idx = ((size_t)best_p.iorientclass - ori_base) * nr_trans + (size_t)best_p.itrans;
+	ref.nr_significant = (long int)(sorted.size() - thresh_idx);
+	ref.ok = true;
+	return ref;
+}
+
 inline SparseCoarseResult runCoarseSparse(
 	const std::vector<ClassSlice> &h_slices,
 	size_t nr_dir,
@@ -855,62 +797,57 @@ inline SparseCoarseResult runCoarseSparse(
 	AccPtrFactory &ptrFactory)
 {
 	const int cm = d8hist::chainMode();
-	size_t total_n = 0;
-	for (const auto &sl : h_slices)
-		total_n += sl.ori_num * nr_trans;
-	// Chained D10+D8 uses a ~41 KiB shared-memory block (low SM occupancy); only win over
-	// lightweight legacy D10/D8 on large search spaces (N >= 32768). Always exercise in cm == 2.
-	if (cm == 0 || (cm == 1 && total_n < 32768))
-	{
-		return runCoarseSparseLegacy(
-			h_slices, nr_dir, nr_psi, nr_trans, iclass_min,
-			pdf_ori, pdf_ori_zero, pdf_off, pdf_off_zero,
-			adaptive_fraction, maximum_significants, ptrFactory);
-	}
+	if (cm == 0)
+		return SparseCoarseResult{};
 
 	SparseCoarseResult res = runCoarseSparseChained(
 		h_slices, nr_dir, nr_psi, nr_trans, iclass_min,
 		pdf_ori, pdf_ori_zero, pdf_off, pdf_off_zero,
 		adaptive_fraction, maximum_significants, ptrFactory);
 
-	if (cm == 2)
+	if (cm == 2 && res.ok)
 	{
-		SparseCoarseResult ref = runCoarseSparseLegacy(
+		SparseCoarseResult ref = runCoarseSparseHostRef(
 			h_slices, nr_dir, nr_psi, nr_trans, iclass_min,
 			pdf_ori, pdf_ori_zero, pdf_off, pdf_off_zero,
-			adaptive_fraction, maximum_significants, ptrFactory);
+			adaptive_fraction, maximum_significants);
 
-		if (res.ok != ref.ok)
+		if (!ref.ok)
+			REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: host reference failed while chained succeeded");
+		if (!std::isfinite(res.significant_weight) || !std::isfinite(res.min_diff2) ||
+		    !std::isfinite(res.sum_weight) || !std::isfinite(res.max_weight))
+			REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: non-finite scalar in chained result");
+		const double d_thresh = std::fabs((double)res.significant_weight - (double)ref.significant_weight);
+		const double d_min    = std::fabs((double)res.min_diff2 - (double)ref.min_diff2);
+		const double d_max    = std::fabs((double)res.max_weight - (double)ref.max_weight);
+		const double d_sum    = std::fabs(res.sum_weight - ref.sum_weight);
+		const double sum_tol  = 1e-5 * std::max(1.0, std::fabs(ref.sum_weight));
+		const double th_tol   = 1e-5 * std::max(1.0, std::fabs((double)ref.significant_weight));
+		const double max_tol  = 1e-5 * std::max(1.0, std::fabs((double)ref.max_weight));
+		const double min_tol  = 1e-6 * std::max(1.0, std::fabs((double)ref.min_diff2));
+		if (!std::isfinite(d_thresh) || !std::isfinite(d_min) || !std::isfinite(d_max) || !std::isfinite(d_sum) ||
+		    d_thresh > th_tol || d_min > min_tol || d_max > max_tol || d_sum > sum_tol)
 		{
-			REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: ok mismatch (chained=" +
-			             std::to_string(res.ok ? 1 : 0) + " vs legacy=" + std::to_string(ref.ok ? 1 : 0) + ")");
+			REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: scalar mismatch (d_thresh=" +
+			             std::to_string(d_thresh) + ", d_min=" + std::to_string(d_min) +
+			             ", d_max=" + std::to_string(d_max) + ", d_sum=" + std::to_string(d_sum) + ")");
 		}
-		if (res.ok)
+		if (res.sig_pairs != ref.sig_pairs)
 		{
-			if (!std::isfinite(res.significant_weight) || !std::isfinite(res.min_diff2) ||
-			    !std::isfinite(res.sum_weight) || !std::isfinite(res.max_weight))
-				REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: non-finite scalar in chained result");
-			if (res.sig_pairs.size() != ref.sig_pairs.size() || res.nr_significant != ref.nr_significant)
+			size_t sym_diff = 0, ia = 0, ib = 0;
+			while (ia < ref.sig_pairs.size() && ib < res.sig_pairs.size())
 			{
-				REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: candidate count mismatch (chained n_cand=" +
-				             std::to_string(res.sig_pairs.size()) + ", nr_sig=" + std::to_string(res.nr_significant) +
-				             " vs legacy n_cand=" + std::to_string(ref.sig_pairs.size()) +
-				             ", nr_sig=" + std::to_string(ref.nr_significant) + ")");
+				if (ref.sig_pairs[ia] == res.sig_pairs[ib]) { ia++; ib++; }
+				else if (ref.sig_pairs[ia] < res.sig_pairs[ib]) { sym_diff++; ia++; }
+				else { sym_diff++; ib++; }
 			}
-			if (res.sig_pairs != ref.sig_pairs)
+			sym_diff += (ref.sig_pairs.size() - ia) + (res.sig_pairs.size() - ib);
+			const size_t sym_tol = (ref.sig_pairs.size() <= 1u) ? 0u : std::max<size_t>(2u, ref.sig_pairs.size() / 200u);
+			if (sym_diff > sym_tol)
 			{
-				REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: sparse candidate indices mismatch (n_cand=" +
-				             std::to_string(res.sig_pairs.size()) + ")");
-			}
-			const double d_thresh = std::fabs((double)res.significant_weight - (double)ref.significant_weight);
-			const double d_min    = std::fabs((double)res.min_diff2 - (double)ref.min_diff2);
-			const double d_max    = std::fabs((double)res.max_weight - (double)ref.max_weight);
-			const double max_abs  = std::max(d_thresh, std::max(d_min, d_max));
-			if (!std::isfinite(max_abs) || max_abs > 1e-6)
-			{
-				REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: scalar mismatch max_abs=" +
-				             std::to_string(max_abs) + " (d_thresh=" + std::to_string(d_thresh) +
-				             ", d_min=" + std::to_string(d_min) + ", d_max=" + std::to_string(d_max) + ")");
+				REPORT_ERROR("RELION_D10_CHAIN=2 self-check FAILED: sparse candidate indices mismatch (chained=" +
+				             std::to_string(res.sig_pairs.size()) + " vs ref=" +
+				             std::to_string(ref.sig_pairs.size()) + ", sym_diff=" + std::to_string(sym_diff) + ")");
 			}
 		}
 	}

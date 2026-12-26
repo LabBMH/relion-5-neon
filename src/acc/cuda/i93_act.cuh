@@ -31,6 +31,8 @@
  * indices), cached for the life of the process (<= 4 bytes per pixel each, at most 256 lists per kind), uploaded once.
  */
 #include <cuda_runtime.h>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cmath>
@@ -68,8 +70,9 @@ struct Cache
 	int (*modefn)();
 	explicit Cache(const char *n, int (*m)()) : name(n), modefn(m) {}
 	std::mutex mu;
-	std::map<std::tuple<int, size_t, size_t, int, unsigned long long>, List> lists;
-	unsigned long long calls = 0, px_full = 0, px_active = 0, bypass = 0;
+	std::atomic<uint64_t> epoch{1};
+	std::map<std::tuple<int, size_t, size_t, int, uint64_t, uint64_t>, List> lists;
+	std::atomic<unsigned long long> calls{0}, px_full{0}, px_active{0}, bypass{0};
 	// check mode
 	unsigned long long ccalls = 0, cvalues = 0;
 	double cmax_sig = 0, cmax_rel = 0, cmax_all = 0;
@@ -89,6 +92,7 @@ struct Cache
 				else
 					++it;
 			}
+			epoch.fetch_add(1, std::memory_order_acq_rel);
 			return;
 		}
 		if (err != cudaSuccess)
@@ -127,14 +131,19 @@ struct Cache
 				++it;
 			}
 		}
+		epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	~Cache()
 	{
-		if (calls + bypass > 0 && statsLogOn())
+		const unsigned long long c_calls = calls.load(std::memory_order_relaxed);
+		const unsigned long long c_bypass = bypass.load(std::memory_order_relaxed);
+		const unsigned long long c_full = px_full.load(std::memory_order_relaxed);
+		const unsigned long long c_act = px_active.load(std::memory_order_relaxed);
+		if (c_calls + c_bypass > 0 && statsLogOn())
 			std::fprintf(stderr, "I93_%s mode=%d calls=%llu pixels_full=%llu pixels_active=%llu (%.1f%%) lists=%zu bypass=%llu\n",
-			             name, modefn(), calls, px_full, px_active, px_full ? 100.0 * (double)px_active / (double)px_full : 0.0,
-			             lists.size(), bypass);
+			             name, modefn(), c_calls, c_full, c_act, c_full ? 100.0 * (double)c_act / (double)c_full : 0.0,
+			             lists.size(), c_bypass);
 		if (ccalls > 0 && modefn == d2cMode)
 			std::fprintf(stderr, "I93_%s_CHECK calls=%llu values=%llu max_abs(d2-min | d2-min<30)=%.6g max_abs(d2-min)=%.6g max_rel=%.6g"
 			             " floor(stock vs stock): max_abs(d2-min | d2-min<30)=%.6g max_rel=%.6g\n",
@@ -155,69 +164,172 @@ inline void releaseDevice(int dev)
 	wcache().releaseDevice(dev);
 }
 
+struct TlsCacheSlot
+{
+	const Cache *cache_ptr = nullptr;
+	uint64_t epoch = 0;
+	int dev = -1;
+	size_t P = 0;
+	size_t xdim = 0;
+	size_t active_n = 0;
+	uint64_t h1 = 0;
+	uint64_t h2 = 0;
+	List list{};
+};
+
+struct TlsCache
+{
+	static constexpr int kSlots = 8;
+	TlsCacheSlot slots[kSlots];
+	int count = 0;
+
+	const List *find(const Cache *cp, uint64_t ep, int dev, size_t P, size_t xdim, size_t n, uint64_t h1, uint64_t h2)
+	{
+		for (int i = 0; i < count; i++)
+		{
+			const TlsCacheSlot &s = slots[i];
+			if (s.cache_ptr == cp && s.epoch == ep && s.dev == dev &&
+			    s.P == P && s.xdim == xdim && s.active_n == n &&
+			    s.h1 == h1 && s.h2 == h2)
+			{
+				if (i > 0)
+				{
+					TlsCacheSlot hit = slots[i];
+					for (int j = i; j > 0; j--)
+						slots[j] = slots[j - 1];
+					slots[0] = hit;
+				}
+				return &slots[0].list;
+			}
+		}
+		return nullptr;
+	}
+
+	const List *insert(const Cache *cp, uint64_t ep, int dev, size_t P, size_t xdim, size_t n, uint64_t h1, uint64_t h2, const List &l)
+	{
+		const int limit = (count < kSlots) ? count : (kSlots - 1);
+		for (int j = limit; j > 0; j--)
+			slots[j] = slots[j - 1];
+		slots[0] = TlsCacheSlot{cp, ep, dev, P, xdim, n, h1, h2, l};
+		if (count < kSlots)
+			count++;
+		return &slots[0].list;
+	}
+};
+
+inline TlsCache &tlsCache()
+{
+	static thread_local TlsCache tc;
+	return tc;
+}
+
 // Active pixels {i < P : act(arr[i])}, packed in increasing order. Returns nullptr when compaction does not apply.
 template <typename R, typename Pred>
 inline const List *activeList(Cache &c, const R *arr, size_t P, size_t xdim, Pred act)
 {
 	if (c.modefn() <= 0 || arr == nullptr || P == 0)
 		return nullptr;
-	unsigned long long h = 1469598103934665603ULL;
+
+	// Branchless 64-element bitmask packing + dual-lane 128-bit word hash (64x shorter dependency chain than per-pixel FNV-1a).
+	uint64_t h1 = 1469598103934665603ULL;
+	uint64_t h2 = 0x9e3779b97f4a7c15ULL;
 	size_t n = 0;
-	for (size_t i = 0; i < P; i++)
-		if (act(arr[i]))
-		{
-			h = (h ^ (unsigned long long)i) * 1099511628211ULL;
-			n++;
-		}
+	size_t i = 0;
+	for (; i + 64 <= P; i += 64)
+	{
+		uint64_t w = 0;
+		for (size_t b = 0; b < 64; b++)
+			w |= static_cast<uint64_t>(act(arr[i + b]) ? 1ULL : 0ULL) << b;
+		n += static_cast<size_t>(__builtin_popcountll(w));
+		h1 = (h1 ^ w) * 1099511628211ULL;
+		h2 = (h2 ^ (w + 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
+	}
+	if (i < P)
+	{
+		uint64_t w = 0;
+		for (size_t b = 0; i + b < P; b++)
+			w |= static_cast<uint64_t>(act(arr[i + b]) ? 1ULL : 0ULL) << b;
+		n += static_cast<size_t>(__builtin_popcountll(w));
+		h1 = (h1 ^ w) * 1099511628211ULL;
+		h2 = (h2 ^ (w + 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
+	}
+
+	const bool log_stats = statsLogOn();
 	if (n == 0 || n == P)
 	{
-		std::lock_guard<std::mutex> lk(c.mu);
-		c.bypass++;
+		if (log_stats)
+			c.bypass.fetch_add(1, std::memory_order_relaxed);
 		return nullptr;
 	}
+
 	int dev = 0;
 	cudaGetDevice(&dev);
-	const auto key = std::make_tuple(dev, P, xdim, (int)n, h);
-	std::lock_guard<std::mutex> lk(c.mu);
-	auto it = c.lists.find(key);
-	if (it == c.lists.end())
+	const uint64_t cur_epoch = c.epoch.load(std::memory_order_acquire);
+	TlsCache &tc = tlsCache();
+	if (const List *hit = tc.find(&c, cur_epoch, dev, P, xdim, n, h1, h2))
 	{
-		if (c.lists.size() >= 256)
+		if (log_stats)
 		{
-			c.bypass++;
-			return nullptr;
+			c.calls.fetch_add(1, std::memory_order_relaxed);
+			c.px_full.fetch_add(P, std::memory_order_relaxed);
+			c.px_active.fetch_add(n, std::memory_order_relaxed);
 		}
-		std::vector<unsigned> v;
-		v.reserve(n);
-		for (size_t i = 0; i < P; i++)
-			if (act(arr[i]))
-				v.push_back((unsigned)i);
-		// The list is published to other threads' streams as soon as this returns, so the upload must have landed:
-		// a pageable cudaMemcpy H2D may return before its DMA completes (CUDA runtime API, "API synchronization
-		// behavior"), hence the explicit async copy + stream synchronisation.
-		unsigned *d = nullptr;
-		if (cudaMalloc(&d, n * sizeof(unsigned)) != cudaSuccess ||
-		    cudaMemcpyAsync(d, v.data(), n * sizeof(unsigned), cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess ||
-		    cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
-		{
-			cudaGetLastError();
-			if (d) cudaFree(d);
-			c.bypass++;
-			return nullptr;
-		}
-		List l;
-		l.d = d;
-		l.n = (int)n;
-		if (c.lists.empty() && statsLogOn())
-			std::fprintf(stderr, "I93: %s active-pixel list on (first: %zu of %zu pixels, row %zu) "
-			             "[opt-out: RELION_I93_%s=0]\n", c.modefn == d2cMode ? "coarse diff2" : "weighted-average (wavg)",
-			             n, P, xdim, c.name);
-		it = c.lists.emplace(key, l).first;
+		return hit;
 	}
-	c.calls++;
-	c.px_full += P;
-	c.px_active += n;
-	return &it->second;
+
+	const auto key = std::make_tuple(dev, P, xdim, (int)n, h1, h2);
+	List out_val{};
+	uint64_t locked_epoch = cur_epoch;
+	{
+		std::lock_guard<std::mutex> lk(c.mu);
+		locked_epoch = c.epoch.load(std::memory_order_relaxed);
+		auto it = c.lists.find(key);
+		if (it == c.lists.end())
+		{
+			if (c.lists.size() >= 256)
+			{
+				if (log_stats)
+					c.bypass.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			std::vector<unsigned> v;
+			v.reserve(n);
+			for (size_t k = 0; k < P; k++)
+				if (act(arr[k]))
+					v.push_back((unsigned)k);
+			// The list is published to other threads' streams as soon as this returns, so the upload must have landed:
+			// a pageable cudaMemcpy H2D may return before its DMA completes (CUDA runtime API, "API synchronization
+			// behavior"), hence the explicit async copy + stream synchronisation.
+			unsigned *d = nullptr;
+			if (cudaMalloc(&d, n * sizeof(unsigned)) != cudaSuccess ||
+			    cudaMemcpyAsync(d, v.data(), n * sizeof(unsigned), cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess ||
+			    cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+			{
+				cudaGetLastError();
+				if (d) cudaFree(d);
+				if (log_stats)
+					c.bypass.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			List l;
+			l.d = d;
+			l.n = (int)n;
+			if (c.lists.empty() && log_stats)
+				std::fprintf(stderr, "I93: %s active-pixel list on (first: %zu of %zu pixels, row %zu) "
+				             "[opt-out: RELION_I93_%s=0]\n", c.modefn == d2cMode ? "coarse diff2" : "weighted-average (wavg)",
+				             n, P, xdim, c.name);
+			it = c.lists.emplace(key, l).first;
+		}
+		out_val = it->second;
+	}
+	const List *out_ptr = tc.insert(&c, locked_epoch, dev, P, xdim, n, h1, h2, out_val);
+	if (log_stats)
+	{
+		c.calls.fetch_add(1, std::memory_order_relaxed);
+		c.px_full.fetch_add(P, std::memory_order_relaxed);
+		c.px_active.fetch_add(n, std::memory_order_relaxed);
+	}
+	return out_ptr;
 }
 
 // coarse pass: pixels with Minvsigma2 != 0 (host array of the pass)

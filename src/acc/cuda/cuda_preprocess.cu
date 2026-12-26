@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "src/error.h"
+#include "src/acc/cuda/cuda_ctf_optics.cuh"
 #include "src/acc/cuda/cuda_float16.cuh"
 #include "src/acc/cuda/cuda_reconstruct.h"
 
@@ -198,6 +199,12 @@ __global__ void k_multiplyPerParticleCtfFP64(
 	const int fft_elems = ctf_size * ctf_hx;
 	cufftDoubleComplex *row = d_fft + static_cast<size_t>(p) * static_cast<size_t>(fft_elems);
 
+	const cuda_optics::CtfEvalParamsFP64 eval_p = cuda_optics::makeCtfEvalParamsFrom(cp);
+	const unsigned int ctf_flags = cuda_optics::CTF_FLAG_DAMPING
+	                             | cuda_optics::CTF_FLAG_APPLY_SCALE
+	                             | (do_intact_first_peak ? cuda_optics::CTF_FLAG_INTACT_FIRST_PEAK : 0u)
+	                             | (do_phase_flip ? cuda_optics::CTF_FLAG_ONLY_FLIP_PHASES : 0u);
+
 	const int idx0 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
 	const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
 	for (int idx = idx0; idx < fft_elems; idx += stride)
@@ -206,42 +213,9 @@ __global__ void k_multiplyPerParticleCtfFP64(
 		const int j = idx - i * ctf_hx;
 		const int ip = (i < ctf_hx) ? i : (i - ctf_size);
 
-		double x = static_cast<double>(j) * cp.inv_s_angpix;
-		double y = static_cast<double>(ip) * cp.inv_s_angpix;
-		if (has_mag)
-		{
-			const double xd = m00 * x + m01 * y;
-			const double yd = m10 * x + m11 * y;
-			x = xd;
-			y = yd;
-		}
-		const double u2 = x * x + y * y;
 		const double gamma_off = (d_gamma != NULL) ? d_gamma[idx] : 0.0;
-		const double gamma = cp.K1_Axx * x * x + cp.K1_2Axy * x * y + cp.K1_Ayy * y * y
-		                   + cp.K2 * (u2 * u2) + cp.gamma_const + gamma_off;
-
-		double retval;
-		if (do_intact_first_peak && fabs(gamma) < kPi * 0.5)
-			retval = 1.0;
-		else
-			retval = -sin(gamma);
-
-		if (cp.dose >= 0.0)
-		{
-			const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-			retval *= exp(-0.5 * cp.dose / d0);
-		}
-		else if (cp.K4 != 0.0)
-		{
-			retval *= exp(cp.K4 * u2);
-		}
-
-		if (do_phase_flip)
-			retval = (retval < 0.0) ? -1.0 : 1.0;
-
-		retval *= cp.scale;
-		if (fabs(retval) < 1e-8)
-			retval = ((retval >= 0.0) ? 1.0 : -1.0) * 1e-8;
+		const double retval = cuda_optics::evalCtf2DWithMagFP64(
+			eval_p, j, ip, has_mag, m00, m01, m10, m11, gamma_off, ctf_flags);
 
 		const double f = retval * inv_n2;
 		cufftDoubleComplex v = row[idx];
@@ -1001,11 +975,8 @@ struct CudaPreprocess2DContext
 	int *d_skip_norm[2] = {NULL, NULL};
 
 	// Optics LUTs (for per-particle analytic CTF when do_ctf)
-	int *d_og_has_mag = NULL;
-	double *d_og_mag = NULL;
-	std::vector<double *> d_gamma_vec;
+	cuda_optics::CudaOpticsLutTable optics_luts;
 	std::vector<double> og_gamma_inv_s_angpix;
-	double **d_gamma_ptrs = NULL;
 
 	// Optional compacted dust buffers (1 contiguous D2H copy per batch)
 	DustTransferBuf *d_dust_buf = NULL;
@@ -1710,72 +1681,24 @@ CudaPreprocess2DContext *cudaPreprocess2DCreate(
 	// Upload optional optics LUTs for per-particle analytic CTF
 	if (cfg.do_ctf && optics != NULL && ctx->num_optics > 0)
 	{
-		std::vector<int> h_has_mag(ctx->num_optics, 0);
-		std::vector<double> h_mag(static_cast<size_t>(ctx->num_optics) * 4, 0.0);
+		std::vector<cuda_optics::CudaOpticsHostView> views(static_cast<size_t>(ctx->num_optics));
 		for (int og = 0; og < ctx->num_optics; og++)
 		{
-			h_has_mag[og] = optics[og].has_mag;
-			h_mag[og * 4 + 0] = optics[og].m00;
-			h_mag[og * 4 + 1] = optics[og].m01;
-			h_mag[og * 4 + 2] = optics[og].m10;
-			h_mag[og * 4 + 3] = optics[og].m11;
+			views[og].gamma_offset = optics[og].gamma_offset;
+			views[og].has_mag      = optics[og].has_mag;
+			views[og].m00          = optics[og].m00;
+			views[og].m01          = optics[og].m01;
+			views[og].m10          = optics[og].m10;
+			views[og].m11          = optics[og].m11;
 		}
-		if (cudaMalloc(&ctx->d_og_has_mag, ctx->num_optics * sizeof(int)) != cudaSuccess ||
-			cudaMalloc(&ctx->d_og_mag, h_mag.size() * sizeof(double)) != cudaSuccess ||
-			cudaMemcpy(ctx->d_og_has_mag, h_has_mag.data(), ctx->num_optics * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess ||
-			cudaMemcpy(ctx->d_og_mag, h_mag.data(), h_mag.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
+		if (!ctx->optics_luts.upload(
+				views.data(), ctx->num_optics, ctf_fft_elems, false, false, NULL, fail_reason))
 		{
-			fail_reason = "optics mag matrix upload failed";
 			cudaPreprocess2DDestroy(ctx);
 			return NULL;
 		}
-
 		if (any_gamma)
-		{
-			ctx->d_gamma_vec.assign(ctx->num_optics, NULL);
 			ctx->og_gamma_inv_s_angpix.assign(ctx->num_optics, 0.0);
-			std::vector<double> tmp_g;
-			for (int og = 0; og < ctx->num_optics; og++)
-			{
-				if (optics[og].gamma_offset != NULL)
-				{
-					if (cudaMalloc(&ctx->d_gamma_vec[og], ctf_fft_elems * sizeof(double)) != cudaSuccess)
-					{
-						fail_reason = "gammaOffset cudaMalloc failed";
-						cudaPreprocess2DDestroy(ctx);
-						return NULL;
-					}
-					if (sizeof(RFLOAT) == sizeof(double))
-					{
-						if (cudaMemcpy(ctx->d_gamma_vec[og], optics[og].gamma_offset, ctf_fft_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-						{
-							fail_reason = "gammaOffset upload failed";
-							cudaPreprocess2DDestroy(ctx);
-							return NULL;
-						}
-					}
-					else
-					{
-						tmp_g.resize(ctf_fft_elems);
-						for (size_t k = 0; k < ctf_fft_elems; k++)
-							tmp_g[k] = static_cast<double>(optics[og].gamma_offset[k]);
-						if (cudaMemcpy(ctx->d_gamma_vec[og], tmp_g.data(), ctf_fft_elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-						{
-							fail_reason = "gammaOffset upload failed";
-							cudaPreprocess2DDestroy(ctx);
-							return NULL;
-						}
-					}
-				}
-			}
-			if (cudaMalloc(&ctx->d_gamma_ptrs, ctx->num_optics * sizeof(double *)) != cudaSuccess ||
-				cudaMemcpy(ctx->d_gamma_ptrs, ctx->d_gamma_vec.data(), ctx->num_optics * sizeof(double *), cudaMemcpyHostToDevice) != cudaSuccess)
-			{
-				fail_reason = "gammaOffset pointer table upload failed";
-				cudaPreprocess2DDestroy(ctx);
-				return NULL;
-			}
-		}
 	}
 
 	// 2-slot pinned host staging buffers + optional pinned micrograph/Fctf staging
@@ -2016,11 +1939,11 @@ bool cudaPreprocess2DProcessMicrographChunk(
 			const CudaPreprocess2DCtfParam &cp = h_particles[p].ctf;
 			if (!std::isfinite(cp.inv_s_angpix) || !(cp.inv_s_angpix > 0.0))
 				return false;
-			if (ctx->d_gamma_ptrs != NULL)
+			if (ctx->optics_luts.d_gamma_ptrs != NULL)
 			{
 				if (cp.og_idx < 0 || cp.og_idx >= ctx->num_optics)
 					return false;
-				if (ctx->d_gamma_vec[cp.og_idx] != NULL)
+				if (ctx->optics_luts.d_gamma_vec[cp.og_idx] != NULL)
 				{
 					const double apix = 1.0 / (ctf_size_d * cp.inv_s_angpix);
 					if (!std::isfinite(apix) || !(apix > 0.0))
@@ -2150,7 +2073,8 @@ bool cudaPreprocess2DProcessMicrographChunk(
 				else
 				{
 					k_multiplyPerParticleCtfFP64<<<grid, threads, 0, ctx->stream_compute>>>(
-						ctx->d_fft_a, ctx->d_parts[s], ctx->d_gamma_ptrs, ctx->d_og_has_mag, ctx->d_og_mag,
+						ctx->d_fft_a, ctx->d_parts[s],
+						ctx->optics_luts.d_gamma_ptrs, ctx->optics_luts.d_og_has_mag, ctx->optics_luts.d_og_mag,
 						ctx->num_optics, nb, ctf_size, ctf_hx,
 						ctx->cfg.do_phase_flip, ctx->cfg.do_ctf_intact_first_peak, inv_ctf_n2);
 				}
@@ -2551,12 +2475,7 @@ void cudaPreprocess2DDestroy(CudaPreprocess2DContext *ctx)
 		if (ctx->has_ev_d2h_done[s]) { cudaEventDestroy(ctx->ev_d2h_done[s]); ctx->has_ev_d2h_done[s] = false; }
 	}
 
-	if (ctx->d_og_has_mag) { cudaFree(ctx->d_og_has_mag); ctx->d_og_has_mag = NULL; }
-	if (ctx->d_og_mag) { cudaFree(ctx->d_og_mag); ctx->d_og_mag = NULL; }
-	if (ctx->d_gamma_ptrs) { cudaFree(ctx->d_gamma_ptrs); ctx->d_gamma_ptrs = NULL; }
-	for (size_t i = 0; i < ctx->d_gamma_vec.size(); i++)
-		if (ctx->d_gamma_vec[i]) cudaFree(ctx->d_gamma_vec[i]);
-	ctx->d_gamma_vec.clear();
+	ctx->optics_luts.freeAll();
 
 	if (ctx->d_dust_buf) { cudaFree(ctx->d_dust_buf); ctx->d_dust_buf = NULL; }
 	if (ctx->h_dust_pinned) { cudaFreeHost(ctx->h_dust_pinned); ctx->h_dust_pinned = NULL; }

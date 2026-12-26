@@ -26,6 +26,7 @@
 #include <src/jaz/gravis/t2Vector.h>
 #include <src/jaz/math/Gaussian_process.h>
 #include <src/Eigen/Dense>
+#include <atomic>
 #include <vector>
 
 class GpMotionFit : public FastDifferentiableOptimization
@@ -40,7 +41,8 @@ class GpMotionFit : public FastDifferentiableOptimization
                 const std::vector<gravis::d2Vector>& positions,
                 const std::vector<gravis::d2Vector>& perFrameOffsets,
                 int threads, bool expKer,
-                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL);
+                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL,
+                const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins = NULL);
 
         GpMotionFit(
                 const std::vector<std::vector<Image<float>>>& correlationFloat,
@@ -50,7 +52,29 @@ class GpMotionFit : public FastDifferentiableOptimization
                 const std::vector<gravis::d2Vector>& positions,
                 const std::vector<gravis::d2Vector>& perFrameOffsets,
                 int threads, bool expKer,
-                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL);
+                const GaussianProcess::UnitEigenDecomp* cachedUnitDecomp = NULL,
+                const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins = NULL);
+
+        // Safe cropped Catmull-Rom cubic evaluation (guards non-finite and >1e15 coords, 64-bit indices)
+        static double evalCubicCroppedSafe(
+                const Image<double>& img, double x, double y, int ox, int oy,
+                std::atomic<bool>& oob);
+        static double evalCubicCroppedSafe(
+                const Image<float>& img, double x, double y, int ox, int oy,
+                std::atomic<bool>& oob);
+        static gravis::d2Vector evalCubicGradCroppedSafe(
+                const Image<double>& img, double x, double y, int ox, int oy,
+                std::atomic<bool>& oob);
+        static gravis::d2Vector evalCubicGradCroppedSafe(
+                const Image<float>& img, double x, double y, int ox, int oy,
+                std::atomic<bool>& oob);
+
+        long evaluations() const { return evalCount.load(std::memory_order_relaxed); }
+
+        bool hadCropOutOfBounds() const
+        {
+            return cropOutOfBounds.load(std::memory_order_relaxed);
+        }
 
         double gradAndValue(const std::vector<double>& x, std::vector<double>& gradDest) const;
 
@@ -90,6 +114,9 @@ class GpMotionFit : public FastDifferentiableOptimization
         const std::vector<std::vector<Image<float>>>* correlationF;
         const std::vector<gravis::d2Vector>& positions;
         const std::vector<gravis::d2Vector>& perFrameOffsets;
+        const std::vector<std::vector<gravis::t2Vector<int>>>* cropOrigins;
+        mutable std::atomic<bool> cropOutOfBounds;
+        mutable std::atomic<long> evalCount;
 
         // Preallocated scratch buffers (zero heap allocations inside L-BFGS evals)
         mutable Eigen::MatrixXd cx_mat, cy_mat; // dc x max(1, fc-1)
