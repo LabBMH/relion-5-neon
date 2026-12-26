@@ -254,7 +254,7 @@ void testGpuThreeStateConsensus(int rank, int size)
 		MPI_CHECK(all_state == 2);
 	}
 
-	// Subcase B: Asymmetric env fallback — only last rank disables LoG GPU -> all ranks agree state 1
+	// Subcase B: Asymmetric env fallback: only last rank disables LoG GPU -> all ranks agree state 1
 	if (rank == size - 1 && size > 1)
 		setenv("RELION_AUTOPICK_LOG_GPU", "0", 1);
 	else
@@ -278,7 +278,7 @@ void testGpuThreeStateConsensus(int rank, int size)
 		MPI_CHECK(all_state == 1);
 	}
 
-	// Subcase D: Asymmetric device failure — one rank has no GPU (0), another is in mode fallback (1) or GPU (2) -> all agree 0
+	// Subcase D: Asymmetric device failure: one rank has no GPU (0), another is in mode fallback (1) or GPU (2) -> all agree 0
 	unsetenv("RELION_STOCK_PARITY");
 	if (rank == 0 && size > 2)
 		setenv("RELION_AUTOPICK_LOG_GPU", "0", 1);

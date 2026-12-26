@@ -224,7 +224,7 @@ _neon_stock_parity() {
     esac
 }
 
-# Resolve opt-in GPU ID(s) — NEVER silently hijacks a GPU on CPU-only runs,
+# Resolve opt-in GPU ID(s): NEVER silently hijacks a GPU on CPU-only runs,
 # and NEVER invokes CUDA sidesplitter_gpu when RELION_STOCK_PARITY is enabled!
 gpu_spec=""
 if _neon_stock_parity; then

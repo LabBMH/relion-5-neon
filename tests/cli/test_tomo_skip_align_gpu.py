@@ -3,7 +3,7 @@
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 """CLI CUDA parity & regression test for Cryo-ET / STA Mode A GPU --skip_align (v5.0.13 Wave 3).
 
-Tests heterogeneous tilt counts (T_p = 0, 15, 25, 41 — including a T_p == 0 particle at p = 0
+Tests heterogeneous tilt counts (T_p = 0, 15, 25, 41, including a T_p == 0 particle at p = 0
 exercising both CPU P1-03 and GPU NEON-S1-04), non-zero 3D offsets (METADATA_ZOFF &
 exact -1/ori_size tilt-projected shifts), K=3 classes, --pad 1/2, --zero_mask / no --zero_mask,
 --strict_highres_exp, RELION_TOMO_SKIP_ALIGN_GPU=2 per-iteration self-check, and

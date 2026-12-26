@@ -152,7 +152,7 @@ This document records the real-world bugs, hardware/OS traps, and CLI/usability 
    - Always export `CUDA_DEVICE_ORDER=PCI_BUS_ID` on mixed-GPU workstations.
 3. **Pure-CLI `SIDESPLITTER` GPU Activation (`SIDESPLITTER_GPU`)**:
    - When `relion_sidesplitter_neon` is launched from the RELION GUI (`job.star`), GPU IDs are forwarded automatically. In `v5.0.0-v5.0.2`, invoking it directly from the CLI via `RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE=relion_sidesplitter_neon` defaulted to CPU OpenMP (`~77-82 s` per `360^3` half-map pair) unless `SIDESPLITTER_GPU` was exported (`5.5-6.1 s` per pair, **`35.5x-61.2x`** faster than Stock CPU).
-   - **Resolved in `v5.0.3`**: `relion_refine` / `relion_refine_mpi` now automatically forward each rank's assigned `--gpu` device ID into `SIDESPLITTER_GPU` when unset (`RELION_SIDESPLITTER_AUTO_GPU={0,1,2}`, default `1`).
+   - **Resolved in `v5.0.3`**: `relion_refine` / `relion_refine_mpi` now automatically forward each rank's assigned `--gpu` device ID into `SIDESPLITTER_GPU` when unset (`RELION_SIDESPLITTER_AUTO_GPU={0,1}`, default `1`).
 4. **Truncated / Corrupted `.mrcs` Particle Stacks**:
    - If even a handful of `.mrcs` files in a dataset are silently truncated during download or storage transfer, Stock RELION yields all-zero particle weights while earlier Neon fast-path builds could propagate `NaN` into `sigma2` without naming the offending `.mrcs` file.
    - **Resolved in `v5.0.3`**: Added upfront file-size vs MRC-header byte-extent validation in both `src/rwMRC.h` and `src/mrcs_reader.h` so truncated stacks abort immediately with the exact filename, requested slice, and expected vs actual byte counts.

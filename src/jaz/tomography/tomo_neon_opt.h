@@ -45,7 +45,7 @@ inline int reconPartGpuMode()
 //   0 = force gather kernel (also forced under RELION_STOCK_PARITY=1)
 //   1 = auto (plane-slab for boxSize >= 128, gather otherwise) [default]
 //   2 = dispatch override: always force plane-slab for all box sizes (legacy alias for RELION_TOMO_RECON_PART_PLANE_FORCE=1;
-//       NOTE: =2 is NOT a CPU self-check — use RELION_TOMO_RECON_PART_GPU=2 for GPU-vs-CPU parity self-check)
+//       NOTE: =2 is NOT a CPU self-check; use RELION_TOMO_RECON_PART_GPU=2 for GPU-vs-CPU parity self-check)
 inline int reconPartPlaneMode()
 {
 	if (neon_env::stockParity())

@@ -416,7 +416,8 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 | `RELION_TOMO_ALIGN_GPU_OPT` | `1` | Zero-spill template-specialized Phase B kernel & deterministic OpenMP reduction (`2` = live self-check). |
 | `RELION_TOMO_ALIGN_OZAKI` | `1` | Ozaki Tensor-Core-emulated FP64 GEMM for dense `tomo_align --motion` (`0`/`1`/`2`). |
 | `RELION_TOMO_RECON_TOMO_OPT` / `_RECON_GPU_OPT` | `1` | GPU 2D tilt resampling, persistent cuFFT sessions & optimized CUDA WBP/Fourier kernels in `reconstruct_tomogram` (`2` = live self-check). |
-| `RELION_TOMO_BIN_STACK_STREAM` / `_CATALOGUE_OPT` / `_TAPER_OPT` | `1` | Streaming `tomo_bin_stack` (`2.6x` lower RSS), single-slice `tomo_catalogue_tomos` (`17.8x` lower RSS), and OpenMP `tomo_taper` (`0`/`1`). |
+| `RELION_TOMO_BIN_STACK_STREAM` | `1` | Streaming `tomo_bin_stack` (`2.61x` lower RSS, `0`/`1`/`2`; `2` = live parity self-check). |
+| `RELION_TOMO_CATALOGUE_OPT` / `_TAPER_OPT` | `1` | Single-slice `tomo_catalogue_tomos` (`17.76x` lower RSS) and OpenMP 1D LUT `tomo_taper` (`0`/`1`). |
 | `RELION_TOMO_ASYNC_IO` | `1` | Overlapped asynchronous tomogram disk I/O in `reconstruct_tomogram` & `subtomo` (`0`/`1` boolean toggle). |
 | `RELION_TOMO_SUBTOMO_OPT` | `1` | Persistent MPI GPU runner/writer, separable 1D LUTs & dynamic CPU extraction in `subtomo` (`2` = live self-check). |
 | `RELION_CPU_SKIP_ALIGN_FUSED` / `_BP` / `_PREP` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only `--skip_align` for Mode A & Mode B (`RELION_CPU_SIMD=auto\|avx512\|avx2\|scalar`). |

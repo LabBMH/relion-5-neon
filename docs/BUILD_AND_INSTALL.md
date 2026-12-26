@@ -87,8 +87,8 @@ cmake .. \
   -DCUDA=ON \
   -DCUDA_ARCH="75;86;89" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_FLAGS_RELEASE="-O3 -march=native" \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native" \
+  -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -march=native" \
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -march=native" \
   -DBUILD_TESTS=ON
 
 make -j$(nproc)

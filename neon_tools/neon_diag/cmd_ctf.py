@@ -649,7 +649,7 @@ def run_ctf_command(args, ctx: ComputeContext) -> int:
     if defocus_stats.get("n_finite", 0) > 0 and astig_stats.get("n_finite", 0) > 0:
         print(
             f"  Defocus   : med={defocus_stats['median']:.1f} Å ({defocus_stats['median']/1e4:.3f} μm) | "
-            f"p05–p95=[{defocus_stats['p05']:.0f}, {defocus_stats['p95']:.0f}] Å | "
+            f"p05-p95=[{defocus_stats['p05']:.0f}, {defocus_stats['p95']:.0f}] Å | "
             f"astig med={astig_stats['median']:.1f} Å (p95={astig_stats['p95']:.1f} Å)"
         )
     else:

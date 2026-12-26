@@ -29,11 +29,11 @@
   - **Default ON**: Grow-on-demand dynamic VRAM slab allocator with lock-optimized O(1) 48-bucket segregated free lists (`RELION_ALLOC_OPT=1` in `v5.0.11`, `1.48x-2.48x` `Class2D EM` multi-thread scaling across `sm_75`/`86`/`89`/`120`, no startup pre-allocation or `--free_gpu_memory` tuning needed, `0` OOMs up to `512^3 + Blush`), compact 3D device back-projectors (now also active in `--skip_align` and 3D VDAM), compact Multi-Body host masks + pipelined Multi-Body M-step (`9.97x` vs Stock), batched 2D/3D GPU E/M engines, runtime **AVX-512 / AVX2+FMA** CPU-only `Class3D --skip_align` (`1.35x-1.41x` SPA, `2.19x` STA Mode A, `CC = 1.0`), multi-core CPU Bayesian Polishing, persistent `/dev/shm` Blush & Topaz daemons, and persistent local NVMe caching for NFS/NAS (`RELION_LOCAL_CACHE_DIR`).
   - **Opt-in `--gpu` & `--j` flags**: Opt-in `--gpu` added to `MotionCorr (--use_own)` (`15.3x` dual-stream GPU pipeline), `Extract`, `CtfRefine` (`2.25 s` regularized FP64), `Polish`, `Subtract` (`70.2x` 3-stream 2-GPU), `Reconstruct` / `ExternalReconstruct` (100% GPU Z-slab FP64 backprojection down to `11 GiB`), `MaskCreate`, `PostProcess` (plus opt-in `--auto_mask` saving `postprocess_automask.mrc`), and `LocalRes` (`115.3x` batched pruned-FFT GPU); `--j` threading added across preprocessing and post-processing utilities; opt-in algorithmic extensions (`--per_particle_scale`, `--dynamic_automask` saving `run_dynamic_mask.mrc`, `--focused_mask`, `--reg_defocus_sigma`, `--class3d_early_stop_*`, `--auto_scratch`).
   - **Out-of-process Warp / WarpTools integration (`v5.0.8`, `relion_warp` + FLTK GUI)**: Isolated GPL-3.0 Warp environment (`--tools warp`) emitting full RELION-5 `data_optics` STARs in standard job folders (`MotionCorr`, `CtfFind`, `AutoPick`, `Extract`, `Select`, and `Neon -> Warp Tools` menu). Supports single-round movie preprocessing (`Motion + CTF + Dual BoxNet3/BoxNet2 multi-setting sweeps + Movie Extract` in 1 pass, `43.87 s` on 24 K2 movies), soft-feathered contaminant-masked CTF for both Warp CTF (`50x` error reduction) and CTFFIND 5.0.2 (`123x` error reduction on gold/Bragg contamination), universal contaminant `mask-filter` for LoG/Topaz/Template/BoxNet, true movie-level extraction (`3.154 A`, `-20.76 A^2` B-factor vs `-40.05 A^2` micrograph extraction), and direct Warp to RELION Bayesian Polishing (`3.124 A`, `-13.78 A^2` B-factor, masked `CC = 0.9441`).
-- **For Helical Reconstruction -> [`docs/HELICAL_USER_GUIDE.md`](docs/HELICAL_USER_GUIDE.md)** (`v5.0.9-v5.0.13`):
-  - **Default ON**: Unlocked helical `Class2D` EM & VDAM (`4.45x-5.19x`, `18.5x` lower VRAM), helical `Class3D` & `Refine3D --helical_symmetry_search` (`8.57x` converged TMV, `6.37x-6.43x` seeded `4.57-4.65 A`, `CC=0.999583`), FP64 GPU/OpenMP CPU helical masking & symmetry search, zero-alloc helical prior selection, lock-free `relion_helix_inimodel2d` (`3.00x`), 5 upstream helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), and `v5.0.11` `relion_particle_symmetry_expand --helix` `z=0` original-particle retention.
-  - **Opt-in `--gpu` / `--j`**: `relion_preprocess --helix --gpu` (`10.2x-13.1x`), `relion_autopick --LoG --gpu` (`13.1x-24.2x`), and `relion_helix_toolbox --j` / `--gpu` (`11.9x-17.2x`).
-- **For CPU-Only Systems (`-DCUDA=OFF` or No `--gpu`)** (`v5.0.9-v5.0.13`):
-  - **Default ON**: 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch across ALL `relion_refine[_mpi]` modes (`12.45x` `Class3D --skip_align`, `7.74x` `InitialModel` 3D VDAM, `7.34x` `Class3D` aligned, `5.02x-5.45x` `Refine3D`, `2.54x-3.47x` `Class2D`), `relion_reconstruct` (`3.99x`, `CC=1.0`), `PostProcess` (`1.47x`), `AutoPick`, `LocalSym`, Helical CPU, and Cryo-ET/STA CPU (`3.08x` `refine_ctf`, `1.82x` `reconstruct_particle`).
+- **For Helical Reconstruction -> [`docs/HELICAL_USER_GUIDE.md`](docs/HELICAL_USER_GUIDE.md)** (`v5.0.9-v5.1.0`):
+  - **Default ON**: Unlocked helical `Class2D` EM & VDAM (`4.45x-5.19x`, `18.5x` lower VRAM), helical `Class3D` & `Refine3D --helical_symmetry_search` (`8.57x` converged TMV, `6.37x-6.43x` seeded `4.57-4.65 A`, `CC=0.999583`), `v5.1.0` 3D helical VDAM GPU M-step (including `--helical_symmetry_search`), FP64 GPU/OpenMP CPU helical masking & symmetry search, zero-alloc helical prior selection, lock-free `relion_helix_inimodel2d` (`3.00x`), 5 upstream helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), and `relion_particle_symmetry_expand --helix` `z=0` original-particle retention.
+  - **Opt-in `--gpu` / `--j`**: `relion_preprocess --helix --gpu` (`10.2x-13.1x`), `relion_autopick --LoG --gpu` (`13.1x-24.2x`), and `relion_helix_toolbox --j` / `--gpu` (`5.95x-6.36x` `--impose`, `10.70x-11.88x` single-upload `--search` on EMPIAR-10020 `260^3` TMV in `v5.1.0`).
+- **For CPU-Only Systems (`-DCUDA=OFF` or No `--gpu`)** (`v5.0.9-v5.1.0`):
+  - **Default ON**: 3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch across ALL `relion_refine[_mpi]` modes (extended in `v5.1.0` with SIMD `projectActiveFused3D` delivering `3.15x` vs Stock / `1.49x` vs scalar on `-DCUDA=OFF` aligned `Class3D` with `CC=1.0`; `12.45x` `Class3D --skip_align`, `7.74x` `InitialModel` 3D VDAM, `7.34x` `Class3D` aligned, `5.02x-5.45x` `Refine3D`, `2.54x-3.47x` `Class2D`), `relion_reconstruct` (`3.99x`, `CC=1.0`), `PostProcess` (`1.47x`), `AutoPick`, `LocalSym`, Helical CPU, and Cryo-ET/STA CPU (`3.08x` `refine_ctf`, `1.82x` `reconstruct_particle`).
 - **For Cryo-ET / Subtomogram Averaging -> [`docs/STA_USER_GUIDE.md`](docs/STA_USER_GUIDE.md)**:
   - **Default ON**: Mode A (2D tilt-series stacks) & Mode B (3D pseudo-subtomograms) `relion_refine[_mpi]` GPU & I/O engines (including GPU FP64 `tomo_sum_ctf2`, fused Mode A coarse scoring, and `v5.0.13` native CUDA GPU `Class3D --skip_align` for Mode A [`RELION_TOMO_SKIP_ALIGN_GPU=0|1|2`, `5.74x-8.13x` vs Stock, `minCC = 0.99990-0.99999`]), runtime **AVX-512 / AVX2+FMA** CPU-only `Class3D --skip_align` (`2.19x` Mode A, `1.30x` Mode B, `CC = 1.0`, zero idle GPU context on CPU fallback), `2.09x` faster CPU Mode B `subtomo`, LPT + dynamic SHM MPI work-stealing, multi-GPU CryoCARE prediction sharding, and fixes for 6 upstream Stock 5.1.1 Category B cryo-ET math bugs (with `RELION_TOMO_STOCK_BUG_COMPAT=1` escape hatch).
   - **Opt-in `--gpu` flags**: 2nd-generation CUDA engines across all 5 Jaz STA binaries (`reconstruct_tomogram` `20.4x` GPU WBP + resample, `subtomo` up to `64.9x`, `reconstruct_particle` `11.3x` plane-slab + 2D-LUT + async backup, `refine_ctf` `25.3x` VRAM slice cache, and `align/polish` `51.5x` zero-spill Phase B) plus shared `MotionCorr`, `MaskCreate`, `PostProcess`, and `LocalRes`, exposed in `relion --tomo`.
@@ -60,9 +60,9 @@ Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush a
 
 *\*80S `InitialModel K=3` shows a bimodal bifurcation after iter ~85 in both Stock and Neon; branch-matched speedups are `5.40x-8.25x` on 80S and `9.1x-16.3x` on Beta-Gal (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)). In `v5.0.11`, `RELION_ALLOC_OPT=1` adds a further `1.48x-2.48x` `Class2D EM` multi-thread scaling speedup across `sm_75`/`86`/`89`/`120` with exact `0.000 A` Gold-Standard parity (`2.924 A` EMPIAR-10204, `2.680 A` EMPIAR-10028).*
 
-### Cryo-ET / Subtomogram Averaging (STA, `v5.0.5-v5.0.13`)
+### Cryo-ET / Subtomogram Averaging (STA, `v5.0.5-v5.1.0`)
 
-| Core Cryo-ET / STA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7-v5.0.13` | Speedup | Parity / Notes |
+| Core Cryo-ET / STA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7-v5.1.0` | Speedup | Parity / Notes |
 |---|---|---:|---:|---:|---|
 | **`ReconstructTomogram --gpu` (WBP, 5 split)** | EMPIAR-10164 | `146.0 s` | **`7.16 s`** | **`20.39x`** | **`5.45x`** vs `v5.0.5` (`39.0 s`), `CC = 1.0000000` |
 | **`Subtomo --stack2d --gpu` (30.6k) / 3D CPU** | EMPIAR-10164 | `27.4 m` / `15.1 s` | **`38.3 s`** / **`7.26 s`** | **`42.9x`** / **`2.09x`** | Mode B 3D CPU `2.09x` faster; `13.2x-64.9x` 2-GPU across 5 hosts |
@@ -71,7 +71,7 @@ Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush a
 | **`Refine3D` Mode A (bin-1 `192px` / bin-6 `30.6k`)** | EMPIAR-10164 | `265 s` / `28.5 m` | **`27.3 s`** / **`5.7 m`** | **`9.72x`** / **`5.01x`** | + GPU FP64 `tomo_sum_ctf2` & fused Mode A coarse diff2 in `v5.0.7` |
 | **`ReconstructParticle --gpu` (`b=512 C6`, `job025`/`job078`)** | EMPIAR-10164 | `439.7` / `433.3 s` | **`38.8`** / **`38.5 s`** | **`11.34x`** / **`11.27x`** | **`1.40x-1.43x`** vs `v5.0.5`; exact `3.98769 A` / `3.32308 A`, `CC = 1.0000` |
 | **`CtfRefine --gpu` (`b=512`, full)** | EMPIAR-10164 | `13.3 m` | **`31.5 s`** | **`25.35x`** | **`3.14x`** vs `v5.0.5` (`99.0 s`); VRAM slice cache + reg opt |
-| **`Align / Polish --gpu` (`b=512`, 5 tomos)** | EMPIAR-10164 | `157.7 m` | **`3.1 m`** (`183.6 s`) | **`51.54x`** | **`1.21x`** vs `v5.0.5` (`221.6 s`); `0 B` spill Phase B kernel |
+| **`Align / Polish --gpu` (`b=512`, 5 tomos)** | EMPIAR-10164 | `157.7 m` | **`2.9 m`** (`173.4 s` `v5.1.0` Ozaki) | **`54.56x`** | **`1.05x`** vs `v5.0.13` (`181.4 s`), **`54.56x`** vs Stock; `367,518` shift rows |
 | **`LocalRes --gpu` (`192px`)** | EMPIAR-10164 | `304.1 s` | **`2.51 s`** | **`121.2x`** | `CC = 1.0000000`, `max_abs_diff = 0.0` |
 
 <details>
@@ -130,8 +130,8 @@ cd relion-5-neon && mkdir build && cd build
 # Unified multi-architecture CUDA build (add 120 for Blackwell with CUDA 12.8+)
 cmake .. \
   -DCUDA=ON -DCUDA_ARCH="75;86;89" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_FLAGS_RELEASE="-O3 -march=native" \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native" \
+  -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -march=native" \
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -march=native" \
   -DBUILD_TESTS=ON
 
 make -j$(nproc)
@@ -147,7 +147,7 @@ ctest --output-on-failure                # Full CTest suite (CPU/GPU Catch2, MPI
 
 ### User Guides
 - [**SPA User Guide**](docs/SPA_USER_GUIDE.md): Job-by-job SPA flags (`--gpu`, `--j`, opt-in algorithms), CPU-only SIMD, GUI tabs, CLI recipes, companion tools, and self-checks.
-- [**Helical User Guide**](docs/HELICAL_USER_GUIDE.md): Complete `v5.0.9` helical GPU + CPU reference (`--helix`, `helix_toolbox`, `helix_inimodel2d`, `RELION_HELIX_*=0|1|2`, `RELION_HELIX_STOCK_BUG_COMPAT`).
+- [**Helical User Guide**](docs/HELICAL_USER_GUIDE.md): Complete `v5.0.9-v5.1.0` helical GPU + CPU reference (`--helix`, `helix_toolbox`, `helix_inimodel2d`, `RELION_HELIX_*=0|1|2`, `RELION_HELIX_STOCK_BUG_COMPAT`).
 - [**Cryo-ET / STA User Guide**](docs/STA_USER_GUIDE.md): Job-by-job STA flags (5 Jaz `--gpu` utilities, CPU-only STA, CryoCARE multi-GPU, Mode A/B `relion_refine`), Tomo GUI, 6 upstream Stock bug fixes, and validation checklist.
 - [**Opt-In Algorithmic Extensions**](docs/OPT_IN_ALGORITHMS.md): Formulations and EMPIAR-10028 validation for `--per_particle_scale`, `--reg_defocus_sigma`, `--dynamic_automask`, `--focused_mask`, and `--class3d_early_stop_*`.
 
@@ -159,7 +159,7 @@ ctest --output-on-failure                # Full CTest suite (CPU/GPU Catch2, MPI
 ### Engineering, Benchmarks & Provenance
 - [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Complete 25-stage SPA + Helical + CPU-Only + 5-workstation STA + Warp integration benchmark report, all 17 figures, Gold-Standard canaries, and [`version_history.json`](docs/benchmarks/version_history.json).
 - [**Technical Overview**](docs/TECHNICAL_OVERVIEW.md): Subsystem-by-subsystem internals and the full `RELION_*=0|1|2` toggle reference.
-- [**Real-World Issues, Fixes & Roadmap**](docs/ISSUES_AND_BOTTLENECKS.md): Bugs fixed across 5 workstations and measured `v5.1+` bottlenecks.
+- [**Real-World Issues, Fixes & Roadmap**](docs/ISSUES_AND_BOTTLENECKS.md): Bugs fixed across 5 workstations (incl. 120 `v5.1.0` audit fixes) and remaining `v5.2.0+` roadmap items.
 - [**Attribution & Licensing**](ATTRIBUTION.md) | [**Changelog**](CHANGELOG.md) | [**Contributing**](CONTRIBUTING.md)
 
 **Branches:** `main` (validated release) | `dev` (active integration) | `upstream-ver5.1` (untouched `3dem/relion` `e7823d26` baseline for `git diff upstream-ver5.1..main -- src/`).
