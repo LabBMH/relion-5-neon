@@ -290,9 +290,10 @@ void AlignProgram::performAlignment(
 
     std::vector<double> initial = alignment.originalCoefficients;
 
-	alignment.devMode = debug;
+	const bool effective_debug = debug && (verbosity > 0);
+	alignment.devMode = effective_debug;
 
-	if (!debug && verbosity > 0 && per_tomogram_progress)
+	if (!effective_debug && verbosity > 0 && per_tomogram_progress)
 	{
 		Log::beginProgress("Performing optimisation ...", num_iters);
 	}
@@ -301,15 +302,16 @@ void AlignProgram::performAlignment(
 	alignment.printDebuggingInfo(initial);*/
 
 	int lbfgs_status = LBFGS_SUCCESS;
+	const int lbfgs_verbose = (verbosity > 0) ? 1 : 0;
 	std::vector<double> opt = LBFGS::optimize(
-			initial, alignment, 1, num_iters, 1e-6, 1e-4, &lbfgs_status);
+			initial, alignment, lbfgs_verbose, num_iters, 1e-6, 1e-4, &lbfgs_status);
 
 	/*std::cout << "final info: \n";
 	alignment.printDebuggingInfo(opt);*/
 
 	if (verbosity > 0 && per_tomogram_progress)
 	{
-		if (!debug) Log::endProgress();
+		if (!effective_debug) Log::endProgress();
 
 		const int it = alignment.lastIterationNumber;
 

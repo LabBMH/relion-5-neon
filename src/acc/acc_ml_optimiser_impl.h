@@ -195,6 +195,28 @@ static inline void d10BuildCoarsePriors(
 						rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, CART_TO_HELICAL_COORDS);
 			}
 		}
+		const bool offset_zero_fix = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+		double min_off_dist2 = 1e30;
+		if (offset_zero_fix)
+		{
+			for (unsigned long itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++)
+			{
+				const RFLOAT offset_x = old_offset_x + baseMLO->sampling.translations_x[itrans];
+				const RFLOAT offset_y = old_offset_y + baseMLO->sampling.translations_y[itrans];
+				double d2 = 0.;
+				if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+					d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+				d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+				if (accMLO->shiftsIs3D)
+				{
+					const RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+					if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+						d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+				}
+				if (d2 < min_off_dist2)
+					min_off_dist2 = d2;
+			}
+		}
 		for (unsigned long itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++)
 		{
 			if (helix_bug_compat && baseMLO->do_helical_refine && !baseMLO->ignore_helical_symmetry)
@@ -211,27 +233,45 @@ static inline void d10BuildCoarsePriors(
 			}
 			const RFLOAT offset_x = old_offset_x + baseMLO->sampling.translations_x[itrans];
 			const RFLOAT offset_y = old_offset_y + baseMLO->sampling.translations_y[itrans];
-			double tdiff2 = 0.;
-			if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
-				tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
-			tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
-			if (accMLO->shiftsIs3D)
-			{
-				const RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
-				if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
-					tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
-			}
-			tdiff2 *= my_pixel_size * my_pixel_size;
 			double pdf = 0., pdf_zeros = 0.;
-			if (my_sigma2_offset_x < 0.0001)
+			if (offset_zero_fix)
 			{
-				pdf_zeros = tdiff2 > 0.;
+				double d2 = 0.;
+				if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+					d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+				d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+				if (accMLO->shiftsIs3D)
+				{
+					const RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+					if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+						d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+				}
+				pdf_zeros = (d2 > min_off_dist2 + 1e-6);
 				pdf = pdf_zeros ? 0. : 1.;
 			}
 			else
 			{
-				pdf_zeros = false;
-				pdf = tdiff2;
+				double tdiff2 = 0.;
+				if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+					tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
+				tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
+				if (accMLO->shiftsIs3D)
+				{
+					const RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+					if (!baseMLO->do_helical_refine || baseMLO->ignore_helical_symmetry)
+						tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+				}
+				tdiff2 *= my_pixel_size * my_pixel_size;
+				if (my_sigma2_offset_x < 0.0001)
+				{
+					pdf_zeros = tdiff2 > 0.;
+					pdf = pdf_zeros ? 0. : 1.;
+				}
+				else
+				{
+					pdf_zeros = false;
+					pdf = tdiff2;
+				}
 			}
 			pdf_offset_zeros[(exp_iclass - sp.iclass_min) * sp.nr_trans + itrans] = (bool)pdf_zeros;
 			pdf_offset[(exp_iclass - sp.iclass_min) * sp.nr_trans + itrans] = (XFLOAT)pdf;
@@ -537,7 +577,7 @@ static inline void h7s10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, Optimi
 	h7s10::ParticleData *pd = h7s10::get(op.s10);
 	const int np = pass_size, nph = pass_size / 2 + 1;
 	const bool identity = (np == pd->cy && nph == pd->cx);
-	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
+	const XFLOAT myscale = (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]);
 	const int nb = (int) ((image_size + 255) / 256);
 	h7s10::cuda_kernel_s10_pass<<<nb, 256, 0, Fimg_.getStream()>>>(
 			(const float2 *) ~(*pd->fimg), ~(*pd->fctf), minv,
@@ -637,7 +677,11 @@ static inline void tomoS10EnsureHost(OptimisationParamters &op)
 			if ((size_t)o.nzyxdim != ts->nF)
 				o.resize(1, ts->cy, ts->cx);
 			const double *p = ts->fctf->getHostPtr() + (size_t)t * ts->nF;
-			std::memcpy(o.data, p, ts->nF * sizeof(double));
+			if (sizeof(RFLOAT) == sizeof(double))
+				std::memcpy(o.data, p, ts->nF * sizeof(RFLOAT));
+			else
+				for (size_t i = 0; i < ts->nF; i++)
+					o.data[i] = (RFLOAT)p[i];
 		}
 		ts->ctfHostValid = true;
 	}
@@ -693,7 +737,7 @@ static inline void tomoS10PassLaunch(MlOptimiser *baseMLO, MlClass *accMLO, Opti
 	TomoS10Data *ts = tomoS10Get(op);
 	const int np = pass_size, nph = pass_size / 2 + 1;
 	const bool identity = (np == ts->cy && nph == ts->cx);
-	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
+	const XFLOAT myscale = (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]);
 	const int nb = (int)((image_size + 255) / 256);
 	const size_t t_off = (size_t)img_id * ts->nF;
 	h7s10::cuda_kernel_s10_pass<<<nb, 256, 0, Fimg_.getStream()>>>(
@@ -723,7 +767,7 @@ static inline void tomoS10PassLaunchBatched(
 	TomoS10Data *ts = tomoS10Get(op);
 	const int np = pass_size, nph = pass_size / 2 + 1;
 	const bool identity = (np == ts->cy && nph == ts->cx);
-	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
+	const XFLOAT myscale = (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]);
 	const size_t t_off = (size_t)t0 * ts->nF;
 	(void)image_size;
 	cudaError_t err = tomo_d2c_fused::launchS10PassBatched(
@@ -949,6 +993,15 @@ void getFourierTransformsAndCtfs(long int part_id,
                 op.pointer_psi_nonzeroprior, op.psi_prior, false, 3.,
                 baseMLO->mymodel.sigma_tilt_bodies[ibody],
                 baseMLO->mymodel.sigma_psi_bodies[ibody]);
+
+        long int nr_orients = baseMLO->sampling.NrDirections(0, &op.pointer_dir_nonzeroprior) * baseMLO->sampling.NrPsiSamplings(0, &op.pointer_psi_nonzeroprior);
+        if (nr_orients == 0)
+        {
+            std::cerr << " ibody= " << ibody + 1
+                      << " sampling.NrDirections()= " << baseMLO->sampling.NrDirections(0, &op.pointer_dir_nonzeroprior)
+                      << " sampling.NrPsiSamplings()= " << baseMLO->sampling.NrPsiSamplings(0, &op.pointer_psi_nonzeroprior) << std::endl;
+            REPORT_ERROR("Zero orientations fall within the local angular search. Increase the sigma-value(s) on the orientations!");
+        }
 
     }
     else if (baseMLO->mymodel.orientational_prior_mode != NOPRIOR && !(baseMLO->do_skip_align ||baseMLO-> do_skip_rotate))
@@ -2545,12 +2598,13 @@ void getFourierTransformsAndCtfs(long int part_id,
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 		if (ts10 != nullptr && ts10->ready() && !tomo_gpu_ctf_ready)
 		{
-			if ((size_t)NZYXSIZE(op.Fctf.at(img_id)) == ts10->nF && YSIZE(op.Fctf.at(img_id)) == ts10->cy)
+			if (sizeof(RFLOAT) == sizeof(double) &&
+			    (size_t)NZYXSIZE(op.Fctf.at(img_id)) == ts10->nF && YSIZE(op.Fctf.at(img_id)) == ts10->cy)
 			{
 				HANDLE_ERROR(cudaMemcpyAsync(
 					(~(*ts10->fctf)) + (size_t)img_id * ts10->nF,
 					(const double *)MULTIDIM_ARRAY(op.Fctf.at(img_id)),
-					ts10->nF * sizeof(double),
+					ts10->nF * sizeof(RFLOAT),
 					cudaMemcpyHostToDevice,
 					ts10->fctf->getStream()));
 				if (img_id == (int)sp.nr_images - 1)
@@ -2605,6 +2659,15 @@ void getFourierTransformsAndCtfs(long int part_id,
 		// If we're doing multibody refinement, now subtract projections of the other bodies from both the masked and the unmasked particle
 		if (baseMLO->mymodel.nr_bodies > 1)
 		{
+			// STOCK-S1-05: op.Fimg and op.Fimg_nomask were ALREADY demodulatePhase()-d and divideByMtf()-ed
+			// above, and carry group scale_correction[group_id] when do_scale_correction is active.
+			// Preserve upstream Stock 5.1.1 behavior when RELION_STOCK_PARITY=1 or RELION_MULTIBODY_STOCK_BUG_COMPAT=1.
+			const bool mb_stock_compat = neon_env::stockParity() ||
+				NEON_ENV_CACHED_FLAG_NOPARITY("RELION_MULTIBODY_STOCK_BUG_COMPAT", false);
+			const RFLOAT mb_grp_scale = (!mb_stock_compat && baseMLO->do_scale_correction &&
+			                             group_id >= 0 && group_id < (int)baseMLO->mymodel.scale_correction.size())
+				? XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]) : (RFLOAT)1.0;
+
 			MultidimArray<Complex> Fsum_obody;
 			if (use_mb_cache && mb_cache->slices.size() < baseMLO->mymodel.PPref.size())
 				mb_cache->slices.resize(baseMLO->mymodel.PPref.size());
@@ -2718,7 +2781,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 				{
 					const int Y = (int)YSIZE(Fimg), X = (int)XSIZE(Fimg);
 					const long int full_size_mb_f = (long int)baseMLO->image_full_size[optics_group];
-					const bool no_aberr_mtf = !baseMLO->do_ctf_correction ||
+					const bool no_aberr_mtf = !baseMLO->do_ctf_correction || !mb_stock_compat ||
 						((!baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) || h7OddZernikeMode() > 0) &&
 						 !baseMLO->mydata.obsModel.hasMultipleMtfs);
 					h7s10::ParticleData *mb_s10 = (img_id == 0 && !op.is_tomo) ? h7s10::get(op.s10) : NULL;
@@ -2741,7 +2804,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 						: NULL;
 					if (ws != NULL)
 					{
-						const bool mb_oz_chk = (h7OddZernikeMode() == 2 && baseMLO->do_ctf_correction &&
+						const bool mb_oz_chk = (mb_stock_compat && h7OddZernikeMode() == 2 && baseMLO->do_ctf_correction &&
 						                        baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group));
 						if (mb_opt_mode == 2 || mb_oz_chk)
 						{
@@ -2796,7 +2859,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 						const double *d_ctf_ptr = baseMLO->do_ctf_correction
 							? (mb_use_s10 ? (const double *)~(*mb_s10->fctf) : (const double *)ws->d_Fctf)
 							: NULL;
-						const double2 *d_oz_mod_ptr = (baseMLO->do_ctf_correction &&
+						const double2 *d_oz_mod_ptr = (mb_stock_compat && baseMLO->do_ctf_correction &&
 						                               baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group))
 							? h7s10PhaseCorrF64(baseMLO, accMLO, optics_group, Y, X, ptrFactory)
 							: NULL;
@@ -2805,7 +2868,8 @@ void getFourierTransformsAndCtfs(long int part_id,
 								d_ctf_ptr,
 								d_oz_mod_ptr,
 								(float2 *)~accMLO->transformer1.fouriers,
-								Y, X, Yf, Xf);
+								Y, X, Yf, Xf,
+								(double)mb_grp_scale);
 						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 
 						accMLO->transformer1.backward();
@@ -3071,19 +3135,37 @@ void getFourierTransformsAndCtfs(long int part_id,
 			}
 #endif
 
-			// Now that we have all the summed projections of the obodies, apply CTF, masks etc
-			// Apply the CTF to this reference projection
+			// Now that we have all the summed projections of the obodies, apply CTF, group scale, masks etc
 			if (baseMLO->do_ctf_correction)
+			{
+				if (mb_grp_scale != (RFLOAT)1.0)
+				{
+					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
+					{
+						DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(Fctf_ref, n) * mb_grp_scale;
+					}
+				}
+				else
+				{
+					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
+					{
+						DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(Fctf_ref, n);
+					}
+				}
+
+				if (mb_stock_compat)
+				{
+					// Legacy Stock 5.1.1 compat: double-apply phase modulation and MTF multiplication
+					baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fsum_obody, true); // true means do_modulate_instead
+					baseMLO->mydata.obsModel.divideByMtf(optics_group, Fsum_obody, true); // true means do_multiply_instead
+				}
+			}
+			else if (mb_grp_scale != (RFLOAT)1.0)
 			{
 				FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
 				{
-					DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(Fctf_ref, n);
+					DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= mb_grp_scale;
 				}
-
-				// Also do phase modulation, for beam tilt correction and other asymmetric aberrations
-				baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fsum_obody, true); // true means do_modulate_instead
-				baseMLO->mydata.obsModel.divideByMtf(optics_group, Fsum_obody, true); // true means do_multiply_instead
-
 			}
 
 			// Subtract the other-body FT from the current image FT
@@ -3303,7 +3385,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 #endif
 			const bool apply_sub_ctf = (baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected);
 			const RFLOAT grp_scale = (baseMLO->do_scale_correction && group_id >= 0 && group_id < (int)baseMLO->mymodel.scale_correction.size())
-				? baseMLO->mymodel.scale_correction[group_id] : (RFLOAT)1.0;
+				? XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]) : (RFLOAT)1.0;
 			const RFLOAT sub_scalar = grp_scale * pps_kfac;
 			if (apply_sub_ctf || sub_scalar != (RFLOAT)1.0)
 			{
@@ -3908,7 +3990,9 @@ void getAllSquaredDifferencesCoarse(
 		const unsigned long T_chunk = tomo_fused_T_chunk;
 		const size_t P_act = (size_t)tomo_fused_P;
 		const size_t T_tr = (size_t)translation_num;
-		const XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : (XFLOAT)1.0;
+		const XFLOAT scale_correction = baseMLO->do_scale_correction
+			? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
+			: (XFLOAT)1.0;
 
 		AccPtr<XFLOAT> fimg_batch = ptrFactory.make<XFLOAT>((size_t)T_chunk * (size_t)image_size * 2ULL);
 		AccPtr<XFLOAT> corr_batch = ptrFactory.make<XFLOAT>((size_t)T_chunk * (size_t)image_size);
@@ -4190,7 +4274,9 @@ void getAllSquaredDifferencesCoarse(
 		}
 		}
 
-		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+		XFLOAT scale_correction = baseMLO->do_scale_correction
+			? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
+			: (XFLOAT)1.0;
 
 		int exp_current_image_size = exp_current_image_size_coarse;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
@@ -4991,7 +5077,9 @@ void getAllSquaredDifferencesFine(
 		}
 		}
 
-		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+		XFLOAT scale_correction = baseMLO->do_scale_correction
+			? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
+			: (XFLOAT)1.0;
 
 		int exp_current_image_size = exp_current_image_size_fine;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
@@ -6412,12 +6500,13 @@ void getAllSquaredDifferencesFine(
 
     CTIC(accMLO->timer,"collect_data_1");
     // SHWS6July2022: only search for smallest diff2 after all img_id have been summed
-    // Under deep joint PPS, Delta E^prof can be negative so ALWAYS compute min_diff2 (even when adaptive_oversampling == 0).
-    if(newDataSize > 0 && (baseMLO->adaptive_oversampling!=0 || use_pps_fine_min)
+    // STOCK-S1-03: Always compute Pass-1 min_diff2 (even when adaptive_oversampling == 0)
+    // so exponentiate_weights_fine never evaluates (0.0 - diff2) + log_prior with FP32 cancellation.
+    if (newDataSize > 0
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-       && !skip_min_diff2_sync
+        && !skip_min_diff2_sync
 #endif
-      )
+       )
     {
         op.min_diff2 = (RFLOAT) AccUtilities::getMinOnDevice<XFLOAT>(FinePassWeights.weights);
     }
@@ -6597,11 +6686,8 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
 #endif
 	CTOC(accMLO->timer,"get_orient_priors");
 
-	if(exp_ipass==0 || baseMLO->adaptive_oversampling!=0)
-	{
-		op.sum_weight = 1.; // initialised to one for firstiter_cc!
-		op.max_weight = (RFLOAT)-1.;
-	}
+	op.sum_weight = 1.; // initialised to one for firstiter_cc!
+	op.max_weight = (RFLOAT)-1.;
 
 	if (exp_ipass==0)
 		op.Mcoarse_significant.resizeNoCp(1,1,1, Mweight.getSize());
@@ -6732,6 +6818,29 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 }
             }
 
+            const bool offset_zero_fix_w = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            double min_off_dist2_w = 1e30;
+            if (offset_zero_fix_w)
+            {
+                for (unsigned long jt = sp.itrans_min; jt <= sp.itrans_max; jt++)
+                {
+                    RFLOAT ox = old_offset_x + baseMLO->sampling.translations_x[jt];
+                    RFLOAT oy = old_offset_y + baseMLO->sampling.translations_y[jt];
+                    double d2 = 0.;
+                    if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+                        d2 += (ox - myprior_x) * (ox - myprior_x);
+                    d2 += (oy - myprior_y) * (oy - myprior_y);
+                    if (accMLO->shiftsIs3D)
+                    {
+                        RFLOAT oz = old_offset_z + baseMLO->sampling.translations_z[jt];
+                        if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+                            d2 += (oz - myprior_z) * (oz - myprior_z);
+                    }
+                    if (d2 < min_off_dist2_w)
+                        min_off_dist2_w = d2;
+                }
+            }
+
             for (unsigned long itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++)
             {
 
@@ -6758,33 +6867,52 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 double pdf(0), pdf_zeros(0);
                 RFLOAT offset_x = old_offset_x + baseMLO->sampling.translations_x[itrans];
                 RFLOAT offset_y = old_offset_y + baseMLO->sampling.translations_y[itrans];
-                double tdiff2 = 0.;
 
-                if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
-                    tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
-                tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
-                if (accMLO->shiftsIs3D)
+                if (offset_zero_fix_w)
                 {
-                    RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+                    double d2 = 0.;
                     if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
-                        tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
-                }
-
-                // As of version 3.1, sigma_offsets are in Angstroms!
-                tdiff2 *= my_pixel_size * my_pixel_size;
-
-                // P(offset|sigma2_offset)
-                // This is the probability of the offset, given the model offset and variance.
-                if (my_sigma2_offset_x < 0.0001)
-                {
-                    pdf_zeros = tdiff2 > 0.;
+                        d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                    d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                    if (accMLO->shiftsIs3D)
+                    {
+                        RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+                        if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+                            d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                    }
+                    pdf_zeros = (d2 > min_off_dist2_w + 1e-6);
                     pdf = pdf_zeros ? 0. : 1.;
-
                 }
                 else
                 {
-                    pdf_zeros = false;
-                    pdf = tdiff2;
+                    double tdiff2 = 0.;
+
+                    if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+                        tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
+                    tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
+                    if (accMLO->shiftsIs3D)
+                    {
+                        RFLOAT offset_z = old_offset_z + baseMLO->sampling.translations_z[itrans];
+                        if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+                            tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+                    }
+
+                    // As of version 3.1, sigma_offsets are in Angstroms!
+                    tdiff2 *= my_pixel_size * my_pixel_size;
+
+                    // P(offset|sigma2_offset)
+                    // This is the probability of the offset, given the model offset and variance.
+                    if (my_sigma2_offset_x < 0.0001)
+                    {
+                        pdf_zeros = tdiff2 > 0.;
+                        pdf = pdf_zeros ? 0. : 1.;
+
+                    }
+                    else
+                    {
+                        pdf_zeros = false;
+                        pdf = tdiff2;
+                    }
                 }
 
                 pdf_offset_zeros[(exp_iclass-sp.iclass_min)*sp.nr_trans + itrans] = pdf_zeros;
@@ -6843,8 +6971,12 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
              * Add 50 since we want to stay away from e^88, which approaches the single precision limit.
              * We still want as high numbers as possible to utilize most of the single precision span.
              * Dari - 201710
+             * STOCK-S1-42: Guard all-masked poses (-99e99 / lowest()) so forbidden poses never get weight 1.0 or NaN.
             */
-            AccUtilities::kernel_exponentiate( ipartMweight, 50 - weights_max);
+            if (!std::isfinite((double)weights_max) || (double)weights_max <= -1e30)
+                AccUtilities::InitValue<XFLOAT>(ipartMweight, (XFLOAT)0.);
+            else
+                AccUtilities::kernel_exponentiate( ipartMweight, (XFLOAT)50. - weights_max);
 #endif
 
             CTIC(accMLO->timer,"sort");
@@ -7269,6 +7401,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 }
             }
 
+            const bool all_masked_fine = (!std::isfinite((double)weights_max) || (double)weights_max <= -1e30);
             for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
             {
                 if ((baseMLO->mymodel.pdf_class[exp_iclass] > 0.) && (FPCMasks[exp_iclass].weightNum > 0) )
@@ -7281,11 +7414,15 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                      * We still want as high numbers as possible to utilize most of the single precision span.
                      * Dari - 201710
                     */
-                    AccUtilities::kernel_exponentiate( thisClassPassWeights.weights, 50 - weights_max );
+                    if (all_masked_fine)
+                        AccUtilities::InitValue<XFLOAT>(thisClassPassWeights.weights, (XFLOAT)0.);
+                    else
+                        AccUtilities::kernel_exponentiate( thisClassPassWeights.weights, (XFLOAT)50. - weights_max );
                 }
             }
 
-            op.min_diff2 += 50 - weights_max;
+            if (!all_masked_fine)
+                op.min_diff2 += 50 - weights_max;
 #endif
 #ifdef _HIP_ENABLED
             for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
@@ -7332,50 +7469,32 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
             const int d8_fine_mode = d8hist::mode();
             RFLOAT d8_fine_chk_sum = 0.0;
             size_t d8_fine_chk_maxi = 0;
-            if (d8_fine_mode > 0 && weightSize > 0)
+            if (d8_fine_mode > 0 && weightSize > 0 && baseMLO->adaptive_oversampling != 0)
             {
-                if (baseMLO->adaptive_oversampling != 0)
+                d8hist::D8Result d8 = d8hist::computeThresholdAndArgMax(
+                        PassWeights.weights, /*filter_gt_zero=*/false,
+                        (double)baseMLO->adaptive_fraction, 0);
+                if (d8.ok)
                 {
-                    d8hist::D8Result d8 = d8hist::computeThresholdAndArgMax(
-                            PassWeights.weights, /*filter_gt_zero=*/false,
-                            (double)baseMLO->adaptive_fraction, 0);
-                    if (d8.ok)
-                    {
-                        // computeThresholdAndArgMax synchronized cudaStreamPerThread, so d_weights_max[0] is ready
-                        if (d8_fine_mode == 1)
-                        {
-                            CTOC(accMLO->timer,"sort");
-                            weights_max = d_weights_max[0];
-                            op.min_diff2 += 50 - weights_max;
-                            op.sum_weight = (RFLOAT)d8.sum_weight;
-                            if (op.sum_weight == 0)
-                                CRITICAL(ERRSUMWEIGHTZERO);
-                            my_significant_weight = (XFLOAT)d8.significant_weight;
-                            op.nr_significant_fine_samples = (long int)d8.nr_significant;
-                            op.max_index.fineIdx = PassWeights.ihidden_overs[d8.max_idx];
-                            op.max_weight = (XFLOAT)d8.max_val;
-                            d8_fine_done = true;
-                        }
-                        else
-                        {
-                            d8_fine_chk_sum = (RFLOAT)d8.sum_weight;
-                            d8_fine_chk_maxi = d8.max_idx;
-                        }
-                    }
-                }
-                else
-                {
-                    // adaptive_oversampling == 0: only need min(weights) and d_weights_max[0];
-                    // do NOT overwrite op.sum_weight, op.max_weight, or op.max_index.coarseIdx!
-                    float min_w = 0.0f;
-                    if (d8hist::computeMinOnly(PassWeights.weights, min_w) && d8_fine_mode == 1)
+                    // computeThresholdAndArgMax synchronized cudaStreamPerThread, so d_weights_max[0] is ready
+                    if (d8_fine_mode == 1)
                     {
                         CTOC(accMLO->timer,"sort");
                         weights_max = d_weights_max[0];
                         op.min_diff2 += 50 - weights_max;
-                        my_significant_weight = (XFLOAT)min_w;
-                        op.nr_significant_fine_samples = (long int)weightSize;
+                        op.sum_weight = (RFLOAT)d8.sum_weight;
+                        if (op.sum_weight == 0 || !std::isfinite(op.sum_weight))
+                            CRITICAL(ERRSUMWEIGHTZERO);
+                        my_significant_weight = (XFLOAT)d8.significant_weight;
+                        op.nr_significant_fine_samples = (long int)d8.nr_significant;
+                        op.max_index.fineIdx = PassWeights.ihidden_overs[d8.max_idx];
+                        op.max_weight = (XFLOAT)d8.max_val;
                         d8_fine_done = true;
+                    }
+                    else
+                    {
+                        d8_fine_chk_sum = (RFLOAT)d8.sum_weight;
+                        d8_fine_chk_maxi = d8.max_idx;
                     }
                 }
             }
@@ -7408,7 +7527,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 op.min_diff2 += 50 - weights_max;
                 op.sum_weight = (RFLOAT)tsr.sum_weight;
 
-                if (op.sum_weight==0)
+                if (op.sum_weight == 0 || !std::isfinite(op.sum_weight))
                 {
                     std::cerr << std::endl;
                     std::cerr << " fn_img= " << sp.current_img << std::endl;
@@ -7430,7 +7549,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
 #else
                 op.sum_weight = cumulative_sum.getAccValueAt(cumulative_sum.getSize() - 1);
 
-                if (op.sum_weight==0)
+                if (op.sum_weight == 0 || !std::isfinite(op.sum_weight))
                 {
                     std::cerr << std::endl;
                     std::cerr << " fn_img= " << sp.current_img << std::endl;
@@ -7467,12 +7586,28 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
             }
             else
             {
+                // STOCK-S1-03: Compute Pass-1 op.sum_weight, op.max_weight, and op.max_index from Pass-1
+                // weights instead of reusing stale Pass-0 op.sum_weight.
 #ifdef _CUDA_ENABLED
                 if (weights_max_async_copied)
                     DEBUG_HANDLE_ERROR(cudaStreamSynchronize(cudaStreamPerThread));
                 weights_max = d_weights_max[0];
                 op.min_diff2 += 50 - weights_max;
 #endif
+                op.sum_weight = (cumulative_sum.getSize() > 0)
+                    ? (RFLOAT)cumulative_sum.getAccValueAt(cumulative_sum.getSize() - 1)
+                    : (RFLOAT)0.;
+                if (op.sum_weight == 0 || !std::isfinite(op.sum_weight))
+                {
+                    std::cerr << std::endl;
+                    std::cerr << " fn_img= " << sp.current_img << std::endl;
+                    std::cerr << " op.part_id= " << op.part_id << std::endl;
+                    std::cerr << " op.min_diff2= " << op.min_diff2 << std::endl;
+                    CRITICAL(ERRSUMWEIGHTZERO);
+                }
+                std::pair<size_t, XFLOAT> max_pair = AccUtilities::getArgMaxOnDevice<XFLOAT>(PassWeights.weights);
+                op.max_index.coarseIdx = PassWeights.ihidden_overs[max_pair.first];
+                op.max_weight = max_pair.second;
                 my_significant_weight = sorted.getAccValueAt(0);
                 op.nr_significant_fine_samples = (long int)weightSize;
             }
@@ -7641,7 +7776,7 @@ inline void finalizeStoreWeightedSumsBatch(
 		}
 		if (baseMLO->do_scale_correction)
 		{
-			const RFLOAT sc = baseMLO->mymodel.scale_correction[s.group_id];
+			const RFLOAT sc = XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[s.group_id]);
 			batch_scale_updates.push_back({s.group_id, {exp_xa / sc, exp_aa / (sc * sc)}});
 		}
 
@@ -9959,9 +10094,10 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
         if (baseMLO->do_scale_correction)
         {
 
-            // Divide XA by the old scale_correction and AA by the square of that, because was incorporated into Fctf
-            exp_wsum_scale_correction_XA /= baseMLO->mymodel.scale_correction[group_id];
-            exp_wsum_scale_correction_AA /= baseMLO->mymodel.scale_correction[group_id] * baseMLO->mymodel.scale_correction[group_id];
+            // Divide XA by the same clamped scale_correction (>= 0.001) that scaled Fref
+            const RFLOAT sc = XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]);
+            exp_wsum_scale_correction_XA /= sc;
+            exp_wsum_scale_correction_AA /= sc * sc;
 
             thr_wsum_signal_product_spectra += exp_wsum_scale_correction_XA;
             thr_wsum_reference_power_spectra += exp_wsum_scale_correction_AA;

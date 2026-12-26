@@ -9,6 +9,8 @@
 #include <src/jaz/util/log.h>
 #include <src/jaz/util/zio.h>
 #include <src/CPlot2D.h>
+#include <exception>
+#include <mutex>
 
 using namespace gravis;
 
@@ -39,67 +41,90 @@ std::vector<gravis::d2Vector> ShiftAlignment::alignGlobally(
 	}
 
 	std::vector<gravis::d2Vector> out(fc);
+	std::exception_ptr first_exc = nullptr;
+	std::mutex exc_mutex;
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (int f = 0; f < fc; f++)
 	{
-		const RawImage<float> obs_slice = tomogram.stack.getConstSliceRef(f);
-		const RawImage<float> dose_slice = doseWeights.getConstSliceRef(f);
-
-		BufferedImage<float> pred_slice(w0,h0);
-
-		Prediction::predictMicrograph(
-			f, particleSet, particles, tomogram,
-			aberrationsCache, referenceMap, &dose_slice,
-			pred_slice,
-			Prediction::OwnHalf,
-			Prediction::AmplitudeAndPhaseModulated,
-			Prediction::CtfUnscaled);
-
-
-		BufferedImage<fComplex> obs_slice_hat, pred_slice_hat;
-
-		FFT::FourierTransform(obs_slice, obs_slice_hat);
-		FFT::FourierTransform(pred_slice, pred_slice_hat);
-
-		BufferedImage<fComplex> CC_hat(wh0, h0);
-
-		if (do_whiten)
+		try
 		{
-			std::vector<double> pow_spec = PowerSpectrum::fromFftwHalf(obs_slice_hat);
+			const RawImage<float> obs_slice = tomogram.stack.getConstSliceRef(f);
+			const RawImage<float> dose_slice = doseWeights.getConstSliceRef(f);
 
-			for (int y = 0; y < h0;  y++)
-			for (int x = 0; x < wh0; x++)
+			BufferedImage<float> pred_slice(w0,h0);
+
+			Prediction::predictMicrograph(
+				f, particleSet, particles, tomogram,
+				aberrationsCache, referenceMap, &dose_slice,
+				pred_slice,
+				Prediction::OwnHalf,
+				Prediction::AmplitudeAndPhaseModulated,
+				Prediction::CtfUnscaled);
+
+
+			BufferedImage<fComplex> obs_slice_hat, pred_slice_hat;
+
+			FFT::FourierTransform(obs_slice, obs_slice_hat);
+			FFT::FourierTransform(pred_slice, pred_slice_hat);
+
+			BufferedImage<fComplex> CC_hat(wh0, h0);
+
+			if (do_whiten)
 			{
-				const double sp = PowerSpectrum::interpolate(x, y, w0, h0, pow_spec);
+				std::vector<double> pow_spec = PowerSpectrum::fromFftwHalf(obs_slice_hat);
 
-				CC_hat(x,y) = obs_slice_hat(x,y) * pred_slice_hat(x,y).conj() / sp;
+				for (int y = 0; y < h0;  y++)
+				for (int x = 0; x < wh0; x++)
+				{
+					const double sp = PowerSpectrum::interpolate(x, y, w0, h0, pow_spec);
+
+					CC_hat(x,y) = obs_slice_hat(x,y) * pred_slice_hat(x,y).conj() / sp;
+				}
 			}
-		}
-		else
-		{
-			for (int y = 0; y < h0;  y++)
-			for (int x = 0; x < wh0; x++)
+			else
 			{
-				CC_hat(x,y) = obs_slice_hat(x,y) * pred_slice_hat(x,y).conj();
+				for (int y = 0; y < h0;  y++)
+				for (int x = 0; x < wh0; x++)
+				{
+					CC_hat(x,y) = obs_slice_hat(x,y) * pred_slice_hat(x,y).conj();
+				}
 			}
+
+			referenceMap.contributeWeight<fComplex>(CC_hat);
+
+			BufferedImage<float> CC(w0, h0);
+			if ((w0 & 1) == 0)
+			{
+				FFT::inverseFourierTransform(CC_hat, CC);
+			}
+			else
+			{
+				FFT::FloatPlan plan(w0, h0, 1);
+				FFT::inverseFourierTransform(CC_hat, CC, plan, FFT::FwdOnly, false);
+			}
+
+			CC = Centering::fftwFullToHumanFull(CC);
+
+			if (diag)
+			{
+				allCCs.getSliceRef(f).copyFrom(CC);
+			}
+
+			d2Vector opt = Interpolation::quadraticMaxXY(CC) - d2Vector(w0/2, h0/2);
+
+			out[f] = opt;
 		}
-
-		referenceMap.contributeWeight<fComplex>(CC_hat);
-
-		BufferedImage<float> CC;
-		FFT::inverseFourierTransform(CC_hat, CC);
-
-		CC = Centering::fftwFullToHumanFull(CC);
-
-		if (diag)
+		catch (...)
 		{
-			allCCs.getSliceRef(f).copyFrom(CC);
+			std::lock_guard<std::mutex> lk(exc_mutex);
+			if (!first_exc) first_exc = std::current_exception();
 		}
+	}
 
-		d2Vector opt = Interpolation::quadraticMaxXY(CC) - d2Vector(w0/2, h0/2);
-
-		out[f] = opt;
+	if (first_exc)
+	{
+		std::rethrow_exception(first_exc);
 	}
 
 	if (diag)

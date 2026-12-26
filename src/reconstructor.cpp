@@ -1636,8 +1636,9 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 	if (fn_noise != "")
 	{
 
-		int optics_group = 0;
-		DF.getValue(EMDL_IMAGE_OPTICS_GROUP, optics_group);
+		const int optics_group = obsModel.getOpticsGroup(DF, p);
+		if (optics_group < 0 || optics_group >= (int)model.sigma2_noise.size())
+			REPORT_ERROR("Reconstructor::backprojectOneParticle: optics group out of range for --reconstruct_noise");
 
 		// Make coloured noise image
 		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(F2D)
@@ -1884,7 +1885,7 @@ void Reconstructor::backprojectOneParticleWithScratch(long int p, BackprojectScr
 		{
 			std::string name, fullName;
 
-			DF.getValue(EMDL_IMAGE_NAME, fullName, 0);
+			DF.getValue(EMDL_IMAGE_NAME, fullName, p);
 			name = fullName.substr(fullName.find("@")+1);
 
 			if (image_path != "")

@@ -117,8 +117,12 @@ void Trajectory::write(
 		pc += shifts[t].size();
 	}
 
-	std::string path = filename.substr(0, filename.find_last_of('/'));
-	mktree(path);
+	const size_t slash = filename.find_last_of('/');
+	if (slash != std::string::npos)
+	{
+		std::string path = filename.substr(0, slash);
+		if (!path.empty()) mktree(path);
+	}
 
 	std::ofstream ofs(filename);
 	MetaDataTable mdt;

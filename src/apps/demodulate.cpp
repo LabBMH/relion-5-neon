@@ -34,21 +34,20 @@ int main(int argc, char *argv[])
         return RELION_EXIT_FAILURE;
     }
 	
-	if (outPath[outPath.length()-1] != '/')
+	try
+	{
+	if (!outPath.empty() && outPath[outPath.length()-1] != '/')
 	{
 		outPath += "/";
 	}
 	
-	std::string command = " mkdir -p " + outPath;
-	int res = system(command.c_str());
+	if (!outPath.empty())
+		mktree(outPath);
 	
 	ObservationModel obsModel;
 	
 	ObservationModel::loadSafely(
 		particlesFn, obsModel, particlesMdt);
-		
-	
-	particlesMdt.read(particlesFn);
 	
 	std::vector<ParFourierTransformer> fts(nr_omp_threads);
 			
@@ -82,8 +81,7 @@ int main(int argc, char *argv[])
 		
 		if (outFn.find_last_of("/") != std::string::npos)
 		{
-			std::string command = " mkdir -p " + outFn.substr(0, outFn.find_last_of("/"));
-			int res = system(command.c_str());
+			mktree(outFn.substr(0, outFn.find_last_of("/")));
 		}
 		
 		for (int p = 0; p < pc; p++)
@@ -124,11 +122,9 @@ int main(int argc, char *argv[])
 			
 			for (int p = 0; p < tpc; p++)
 			{
-				int opticsGroup;
-				mdt1.getValue(EMDL_IMAGE_OPTICS_GROUP, opticsGroup, p);
-				opticsGroup--;
+				int opticsGroup = obsModel.getOpticsGroup(mdt1, p);
 				
-				double v;
+				double v = 0.0;
 				obsModel.opticsMdt.getValue(lab, v, opticsGroup);
 				mdt1.setValue(lab, v, p);
 			}
@@ -150,6 +146,12 @@ int main(int argc, char *argv[])
 	mdt1.write(outPath+"demodulated_particles.star");
 	
 	std::cout << "output written into " << (outPath+"demodulated_particles.star") << "\n";
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
 			
 	return RELION_EXIT_SUCCESS;
 }

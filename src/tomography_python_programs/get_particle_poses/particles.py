@@ -40,7 +40,7 @@ def combine_particle_annotations(
         tomo_size = global_df.loc[tilt_series_id][
             ['rlnTomoSizeX', 'rlnTomoSizeY', 'rlnTomoSizeZ']
         ].to_numpy().astype(float)
-        tomo_center = (tomo_size / 2 - 1) * pixel_size
+        tomo_center = (tomo_size / 2) * pixel_size
 
         scale_factor = pixel_size * \
             float(global_df.loc[tilt_series_id, 'rlnTomoTomogramBinning'])

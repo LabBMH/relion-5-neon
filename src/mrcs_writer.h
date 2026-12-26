@@ -461,14 +461,20 @@ public:
 		std::memcpy(hdr_bytes + 56 * 4, full_lbl.data(), full_lbl.size());
 	}
 
-	static SliceStats computeSliceStatsFP64(const double *data, size_t n_pix)
+	static SliceStats computeSliceStatsFP64(const double *data, size_t n_pix, bool clamp_float16 = false)
 	{
 		SliceStats st{0.0, 0.0, 0.0, 0.0, 0.0};
 		if (n_pix == 0) return st;
-		double mn = data[0], mx = data[0], s1 = 0.0, s2 = 0.0;
+		auto clampF16 = [clamp_float16](double x) -> double {
+			if (!clamp_float16) return x;
+			if (x > 65504.0) return 65504.0;
+			if (x < -65504.0) return -65504.0;
+			return x;
+		};
+		double mn = clampF16(data[0]), mx = mn, s1 = 0.0, s2 = 0.0;
 		for (size_t i = 0; i < n_pix; i++)
 		{
-			const double v = data[i];
+			const double v = clampF16(data[i]);
 			if (v < mn) mn = v;
 			if (v > mx) mx = v;
 			s1 += v;
@@ -486,14 +492,20 @@ public:
 		return st;
 	}
 
-	static SliceStats computeSliceStatsFP32(const float *data, size_t n_pix)
+	static SliceStats computeSliceStatsFP32(const float *data, size_t n_pix, bool clamp_float16 = false)
 	{
 		SliceStats st{0.0, 0.0, 0.0, 0.0, 0.0};
 		if (n_pix == 0) return st;
-		double mn = data[0], mx = data[0], s1 = 0.0, s2 = 0.0;
+		auto clampF16 = [clamp_float16](double x) -> double {
+			if (!clamp_float16) return x;
+			if (x > 65504.0) return 65504.0;
+			if (x < -65504.0) return -65504.0;
+			return x;
+		};
+		double mn = clampF16(static_cast<double>(data[0])), mx = mn, s1 = 0.0, s2 = 0.0;
 		for (size_t i = 0; i < n_pix; i++)
 		{
-			const double v = static_cast<double>(data[i]);
+			const double v = clampF16(static_cast<double>(data[i]));
 			if (v < mn) mn = v;
 			if (v > mx) mx = v;
 			s1 += v;
@@ -609,7 +621,7 @@ public:
 	void appendSliceFromFP64(const double *data)
 	{
 		const size_t npix = (size_t)nx_ * (size_t)ny_;
-		const SliceStats st = computeSliceStatsFP64(data, npix);
+		const SliceStats st = computeSliceStatsFP64(data, npix, write_float16_);
 		accumulateStats(st);
 
 		const size_t sb = sliceBytes();
@@ -634,7 +646,7 @@ public:
 	void appendSliceFromFP32(const float *data)
 	{
 		const size_t npix = (size_t)nx_ * (size_t)ny_;
-		const SliceStats st = computeSliceStatsFP32(data, npix);
+		const SliceStats st = computeSliceStatsFP32(data, npix, write_float16_);
 		accumulateStats(st);
 
 		const size_t sb = sliceBytes();

@@ -54,23 +54,26 @@ inline void diff2_coarse(
 	const int pass_num = (image_size%block_sz == 0) ? pass_num_floor : pass_num_floor + 1;
 
 #ifdef USE_SINCOS_TABLE
-	// pre-compute sin and cos for x and y component
-	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
-	XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
-	XFLOAT sin_z[translation_num][zSize], cos_z[translation_num][zSize];
+	// pre-compute sin and cos for x and y component (heap-allocated to avoid stack VLA overflow)
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> sin_z(DATA3D ? (size_t)translation_num * (size_t)zSize : (size_t)1);
+	std::vector<XFLOAT> cos_z(DATA3D ? (size_t)translation_num * (size_t)zSize : (size_t)1);
 
 	if (DATA3D) {
 		computeSincosLookupTable3D(translation_num, trans_x, trans_y, trans_z,
 								xSize, ySize, zSize,                               
-								&sin_x[0][0], &cos_x[0][0], 
-								&sin_y[0][0], &cos_y[0][0],
-								&sin_z[0][0], &cos_z[0][0]);
+								sin_x.data(), cos_x.data(), 
+								sin_y.data(), cos_y.data(),
+								sin_z.data(), cos_z.data());
 	}
 	else {
 		computeSincosLookupTable2D(translation_num, trans_x, trans_y, 
 								xSize, ySize,
-								&sin_x[0][0], &cos_x[0][0], 
-								&sin_y[0][0], &cos_y[0][0]);	
+								sin_x.data(), cos_x.data(), 
+								sin_y.data(), cos_y.data());	
 	}
 	
 	alignas(MEM_ALIGN) XFLOAT trans_cos_x[block_sz], trans_sin_x[block_sz];
@@ -78,14 +81,17 @@ inline void diff2_coarse(
 	alignas(MEM_ALIGN) XFLOAT trans_cos_z[block_sz], trans_sin_z[block_sz];
 #endif
 	
-	int x[pass_num][block_sz], y[pass_num][block_sz], z[pass_num][block_sz];
-	XFLOAT s_real[pass_num][block_sz];
-	XFLOAT s_imag[pass_num][block_sz];
-	XFLOAT s_corr[pass_num][block_sz];
+	std::vector<int> x((size_t)pass_num * (size_t)block_sz);
+	std::vector<int> y((size_t)pass_num * (size_t)block_sz);
+	std::vector<int> z((size_t)pass_num * (size_t)block_sz);
+	std::vector<XFLOAT> s_real((size_t)pass_num * (size_t)block_sz);
+	std::vector<XFLOAT> s_imag((size_t)pass_num * (size_t)block_sz);
+	std::vector<XFLOAT> s_corr((size_t)pass_num * (size_t)block_sz);
 	
 	// Pre-calculate x/y/z
 	for (int pass = 0; pass < pass_num; pass++) { // finish an entire ref image each block
 		const int start = pass * block_sz;
+		const size_t pb = (size_t)pass * (size_t)block_sz;
 		// Rotate the reference image per block_sz, saved in cache
 #if _OPENMP >= 201307	// For OpenMP 4.0 and later
 		#pragma omp simd simdlen(SIMD_LEN) safelen(block_sz)
@@ -94,29 +100,29 @@ inline void diff2_coarse(
 			const int pixel = start + tid;
 			if (pixel < image_size) {
 				if (DATA3D) {
-					z[pass][tid] = pixel / xySize;
+					z[pb + tid] = pixel / xySize;
 					const int xy = pixel % xySize;
-					x[pass][tid] =    xy % xSize;
-					y[pass][tid] =    xy / xSize;
-					if (z[pass][tid] > maxR)
-						z[pass][tid] -= zSize;
+					x[pb + tid] =    xy % xSize;
+					y[pb + tid] =    xy / xSize;
+					if (z[pb + tid] > maxR)
+						z[pb + tid] -= zSize;
 				}
 				else {
-					x[pass][tid] = pixel % xSize;
-					y[pass][tid] = pixel / xSize;
-					z[pass][tid] = (XFLOAT)0.0;
+					x[pb + tid] = pixel % xSize;
+					y[pb + tid] = pixel / xSize;
+					z[pb + tid] = (XFLOAT)0.0;
 				}
-				if (y[pass][tid] > maxR)
-					y[pass][tid] -= ySize;
+				if (y[pb + tid] > maxR)
+					y[pb + tid] -= ySize;
 
-				s_real[pass][tid] = g_real[pixel];
-				s_imag[pass][tid] = g_imag[pixel];
-				s_corr[pass][tid] = g_corr[pixel] * (XFLOAT)0.5;
+				s_real[pb + tid] = g_real[pixel];
+				s_imag[pb + tid] = g_imag[pixel];
+				s_corr[pb + tid] = g_corr[pixel] * (XFLOAT)0.5;
 			}
 		}
 	}
 
-	XFLOAT diff2s[translation_num][eulers_per_block];
+	std::vector<XFLOAT> diff2s((size_t)translation_num * (size_t)eulers_per_block);
 	alignas(MEM_ALIGN) XFLOAT diffi[eulers_per_block];
 	XFLOAT s_ref_real[eulers_per_block][block_sz];
 	XFLOAT s_ref_imag[eulers_per_block][block_sz];
@@ -128,11 +134,12 @@ inline void diff2_coarse(
 			for (int i = 0; i < 9; i++)
 				s_eulers[e*16+i] = g_eulers[(size_t)block * (size_t)eulers_per_block * (size_t)9 + e*9+i];
 
-		memset(&diff2s[0][0], 0, sizeof(XFLOAT) * translation_num * eulers_per_block);
+		memset(diff2s.data(), 0, sizeof(XFLOAT) * translation_num * eulers_per_block);
 
 		//Step through data
 		for (int pass = 0; pass < pass_num; pass++) { // finish an entire ref image each block
 			const int start = pass * block_sz;
+			const size_t pb = (size_t)pass * (size_t)block_sz;
 			for (int i = 0; i < eulers_per_block; i ++) {
 #if _OPENMP >= 201307	// For OpenMP 4.0 and later
 				#pragma omp simd simdlen(SIMD_LEN) safelen(block_sz)
@@ -144,7 +151,7 @@ inline void diff2_coarse(
 					if (start + tid < image_size) {
 						if (DATA3D) // if DATA3D, then REF3D as well.
 							projector.project3Dmodel(
-									x[pass][tid], y[pass][tid], z[pass][tid],
+									x[pb + tid], y[pb + tid], z[pb + tid],
 									s_eulers[i*16  ],
 									s_eulers[i*16+1],
 									s_eulers[i*16+2],
@@ -158,7 +165,7 @@ inline void diff2_coarse(
 									s_ref_imag[i][tid]);
 						else if (REF3D)
 							projector.project3Dmodel(
-									x[pass][tid], y[pass][tid],
+									x[pb + tid], y[pb + tid],
 									s_eulers[i*16  ],
 									s_eulers[i*16+1],
 									s_eulers[i*16+3],
@@ -169,7 +176,7 @@ inline void diff2_coarse(
 									s_ref_imag[i][tid]);
 						else
 							projector.project2Dmodel(
-									x[pass][tid], y[pass][tid],
+									x[pb + tid], y[pb + tid],
 									s_eulers[i*16  ],
 									s_eulers[i*16+1],
 									s_eulers[i*16+3],
@@ -191,38 +198,38 @@ inline void diff2_coarse(
 #endif
 				for (int tid=0; tid<block_sz; tid++) {
 					if (start + tid < image_size) {
-						int xidx = x[pass][tid];
-						int yidx = y[pass][tid];
+						int xidx = x[pb + tid];
+						int yidx = y[pb + tid];
 						int zidx;
 
 						if (DATA3D) {
-							zidx = z[pass][tid];
+							zidx = z[pb + tid];
 							if ( zidx < 0) {
-								trans_cos_z[tid] =  cos_z[i][-zidx];
-								trans_sin_z[tid] = -sin_z[i][-zidx];
+								trans_cos_z[tid] =  cos_z[(size_t)i * (size_t)zSize + (size_t)(-zidx)];
+								trans_sin_z[tid] = -sin_z[(size_t)i * (size_t)zSize + (size_t)(-zidx)];
 							}
 							else {
-								trans_cos_z[tid] = cos_z[i][zidx];
-								trans_sin_z[tid] = sin_z[i][zidx];
+								trans_cos_z[tid] = cos_z[(size_t)i * (size_t)zSize + (size_t)zidx];
+								trans_sin_z[tid] = sin_z[(size_t)i * (size_t)zSize + (size_t)zidx];
 							}
 						}
 
 						if ( yidx < 0) {
-							trans_cos_y[tid] =  cos_y[i][-yidx];
-							trans_sin_y[tid] = -sin_y[i][-yidx];
+							trans_cos_y[tid] =  cos_y[(size_t)i * (size_t)ySize + (size_t)(-yidx)];
+							trans_sin_y[tid] = -sin_y[(size_t)i * (size_t)ySize + (size_t)(-yidx)];
 						}
 						else {
-							trans_cos_y[tid] = cos_y[i][yidx];
-							trans_sin_y[tid] = sin_y[i][yidx];
+							trans_cos_y[tid] = cos_y[(size_t)i * (size_t)ySize + (size_t)yidx];
+							trans_sin_y[tid] = sin_y[(size_t)i * (size_t)ySize + (size_t)yidx];
 						}
 
 						if ( xidx < 0) {
-							trans_cos_x[tid] =  cos_x[i][-xidx];
-							trans_sin_x[tid] = -sin_x[i][-xidx];
+							trans_cos_x[tid] =  cos_x[(size_t)i * (size_t)xSize + (size_t)(-xidx)];
+							trans_sin_x[tid] = -sin_x[(size_t)i * (size_t)xSize + (size_t)(-xidx)];
 						}
 						else {
-							trans_cos_x[tid] = cos_x[i][xidx];
-							trans_sin_x[tid] = sin_x[i][xidx];
+							trans_cos_x[tid] = cos_x[(size_t)i * (size_t)xSize + (size_t)xidx];
+							trans_sin_x[tid] = sin_x[(size_t)i * (size_t)xSize + (size_t)xidx];
 						}
 					}
 				}  // tid  						
@@ -243,21 +250,21 @@ inline void diff2_coarse(
 							XFLOAT ss = s * trans_cos_z[tid] + c * trans_sin_z[tid];
 							XFLOAT cc = c * trans_cos_z[tid] - s * trans_sin_z[tid];
 
-							real = cc * s_real[pass][tid] - ss * s_imag[pass][tid];
-							imag = cc * s_imag[pass][tid] + ss * s_real[pass][tid];
+							real = cc * s_real[pb + tid] - ss * s_imag[pb + tid];
+							imag = cc * s_imag[pb + tid] + ss * s_real[pb + tid];
 						}
 						else  { // 2D data
 							XFLOAT ss = trans_sin_x[tid] * trans_cos_y[tid] + trans_cos_x[tid] * trans_sin_y[tid];
 							XFLOAT cc = trans_cos_x[tid] * trans_cos_y[tid] - trans_sin_x[tid] * trans_sin_y[tid];
 
-							real = cc * s_real[pass][tid] - ss * s_imag[pass][tid];
-							imag = cc * s_imag[pass][tid] + ss * s_real[pass][tid];
+							real = cc * s_real[pb + tid] - ss * s_imag[pb + tid];
+							imag = cc * s_imag[pb + tid] + ss * s_real[pb + tid];
 						}
 #else
 						if (DATA3D)
-							TRANSLATE_PIXEL_3D(x[pass][tid], y[pass][tid], z[pass][tid], tx, ty, tz, s_real[pass][tid], s_imag[pass][tid], real, imag)
+							TRANSLATE_PIXEL_3D(x[pb + tid], y[pb + tid], z[pb + tid], tx, ty, tz, s_real[pb + tid], s_imag[pb + tid], real, imag)
 						else
-							TRANSLATE_PIXEL_2D(x[pass][tid], y[pass][tid], tx, ty, s_real[pass][tid], s_imag[pass][tid], real, imag)
+							TRANSLATE_PIXEL_2D(x[pb + tid], y[pb + tid], tx, ty, s_real[pb + tid], s_imag[pb + tid], real, imag)
 #endif
 
 						#pragma unroll(eulers_per_block)
@@ -265,19 +272,19 @@ inline void diff2_coarse(
 							XFLOAT diff_real =  s_ref_real[j][tid] - real;
 							XFLOAT diff_imag =  s_ref_imag[j][tid] - imag;
 
-							diffi[j] += (diff_real * diff_real + diff_imag * diff_imag) * s_corr[pass][tid];
+							diffi[j] += (diff_real * diff_real + diff_imag * diff_imag) * s_corr[pb + tid];
 						}
 					}
 				} // for tid
 				for (int j = 0; j < eulers_per_block; j++)
-					diff2s[i][j] += diffi[j];
+					diff2s[(size_t)i * (size_t)eulers_per_block + j] += diffi[j];
 			}  // for each translation
 		}  // for each pass
 
 		XFLOAT *pData = g_diff2s + (size_t)block * (size_t)eulers_per_block * (size_t)translation_num;
 		for(int j=0; j<eulers_per_block; j++)
 			for(int i=0; i<translation_num; i++)
-				pData[j*translation_num + i] += diff2s[i][j];
+				pData[j*translation_num + i] += diff2s[(size_t)i * (size_t)eulers_per_block + j];
 	} // block
 }
 
@@ -304,18 +311,20 @@ inline void diff2_fine_2D(
 		unsigned long *d_job_num
 		)
 {
-    // Set up arrays to hold largest possible values
+    // Set up arrays to hold largest possible values (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
-	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
-	XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)ySize);
 
-	alignas(MEM_ALIGN) XFLOAT trans_x[translation_num], trans_y[translation_num];
+	std::vector<XFLOAT> trans_x(translation_num), trans_y(translation_num);
 	
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize],  ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT imgs_real[xSize], imgs_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize),  ref_imag(xSize);
+	std::vector<XFLOAT> imgs_real(xSize), imgs_imag(xSize);
 	
-	alignas(MEM_ALIGN) XFLOAT s[translation_num];   
+	std::vector<XFLOAT> s(translation_num);   
 	
 	// Now do calculations
 	for (unsigned long bid = 0; bid < grid_size; bid++) {
@@ -333,12 +342,12 @@ inline void diff2_fine_2D(
 			trans_x[i] = g_trans_x[itrans];
 			trans_y[i] = g_trans_y[itrans];	       
 		}	
-		computeSincosLookupTable2D(trans_num, trans_x, trans_y,
+		computeSincosLookupTable2D(trans_num, trans_x.data(), trans_y.data(),
 				xSize, ySize,
-				&sin_x[0][0], &cos_x[0][0], 
-				&sin_y[0][0], &cos_y[0][0]);		
+				sin_x.data(), cos_x.data(), 
+				sin_y.data(), cos_y.data());		
  
-		memset(s, 0, sizeof(XFLOAT) * trans_num);
+		memset(s.data(), 0, sizeof(XFLOAT) * trans_num);
 
 		unsigned long pixel = 0;
 		for(int iy = 0; iy < ySize; iy++) {
@@ -388,16 +397,16 @@ inline void diff2_fine_2D(
 			for (unsigned long itrans=0; itrans<trans_num; itrans++) {
 				XFLOAT trans_cos_y, trans_sin_y;
 				if ( y < 0) {
-					trans_cos_y =  cos_y[itrans][-y];
-					trans_sin_y = -sin_y[itrans][-y];            
+					trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+					trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 				}
 				else {
-					trans_cos_y = cos_y[itrans][y];
-					trans_sin_y = sin_y[itrans][y];
+					trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+					trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 				}
 
-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
-				XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+				XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+				XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];     
 
 				XFLOAT sum = (XFLOAT) 0.0;                   
 #if _OPENMP >= 201307	// For OpenMP 4.0 and later
@@ -451,20 +460,23 @@ inline void diff2_fine_3D(
 		unsigned long *d_job_num
 		)
 {
-    // Set up arrays to hold largest possible values
+    // Set up arrays to hold largest possible values (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
 	int zSize = projector.imgZ;
-	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
-	XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
-	XFLOAT sin_z[translation_num][zSize], cos_z[translation_num][zSize];	
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> sin_z((size_t)translation_num * (size_t)zSize);
+	std::vector<XFLOAT> cos_z((size_t)translation_num * (size_t)zSize);	
 
-	alignas(MEM_ALIGN) XFLOAT trans_x[translation_num], trans_y[translation_num], trans_z[translation_num];
+	std::vector<XFLOAT> trans_x(translation_num), trans_y(translation_num), trans_z(translation_num);
 	
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize],  ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT imgs_real[xSize], imgs_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize),  ref_imag(xSize);
+	std::vector<XFLOAT> imgs_real(xSize), imgs_imag(xSize);
 	
-	alignas(MEM_ALIGN) XFLOAT s[translation_num];   
+	std::vector<XFLOAT> s(translation_num);   
 		
 	// Now do calculations
 	for (unsigned long bid = 0; bid < grid_size; bid++) {
@@ -485,13 +497,13 @@ inline void diff2_fine_3D(
 			trans_y[i] = g_trans_y[itrans];	    
 			trans_z[i] = g_trans_z[itrans];	    	    
 		}		
-		computeSincosLookupTable3D(trans_num, trans_x, trans_y, trans_z,
+		computeSincosLookupTable3D(trans_num, trans_x.data(), trans_y.data(), trans_z.data(),
 								   xSize, ySize, zSize,
-								  &sin_x[0][0], &cos_x[0][0], 
-								  &sin_y[0][0], &cos_y[0][0],
-								  &sin_z[0][0], &cos_z[0][0]);
+								  sin_x.data(), cos_x.data(), 
+								  sin_y.data(), cos_y.data(),
+								  sin_z.data(), cos_z.data());
 
-		memset(s, 0, sizeof(XFLOAT) * trans_num);
+		memset(s.data(), 0, sizeof(XFLOAT) * trans_num);
 
 		// index of comparison
 		unsigned long pixel = 0;
@@ -549,26 +561,26 @@ inline void diff2_fine_3D(
 				for (unsigned long itrans=0; itrans<trans_num; itrans++) {
 					XFLOAT trans_cos_z, trans_sin_z;
 					if ( z < 0) {
-						trans_cos_z =  cos_z[itrans][-z];
-						trans_sin_z = -sin_z[itrans][-z];            
+						trans_cos_z =  cos_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];
+						trans_sin_z = -sin_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];            
 					}
 					else {
-						trans_cos_z = cos_z[itrans][z];
-						trans_sin_z = sin_z[itrans][z];
+						trans_cos_z = cos_z[(size_t)itrans * (size_t)zSize + (size_t)z];
+						trans_sin_z = sin_z[(size_t)itrans * (size_t)zSize + (size_t)z];
 					}
 
 					XFLOAT trans_cos_y, trans_sin_y;
 					if ( y < 0) {
-						trans_cos_y =  cos_y[itrans][-y];
-						trans_sin_y = -sin_y[itrans][-y];            
+						trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+						trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 					}
 					else {
-						trans_cos_y = cos_y[itrans][y];
-						trans_sin_y = sin_y[itrans][y];
+						trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+						trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 					}
 
-					XFLOAT *trans_cos_x = &cos_x[itrans][0];
-					XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+					XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+					XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];     
 
 					XFLOAT sum = (XFLOAT) 0.0;                   
 #if _OPENMP >= 201307	// For OpenMP 4.0 and later
@@ -624,22 +636,24 @@ inline void diff2_CC_coarse_2D(
 		XFLOAT   exp_local_sqrtXi2
 		)
 {
-	// pre-compute sin and cos for x and y direction
+	// pre-compute sin and cos for x and y direction (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
-	XFLOAT sin_x[trans_num][xSize], cos_x[trans_num][xSize];
-	XFLOAT sin_y[trans_num][ySize], cos_y[trans_num][ySize];
+	std::vector<XFLOAT> sin_x((size_t)trans_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)trans_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)trans_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)trans_num * (size_t)ySize);
 
 	computeSincosLookupTable2D(trans_num, g_trans_x, g_trans_y, xSize, ySize,
-			&sin_x[0][0], &cos_x[0][0], 
-			&sin_y[0][0], &cos_y[0][0]);
+			sin_x.data(), cos_x.data(), 
+			sin_y.data(), cos_y.data());
 	
 	// Set up other arrays
-	XFLOAT s_weight[trans_num][xSize];	
-	XFLOAT s_norm[trans_num][xSize];
+	std::vector<XFLOAT> s_weight((size_t)trans_num * (size_t)xSize);	
+	std::vector<XFLOAT> s_norm((size_t)trans_num * (size_t)xSize);
 
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize], ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT img_real[xSize], img_imag[xSize], corr_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize), ref_imag(xSize);
+	std::vector<XFLOAT> img_real(xSize), img_imag(xSize), corr_imag(xSize);
 			
 	for (unsigned long iorient = 0; iorient < grid_size; iorient++) {
 	
@@ -651,8 +665,8 @@ inline void diff2_CC_coarse_2D(
 		e6 = g_eulers[iorient*9+6];
 		e7 = g_eulers[iorient*9+7];
 
-		memset(s_weight, 0, sizeof(XFLOAT) * xSize * trans_num);
-		memset(s_norm, 0, sizeof(XFLOAT) *   xSize * trans_num);
+		memset(s_weight.data(), 0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s_norm.data(),   0, sizeof(XFLOAT) * xSize * trans_num);
 
 		unsigned long pixel = 0;
 		for(int iy = 0; iy < ySize; iy++) {
@@ -694,16 +708,18 @@ inline void diff2_CC_coarse_2D(
 			for(unsigned long itrans=0; itrans<trans_num; itrans++) {
 				XFLOAT trans_cos_y, trans_sin_y;
 				if ( y < 0) {
-					trans_cos_y =  cos_y[itrans][-y];
-					trans_sin_y = -sin_y[itrans][-y];            
+					trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+					trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 				}
 				else {
-					trans_cos_y = cos_y[itrans][y];
-					trans_sin_y = sin_y[itrans][y];
+					trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+					trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 				}
 
-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
-				XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+				XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+				XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];
+				XFLOAT *sw_row = &s_weight[(size_t)itrans * (size_t)xSize];
+				XFLOAT *sn_row = &s_norm[(size_t)itrans * (size_t)xSize];
 
 				for(int x = xstart; x < xend; x++) {
 
@@ -713,8 +729,8 @@ inline void diff2_CC_coarse_2D(
 					XFLOAT real = cc * img_real[x] - ss * img_imag[x];
 					XFLOAT imag = cc * img_imag[x] + ss * img_real[x];
 
-					s_weight[itrans][x] += (ref_real[x] * real        + ref_imag[x] * imag       ) * corr_imag[x];
-					s_norm  [itrans][x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x]) * corr_imag[x];
+					sw_row[x] += (ref_real[x] * real        + ref_imag[x] * imag       ) * corr_imag[x];
+					sn_row[x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x]) * corr_imag[x];
 				}
 			}
 
@@ -723,20 +739,25 @@ inline void diff2_CC_coarse_2D(
 
 		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
 			XFLOAT sum_weight = (XFLOAT)0.0;
-			XFLOAT sum_norm   = (XFLOAT)0.0;		
+			XFLOAT sum_norm   = (XFLOAT)0.0;
+			const XFLOAT *sw_row = &s_weight[(size_t)itrans * (size_t)xSize];
+			const XFLOAT *sn_row = &s_norm[(size_t)itrans * (size_t)xSize];
 
 			for(int i=0; i<xSize; i++){
-				sum_weight += s_weight[itrans][i];
-				sum_norm   += s_norm  [itrans][i];
+				sum_weight += sw_row[i];
+				sum_norm   += sn_row[i];
 			}
 
+			if (sum_norm > (XFLOAT)0.0)
+			{
 	#ifdef RELION_SINGLE_PRECISION                  
-			g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
-					- ( sum_weight / sqrtf(sum_norm));
+				g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
+						- ( sum_weight / sqrtf(sum_norm));
 	#else                   
-			g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
-					- ( sum_weight / sqrt(sum_norm));
+				g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
+						- ( sum_weight / sqrt(sum_norm));
 	#endif
+			}
 		}
 	} // for iorient
 }
@@ -757,26 +778,29 @@ inline void diff2_CC_coarse_3D(
 		XFLOAT   exp_local_sqrtXi2
 		)
 {
-	// pre-compute sin and cos for x, y, and z direction
+	// pre-compute sin and cos for x, y, and z direction (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
 	int zSize = projector.imgZ;
-	XFLOAT sin_x[trans_num][xSize], cos_x[trans_num][xSize];
-	XFLOAT sin_y[trans_num][ySize], cos_y[trans_num][ySize];
-	XFLOAT sin_z[trans_num][zSize], cos_z[trans_num][zSize];	
+	std::vector<XFLOAT> sin_x((size_t)trans_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)trans_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)trans_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)trans_num * (size_t)ySize);
+	std::vector<XFLOAT> sin_z((size_t)trans_num * (size_t)zSize);
+	std::vector<XFLOAT> cos_z((size_t)trans_num * (size_t)zSize);	
 
 	computeSincosLookupTable3D(trans_num, g_trans_x, g_trans_y, g_trans_z,
 							   xSize, ySize, zSize,                               
-							  &sin_x[0][0], &cos_x[0][0], 
-							  &sin_y[0][0], &cos_y[0][0],
-							  &sin_z[0][0], &cos_z[0][0]);
+							  sin_x.data(), cos_x.data(), 
+							  sin_y.data(), cos_y.data(),
+							  sin_z.data(), cos_z.data());
 		
 	// Set up some arrays
-	XFLOAT s_weight[trans_num][xSize];
-	XFLOAT s_norm[trans_num][xSize];
+	std::vector<XFLOAT> s_weight((size_t)trans_num * (size_t)xSize);
+	std::vector<XFLOAT> s_norm((size_t)trans_num * (size_t)xSize);
 
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize], ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT img_real[xSize], img_imag[xSize], corr_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize), ref_imag(xSize);
+	std::vector<XFLOAT> img_real(xSize), img_imag(xSize), corr_imag(xSize);
 	
 	for (unsigned long iorient = 0; iorient < grid_size; iorient++) {
 		XFLOAT e0, e1, e2, e3, e4, e5, e6, e7, e8;
@@ -790,8 +814,8 @@ inline void diff2_CC_coarse_3D(
 		e7 = g_eulers[iorient*9+7];
 		e8 = g_eulers[iorient*9+8];
 
-		memset(s_weight, 0, sizeof(XFLOAT) * xSize * trans_num);
-		memset(s_norm,   0, sizeof(XFLOAT) *   xSize * trans_num);
+		memset(s_weight.data(), 0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s_norm.data(),   0, sizeof(XFLOAT) * xSize * trans_num);
 
 		unsigned long pixel = 0;
 		for(int iz = 0; iz < zSize; iz ++) {
@@ -839,26 +863,28 @@ inline void diff2_CC_coarse_3D(
 				for(int itrans=0; itrans<trans_num; itrans++) {
 					XFLOAT trans_cos_z, trans_sin_z;
 					if ( z < 0) {
-						trans_cos_z =  cos_z[itrans][-z];
-						trans_sin_z = -sin_z[itrans][-z];            
+						trans_cos_z =  cos_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];
+						trans_sin_z = -sin_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];            
 					}
 					else {
-						trans_cos_z = cos_z[itrans][z];
-						trans_sin_z = sin_z[itrans][z];
+						trans_cos_z = cos_z[(size_t)itrans * (size_t)zSize + (size_t)z];
+						trans_sin_z = sin_z[(size_t)itrans * (size_t)zSize + (size_t)z];
 					}			
 
 					XFLOAT trans_cos_y, trans_sin_y;
 					if ( y < 0) {
-						trans_cos_y =  cos_y[itrans][-y];
-						trans_sin_y = -sin_y[itrans][-y];            
+						trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+						trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 					}
 					else {
-						trans_cos_y = cos_y[itrans][y];
-						trans_sin_y = sin_y[itrans][y];
+						trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+						trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 					}
 
-					XFLOAT *trans_cos_x = &cos_x[itrans][0];
-					XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+					XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+					XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];
+					XFLOAT *sw_row = &s_weight[(size_t)itrans * (size_t)xSize];
+					XFLOAT *sn_row = &s_norm[(size_t)itrans * (size_t)xSize];
 
 					for(int x = xstart_y; x < xend_y; x++) {
 
@@ -871,8 +897,8 @@ inline void diff2_CC_coarse_3D(
 						XFLOAT real = cc * img_real[x] - ss * img_imag[x];
 						XFLOAT imag = cc * img_imag[x] + ss * img_real[x];
 
-						s_weight[itrans][x] += (ref_real[x] * real        + ref_imag[x] * imag       ) * corr_imag[x];
-						s_norm  [itrans][x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x]) * corr_imag[x];
+						sw_row[x] += (ref_real[x] * real        + ref_imag[x] * imag       ) * corr_imag[x];
+						sn_row[x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x]) * corr_imag[x];
 					}
 				}
 				
@@ -882,20 +908,25 @@ inline void diff2_CC_coarse_3D(
 
 		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
 			XFLOAT sum_weight = (XFLOAT)0.0;
-			XFLOAT sum_norm   = (XFLOAT)0.0;		
+			XFLOAT sum_norm   = (XFLOAT)0.0;
+			const XFLOAT *sw_row = &s_weight[(size_t)itrans * (size_t)xSize];
+			const XFLOAT *sn_row = &s_norm[(size_t)itrans * (size_t)xSize];
 
 			for(int i=0; i<xSize; i++){
-				sum_weight += s_weight[itrans][i];
-				sum_norm   += s_norm  [itrans][i];
+				sum_weight += sw_row[i];
+				sum_norm   += sn_row[i];
 			}
 
+			if (sum_norm > (XFLOAT)0.0)
+			{
 	#ifdef RELION_SINGLE_PRECISION                  
-			g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
-					- ( sum_weight / sqrtf(sum_norm));
+				g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
+						- ( sum_weight / sqrtf(sum_norm));
 	#else                   
-			g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
-					- ( sum_weight / sqrt(sum_norm));
+				g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += 
+						- ( sum_weight / sqrt(sum_norm));
 	#endif
+			}
 		}
 	} // for iorient
 }
@@ -924,19 +955,21 @@ inline void diff2_CC_fine_2D(
 		unsigned long *d_job_num
 		)
 {
-    // Set up arrays to hold largest possible values
+    // Set up arrays to hold largest possible values (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
-	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
-	XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)ySize);
 
-	alignas(MEM_ALIGN) XFLOAT trans_x[translation_num], trans_y[translation_num];
+	std::vector<XFLOAT> trans_x(translation_num), trans_y(translation_num);
 
-	XFLOAT  s   [translation_num][xSize]; 
-	XFLOAT  s_cc[translation_num][xSize];
+	std::vector<XFLOAT> s((size_t)translation_num * (size_t)xSize); 
+	std::vector<XFLOAT> s_cc((size_t)translation_num * (size_t)xSize);
 	
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize], ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT img_real[xSize], img_imag[xSize], corr_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize), ref_imag(xSize);
+	std::vector<XFLOAT> img_real(xSize), img_imag(xSize), corr_imag(xSize);
 	
 	// Now do calculations
 	for (unsigned long bid = 0; bid < grid_size; bid++) {
@@ -949,9 +982,9 @@ inline void diff2_CC_fine_2D(
 			trans_x[i] = g_trans_x[itrans];
 			trans_y[i] = g_trans_y[itrans];	    
 		}	
-		computeSincosLookupTable2D(trans_num, trans_x, trans_y, xSize, ySize,
-				&sin_x[0][0], &cos_x[0][0], 
-				&sin_y[0][0], &cos_y[0][0]);
+		computeSincosLookupTable2D(trans_num, trans_x.data(), trans_y.data(), xSize, ySize,
+				sin_x.data(), cos_x.data(), 
+				sin_y.data(), cos_y.data());
 
 		unsigned long int iorient = d_rot_idx[d_job_idx[bid]];	
 		XFLOAT e0,e1,e3,e4,e6,e7;
@@ -962,8 +995,8 @@ inline void diff2_CC_fine_2D(
 		e6 = g_eulers[iorient*9+6];
 		e7 = g_eulers[iorient*9+7];
 
-		memset(&s[0][0],    0, sizeof(XFLOAT) * xSize * trans_num);
-		memset(&s_cc[0][0], 0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s.data(),    0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s_cc.data(), 0, sizeof(XFLOAT) * xSize * trans_num);
 
 		unsigned long pixel = 0;
 		for(int iy = 0; iy < ySize; iy++) {
@@ -1006,16 +1039,18 @@ inline void diff2_CC_fine_2D(
 			{			
 				XFLOAT trans_cos_y, trans_sin_y;
 				if ( y < 0) {
-					trans_cos_y =  cos_y[itrans][-y];
-					trans_sin_y = -sin_y[itrans][-y];            
+					trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+					trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 				}
 				else {
-					trans_cos_y = cos_y[itrans][y];
-					trans_sin_y = sin_y[itrans][y];
+					trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+					trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 				}
 
-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
-				XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+				XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+				XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];
+				XFLOAT *s_row    = &s[(size_t)itrans * (size_t)xSize];
+				XFLOAT *s_cc_row = &s_cc[(size_t)itrans * (size_t)xSize];
 
 				for(int x = xstart; x < xend; x++) {			
 					XFLOAT ss = trans_sin_x[x] * trans_cos_y + trans_cos_x[x] * trans_sin_y;
@@ -1024,8 +1059,8 @@ inline void diff2_CC_fine_2D(
 					XFLOAT shifted_real = cc * img_real[x] - ss * img_imag[x];
 					XFLOAT shifted_imag = cc * img_imag[x] + ss * img_real[x];					    
 
-					s[itrans][x]    += (ref_real[x] * shifted_real + ref_imag[x] * shifted_imag) * corr_imag[x];
-					s_cc[itrans][x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x])   * corr_imag[x];
+					s_row[x]    += (ref_real[x] * shifted_real + ref_imag[x] * shifted_imag) * corr_imag[x];
+					s_cc_row[x] += (ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x])   * corr_imag[x];
 				}
 			}
 
@@ -1035,17 +1070,22 @@ inline void diff2_CC_fine_2D(
 		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
 			XFLOAT sum1 = (XFLOAT)0.0;
 			XFLOAT sum2 = (XFLOAT)0.0;
+			const XFLOAT *s_row    = &s[(size_t)itrans * (size_t)xSize];
+			const XFLOAT *s_cc_row = &s_cc[(size_t)itrans * (size_t)xSize];
 			for(int x=0; x<xSize; x++){
-				sum1 += s   [itrans][x];
-				sum2 += s_cc[itrans][x]; 
+				sum1 += s_row[x];
+				sum2 += s_cc_row[x]; 
 			} 
 
 			unsigned long int iy = d_job_idx[bid] + itrans;
+			if (sum2 > (XFLOAT)0.0)
+			{
 	#ifdef RELION_SINGLE_PRECISION         
-			g_diff2s[iy] += - sum1 / sqrtf(sum2);
+				g_diff2s[iy] += - sum1 / sqrtf(sum2);
 	#else
-			g_diff2s[iy] += - sum1 / sqrt(sum2);
+				g_diff2s[iy] += - sum1 / sqrt(sum2);
 	#endif
+			}
 		}
 	} // for bid
 }
@@ -1073,21 +1113,24 @@ inline void diff2_CC_fine_3D(
 		unsigned long *d_job_num
 		)
 {
-    // Set up arrays to hold largest possible values
+    // Set up arrays to hold largest possible values (heap-allocated to avoid stack VLA overflow)
 	int xSize = projector.imgX;
 	int ySize = projector.imgY;
 	int zSize = projector.imgZ;
-	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
-	XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
-	XFLOAT sin_z[translation_num][zSize], cos_z[translation_num][zSize];	
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)xSize);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)ySize);
+	std::vector<XFLOAT> sin_z((size_t)translation_num * (size_t)zSize);
+	std::vector<XFLOAT> cos_z((size_t)translation_num * (size_t)zSize);	
 
-	alignas(MEM_ALIGN) XFLOAT trans_x[translation_num], trans_y[translation_num], trans_z[translation_num];
+	std::vector<XFLOAT> trans_x(translation_num), trans_y(translation_num), trans_z(translation_num);
 
-	XFLOAT  s   [translation_num][xSize]; 
-	XFLOAT  s_cc[translation_num][xSize];
+	std::vector<XFLOAT> s((size_t)translation_num * (size_t)xSize); 
+	std::vector<XFLOAT> s_cc((size_t)translation_num * (size_t)xSize);
 
-	alignas(MEM_ALIGN) XFLOAT ref_real[xSize], ref_imag[xSize];
-	alignas(MEM_ALIGN) XFLOAT img_real[xSize], img_imag[xSize], corr_imag[xSize];
+	std::vector<XFLOAT> ref_real(xSize), ref_imag(xSize);
+	std::vector<XFLOAT> img_real(xSize), img_imag(xSize), corr_imag(xSize);
 	
 	// Now do calculations
 	for (unsigned long bid = 0; bid < grid_size; bid++) {
@@ -1101,14 +1144,14 @@ inline void diff2_CC_fine_3D(
 			trans_y[i] = g_trans_y[itrans];	    
 			trans_z[i] = g_trans_z[itrans];	    	    
 		}		
-		computeSincosLookupTable3D(trans_num, trans_x, trans_y, trans_z,
+		computeSincosLookupTable3D(trans_num, trans_x.data(), trans_y.data(), trans_z.data(),
 								   xSize, ySize, zSize,                               
-								  &sin_x[0][0], &cos_x[0][0], 
-								  &sin_y[0][0], &cos_y[0][0],
-								  &sin_z[0][0], &cos_z[0][0]);
+								  sin_x.data(), cos_x.data(), 
+								  sin_y.data(), cos_y.data(),
+								  sin_z.data(), cos_z.data());
 
-		memset(&s[0][0],    0, sizeof(XFLOAT) * xSize * trans_num);
-		memset(&s_cc[0][0], 0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s.data(),    0, sizeof(XFLOAT) * xSize * trans_num);
+		memset(s_cc.data(), 0, sizeof(XFLOAT) * xSize * trans_num);
 
 		// index of comparison
 		unsigned long int iorient = d_rot_idx[d_job_idx[bid]];	
@@ -1169,26 +1212,28 @@ inline void diff2_CC_fine_3D(
 				{			
 					XFLOAT trans_cos_z, trans_sin_z;
 					if ( z < 0) {
-						trans_cos_z =  cos_z[itrans][-z];
-						trans_sin_z = -sin_z[itrans][-z];            
+						trans_cos_z =  cos_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];
+						trans_sin_z = -sin_z[(size_t)itrans * (size_t)zSize + (size_t)(-z)];            
 					}
 					else {
-						trans_cos_z = cos_z[itrans][z];
-						trans_sin_z = sin_z[itrans][z];
+						trans_cos_z = cos_z[(size_t)itrans * (size_t)zSize + (size_t)z];
+						trans_sin_z = sin_z[(size_t)itrans * (size_t)zSize + (size_t)z];
 					}			
 
 					XFLOAT trans_cos_y, trans_sin_y;
 					if ( y < 0) {
-						trans_cos_y =  cos_y[itrans][-y];
-						trans_sin_y = -sin_y[itrans][-y];            
+						trans_cos_y =  cos_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];
+						trans_sin_y = -sin_y[(size_t)itrans * (size_t)ySize + (size_t)(-y)];            
 					}
 					else {
-						trans_cos_y = cos_y[itrans][y];
-						trans_sin_y = sin_y[itrans][y];
+						trans_cos_y = cos_y[(size_t)itrans * (size_t)ySize + (size_t)y];
+						trans_sin_y = sin_y[(size_t)itrans * (size_t)ySize + (size_t)y];
 					}
 
-					XFLOAT *trans_cos_x = &cos_x[itrans][0];
-					XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+					XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)xSize];
+					XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)xSize];
+					XFLOAT *s_row    = &s[(size_t)itrans * (size_t)xSize];
+					XFLOAT *s_cc_row = &s_cc[(size_t)itrans * (size_t)xSize];
 
 					for(int x = xstart_y; x < xend_y; x++) {			
 						XFLOAT s1  = trans_sin_x[x] * trans_cos_y + trans_cos_x[x] * trans_sin_y;
@@ -1200,8 +1245,8 @@ inline void diff2_CC_fine_3D(
 						XFLOAT shifted_real = cc * img_real[x] - ss * img_imag[x];
 						XFLOAT shifted_imag = cc * img_imag[x] + ss * img_real[x];			
 
-						s[itrans][x]    += (ref_real[x] * shifted_real + ref_imag[x] * shifted_imag) * corr_imag[x];
-						s_cc[itrans][x] += (ref_real[x]*ref_real[x] + ref_imag[x]*ref_imag[x])       * corr_imag[x];
+						s_row[x]    += (ref_real[x] * shifted_real + ref_imag[x] * shifted_imag) * corr_imag[x];
+						s_cc_row[x] += (ref_real[x]*ref_real[x] + ref_imag[x]*ref_imag[x])       * corr_imag[x];
 					}
 				}
 			}
@@ -1212,17 +1257,22 @@ inline void diff2_CC_fine_3D(
 		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
 			XFLOAT sum1 = (XFLOAT)0.0;
 			XFLOAT sum2 = (XFLOAT)0.0;
+			const XFLOAT *s_row    = &s[(size_t)itrans * (size_t)xSize];
+			const XFLOAT *s_cc_row = &s_cc[(size_t)itrans * (size_t)xSize];
 			for(int x=0; x<xSize; x++){
-				sum1 += s   [itrans][x];
-				sum2 += s_cc[itrans][x]; 
+				sum1 += s_row[x];
+				sum2 += s_cc_row[x]; 
 			} 
 
 			unsigned long int iy = d_job_idx[bid] + itrans;
+			if (sum2 > (XFLOAT)0.0)
+			{
 	#ifdef RELION_SINGLE_PRECISION         
-			g_diff2s[iy] += - sum1 / sqrtf(sum2);
+				g_diff2s[iy] += - sum1 / sqrtf(sum2);
 	#else
-			g_diff2s[iy] += - sum1 / sqrt(sum2);
+				g_diff2s[iy] += - sum1 / sqrt(sum2);
 	#endif
+			}
 
 		}		
 	} // for bid

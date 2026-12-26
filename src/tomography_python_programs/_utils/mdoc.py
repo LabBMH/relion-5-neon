@@ -25,7 +25,8 @@ def calculate_pre_exposure_dose(
         or dose_per_movie_frame is not None
     )
     if "ExposureDose" in df.columns and dose_override_provided is False:
-        pre_exposure_dose = np.cumsum(df["ExposureDose"].to_numpy())
+        post_exposure_dose = np.cumsum(df["ExposureDose"].to_numpy())
+        pre_exposure_dose = np.pad(post_exposure_dose, pad_width=(1, 0))[:-1] if len(post_exposure_dose) > 0 else post_exposure_dose
     elif dose_per_tilt_image is not None:
         pre_exposure_dose = dose_per_tilt_image * np.arange(len(df))
     elif dose_per_movie_frame is not None:

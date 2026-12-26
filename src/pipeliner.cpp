@@ -21,6 +21,32 @@
 #include "src/pipeliner.h"
 #include <unistd.h>
 
+namespace
+{
+// RAII cleanup for .relion_lock when an early return or exception occurs between read(DO_LOCK) and write(DO_LOCK).
+struct PipelineLockCleanup
+{
+	FileName dir_lock, fn_lock;
+	bool armed;
+	PipelineLockCleanup(const FileName &pipe_name, bool arm_now) : armed(arm_now)
+	{
+		FileName nw = pipe_name;
+		dir_lock = ".relion_lock";
+		fn_lock = ".relion_lock/lock_" + nw.afterLastOf("/") + "_pipeline.star";
+	}
+	void arm() { armed = true; }
+	void disarm() { armed = false; }
+	~PipelineLockCleanup()
+	{
+		if (armed)
+		{
+			if (exists(fn_lock)) std::remove(fn_lock.c_str());
+			rmdir(dir_lock.c_str());
+		}
+	}
+};
+} // anonymous namespace
+
 //#define DEBUG
 
 long int PipeLine::addNode(Node &_Node, bool touch_if_not_exist)
@@ -354,9 +380,9 @@ bool PipeLine::checkProcessCompletion()
 	if (do_read_only)
 		return false;
 
-	std::vector<long int> finished_success_processes;
-	std::vector<long int> finished_failure_processes;
-	std::vector<long int> finished_aborted_processes;
+	std::vector<std::string> finished_success_names;
+	std::vector<std::string> finished_failure_names;
+	std::vector<std::string> finished_aborted_names;
 
 	for (long int i=0; i < processList.size(); i++)
 	{
@@ -365,51 +391,54 @@ bool PipeLine::checkProcessCompletion()
 		{
 
 			if (exists(processList[i].name + RELION_JOB_EXIT_SUCCESS))
-				finished_success_processes.push_back(i);
+				finished_success_names.push_back(processList[i].name);
 			else if (exists(processList[i].name + RELION_JOB_EXIT_FAILURE))
-				finished_failure_processes.push_back(i);
+				finished_failure_names.push_back(processList[i].name);
 			else if (exists(processList[i].name + RELION_JOB_EXIT_ABORTED))
-				finished_aborted_processes.push_back(i);
+				finished_aborted_names.push_back(processList[i].name);
 
 		}
 	}
 
 	// Only do read/write cycle in case a process was finished, otherwise the GUI slows down too much
-	if (finished_success_processes.size() > 0 ||
-		finished_failure_processes.size() > 0 ||
-		finished_aborted_processes.size() > 0 ||
+	if (finished_success_names.size() > 0 ||
+		finished_failure_names.size() > 0 ||
+		finished_aborted_names.size() > 0 ||
 		exists(PIPELINE_HAS_CHANGED) )
 	{
 		// Read in the latest version of the pipeline, just in case anyone else made a change meanwhile...
 		std::string lock_message = "";
-		if (finished_success_processes.size() > 0)
+		if (finished_success_names.size() > 0)
 		{
 			lock_message += "checkProcessCompletion: the following jobs have successfully finished: ";
-			for (long int i = 0; i < finished_success_processes.size(); i++)
-				lock_message += " " + processList[finished_success_processes[i]].name;
+			for (size_t i = 0; i < finished_success_names.size(); i++)
+				lock_message += " " + finished_success_names[i];
 			lock_message += "\n";
 		}
-		if (finished_failure_processes.size() > 0)
+		if (finished_failure_names.size() > 0)
 		{
 			lock_message += "checkProcessCompletion: the following jobs have failed with an error: ";
-			for (long int i = 0; i < finished_failure_processes.size(); i++)
-				lock_message += " " + processList[finished_failure_processes[i]].name;
+			for (size_t i = 0; i < finished_failure_names.size(); i++)
+				lock_message += " " + finished_failure_names[i];
 			lock_message += "\n";
 		}
-		if (finished_aborted_processes.size() > 0)
+		if (finished_aborted_names.size() > 0)
 		{
 			lock_message += "checkProcessCompletion: the following jobs have been aborted: ";
-			for (long int i = 0; i < finished_aborted_processes.size(); i++)
-				lock_message += " " + processList[finished_aborted_processes[i]].name;
+			for (size_t i = 0; i < finished_aborted_names.size(); i++)
+				lock_message += " " + finished_aborted_names[i];
 			lock_message += "\n";
 		}
 
 		read(DO_LOCK, lock_message);
+		PipelineLockCleanup lock_guard(name, !do_read_only);
 
-		// Set the new status of all the finished processes
-		for (int i=0; i < finished_success_processes.size(); i++)
+		// Re-resolve process indices by name after reload so concurrent pipeline edits cannot invalidate indices
+		for (size_t i = 0; i < finished_success_names.size(); i++)
 		{
-			int myproc = finished_success_processes[i];
+			long int myproc = findProcessByName(finished_success_names[i]);
+			if (myproc < 0 || myproc >= (long int)processList.size())
+				continue;
 			processList[myproc].status = PROC_FINISHED_SUCCESS;
 
 			// Also see whether there was an output nodes starfile
@@ -426,18 +455,23 @@ bool PipeLine::checkProcessCompletion()
 			}
 
 		}
-		for (int i=0; i < finished_failure_processes.size(); i++)
+		for (size_t i = 0; i < finished_failure_names.size(); i++)
 		{
-			processList[finished_failure_processes[i]].status = PROC_FINISHED_FAILURE;
+			long int myproc = findProcessByName(finished_failure_names[i]);
+			if (myproc >= 0 && myproc < (long int)processList.size())
+				processList[myproc].status = PROC_FINISHED_FAILURE;
 		}
-		for (int i=0; i < finished_aborted_processes.size(); i++)
+		for (size_t i = 0; i < finished_aborted_names.size(); i++)
 		{
-			processList[finished_aborted_processes[i]].status = PROC_FINISHED_ABORTED;
+			long int myproc = findProcessByName(finished_aborted_names[i]);
+			if (myproc >= 0 && myproc < (long int)processList.size())
+				processList[myproc].status = PROC_FINISHED_ABORTED;
 		}
 
 		// Always couple read/write with DO_LOCK
 		// This is to make sure two different windows do not get out-of-sync
 		write(DO_LOCK);
+		lock_guard.disarm();
 		if (exists(PIPELINE_HAS_CHANGED))
 			std::remove(PIPELINE_HAS_CHANGED);
 		return true;
@@ -513,6 +547,18 @@ long int PipeLine::addJob(RelionJob &thisjob, int as_status, bool do_write_minip
 	return myProcess;
 }
 
+static std::string pipelinerShellQuote(const std::string &s)
+{
+	std::string q = "'";
+	for (size_t i = 0; i < s.size(); i++)
+	{
+		if (s[i] == '\'') q += "'\\''";
+		else q += s[i];
+	}
+	q += "'";
+	return q;
+}
+
 // new function added for ccpem pipeliner
 bool PipeLine::PrintComCpipe(RelionJob &thisjob, int current_job, bool is_main_continue,
                                  bool is_scheduled, bool do_makedir,
@@ -520,7 +566,7 @@ bool PipeLine::PrintComCpipe(RelionJob &thisjob, int current_job, bool is_main_c
 {
 	if (!makeJobFilesCpipe(thisjob, current_job, false, is_main_continue, is_scheduled, error_message))
 	{
-		std::string error_com = "echo " + error_message;
+		std::string error_com = "echo " + pipelinerShellQuote(error_message);
 		int res = system(error_com.c_str());
 		return false;
 	}
@@ -548,8 +594,7 @@ bool PipeLine::makeJobFilesCpipe(RelionJob &_job, int &current_job, bool only_sc
 	if (file = fopen(".TMP_runfiles/job.star", "r"))
 	{
 		fclose(file);
-		std::string removecom = "rm .TMP_runfiles/job.star";
-		int res = system(removecom.c_str());
+		std::remove(".TMP_runfiles/job.star");
 	}
 
 	// Save temporary hidden file with this jobs settings as default for a new job
@@ -564,7 +609,7 @@ bool PipeLine::makeJobFilesCpipe(RelionJob &_job, int &current_job, bool only_sc
 	if (is_main_continue)
 	{
 		//make the new job.star file to the job dir as continue_job.star
-		std::string movecom = "cp .TMP_runfiles/job.star " + _job.outputName + "continue_job.star";
+		std::string movecom = "cp .TMP_runfiles/job.star " + pipelinerShellQuote(_job.outputName + "continue_job.star");
 		int res = system(movecom.c_str());
 	}
 
@@ -595,7 +640,7 @@ bool PipeLine::runJobCpipe(RelionJob &_job, int &current_job, bool only_schedule
 			std::string job_num_string;
 			job_num_string =  buffer;
 			std::string jobname = "job" + job_num_string;
-			std::string command  = "reSPYon --schedule_job " + jobname;
+			std::string command  = "reSPYon --schedule_job " + pipelinerShellQuote(jobname);
 			int res = system(command.c_str());
 			return true;
 		}
@@ -606,18 +651,16 @@ bool PipeLine::runJobCpipe(RelionJob &_job, int &current_job, bool only_schedule
 		//run in pipeliner
 		std::string command  = "reSPYon --run_job .TMP_runfiles/job.star &";
 		int res = system(command.c_str());
-		std::string message = "echo 'Running job as: " + _job.outputName + "'";
-		res = system(message.c_str());
+		std::cout << "Running job as: " << _job.outputName << std::endl;
 		return true;
 	}
 
 	if (is_main_continue)
 	{
 		// run in the pipeliner
-		std::string command  = "reSPYon --continue_job " + _job.outputName + " &";
+		std::string command  = "reSPYon --continue_job " + pipelinerShellQuote(_job.outputName) + " &";
 		int res = system(command.c_str());
-		std::string message = "echo 'Continuing job " + _job.outputName + "'";
-		res = system(message.c_str());
+		std::cout << "Continuing job " << _job.outputName << std::endl;
 		return true;
 	}
 
@@ -630,15 +673,29 @@ bool PipeLine::runJob(RelionJob &_job, int &current_job, bool only_schedule, boo
 	std::vector<std::string> commands;
 	std::string final_command;
 
+	// Remember target job name for continue/scheduled runs before locking & reloading
+	std::string target_job_name = "";
+	if ((is_main_continue || is_scheduled) && current_job >= 0 && current_job < (int)processList.size())
+		target_job_name = processList[current_job].name;
+
+	// Acquire lock BEFORE allocating jobNNN/ directory so concurrent submissions cannot collide on job_counter
+	std::string lock_message = "runJob: " + (target_job_name.empty() ? std::string("new job") : target_job_name);
+	read(DO_LOCK, lock_message);
+
+	if (!target_job_name.empty())
+	{
+		long int found = findProcessByName(target_job_name);
+		if (found >= 0) current_job = (int)found;
+	}
+
+	// RAII cleanup if getCommandLineJob returns false or throws before write(DO_LOCK) releases the lock
+	PipelineLockCleanup lock_guard(name, !do_read_only);
+
 	// true means makedir
 	if (!getCommandLineJob(_job, current_job, is_main_continue, is_scheduled, true, commands, final_command, error_message))
 	{
 		return false;
 	}
-
-	// Read in the latest version of the pipeline, just in case anyone else made a change meanwhile...
-	std::string lock_message = "runJob: " + _job.outputName;
-	read(DO_LOCK, lock_message);
 
 	// Save temporary hidden file with this jobs settings as default for a new job
 	if (write_hidden_guifile) _job.write("");
@@ -674,12 +731,15 @@ bool PipeLine::runJob(RelionJob &_job, int &current_job, bool only_schedule, boo
 			}
 
 			FileName fn_del = "tmp";
+			lock_guard.disarm();
 			write(DO_LOCK, fn_del, deleteNodes, deleteProcesses);
 			std::remove("tmpdeleted_pipeline.star");
 
 			// Read the updated pipeline back in again
 			lock_message += " part 2";
 			read(DO_LOCK, lock_message);
+			if (!do_read_only)
+				lock_guard.arm();
 
 		}
 	} // end if !only_schedule && is_main_continue
@@ -695,8 +755,9 @@ bool PipeLine::runJob(RelionJob &_job, int &current_job, bool only_schedule, boo
 	// Add the job to the pipeline, and set current_job to the new one
 	current_job = addJob(_job, mynewstatus);
 
-	// Write out the new pipeline
+	// Write out the new pipeline (also releases .relion_lock)
 	write(DO_LOCK);
+	lock_guard.disarm();
 
 	// Now actually execute the Job
 	if (!only_schedule)
@@ -1909,6 +1970,25 @@ void PipeLine::read(bool do_lock, std::string lock_message)
 #endif
 	FileName name_wo_dir = name;
 	FileName dir_lock=".relion_lock", fn_lock=".relion_lock/lock_" + name_wo_dir.afterLastOf("/") + "_pipeline.star";;
+	// RAII lock guard so .relion_lock is never leaked if PipeLine::read throws
+	// (e.g. when default_pipeline.star is missing or unreadable).
+	struct ReadLockGuard
+	{
+		FileName dir_lock, fn_lock;
+		bool armed;
+		ReadLockGuard(const FileName &d, const FileName &f) : dir_lock(d), fn_lock(f), armed(false) {}
+		void arm() { armed = true; }
+		void disarm() { armed = false; }
+		~ReadLockGuard()
+		{
+			if (armed)
+			{
+				if (exists(fn_lock)) std::remove(fn_lock.c_str());
+				rmdir(dir_lock.c_str());
+			}
+		}
+	} read_lock_guard(dir_lock, fn_lock);
+
 	if (do_lock && !do_read_only)
 	{
 		int iwait =0;
@@ -1949,6 +2029,7 @@ void PipeLine::read(bool do_lock, std::string lock_message)
 			}
 
 		}
+		read_lock_guard.arm();
 		// Generate the lock file
 		std::ofstream  fh;
 		fh.open(fn_lock.c_str(), std::ios::out);
@@ -2126,8 +2207,9 @@ void PipeLine::read(bool do_lock, std::string lock_message)
 		}
 	}
 
-	// Close file handler
+	// Close file handler and keep lock alive for caller's paired write(DO_LOCK)
 	in.close();
+	read_lock_guard.disarm();
 }
 
 

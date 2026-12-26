@@ -1,4 +1,5 @@
-set(FFTW_EXTERNAL_PATH "${CMAKE_SOURCE_DIR}/external/fftw")
+set(FFTW_EXTERNAL_PATH "${CMAKE_BINARY_DIR}/external/fftw")
+option(FFTW_ENABLE_AVX512 "Enable AVX-512 codelets when building bundled FFTW" OFF)
 
 if (NOT DEFINED TARGET_X86)
     try_compile(TARGET_X86 ${CMAKE_BINARY_DIR}
@@ -42,7 +43,10 @@ else()
 		if (AMDFFTW)
 			set(ext_conf_flags_fft ${ext_conf_flags_fft} --enable-sse2 --enable-avx --enable-avx2 --enable-amd-opt)
 		else()
-			set(ext_conf_flags_fft ${ext_conf_flags_fft} --enable-sse2 --enable-avx --enable-avx2 --enable-avx512 --enable-fma)
+			set(ext_conf_flags_fft ${ext_conf_flags_fft} --enable-sse2 --enable-avx --enable-avx2 --enable-avx-128-fma)
+			if (FFTW_ENABLE_AVX512)
+				set(ext_conf_flags_fft ${ext_conf_flags_fft} --enable-avx512)
+			endif()
 		endif()
 	endif()
 	
@@ -55,7 +59,7 @@ else()
 	set(FFTW_EXTERNAL_LIBS_TAR_DIRECTORY  ${FFTW_EXTERNAL_PATH})
 	set(FFTW_EXTERNAL_LIBS_EXTRACT_TARGET ${FFTW_EXTERNAL_LIBS_TAR_DIRECTORY})
 
-	set(FFTW_FFTW3_TAR_FILE http://fftw.org/fftw-3.3.8.tar.gz)
+	set(FFTW_FFTW3_TAR_FILE https://www.fftw.org/fftw-3.3.8.tar.gz)
 	set(FFTW_MD5 8aac833c943d8e90d51b697b27d4384d)
 
 	if (AMDFFTW)

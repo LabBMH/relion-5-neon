@@ -10,7 +10,11 @@ from .file import write_empty_file
 JOB_SUCCESS_FILENAME = 'RELION_JOB_EXIT_SUCCESS'
 JOB_FAILURE_FILENAME = 'RELION_JOB_EXIT_FAILURE'
 ABORT_JOB_NOW_FILENAME = 'RELION_JOB_ABORT_NOW'
-JOB_ABORTED_FILENAME = 'RELION_JOB_ABORTED'
+JOB_ABORTED_FILENAME = 'RELION_JOB_EXIT_ABORTED'
+
+
+class RelionJobAborted(SystemExit):
+    """Raised when a RELION job detects RELION_JOB_ABORT_NOW and exits cleanly."""
 
 
 def write_job_success_file(job_directory: Path) -> None:
@@ -41,6 +45,7 @@ def abort_job_if_necessary(job_directory: Path) -> None:
     """Abort a job if file indicating job should be terminated is found."""
     if _check_for_abort_job_now_file(job_directory) is True:
         _write_job_aborted_file(job_directory)
+        raise RelionJobAborted(0)
 
 
 PIPELINE_CONTROL_KEYWORD_ARGUMENT = inspect.Parameter(
@@ -70,13 +75,20 @@ def relion_pipeline_job(func: Callable) -> Callable:
         job_directory = kwargs.get('output_directory', None)
         if job_directory is not None:
             job_directory.mkdir(parents=True, exist_ok=True)
+        pipeline_directory = kwargs.pop(PIPELINE_CONTROL_KEYWORD_ARGUMENT.name, None)
+        status_directory = job_directory if job_directory is not None else pipeline_directory
+        if status_directory is not None and pipeline_directory is not None:
+            status_directory.mkdir(parents=True, exist_ok=True)
+            abort_job_if_necessary(status_directory)
         try:
-            pipeline_directory = kwargs.pop(PIPELINE_CONTROL_KEYWORD_ARGUMENT.name)
             func(*args, **kwargs)
-            if job_directory is not None and pipeline_directory is not None:
-                write_job_success_file(job_directory)
+            if status_directory is not None and pipeline_directory is not None:
+                abort_job_if_necessary(status_directory)
+                write_job_success_file(status_directory)
+        except RelionJobAborted:
+            raise
         except BaseException:
-            if job_directory is not None and pipeline_directory is not None:
-                write_job_failure_file(job_directory)
+            if status_directory is not None and pipeline_directory is not None:
+                write_job_failure_file(status_directory)
             raise
     return pipeline_job

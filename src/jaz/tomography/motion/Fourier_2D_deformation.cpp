@@ -19,7 +19,8 @@ Fourier2DDeformation::Fourier2DDeformation(
 	
 	deformationModel = Fourier2DDeformationModel(parameters, imageSize);
 	
-	RawImage<dComplex> asImage(gridSize.x/2 + 1, gridSize.y, 2, (dComplex*)coefficients);
+	const int nfreq = static_cast<int>(deformationModel.spatialFrequencies.size());
+	RawImage<dComplex> asImage(nfreq, 2, 1, (dComplex*)coefficients);
 	this->coefficients = asImage;
 }
 

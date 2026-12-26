@@ -206,10 +206,7 @@ bool AccProjector::setMdlDim(
 		}
 
 		// -- Decriptors of the texture(s) and methods used for reading it(them) --
-		if(mdlZ!=0)  // 3D model
-			texDesc.filterMode       = hipFilterModePoint;
-		else // 2D model
-			texDesc.filterMode       = hipFilterModeLinear;
+		texDesc.filterMode       = hipFilterModeLinear;
 		texDesc.readMode         = hipReadModeElementType;
 		texDesc.normalizedCoords = false;
 
@@ -338,10 +335,10 @@ void AccProjector::initMdl(XFLOAT *real, XFLOAT *imag)
 
 		// -- Copy data
 		copyParams.dstArray = *texArrayReal;
-		copyParams.srcPtr   = make_hipPitchedPtr(real, mdlX * sizeof(XFLOAT), mdlY, mdlZ);
+		copyParams.srcPtr   = make_hipPitchedPtr(real, mdlX * sizeof(XFLOAT), mdlX, mdlY);
 		DEBUG_HANDLE_ERROR(hipMemcpy3D(&copyParams));
 		copyParams.dstArray = *texArrayImag;
-		copyParams.srcPtr   = make_hipPitchedPtr(imag, mdlX * sizeof(XFLOAT), mdlY, mdlZ);
+		copyParams.srcPtr   = make_hipPitchedPtr(imag, mdlX * sizeof(XFLOAT), mdlX, mdlY);
 		DEBUG_HANDLE_ERROR(hipMemcpy3D(&copyParams));
 	}
 	else // 2D model

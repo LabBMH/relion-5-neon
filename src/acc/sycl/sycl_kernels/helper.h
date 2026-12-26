@@ -57,10 +57,10 @@ void exponentiate(
 	{
 		T a = g_array[idx] + add;
 #ifdef ACC_DOUBLE_PRECISION
-		if (a < -700.)
+		if (!std::isfinite(a) || a < -700.)
 			g_array[idx] = 0.;
 #else
-		if (a < -88.f)
+		if (!std::isfinite(a) || a < -88.f)
 			g_array[idx] = 0.f;
 #endif
 		else
@@ -116,7 +116,7 @@ void collect2jobs(  int     grid_size,
 			s_thr_wsum_prior_offsetx_class[tid] 	= (XFLOAT)0.0;
 			s_thr_wsum_prior_offsety_class[tid] 	= (XFLOAT)0.0;
 			if(DATA3D)
-				s_thr_wsum_prior_offsety_class[tid] = (XFLOAT)0.0;
+				s_thr_wsum_prior_offsetz_class[tid] = (XFLOAT)0.0;
 		}
 
 
@@ -137,6 +137,8 @@ void collect2jobs(  int     grid_size,
 					s_o_weights[tid] += weight;
 					s_thr_wsum_prior_offsetx_class[tid] += weight *          g_oo_otrans_x[iy];
 					s_thr_wsum_prior_offsety_class[tid] += weight *          g_oo_otrans_y[iy];
+					if(DATA3D)
+						s_thr_wsum_prior_offsetz_class[tid] += weight *      g_oo_otrans_z[iy];
 					s_thr_wsum_sigma2_offset[tid]       += weight * g_myp_oo_otrans_x2y2z2[iy];
 				}
 			} 

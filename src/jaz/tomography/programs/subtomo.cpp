@@ -117,6 +117,75 @@ inline bool isSubtomoParticleComplete(
 		return isNonEmptyMrcFile(outWeight);
 	return true;
 }
+
+void inverseFourierTransformExact3D(
+	BufferedImage<fComplex>& src,
+	BufferedImage<float>& dest,
+	long int w, long int h, long int d,
+	FFT::Normalization normalization)
+{
+	if (dest.xdim != w || dest.ydim != h || dest.zdim != d)
+	{
+		dest.resize(w, h, d);
+	}
+	if ((w & 1L) == 0)
+	{
+		FFT::inverseFourierTransform(src, dest, normalization);
+	}
+	else
+	{
+		FFT::FloatPlan plan(static_cast<int>(w), static_cast<int>(h), static_cast<int>(d));
+		FFT::inverseFourierTransform(src, dest, plan, normalization, true);
+	}
+}
+
+BufferedImage<float> inverseFourierTransformStackExact2D(
+	BufferedImage<fComplex>& stack,
+	long int w)
+{
+	const long int h = stack.ydim;
+	if ((w & 1L) == 0 && (h & 1L) == 0)
+	{
+		return NewStackHelper::inverseFourierTransformStack(stack);
+	}
+	const long int fc = stack.zdim;
+	BufferedImage<float> out(w, h, fc);
+	FFT::FloatPlan plan(static_cast<int>(w), static_cast<int>(h), 1);
+	BufferedImage<fComplex> sliceFS(stack.xdim, h);
+	BufferedImage<float> sliceRS(w, h);
+	for (long int f = 0; f < fc; f++)
+	{
+		sliceFS.copyFrom(stack.getConstSliceRef(f));
+		// On odd real-space box dimensions, Fourier checkerboard sign-flip (-1)^(x+y)
+		// shifts by N/2 (half-pixel) and breaks Hermitian symmetry on k_x == 0.
+		// Run unshifted c2r IFFT and apply exact integer real-space centering instead.
+		FFT::inverseFourierTransform(sliceFS, sliceRS, plan, FFT::Both, false);
+		out.copySliceFrom(f, Centering::fftwFullToHumanFull(sliceRS));
+	}
+	return out;
+}
+
+BufferedImage<float> cropCenter2DStackExact(
+	const RawImage<float>& stack,
+	int targetSize)
+{
+	if (targetSize <= 0 || targetSize > static_cast<int>(stack.xdim) || targetSize > static_cast<int>(stack.ydim))
+	{
+		REPORT_ERROR_STR("relion_tomo_subtomo: invalid crop size " << targetSize
+			<< " for 2D stack dimensions " << stack.xdim << "x" << stack.ydim);
+	}
+	const int fc = static_cast<int>(stack.zdim);
+	const int bx = (static_cast<int>(stack.xdim) - targetSize) / 2;
+	const int by = (static_cast<int>(stack.ydim) - targetSize) / 2;
+	BufferedImage<float> out(targetSize, targetSize, fc);
+	for (int f = 0; f < fc; f++)
+	for (int y = 0; y < targetSize; y++)
+	for (int x = 0; x < targetSize; x++)
+	{
+		out(x, y, f) = stack(x + bx, y + by, f);
+	}
+	return out;
+}
 } // anonymous namespace
 
 
@@ -260,6 +329,11 @@ void SubtomoProgram::setBoxsizes(TomogramSet &tomogramSet, bool verb)
     }
 
     if (cropSize < 0) cropSize = boxSize;
+    if (cropSize > boxSize)
+    {
+        REPORT_ERROR_STR("relion_tomo_subtomo: --crop (" << cropSize
+            << ") cannot exceed --b (" << boxSize << ").");
+    }
 
     relionInitCpuThreading(num_threads);
 
@@ -948,9 +1022,13 @@ BufferedImage<float> extractRealSubtomogramsWithDose(
             }
 
     // Calculate the background mean in a shell of edge_width around the particle
+    if (nn <= 0.)
+        REPORT_ERROR("ERROR: no valid background voxels in subtomogram (particle outside tomogram or box too small)!");
     RFLOAT bg_mean = sum / nn;
-    RFLOAT stddev = sqrt( (sum2 / nn - bg_mean * bg_mean));
-    if (stddev < 0.00000001)
+    RFLOAT bg_var = sum2 / nn - bg_mean * bg_mean;
+    if (!std::isfinite(bg_var) || bg_var <= 0.) bg_var = 0.;
+    RFLOAT stddev = sqrt(bg_var);
+    if (!std::isfinite(stddev) || stddev < 0.00000001)
         REPORT_ERROR("ERROR: all-zero subtomogram should not happen here!");
 
     // Apply background subtraction and a slightly softer edge
@@ -997,13 +1075,17 @@ BufferedImage<float> extractRealSubtomogramsWithDose(
         psum2 += projImage(j, i) * projImage(j, i);
         pn   += 1.;
     }
-    psum /= pn;
-    psum2 = sqrt( (psum2 / pn) - psum * psum);
-    if (psum2 > 0.)
+    if (pn > 0.)
     {
-        FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(projImage)
+        psum /= pn;
+        RFLOAT pvar = (psum2 / pn) - psum * psum;
+        psum2 = (std::isfinite(pvar) && pvar > 0.) ? sqrt(pvar) : 0.;
+        if (psum2 > 0.)
         {
-            projImage(j, i) = (projImage(j, i) - psum) / psum2;
+            FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(projImage)
+            {
+                projImage(j, i) = (projImage(j, i) - psum) / psum2;
+            }
         }
     }
 
@@ -1167,9 +1249,13 @@ void extractRealSubtomogramsWithWorkspace(
                 }
             }
 
+    if (nn <= 0.)
+        REPORT_ERROR("ERROR: no valid background voxels in subtomogram (particle outside tomogram or box too small)!");
     RFLOAT bg_mean = sum / nn;
-    RFLOAT stddev = sqrt((sum2 / nn - bg_mean * bg_mean));
-    if (stddev < 0.00000001)
+    RFLOAT bg_var = sum2 / nn - bg_mean * bg_mean;
+    if (!std::isfinite(bg_var) || bg_var <= 0.) bg_var = 0.;
+    RFLOAT stddev = sqrt(bg_var);
+    if (!std::isfinite(stddev) || stddev < 0.00000001)
         REPORT_ERROR("ERROR: all-zero subtomogram should not happen here!");
 
     for (long int k = FIRST_XMIPP_INDEX(cropSize_tomogram); k <= LAST_XMIPP_INDEX(cropSize_tomogram); k++)
@@ -1208,13 +1294,17 @@ void extractRealSubtomogramsWithWorkspace(
         psum2 += ws.projImage(j, i) * ws.projImage(j, i);
         pn    += 1.;
     }
-    psum /= pn;
-    psum2 = sqrt((psum2 / pn) - psum * psum);
-    if (psum2 > 0.)
+    if (pn > 0.)
     {
-        FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(ws.projImage)
+        psum /= pn;
+        RFLOAT pvar = (psum2 / pn) - psum * psum;
+        psum2 = (std::isfinite(pvar) && pvar > 0.) ? sqrt(pvar) : 0.;
+        if (psum2 > 0.)
         {
-            ws.projImage(j, i) = (ws.projImage(j, i) - psum) / psum2;
+            FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(ws.projImage)
+            {
+                ws.projImage(j, i) = (ws.projImage(j, i) - psum) / psum2;
+            }
         }
     }
 
@@ -1640,7 +1730,7 @@ CpuSubtomoRefResult computeCpuReferenceParticle(
 	BufferedImage<float> particlesRS;
 	if (do_gridding_precorrection || do_circle_crop || do_stack2d)
 	{
-		particlesRS = NewStackHelper::inverseFourierTransformStack(particleStack);
+		particlesRS = inverseFourierTransformStackExact2D(particleStack, s2D);
 	}
 
 	if (do_circle_crop)
@@ -1656,7 +1746,7 @@ CpuSubtomoRefResult computeCpuReferenceParticle(
 
 	if (do_stack2d)
 	{
-		BufferedImage<float> cropParticlesRS = Padding::unpadCenter2D_full(particlesRS, boundary);
+		BufferedImage<float> cropParticlesRS = cropCenter2DStackExact(particlesRS, cropSize);
 		res.stack2d = NewStackHelper::getVisibleSlices(cropParticlesRS, isVisible);
 	}
 	else
@@ -1691,13 +1781,21 @@ CpuSubtomoRefResult computeCpuReferenceParticle(
 			}
 		}
 
-		Centering::shiftInSitu(dataImgFS);
+		const bool any_odd_3d = ((s3D & 1L) != 0);
+		if (!any_odd_3d)
+		{
+			Centering::shiftInSitu(dataImgFS);
+		}
 
 		float normfft = (float)s2D / ((float)s3D * sqrt((float)(binning)));
 		if (fabs(normfft - 1.) > 0.0001)
 			dataImgFS *= normfft;
 
-		FFT::inverseFourierTransform(dataImgFS, res.dataImgRS, FFT::Both);
+		inverseFourierTransformExact3D(dataImgFS, res.dataImgRS, s3D, s3D, s3D, FFT::Both);
+		if (any_odd_3d)
+		{
+			res.dataImgRS = Centering::fftwFullToHumanFull(res.dataImgRS);
+		}
 	}
 
 	return res;
@@ -3059,6 +3157,8 @@ void SubtomoProgram::processTomograms(
 					BufferedImage<float> realDoseWeights;
 					int cropSize_tomogram = 0;
 					std::string outProj;
+					bool loaded_existing_proj2d = false;
+					std::atomic<bool> real_subtomo_any_updated(false);
 					if (do_real_subtomo)
 					{
 						cropSize_tomogram = ROUND(cropSize * binning * tomogram.optics.pixelSize / tomogram_angpix);
@@ -3069,9 +3169,25 @@ void SubtomoProgram::processTomograms(
 							else
 								cropSize_tomogram--;
 						}
-						proj2d.resize(cropSize_tomogram, cropSize_tomogram, pc);
 						realDoseWeights = tomogram.computeDoseWeight(cropSize_tomogram, tomogram_binning);
 						outProj = outDir + "Subtomograms/" + tomogram.name + "/proj2d.mrcs";
+						if (only_do_unfinished && isNonEmptyMrcFile(outProj))
+						{
+							BufferedImage<float> existingProj;
+							existingProj.read(outProj);
+							if (static_cast<int>(existingProj.xdim) == cropSize_tomogram &&
+							    static_cast<int>(existingProj.ydim) == cropSize_tomogram &&
+							    static_cast<int>(existingProj.zdim) == pc)
+							{
+								proj2d = std::move(existingProj);
+								loaded_existing_proj2d = true;
+							}
+						}
+						if (!loaded_existing_proj2d)
+						{
+							proj2d.resize(cropSize_tomogram, cropSize_tomogram, pc);
+							proj2d.fill(0.f);
+						}
 					}
 
 					const bool use_packed_cpu = (opt_mode >= 1) && geom_ok_fast && !do_real_subtomo;
@@ -3131,7 +3247,9 @@ void SubtomoProgram::processTomograms(
 							std::string outNrm = filenameRoot + "_data_nrm.mrc";
 							std::string outWeightNrm = filenameRoot + "_CTF2_nrm.mrc";
 
-							if (only_do_unfinished && isSubtomoParticleComplete(outData, outWeight, outCtf, do_stack2d, do_real_subtomo, write_combined))
+							if (only_do_unfinished &&
+							    (!do_real_subtomo || loaded_existing_proj2d) &&
+							    isSubtomoParticleComplete(outData, outWeight, outCtf, do_stack2d, do_real_subtomo, write_combined))
 							{
 								cpu_done_count.fetch_add(1, std::memory_order_relaxed);
 								continue;
@@ -3181,6 +3299,7 @@ void SubtomoProgram::processTomograms(
 									writeAtomicSubtomoImage(real_ws.ctfImage, outCtf, tomogram_angpix, write_float16);
 									writeAtomicSubtomoImage(real_ws.resultImg, outData, tomogram_angpix, write_float16);
 									NewStackHelper::insertSliceZ(real_ws.projImage, proj2d, p);
+									real_subtomo_any_updated.store(true, std::memory_order_relaxed);
 								}
 								else
 								{
@@ -3192,6 +3311,7 @@ void SubtomoProgram::processTomograms(
 									writeAtomicSubtomoImage(ctfImage, outCtf, tomogram_angpix, write_float16);
 									writeAtomicSubtomoImage(subtomo, outData, tomogram_angpix, write_float16);
 									NewStackHelper::insertSliceZ(projImage, proj2d, p);
+									real_subtomo_any_updated.store(true, std::memory_order_relaxed);
 								}
 							}
 							else if (use_packed_cpu)
@@ -3713,7 +3833,7 @@ void SubtomoProgram::processTomograms(
 								BufferedImage<float> particlesRS;
 								if (do_gridding_precorrection || do_circle_crop || do_stack2d)
 								{
-									particlesRS = NewStackHelper::inverseFourierTransformStack(particleStack);
+									particlesRS = inverseFourierTransformStackExact2D(particleStack, s2D);
 								}
 
 								if (do_circle_crop)
@@ -3729,7 +3849,7 @@ void SubtomoProgram::processTomograms(
 
 								if (do_stack2d)
 								{
-									BufferedImage<float> cropParticlesRS = Padding::unpadCenter2D_full(particlesRS, boundary);
+									BufferedImage<float> cropParticlesRS = cropCenter2DStackExact(particlesRS, cropSize);
 									BufferedImage<float> cropParticlesRS2 = NewStackHelper::getVisibleSlices(cropParticlesRS, isVisible);
 									if (!do_not_write_any)
 									{
@@ -3769,13 +3889,21 @@ void SubtomoProgram::processTomograms(
 										}
 									}
 
-									Centering::shiftInSitu(dataImgFS);
+									const bool any_odd_3d = ((s3D & 1L) != 0);
+									if (!any_odd_3d)
+									{
+										Centering::shiftInSitu(dataImgFS);
+									}
 
 									float normfft = (float)s2D / ((float)s3D * sqrt((float)(binning)));
 									if (fabs(normfft - 1.) > 0.0001)
 										dataImgFS *= normfft;
 
-									FFT::inverseFourierTransform(dataImgFS, dataImgRS, FFT::Both);
+									inverseFourierTransformExact3D(dataImgFS, dataImgRS, s3D, s3D, s3D, FFT::Both);
+									if (any_odd_3d)
+									{
+										dataImgRS = Centering::fftwFullToHumanFull(dataImgRS);
+									}
 
 									if (do_cone_weight)
 									{
@@ -3800,7 +3928,7 @@ void SubtomoProgram::processTomograms(
 													multiImageFS(x, y, z) *= m;
 												}
 
-										FFT::inverseFourierTransform(dataImgFS, dataImgRS);
+										inverseFourierTransformExact3D(dataImgFS, dataImgRS, s3D, s3D, s3D, FFT::FwdOnly);
 									}
 
 									if (do_sum_all)
@@ -3844,7 +3972,7 @@ void SubtomoProgram::processTomograms(
 												dataImgCorrFS[i] = n > 0.f ? dataImgCorrFS[i] / n : fComplex(0.f, 0.f);
 											}
 
-											FFT::inverseFourierTransform(dataImgCorrFS, dataImgDivRS, FFT::Both);
+											inverseFourierTransformExact3D(dataImgCorrFS, dataImgDivRS, s3D, s3D, s3D, FFT::Both);
 
 											writeAtomicSubtomoImage(dataImgDivRS, outNrm, binnedPixelSize, write_float16);
 											writeAtomicSubtomoImage(Centering::fftwHalfToHumanFull(ctfImgFSnrm),
@@ -3881,7 +4009,10 @@ void SubtomoProgram::processTomograms(
 
 					relion_tomo::checkPendingSelfCheckError();
 
-					if (do_real_subtomo) writeAtomicSubtomoImage(proj2d, outProj, tomogram_angpix, write_float16);
+					if (do_real_subtomo && (!loaded_existing_proj2d || real_subtomo_any_updated.load(std::memory_order_relaxed)))
+					{
+						writeAtomicSubtomoImage(proj2d, outProj, tomogram_angpix, write_float16);
+					}
 
 					if (stream_verbosity > 0)
 					{

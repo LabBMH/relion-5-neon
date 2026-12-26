@@ -5,6 +5,8 @@
 #include <src/jaz/optimization/lbfgs.h>
 #include <src/jaz/optimization/gradient_descent.h>
 #include <src/jaz/optimization/nelder_mead.h>
+#include <cstdint>
+#include <random>
 #include <omp.h>
 
 using namespace gravis;
@@ -233,81 +235,102 @@ std::vector<std::pair<Motif, double>> Motif::discover(
 	std::vector<int> bestMotifsCloud(number, -1);
 	std::vector<double> bestScores(number, 0.0);
 	
-	std::vector<bool> tried(gpc, false);
-	
-	#pragma omp parallel for num_threads(num_threads)
-	for (int m = 0; m < mc; m++)
+	std::vector<uint8_t> tried(gpc, 0);
+
+	if (number <= 0 || gpc <= 0 || pc <= 0)
 	{
-		const int ig = tryAllMotifs? m : rand() % gpc;
-		
-		if (tried[ig]) continue;
-		else tried[ig] = true;
-		
-		const int glob_i = goodPts[ig];		
-		const int cloud_i = pt2cloud[glob_i];
-		const int index_i = pt2index[glob_i];
-		
-		std::vector<d3Vector> motifPts = clouds[cloud_i].getNeighborhood(index_i);
-		
-		double score = 0.0;
-		
-		for (int e = 0; e < ec; e++)
-		{
-			const int glob_j = tryAllPts? e : rand() % pc;
-			
-			if (glob_j == glob_i) continue;
-			
-			const int cloud_j = pt2cloud[glob_j];
-			const int index_j = pt2index[glob_j];
-			
-			const int qnc = clouds[cloud_j].neighbors[index_j].size();
-			
-			if (qnc < 2) continue;
-			
-			std::vector<d3Vector> testPts = clouds[cloud_j].getNeighborhood(index_j);
-			
-			std::pair<d4Matrix, double> alignment = alignPointsRansac(motifPts, testPts, tolerance, 1.0);
+		return std::vector<std::pair<Motif, double>>();
+	}
 	
-			if (refine)
-			{
-				std::pair<d4Matrix, double> alignment2 = refineAlignment(motifPts, testPts, tolerance, alignment.first);
-				score += alignment2.second;
-			}
-			else
-			{
-				score += alignment.second;
-			}
-		}
-		
-		if (score < bestScores[number-1]) continue;
-		
-		#pragma omp critical
+	#pragma omp parallel num_threads(num_threads)
+	{
+		std::mt19937 rng(12345u + 9973u * static_cast<unsigned int>(omp_get_thread_num()));
+
+		#pragma omp for
+		for (int m = 0; m < mc; m++)
 		{
-			for (int n = 0; n < number; n++)
+			const int ig = tryAllMotifs ? m : static_cast<int>(rng() % static_cast<unsigned int>(gpc));
+			
+			bool already_tried = false;
+			#pragma omp critical(motif_tried_lock)
 			{
-				if (bestScores[n] < score)
+				if (tried[ig])
 				{
-					for (int nn = number-1; nn > n; nn--)
+					already_tried = true;
+				}
+				else
+				{
+					tried[ig] = 1;
+				}
+			}
+			if (already_tried) continue;
+			
+			const int glob_i = goodPts[ig];		
+			const int cloud_i = pt2cloud[glob_i];
+			const int index_i = pt2index[glob_i];
+			
+			std::vector<d3Vector> motifPts = clouds[cloud_i].getNeighborhood(index_i);
+			
+			double score = 0.0;
+			
+			for (int e = 0; e < ec; e++)
+			{
+				const int glob_j = tryAllPts ? e : static_cast<int>(rng() % static_cast<unsigned int>(pc));
+				
+				if (glob_j == glob_i) continue;
+				
+				const int cloud_j = pt2cloud[glob_j];
+				const int index_j = pt2index[glob_j];
+				
+				const int qnc = clouds[cloud_j].neighbors[index_j].size();
+				
+				if (qnc < 2) continue;
+				
+				std::vector<d3Vector> testPts = clouds[cloud_j].getNeighborhood(index_j);
+				
+				std::pair<d4Matrix, double> alignment = alignPointsRansac(motifPts, testPts, tolerance, 1.0);
+		
+				if (refine)
+				{
+					std::pair<d4Matrix, double> alignment2 = refineAlignment(motifPts, testPts, tolerance, alignment.first);
+					score += alignment2.second;
+				}
+				else
+				{
+					score += alignment.second;
+				}
+			}
+			
+			if (score < bestScores[number-1]) continue;
+			
+			#pragma omp critical
+			{
+				for (int n = 0; n < number; n++)
+				{
+					if (bestScores[n] < score)
 					{
-						bestMotifs[nn] = bestMotifs[nn-1];
-						bestMotifsCloud[nn] = bestMotifsCloud[nn-1];
-						bestScores[nn] = bestScores[nn-1];
+						for (int nn = number-1; nn > n; nn--)
+						{
+							bestMotifs[nn] = bestMotifs[nn-1];
+							bestMotifsCloud[nn] = bestMotifsCloud[nn-1];
+							bestScores[nn] = bestScores[nn-1];
+						}
+						
+						bestMotifs[n] = index_i;
+						bestMotifsCloud[n] = cloud_i;
+						bestScores[n] = score;
+						
+						std::cout << "  ";
+						
+						for (int nn = 0; nn < number; nn++)
+						{
+							std::cout << bestScores[nn] << " ";
+						}
+						
+						std::cout << std::endl;
+						
+						break;
 					}
-					
-					bestMotifs[n] = index_i;
-					bestMotifsCloud[n] = cloud_i;
-					bestScores[n] = score;
-					
-					std::cout << "  ";
-					
-					for (int nn = 0; nn < number; nn++)
-					{
-						std::cout << bestScores[nn] << " ";
-					}
-					
-					std::cout << std::endl;
-					
-					break;
 				}
 			}
 		}
@@ -329,6 +352,10 @@ std::vector<std::pair<Motif, double>> Motif::discover(
 		const int index = bestMotifs[i];
 		const int tomo = bestMotifsCloud[i];
         const double score = bestScores[i];
+		if (index < 0 || tomo < 0 || tomo >= static_cast<int>(clouds.size()))
+		{
+			continue;
+		}
 		
 		const PointCloud& cl = clouds[tomo];
 		

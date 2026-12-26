@@ -20,9 +20,19 @@ int main(int argc, char *argv[])
 		fn2 = fn + ".vtk";
 	}
 
-	Image<RFLOAT> img;
-	img.read(fn);
+	try
+	{
+		Image<RFLOAT> img;
+		img.read(fn);
 
-	Image<RFLOAT> imgZ = VtkHelper::allToZ(img);
-	VtkHelper::writeVTK(imgZ, fn2);
+		Image<RFLOAT> imgZ = VtkHelper::allToZ(img);
+		VtkHelper::writeVTK(imgZ, fn2);
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
+
+	return RELION_EXIT_SUCCESS;
 }

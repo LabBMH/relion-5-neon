@@ -6261,7 +6261,7 @@ MetaDataTable Preprocessing::buildReextractTableForMic(
 						zoff = diffz;
 						MDresult.setValue(EMDL_IMAGE_COORD_Z, zcoord);
 					}
-					MDresult.setValue(EMDL_ORIENT_ORIGIN_Z, mic_angpix * zoff);
+					MDresult.setValue(EMDL_ORIENT_ORIGIN_Z_ANGSTROM, mic_angpix * zoff);
 				}
 			}
 		}

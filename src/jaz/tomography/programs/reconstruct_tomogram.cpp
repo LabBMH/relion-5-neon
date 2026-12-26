@@ -803,6 +803,11 @@ void TomoBackprojectProgram::readParameters(int argc, char *argv[])
 	{
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	}
+
+	if (outFn.empty())
+	{
+		REPORT_ERROR("ERROR: Output path (--o) must not be empty.");
+	}
 	
 	if (applyPreWeight)
 	{
@@ -876,9 +881,17 @@ void TomoBackprojectProgram::initialise(bool verbose)
         }
     }
 
+    if (outFn.empty())
+    {
+        REPORT_ERROR("ERROR: Output path (--o) must not be empty.");
+    }
+
     if (tomoName == "*")
     {
         do_multiple = true;
+
+        if (outFn[outFn.size()-1] != '/') outFn += '/';
+        FileName fn_dir = outFn + "tomograms/";
 
         for (int idx = 0; idx < tomogramSet.size(); idx++)
         {
@@ -892,9 +905,6 @@ void TomoBackprojectProgram::initialise(bool verbose)
             tomoIndexTodo.push_back(idx);
 
         }
-
-        if (outFn[outFn.size()-1] != '/') outFn += '/';
-        FileName fn_dir = outFn + "tomograms/";
 
     }
     else
@@ -2730,8 +2740,7 @@ void TomoBackprojectProgram::setMetaDataAllTomograms()
                 spacing_act = angpix_spacing / pixelSizeAct;
             }
         }
-        if (fourierInversion || std::abs(spacing_act - 1.0) > 1e-2)
-            tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing_act, tomoIndex);
+        tomogramSet.globalTable.setValue(EMDL_TOMO_TOMOGRAM_BINNING, spacing_act, tomoIndex);
 
         // Also add the tomogram sizes and name to the tomogramSet
         tomogramSet.globalTable.setValue(EMDL_TOMO_SIZE_X, w, tomoIndex);
@@ -2775,25 +2784,57 @@ FileName TomoBackprojectProgram::getOutputFileName(int index, bool nameEven, boo
 {
     // If we're reconstructing many tomograms, or the output filename is a directory: use standardized output filenames
     FileName fn_result = outFn;
-
-    std::string dirname = (is_2dproj) ? "projections/" : "tomograms/";
-    if (do_even_odd_tomograms)
+    if (fn_result.empty())
     {
-		if (nameEven)
-		{
-			fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index)+"_half1.mrc";
-		}
-		else if (nameOdd)
-		{
-			fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index)+"_half2.mrc";
-		}
+        REPORT_ERROR("ERROR: Output path (--o) must not be empty.");
     }
-	else
-	{
-	    fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index)+".mrc";
-	}
 
-    if (!exists(fn_result.beforeLastOf("/"))) mktree(fn_result.beforeLastOf("/"));
+    if (do_multiple || fn_result[fn_result.size() - 1] == '/')
+    {
+        if (fn_result[fn_result.size() - 1] != '/') fn_result += '/';
+        std::string dirname = (is_2dproj) ? "projections/" : "tomograms/";
+        if (do_even_odd_tomograms)
+        {
+            if (nameEven)
+            {
+                fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index) + "_half1.mrc";
+            }
+            else if (nameOdd)
+            {
+                fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index) + "_half2.mrc";
+            }
+            else
+            {
+                fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index) + ".mrc";
+            }
+        }
+        else
+        {
+            fn_result += dirname + "rec_" + tomogramSet.getTomogramName(index) + ".mrc";
+        }
+    }
+    else
+    {
+        const size_t slash = fn_result.find_last_of('/');
+        const size_t dot = fn_result.find_last_of('.');
+        const bool has_ext = (dot != std::string::npos && (slash == std::string::npos || dot > slash));
+        const std::string base = has_ext ? fn_result.substr(0, dot) : static_cast<std::string>(fn_result);
+        const std::string ext = has_ext ? fn_result.substr(dot) : std::string(".mrc");
+        std::string suffix;
+        if (is_2dproj) suffix += "_proj2d";
+        if (do_even_odd_tomograms)
+        {
+            if (nameEven) suffix += "_half1";
+            else if (nameOdd) suffix += "_half2";
+        }
+        fn_result = base + suffix + ext;
+    }
+
+    if (fn_result.find('/') != std::string::npos)
+    {
+        const FileName parent = fn_result.beforeLastOf("/");
+        if (!parent.empty() && !exists(parent)) mktree(parent);
+    }
 
     return fn_result;
 

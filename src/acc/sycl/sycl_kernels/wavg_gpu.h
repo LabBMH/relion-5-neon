@@ -29,6 +29,8 @@ void sycl_kernel_wavg(
 {
 	const int bid = nit.get_group_linear_id();
 	const int tid = nit.get_local_id(2);
+	if (bid >= orientation_num)
+		return;
 
 	const int xSize = projector.imgX;
 	const int ySize = projector.imgY;
@@ -138,10 +140,8 @@ void sycl_kernel_wavg(
 				}
 			}
 
-			g_wdiff2s_XA[pixel] += s_sumXA[tid];
-			g_wdiff2s_AA[pixel] += s_sumAA[tid];
-//			atomic_ref_dev(    g_wdiff2s_XA[pixel] ).fetch_add(s_sumXA[tid]);
-//			atomic_ref_dev(    g_wdiff2s_AA[pixel] ).fetch_add(s_sumAA[tid]);
+			atomic_ref_dev(    g_wdiff2s_XA[pixel] ).fetch_add(s_sumXA[tid]);
+			atomic_ref_dev(    g_wdiff2s_AA[pixel] ).fetch_add(s_sumAA[tid]);
 			atomic_ref_dev( g_wdiff2s_parts[pixel] ).fetch_add(s_parts[tid]);
 		}
 	}

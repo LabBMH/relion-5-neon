@@ -315,7 +315,7 @@ __global__ void hip_kernel_softMaskOutsideMap(	XFLOAT *vol,
 			__syncthreads();
 		}
 
-		sum_bg_total  = partial_sum_bg[0] / partial_sum[0];
+		sum_bg_total  = (partial_sum[0] > (XFLOAT)0.0) ? (partial_sum_bg[0] / partial_sum[0]) : (XFLOAT)0.0;
 
 
 		texel = tid;

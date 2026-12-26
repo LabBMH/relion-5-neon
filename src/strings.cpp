@@ -43,6 +43,13 @@
  ***************************************************************************/
 
 #include <math.h>
+#include <cstdlib>
+#include <locale.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <xlocale.h>
+#endif
+#include <locale>
+#include <cctype>
 #include "src/strings.h"
 #include "src/error.h"
 #include "src/macros.h"
@@ -193,44 +200,47 @@ std::string trim2(const std::string& input)
 	return result;
 }
 
-/* NOTE: not a very safe implemenation but standard c functions do not retrieve
- * more than 6 significative digits */
+static locale_t getCNumericLocale()
+{
+	static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+	return c_loc;
+}
+
+/* Locale-independent floating-point parsers (immune to non-C LC_NUMERIC such as sv_SE) */
 double textToDouble(const char* str, int _errno, std::string errmsg)
 {
-	RFLOAT retval;
-	int ok;
-
 	if (str == NULL)
-		REPORT_ERROR( errmsg);
+		REPORT_ERROR(errmsg);
 
+	char *endptr = NULL;
+	const locale_t loc = getCNumericLocale();
 #ifdef RELION_SINGLE_PRECISION
-	ok = sscanf(str, "%f", &retval);
+	RFLOAT retval = (loc != (locale_t)0) ? strtof_l(str, &endptr, loc) : std::strtof(str, &endptr);
 #else
-	ok = sscanf(str, "%lf", &retval);
+	RFLOAT retval = (loc != (locale_t)0) ? strtod_l(str, &endptr, loc) : std::strtod(str, &endptr);
 #endif
 
-	if (ok)
+	if (endptr != str)
 		return retval;
 
-	REPORT_ERROR( errmsg);
+	REPORT_ERROR(errmsg);
 
 	return 0;
 }
 
 float textToFloat(const char* str, int _errno, std::string errmsg)
 {
-	float retval;
-	int ok;
-
 	if (str == NULL)
-		REPORT_ERROR( errmsg);
+		REPORT_ERROR(errmsg);
 
-	ok = sscanf(str, "%f", &retval);
+	char *endptr = NULL;
+	const locale_t loc = getCNumericLocale();
+	float retval = (loc != (locale_t)0) ? strtof_l(str, &endptr, loc) : std::strtof(str, &endptr);
 
-	if (ok)
+	if (endptr != str)
 		return retval;
 
-	REPORT_ERROR( errmsg);
+	REPORT_ERROR(errmsg);
 
 	return 0;
 }
@@ -329,8 +339,15 @@ int bestPrecision(float F, int _width)
 
 bool isNumber(std::string _input)
 {
-	float floatval;
-	return sscanf(_input.c_str(), "%f", &floatval);
+	const char *p = _input.c_str();
+	char *endptr = NULL;
+	const locale_t loc = getCNumericLocale();
+	(void)((loc != (locale_t)0) ? strtod_l(p, &endptr, loc) : std::strtod(p, &endptr));
+	if (endptr == p)
+		return false;
+	while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr)))
+		endptr++;
+	return (*endptr == '\0');
 }
 
 std::string floatToString(float F, int _width, int _prec)
@@ -342,6 +359,7 @@ std::string floatToString(float F, int _width, int _prec)
 	std::ostringstream outs;
 #endif
 
+	outs.imbue(std::locale::classic());
 	outs.fill(' ');
 
 	if (_width != 0)

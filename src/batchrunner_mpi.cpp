@@ -69,10 +69,17 @@ void BatchRunnerMpi::read(int argc, char **argv)
 
 void BatchRunnerMpi::run()
 {
+	if (node->size < 2)
+	{
+		// Single-rank MPI invocation: execute sequentially to avoid leader/follower deadlock
+		BatchRunner::run();
+		return;
+	}
+
 	MPI_Status status;
 	if (node->rank == 0)
     {
-    	int barstep, done=0;
+    	int barstep = 1, done = 0;
     	if (verb > 0)
     	{
     		std::cout << " Executing " << number_of_commands << " commands ..." << std::endl;
@@ -80,82 +87,108 @@ void BatchRunnerMpi::run()
     		barstep = XMIPP_MAX(1, number_of_commands / 60);
     	}
 
-		FileName line;
-        int number_of_node_waiting = 0; // max is nprocs -1
-        for (int iline = 0; iline < mylines.size(); iline++)
-        {
+		int number_of_node_waiting = 0; // max is nprocs - 1
+		for (int iline = 0; iline < (int)mylines.size(); iline++)
+		{
+			// Wait until a follower is free
+			int signal_back = -1;
+			MPI_Recv(&signal_back, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
+			if (signal_back >= 0)
+			{
+				done_lines[signal_back] = true;
+				writeContinuationFile();
+			}
 
-            //wait until a server is free
-            int signal_back;
-            MPI_Recv(&signal_back, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
-            if (signal_back >= 0)
-            {
-            	// Write continuation file
-            	done_lines[signal_back] = true;
-            	writeContinuationFile();
-            }
+			number_of_node_waiting++;
 
-            number_of_node_waiting++;
+			FileName line = mylines[iline];
+			std::string::size_type loc = line.find("MPI_BARRIER", 0);
+			if (loc != std::string::npos)
+			{
+				// Drain all remaining in-flight followers and record their completions
+				while (number_of_node_waiting < (node->size - 1))
+				{
+					int bar_sig = -1;
+					MPI_Recv(&bar_sig, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
+					if (bar_sig >= 0)
+					{
+						done_lines[bar_sig] = true;
+						writeContinuationFile();
+					}
+					number_of_node_waiting++;
+				}
+				done_lines[iline] = true;
+				writeContinuationFile();
+				while (number_of_node_waiting > 0)
+				{
+					MPI_Send(&iline, 1, MPI_INT, number_of_node_waiting, MPITAG_WAIT, MPI_COMM_WORLD);
+					number_of_node_waiting--;
+				}
+				continue;
+			}
 
-            FileName line=mylines[iline];
-            //strcpy(szline, line.c_str());
+			// Send work: which line to process
+			MPI_Send(&iline, 1, MPI_INT, status.MPI_SOURCE, MPITAG_JOB_REQUEST, MPI_COMM_WORLD);
+			number_of_node_waiting--;
 
-            std::string::size_type loc = line.find("MPI_BARRIER", 0);
-            if (loc != std::string::npos)
-            {
-                while (number_of_node_waiting < (node->size - 1))
-                {
-                    MPI_Recv(0, 0, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
-                    number_of_node_waiting++;
-                }
-                while (number_of_node_waiting > 0)
-                {
-                    MPI_Send(&iline, 1, MPI_INT, number_of_node_waiting, MPITAG_WAIT, MPI_COMM_WORLD);
-                    number_of_node_waiting--;
-                }
-                continue;
-            }
+			done++;
+			if (verb > 0 && done % barstep == 0) progress_bar(done);
+		}
 
-            //send work: which line do I need to process?
-            MPI_Send(&iline, 1, MPI_INT, status.MPI_SOURCE, MPITAG_JOB_REQUEST, MPI_COMM_WORLD);
-            number_of_node_waiting--;
+		// Drain all (node->size - 1) follower completions before sending MPITAG_STOP
+		while (number_of_node_waiting < (node->size - 1))
+		{
+			int final_sig = -1;
+			MPI_Recv(&final_sig, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
+			if (final_sig >= 0)
+			{
+				done_lines[final_sig] = true;
+				writeContinuationFile();
+			}
+			number_of_node_waiting++;
+		}
 
-            done++;
-    		if (verb > 0 && done % barstep == 0) progress_bar(done);
+		for (int i = 1; i < node->size; i++)
+			MPI_Send(NULL, 0, MPI_INT, i, MPITAG_STOP, MPI_COMM_WORLD);
 
-        }
+		// All commands completed: remove continuation file
+		FileName fn_cont = fn_in + "-CONTINUE";
+		if (exists(fn_cont))
+			std::remove(fn_cont.c_str());
 
-    	if (verb > 0) progress_bar(number_of_commands);
-
-        for (size_t i = 1; i < node->size; i++)
-            MPI_Send(0, 0, MPI_INT, i, MPITAG_STOP, MPI_COMM_WORLD);
-        if (verb > 0) std::cout << " done! " << std::endl;
+		if (verb > 0)
+		{
+			progress_bar(number_of_commands);
+			std::cout << " done! " << std::endl;
+		}
     }
     else
     {
         int signal_back = -1;
     	while (1)
         {
-            //I am free
+            // Notify leader that this follower is free (and report completed line, if any)
             MPI_Send(&signal_back, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
 
-            //get your next task
+            // Get next task
             MPI_Probe(0, MPI_ANY_TAG, MPI_COMM_WORLD, &status);
 
-            if (status.MPI_TAG == MPITAG_STOP) //I am free
+            if (status.MPI_TAG == MPITAG_STOP)
             {
+            	MPI_Recv(NULL, 0, MPI_INT, 0, MPITAG_STOP, MPI_COMM_WORLD, &status);
             	break;
             }
-            else if (status.MPI_TAG == MPITAG_WAIT) //wait
+            else if (status.MPI_TAG == MPITAG_WAIT)
             {
                 int tmp;
                 MPI_Recv(&tmp, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD, &status);
+                signal_back = -1;
                 continue;
             }
-            else if (status.MPI_TAG == MPITAG_JOB_REQUEST) //work to do
+            else if (status.MPI_TAG == MPITAG_JOB_REQUEST)
             {
                 MPI_Recv(&signal_back, 1, MPI_INT, 0, MPITAG_JOB_REQUEST, MPI_COMM_WORLD, &status);
-                // do the job
+                // Execute the assigned command
                 executeCommand(mylines[signal_back], node->rank);
             }
             else

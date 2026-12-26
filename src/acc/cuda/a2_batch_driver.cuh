@@ -14,6 +14,7 @@
 #include "src/acc/cuda/e2_local_batch.cuh"
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/helix.h"
+#include <limits>
 #include <unordered_map>
 
 #if A2_COMPILED
@@ -886,7 +887,9 @@ void stageAAlloc(MlClass *myInstance, Member &m, int thread_id)
 			m.trans_xyz[trans_z_offset + itrans] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
 		}
 
-		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+		XFLOAT scale_correction = baseMLO->do_scale_correction
+				? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
+				: (XFLOAT)1.0;
 
 		const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
 				? baseMLO->image_coarse_size[optics_group]
@@ -1970,6 +1973,26 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 											h_nl_off[(size_t)b * (size_t)T + (size_t)it] = std::isfinite(nl) ? (float)nl : INFINITY;
 										}
 									}
+									else if (sx2 < 0.0001 && !neon_env::stockParity() && !relionHelixStockBugCompat())
+									{
+										double min_off_dist2 = 1e30;
+										for (long it = 0; it < T; it++)
+										{
+											const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
+											const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
+											const double d2 = (do_hel_off ? 0.0 : (dx * dx)) + dy * dy;
+											if (d2 < min_off_dist2)
+												min_off_dist2 = d2;
+										}
+										for (long it = 0; it < T; it++)
+										{
+											const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
+											const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
+											const double d2 = (do_hel_off ? 0.0 : (dx * dx)) + dy * dy;
+											h_nl_off[(size_t)b * (size_t)T + (size_t)it] =
+													(d2 <= min_off_dist2 + 1e-6) ? 0.0f : std::numeric_limits<float>::infinity();
+										}
+									}
 								}
 								h_seeds[(size_t)b] = m.seed;
 								h_outs[(size_t)b]  = &(~m.allWeights)[m.classPos[c]];
@@ -2462,6 +2485,26 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 								const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
 								const double nl = ((do_hel_off ? 0.0 : (dx * dx * inv_2sx2)) + dy * dy * inv_2sy2) * ps2;
 								h_nl_off[(size_t)b * (size_t)T + (size_t)it] = std::isfinite(nl) ? (float)nl : INFINITY;
+							}
+						}
+						else if (sx2 < 0.0001 && !neon_env::stockParity() && !relionHelixStockBugCompat())
+						{
+							double min_off_dist2 = 1e30;
+							for (long it = 0; it < T; it++)
+							{
+								const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
+								const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
+								const double d2 = (do_hel_off ? 0.0 : (dx * dx)) + dy * dy;
+								if (d2 < min_off_dist2)
+									min_off_dist2 = d2;
+							}
+							for (long it = 0; it < T; it++)
+							{
+								const double dx = ox + (double)baseMLO->sampling.translations_x[it] - px_pr;
+								const double dy = oy + (double)baseMLO->sampling.translations_y[it] - py_pr;
+								const double d2 = (do_hel_off ? 0.0 : (dx * dx)) + dy * dy;
+								h_nl_off[(size_t)b * (size_t)T + (size_t)it] =
+										(d2 <= min_off_dist2 + 1e-6) ? 0.0f : std::numeric_limits<float>::infinity();
 							}
 						}
 					}

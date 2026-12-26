@@ -79,12 +79,12 @@ void DarkEraseProgram::run()
 			
 		var /= wb * hb - 1;
 		
-		const double sd = sqrt(var);
+		const double sd = (var > 0.0) ? sqrt(var) : 0.0;
 		
 		for (int y = 0; y < hb; y++)
 		for (int x = 0; x < wb; x++)
 		{
-			nrm(x,y,f) = (stackBin(x,y,f) - avg) / sd;
+			nrm(x,y,f) = (sd > 0.0) ? ((stackBin(x,y,f) - avg) / sd) : 0.0;
 		}
 	}
 	
@@ -188,32 +188,6 @@ void DarkEraseProgram::run()
 	{
 		mask.write("mask_fin.mrc");
 		fillMask.write("fillMask.mrc");
-	}
-	
-	#pragma omp parallel for num_threads(num_threads)	
-	for (int f = 0; f < fc; f++)
-	{
-		for (int y = 0; y < hb; y++)
-		for (int x = 0; x < wb; x++)
-		{
-			const double m = mask(x,y,f);
-			
-			if (m > t1)
-			{
-				fillMask(x,y,f) = 1.0;
-				mask(x,y,f) = 1.0;
-			}
-			else if (m > t0)
-			{
-				fillMask(x,y,f) = 0.0;
-				mask(x,y,f) = (m - t0) / (t1 - t0);
-			}
-			else
-			{
-				fillMask(x,y,f) = 0.0;
-				mask(x,y,f) = 0.0;
-			}
-		}
 	}
 	
 	std::cout << "filling gaps..." << std::endl;

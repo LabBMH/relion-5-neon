@@ -1203,11 +1203,12 @@ class star_handler_parameters
             Euler_angles2matrix(rot, tilt, psi, A3D, false);
             if (MD.containsLabel(EMDL_TOMO_SUBTOMOGRAM_ROT))
             {
-                const double phi = MD.getAngleInRad(EMDL_TOMO_SUBTOMOGRAM_ROT);
-                const double theta = MD.getAngleInRad(EMDL_TOMO_SUBTOMOGRAM_TILT);
-                const double psi = MD.getAngleInRad(EMDL_TOMO_SUBTOMOGRAM_PSI);
+                RFLOAT phi = 0., theta = 0., sub_psi = 0.;
+                MD.getValue(EMDL_TOMO_SUBTOMOGRAM_ROT, phi);
+                MD.getValue(EMDL_TOMO_SUBTOMOGRAM_TILT, theta);
+                MD.getValue(EMDL_TOMO_SUBTOMOGRAM_PSI, sub_psi);
                 Matrix2D<RFLOAT> Asubtomo;
-                Euler_angles2matrix( phi, theta, psi, Asubtomo, false);
+                Euler_angles2matrix(phi, theta, sub_psi, Asubtomo, false);
                 A3D = Asubtomo * A3D;
             }
 
@@ -1298,17 +1299,18 @@ class star_handler_parameters
 			{
 				std::string aux;
 				if (set_value) aux = add_col_value;
-				else MD.getValue(source_label, aux);
+				else if (EMDL::isString(source_label)) MD.getValue(source_label, aux);
+				else MD.getValueToString(source_label, aux);
 
-				MD.setValue(label, add_col_value);
+				MD.setValue(label, aux);
 			}
-			else if (EMDL::isString(label))
+			else
 			{
 				std::string auxStr;
 				if (set_value) auxStr = add_col_value;
 				else MD.getValueToString(source_label, auxStr);
 
-				MD.setValueFromString(label, add_col_value);
+				MD.setValueFromString(label, auxStr);
 			}
 		}
 

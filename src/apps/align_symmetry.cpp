@@ -74,6 +74,8 @@ public:
 		angpix = textToFloat(parser.getOption("--angpix", "Pixel size (in Angstroms)", "-1"));
 		only_rot = parser.checkOption("--only_rot", "Keep TILT and PSI fixed and search only ROT (rotation along the Z axis)");
 		nr_uniform = textToInteger(parser.getOption("--nr_uniform", "Randomly search this many orientations", "400"));
+		if (nr_uniform <= 0)
+			REPORT_ERROR("ERROR: --nr_uniform must be >= 1.");
 		maxres = textToFloat(parser.getOption("--maxres", "Maximum resolution (in Angstrom) to consider in Fourier space (default Nyquist)", "-1"));
 		search_range = textToInteger(parser.getOption("--local_search_range", "Local search range (1 + 2 * this number)", "2"));
 		search_step = textToFloat(parser.getOption("--local_search_step", "Local search step (in degrees)", "2"));
@@ -99,6 +101,8 @@ public:
 	int search(MetaDataTable &MDang, Projector &projector, const SymList &SL, double &best_diff2)
 	{
 		const long int n_obj = MDang.numberOfObjects();
+		if (n_obj <= 0)
+			REPORT_ERROR("ERROR: align_symmetry::search: empty orientation table.");
 		init_progress_bar(n_obj);
 		long int best_at = 0;
 		best_diff2 = 1E99;

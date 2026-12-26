@@ -146,7 +146,7 @@ endif(NOT GUI)
 
 #--Remove apps for testing--
 
-set(TEST_TARGETS double_reconstruct_openmp cs_fit ctf_nyquist_test free_aberration_plot split_stack defocus_stats double_bfac_fit interpolation_test motion_diff paper_data_synth Zernike_test vis_delocalisation vis_Ewald_weight mpi_tester)
+set(TEST_TARGETS double_reconstruct_openmp ctf_nyquist_test split_stack defocus_stats double_bfac_fit interpolation_test paper_data_synth Zernike_test vis_delocalisation vis_Ewald_weight mpi_tester tomo_test)
 if(NOT RELION_TEST)
 	foreach(TARGET ${TEST_TARGETS})
 		list(REMOVE_ITEM RELION_TARGETS "${CMAKE_SOURCE_DIR}/src/apps/${TARGET}.cpp")
@@ -298,7 +298,7 @@ if (CUDA AND CUDAToolkit_FOUND)
 		target_link_libraries(relion_lib PUBLIC CUDA::cublas CUDA::cublasLt)
 	endif()
 
-elseif (HIP_FOUND)
+elseif (HIP AND HIP_FOUND)
 	file(GLOB REL_HIP_SRC "${CMAKE_SOURCE_DIR}/src/acc/hip/*.cpp" "${CMAKE_SOURCE_DIR}/src/acc/hip/hip_kernels/*.cpp" )
 	add_library(relion_gpu_util ${REL_HIP_SRC})
 
@@ -334,6 +334,12 @@ elseif (HIP_FOUND)
 
 	file(GLOB REL_JAZ_HIP_SRC "${CMAKE_SOURCE_DIR}/src/jaz/hip/*.cpp" "${CMAKE_SOURCE_DIR}/src/jaz/hip/kernels/*.cpp" )
 	hip_add_library(relion_jaz_gpu_util ${REL_JAZ_HIP_SRC})
+
+	if(BUILD_SHARED_LIBS)
+		install(TARGETS relion_jaz_gpu_util LIBRARY DESTINATION lib)
+	else()
+		target_link_libraries(relion_jaz_gpu_util PUBLIC relion_lib)
+	endif()
 
 	target_link_libraries(relion_lib PUBLIC relion_jaz_gpu_util ${HIPFFT_LIBRARIES})
 	target_link_libraries(relion_lib PUBLIC relion_jaz_gpu_util ${HIPFFT_LIBRARIES} ${HIPRAND_LIBRARIES})
@@ -498,6 +504,10 @@ foreach (_target ${RELION_JAZ_TOMO_TARGETS})
 	if(SYCL)
 	    target_link_libraries(${_target} PUBLIC sycl OpenCL relion_lib)
 	endif(SYCL)
+
+	if(ALTCPU)
+		target_link_libraries(${_target} PUBLIC ${TBB_LIBRARIES})
+	endif(ALTCPU)
 
 	install (TARGETS ${_target} RUNTIME DESTINATION bin)
 endforeach()

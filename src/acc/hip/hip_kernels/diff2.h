@@ -453,13 +453,14 @@ __global__ void hip_kernel_diff2_CC_coarse(
 		}
 		__syncthreads();
 	}
+	if (tid == 0 && s_norm[0] > (XFLOAT)0.0)
+	{
 #ifdef ACC_DOUBLE_PRECISION
-    hip_atomic_add(&g_diff2s[iorient * translation_num + itrans], - ( s_weight[0] / (block_sz * sqrt(s_norm[0]))) );
-    //g_diff2s[iorient * translation_num + itrans] += - ( s_weight[0] / sqrt(s_norm[0]));
+		hip_atomic_add(&g_diff2s[iorient * translation_num + itrans], - ( s_weight[0] / sqrt(s_norm[0])) );
 #else
-    hip_atomic_add(&g_diff2s[iorient * translation_num + itrans], - ( s_weight[0] / (block_sz * sqrtf(s_norm[0]))) );
-    //g_diff2s[iorient * translation_num + itrans] += - ( s_weight[0] / sqrtf(s_norm[0]));
+		hip_atomic_add(&g_diff2s[iorient * translation_num + itrans], - ( s_weight[0] / sqrtf(s_norm[0])) );
 #endif
+	}
 }
 
 template<bool REF3D, bool DATA3D, int block_sz,int chunk_sz>
@@ -599,11 +600,16 @@ __global__ void hip_kernel_diff2_CC_fine(
 		}
 		if (tid < trans_num)
 		{
+			if (s_cc[tid*block_sz] > (XFLOAT)0.0)
+			{
 #ifdef ACC_DOUBLE_PRECISION
-			s_outs[tid]= - s[tid*block_sz] / (sqrt(s_cc[tid*block_sz]));
+				s_outs[tid]= - s[tid*block_sz] / (sqrt(s_cc[tid*block_sz]));
 #else
-			s_outs[tid]= - s[tid*block_sz] / (sqrtf(s_cc[tid*block_sz]));
+				s_outs[tid]= - s[tid*block_sz] / (sqrtf(s_cc[tid*block_sz]));
 #endif
+			}
+			else
+				s_outs[tid] = (XFLOAT)0.0;
 		}
 		if (tid < trans_num)
 		{

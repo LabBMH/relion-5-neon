@@ -181,6 +181,7 @@ def view_particles(
     particle_df_grouped = particle_df.groupby('rlnTomoName')
 
     # if requested, read in tomogram STAR file and get dataframe per tomogram
+    tomogram_df_grouped = None
     if tilt_series_star_file is not None:
         tomogram_df = starfile.read(tilt_series_star_file, parse_as_string=['rlnTomoName'])
         tomogram_df_grouped = tomogram_df.groupby('rlnTomoName')
@@ -209,17 +210,22 @@ def view_particles(
     load_particles = dropdown.changed.connect(load_particles)
 
     # when the dropdown changes, call _load_tomograms to load the tomogram
-    load_tomograms = partial(
-        _load_tomograms, viewer=viewer, tomogram_df_grouped=tomogram_df_grouped
-    )
-    load_tomograms = dropdown.changed.connect(load_tomograms)
+    load_tomograms = None
+    if tomogram_df_grouped is not None:
+        load_tomograms = partial(
+            _load_tomograms, viewer=viewer, tomogram_df_grouped=tomogram_df_grouped
+        )
+        load_tomograms = dropdown.changed.connect(load_tomograms)
 
     # load particles from first tilt-series on startup
+    first_tilt_series = None
     for ts_id in TiltSeriesId:
         first_tilt_series = ts_id
         break
-    load_particles(first_tilt_series)
-    load_tomograms(first_tilt_series)
+    if first_tilt_series is not None:
+        load_particles(first_tilt_series)
+        if load_tomograms is not None:
+            load_tomograms(first_tilt_series)
 
     # start the event loop
     napari.run()

@@ -1,5 +1,6 @@
 #include "backproject_2d.h"
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/metadata_table.h>
 #include <src/ctf.h>
 #include <src/jaz/util/zio.h>
@@ -25,8 +26,6 @@ void Backproject2D::read(int argc, char **argv)
 
 	try
 	{
-		IOParser parser;
-
 		parser.setCommandLine(argc, argv);
 
 		int general_section = parser.addSection("General options");
@@ -45,6 +44,10 @@ void Backproject2D::read(int argc, char **argv)
 		{
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 		}
+
+		if (num_threads < 1)
+			num_threads = 1;
+		relionInitCpuThreading(num_threads);
 	}
 	catch (RelionError XE)
 	{
@@ -62,13 +65,27 @@ void Backproject2D::run()
 	MetaDataTable particles_table;
 	ObservationModel::loadSafely(particlesFn, obs_model, particles_table);
 
+	if (!particles_table.containsLabel(EMDL_PARTICLE_CLASS))
+	{
+		REPORT_ERROR("Backproject2D::run: input STAR file is missing rlnClassNumber column.");
+	}
+
 	int max_class = -1;
 
 	for (long int p = 0; p < particles_table.numberOfObjects(); p++)
 	{
 		const int class_id = particles_table.getIntMinusOne(EMDL_PARTICLE_CLASS, p);
+		if (class_id < 0)
+		{
+			REPORT_ERROR("Backproject2D::run: invalid rlnClassNumber (< 1) for particle " + ZIO::itoa(p + 1));
+		}
 
 		if (class_id > max_class) max_class = class_id;
+	}
+
+	if (max_class < 0)
+	{
+		REPORT_ERROR("Backproject2D::run: no particles found in input STAR file.");
 	}
 
 	const int class_count = max_class + 1;
@@ -161,6 +178,8 @@ void Backproject2D::run()
 			const int thread_id = omp_get_thread_num();
 			const int class_id = particles.getIntMinusOne(EMDL_PARTICLE_CLASS, p);
 			const int slice_id = thread_id * class_count + class_id;
+			const int part_og = obs_model.getOpticsGroup(particles, p);
+			const double part_pixel_size = obs_model.getPixelSize(part_og);
 
 			BufferedImage<float> particle_image_RS;
 			BufferedImage<fComplex> particle_image_FS;
@@ -172,21 +191,22 @@ void Backproject2D::run()
 
 			if (reextract)
 			{
-				const int extraction_box_size = std::round(extraction_scale * box_size);
+				const double part_extraction_scale = std::round(1000.0 * (part_pixel_size / micrograph_pixel_size)) / 1000.0;
+				const int extraction_box_size = std::round(part_extraction_scale * box_size);
 
-				const d2Vector local_shift = d2Vector(dx_A, dy_A) / pixel_size;
+				const d2Vector local_shift = d2Vector(dx_A, dy_A) / part_pixel_size;
 
 				const d2Vector global_position_0(
 					particles.getDouble(EMDL_IMAGE_COORD_X, p),
 					particles.getDouble(EMDL_IMAGE_COORD_Y, p));
 
-				const d2Vector global_position = global_position_0 - extraction_scale * local_shift;
+				const d2Vector global_position = global_position_0 - part_extraction_scale * local_shift;
 
 				i2Vector integral_position(std::round(global_position.x), std::round(global_position.y));
 
 				for (int dim = 0; dim < 2; dim++)
 				{
-					shift[dim] = (integral_position[dim] - global_position[dim]) / extraction_scale;
+					shift[dim] = (integral_position[dim] - global_position[dim]) / part_extraction_scale;
 				}
 
 				BufferedImage<float> extraction_buffer(extraction_box_size, extraction_box_size);
@@ -214,13 +234,14 @@ void Backproject2D::run()
 				}
 
 				extraction_buffer -= sum / (extraction_box_size * extraction_box_size);
-				extraction_buffer /= std_dev;
+				if (std_dev > 0.f)
+					extraction_buffer /= std_dev;
 
 
-				if (std::abs(micrograph_pixel_size - pixel_size) > 0.001)
+				if (std::abs(micrograph_pixel_size - part_pixel_size) > 0.001)
 				{
 					particle_image_RS = Resampling::FourierCrop_fullStack(
-								extraction_buffer, extraction_scale, num_threads, true);
+								extraction_buffer, part_extraction_scale, 1, true);
 				}
 				else
 				{
@@ -229,7 +250,7 @@ void Backproject2D::run()
 			}
 			else
 			{
-				shift = d2Vector(dx_A, dy_A) / pixel_size;
+				shift = d2Vector(dx_A, dy_A) / part_pixel_size;
 
 				std::string img_fn = particles.getString(EMDL_IMAGE_NAME, p);
 				particle_image_RS.read(img_fn);
@@ -346,8 +367,9 @@ void Backproject2D::backrotate_particle(
 	const int sh = data.xdim;
 	const int s  = data.ydim;
 
-	const double pixel_size = obsModel.getPixelSize(0);
-	const double box_size_px = obsModel.getBoxSize(0);
+	const int og = obsModel.getOpticsGroup(particles_table, particle_id);
+	const double pixel_size = obsModel.getPixelSize(og);
+	const double box_size_px = obsModel.getBoxSize(og);
 	const double box_size_A = box_size_px * pixel_size;
 
 
@@ -387,8 +409,9 @@ void Backproject2D::backrotate_particle_dual_contrast(
 	const int sh = average.xdim;
 	const int s  = average.ydim;
 
-	const double pixel_size = obsModel.getPixelSize(0);
-	const double box_size_px = obsModel.getBoxSize(0);
+	const int og = obsModel.getOpticsGroup(particles_table, particle_id);
+	const double pixel_size = obsModel.getPixelSize(og);
+	const double box_size_px = obsModel.getBoxSize(og);
 	const double box_size_A = box_size_px * pixel_size;
 
 

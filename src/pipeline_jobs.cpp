@@ -703,7 +703,7 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 		replacing["XXXoutfileXXX"] = outputname + "run.out";
 		replacing["XXXqueueXXX"] = joboptions["queuename"].getString();
 		char *extra_count_text = getenv("RELION_QSUB_EXTRA_COUNT");
-		const char extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
+		const int extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
 		for (int i=1; i<=extra_count_val; i++)
 		{
 			std::stringstream out;
@@ -959,33 +959,21 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 		}
 	}
 
-	// Detect multi-step Neon/Warp chains so non-final steps never touch RELION_JOB_EXIT_SUCCESS early,
-	// while propagating RELION_ABORT_CHECK_DIR so every step still honours RELION_JOB_ABORT_NOW.
-	bool is_neon_multistep = false;
-	if (commands.size() > 1)
-	{
-		for (size_t icom = 0; icom < commands.size(); icom++)
-		{
-			if (commands[icom].find("relion_warp") != std::string::npos ||
-			    commands[icom].find("relion_neon_gui_tool") != std::string::npos)
-			{
-				is_neon_multistep = true;
-				break;
-			}
-		}
-	}
-	if (is_neon_multistep)
+	// For ALL multi-step jobs (MultiBody, TomoPick, ModelAngelo, Warp/Neon chains, etc.),
+	// attach --pipeline_control ONLY to the final command so intermediate steps never write
+	// RELION_JOB_EXIT_SUCCESS prematurely, while exporting RELION_ABORT_CHECK_DIR so every step
+	// still honours RELION_JOB_ABORT_NOW.
+	const bool is_multistep = (commands.size() > 1);
+	if (is_multistep)
 	{
 		job_env_vars["RELION_ABORT_CHECK_DIR"] = outputname;
 	}
 
-	// Add the --pipeline_control argument to all relion_ programs
+	// Add the --pipeline_control argument to relion_ programs (final step only for multi-step jobs)
 	// (Skip standalone Neon Python CLIs that do not accept --pipeline_control; relion_neon_gui_tool DOES accept it.)
-	// For multi-step Neon/Warp chains, attach --pipeline_control ONLY to the final command so intermediate steps
-	// cannot prematurely write RELION_JOB_EXIT_SUCCESS before post-processing/restoration completes.
 	for (int icom = 0; icom < commands.size(); icom++)
 	{
-		if (is_neon_multistep && icom + 1 < (int)commands.size())
+		if (is_multistep && icom + 1 < (int)commands.size())
 			continue;
 		if ((commands[icom]).find("relion_") != std::string::npos &&
 		    (commands[icom]).find("relion_spisonet_neon") == std::string::npos &&
@@ -1074,7 +1062,7 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 			final_command += one_command;
 			if (icom == commands.size() - 1)
 			{
-				if (is_neon_multistep)
+				if (is_multistep)
 					final_command = "( " + final_command + " ) || { [ -f \"" + outputname + RELION_JOB_EXIT_ABORTED + "\" ] || touch \"" + outputname + RELION_JOB_EXIT_FAILURE + "\"; } & ";
 				else
 					final_command += " & "; // end by putting composite job in the background
@@ -1102,6 +1090,7 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 void RelionJob::initialise(int _job_type)
 {
 	type = _job_type;
+	label = get_proc_label(type);
 
 	bool has_mpi, has_thread;
 	if (type == PROC_IMPORT)
@@ -1283,7 +1272,7 @@ void RelionJob::initialise(int _job_type)
 	const char *mpi_max_input = getenv("RELION_MPI_MAX");
 	int mpi_max = (mpi_max_input == NULL) ? DEFAULTMPIMAX : textToInteger(mpi_max_input);
 	char * qsub_nrmpi_text = getenv("RELION_QSUB_NRMPI");
-	const char qsub_nrmpi_val = (qsub_nrmpi_text ? atoi(qsub_nrmpi_text) : DEFAULTNRMPI);
+	const int qsub_nrmpi_val = (qsub_nrmpi_text ? atoi(qsub_nrmpi_text) : DEFAULTNRMPI);
 	if (has_mpi)
 	{
 		joboptions["nr_mpi"] = JobOption("Number of MPI procs:", qsub_nrmpi_val , 1, mpi_max, 1, "Number of MPI nodes to use in parallel. When set to 1, MPI will not be used. The maximum can be set through the environment variable RELION_MPI_MAX.");
@@ -1292,7 +1281,7 @@ void RelionJob::initialise(int _job_type)
 	const char *thread_max_input = getenv("RELION_THREAD_MAX");
 	int thread_max = (thread_max_input == NULL) ? DEFAULTTHREADMAX : textToInteger(thread_max_input);
 	char * qsub_nrthr_text = getenv("RELION_QSUB_NRTHREADS");
-	const char qsub_nrthreads_val = (qsub_nrthr_text ? atoi(qsub_nrthr_text) : DEFAULTNRTHREADS);
+	const int qsub_nrthreads_val = (qsub_nrthr_text ? atoi(qsub_nrthr_text) : DEFAULTNRTHREADS);
 	if (has_thread)
 	{
 		joboptions["nr_threads"] = JobOption("Number of threads:", qsub_nrthreads_val, 1, thread_max, 1, "Number of shared-memory (POSIX) threads to use in parallel. \
@@ -1327,7 +1316,7 @@ Note that the person who installed RELION should have made a custom script for y
 
 	// additional options that may be set through environment variables RELION_QSUB_EXTRAi and RELION_QSUB_EXTRAi (for more flexibility)
 	char * extra_count_text = getenv("RELION_QSUB_EXTRA_COUNT");
-	const char extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
+	const int extra_count_val = (extra_count_text ? atoi(extra_count_text) : 2);
 	for (int i=1; i<=extra_count_val; i++)
 	{
 		std::stringstream out;
@@ -7521,7 +7510,7 @@ bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<
 	inputNodes.push_back(node);
 
 	Node node2(joboptions["fn_post"].getString(), joboptions["fn_post"].node_type);
-	inputNodes.push_back(node);
+	inputNodes.push_back(node2);
 
 	command += " --i " + joboptions["fn_data"].getString();
 	command += " --f " + joboptions["fn_post"].getString();
@@ -7737,7 +7726,7 @@ bool RelionJob::getCommandsCtfrefineJob(std::string &outputname, std::vector<std
 	inputNodes.push_back(node);
 
 	Node node2(joboptions["fn_post"].getString(), joboptions["fn_post"].node_type);
-	inputNodes.push_back(node);
+	inputNodes.push_back(node2);
 
 	Node node6(outputname+"logfile.pdf", LABEL_CTFREFINE_LOG);
 	outputNodes.push_back(node6);

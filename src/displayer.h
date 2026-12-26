@@ -111,7 +111,7 @@ public:
 	RFLOAT scale;
 
 	// Constructor with an image and its metadata
-	DisplayBox(int X, int Y, int W, int H, const char *L=0) : Fl_Box(X,Y,W,H,L) { img_data = NULL; img_label = ""; MDimg.clear(); }
+	DisplayBox(int X, int Y, int W, int H, const char *L=0) : Fl_Box(X,Y,W,H,L) { img_data = NULL; img_data2 = NULL; img_label = ""; MDimg.clear(); }
 
 	void setData(MultidimArray<RFLOAT> &img, MetaDataContainer *MDCin, int ipos, RFLOAT minval, RFLOAT maxval,
 	             RFLOAT _scale, bool do_relion_scale = false);
@@ -128,6 +128,8 @@ public:
 		MDimg.clear();
 		if (img_data)
 			delete [] img_data;
+		if (img_data2)
+			delete [] img_data2;
 	};
 
 	// Change selected status, redraw and return new status

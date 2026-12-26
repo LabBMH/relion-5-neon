@@ -226,11 +226,10 @@ std::vector<double> TomoCtfFind::findDefoci(double z0, double z1, double dz)
 		bestZcost[hi] = std::vector<double>(fc);
 		bestZ_perFrame[hi] = std::vector<double>(fc);*/
 		
-		//#pragma omp parallel for num_threads(num_threads)
-		for (int f = 20; f < fc; f++)
+		std::vector<double> out_frames(fc, 0.0);
+
+		for (int f = 0; f < fc; f++)
 		{			
-			//cost[hi][f] = std::vector<double>(zc,0.0);
-			
 			RawImage<float> tilesSlab = tiles.getSlabRef(f * tw*th, tw*th);			
 			RawImage<double> zOffsets = tileOffZ.getSliceRef(f);
 					
@@ -240,9 +239,18 @@ std::vector<double> TomoCtfFind::findDefoci(double z0, double z1, double dz)
 				-1.0,
 				num_threads, r0ref_pix, r1ref_pix);
 			
-			std::vector<double> globParamsExp = tcf.getInitialParams(globalParams);
+			const double noise_init = (globalParams.size() > 5) ? globalParams[5] : 0.0;
+			std::vector<double> globParamsExp(5 + tw * th, noise_init);
+			for (size_t i = 0; i < 5 && i < globalParams.size(); i++)
+			{
+				globParamsExp[i] = globalParams[i];
+			}
 			
 			std::vector<double> x1 = LBFGS::optimize(globParamsExp, tcf, diag? 2 : 0, 100);
+			if (!x1.empty())
+			{
+				out_frames[f] = x1[0];
+			}
 			
 			if (diag)
 			{
@@ -270,7 +278,7 @@ std::vector<double> TomoCtfFind::findDefoci(double z0, double z1, double dz)
 			}
 		}
 		
-		return std::vector<double>(0);
+		return out_frames;
 	//}
 	
 	std::vector<double> minCostSumByHand(2, 0.0);

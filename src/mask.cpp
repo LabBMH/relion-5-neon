@@ -202,7 +202,8 @@ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine
 				}
 			}
 		}
-		sum_bg /= sum;
+		if (sum > 0.)
+			sum_bg /= sum;
 	}
 
 	// Apply noisy or average background value
@@ -614,7 +615,8 @@ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, MultidimArray<RFLOAT> &msk, 
 		sum    += solv;
 		sum_bg += solv * DIRECT_A3D_ELEM(vol, k, i, j);
 	}
-	sum_bg /= sum;
+	if (sum > 0.)
+		sum_bg /= sum;
 
 	FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(msk)
 	{

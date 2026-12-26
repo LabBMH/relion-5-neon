@@ -773,6 +773,8 @@ cuda_kernel_make_eulers_3D<invert,doL,doR><<<grid_size,block_size,0,stream>>>(
 template< typename T>
 void InitComplexValue(AccPtr<T> &data, XFLOAT value)
 {
+	if (data.getSize() == 0)
+		return;
 #ifdef _CUDA_ENABLED
     int grid_size = ceil((float)(data.getSize())/(float)INIT_VALUE_BLOCK_SIZE);
 	cuda_kernel_init_complex_value<T><<< grid_size, INIT_VALUE_BLOCK_SIZE, 0, data.getStream() >>>(
@@ -798,6 +800,8 @@ void InitComplexValue(AccPtr<T> &data, XFLOAT value)
 template< typename T>
 void InitValue(AccPtr<T> &data, T value)
 {
+	if (data.getSize() == 0)
+		return;
 #ifdef _CUDA_ENABLED
     int grid_size = ceil((float)data.getSize()/(float)INIT_VALUE_BLOCK_SIZE);
 	cuda_kernel_init_value<T><<< grid_size, INIT_VALUE_BLOCK_SIZE, 0, data.getStream() >>>(
@@ -827,6 +831,8 @@ void InitValue(AccPtr<T> &data, T value)
 template< typename T>
 void InitValue(AccPtr<T> &data, T value, size_t Size)
 {
+	if (Size == 0)
+		return;
 #ifdef _CUDA_ENABLED
     int grid_size = ceil((float)Size/(float)INIT_VALUE_BLOCK_SIZE);
 	cuda_kernel_init_value<T><<< grid_size, INIT_VALUE_BLOCK_SIZE, 0, data.getStream() >>>(

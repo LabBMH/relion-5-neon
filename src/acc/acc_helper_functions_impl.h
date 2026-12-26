@@ -420,7 +420,7 @@ void buildCorrImage(MlOptimiser *baseMLO,
 	// scale-correction or not ( NOTE this is not were the difference metric is scale-corrected, but
 	// rather where we apply the additional correction to make the GPU-specific arithmetic equal
 	// to the CPU method)
-	XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
+	XFLOAT myscale = (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id]);
 	if (baseMLO->do_scale_correction)
 		for(size_t i = 0; i < corr_img.getSize(); i++)
 			corr_img[i] *= myscale * myscale;
@@ -1394,7 +1394,7 @@ void runBackProjectKernel(
                         BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
                         BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
                         (unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
-                        (unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
+                        (unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, (unsigned)BP.mdlY);
 			else
 				CpuKernels::backproject2D_SGD<false>(
 						imageCount, BP_2D_BLOCK_SIZE,
@@ -1406,7 +1406,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
+						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, (unsigned)BP.mdlY);
 		else
 			if(ctf_premultiplied)
 				CpuKernels::backproject2D<true>(
@@ -1418,7 +1418,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
+						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, (unsigned)BP.mdlY);
 			else
 				CpuKernels::backproject2D<false>(
 						imageCount, BP_2D_BLOCK_SIZE,
@@ -1429,7 +1429,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
+						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, (unsigned)BP.mdlY);
 #endif
 	}
 	else
@@ -1600,7 +1600,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, BP.padding_factor,
 						imgX, imgY, imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 				else
 					CpuKernels::backproject3D_SGD<true, false>(imageCount, BP_DATA3D_BLOCK_SIZE,
 						projector, d_img_real, d_img_imag,
@@ -1610,7 +1610,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, BP.padding_factor,
 						imgX, imgY, imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						BP.mdlX, BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 
 #endif
 			else
@@ -2008,7 +2008,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 				else
 					CpuKernels::backproject3D_SGD<false, false>(imageCount, BP_REF3D_BLOCK_SIZE,
 						projector, d_img_real, d_img_imag,
@@ -2018,7 +2018,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 #endif
 		}
 		else
@@ -2182,7 +2182,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 			    else
 					CpuKernels::backproject3D<true, false>(imageCount,BP_DATA3D_BLOCK_SIZE,
 						d_img_real, d_img_imag,
@@ -2192,7 +2192,7 @@ void runBackProjectKernel(
 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
+						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, (unsigned)BP.mdlZ);
 
 #endif
 			else

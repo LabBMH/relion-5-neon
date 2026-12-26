@@ -167,7 +167,11 @@ void IOParser::setCommandLine(int _argc, char** _argv)
 	}
 	// Dirty hack to get pipeline control for all programs...
 	if (checkParameter(argc, argv, "--pipeline_control"))
+	{
 		pipeline_control_outputname = getParameter(argc, argv, "--pipeline_control");
+		if (!pipeline_control_outputname.empty() && pipeline_control_outputname.back() != '/')
+			pipeline_control_outputname += "/";
+	}
 	else
 		pipeline_control_outputname = "";
 }

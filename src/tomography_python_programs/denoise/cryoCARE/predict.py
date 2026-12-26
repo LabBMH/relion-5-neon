@@ -140,7 +140,10 @@ def cryoCARE_predict(
         )
 
         def _run_predict_shard(cmd_list: List[str]) -> None:
-            subprocess.run(cmd_list, check=True, stderr=subprocess.STDOUT)
+            child_env = os.environ.copy()
+            child_env['LC_ALL'] = 'C'
+            child_env['LC_NUMERIC'] = 'C'
+            subprocess.run(cmd_list, check=True, stderr=subprocess.STDOUT, env=child_env)
 
         with ThreadPoolExecutor(max_workers=len(shard_cmds)) as executor:
             futures = [executor.submit(_run_predict_shard, cmd_list) for cmd_list in shard_cmds]
@@ -153,6 +156,7 @@ def cryoCARE_predict(
             if errors:
                 raise errors[0]
     else:
+        single_gpu = unique_gpus[0] if unique_gpus else None
         predict_json = generate_predict_json(
             even_tomos=even_tomos,
             odd_tomos=odd_tomos,
@@ -160,7 +164,7 @@ def cryoCARE_predict(
             model_name=model_file,
             output_directory=output_directory,
             n_tiles=n_tiles,
-            gpu=gpu,
+            gpu=single_gpu,
         )
         save_json(
             training_dir=training_dir,
@@ -170,10 +174,14 @@ def cryoCARE_predict(
 
         console.log('Generating denoised tomograms')
         predict_conf = training_dir / f"{PREDICT_CONFIG_PREFIX}.json"
+        child_env = os.environ.copy()
+        child_env['LC_ALL'] = 'C'
+        child_env['LC_NUMERIC'] = 'C'
         subprocess.run(
             [predict_executable, "--conf", str(predict_conf)],
             check=True,
             stderr=subprocess.STDOUT,
+            env=child_env,
         )
     rename_predicted_tomograms(
         even_tomos=even_tomos,
@@ -181,15 +189,15 @@ def cryoCARE_predict(
         even_suffix=EVEN_SUFFIX,
     )
     console.log('Denoised tomograms successfully generated, finalising metadata')
-    save_tilt_series_stars(
-        global_star=global_star,
-        tilt_series_dir=tilt_series_dir,
-    )
-    add_denoised_tomo_to_global_star(
+    global_star = add_denoised_tomo_to_global_star(
         global_star=global_star,
         tomogram_dir=tomogram_dir,
         output_directory=output_directory,
         tomo_name=tomogram_name
+    )
+    save_tilt_series_stars(
+        global_star=global_star,
+        tilt_series_dir=tilt_series_dir,
     )
     save_global_star(
         global_star=global_star,

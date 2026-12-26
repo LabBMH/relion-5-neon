@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -573,11 +574,35 @@ void ReconstructParticleProgram::run()
 
 	finalise(dataImgFS, ctfImgFS, particleSet, binnedOutPixelSize);
 
-	// Delete temporary files
-	// No error checking - do not bother the user if it fails
-	if (system(("rm -rf " + tmpOutRoot + "*.mrc " + tmpOutRoot + "*.meta").c_str()))
+	// Delete temporary files safely without shell invocation
 	{
-		Log::warn("Deleting temporary files in folder "+tmpOutRoot+" failed.");
+		const size_t slash = tmpOutRoot.find_last_of('/');
+		const std::string dirPath = (slash == std::string::npos) ? std::string(".") : tmpOutRoot.substr(0, slash);
+		const std::string prefix = (slash == std::string::npos) ? tmpOutRoot : tmpOutRoot.substr(slash + 1);
+		DIR* dir = ::opendir(dirPath.c_str());
+		if (dir != nullptr)
+		{
+			bool any_failed = false;
+			struct dirent* ent = nullptr;
+			while ((ent = ::readdir(dir)) != nullptr)
+			{
+				const std::string name(ent->d_name);
+				if (name.size() < prefix.size() || name.compare(0, prefix.size(), prefix) != 0)
+					continue;
+				const bool is_mrc = (name.size() >= 4 && name.compare(name.size() - 4, 4, ".mrc") == 0);
+				const bool is_meta = (name.size() >= 5 && name.compare(name.size() - 5, 5, ".meta") == 0);
+				if (!is_mrc && !is_meta)
+					continue;
+				const std::string fullPath = dirPath + "/" + name;
+				if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
+					any_failed = true;
+			}
+			::closedir(dir);
+			if (any_failed)
+			{
+				Log::warn("Deleting temporary files in folder " + tmpOutRoot + " failed.");
+			}
+		}
 	}
 }
 
@@ -1518,8 +1543,16 @@ void ReconstructParticleProgram::writeOutput(
 	{
 		corrected.write(outDir+tag+"_full.mrc", pixelSize);
 
-		BufferedImage<double> cropped = Padding::unpadCenter3D_full(
-					corrected, (boxSize - cropSize)/2);
+		BufferedImage<double> cropped(cropSize, cropSize, cropSize);
+		const int bx = (static_cast<int>(corrected.xdim) - cropSize) / 2;
+		const int by = (static_cast<int>(corrected.ydim) - cropSize) / 2;
+		const int bz = (static_cast<int>(corrected.zdim) - cropSize) / 2;
+		for (int z = 0; z < cropSize; z++)
+		for (int y = 0; y < cropSize; y++)
+		for (int x = 0; x < cropSize; x++)
+		{
+			cropped(x, y, z) = corrected(x + bx, y + by, z + bz);
+		}
 
 		applyTaper(cropped);
 

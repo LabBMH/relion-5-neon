@@ -2,6 +2,7 @@
 #ifndef DAMAGE_H
 #define DAMAGE_H
 
+#include <cmath>
 #include <string>
 #include <src/jaz/gravis/t4Matrix.h>
 #include <src/jaz/gravis/t2Vector.h>
@@ -94,6 +95,12 @@ class Damage
 		static double sigma_to_B(double sigma, double angbox);
 		
 		
+		static BufferedImage<float> computeBfactorWeights(
+				const std::vector<double>& bFacs, 
+				const std::vector<double>& aFacs,
+				int boxSize, double pixelSize, 
+				bool normalize = false);
+
 		static BufferedImage<float> computeBfactorWeights(
 				const std::vector<double>& bFacs, 
 				const std::vector<double>& aFacs,

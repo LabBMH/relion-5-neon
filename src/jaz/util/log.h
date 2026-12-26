@@ -45,6 +45,8 @@ class Logger
 {
 	public:
 		
+		virtual ~Logger() = default;
+
 		virtual void print(std::string s) = 0;
 		virtual void extend(std::string s) = 0;
 		virtual void warn(std::string s) = 0;

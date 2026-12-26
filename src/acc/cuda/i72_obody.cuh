@@ -704,7 +704,8 @@ static __global__ void k_mbCtfSignWindowUp(
 		const double *__restrict__ d_Fctf,
 		const double2 *__restrict__ d_phase_corr,
 		float2 *__restrict__ d_full,
-		int Y, int X, int Yf, int Xf)
+		int Y, int X, int Yf, int Xf,
+		double grp_scale = 1.0)
 {
 	const int n = blockIdx.x * blockDim.x + threadIdx.x;
 	if (n >= Y * X)
@@ -716,9 +717,15 @@ static __global__ void k_mbCtfSignWindowUp(
 	bool modified = false;
 	if (d_Fctf != NULL)
 	{
-		const double c = d_Fctf[n];
+		const double c = d_Fctf[n] * grp_scale;
 		vr *= c;
 		vi *= c;
+		modified = true;
+	}
+	else if (grp_scale != 1.0)
+	{
+		vr *= grp_scale;
+		vi *= grp_scale;
 		modified = true;
 	}
 	if (d_phase_corr != NULL)

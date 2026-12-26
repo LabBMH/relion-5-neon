@@ -316,6 +316,10 @@ void CtfRefinementProgram::parseInput()
 	minDelta = textToDouble(parser.getOption("--d0", "Min. defocus offset to test [Å]", "-3000"));
 	maxDelta = textToDouble(parser.getOption("--d1", "Max. defocus offset to test [Å]", "3000"));
 	deltaSteps = textToInteger(parser.getOption("--ds", "Number of defocus steps in-between", "100"));
+	if (do_refine_defocus && deltaSteps < 2)
+	{
+		parser.reportError("ERROR: --ds (number of defocus steps) must be at least 2");
+	}
 
 	k_min_Ang = textToDouble(parser.getOption("--kmin", "Lowest spatial frequency to consider [Å]", "30"));
 	do_reset_to_common = parser.checkOption("--reset_to_common", "Reset the CTFs of all tilts to a common one prior to local refinement.");
@@ -1010,7 +1014,7 @@ void CtfRefinementProgram::refineDefocus(
 			}
 		}
 
-		const double deltaStep = (maxDelta - minDelta) / (double) (deltaSteps - 1);
+		const double deltaStep = (deltaSteps > 1) ? (maxDelta - minDelta) / (double) (deltaSteps - 1) : 0.0;
 		const double bestDeltaZ = minDelta + best_di * deltaStep;
 
 		if (verbosity > 0)
@@ -1041,7 +1045,7 @@ void CtfRefinementProgram::refineDefocus(
 				}
 			}
 
-			const double deltaStep = (maxDelta - minDelta) / (double) (deltaSteps - 1);
+			const double deltaStep = (deltaSteps > 1) ? (maxDelta - minDelta) / (double) (deltaSteps - 1) : 0.0;
 			const double bestDeltaZ = minDelta + best_di * deltaStep;
 
 			RawImage<EvenData> evenDataSlice = evenData.getSliceRef(f);
@@ -1377,11 +1381,16 @@ void CtfRefinementProgram::updateScale(
 	}
 
 
-	std::vector<double> per_frame_scale(fc);
+	std::vector<double> per_frame_scale(fc, 1.0);
 
 	for (int f = f0; f <= f1; f++)
 	{
-		per_frame_scale[f] = sum_prdObs_f[f] / sum_prdSqr_f[f];
+		const double fallback_scale =
+			(std::isfinite(tomogram.centralCTFs[f].scale) && tomogram.centralCTFs[f].scale > 0.0)
+			? tomogram.centralCTFs[f].scale
+			: 1.0;
+		const double raw_scale = (sum_prdSqr_f[f] > 0.0) ? (sum_prdObs_f[f] / sum_prdSqr_f[f]) : 0.0;
+		per_frame_scale[f] = (std::isfinite(raw_scale) && raw_scale > 0.0) ? raw_scale : fallback_scale;
 	}
 
 	if (diag)
@@ -1452,7 +1461,15 @@ void CtfRefinementProgram::updateScale(
 
 			if (f >= f0 && f <= f1)
 			{
-				ctf.scale = blf.getScale(f, opt);
+				const double est = blf.getScale(f, opt);
+				if (std::isfinite(est) && est > 0.0)
+				{
+					ctf.scale = est;
+				}
+				else if (!std::isfinite(ctf.scale) || ctf.scale <= 0.0)
+				{
+					ctf.scale = 1.0;
+				}
 			}
 
 			tempPerFrameTable.addObject();
@@ -1827,7 +1844,10 @@ void CtfRefinementProgram::fitGlobalScale()
 
 			for (int f = 0; f < fc; f++)
 			{
-				per_frame_scale[f] = all_sum_prdObs[t][f] / all_sum_prdSqr[t][f];
+				const double raw_scale = (all_sum_prdSqr[t][f] > 0.0)
+					? (all_sum_prdObs[t][f] / all_sum_prdSqr[t][f])
+					: 0.0;
+				per_frame_scale[f] = (std::isfinite(raw_scale) && raw_scale > 0.0) ? raw_scale : 0.0;
 			}
 
 			double max_scale = 0.0;
@@ -1867,7 +1887,14 @@ void CtfRefinementProgram::fitGlobalScale()
 		}
 	}
 
-	avg_max_scale /= nonempty_tomos;
+	if (nonempty_tomos > 0.0)
+	{
+		avg_max_scale /= nonempty_tomos;
+	}
+	if (!std::isfinite(avg_max_scale) || avg_max_scale <= 0.0)
+	{
+		avg_max_scale = 0.5;
+	}
 
 	initial[0] = 2.0 * avg_max_scale;
 
@@ -1907,7 +1934,14 @@ void CtfRefinementProgram::fitGlobalScale()
 
 				CTF ctf = tomogram.centralCTFs[f];
 
-				ctf.scale = est;
+				if (std::isfinite(est) && est > 0.0)
+				{
+					ctf.scale = est;
+				}
+				else if (!std::isfinite(ctf.scale) || ctf.scale <= 0.0)
+				{
+					ctf.scale = 1.0;
+				}
 
 				tomogramSet.setCtf(tt, f, ctf);
 				tomogram.centralCTFs[f] = ctf;

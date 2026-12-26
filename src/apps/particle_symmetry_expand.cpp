@@ -91,6 +91,10 @@ public:
 			if (fn_sym != "C1")
 				REPORT_ERROR("Provide either --sym OR --helix, but not both!");
 
+			if (nr_asu <= 0)
+				REPORT_ERROR("ERROR: --asu must be a positive integer (>= 1) when --helix is specified.");
+			if (frac_sampling <= 0)
+				REPORT_ERROR("ERROR: --frac_sampling must be a positive integer (>= 1) when --helix is specified.");
 			if ((nr_asu > 1 && frac_sampling > 1) || (nr_asu == 1 && frac_sampling == 1))
 				REPORT_ERROR("Provide either --asu OR --frac_sampling, but not both!");
 		}
@@ -101,7 +105,7 @@ public:
 		MetaDataTable DFi, DFo;
 		RFLOAT rot, tilt, psi, x, y, z = 0;
 		RFLOAT rotp, tiltp, psip, xp, yp, zp = 0;
-		RFLOAT z_start, z_stop, z_step; // for helices
+		RFLOAT z_start = 0., z_stop = 0., z_step = 1.; // for helices
 		SymList SL;
 
 		if (do_ignore_optics)

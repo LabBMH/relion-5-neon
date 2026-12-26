@@ -33,6 +33,7 @@ AlignProgramMpi::AlignProgramMpi(int argc, char *argv[])
 
 	// Don't put any output to screen for mpi followers
 	verbosity = (node->isLeader()) ? 1 : 0;
+	debug = node->isLeader();
 }
 
 void AlignProgramMpi::run()

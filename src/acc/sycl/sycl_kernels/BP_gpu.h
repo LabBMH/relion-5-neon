@@ -24,10 +24,12 @@ void sycl_kernel_backproject2D(
 		XFLOAT *g_model_imag, XFLOAT *g_model_weight,
 		int max_r, int max_r2, XFLOAT padding_factor,
 		int img_x, int img_y, int img_xy, int mdl_x, int mdl_inity,
-		XFLOAT *s_eulers)
+		XFLOAT *s_eulers, int imageCount = 0)
 {
 	const int tid = nit.get_local_id(2);
 	const int img = nit.get_group_linear_id();
+	if (imageCount > 0 && img >= imageCount)
+		return;
 
 	const int img_y_half = img_y / 2;
 	const XFLOAT max_r2_out = sycl::floor(max_r2 * padding_factor * padding_factor);
@@ -174,10 +176,12 @@ void sycl_kernel_backproject3D(
 		int max_r, int max_r2, XFLOAT padding_factor, int img_x,
 		int img_y, int img_z, int img_xyz, int mdl_x,
 		int mdl_y, int mdl_inity, int mdl_initz,
-		XFLOAT *s_eulers)
+		XFLOAT *s_eulers, int imageCount = 0)
 {
 	const int tid = nit.get_local_id(2);
 	const int img = nit.get_group_linear_id();
+	if (imageCount > 0 && img >= imageCount)
+		return;
 
 	const int img_y_half = img_y / 2;
 	const int img_z_half = img_z / 2;

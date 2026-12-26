@@ -120,6 +120,12 @@ void MotionParamEstimator::init(
 	}
 	else
 	{
+		if (group >= static_cast<int>(allS.size()))
+		{
+			REPORT_ERROR("ERROR: --par_group " + integerToString(group + 1) +
+			             " is out of range (valid optics groups: 1.." +
+			             integerToString(static_cast<int>(allS.size())) + ").");
+		}
 		s = allS[group];
 		sh = allSh[group];
 
@@ -213,6 +219,9 @@ void MotionParamEstimator::init(
 				}
 			}
 
+			// motion estimation requires at least 2 particles per micrograph
+			if (rightGroup.numberOfObjects() < 2) continue;
+
 			mdts.push_back(rightGroup);
 			pc += rightGroup.numberOfObjects();
 		}
@@ -235,6 +244,11 @@ void MotionParamEstimator::init(
 
             break;
         }
+    }
+
+    if (mdts.empty() || pc < 2)
+    {
+        REPORT_ERROR("ERROR: MotionParamEstimator::init: no micrographs with at least 2 particles found for the selected optics group.");
     }
 
     if (verb > 0 && pc < minParticles)

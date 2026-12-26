@@ -10,7 +10,7 @@ class TomoCtfProgram
 {
 	public:
 		
-		TomoCtfProgram(){}
+		TomoCtfProgram() : n_threads(1), thickness(-1), pixSize(1.0), voltage(300.0), Cs(2.7) {}
 		
 			int n_threads;	
 			int thickness;	

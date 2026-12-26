@@ -43,6 +43,7 @@
  ***************************************************************************/
 
 #include <stdio.h>
+#include <sys/stat.h>
 
 #include "src/symmetries.h"
 
@@ -63,25 +64,30 @@ int SymList::read_sym_file(FileName fn_sym)
 
     //check if reserved word
 
-    // Open file ---------------------------------------------------------
-    if ((fpoii = fopen(fn_sym.c_str(), "r")) == NULL)
+    // Check if fn_sym is a recognized point group name FIRST so a subdirectory
+    // named ./D2, ./C2, ./O, ./I1 in CWD cannot shadow a symmetry group via fopen().
+    if (isSymmetryGroup(fn_sym, pgGroup, pgOrder))
     {
-        //check if reserved word and return group and order
-        if (isSymmetryGroup(fn_sym, pgGroup, pgOrder))
-        {
-        	fill_symmetry_class(fn_sym, pgGroup, pgOrder, fileContent);
-        }
-        else
-            REPORT_ERROR((std::string)"SymList::read_sym_file:Can't open file: "
-                     + " or do not recognize symmetry group" + fn_sym);
+        fill_symmetry_class(fn_sym, pgGroup, pgOrder, fileContent);
     }
     else
     {
+        fpoii = fopen(fn_sym.c_str(), "r");
+        if (fpoii == NULL)
+            REPORT_ERROR((std::string)"SymList::read_sym_file:Can't open file: "
+                     + " or do not recognize symmetry group" + fn_sym);
+        struct stat st;
+        if (fstat(fileno(fpoii), &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            fclose(fpoii);
+            REPORT_ERROR((std::string)"SymList::read_sym_file: " + fn_sym
+                     + " is a directory, not a symmetry file or recognized symmetry group.");
+        }
         while (fgets(line, 79, fpoii) != NULL)
         {
             if (line[0] == ';' || line[0] == '#' || line[0] == '\0')
-            	continue;
-			fileContent.push_back(line);
+                continue;
+            fileContent.push_back(line);
         }
         fclose(fpoii);
     }
@@ -600,6 +606,17 @@ bool SymList::isSymmetryGroup(FileName fn_sym, int &pgGroup, int &pgOrder)
 std::cerr << "pgGroup" << pgGroup << " pgOrder " << pgOrder << std::endl;
 #endif
 #undef DEBUG7
+
+   // Reject degenerate zero-order point groups (e.g. C0, D0, C00, D00, S0)
+   if (return_true &&
+       (pgGroup == pg_CN || pgGroup == pg_CNH || pgGroup == pg_CNV ||
+        pgGroup == pg_SN || pgGroup == pg_DN || pgGroup == pg_DNV || pgGroup == pg_DNH) &&
+       pgOrder <= 0)
+   {
+       pgGroup = -1;
+       pgOrder = -1;
+       return_true = false;
+   }
 
    return return_true;
 }

@@ -3,20 +3,23 @@ if [ $# -ge 2 ]; then
  tmpdir=$(mktemp -d -t relion_print_star_temp.XXXXXX)
 
  # Get the desired data block
- awk -v"tab=${2}" 'BEGIN {if (tab!~/^data_/) tab="data_"tab} (a==0 && $1==tab) {a=22; next} (a==22) {if ($1=="loop_") a+=1; else if ($1~/^data_/) exit;} (a==23) {if (length($0)<2 || $1~/^data_/) exit; else print $0;}' ${1} | grep -v loop_ > $tmpdir/tmp.dat
+ awk -v"tab=${2}" 'BEGIN {if (tab!~/^data_/) tab="data_"tab} (a==0 && $1==tab) {a=22; next} (a==22) {if ($1=="loop_") a+=1; else if ($1~/^data_/) exit;} (a==23) {if (length($0)<2 || $1~/^data_/) exit; else print $0;}' "${1}" | grep -v loop_ > "$tmpdir/tmp.dat"
 
  if [ $# == 2 ]; then # print all columns
-  awk '$1!~/^_/ {print;}' < $tmpdir/tmp.dat
+  awk '$1!~/^_/ {print;}' < "$tmpdir/tmp.dat"
  else # print selected columns
-  awk '$1!~/^_/ {j++; print j}' < $tmpdir/tmp.dat > $tmpdir/tmp1.dat
+  awk '$1!~/^_/ {j++; print j}' < "$tmpdir/tmp.dat" > "$tmpdir/tmp1.dat"
   for (( c=3; c<=$#; c++ )); do
-   awk -v"label=${!c}" 'BEGIN {if (label!~/^_/) label="_"label} {if ($1~/^_/) {i++; if ($1==label) col=i;} else {j++; print j, $col}}' < $tmpdir/tmp.dat > $tmpdir/tmp2.dat
-   join $tmpdir/tmp1.dat $tmpdir/tmp2.dat > $tmpdir/tmp3.dat
-   mv -f $tmpdir/tmp3.dat $tmpdir/tmp1.dat
+   if ! awk -v"label=${!c}" 'BEGIN {if (label!~/^_/) label="_"label; col=0} {if ($1~/^_/) {i++; if ($1==label) col=i;} else {if (col==0) {print "ERROR: label " label " not found in table" > "/dev/stderr"; exit 1} j++; print j, $col}}' < "$tmpdir/tmp.dat" > "$tmpdir/tmp2.dat"; then
+    rm -fr "$tmpdir"
+    exit 1
+   fi
+   join "$tmpdir/tmp1.dat" "$tmpdir/tmp2.dat" > "$tmpdir/tmp3.dat"
+   mv -f "$tmpdir/tmp3.dat" "$tmpdir/tmp1.dat"
   done
-  awk '{for (i=2; i<=NF;i++) printf("%s%s", $i, (i==NF)?"\n":OFS)}' < $tmpdir/tmp1.dat
+  awk '{for (i=2; i<=NF;i++) printf("%s%s", $i, (i==NF)?"\n":OFS)}' < "$tmpdir/tmp1.dat"
  fi
- rm -fr $tmpdir
+ rm -fr "$tmpdir"
 else
  echo " === Usage: === "
  echo " ${0} <starfile> <tablename> [<label1> <label2> ...]"

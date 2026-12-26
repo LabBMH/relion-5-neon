@@ -77,7 +77,7 @@ devSYCL::devSYCL(const bool isInOrder, const bool isAsync)
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -140,7 +140,7 @@ devSYCL::devSYCL(sycl::device &d, int id, const bool isInOrder, const bool isAsy
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -206,7 +206,7 @@ devSYCL::devSYCL(sycl::device &d, const syclQueueType qType, int id, const bool 
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -265,7 +265,7 @@ devSYCL::devSYCL(sycl::context &c, sycl::device &d, int id, const bool isInOrder
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -330,7 +330,7 @@ devSYCL::devSYCL(sycl::context &c, sycl::device &d, const syclQueueType qType, i
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -394,7 +394,7 @@ devSYCL::devSYCL(sycl::device &d, const int qIndex, int id, const bool isInOrder
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -468,7 +468,7 @@ devSYCL::devSYCL(sycl::device &d, const int qIndex, const syclQueueType qType, i
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -529,7 +529,7 @@ devSYCL::devSYCL(sycl::context &c, sycl::device &d, const int qIndex, int id, co
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -603,7 +603,7 @@ devSYCL::devSYCL(sycl::context &c, sycl::device &d, const int qIndex, const sycl
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -683,7 +683,7 @@ devSYCL::devSYCL(const syclDeviceType dev, int id, const bool isInOrder, const b
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();
@@ -761,7 +761,7 @@ devSYCL::devSYCL(const syclBackendType be, const syclDeviceType dev, int id, con
 	maxWorkGroup[2] = groups[2];
 	maxGlobalWorkGroup = d.get_info<sycl::ext::oneapi::experimental::info::device::max_global_work_groups>();
 #else
-	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max;
+	maxWorkGroup[0] = maxWorkGroup[1] = maxWorkGroup[2] = maxGlobalWorkGroup = std::numeric_limits<int>::max();
 #endif
 	globalMem = d.get_info<sycl::info::device::global_mem_size>();
 	localMem = d.get_info<sycl::info::device::local_mem_size>();

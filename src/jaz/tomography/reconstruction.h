@@ -21,12 +21,14 @@
 #ifndef RECONSTRUCTION_H
 #define RECONSTRUCTION_H
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <omp.h>
 #include <src/jaz/gravis/t3Vector.h>
 
 #include <src/jaz/image/raw_image.h>
+#include <src/jaz/image/centering.h>
 #include <src/jaz/image/interpolation.h>
 #include <src/jaz/image/radial_avg.h>
 #include <src/jaz/optics/dual_contrast/dual_contrast_voxel.h>
@@ -145,6 +147,52 @@ class Reconstruction
 				bool center, 
 				int num_threads);
 
+		static void inverseFourierTransformExactSize(
+				BufferedImage<dComplex>& src,
+				BufferedImage<double>& dest,
+				long int w, long int h, long int d,
+				FFT::Normalization normalization,
+				bool preserveInput,
+				int num_threads)
+		{
+			if (dest.xdim != w || dest.ydim != h || dest.zdim != d)
+			{
+				dest.resize(w, h, d);
+			}
+			if ((w & 1L) == 0)
+			{
+				FFT::inverseFourierTransform(src, dest, normalization, preserveInput, num_threads);
+			}
+			else
+			{
+				FFT::DoublePlan plan(static_cast<int>(w), static_cast<int>(h), static_cast<int>(d));
+				FFT::inverseFourierTransform(src, dest, plan, normalization, preserveInput);
+			}
+		}
+
+		static void inverseFourierTransformExactSize(
+				BufferedImage<fComplex>& src,
+				BufferedImage<float>& dest,
+				long int w, long int h, long int d,
+				FFT::Normalization normalization,
+				bool preserveInput,
+				int num_threads)
+		{
+			if (dest.xdim != w || dest.ydim != h || dest.zdim != d)
+			{
+				dest.resize(w, h, d);
+			}
+			if ((w & 1L) == 0)
+			{
+				FFT::inverseFourierTransform(src, dest, normalization, preserveInput, num_threads);
+			}
+			else
+			{
+				FFT::FloatPlan plan(static_cast<int>(w), static_cast<int>(h), static_cast<int>(d));
+				FFT::inverseFourierTransform(src, dest, plan, normalization, preserveInput);
+			}
+		}
+
 };
 
 template <typename T>
@@ -156,11 +204,21 @@ void Reconstruction :: griddingCorrect3D(
 		int num_threads)
 {
 	const long int wh = dataImgFS.xdim;
-	const long int w = 2 * (wh - 1);
 	const long int h = dataImgFS.ydim;
 	const long int d = dataImgFS.zdim;
+	const long int w = (out.xdim > 0 && out.xdim / 2 + 1 == wh)
+		? out.xdim
+		: ((h == d && h / 2 + 1 == wh) ? h : 2 * (wh - 1));
+	if (out.xdim != w || out.ydim != h || out.zdim != d)
+	{
+		out.resize(w, h, d);
+	}
+
+	const bool any_odd = ((w & 1L) != 0) || ((h & 1L) != 0) || ((d & 1L) != 0);
+	const bool fourier_center = center && !any_odd;
+	const bool real_center = center && any_odd;
 	
-	if (center)
+	if (fourier_center)
 	{
 		#pragma omp parallel for num_threads(num_threads)
 		for (long int z = 0; z < d;  z++)
@@ -174,7 +232,11 @@ void Reconstruction :: griddingCorrect3D(
 	// gridding correction
 	
 	BufferedImage<T> dataImg(w,h,d);	
-	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both, true, num_threads);
+	inverseFourierTransformExactSize(dataImgFS, dataImg, w, h, d, FFT::Both, true, num_threads);
+	if (real_center)
+	{
+		dataImg = Centering::fftwFullToHumanFull(dataImg);
+	}
 
 	BufferedImage<tComplex<T>> psfImgFS_complex(wh,h,d);
 	
@@ -185,14 +247,18 @@ void Reconstruction :: griddingCorrect3D(
 	{
 		psfImgFS_complex(x,y,z) = psfImgFS(x,y,z);
 		
-		if (center) 
+		if (fourier_center) 
 		{
 			psfImgFS_complex(x,y,z) *= (1 - 2*(x%2)) * (1 - 2*(y%2)) * (1 - 2*(z%2));
 		}
 	}
 	
 	BufferedImage<T> dataEnv(w,h,d);	
-	FFT::inverseFourierTransform(psfImgFS_complex, dataEnv, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
+	inverseFourierTransformExactSize(psfImgFS_complex, dataEnv, w, h, d, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
+	if (real_center)
+	{
+		dataEnv = Centering::fftwFullToHumanFull(dataEnv);
+	}
 		
 	const double eps = 1e-10;
 	
@@ -402,11 +468,21 @@ void Reconstruction :: griddingCorrect3D_sinc2(
 		int num_threads)
 {
 	const long int wh = dataImgFS.xdim;
-	const long int w = 2 * (wh - 1);
 	const long int h = dataImgFS.ydim;
 	const long int d = dataImgFS.zdim;
+	const long int w = (out.xdim > 0 && out.xdim / 2 + 1 == wh)
+		? out.xdim
+		: ((h == d && h / 2 + 1 == wh) ? h : 2 * (wh - 1));
+	if (out.xdim != w || out.ydim != h || out.zdim != d)
+	{
+		out.resize(w, h, d);
+	}
+
+	const bool any_odd = ((w & 1L) != 0) || ((h & 1L) != 0) || ((d & 1L) != 0);
+	const bool fourier_center = center && !any_odd;
+	const bool real_center = center && any_odd;
 	
-	if (center)
+	if (fourier_center)
 	{
 		#pragma omp parallel for num_threads(num_threads)
 		for (long int z = 0; z < d;  z++)
@@ -420,7 +496,11 @@ void Reconstruction :: griddingCorrect3D_sinc2(
 	// gridding correction
 	
 	BufferedImage<T> dataImg(w,h,d);	
-	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both, true, num_threads);
+	inverseFourierTransformExactSize(dataImgFS, dataImg, w, h, d, FFT::Both, true, num_threads);
+	if (real_center)
+	{
+		dataImg = Centering::fftwFullToHumanFull(dataImg);
+	}
 	
 	const double eps = 1e-2;
 	
@@ -480,7 +560,7 @@ void Reconstruction :: ctfCorrect3D_Wiener(
 		dataImgCorrFS(x,y,z) /= ctfImgFS(x,y,z) + WienerOffset;
 	}
 
-	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
+	inverseFourierTransformExactSize(dataImgCorrFS, out, w, h, d, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 }
 
 template <typename T>
@@ -549,7 +629,7 @@ void Reconstruction :: ctfCorrect3D_heuristic(
 		}
 	}
 
-	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
+	inverseFourierTransformExactSize(dataImgCorrFS, out, w, h, d, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 }
 
 template<typename T>
@@ -666,31 +746,36 @@ void Reconstruction :: taper(
 	double innerAvg = 0.0;
 	double innerWgh = 0.0;
 	
-	const int s = img.xdim;
-	const double m = s/2.0;
+	const int sx = img.xdim;
+	const int sy = img.ydim;
+	const int sz = img.zdim;
+	const double mx = sx / 2.0;
+	const double my = sy / 2.0;
+	const double mz = sz / 2.0;
+	const double m = std::min(mx, std::min(my, mz));
 
-	if (num_threads > 1 && s > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0)
+	if (num_threads > 1 && sz > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0)
 	{
 		const double m2 = m * m;
 		if (do_subtract_mean)
 		{
-			std::vector<double> sliceAvg(s, 0.0);
-			std::vector<double> sliceWgh(s, 0.0);
+			std::vector<double> sliceAvg(sz, 0.0);
+			std::vector<double> sliceWgh(sz, 0.0);
 
 			#pragma omp parallel for num_threads(num_threads) schedule(static)
-			for (int z = 0; z < s; z++)
+			for (int z = 0; z < sz; z++)
 			{
-				const double dz = z - m;
+				const double dz = z - mz;
 				const double dz2 = dz * dz;
 				double s_avg = 0.0;
 				double s_wgh = 0.0;
-				for (int y = 0; y < s; y++)
+				for (int y = 0; y < sy; y++)
 				{
-					const double dy = y - m;
+					const double dy = y - my;
 					const double yz2 = dy * dy + dz2;
-					for (int x = 0; x < s; x++)
+					for (int x = 0; x < sx; x++)
 					{
-						const double dx = x - m;
+						const double dx = x - mx;
 						const double r2 = dx * dx + yz2;
 						if (r2 < m2)
 						{
@@ -708,13 +793,13 @@ void Reconstruction :: taper(
 				sliceWgh[z] = s_wgh;
 			}
 
-			for (int z = 0; z < s; z++)
+			for (int z = 0; z < sz; z++)
 			{
 				innerAvg += sliceAvg[z];
 				innerWgh += sliceWgh[z];
 			}
 
-			innerAvg /= innerWgh;
+			innerAvg = (innerWgh > 0.0) ? (innerAvg / innerWgh) : 0.0;
 		}
 		else
 		{
@@ -722,17 +807,17 @@ void Reconstruction :: taper(
 		}
 
 		#pragma omp parallel for num_threads(num_threads) schedule(static)
-		for (int z = 0; z < s; z++)
+		for (int z = 0; z < sz; z++)
 		{
-			const double dz = z - m;
+			const double dz = z - mz;
 			const double dz2 = dz * dz;
-			for (int y = 0; y < s; y++)
+			for (int y = 0; y < sy; y++)
 			{
-				const double dy = y - m;
+				const double dy = y - my;
 				const double yz2 = dy * dy + dz2;
-				for (int x = 0; x < s; x++)
+				for (int x = 0; x < sx; x++)
 				{
-					const double dx = x - m;
+					const double dx = x - mx;
 					const double r2 = dx * dx + yz2;
 					if (r2 < m2)
 					{
@@ -759,13 +844,13 @@ void Reconstruction :: taper(
 	
 	if (do_subtract_mean)
 	{
-		for (int z = 0; z < s; z++)
-		for (int y = 0; y < s; y++)
-		for (int x = 0; x < s; x++)
+		for (int z = 0; z < sz; z++)
+		for (int y = 0; y < sy; y++)
+		for (int x = 0; x < sx; x++)
 		{
-			const double dx = x - m;
-			const double dy = y - m;
-			const double dz = z - m;
+			const double dx = x - mx;
+			const double dy = y - my;
+			const double dz = z - mz;
 			
 			const double r = sqrt(dx*dx + dy*dy + dz*dz);
 			
@@ -778,7 +863,7 @@ void Reconstruction :: taper(
 			}
 		}
 		
-		innerAvg /= innerWgh;
+		innerAvg = (innerWgh > 0.0) ? (innerAvg / innerWgh) : 0.0;
 	}
 	else
 	{
@@ -786,13 +871,13 @@ void Reconstruction :: taper(
 	}
 	
 	
-	for (int z = 0; z < s; z++)
-	for (int y = 0; y < s; y++)
-	for (int x = 0; x < s; x++)
+	for (int z = 0; z < sz; z++)
+	for (int y = 0; y < sy; y++)
+	for (int x = 0; x < sx; x++)
 	{
-		const double dx = x - m;
-		const double dy = y - m;
-		const double dz = z - m;
+		const double dx = x - mx;
+		const double dy = y - my;
+		const double dz = z - mz;
 		
 		const double r = sqrt(dx*dx + dy*dy + dz*dz);
 		

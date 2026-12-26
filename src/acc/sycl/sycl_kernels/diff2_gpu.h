@@ -26,11 +26,14 @@ void sycl_kernel_diff2_coarse(
 		XFLOAT *g_real,	XFLOAT *g_imag, XFLOAT *g_corr, XFLOAT *g_diff2s,
 		int trans_num, int image_size,
 		XFLOAT *s_eulers, XFLOAT *s_ref_real, XFLOAT *s_ref_imag,
-		XFLOAT *s_real, XFLOAT *s_imag, XFLOAT *s_corr
+		XFLOAT *s_real, XFLOAT *s_imag, XFLOAT *s_corr,
+		int grid_size = 0
 		)
 {
 	const int tid = nit.get_local_id(2);
 	const int blockid = nit.get_group_linear_id();
+	if (grid_size > 0 && blockid >= grid_size)
+		return;
 
 	const int xSize = projector.imgX;
 	const int ySize = projector.imgY;
@@ -129,7 +132,7 @@ void sycl_kernel_diff2_coarse(
 					z  = (init_pixel + pix) / xySize;
 					xy = (init_pixel + pix) % xySize;
 					x  = xy % xSize;
-					y  = xy / ySize;
+					y  = xy / xSize;
 					if (z > maxR)
 						z -= zSize;
 				}
@@ -405,7 +408,7 @@ void sycl_kernel_diff2_CC_coarse(
 		__group_barrier(nit);
 	}
 
-	if (tid == 0)
+	if (tid == 0 && s_norm[0] > (XFLOAT)0.0)
 #ifdef ACC_DOUBLE_PRECISION
 		g_diff2[iorient*trans_num + itrans] += -s_weight[0] / sycl::sqrt(s_norm[0]);
 #else
@@ -530,7 +533,7 @@ void sycl_kernel_diff2_CC_fine(
 			__group_barrier(nit);
 		}
 
-		if (tid < trans_num)
+		if (tid < trans_num && s_cc[tid * block_sz] > (XFLOAT)0.0)
 #ifdef ACC_DOUBLE_PRECISION
 			g_diff2s[d_job_idx[bid] + tid] += -s[tid * block_sz] / sycl::sqrt(s_cc[tid * block_sz]);
 #else

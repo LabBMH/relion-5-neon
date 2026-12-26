@@ -885,8 +885,9 @@ void DisplayBox::setData(MultidimArray<RFLOAT> &img, MultidimArray<RFLOAT> &fom_
         {
             for (dx = xsize_data, xerr = xsize_data, old_ptr = img.data + sy * line_d; dx > 0; dx --, n++)
             {
-                RFLOAT val = (maxval - DIRECT_MULTIDIM_ELEM(img, n)) / range;
-                RFLOAT fom = (DIRECT_MULTIDIM_ELEM(fom_img, n) - _fom_min) / fom_range;
+                const size_t src_idx = static_cast<size_t>(old_ptr - img.data);
+                RFLOAT val = (maxval - DIRECT_MULTIDIM_ELEM(img, src_idx)) / range;
+                RFLOAT fom = (DIRECT_MULTIDIM_ELEM(fom_img, src_idx) - _fom_min) / fom_range;
                 if (fom < 0.5)
                 {
                     img_data[3*n] = FLOOR(127*val);
@@ -999,11 +1000,12 @@ void DisplayBox::setData(MultidimArray<RFLOAT> &img, MultidimArray<RFLOAT> &mask
         {
             for (dx = xsize_data, xerr = xsize_data, old_ptr = img.data + sy * line_d; dx > 0; dx --, n++)
             {
-                RFLOAT val = (DIRECT_MULTIDIM_ELEM(img, n) - minval) / range;
+                const size_t src_idx = static_cast<size_t>(old_ptr - img.data);
+                RFLOAT val = (DIRECT_MULTIDIM_ELEM(img, src_idx) - minval) / range;
                 img_data[3*n] = FLOOR(127*val);
                 img_data[3*n+1] = FLOOR(127*val);
                 img_data[3*n+2] = FLOOR(127*val);
-                if (DIRECT_MULTIDIM_ELEM(mask_img, n) > 0.5) img_data[3*n] += 127;
+                if (DIRECT_MULTIDIM_ELEM(mask_img, src_idx) > 0.5) img_data[3*n] += 127;
 
                 old_ptr += xstep;
                 xerr    -= xmod;
@@ -1856,6 +1858,8 @@ void multiViewerCanvas::printMetaData(int main_ipos)
 
 void multiViewerCanvas::showAverage(bool selected, bool show_stddev)
 {
+	if (boxes.empty())
+		return;
 	int xsize = boxes[0]->xsize_data;
 	int ysize = boxes[0]->ysize_data;
 	MultidimArray<RFLOAT> sum(ysize, xsize);
@@ -1876,14 +1880,23 @@ void multiViewerCanvas::showAverage(bool selected, bool show_stddev)
 			nn++;
 		}
 	}
+	if (nn == 0)
+		return;
 	sum  /= nn;
 	sum2 /= nn;
 
-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sum)
+	if (nn > 1)
 	{
-		DIRECT_MULTIDIM_ELEM(sum2, n) -=  DIRECT_MULTIDIM_ELEM(sum, n) * DIRECT_MULTIDIM_ELEM(sum, n);
+		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(sum)
+		{
+			DIRECT_MULTIDIM_ELEM(sum2, n) -=  DIRECT_MULTIDIM_ELEM(sum, n) * DIRECT_MULTIDIM_ELEM(sum, n);
+		}
+		sum2 *= static_cast<RFLOAT>(nn) / static_cast<RFLOAT>(nn - 1);
 	}
-	sum2 *= nn / (nn - 1);
+	else
+	{
+		sum2.initZeros();
+	}
 
 	// Show the average
 	if (show_stddev)

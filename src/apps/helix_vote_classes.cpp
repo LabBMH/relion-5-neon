@@ -335,7 +335,7 @@ class helix_analyse_classes_parameters
 		if (verb > 0)
 		{
 			init_progress_bar(MDin.numberOfObjects());
-			barstep = MDin.numberOfObjects()/100;
+			barstep = XMIPP_MAX(1, MDin.numberOfObjects()/100);
 		}
 
 		// Now count instances of all groups in all helices
@@ -348,8 +348,10 @@ class helix_analyse_classes_parameters
         	MDin.getValue(EMDL_MICROGRAPH_NAME, fn_mic);
         	MDin.getValue(EMDL_PARTICLE_HELICAL_TUBE_ID, tube_id);
         	MDin.getValue(EMDL_PARTICLE_CLASS, iclass);
-        	mygroup = class2group[iclass];
-        	if (mygroup > nr_groups) REPORT_ERROR("ERROR: mygroup>nr_groups");
+        	std::map<int, int>::const_iterator it_grp = class2group.find(iclass);
+        	if (it_grp == class2group.end() || it_grp->second < 1 || it_grp->second > nr_groups)
+        		REPORT_ERROR("ERROR: particle class " + integerToString(iclass) + " is out of range (1.." + integerToString(nr_classes) + ").");
+        	mygroup = it_grp->second;
         	if (fn_mic != fn_mic_old)
         	{
         		prev_idx = idx;
@@ -427,6 +429,8 @@ class helix_analyse_classes_parameters
 	{
         if (min_nr_picks > 0 && min_picks_group > 0)
         {
+            if (min_picks_group > nr_groups)
+                REPORT_ERROR("ERROR: --min_picks_group " + integerToString(min_picks_group) + " exceeds number of groups (" + integerToString(nr_groups) + ").");
 
             if (verb > 0) std::cout << " + Selecting filaments with at least " << min_nr_picks << " particles for group " << min_picks_group << " ..." << std::endl;
 
@@ -444,7 +448,7 @@ class helix_analyse_classes_parameters
                 }
                 else
                 {
-                    helices[idx].my_group = nr_groups;
+                    helices[idx].my_group = -1;
                 }
             }
 

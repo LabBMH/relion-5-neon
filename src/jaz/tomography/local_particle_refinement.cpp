@@ -41,7 +41,17 @@ LocalParticleRefinement::LocalParticleRefinement(
 	const double ba = s * pixelSize;
 	const int og = particleSet.getOpticsGroup(particle_id);
 
-	if (this->maxFrame < 0) this->maxFrame = fc-1;
+	if (fc <= 0)
+	{
+		this->minFrame = 0;
+		this->maxFrame = -1;
+	}
+	else
+	{
+		if (this->minFrame < 0) this->minFrame = 0;
+		if (this->minFrame >= fc) this->minFrame = fc - 1;
+		if (this->maxFrame < 0 || this->maxFrame >= fc) this->maxFrame = fc - 1;
+	}
 
 	position = particleSet.getPosition(particle_id, tomogram.centre, true);
 
@@ -157,7 +167,7 @@ double LocalParticleRefinement::f(const std::vector<double>& x, void* tempStorag
 
 	double L2 = 0.0;
 
-	for (int f = 0; f < fc; f++)
+	for (int f = minFrame; f <= maxFrame; f++)
 	{
 		if (!isVisible[f]) continue;
 		
@@ -249,7 +259,7 @@ void LocalParticleRefinement::grad(const std::vector<double> &x, std::vector<dou
 		gradDest[i] = 0.0;
 	}
 
-	for (int f = 0; f < fc; f++)
+	for (int f = minFrame; f <= maxFrame; f++)
 	{
 		if (!isVisible[f]) continue;
 		

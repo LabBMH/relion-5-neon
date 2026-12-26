@@ -14,7 +14,9 @@
 #include <src/jaz/single_particle/noise_helper.h>
 #include <src/jaz/single_particle/fftw_helper.h>
 
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 using namespace gravis;
 
@@ -41,7 +43,8 @@ int main(int argc, char *argv[])
 		mg = textToInteger(parser.getOption("--mg", "Micrograph index", "0"));
 		outPath = parser.getOption("--o", "Output path");
 
-        parser.checkForErrors();
+        if (parser.checkForErrors())
+            return RELION_EXIT_FAILURE;
     }
     catch (RelionError XE)
     {
@@ -50,13 +53,31 @@ int main(int argc, char *argv[])
         return RELION_EXIT_FAILURE;
     }
 
+	try
+	{
+	if (threads < 1) threads = 1;
+#ifdef _OPENMP
+	omp_set_num_threads(threads);
+#else
+	(void)threads;
+#endif
+	if (step <= 0.0)
+		REPORT_ERROR("ERROR: --t (frequency step) must be > 0.");
+
 	ObservationModel obsModel;	
 	MetaDataTable mdt0;
 	
 	ObservationModel::loadSafely(starFn, obsModel, mdt0);
 	
 	std::vector<MetaDataTable> allMdts = StackHelper::splitByMicrographName(mdt0);
+	if (mg < 0 || mg >= (int)allMdts.size())
+		REPORT_ERROR("ERROR: --mg " + integerToString(mg) +
+		             " is out of range (valid micrograph indices: 0.." +
+		             integerToString((int)allMdts.size() - 1) + ").");
+
 	int opticsGroup = obsModel.getOpticsGroup(allMdts[mg], 0);
+	if (opticsGroup < 0 || opticsGroup >= obsModel.numberOfOpticsGroups())
+		REPORT_ERROR("ERROR: optics group " + integerToString(opticsGroup + 1) + " is out of range.");
 	
 	const int sh = s/2 + 1;
 	
@@ -160,4 +181,11 @@ int main(int argc, char *argv[])
 	ImageLog::write(mask, outPath+"_mask");
 	ImageLog::write(psf, outPath+"_psf", ImageLog::CenterXY);
 	ImageLog::write(slopeHistRad, outPath+"_slopeHist", ImageLog::CenterXY);
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
+	return RELION_EXIT_SUCCESS;
 }

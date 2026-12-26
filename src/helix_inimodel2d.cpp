@@ -20,6 +20,7 @@
 
 
 #include "helix_inimodel2d.h"
+#include "src/jaz/single_particle/obs_model.h"
 #include "src/acc/cuda/cuda_helix.h"
 #include <atomic>
 #ifdef _OPENMP
@@ -135,9 +136,16 @@ void HelixAligner::initialise()
 
 	if (fn_imgs!= "")
 	{
-		// Get the image size
+		// Get the image size (support RELION 3.1+/5.0 multi-block STAR files as well as legacy STARs)
 		MetaDataTable MD;
-		MD.read(fn_imgs);
+		ObservationModel obsModel;
+		ObservationModel::loadSafely(fn_imgs, obsModel, MD, "particles", 0, false);
+		if (MD.numberOfObjects() == 0)
+			MD.read(fn_imgs, "model_classes");
+		if (MD.numberOfObjects() == 0)
+			MD.read(fn_imgs);
+		if (MD.numberOfObjects() == 0)
+			REPORT_ERROR("ERROR: input STAR file " + fn_imgs + " contains no images.");
 		MD.firstObject();
 		FileName fn_img;
 		Image<RFLOAT> img;
@@ -163,6 +171,11 @@ void HelixAligner::initialise()
 			my_angpix = 10000. * dstep / mag;
 			std::cout << " Using pixel size from the input STAR file: " << my_angpix << std::endl;
 			angpix = my_angpix;
+		}
+		else if (angpix < 0. && obsModel.opticsMdt.numberOfObjects() > 0)
+		{
+			angpix = obsModel.getPixelSize(0);
+			std::cout << " Using pixel size from the optics table: " << angpix << std::endl;
 		}
 
 	}
@@ -263,7 +276,7 @@ void HelixAligner::initialise()
 	{
 		int mysize = down_size + delta_size;
 		mysize -= mysize%2; //make even in case it is not already
-		if (mysize <= ori_size)
+		if (mysize >= 2 && mysize <= ori_size)
 		{
 			float myangpix = angpix * (float)ori_size/(float)mysize;
 			float mydiv = (2. * crossover_distance) / myangpix;
@@ -282,6 +295,9 @@ void HelixAligner::initialise()
 		}
 	}
 	std::cout <<     " *** best_angpix= " << down_angpix << " rectangles xsize= " << (2. * crossover_distance)/down_angpix << std::endl;
+
+	if (best_size <= 0 || down_angpix <= 0.)
+		REPORT_ERROR("ERROR: could not determine a valid downsampled box size (check --maxres and --search_size).");
 
 	down_size = best_size;
 	yrect  = ROUND(ori_size * angpix/down_angpix);
@@ -309,7 +325,12 @@ void HelixAligner::initialise()
 void HelixAligner::readImages()
 {
 
-	MD.read(fn_imgs);
+	ObservationModel obsModel;
+	ObservationModel::loadSafely(fn_imgs, obsModel, MD, "particles", 0, false);
+	if (MD.numberOfObjects() == 0)
+		MD.read(fn_imgs, "model_classes");
+	if (MD.numberOfObjects() == 0)
+		MD.read(fn_imgs);
 
 	if (verb > 0)
 	{
@@ -715,7 +736,7 @@ void HelixAligner::initialiseClasses()
 				DIRECT_A2D_ELEM(model.Aref[0], i, j) = DIRECT_A1D_ELEM(myline, i);
 	    }
 
-#define DEBUGREC2D
+//#define DEBUGREC2D
 #ifdef DEBUGREC2D
 	    Image<RFLOAT> It;
 	    It()=model.Aref[0];

@@ -251,9 +251,8 @@ DataType parseMRCHeader(MRChead *header, long int img_select,  bool isStack=fals
 */
 int readMRC(long int img_select, bool isStack=false, const FileName &name="")
 {
-#undef DEBUG
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
 	printf("DEBUG readMRC: Reading MRC file\n");
 #endif
 
@@ -269,10 +268,9 @@ int readMRC(long int img_select, bool isStack=false, const FileName &name="")
 		return 0;
 	}
 
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
 	MDMainHeader.write(std::cerr);
-	MD[0].write(std::cerr);
 #endif
 
 	freeMemory(header, sizeof(MRChead));
@@ -422,14 +420,22 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 		const bool has_avg = MDMainHeader.getValue(EMDL_IMAGE_STATS_AVG, hdr_avg);
 		const bool has_std = MDMainHeader.getValue(EMDL_IMAGE_STATS_STDDEV, hdr_std);
 
+		const bool clamp_f16 = (output_type == Float16);
+		auto clampF16 = [clamp_f16](double x) -> double {
+			if (!clamp_f16) return x;
+			if (x > 65504.0) return 65504.0;
+			if (x < -65504.0) return -65504.0;
+			return x;
+		};
+
 		if (!has_min || !has_max || !has_avg || !has_std)
 		{
 			const size_t n_tot = (size_t)NZYXSIZE(data);
 			if (n_tot > 0)
 			{
 				const T *arr = MULTIDIM_ARRAY(data);
-				double s_min = (double)arr[0];
-				double s_max = (double)arr[0];
+				double s_min = clampF16((double)arr[0]);
+				double s_max = s_min;
 				double s_sum = 0.0;
 				double s_sum2 = 0.0;
 				const bool use_omp_stats = (n_tot >= 262144)
@@ -440,7 +446,7 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 				#pragma omp parallel for schedule(static) reduction(min:s_min) reduction(max:s_max) reduction(+:s_sum,s_sum2) if(use_omp_stats)
 				for (size_t i = 0; i < n_tot; i++)
 				{
-					const double v = (double)arr[i];
+					const double v = clampF16((double)arr[i]);
 					if (v < s_min) s_min = v;
 					if (v > s_max) s_max = v;
 					s_sum += v;
@@ -459,6 +465,12 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 				if (!has_avg) hdr_avg = (RFLOAT)avg_val;
 				if (!has_std) hdr_std = (RFLOAT)std_val;
 			}
+		}
+
+		if (clamp_f16)
+		{
+			hdr_min = (RFLOAT)clampF16((double)hdr_min);
+			hdr_max = (RFLOAT)clampF16((double)hdr_max);
 		}
 
 		header->amin  = (float)hdr_min;
@@ -523,8 +535,8 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 	datasize_n = Xdim * Ydim * Zdim;
 	datasize = datasize_n * gettypesize(output_type);
 
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
 	printf("DEBUG rwMRC: Offset = %ld,  Datasize_n = %ld\n", offset, datasize_n);
 #endif
 

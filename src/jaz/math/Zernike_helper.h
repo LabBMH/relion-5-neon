@@ -112,6 +112,10 @@ class ZernikeHelper
 		
 				void* allocateTempStorage() const;
 				void deallocateTempStorage(void* ts);
+				void deallocateTempStorage(void* ts) const override
+				{
+					delete static_cast<BufferedImage<double>*>(ts);
+				}
 		
 			private:
 		
@@ -136,6 +140,10 @@ class ZernikeHelper
 
 				void* allocateTempStorage() const;
 				void deallocateTempStorage(void* ts);
+				void deallocateTempStorage(void* ts) const override
+				{
+					delete static_cast<BufferedImage<double>*>(ts);
+				}
 
 			private:
 
@@ -163,6 +171,10 @@ class ZernikeHelper
 
 				void* allocateTempStorage() const;
 				void deallocateTempStorage(void* ts);
+				void deallocateTempStorage(void* ts) const
+				{
+					delete static_cast<BufferedImage<double>*>(ts);
+				}
 
 			private:
 

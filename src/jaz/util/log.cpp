@@ -2,7 +2,9 @@
 #include "ansi_codes.h"
 #include <src/time.h>
 #include <src/args.h>
+#include <src/filename.h>
 #include <algorithm>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 
@@ -112,16 +114,21 @@ void Log::readParams(IOParser &parser)
 		choices.push_back(make_pair("winter", make_pair(ANSI_SKY_BLUE_3_256, ANSI_PALE_YELLOW_2_256)));
 		choices.push_back(make_pair("monochrome", make_pair(ANSI_RESET, ANSI_RESET)));
 		
-		std::string homeDir = std::getenv("HOME");
-		std::string settingsDir = homeDir+"/.relion";
-		std::string settingsFile = settingsDir + "/theme.conf";
+		const char* homeEnv = std::getenv("HOME");
+		const bool hasHome = (homeEnv != nullptr && homeEnv[0] != '\0');
+		std::string homeDir = hasHome ? std::string(homeEnv) : std::string();
+		std::string settingsDir = hasHome ? (homeDir + "/.relion") : std::string();
+		std::string settingsFile = hasHome ? (settingsDir + "/theme.conf") : std::string();
 		
 		std::string defaultTheme = choices[0].first;
 		
-		std::ifstream file(settingsFile);
-		if (file)
+		if (hasHome)
 		{
-			file >> defaultTheme;
+			std::ifstream file(settingsFile);
+			if (file)
+			{
+				file >> defaultTheme;
+			}
 		}
 	
 		
@@ -197,7 +204,10 @@ void Log::readParams(IOParser &parser)
 				logger->warn("Unknown display theme " + themeStr + " found in " + settingsFile);
 				logger->extend("Reverting to '" + choices[0].first + "'");
 
-				saveSettingsFile(choices[0].first, settingsDir, settingsFile);
+				if (hasHome)
+				{
+					saveSettingsFile(choices[0].first, settingsDir, settingsFile);
+				}
 			}
 			else
 			{
@@ -207,7 +217,7 @@ void Log::readParams(IOParser &parser)
 		}
 		else
 		{
-			if (defaultTheme != themeStr)
+			if (defaultTheme != themeStr && hasHome)
 			{
 				logger->extend("");
 				logger->print("Saving theme choice '" + std::string(ANSI_BOLD) + themeStr 
@@ -223,20 +233,28 @@ void Log::readParams(IOParser &parser)
 
 void Log::saveSettingsFile(const std::string &contents, const std::string &directory, const std::string &file)
 {
-	int res0 = system((std::string("mkdir -p ")+directory).c_str());
+	if (directory.empty() || file.empty())
+	{
+		return;
+	}
 
-	if (res0)
+	if (mktree(directory) != 0)
 	{
 		logger->warn("Unable to create UI settings directory " + directory);
+		return;
 	}
-	else
-	{
-		int res1 = system((std::string("echo ")+contents+" > "+file).c_str());
 
-		if (res1)
-		{
-			logger->warn("Unable to write to UI settings file " + file);
-		}
+	std::ofstream ofs(file);
+	if (!ofs)
+	{
+		logger->warn("Unable to write to UI settings file " + file);
+		return;
+	}
+
+	ofs << contents << '\n';
+	if (!ofs.good())
+	{
+		logger->warn("Unable to write to UI settings file " + file);
 	}
 }
 

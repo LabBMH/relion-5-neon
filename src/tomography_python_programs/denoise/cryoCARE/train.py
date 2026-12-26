@@ -175,10 +175,14 @@ def cryoCARE_train(
         )
 
         extract_conf = training_dir / f"{TRAIN_DATA_CONFIG_PREFIX}.json"
+        child_env = os.environ.copy()
+        child_env['LC_ALL'] = 'C'
+        child_env['LC_NUMERIC'] = 'C'
         subprocess.run(
             [extract_train_data_executable, "--conf", str(extract_conf)],
             check=True,
             stderr=subprocess.STDOUT,
+            env=child_env,
         )
 
         train_config_json = generate_train_config_json(
@@ -198,6 +202,7 @@ def cryoCARE_train(
         subprocess.run(
             [train_executable, "--conf", str(train_conf)],
             check=True,
+            env=child_env,
         )
 
         if local_stage_dir is not None:

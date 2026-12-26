@@ -265,9 +265,15 @@ void TemplatePickerProgram::pick(
 	const int wh = w / 2 + 1;
 	const int h = tomogram.stack.ydim;
 	const int fc = tomogram.frameCount;
-	const int ba = tomogram.optics.pixelSize * s;
+	const double ba = tomogram.optics.pixelSize * static_cast<double>(s);
 
-	const d4Matrix P_ref = Euler::anglesToMatrix4(rot, tilt, psi);
+	if (s > w || s > h)
+	{
+		REPORT_ERROR_STR("TemplatePickerProgram::pick: template size (" << s
+			<< ") exceeds tilt-series frame size (" << w << "x" << h << ").");
+	}
+
+	const d4Matrix P_ref(Euler::anglesToMatrix3(rot, tilt, psi));
 
 
 	std::vector<BufferedImage<fComplex>> prediction2D_small_FS(
@@ -324,7 +330,7 @@ void TemplatePickerProgram::pick(
 		for (int x = 0; x < s; x++)
 		{
 			const int xx = x < s/2? x : w + x - s;
-			const int yy = y < s/2? y : w + y - s;
+			const int yy = y < s/2? y : h + y - s;
 
 			predictions2D_large_RS[th](xx,yy) = prediction2D_small_RS[th](x,y);
 		}

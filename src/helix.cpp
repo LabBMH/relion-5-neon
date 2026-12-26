@@ -23,6 +23,7 @@
 #include "src/acc/cuda/cuda_helix.h"
 #include <atomic>
 #include <cstring>
+#include <exception>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -492,21 +493,35 @@ bool localSearchHelicalSymmetry(
 				&& !omp_in_parallel()
 #endif
 				;
+			std::exception_ptr omp_exc = nullptr;
 			#pragma omp parallel for schedule(dynamic, 1) if(par_cand)
 			for (size_t idx = 0; idx < new_ids.size(); idx++)
 			{
+				if (omp_exc) continue;
 				const int ii = new_ids[idx];
 				int local_nv = 0;
-				calcCCofHelicalSymmetry(
-						v,
-						r_min_pix,
-						r_max_pix,
-						z_percentage,
-						helical_symmetry_list[ii].rise_pix,
-						helical_symmetry_list[ii].twist_deg,
-						helical_symmetry_list[ii].dev,
-						local_nv);
+				try
+				{
+					calcCCofHelicalSymmetry(
+							v,
+							r_min_pix,
+							r_max_pix,
+							z_percentage,
+							helical_symmetry_list[ii].rise_pix,
+							helical_symmetry_list[ii].twist_deg,
+							helical_symmetry_list[ii].dev,
+							local_nv);
+				}
+				catch (...)
+				{
+					#pragma omp critical(localSearchHelicalSymmetry_exc)
+					{
+						if (!omp_exc) omp_exc = std::current_exception();
+					}
+				}
 			}
+			if (omp_exc)
+				std::rethrow_exception(omp_exc);
 		}
 
 		best_dev = (1e30);
@@ -586,6 +601,8 @@ bool localSearchHelicalSymmetry(
 				{
 					this_iter_not_converged = true;
 					rise_local_min_pix = rise_refined_pix - ((RFLOAT)(iter_not_converged) + 3.) * rise_step_pix;
+					if (rise_local_min_pix <= (RFLOAT)1e-4)
+						rise_local_min_pix = std::min<RFLOAT>(rise_min_pix, std::max<RFLOAT>(rise_refined_pix * (RFLOAT)0.5, (RFLOAT)1e-4));
 					rise_local_max_pix = rise_refined_pix + ((RFLOAT)(iter_not_converged) + 3.) * rise_step_pix;
 				}
 			}
@@ -621,6 +638,8 @@ bool localSearchHelicalSymmetry(
 		if (search_rise)
 		{
 			rise_local_min_pix = rise_refined_pix - rise_step_pix;
+			if (rise_local_min_pix <= (RFLOAT)1e-4)
+				rise_local_min_pix = std::min<RFLOAT>(rise_min_pix, std::max<RFLOAT>(rise_refined_pix * (RFLOAT)0.5, (RFLOAT)1e-4));
 			rise_local_max_pix = rise_refined_pix + rise_step_pix;
 		}
 		if (search_twist)

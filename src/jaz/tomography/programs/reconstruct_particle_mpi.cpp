@@ -22,6 +22,9 @@
 #endif
 #include <src/time.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <dirent.h>
 #include <iostream>
 #include <limits>
 
@@ -442,10 +445,35 @@ void ReconstructParticleProgramMpi::run()
 
 	if (node->rank == 0)
 	{
-		// Delete temporary files (or try to; no error checking intentional)
-		if (system(("rm -rf " + tmpOutRootBase + "*.mrc " + tmpOutRootBase + "*.meta").c_str()))
-			std::cerr << "WARNING: deleting temporary files in folder " << tmpOutRootBase <<
-			" failed." << std::endl;
+		// Delete temporary files safely without shell invocation
+		const size_t slash = tmpOutRootBase.find_last_of('/');
+		const std::string dirPath = (slash == std::string::npos) ? std::string(".") : tmpOutRootBase.substr(0, slash);
+		const std::string prefix = (slash == std::string::npos) ? tmpOutRootBase : tmpOutRootBase.substr(slash + 1);
+		DIR* dir = ::opendir(dirPath.c_str());
+		if (dir != nullptr)
+		{
+			bool any_failed = false;
+			struct dirent* ent = nullptr;
+			while ((ent = ::readdir(dir)) != nullptr)
+			{
+				const std::string name(ent->d_name);
+				if (name.size() < prefix.size() || name.compare(0, prefix.size(), prefix) != 0)
+					continue;
+				const bool is_mrc = (name.size() >= 4 && name.compare(name.size() - 4, 4, ".mrc") == 0);
+				const bool is_meta = (name.size() >= 5 && name.compare(name.size() - 5, 5, ".meta") == 0);
+				if (!is_mrc && !is_meta)
+					continue;
+				const std::string fullPath = dirPath + "/" + name;
+				if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
+					any_failed = true;
+			}
+			::closedir(dir);
+			if (any_failed)
+			{
+				std::cerr << "WARNING: deleting temporary files in folder " << tmpOutRootBase
+				          << " failed." << std::endl;
+			}
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 
 set(TBB_PREFIX tbb2020U3)
-set(TBB_EXTERNAL_PATH "${CMAKE_SOURCE_DIR}/external/tbb")
+set(TBB_EXTERNAL_PATH "${CMAKE_BINARY_DIR}/external/tbb")
 
 ## ------------------------------------------------------------- PREVIOUS EXT LIBS? --
 

@@ -269,12 +269,11 @@ public:
 		out[13] = (lowpass_filtered_img_minval - feature_normalization_global_mean[13]) / feature_normalization_global_stddev[13];
 		out[14] = (lowpass_filtered_img_maxval - feature_normalization_global_mean[14]) / feature_normalization_global_stddev[14];
 
-		out[15] = (granulo[0] - feature_normalization_global_granulo_mean[0]) / feature_normalization_global_granulo_stddev[0];
-		out[16] = (granulo[1] - feature_normalization_global_granulo_mean[1]) / feature_normalization_global_granulo_stddev[1];
-		out[17] = (granulo[2] - feature_normalization_global_granulo_mean[2]) / feature_normalization_global_granulo_stddev[2];
-		out[18] = (granulo[3] - feature_normalization_global_granulo_mean[3]) / feature_normalization_global_granulo_stddev[3];
-		out[19] = (granulo[4] - feature_normalization_global_granulo_mean[4]) / feature_normalization_global_granulo_stddev[4];
-		out[20] = (granulo[5] - feature_normalization_global_granulo_mean[5]) / feature_normalization_global_granulo_stddev[5];
+		for (int g = 0; g < 6; g++)
+		{
+			const float gv = (g < (int)granulo.size()) ? static_cast<float>(granulo[g]) : 0.0f;
+			out[15 + g] = (gv - feature_normalization_global_granulo_mean[g]) / feature_normalization_global_granulo_stddev[g];
+		}
 
 		if (feature_normalization_local_ps_stddev < 1e-10)
 		{

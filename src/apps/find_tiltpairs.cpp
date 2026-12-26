@@ -17,6 +17,7 @@
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
+#include <algorithm>
 #include <src/args.h>
 #include <src/strings.h>
 #include <src/funcs.h>
@@ -103,17 +104,17 @@ public:
 		// By default search the entire micrograph
 		x0 = XMIPP_MAX(x0, -size);
 		xF = XMIPP_MIN(xF, size);
-		// By default use a xStep of one third the accuracy
-		if (xStep < 0)
-			xStep = acc / 3;
+		// By default use a xStep of one third the accuracy (clamped >= 1 to avoid SIGFPE)
+		if (xStep <= 0)
+			xStep = std::max(1, (int)(acc / 3));
 
 		// By default treat y search in the same way as the x-search
 		if (y0 == -99999)
 			y0 = x0;
 		if (yF == 99999)
 			yF = xF;
-		if (yStep < 0)
-			yStep = xStep;
+		if (yStep <= 0)
+			yStep = std::max(1, xStep);
 
 		// Done reading, now fill p_unt and p_til
 		MDunt.read(fn_unt);

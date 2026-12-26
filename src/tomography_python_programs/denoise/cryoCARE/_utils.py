@@ -42,14 +42,18 @@ def create_denoising_directory_structure(
     return training_dir, tomogram_dir, tilt_series_dir
     
 def parse_training_tomograms(
-        training_tomograms: str
-) -> List:
+        training_tomograms: Optional[str]
+) -> List[str]:
     """
     Reads the string given to the CLI to ascertain which tomograms to train on. String should
     be a list of : separated tomograms (name from rlnTomoName)
     """
-    training_tomograms = training_tomograms.strip().split(':')
-    return training_tomograms
+    if training_tomograms is None:
+        return []
+    cleaned = training_tomograms.strip()
+    if not cleaned:
+        return []
+    return [t.strip() for t in cleaned.split(':') if t.strip()]
 
 def generate_training_tomograms_star(
         global_star: pd.DataFrame,
@@ -58,6 +62,8 @@ def generate_training_tomograms_star(
     """
     Generates a pandas dataframe of the tomograms the user has selected for training in global star format
     """
+    if not training_tomograms:
+        return global_star
     training_tomograms_idx = pd.DataFrame(global_star.rlnTomoName.tolist()).isin(training_tomograms).values
     if not any(training_tomograms_idx):
         e = f"Could not user specified training tomograms ({', '.join(str(x) for x in training_tomograms)}) in tomogram star file"
@@ -131,7 +137,10 @@ def generate_train_config_json(
     }
     if gpu is not None:
         if isinstance(gpu, (list, tuple)):
-            train_config_json["gpu_id"] = [int(g) for g in gpu]
+            if len(gpu) == 1:
+                train_config_json["gpu_id"] = int(gpu[0])
+            elif len(gpu) > 1:
+                train_config_json["gpu_id"] = [int(g) for g in gpu]
         else:
             train_config_json["gpu_id"] = int(gpu)
     return train_config_json
@@ -158,7 +167,8 @@ def generate_predict_json(
     }
     if gpu is not None:
         if isinstance(gpu, (list, tuple)):
-            predict_json["gpu_id"] = [int(g) for g in gpu]
+            if len(gpu) > 0:
+                predict_json["gpu_id"] = int(gpu[0])
         else:
             predict_json["gpu_id"] = int(gpu)
     return predict_json
@@ -194,14 +204,26 @@ def add_denoised_tomo_to_global_star(
     """
     Adds location of the denoise tomogram to the global star file.
     """
-    if tomo_name == None:
-        global_star['rlnTomoReconstructedTomogramDenoised'] = global_star.apply(lambda x: f'{tomogram_dir}/rec_{x["rlnTomoName"]}.mrc', axis=1)
+    if tomo_name is None:
+        global_star['rlnTomoReconstructedTomogramDenoised'] = global_star.apply(
+            lambda x: f'{tomogram_dir}/rec_{x["rlnTomoName"]}.mrc', axis=1
+        )
         return global_star
     else:
+        mask = global_star['rlnTomoName'] == tomo_name
+        if not mask.any():
+            raise RuntimeError(f"Could not find tomogram rlnTomoName {tomo_name} in tomogram star file")
         if 'rlnTomoReconstructedTomogramDenoised' not in global_star.columns:
-            global_star['rlnTomoReconstructedTomogramDenoised'] = 'N/A'  
-        global_star.loc[global_star.rlnTomoName == tomo_name, 'rlnTomoReconstructedTomogramDenoised'] = f"{tomogram_dir}/rec_{global_star.loc[global_star.rlnTomoName == tomo_name, 'rlnTomoName'].values[0]}.mrc"
-        return global_star
+            global_star['rlnTomoReconstructedTomogramDenoised'] = pd.NA
+        global_star.loc[mask, 'rlnTomoReconstructedTomogramDenoised'] = [
+            f"{tomogram_dir}/rec_{name}.mrc"
+            for name in global_star.loc[mask, 'rlnTomoName']
+        ]
+        valid = (
+            global_star['rlnTomoReconstructedTomogramDenoised'].notna()
+            & (global_star['rlnTomoReconstructedTomogramDenoised'].astype(str) != 'N/A')
+        )
+        return global_star.loc[valid].reset_index(drop=True)
     
 def save_global_star(
         global_star: pd.DataFrame,

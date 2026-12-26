@@ -10345,41 +10345,54 @@ void MlOptimiser::maximizationOtherParameters()
         // TODO! Avoid extremities in scale estimates, because they lead to catastrophic events and instabilities in refinement
         // Let's exclude anything bigger than 5x the median or smaller than 1/5 of the median...
         // Use the median instead of the mean, because it is much more robust to outliers.
-        std::vector<RFLOAT> sorted = mymodel.scale_correction;
-        std::sort(sorted.begin(), sorted.end());
-        RFLOAT median = sorted[mymodel.nr_groups / 2];
+        std::vector<RFLOAT> sorted;
+        sorted.reserve(mymodel.nr_groups);
+        for (int igroup = 0; igroup < mymodel.nr_groups; igroup++)
+        {
+            if (std::isfinite(mymodel.scale_correction[igroup]) && mymodel.scale_correction[igroup] > (RFLOAT)0.)
+                sorted.push_back(mymodel.scale_correction[igroup]);
+        }
+        RFLOAT median = (RFLOAT)1.;
+        if (!sorted.empty())
+        {
+            std::sort(sorted.begin(), sorted.end());
+            median = sorted[sorted.size() / 2];
+        }
 
         RFLOAT avg_scale_correction = 0., nr_part = 0.;
         for (int igroup = 0; igroup < mymodel.nr_groups; igroup++)
         {
 
-            if (mymodel.scale_correction[igroup] > 5. * median)
-                mymodel.scale_correction[igroup] = 5. * median;
-            else if (mymodel.scale_correction[igroup] < median / 5.)
+            if (!std::isfinite(mymodel.scale_correction[igroup]) || mymodel.scale_correction[igroup] < median / 5.)
                 mymodel.scale_correction[igroup] =  median / 5.;
+            else if (mymodel.scale_correction[igroup] > 5. * median)
+                mymodel.scale_correction[igroup] = 5. * median;
 
             avg_scale_correction += (RFLOAT)(mymodel.nr_particles_per_group[igroup]) * mymodel.scale_correction[igroup];
             nr_part += (RFLOAT)(mymodel.nr_particles_per_group[igroup]);
         }
 
         // Constrain average scale_correction to one.
-        avg_scale_correction /= nr_part;
-        for (int igroup = 0; igroup < mymodel.nr_groups; igroup++)
+        if (nr_part > (RFLOAT)0. && avg_scale_correction > (RFLOAT)0. && std::isfinite(avg_scale_correction))
         {
-            mymodel.scale_correction[igroup] /= avg_scale_correction;
+            avg_scale_correction /= nr_part;
+            for (int igroup = 0; igroup < mymodel.nr_groups; igroup++)
+            {
+                mymodel.scale_correction[igroup] /= avg_scale_correction;
 //#define DEBUG_UPDATE_SCALE
 #ifdef DEBUG_UPDATE_SCALE
-            if (verb > 0)
-            {
-                std::cerr<< "Group "<<igroup+1<<": scale_correction= "<<mymodel.scale_correction[igroup]<<std::endl;
-                for (int i = 0; i < XSIZE(wsum_model.wsum_reference_power[igroup]); i++)
-                    if (wsum_model.wsum_reference_power[igroup](i)> 0.)
-                        std::cerr << " i= " << i << " XA= " << wsum_model.wsum_signal_product[igroup](i)
-                                            << " A2= " << wsum_model.wsum_reference_power[igroup](i)
-                                            << " XA/A2= " << wsum_model.wsum_signal_product[igroup](i)/wsum_model.wsum_reference_power[igroup](i) << std::endl;
+                if (verb > 0)
+                {
+                    std::cerr<< "Group "<<igroup+1<<": scale_correction= "<<mymodel.scale_correction[igroup]<<std::endl;
+                    for (int i = 0; i < XSIZE(wsum_model.wsum_reference_power[igroup]); i++)
+                        if (wsum_model.wsum_reference_power[igroup](i)> 0.)
+                            std::cerr << " i= " << i << " XA= " << wsum_model.wsum_signal_product[igroup](i)
+                                                << " A2= " << wsum_model.wsum_reference_power[igroup](i)
+                                                << " XA/A2= " << wsum_model.wsum_signal_product[igroup](i)/wsum_model.wsum_reference_power[igroup](i) << std::endl;
 
-            }
+                }
 #endif
+            }
         }
 
     }
@@ -11332,6 +11345,15 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                                                                exp_pointer_psi_nonzeroprior, exp_psi_prior, false, 3.,
                                                                mymodel.sigma_tilt_bodies[ibody], mymodel.sigma_psi_bodies[ibody]);
 
+        long int nr_orients = sampling.NrDirections(0, &exp_pointer_dir_nonzeroprior) * sampling.NrPsiSamplings(0, &exp_pointer_psi_nonzeroprior);
+        if (nr_orients == 0)
+        {
+            std::cerr << " ibody= " << ibody + 1
+                      << " sampling.NrDirections()= " << sampling.NrDirections(0, &exp_pointer_dir_nonzeroprior)
+                      << " sampling.NrPsiSamplings()= " << sampling.NrPsiSamplings(0, &exp_pointer_psi_nonzeroprior) << std::endl;
+            REPORT_ERROR("Zero orientations fall within the local angular search. Increase the sigma-value(s) on the orientations!");
+        }
+
     }
     else if (mymodel.orientational_prior_mode != NOPRIOR && !(do_skip_align || do_skip_rotate || do_only_sample_tilt))
     {
@@ -12141,18 +12163,45 @@ void MlOptimiser::getFourierTransformsAndCtfs(
                 } // end if obody != ibody
             } // end for obody
 
-            // Now that we have all the summed projections of the obodies, apply CTF, masks etc
-            // Apply the CTF to this reference projection
+            // Now that we have all the summed projections of the obodies, apply CTF, group scale, masks etc.
+            // STOCK-S1-05: exp_Fimg and exp_Fimg_nomask were ALREADY demodulatePhase()-d and divideByMtf()-ed
+            // above, and carry group scale_correction[group_id] when do_scale_correction is active.
+            // Preserve upstream Stock 5.1.1 behavior when RELION_STOCK_PARITY=1 or RELION_MULTIBODY_STOCK_BUG_COMPAT=1.
+            const bool mb_stock_compat = neon_env::stockParity() ||
+                NEON_ENV_CACHED_FLAG_NOPARITY("RELION_MULTIBODY_STOCK_BUG_COMPAT", false);
+            const RFLOAT mb_grp_scale = (!mb_stock_compat && do_scale_correction &&
+                                         group_id >= 0 && group_id < (int)mymodel.scale_correction.size())
+                ? XMIPP_MAX((RFLOAT)0.001, mymodel.scale_correction[group_id]) : (RFLOAT)1.0;
             if (do_ctf_correction)
+            {
+                if (mb_grp_scale != (RFLOAT)1.0)
+                {
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
+                    {
+                        DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(exp_Fctf[img_id], n) * mb_grp_scale;
+                    }
+                }
+                else
+                {
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
+                    {
+                        DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(exp_Fctf[img_id], n);
+                    }
+                }
+
+                if (mb_stock_compat)
+                {
+                    // Legacy Stock 5.1.1 compat: double-apply phase modulation and MTF multiplication
+                    mydata.obsModel.demodulatePhase(optics_group, Fsum_obody, true); // true means do_modulate_instead
+                    mydata.obsModel.divideByMtf(optics_group, Fsum_obody, true); // true means do_multiply_instead
+                }
+            }
+            else if (mb_grp_scale != (RFLOAT)1.0)
             {
                 FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fsum_obody)
                 {
-                    DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= DIRECT_MULTIDIM_ELEM(exp_Fctf[img_id], n);
+                    DIRECT_MULTIDIM_ELEM(Fsum_obody, n) *= mb_grp_scale;
                 }
-
-                // Also do phase modulation, for beam tilt correction and other asymmetric aberrations
-                mydata.obsModel.demodulatePhase(optics_group, Fsum_obody, true); // true means do_modulate_instead
-                mydata.obsModel.divideByMtf(optics_group, Fsum_obody, true); // true means do_multiply_instead
             }
 
             // Subtract the other-body FT from the current image FT
@@ -12270,7 +12319,7 @@ void MlOptimiser::getFourierTransformsAndCtfs(
 #endif
             const bool apply_sub_ctf = (do_ctf_correction && refs_are_ctf_corrected);
             const RFLOAT grp_scale = (do_scale_correction && group_id >= 0 && group_id < (int)mymodel.scale_correction.size())
-                ? mymodel.scale_correction[group_id] : (RFLOAT)1.0;
+                ? XMIPP_MAX((RFLOAT)0.001, mymodel.scale_correction[group_id]) : (RFLOAT)1.0;
             const RFLOAT sub_scalar = grp_scale * pps_kfac;
             if (apply_sub_ctf || sub_scalar != (RFLOAT)1.0)
             {
@@ -14291,10 +14340,48 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 if (mymodel.data_dim == 3 || mydata.is_tomo)
                     myprior_z = ZZ(exp_prior);
             }
+            const bool offset_zero_fix = (!neon_env::stockParity() && !relionHelixStockBugCompat() && my_sigma2_offset_x < 0.0001);
+            RFLOAT min_off_dist2_mean = LARGE_NUMBER;
+            if (offset_zero_fix)
+            {
+                for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++)
+                {
+                    RFLOAT offset_x = old_offset_x + sampling.translations_x[itrans];
+                    RFLOAT offset_y = old_offset_y + sampling.translations_y[itrans];
+                    RFLOAT d2 = 0.;
+                    if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                        d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                    d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    {
+                        RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                        if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                            d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                    }
+                    if (d2 < min_off_dist2_mean)
+                        min_off_dist2_mean = d2;
+                }
+            }
             for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++)
             {
                 RFLOAT offset_x = old_offset_x + sampling.translations_x[itrans];
                 RFLOAT offset_y = old_offset_y + sampling.translations_y[itrans];
+                if (offset_zero_fix)
+                {
+                    RFLOAT d2 = 0.;
+                    if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                        d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                    d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    {
+                        RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                        if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                            d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                    }
+                    pdf_offset_mean += (d2 > min_off_dist2_mean + (RFLOAT)1e-6) ? (RFLOAT)0. : (RFLOAT)1.;
+                    pdf_offset_count ++;
+                    continue;
+                }
                 RFLOAT tdiff2 = 0.;
                 if ( (!do_helical_refine) || (ignore_helical_symmetry) )
                     tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
@@ -14371,6 +14458,29 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 }
             }
 
+            const bool offset_zero_fix_c = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            RFLOAT min_off_dist2_c = LARGE_NUMBER;
+            if (offset_zero_fix_c)
+            {
+                for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++)
+                {
+                    const RFLOAT offset_x = old_offset_x + sampling.translations_x[itrans];
+                    const RFLOAT offset_y = old_offset_y + sampling.translations_y[itrans];
+                    RFLOAT d2 = 0.;
+                    if ((!do_helical_refine) || (ignore_helical_symmetry))
+                        d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                    d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    {
+                        const RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                        if ((!do_helical_refine) || (ignore_helical_symmetry))
+                            d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                    }
+                    if (d2 < min_off_dist2_c)
+                        min_off_dist2_c = d2;
+                }
+            }
+
             if (hoist_pdf_offset)
             {
                 const long int ntr = exp_itrans_max - exp_itrans_min + 1;
@@ -14380,18 +14490,36 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 {
                     const RFLOAT offset_x = old_offset_x + sampling.translations_x[itrans];
                     const RFLOAT offset_y = old_offset_y + sampling.translations_y[itrans];
-                    RFLOAT tdiff2 = 0.;
-                    if ((!do_helical_refine) || (ignore_helical_symmetry))
-                        tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
-                    tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
-                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    RFLOAT po;
+                    if (offset_zero_fix_c)
                     {
-                        const RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                        RFLOAT d2 = 0.;
                         if ((!do_helical_refine) || (ignore_helical_symmetry))
-                            tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+                            d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                        d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                        if (mymodel.data_dim == 3 || mydata.is_tomo)
+                        {
+                            const RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                            if ((!do_helical_refine) || (ignore_helical_symmetry))
+                                d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                        }
+                        po = (d2 > min_off_dist2_c + (RFLOAT)1e-6) ? (RFLOAT)0. : (RFLOAT)1.;
                     }
-                    tdiff2 *= pix2;
-                    RFLOAT po = (my_sigma2_offset_x < 0.0001) ? ((tdiff2 > 0.) ? (RFLOAT)0. : (RFLOAT)1.) : (exp(tdiff2) / my_offset_norm);
+                    else
+                    {
+                        RFLOAT tdiff2 = 0.;
+                        if ((!do_helical_refine) || (ignore_helical_symmetry))
+                            tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
+                        tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
+                        if (mymodel.data_dim == 3 || mydata.is_tomo)
+                        {
+                            const RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                            if ((!do_helical_refine) || (ignore_helical_symmetry))
+                                tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+                        }
+                        tdiff2 *= pix2;
+                        po = (my_sigma2_offset_x < 0.0001) ? ((tdiff2 > 0.) ? (RFLOAT)0. : (RFLOAT)1.) : (exp(tdiff2) / my_offset_norm);
+                    }
                     if (pdf_offset_mean > 0.)
                         po /= pdf_offset_mean;
                     hoisted_pdf_offset[(size_t)(itrans - exp_itrans_min)] = po;
@@ -14452,21 +14580,38 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                             }
                             RFLOAT offset_x = old_offset_x + sampling.translations_x[itrans];
                             RFLOAT offset_y = old_offset_y + sampling.translations_y[itrans];
-                            RFLOAT tdiff2 = 0.;
-                            if ( (!do_helical_refine) || (ignore_helical_symmetry) )
-                                tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
-                            tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
-                            if (mymodel.data_dim == 3 || mydata.is_tomo)
+                            if (offset_zero_fix_c)
                             {
-                                RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                                RFLOAT d2 = 0.;
                                 if ( (!do_helical_refine) || (ignore_helical_symmetry) )
-                                    tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+                                    d2 += (offset_x - myprior_x) * (offset_x - myprior_x);
+                                d2 += (offset_y - myprior_y) * (offset_y - myprior_y);
+                                if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                {
+                                    RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                                    if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                                        d2 += (offset_z - myprior_z) * (offset_z - myprior_z);
+                                }
+                                pdf_offset = (d2 > min_off_dist2_c + (RFLOAT)1e-6) ? (RFLOAT)0. : (RFLOAT)1.;
                             }
-                            tdiff2 *= my_pixel_size * my_pixel_size;
-                            if (my_sigma2_offset_x < 0.0001)
-                                pdf_offset = ( tdiff2 > 0.) ? 0. : 1.;
                             else
-                                pdf_offset = exp ( tdiff2 ) / my_offset_norm;
+                            {
+                                RFLOAT tdiff2 = 0.;
+                                if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                                    tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
+                                tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * my_sigma2_offset_y);
+                                if (mymodel.data_dim == 3 || mydata.is_tomo)
+                                {
+                                    RFLOAT offset_z = old_offset_z + sampling.translations_z[itrans];
+                                    if ( (!do_helical_refine) || (ignore_helical_symmetry) )
+                                        tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
+                                }
+                                tdiff2 *= my_pixel_size * my_pixel_size;
+                                if (my_sigma2_offset_x < 0.0001)
+                                    pdf_offset = ( tdiff2 > 0.) ? 0. : 1.;
+                                else
+                                    pdf_offset = exp ( tdiff2 ) / my_offset_norm;
+                            }
                             if (pdf_offset_mean > 0.)
                                 pdf_offset /= pdf_offset_mean;
                         }
@@ -16065,9 +16210,10 @@ void MlOptimiser::storeWeightedSums(long int part_id, int ibody,
     // Store weighted sums for scale_correction
     if (do_scale_correction)
     {
-        // Divide XA by the old scale_correction and AA by the square of that, because was incorporated into Fctf
-        exp_wsum_scale_correction_XA /= mymodel.scale_correction[group_id];
-        exp_wsum_scale_correction_AA/= mymodel.scale_correction[group_id] * mymodel.scale_correction[group_id];
+        // Divide XA by the same clamped scale_correction (>= 0.001) that scaled Fref
+        const RFLOAT sc_div = XMIPP_MAX((RFLOAT)0.001, clamped_myscale);
+        exp_wsum_scale_correction_XA /= sc_div;
+        exp_wsum_scale_correction_AA /= sc_div * sc_div;
 
         thr_wsum_signal_product_spectra += exp_wsum_scale_correction_XA;
         thr_wsum_reference_power_spectra += exp_wsum_scale_correction_AA;

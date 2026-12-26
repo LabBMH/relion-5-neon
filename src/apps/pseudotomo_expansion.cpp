@@ -58,7 +58,7 @@ class pseudotomo_expansion
         data.read(fn_part, fn_tomo, fn_motion);
 
         if (!data.is_tomo)
-            throw std::runtime_error("Input not Tomography dataset");
+            REPORT_ERROR("Input not Tomography dataset");
 
         ObservationModel obsModel;
         ObservationModel::loadSafely(fn_part, obsModel, input_part, "particles");
@@ -77,7 +77,7 @@ class pseudotomo_expansion
             size_t id = data.particles[part_id].id;
             MetaDataContainer* rowToCopy = input_part.getObject(id);
 
-            RFLOAT shift3d_x, shift3d_y, shift3d_z, rot, tilt, psi;
+            RFLOAT shift3d_x = 0.0, shift3d_y = 0.0, shift3d_z = 0.0, rot = 0.0, tilt = 0.0, psi = 0.0;
             Matrix2D<RFLOAT> A;
             std::string img_fn;
 
@@ -97,7 +97,7 @@ class pseudotomo_expansion
             for (int img_id = 0; img_id < data.particles[part_id].images.size(); img_id ++)
             {
                 md.addObject(rowToCopy);
-                md.setValue(EMDL_IMAGE_NAME, std::to_string(img_id) + "@" + img_fn);
+                md.setValue(EMDL_IMAGE_NAME, std::to_string(img_id + 1) + "@" + img_fn);
 
                 // CTF
                 md.setValue(EMDL_CTF_DEFOCUSU, data.particles[part_id].images[img_id].defU);
@@ -144,6 +144,11 @@ int main(int argc, char *argv[])
 	{
 		std::cerr << XE;
         exp.usage();
+		return RELION_EXIT_FAILURE;
+	}
+	catch (const std::exception& e)
+	{
+		std::cerr << "ERROR: " << e.what() << std::endl;
 		return RELION_EXIT_FAILURE;
 	}
 	return RELION_EXIT_SUCCESS;

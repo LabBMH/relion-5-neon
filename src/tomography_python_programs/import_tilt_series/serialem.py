@@ -1,3 +1,4 @@
+import glob
 import warnings
 from pathlib import Path
 from typing import Optional, List
@@ -80,9 +81,9 @@ def import_tilt_series_from_serial_em(
     console.log(f'Creating output directory at {tilt_series_directory}')
     tilt_series_directory.mkdir(parents=True, exist_ok=True)
 
-    # Get lists of necessary files
-    tilt_image_files = list(Path().glob(tilt_image_movie_pattern))
-    mdoc_files = sorted(list(Path().glob(mdoc_file_pattern)))
+    # Get lists of necessary files (glob.glob supports both relative and absolute patterns)
+    tilt_image_files = [Path(p) for p in sorted(glob.glob(tilt_image_movie_pattern))]
+    mdoc_files = [Path(p) for p in sorted(glob.glob(mdoc_file_pattern))]
     console.log(f'Found {len(mdoc_files)} mdoc files and {len(tilt_image_files)} image files.')
 
     # Raise error if no tilt images or mdocs found
@@ -98,22 +99,26 @@ def import_tilt_series_from_serial_em(
     ]
 
     # Following code validates the presence of tomogram_ids in
-    # tilt_image_files. If there's a mismatch the tomogram_ids list is updated
+    # tilt_image_files. Filter tomogram_ids and mdoc_files in lockstep.
     tilt_image_ids = [_utils.mdoc.construct_tomogram_id(tilt_image_file, prefix = '')
         for tilt_image_file in tilt_image_files
     ]
 
     base_names_tilt_image_ids = [Path(file).stem for file in tilt_image_ids]
 
-    matches = []
-    for item in tomogram_ids:
-        base_name = Path(item).stem
+    matched_tomogram_ids = []
+    matched_mdoc_files = []
+    for item, mdoc_file in zip(tomogram_ids, mdoc_files):
+        raw_id = _utils.mdoc.construct_tomogram_id(mdoc_file, prefix='')
+        base_name = Path(raw_id).stem
         for name in base_names_tilt_image_ids:
             if base_name in name:
-                matches.append(item)
+                matched_tomogram_ids.append(item)
+                matched_mdoc_files.append(mdoc_file)
                 break
 
-    tomogram_ids = matches
+    tomogram_ids = matched_tomogram_ids
+    mdoc_files = matched_mdoc_files
     #
 
     tilt_series_star_files = [

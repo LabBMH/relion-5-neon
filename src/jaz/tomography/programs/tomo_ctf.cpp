@@ -7,6 +7,7 @@
 #include <src/args.h>
 #include <src/jaz/gravis/t4Matrix.h>
 #include <src/jaz/tomography/tomo_ctf_find.h>
+#include <fstream>
 
 #include <omp.h>
 
@@ -42,10 +43,18 @@ void TomoCtfProgram::run()
 	tcf.findInitialCtf(10000.0, 60000.0, 100);
 	
 	std::vector<double> deltaF = tcf.findDefoci(10000.0, 60000.0, 100);
-	
-	/*for (int f = 0; f < stack.zdim; f++)
+
+	if (!outFn.empty())
 	{
-		std::cout << f << ": " << deltaF[f] << "\n";
-	}*/
+		std::ofstream ofs(outFn);
+		if (!ofs)
+		{
+			REPORT_ERROR("TomoCtfProgram::run: unable to write output file: " + outFn);
+		}
+		for (size_t f = 0; f < deltaF.size(); f++)
+		{
+			ofs << f << " " << deltaF[f] << "\n";
+		}
+	}
 	
 }

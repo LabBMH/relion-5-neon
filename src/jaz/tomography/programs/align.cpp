@@ -158,6 +158,20 @@ void AlignProgram::initialise(bool create_output_dir)
 {
 	RefinementProgram::init(create_output_dir);
 
+	if (do_motion || !shiftOnly || !globalShift)
+	{
+		const int s_act = static_cast<int>(boxSize * padding);
+		const int diam = static_cast<int>(2 * range * padding) + 6;
+		if (range < 0 || padding <= 0.0 || s_act < diam || (s_act - diam) / 2 < 0)
+		{
+			REPORT_ERROR_STR("relion_tomo_align: box size (--b " << boxSize
+				<< ") with padding (--pad " << padding
+				<< ") is too small for shift search range (--r " << range
+				<< "); require boxSize * padding >= 2 * range * padding + 6 (e.g. --b >= "
+				<< (2 * range + 7) << ").");
+		}
+	}
+
 	if (verbosity > 0)
 	{
 		Log::beginSection("Configuration");

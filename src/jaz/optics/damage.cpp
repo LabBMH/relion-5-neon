@@ -1,4 +1,5 @@
 #include "damage.h"
+#include <src/error.h>
 #include <src/jaz/image/power_spectrum.h>
 
 using namespace gravis;
@@ -103,6 +104,10 @@ void Damage::applyWeight(
 
 std::vector<double> Damage::criticalDamageVector(double pixelSize, int boxSize)
 {
+	if (boxSize <= 0 || !std::isfinite(pixelSize) || pixelSize <= 0.0)
+	{
+		REPORT_ERROR("Damage::criticalDamageVector: boxSize and pixelSize must be positive.");
+	}
 	const int sh = boxSize / 2 + 1;
 	
 	const double a = 0.245;
@@ -727,51 +732,71 @@ double Damage::sigma_to_B(double sigma, double angbox)
 BufferedImage<float> Damage::computeBfactorWeights(
         const std::vector<double>& bFacs, 
 		const std::vector<double>& aFacs, 
+		int boxSize, double pixelSize, 
+		bool normalize)
+{
+	if (boxSize <= 0 || !std::isfinite(pixelSize) || pixelSize <= 0.0)
+	{
+		REPORT_ERROR("Damage::computeBfactorWeights: boxSize and pixelSize must be positive.");
+	}
+	if (bFacs.size() != aFacs.size())
+	{
+		REPORT_ERROR("Damage::computeBfactorWeights: bFacs and aFacs must have equal length.");
+	}
+
+	const int s = boxSize;
+	const int sh = s / 2 + 1;
+	const int fc = static_cast<int>(bFacs.size());
+
+	BufferedImage<float> out(sh, s, fc);
+
+	const double p2a = 1.0 / (pixelSize * static_cast<double>(boxSize));
+	const double a = 4.0 * p2a * p2a;
+
+	for (int f = 0; f < fc; f++)
+	{
+		for (int y = 0; y < s; y++)
+		for (int x = 0; x < sh; x++)
+		{
+			const double yy = (y < s / 2) ? y : (y - s);
+			const double r2 = x * x + yy * yy;
+			out(x, y, f) = static_cast<float>(aFacs[f] * std::exp(a * bFacs[f] * r2));
+		}
+	}
+
+	if (normalize)
+	{
+		for (int y = 0; y < s; y++)
+		for (int x = 0; x < sh; x++)
+		{
+			double sum = 0.0;
+
+			for (int f = 0; f < fc; f++)
+			{
+				sum += out(x, y, f);
+			}
+
+			if (sum > 0.0)
+			{
+				for (int f = 0; f < fc; f++)
+				{
+					out(x, y, f) = static_cast<float>(out(x, y, f) / sum);
+				}
+			}
+		}
+	}
+
+	return out;
+}
+
+BufferedImage<float> Damage::computeBfactorWeights(
+        const std::vector<double>& bFacs, 
+		const std::vector<double>& aFacs, 
 		int boxSize, int pixelSize, 
 		bool normalize)
 {
-	const int s = boxSize;
-	const int sh = s/2 + 1;
-	
-    const int fc = bFacs.size();
-
-    BufferedImage<float> out(sh,s,fc);
-	
-	const double p2a = 1.0 / (pixelSize * boxSize);
-	const double a = 4.0 * p2a * p2a;
-
-    for (int f = 0; f < fc; f++)
-    {
-        for (int y = 0; y < s; y++)
-        for (int x = 0; x < sh; x++)
-        {
-            double yy = y < s/2? y : y - s;
-            double r2 = x*x + yy*yy;
-			
-			out(x,y,f) = aFacs[f] * exp(a * bFacs[f] * r2);
-        }
-    }
-
-    if (normalize)
-    {
-        for (int y = 0; y < s; y++)
-        for (int x = 0; x < sh; x++)
-        {
-            double sum = 0.0;
-
-            for (int f = 0; f < fc; f++)
-            {
-                sum += out(x,y,f);
-            }
-
-            for (int f = 0; f < fc; f++)
-            {
-                out(x,y,f) /= sum;
-            }
-        }
-    }
-
-	return out;
+	return computeBfactorWeights(
+		bFacs, aFacs, boxSize, static_cast<double>(pixelSize), normalize);
 }
 
 void Damage::renormalise(

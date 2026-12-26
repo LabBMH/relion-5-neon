@@ -13,6 +13,7 @@
 #include <src/jaz/optimization/nelder_mead.h>
 #include <src/jaz/optimization/gradient_descent.h>
 #include <src/jaz/optimization/lbfgs.h>
+#include <algorithm>
 #include <omp.h>
 
 
@@ -59,7 +60,9 @@ void FccProgram::run()
 	FCC3_sum.fill(0.0);
 
 	BufferedImage<double> FCC_by_t(sh, tc, 1);
+	FCC_by_t.fill(0.0);
 	BufferedImage<double> all_FCCs(sh, fc_max, tc);
+	all_FCCs.fill(0.0);
 
 	std::ofstream ofs0(outDir + "all_FCCs.dat");
 
@@ -96,12 +99,10 @@ void FccProgram::run()
 		BufferedImage<double> fcc = FCC::divide(FCC3);
 		fcc.write(tag + "_FCC.mrc");
 
-		FCC3_sum += FCC3;
-
 		BufferedImage<double> FCC3s = FCC::sumOverTime(FCC3);
 		BufferedImage<double> FCCs = FCC::divide(FCC3s);
 
-		const int fc = tomogram.frameCount;
+		const int fc = std::min<int>(std::min<int>(tomogram.frameCount, fc_max), static_cast<int>(FCC3.ydim));
 
 		for (int x = 0; x < sh; x++)
 		{
@@ -134,7 +135,7 @@ void FccProgram::run()
 
 				for (int x = 1; x < sh; x++)
 				{
-					scaleFactor(x,f) = FCC3(x,f,0) / FCC3(x,f,1);
+					scaleFactor(x,f) = (FCC3(x,f,1) != 0.0) ? (FCC3(x,f,0) / FCC3(x,f,1)) : 0.0;
 				}
 			}
 

@@ -8,7 +8,8 @@ using namespace gravis;
 int main(int argc, char *argv[])
 {
 	IOParser parser;
-	
+	try
+	{
 	parser.setCommandLine(argc, argv);
 	int gen_section = parser.addSection("General options");
 	
@@ -173,7 +174,12 @@ int main(int argc, char *argv[])
 	}
 	
 	out.write(outFn);
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
 	
-		
 	return RELION_EXIT_SUCCESS;	
 }

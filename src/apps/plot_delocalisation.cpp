@@ -14,7 +14,9 @@
 #include <src/jaz/single_particle/noise_helper.h>
 #include <src/jaz/single_particle/fftw_helper.h>
 
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 using namespace gravis;
 
@@ -44,7 +46,8 @@ int main(int argc, char *argv[])
 		threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		outPath = parser.getOption("--o", "Output path");
 
-        parser.checkForErrors();
+        if (parser.checkForErrors())
+            return RELION_EXIT_FAILURE;
     }
     catch (RelionError XE)
     {
@@ -53,10 +56,26 @@ int main(int argc, char *argv[])
         return RELION_EXIT_FAILURE;
     }
 
+	try
+	{
+	if (threads < 1) threads = 1;
+#ifdef _OPENMP
+	omp_set_num_threads(threads);
+#else
+	(void)threads;
+#endif
+
 	ObservationModel obsModel;	
 	MetaDataTable mdt0;
 	
 	ObservationModel::loadSafely(starFn, obsModel, mdt0);
+
+	if (optGroup < 0 || optGroup >= obsModel.numberOfOpticsGroups())
+	{
+		REPORT_ERROR("ERROR: --og " + integerToString(optGroup + 1) +
+		             " is out of range (valid optics groups: 1.." +
+		             integerToString(obsModel.numberOfOpticsGroups()) + ").");
+	}
 	
 	std::vector<MetaDataTable> allMdts = StackHelper::splitByMicrographName(mdt0);
 	
@@ -221,6 +240,12 @@ int main(int argc, char *argv[])
 	plot2D.SetYAxisTitle("fraction of pixels outside of box");
 	
 	plot2D.OutputPostScriptPlot(outPath+".eps");
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
 	
 	return RELION_EXIT_SUCCESS;
 }

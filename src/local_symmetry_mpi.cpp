@@ -116,8 +116,9 @@ void local_symmetry_parameters_mpi::run()
 				fn_parsed = fn_info_in + std::string(".") + fn_info_in_parsed_ext;
 				parseDMFormatMasksAndOperators(fn_info_in, fn_parsed);
 				readDMFormatMasksAndOperators(fn_parsed, fn_mask_list, op_list, angpix_image, true);
-                for (int i=0; i < op_list.size(); i++)
-                    weights[i].resize(op_list[i].size(), 1.);
+				weights.resize(op_list.size());
+				for (int i = 0; i < op_list.size(); i++)
+					weights[i].resize(op_list[i].size(), 1.);
             }
 		}
 		else

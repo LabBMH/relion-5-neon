@@ -1660,7 +1660,9 @@ void ClassRanker::maskCircumference(MultidimArray<int> p_mask, RFLOAT &protein_C
 				{                               // Neighbours
 					long y = i + dy[a];
 					long x = j + dx[a];
-					if (A2D_ELEM(p_mask, y, x)<0.5)     // If any neighbour is black
+					if (y < STARTINGY(p_mask) || y > FINISHINGY(p_mask) ||
+					    x < STARTINGX(p_mask) || x > FINISHINGX(p_mask) ||
+					    A2D_ELEM(p_mask, y, x) < 0.5)     // Border or black neighbour
 					{
 						A2D_ELEM(c_out(), i, j) = 1;
 						protein_C++;
@@ -2215,8 +2217,18 @@ void ClassRanker::deployTorchModel(std::vector<float> &features, std::vector<flo
 	const long unsigned image_shape [] = {count, IMGSIZE, IMGSIZE};
 	npy::SaveArrayAsNumpy(fn_out + "images.npy", false, 3, image_shape, subimages);
 
-	//run python wrapper command
-	std::string cmd = "relion_python_classranker " + fn_out;
+	//run python wrapper command (shell-quote fn_out to handle spaces/special chars safely)
+	auto shellQuote = [](const std::string &path) -> std::string {
+		std::string q = "'";
+		for (size_t i = 0; i < path.size(); i++)
+		{
+			if (path[i] == '\'') q += "'\\''";
+			else q += path[i];
+		}
+		q += "'";
+		return q;
+	};
+	std::string cmd = "relion_python_classranker " + shellQuote(std::string(fn_out));
 	FILE* pipe = popen(cmd.c_str(), "r");
 	if (!pipe)
 		throw std::runtime_error("Failed to dispatch command: " + cmd);
@@ -2235,13 +2247,12 @@ void ClassRanker::deployTorchModel(std::vector<float> &features, std::vector<flo
 	{
 		std::string s = result;
 		std::string delimiter = " ";
-		std::string::size_type sz;
 		scores.resize(0);
 		size_t pos = 0;
 		std::string token;
 		while ((pos = s.find(delimiter)) != std::string::npos) {
 			token = s.substr(0, pos);
-			scores.push_back(std::stof(token, &sz));
+			scores.push_back(textToFloat(token));
 			s.erase(0, pos + delimiter.length());
 		}
 		if (scores.size() != count)
@@ -2253,6 +2264,10 @@ void ClassRanker::deployTorchModel(std::vector<float> &features, std::vector<flo
 		}
 	}
 	catch (const std::invalid_argument& ia) {
+		std::cerr << result << std::endl;
+		exit(1);
+	}
+	catch (RelionError XE) {
 		std::cerr << result << std::endl;
 		exit(1);
 	}

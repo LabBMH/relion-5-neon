@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Callable, Dict, Any
 
@@ -42,12 +43,16 @@ def align_single_tilt_series(
     # Align tilt-series using IMOD
     # implicit assumption - one tilt-axis angle per tilt-series
     console.log('Running IMOD alignment')
+    _saved_lc_all = os.environ.get('LC_ALL')
+    _saved_lc_numeric = os.environ.get('LC_NUMERIC')
+    os.environ['LC_ALL'] = 'C'
+    os.environ['LC_NUMERIC'] = 'C'
     try:
         etomo_output = alignment_function(
             tilt_series=np.stack([mrcfile.read(f) for f in df['rlnMicrographName']]),
             tilt_angles=df['rlnTomoNominalStageTiltAngle'],
             pixel_size=pixel_spacing_angstroms,
-            nominal_rotation_angle=df['rlnTomoNominalTiltAxisAngle'][0],
+            nominal_rotation_angle=df['rlnTomoNominalTiltAxisAngle'].iloc[0],
             basename=tilt_series.name,
             output_directory=imod_directory,
             **alignment_function_kwargs,
@@ -63,3 +68,13 @@ def align_single_tilt_series(
             metadata_directory / f'{tilt_series.name}.star')
     except RuntimeError as e:
         error_console.log(f'ERROR: alignment for {tilt_series.name} failed with error:{str(e)}')
+        raise
+    finally:
+        if _saved_lc_all is None:
+            os.environ.pop('LC_ALL', None)
+        else:
+            os.environ['LC_ALL'] = _saved_lc_all
+        if _saved_lc_numeric is None:
+            os.environ.pop('LC_NUMERIC', None)
+        else:
+            os.environ['LC_NUMERIC'] = _saved_lc_numeric

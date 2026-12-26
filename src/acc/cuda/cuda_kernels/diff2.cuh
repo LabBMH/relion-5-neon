@@ -902,13 +902,26 @@ __global__ void cuda_kernel_exponentiate_from_dmax(
 	const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
 	if (idx < size)
 	{
-		const T a = g_array[idx] + (shift_const - d_max[0]);
+		const T v = g_array[idx];
+		const T dm = d_max[0];
 #ifdef ACC_DOUBLE_PRECISION
+		if (!isfinite(v) || !isfinite(dm) || dm <= (T)(-1e90) || v <= (T)(-1e90))
+		{
+			g_array[idx] = (T)0.0;
+			return;
+		}
+		const T a = (v - dm) + shift_const;
 		if (a < (T)(-700.0))
 			g_array[idx] = (T)0.0;
 		else
 			g_array[idx] = exp(a);
 #else
+		if (!isfinite(v) || !isfinite(dm) || dm <= (T)(-1e30f) || v <= (T)(-1e30f))
+		{
+			g_array[idx] = (T)0.0f;
+			return;
+		}
+		const T a = (v - dm) + shift_const;
 		if (a < (T)(-88.0f))
 			g_array[idx] = (T)0.0f;
 		else

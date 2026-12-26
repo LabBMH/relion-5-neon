@@ -122,12 +122,10 @@ struct SPIDERhead
 
 int readSPIDER(long int img_select)
 {
-#undef DEBUG
-    //#define DEBUG
-#ifdef DEBUG
+    //#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
     printf("DEBUG readSPIDER: Reading Spider file\n");
 #endif
-#undef DEBUG
 
     SPIDERhead* header = new SPIDERhead;
     if ( fread( header, SPIDERSIZE, 1, fimg ) < 1 )
@@ -219,11 +217,11 @@ int readSPIDER(long int img_select)
 
     delete header;
 
-#ifdef DEBUG
+#ifdef DEBUG_IMAGE_IO
     size_t header_size = offset;
     size_t image_size  = header_size + ZYXSIZE(data)*sizeof(float);
     std::cerr<<"DEBUG readSPIDER: header_size = "<<header_size<<" image_size = "<<image_size<<std::endl;
-    std::cerr<<"DEBUG readSPIDER: img_select= "<<img_select<<" n= "<<Ndim<<" pad = "<<pad<<std::endl;
+    std::cerr<<"DEBUG readSPIDER: img_select= "<<img_select<<" n= "<<_nDim<<" pad = "<<pad<<std::endl;
 #endif
     //offset should point to the begin of the data
     return readData(fimg, img_select, datatype, pad );
@@ -244,13 +242,11 @@ int readSPIDER(long int img_select)
 */
 int  writeSPIDER(long int select_img=-1, bool isStack=false, int mode=WRITE_OVERWRITE, const DataType dtype=Unknown_Type)
 {
-#undef DEBUG
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
     printf("DEBUG writeSPIDER: Writing Spider file\n");
     printf("DEBUG writeSPIDER: File %s\n", filename.c_str());
 #endif
-//#undef DEBUG
 
     if (dtype != Unknown_Type && dtype != Float)
         REPORT_ERROR("writeSPIDER() can write only in Float.");

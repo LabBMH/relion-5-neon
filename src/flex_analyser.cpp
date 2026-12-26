@@ -51,15 +51,35 @@ void FlexAnalyser::read(int argc, char **argv)
 
 	// Initialise verb for non-parallel execution
 	verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
+	int nr_threads_opt = textToInteger(parser.getOption("--j", "Number of threads to run in parallel (default: 1 in MPI, auto in serial)", "-1"));
 
 	// Check for errors in the command-line option
 	if (parser.checkForErrors())
 		REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
+
+	int mpi_init = 0, mpi_size = 1;
+	MPI_Initialized(&mpi_init);
+	if (mpi_init)
+		MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+	if (nr_threads_opt >= 0)
+		relionInitCpuThreading(nr_threads_opt < 1 ? 1 : nr_threads_opt);
+	else if (mpi_size > 1)
+		relionInitCpuThreading(1);
 }
 
 void FlexAnalyser::initialise()
 {
 	rescale_3dmodels = 1.0;
+
+	int mpi_init = 0, mpi_rank = 0, mpi_size = 1;
+	MPI_Initialized(&mpi_init);
+	if (mpi_init)
+	{
+		MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+		MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+	}
+	if (mpi_size > 1 && do_PCA_orient)
+		REPORT_ERROR("PCA analysis (--PCA_orient) must be performed in the non-MPI version.");
 
 	if (verb > 0)
 		std::cout << " Reading in data.star file ..." << std::endl;
@@ -81,7 +101,7 @@ void FlexAnalyser::initialise()
 	{
 		if (verb > 0)
 			std::cout << " Initialising bodies ..." << std::endl;
-		model.initialiseBodies(fn_bodies, fn_out);
+		model.initialiseBodies(fn_bodies, fn_out, false, mpi_rank);
 	}
 	else {
 		REPORT_ERROR("ERRPR: please specify the --bodies argument!");
@@ -232,7 +252,7 @@ void FlexAnalyser::setup3DModels()
 		// And do the same for the masks
 		selfTranslate(model.masks_bodies[ibody], -model.com_bodies[ibody], DONT_WRAP);
 
-		if (size_3dmodels < XSIZE(model.Iref[ibody]))
+		if (size_3dmodels > 0 && size_3dmodels < XSIZE(model.Iref[ibody]))
 		{
 			rescale_3dmodels = (RFLOAT)(size_3dmodels)/(RFLOAT)(XSIZE(model.Iref[ibody]));
 			std::cerr << " rescale_3dmodels= " << rescale_3dmodels << std::endl;
@@ -546,23 +566,33 @@ void FlexAnalyser::makePCAhistograms(std::vector< std::vector<double> > &project
 	delete plot2D;
 
 	// Determine how much variance the requested number of components explains
+	const int max_pcs = (int)eigenvalues.size();
 	if (nr_components < 0)
 	{
 		double cum = 0.;
-		for (int i = 0; i < eigenvalues.size(); i++)
+		for (int i = 0; i < max_pcs; i++)
 		{
-			cum += eigenvalues[i]/sum;
-			if (cum >= explain_variance)
+			cum += (sum > 0.) ? (eigenvalues[i] / sum) : 0.;
+			if (cum >= explain_variance - 1e-12)
 			{
 				nr_components = i + 1;
 				break;
 			}
 		}
+		if (nr_components < 1 && max_pcs > 0)
+			nr_components = max_pcs;
+	}
+	else if (nr_components > max_pcs)
+	{
+		std::cerr << " WARNING: requested --k " << nr_components
+		          << " exceeds available principal components (" << max_pcs
+		          << "); clamping to " << max_pcs << "." << std::endl;
+		nr_components = max_pcs;
 	}
 
 	explain_variance = 0.;
 	for (int i = 0; i < nr_components; i++)
-		explain_variance += eigenvalues[i]*100./sum;
+		explain_variance += (sum > 0.) ? (eigenvalues[i]*100./sum) : 0.;
 
 	std::cout << " The first " << nr_components << " eigenvectors explain " << explain_variance << " % of the variance in the data." << std::endl;
 
@@ -620,8 +650,22 @@ void FlexAnalyser::makePCAhistograms(std::vector< std::vector<double> > &project
 void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector<double> > &projected_input,
                                                         std::vector< std::vector<double> > &eigenvectors, std::vector<double> &means)
 {
+	// Ensure bodies are centered at their own COMs so rotations pivot around com_bodies[ibody]
+	// rather than box origin (0,0,0). setup3DModels() already did this when do_3dmodels is true.
+	if (!do_3dmodels)
+	{
+		for (int ibody = 0; ibody < model.nr_bodies; ibody++)
+		{
+			selfTranslate(model.Iref[ibody], -model.com_bodies[ibody], DONT_WRAP);
+			selfTranslate(model.masks_bodies[ibody], -model.com_bodies[ibody], DONT_WRAP);
+		}
+	}
+
+	const int n_comp = std::min(nr_components, (int)eigenvectors.size());
+	const int n_maps = std::max(1, nr_maps_per_component);
+
 	// Loop over the principal components
-	for (int k = 0; k < nr_components; k++)
+	for (int k = 0; k < n_comp; k++)
 	{
 
 		// Sort vector of all projected values for this component: divide in nr_maps_per_component bins and take average value
@@ -632,18 +676,18 @@ void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector
 		// Sort the vector to calculate average of "nr_maps_per_component" equi-populated bins
 		std::sort (project.begin(), project.end());
 
-		long int binwidth = ROUND((double)project.size() / (double)nr_maps_per_component);
+		long int binwidth = ROUND((double)project.size() / (double)n_maps);
 
 		std::cout << " - Calculating 3D models for principal component " << k+1 << " ... " << std::endl;
 
-		for (int ibin = 0; ibin < nr_maps_per_component; ibin++)
+		for (int ibin = 0; ibin < n_maps; ibin++)
 		{
 
             std::cout << "   - Bin: " << ibin+1 << " ... " << std::endl;
 
             long int istart = ibin * binwidth;
 			long int istop = (ibin+1) * binwidth - 1;
-			if (ibin == nr_maps_per_component - 1)
+			if (ibin == n_maps - 1)
 				istop = project.size() - 1;
 
 			double avg = 0., nn = 0.;
@@ -690,6 +734,7 @@ void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector
 				Abody = (model.orient_bodies[ibody]).transpose() * A_rot90 * Aresi * model.orient_bodies[ibody];
 
 				// Also put back at the centre-of-mass of this body
+				body_offset_3d += rescale_3dmodels * model.com_bodies[ibody];
 				Abody.resize(4,4);
 				MAT_ELEM(Abody, 0, 3) = XX(body_offset_3d);
 				MAT_ELEM(Abody, 1, 3) = YY(body_offset_3d);
@@ -716,7 +761,7 @@ void FlexAnalyser::make3DModelsAlongPrincipalComponents(std::vector< std::vector
 					#pragma omp parallel for schedule(static) if(use_omp)
 					for (long int n = 0; n < nsz; n++)
 					{
-						ip[n] += bp[n] * mp[n];
+						ip[n] += do_3dmodels ? bp[n] : (bp[n] * mp[n]);
 						sp[n] += mp[n];
 					}
 				}
@@ -786,6 +831,10 @@ void FlexAnalyser::outputSelectedParticles(std::vector< std::vector<double> > &p
 {
 	if (select_eigenvalue <= 0)
 		return;
+	if (projected_input.empty() || select_eigenvalue > (int)projected_input[0].size())
+		REPORT_ERROR("ERROR: --select_eigenvalue (" + integerToString(select_eigenvalue) +
+		             ") exceeds available principal components (" +
+		             integerToString(projected_input.empty() ? 0 : (int)projected_input[0].size()) + ")!");
 
 	MetaDataTable MDo;
 	for (long int ipart = 0; ipart < projected_input.size(); ipart++)

@@ -284,7 +284,7 @@ void TIFFConverter::only_compress(FileName fn_movie, FileName fn_tiff)
 		std::cout << " Found " << nframes << " raw frames" << std::endl;
 
 		MultidimArray<T> buf;
-		for (int frame = 1; frame < nframes; frame += eer_grouping)
+		for (int frame = 1; frame <= nframes; frame += eer_grouping)
 		{
 			const int frame_end = frame + eer_grouping - 1;
 			if (frame_end > nframes)

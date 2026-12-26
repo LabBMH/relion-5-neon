@@ -609,20 +609,34 @@ Tomogram TomogramSet::loadTomogram(int index, bool loadImageData, bool loadEvenF
 			const std::vector<double> coeffs = m.getDoubleVector(
 					EMDL_TOMO_DEFORMATION_COEFFICIENTS, f);
 
-			if (deformationType == "spline")
+			if (!coeffs.empty())
 			{
-				out.imageDeformations[f] = std::make_shared<Spline2DDeformation>(
-							stackSize.xy(), deformationGridSize, &coeffs[0]);
-			}
-			else if (deformationType == "Fourier")
-			{
-				out.imageDeformations[f] = std::make_shared<Fourier2DDeformation>(
-							stackSize.xy(), deformationGridSize, &coeffs[0]);
-			}
-			else if (deformationType == "linear")
-			{
-				out.imageDeformations[f] = std::make_shared<Linear2DDeformation>(
-							stackSize.xy(), &coeffs[0]);
+				if (deformationType == "spline")
+				{
+					out.imageDeformations[f] = std::make_shared<Spline2DDeformation>(
+								stackSize.xy(), deformationGridSize, &coeffs[0]);
+				}
+				else if (deformationType == "Fourier")
+				{
+					Deformation2D::Parameters fourierParams;
+					fourierParams.grid_width = deformationGridSize.x;
+					fourierParams.grid_height = deformationGridSize.y;
+					Fourier2DDeformationModel checkModel(fourierParams, stackSize.xy());
+					const size_t expectedCoeffs = static_cast<size_t>(checkModel.getParameterCount());
+					if (coeffs.size() < expectedCoeffs)
+					{
+						REPORT_ERROR_STR("TomogramSet::loadTomogram: Fourier 2D deformation for tomogram '"
+							<< tomoName << "' frame " << f << " has " << coeffs.size()
+							<< " coefficients, expected at least " << expectedCoeffs);
+					}
+					out.imageDeformations[f] = std::make_shared<Fourier2DDeformation>(
+								stackSize.xy(), deformationGridSize, &coeffs[0]);
+				}
+				else if (deformationType == "linear")
+				{
+					out.imageDeformations[f] = std::make_shared<Linear2DDeformation>(
+								stackSize.xy(), &coeffs[0]);
+				}
 			}
 		}
 	}
@@ -633,9 +647,13 @@ Tomogram TomogramSet::loadTomogram(int index, bool loadImageData, bool loadEvenF
 	{
 		out.fractionalDose = globalTable.getDouble(EMDL_TOMO_IMPORT_FRACT_DOSE, index);
 	}
-	else
+	else if (out.frameSequence.size() >= 2)
 	{
 		out.fractionalDose = out.cumulativeDose[out.frameSequence[1]] - out.cumulativeDose[out.frameSequence[0]];
+	}
+	else
+	{
+		out.fractionalDose = (out.frameSequence.size() == 1) ? out.cumulativeDose[out.frameSequence[0]] : 0.0;
 	}
 
 	out.name = tomoName;

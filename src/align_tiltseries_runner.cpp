@@ -53,6 +53,10 @@ void AlignTiltseriesRunner::read(int argc, char **argv, int rank)
     aretomo_OutBin = textToInteger(parser.getOption("--aretomo_OutBin", "Binning for the output reconstruction by AreTomo", "4"));
     aretomo_VolZ = textToInteger(parser.getOption("--aretomo_VolZ", "Height of the output tomogram reconstruction (in unbinned voxels)", "0"));
     gpu_ids = parser.getOption("--gpu", "Device ids for each MPI-thread, e.g 0:1:2:3", "");
+    if (gpu_ids.rfind("--", 0) == 0)
+    {
+        REPORT_ERROR("ERROR: --gpu requires a device ID argument (or omit --gpu / pass \"\") instead of '" + gpu_ids + "'");
+    }
 
     int exp_section = parser.addSection("Expert options");
     other_wrapper_args  = parser.getOption("--other_wrapper_args", "Additional command-line arguments that will be passed onto the wrapper.", "");
@@ -306,7 +310,6 @@ void AlignTiltseriesRunner::generateMRCStackAndRawTiltFileOrAlnFile(long idx_tom
         Iseries().setSlice(f, Imic());
     }
 
-    tomogramSet.globalTable.getDouble(EMDL_TOMO_IMPORT_FRACT_DOSE, idx_tomo);
     if (is_aretomo) Iseries.setSamplingRateInHeader(angpix);
     FileName fn_series = fn_dir + tomogramSet.getTomogramName(idx_tomo) + ".mrc";
     Iseries.write(fn_series);
@@ -482,7 +485,10 @@ void AlignTiltseriesRunner::executeAreTomo(long idx_tomo, int rank)
 
     generateMRCStackAndRawTiltFileOrAlnFile(idx_tomo, true);
 
-    RFLOAT frac_dose = tomogramSet.globalTable.getDouble(EMDL_TOMO_IMPORT_FRACT_DOSE, idx_tomo);
+    bool has_frac_dose = tomogramSet.globalTable.containsLabel(EMDL_TOMO_IMPORT_FRACT_DOSE);
+    RFLOAT frac_dose = has_frac_dose
+        ? tomogramSet.globalTable.getDouble(EMDL_TOMO_IMPORT_FRACT_DOSE, idx_tomo)
+        : 0.0;
     RFLOAT pixel_size = tomogramSet.getTiltSeriesPixelSize(idx_tomo);
     // Tomogram_thickness is in nm, should become unbinned pixels
     RFLOAT mythickness = tomogram_thickness;
@@ -503,7 +509,8 @@ void AlignTiltseriesRunner::executeAreTomo(long idx_tomo, int rank)
     else
     {
         command += " -AngFile " + fn_tilt;
-        command += " -ImgDose " + floatToString(frac_dose);
+        if (has_frac_dose)
+            command += " -ImgDose " + floatToString(frac_dose);
         // Tomogram thickness should be in unbinned pixels
         command += " -AlignZ " + floatToString(thickness_pix);
     }
@@ -837,22 +844,38 @@ bool AlignTiltseriesRunner::readAreTomoResults(long idx_tomo, std::string &error
     std::vector<int> indices, dark_frames;
 
     in.seekg(0);
+    bool in_local_alignment = false;
     while (getline(in, line, '\n'))
     {
+        // Stop reading global alignment rows once AreTomo local patch section begins (e.g. -Patch 4 4)
+        if (line.find("# Local Alignment") == 0)
+        {
+            in_local_alignment = true;
+            continue;
+        }
+
         // See if any dark frames were excluded by AreTomo
         if (line.find("# DarkFrame =") == 0)
         {
             tokenize(line, words);
-            int idx = textToInteger(words[4]); // column 4 is the order in the original input starfile, column 3 is ordered by tilt angle
-            //std::cerr << " dark idx= " << idx << std::endl;
-            dark_frames.push_back(idx);
+            if (words.size() >= 5)
+            {
+                int idx = textToInteger(words[4]); // column 4 is the order in the original input starfile, column 3 is ordered by tilt angle
+                //std::cerr << " dark idx= " << idx << std::endl;
+                dark_frames.push_back(idx);
+            }
+            continue;
         }
 
+        if (in_local_alignment) continue;
+
         // find the header, which is the last line starting with a '#'
-        if (line.find("#") != 0)
+        if (!line.empty() && line.find("#") != 0)
         {
             // Data lines are all lines without a leading #
             tokenize(line, words);
+            if (words.empty()) continue;
+            if (words.size() < 10) continue;
             int idx =  textToInteger(words[0]);
             if (idx < 0 || idx >= fc) REPORT_ERROR("BUG: idx= " + integerToString(idx) + " fc= " + integerToString(fc) + " from .aln file: " + fn_aln);
             indices.push_back(idx);
@@ -893,10 +916,11 @@ bool AlignTiltseriesRunner::readAreTomoResults(long idx_tomo, std::string &error
         in2.seekg(0);
         while (getline(in2, line, '\n'))
         {
-            if (line.find("#") != 0)
+            if (!line.empty() && line.find("#") != 0)
             {
 
                 tokenize(line, words);
+                if (words.size() < 7) continue;
 
                 defU.push_back(textToFloat(words[1]));
                 defV.push_back(textToFloat(words[2]));

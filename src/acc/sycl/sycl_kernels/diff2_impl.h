@@ -72,7 +72,8 @@ namespace syclKernels
 							s_ref_imag_acc.get_multi_ptr<access::decorated::yes>().get_raw(),
 							s_real_acc.get_multi_ptr<access::decorated::yes>().get_raw(),
 							s_imag_acc.get_multi_ptr<access::decorated::yes>().get_raw(),
-							s_corr_acc.get_multi_ptr<access::decorated::yes>().get_raw()
+							s_corr_acc.get_multi_ptr<access::decorated::yes>().get_raw(),
+							static_cast<int>(grid_size)
 						);	// End of sycl_kernel_diff2_coarse
 					}	// End of cgh.parallel_for Lamda function
 				);	// End of cgh.parallel_for

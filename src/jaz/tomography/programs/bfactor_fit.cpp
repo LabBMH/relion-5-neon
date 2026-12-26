@@ -1,4 +1,6 @@
 #include "bfactor_fit.h"
+#include <algorithm>
+#include <cmath>
 #include <src/ctf.h>
 #include <src/jaz/optics/damage.h>
 #include <src/jaz/math/fcc.h>
@@ -122,7 +124,7 @@ void BfactorFitProgram::run()
 
 				for (int x = 1; x < sh; x++)
 				{
-					scaleFactor(x,f) = FCC3(x,f,0) / FCC3(x,f,1);
+					scaleFactor(x,f) = (FCC3(x,f,1) != 0.0) ? (FCC3(x,f,0) / FCC3(x,f,1)) : 0.0;
 				}
 			}
 
@@ -131,8 +133,6 @@ void BfactorFitProgram::run()
 
 	}
 
-	return;
-	
 	Damage::renormalise(B_t, k_t);
 	
 	std::ofstream bfacsByDoseDat(outDir + "B_factors_by_dose.dat");
@@ -145,7 +145,7 @@ void BfactorFitProgram::run()
 		if (pc == 0) continue;
 		
 		
-		std::string tag = outDir + ZIO::itoa(t);
+		std::string tag = outDir + tomogramSet.getTomogramName(t);
 		
 		BufferedImage<double> FCC3;		
 		FCC3.read(tag + "_FCC3.mrc");
@@ -159,43 +159,44 @@ void BfactorFitProgram::run()
 		fit0.write(tag + "_weights.mrc");
 				
 		
-		/*MetaDataTable mdt;
-		
-		std::ofstream bfacsDat(tag+"_B_factors.dat");
-		std::ofstream kfacsDat(tag+"_scale_factors.dat");
-		
-		for (int f = 0; f < fc; f++)
+		std::ofstream bfacsDat(tag + "_B_factors.dat");
+		std::ofstream kfacsDat(tag + "_scale_factors.dat");
+
+		MetaDataTable& mdt = tomogramSetOut.tomogramTables[t];
+		const int nFrames = std::min(fc, static_cast<int>(mdt.numberOfObjects()));
+		const int nB = static_cast<int>(B_t[t].size());
+		const int nK = static_cast<int>(k_t[t].size());
+		const int nDose = static_cast<int>(cumulativeDose[t].size());
+
+		for (int f = 0; f < fc && f < nB && f < nK; f++)
 		{
-			double B = B_t[t][f];
-			double a = k_t[t][f];
-						
-			double k = a > 0.0? log(a) : -100.0;
-			
-			mdt.addObject();
-			mdt.setValue(EMDL_MICROGRAPH_FRAME_NUMBER, f);
-			mdt.setValue(EMDL_MICROGRAPH_PRE_EXPOSURE, cumulativeDose[t][f]);
-			mdt.setValue(EMDL_CTF_BFACTOR, B);
-			mdt.setValue(EMDL_CTF_SCALEFACTOR, a);
-			
+			const double B = B_t[t][f];
+			const double a = k_t[t][f];
+			// Damage::fitBkFactors/renormalise uses exp(+4*B*k^2) with B <= 0,
+			// whereas TomogramSet/CTF uses exp(-(Bfac/4)*k^2) with Bfac >= 0.
+			const double B_ctf = -16.0 * B;
+			const double k = (a > 0.0) ? std::log(a) : -100.0;
+
+			if (f < nFrames)
+			{
+				mdt.setValue(EMDL_CTF_BFACTOR, B_ctf, f);
+				mdt.setValue(EMDL_CTF_SCALEFACTOR, a, f);
+			}
+
 			if (a > 1e-3)
 			{
 				bfacsDat << f << ' ' << B << '\n';
 				kfacsDat << f << ' ' << k << '\n';
-				
-				double dose = cumulativeDose[t][f];
-				
+
+				const double dose = (f < nDose) ? cumulativeDose[t][f] : 0.0;
+
 				bfacsByDoseDat << dose << ' ' << B << '\n';
 				kfacsByDoseDat << dose << ' ' << k << '\n';
 			}
 		}
-		
+
 		bfacsByDoseDat << '\n';
 		kfacsByDoseDat << '\n';
-		
-		std::string starOut = outDir+ZIO::itoa(t)+".star";
-		
-		mdt.write(starOut);
-		tomogramSetOut.setDose(t, starOut);*/
 	}
 	
 	tomogramSetOut.write(outDir + "tomograms.star");

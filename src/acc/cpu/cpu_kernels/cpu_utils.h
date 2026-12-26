@@ -129,10 +129,12 @@ static void complex2D(std::complex<XFLOAT> *mdlComplex, XFLOAT &real, XFLOAT &im
 	const int y0 = floorf(yp);
 	const XFLOAT fy = yp - y0;
 
+	const size_t dx_step = (fx == (XFLOAT)0) ? (size_t)0 : (size_t)1;
+	const size_t dy_step = (fy == (XFLOAT)0) ? (size_t)0 : (size_t)mdlX;
 	const size_t offset1 = ((size_t)(y0-mdlInitY) * (size_t)mdlX + (size_t)x0);
-	const size_t offset2 = offset1 + (size_t)1;
-	const size_t offset3 = offset1 + (size_t)mdlX;
-	const size_t offset4 = offset3 + (size_t)1;
+	const size_t offset2 = offset1 + dx_step;
+	const size_t offset3 = offset1 + dy_step;
+	const size_t offset4 = offset3 + dx_step;
 
 	const XFLOAT d00[2] = { mdlComplex[offset1].real(), mdlComplex[offset1].imag() };
 	const XFLOAT d01[2] = { mdlComplex[offset2].real(), mdlComplex[offset2].imag() };
@@ -172,14 +174,17 @@ static void complex3D(
 	const int z0 = floorf(zp);
 	const XFLOAT fz = zp - z0;
 
+	const size_t dx_step = (fx == (XFLOAT)0) ? (size_t)0 : (size_t)1;
+	const size_t dy_step = (fy == (XFLOAT)0) ? (size_t)0 : (size_t)mdlX;
+	const size_t dz_step = (fz == (XFLOAT)0) ? (size_t)0 : (size_t)mdlXY;
 	const size_t offset1 = (size_t)((size_t)(z0-mdlInitZ)*(size_t)mdlXY+(size_t)(y0-mdlInitY)*(size_t)mdlX+(size_t)x0);
-	const size_t offset2 = offset1 + (size_t)1;
-	const size_t offset3 = offset1 + (size_t)mdlX;
-	const size_t offset4 = offset3 + (size_t)1;
-	const size_t offset5 = offset1 + (size_t)mdlXY;
-	const size_t offset6 = offset2 + (size_t)mdlXY;
-	const size_t offset7 = offset3 + (size_t)mdlXY;
-	const size_t offset8 = offset4 + (size_t)mdlXY;
+	const size_t offset2 = offset1 + dx_step;
+	const size_t offset3 = offset1 + dy_step;
+	const size_t offset4 = offset3 + dx_step;
+	const size_t offset5 = offset1 + dz_step;
+	const size_t offset6 = offset2 + dz_step;
+	const size_t offset7 = offset3 + dz_step;
+	const size_t offset8 = offset4 + dz_step;
 
 	const XFLOAT d000[2] = { mdlComplex[offset1].real(), mdlComplex[offset1].imag() };
 	const XFLOAT d001[2] = { mdlComplex[offset2].real(), mdlComplex[offset2].imag() };

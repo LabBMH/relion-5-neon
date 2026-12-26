@@ -517,7 +517,7 @@ public:
 	{
 		if (mmapOn)
 		{
-			munmap(data.data-offset,mappedSize);
+			munmap(reinterpret_cast<char*>(data.data) - offset, mappedSize);
 			close(mFd);
 			data.data = NULL;
 		}
@@ -632,7 +632,7 @@ public:
 
 		const FileName &fname = (name == "") ? filename : name;
 		fImageHandler hFile;
-		hFile.openFile(name, mode);
+		hFile.openFile(fname, mode);
 		_write(fname, hFile, select_img, isStack, mode, datatype);
 		// the destructor of fImageHandler will close the file
 
@@ -1149,7 +1149,8 @@ public:
 							 images file not compatible. Try selecting a unique image.");
 			}
 
-			fclose(fimg);
+			// Do NOT call fclose(fimg) here: hFile owns fimg and closes it in ~fImageHandler().
+			// Calling fclose(fimg) directly caused a double-fclose SIGABRT when hFile left scope.
 
 			//if ( ( mFd = open(filename.c_str(), O_RDWR, S_IREAD | S_IWRITE) ) == -1 )
 			if ( ( mFd = open(filename.c_str(), O_RDWR, S_IRUSR | S_IWUSR) ) == -1 )
@@ -1546,16 +1547,14 @@ private:
 		if (select_img == -1)
 			select_img = dump;
 
-#undef DEBUG
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
 		std::cerr << "READ\n" <<
 		"name="<<name <<std::endl;
 		std::cerr << "ext= "<<ext_name <<std::endl;
 		std::cerr << " now reading: "<< filename <<" dataflag= "<<dataflag
 		<< " select_img "  << select_img << std::endl;
 #endif
-#undef DEBUG
 
 		//Just clear the header before reading
 		MDMainHeader.clear();
@@ -1624,8 +1623,8 @@ private:
 		if ( found!=std::string::npos)
 			filNamePlusExt	 = filNamePlusExt.substr(0, found);
 
-//#define DEBUG
-#ifdef DEBUG
+//#define DEBUG_IMAGE_IO
+#ifdef DEBUG_IMAGE_IO
 		std::cerr << "write" <<std::endl;
 		std::cerr<<"extension for write= "<<ext_name<<std::endl;
 		std::cerr<<"filename= "<<filename<<std::endl;
@@ -1633,7 +1632,6 @@ private:
 		std::cerr<<"isStack= "<<isStack<<std::endl;
 		std::cerr<<"select_img= "<<select_img<<std::endl;
 #endif
-#undef DEBUG
 		// Check that image is not empty
 		if (getSize() < 1)
 			REPORT_ERROR("write Image ERROR: image is empty!");

@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <map>
 #include <src/image.h>
 #include <src/funcs.h>
 #include <src/args.h>
@@ -158,8 +159,13 @@ class ctf_toolbox_parameters
 		else
 		{
 
-			ObservationModel::loadSafely(fn_in, obsModel, MD);
-			bool do_mic_name = (obsModel.opticsMdt.getName() == "micrographs");
+			ObservationModel::loadSafely(fn_in, obsModel, MD, "discover", verb);
+			if (MD.numberOfObjects() == 0)
+				REPORT_ERROR("ERROR: input STAR file " + fn_in + " contains no particles or micrographs.");
+
+			bool do_mic_name = (MD.getName() == "micrographs" ||
+			                    (!MD.containsLabel(EMDL_IMAGE_NAME) && MD.containsLabel(EMDL_MICROGRAPH_NAME)));
+			std::map<std::string, long int> out_stack_counts;
 
 			long int i_img = 0;
 			if (verb > 0)
@@ -181,10 +187,6 @@ class ctf_toolbox_parameters
 
 				my_fn_out = fn_img.insertBeforeExtension("_" + fn_out);
 
-				// Now do the actual work
-				MD.getValue(EMDL_IMAGE_NAME, fn_img);
-
-
 				Image<RFLOAT> img;
 				MultidimArray<Complex> Fimg;
 				MultidimArray<RFLOAT> Fctf;
@@ -201,8 +203,11 @@ class ctf_toolbox_parameters
 						DIRECT_MULTIDIM_ELEM(Fimg, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
 					else
 					{
-						// this is safe because getCTF does not return RELION_EXIT_SUCCESS.
-						DIRECT_MULTIDIM_ELEM(Fimg, n) /= DIRECT_MULTIDIM_ELEM(Fctf, n);
+						const RFLOAT ctf_val = DIRECT_MULTIDIM_ELEM(Fctf, n);
+						if (fabs(ctf_val) > 1e-12)
+							DIRECT_MULTIDIM_ELEM(Fimg, n) /= ctf_val;
+						else
+							DIRECT_MULTIDIM_ELEM(Fimg, n) = Complex(0., 0.);
 					}
 				}
 
@@ -224,23 +229,28 @@ class ctf_toolbox_parameters
                 }
 
 				// Write out the result
-				// Check whether fn_out has an "@": if so REPLACE the corresponding frame in the output stack!
+				// Check whether fn_out has an "@": if so write sequentially 1..M into the output stack!
 				long int n;
 				FileName fn_tmp;
 				my_fn_out.decompose(n, fn_tmp);
 				n--;
 				if (n >= 0) // This is a stack...
 				{
-					// The following assumes the images in the stack come ordered...
-					if (n == 0)
-						img.write(fn_tmp, n, true, WRITE_OVERWRITE); // make a new stack
+					long int out_idx = out_stack_counts[std::string(fn_tmp)];
+					if (out_idx == 0)
+						img.write(fn_tmp, out_idx, true, WRITE_OVERWRITE); // make a new stack
 					else
-						img.write(fn_tmp, n, true, WRITE_APPEND);
+						img.write(fn_tmp, out_idx, true, WRITE_APPEND);
+					out_stack_counts[std::string(fn_tmp)] = out_idx + 1;
+					my_fn_out.compose(out_idx + 1, fn_tmp);
 				}
 				else // individual image
 					img.write(my_fn_out);
 
-				MD.setValue(EMDL_IMAGE_NAME, my_fn_out);
+				if (do_mic_name)
+					MD.setValue(EMDL_MICROGRAPH_NAME, my_fn_out);
+				else
+					MD.setValue(EMDL_IMAGE_NAME, my_fn_out);
 				obsModel.setCtfPremultiplied(og, true);
 
 				i_img++;
@@ -251,8 +261,9 @@ class ctf_toolbox_parameters
 			if (verb > 0)
 				progress_bar(MD.numberOfObjects());
 
-			obsModel.save(MD, fn_in.insertBeforeExtension("_"+fn_out));
-			std::cout << " + written out new particles STAR file in: " << fn_in.insertBeforeExtension("_"+fn_out) << std::endl;
+			const std::string out_table_name = do_mic_name ? "micrographs" : "particles";
+			obsModel.save(MD, fn_in.insertBeforeExtension("_"+fn_out), out_table_name);
+			std::cout << " + written out new " << out_table_name << " STAR file in: " << fn_in.insertBeforeExtension("_"+fn_out) << std::endl;
 		}
 	}
 };

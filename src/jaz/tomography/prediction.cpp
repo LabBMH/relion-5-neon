@@ -146,6 +146,14 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 	const int fc = tomogram.frameCount;
 	const int diam = (int)(2 * maxRange * paddingFactor) + (pad_by_3? 6 : 0);
 	const int border = (int)(s * paddingFactor - diam) / 2;
+
+	if (maxRange < 0 || paddingFactor <= 0.0 || s_act < diam || border < 0)
+	{
+		REPORT_ERROR_STR("Prediction::computeCroppedCCs: box size (" << s
+			<< ") with padding (" << paddingFactor
+			<< ") is too small for maxRange (" << maxRange
+			<< "); require boxSize * padding >= 2 * maxRange * padding + 6.");
+	}
 	
 	std::vector<BufferedImage<double>> CCs(pc);
 	
@@ -286,9 +294,23 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 					}
 					else
 					{
-						CCs[p].copySliceFrom(ft,
-							Centering::fftwFullToHumanFull(
-								Padding::unpadCorner2D_full(ccRS_full, border)));
+						BufferedImage<float> unpadded = Centering::fftwFullToHumanFull(
+							Padding::unpadCorner2D_full(ccRS_full, border));
+						if (unpadded.xdim >= diam && unpadded.ydim >= diam)
+						{
+							CCs[p].copySliceFrom(ft, unpadded);
+						}
+						else
+						{
+							CCs[p].getSliceRef(ft).fill(0.0);
+							const int cw = std::min<int>(diam, unpadded.xdim);
+							const int ch = std::min<int>(diam, unpadded.ydim);
+							for (int y = 0; y < ch; y++)
+							for (int x = 0; x < cw; x++)
+							{
+								CCs[p](x, y, ft) = static_cast<double>(unpadded(x, y));
+							}
+						}
 						if (pad_by_3)
 						{
 							for (int y = 0; y < 3; y++)
@@ -332,9 +354,23 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 					BufferedImage<float> ccRS_stock;
 					FFT::inverseFourierTransform(ccFS_pad_stock, ccRS_stock, FFT::FwdOnly, true);
 
-					CCs[p].copySliceFrom(ft,
-						Centering::fftwFullToHumanFull(
-							Padding::unpadCorner2D_full(ccRS_stock, border)));
+					BufferedImage<float> unpadded_stock = Centering::fftwFullToHumanFull(
+						Padding::unpadCorner2D_full(ccRS_stock, border));
+					if (unpadded_stock.xdim >= diam && unpadded_stock.ydim >= diam)
+					{
+						CCs[p].copySliceFrom(ft, unpadded_stock);
+					}
+					else
+					{
+						CCs[p].getSliceRef(ft).fill(0.0);
+						const int cw = std::min<int>(diam, unpadded_stock.xdim);
+						const int ch = std::min<int>(diam, unpadded_stock.ydim);
+						for (int y = 0; y < ch; y++)
+						for (int x = 0; x < cw; x++)
+						{
+							CCs[p](x, y, ft) = static_cast<double>(unpadded_stock(x, y));
+						}
+					}
 
 					if (pad_by_3)
 					{

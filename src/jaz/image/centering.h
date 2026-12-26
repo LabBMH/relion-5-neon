@@ -124,7 +124,7 @@ BufferedImage<T> Centering::fftwHalfToFftwFull(const RawImage<T>& img)
 	const int w = img.xdim;
 	const int h = img.ydim;
 	const int d = img.zdim;
-	const int wd = 2 * (w-1);
+	const int wd = (h > 1 && h / 2 + 1 == w && (d <= 1 || d == h)) ? h : 2 * (w - 1);
 	
 	BufferedImage<T> out(wd,h,d);
 	
@@ -151,7 +151,7 @@ BufferedImage<T> Centering::fftwHalfAntisymmetricalToFftwFull(const RawImage<T>&
 	const int w = img.xdim;
 	const int h = img.ydim;
 	const int d = img.zdim;
-	const int wd = 2 * (w-1);
+	const int wd = (h > 1 && h / 2 + 1 == w && (d <= 1 || d == h)) ? h : 2 * (w - 1);
 	
 	BufferedImage<T> out(wd,h,d);
 	

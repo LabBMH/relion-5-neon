@@ -45,8 +45,10 @@ TIFFErrorHandler EERRenderer::prevTIFFWarningHandler = NULL;
 
 void EERRenderer::TIFFWarningHandler(const char* module, const char* fmt, va_list ap)
 {
-	// Silence warnings for private tags
-	if (strstr("Unknown field with tag", fmt) == 0 || strstr("encountered", fmt) == 0)
+	// Silence warnings for private EER tags only
+	if (fmt != NULL &&
+	    strstr(fmt, "Unknown field with tag") != NULL &&
+	    strstr(fmt, "encountered") != NULL)
 		return;
 
 	if (prevTIFFWarningHandler != NULL)
@@ -139,6 +141,14 @@ EERRenderer::EERRenderer()
 	preread_start = -1;
 	preread_end = -1;
 	eer_upsampling = 1;
+	width = EER_4K;
+	height = EER_4K;
+	total_pixels = (long long)width * height;
+	rle_bits = 8;
+	subpixel_bits = 4;
+	nframes = 0;
+	file_size = 0;
+	is_legacy = false;
 }
 
 void EERRenderer::read(FileName _fn_movie, int eer_upsampling)
@@ -261,13 +271,24 @@ void EERRenderer::read(FileName _fn_movie, int eer_upsampling)
 
 void EERRenderer::readLegacy(FILE *fh)
 {
-	/* Load everything first */
+	// Legacy non-TIFF EER format is always 4096x4096, 8-bit RLE, 4-bit subpixel
+	width = EER_4K;
+	height = EER_4K;
+	total_pixels = (long long)width * height;
+	rle_bits = 8;
+	subpixel_bits = 4;
+
+	if (file_size < (long long)EER_LEN_FOOTER)
+		REPORT_ERROR("EERRenderer::readLegacy: File is too small to be a valid legacy EER file: " + fn_movie);
+
+	/* Load everything first (+16 zero-padded bytes for safe RLE lookahead) */
 	RCTIC(TIMING_READ_EER);
-	buf = (unsigned char*)malloc(file_size);
+	buf = (unsigned char*)malloc(file_size + 16);
 	if (buf == NULL)
 		REPORT_ERROR("Failed to allocate the buffer.");
-	if (fread(buf, sizeof(char), file_size, fh) != file_size)
+	if (fread(buf, sizeof(char), file_size, fh) != (size_t)file_size)
 		REPORT_ERROR("EERRenderer::readLegacy: Failed to read the expected size from " + fn_movie);
+	std::memset(buf + file_size, 0, 16);
 	RCTOC(TIMING_READ_EER);
 
 	/* Build frame index */
@@ -275,11 +296,19 @@ void EERRenderer::readLegacy(FILE *fh)
 	long long pos = file_size;
 	while (pos > 0)
 	{
+		if (pos < (long long)EER_LEN_FOOTER)
+			REPORT_ERROR("Broken frame in file " + fn_movie);
 		pos -= EER_LEN_FOOTER;
 		if (strncmp(EER_FOOTER_OK, (char*)buf + pos, EER_LEN_FOOTER) == 0)
 		{
+			if (pos < 8)
+				REPORT_ERROR("Broken frame in file " + fn_movie);
 			pos -= 8;
-			long long frame_size = *(long long*)(buf + pos) * sizeof(long long);
+			long long raw_words = 0;
+			std::memcpy(&raw_words, buf + pos, sizeof(long long));
+			if (raw_words < 0 || raw_words > pos / (long long)sizeof(long long))
+				REPORT_ERROR("Broken frame size in file " + fn_movie);
+			long long frame_size = raw_words * (long long)sizeof(long long);
 			pos -= frame_size;
 			frame_starts.push_back(pos);
 			frame_sizes.push_back(frame_size);
@@ -463,7 +492,9 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 
 				long long first_byte = pos + (bit_pos >> 3);
 				const unsigned int bit_offset_in_first_byte = bit_pos & 7; // 7 = 00000111 (same as % 8)
-				const unsigned int chunk = (*(unsigned int*)(buf + first_byte)) >> bit_offset_in_first_byte;
+				uint32_t raw_chunk = 0;
+				std::memcpy(&raw_chunk, buf + first_byte, sizeof(raw_chunk));
+				const unsigned int chunk = raw_chunk >> bit_offset_in_first_byte;
 
 				p = (unsigned char)(chunk & 127); // 127 = 01111111; 7 bits for RLE
 				bit_pos += 7; // TODO: we can remove this for further speed.
@@ -509,7 +540,9 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 
 				long long first_byte = pos + (bit_pos >> 3);
 				const unsigned int bit_offset_in_first_byte = bit_pos & 7; // 7 = 00000111 (same as % 8)
-				const unsigned int chunk = (*(unsigned int*)(buf + first_byte)) >> bit_offset_in_first_byte;
+				uint32_t raw_chunk = 0;
+				std::memcpy(&raw_chunk, buf + first_byte, sizeof(raw_chunk));
+				const unsigned int chunk = raw_chunk >> bit_offset_in_first_byte;
 
 				p = (unsigned char)(chunk & 127); // 127 = 01111111; 7 bits for RLE
 				bit_pos += 7; // TODO: we can remove this for further speed.

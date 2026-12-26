@@ -46,6 +46,7 @@
 #include <atomic>
 #include <charconv>
 #include <clocale>
+#include <locale.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,21 @@
 
 namespace
 {
+
+struct ScopedCNumericLocale
+{
+	locale_t prev;
+	ScopedCNumericLocale()
+	{
+		static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+		prev = (c_loc != (locale_t)0) ? uselocale(c_loc) : (locale_t)0;
+	}
+	~ScopedCNumericLocale()
+	{
+		if (prev != (locale_t)0)
+			uselocale(prev);
+	}
+};
 
 inline double parseDoubleToken(const char *p, size_t len)
 {
@@ -559,6 +575,7 @@ bool MetaDataTable::getValueToString(EMDLabel label, std::string &value, long ob
 			double v;
 			if(!getValue(label, v, objectID)) return false;
 
+			ScopedCNumericLocale c_loc_guard;
 			if ((ABS(v) > 0. && ABS(v) < 0.001) || ABS(v) > 100000.)
 			{
 				if (v < 0.)
@@ -606,6 +623,7 @@ bool MetaDataTable::getValueToString(EMDLabel label, std::string &value, long ob
 			else
 			{
 				std::stringstream sts;
+				sts.imbue(std::locale::classic());
 
 				sts << std::setprecision(12);
 				sts << '[';
@@ -633,6 +651,7 @@ bool MetaDataTable::getValueToString(EMDLabel label, std::string &value, long ob
 			else
 			{
 				std::stringstream sts;
+				sts.imbue(std::locale::classic());
 
 				sts << std::setprecision(12);
 				sts << '[';
@@ -1913,6 +1932,7 @@ void MetaDataTable::write(std::ostream& out) const
 
 		auto formatRowRange = [&](long int row_begin, long int row_end, std::string &dst)
 		{
+			ScopedCNumericLocale c_loc_guard;
 			std::string tmp_str;
 			char num_buf[32];
 			auto appendPadded = [&](const char *s, size_t len)
@@ -2203,6 +2223,15 @@ void MetaDataTable::histogram(std::vector<RFLOAT> &values, std::vector<RFLOAT> &
                               long int nr_bin, RFLOAT hist_min, RFLOAT hist_max,
                               bool do_fractional_instead, bool do_cumulative_instead)
 {
+	if (values.empty())
+	{
+		histX.clear();
+		histY.clear();
+		if (verb > 0)
+			std::cout << "Number of items: 0" << std::endl;
+		return;
+	}
+
 	double sum = 0, sumsq = 0;
 	for (size_t i = 0, ilim = values.size(); i < ilim; i++)
 	{

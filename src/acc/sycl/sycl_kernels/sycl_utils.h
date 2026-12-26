@@ -39,10 +39,12 @@ void no_tex2D(XFLOAT *mdl, XFLOAT &real, XFLOAT &imag, XFLOAT xp, XFLOAT yp, int
 	const int y0 = sycl::floor(yp);
 	const XFLOAT fy = yp - y0;
 
+	const int dx_step = (fx == (XFLOAT)0) ? 0 : 2;
+	const int dy_step = (fy == (XFLOAT)0) ? 0 : 2 * mdlX;
 	const int offset1 = 2 * ((y0-mdlInitY)*mdlX + x0);
-	const int offset2 = offset1 + 2;
-	const int offset3 = offset1 + 2*mdlX;
-	const int offset4 = offset3 + 2;
+	const int offset2 = offset1 + dx_step;
+	const int offset3 = offset1 + dy_step;
+	const int offset4 = offset3 + dx_step;
 
 	//-----------------------------
 	const XFLOAT d00[2] = { mdl[offset1], mdl[offset1+1] };
@@ -75,14 +77,17 @@ void no_tex3D(
 	const int z0 = sycl::floor(zp);
 	const XFLOAT fz = zp - z0;
 
+	const int dx_step = (fx == (XFLOAT)0) ? 0 : 2;
+	const int dy_step = (fy == (XFLOAT)0) ? 0 : 2 * mdlX;
+	const int dz_step = (fz == (XFLOAT)0) ? 0 : 2 * mdlXY;
 	const int offset1 = 2*((z0-mdlInitZ)*mdlXY + (y0-mdlInitY)*mdlX + x0);
-	const int offset2 = offset1 + 2;
-	const int offset3 = offset1 + 2*mdlX;
-	const int offset4 = offset3 + 2;
-	const int offset5 = offset1 + 2*mdlXY;
-	const int offset6 = offset2 + 2*mdlXY;
-	const int offset7 = offset3 + 2*mdlXY;
-	const int offset8 = offset4 + 2*mdlXY;
+	const int offset2 = offset1 + dx_step;
+	const int offset3 = offset1 + dy_step;
+	const int offset4 = offset3 + dx_step;
+	const int offset5 = offset1 + dz_step;
+	const int offset6 = offset2 + dz_step;
+	const int offset7 = offset3 + dz_step;
+	const int offset8 = offset4 + dz_step;
 
 	const XFLOAT d000[2] = { mdl[offset1], mdl[offset1+1] };
 	const XFLOAT d001[2] = { mdl[offset2], mdl[offset2+1] };

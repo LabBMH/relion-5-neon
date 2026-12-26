@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -43,13 +44,17 @@ def align_single_tilt_series(
         by='rlnTomoNominalStageTiltAngle', ascending=True)
 
     console.log(f'Running AreTomo on {tilt_series.name}')
+    _saved_lc_all = os.environ.get('LC_ALL')
+    _saved_lc_numeric = os.environ.get('LC_NUMERIC')
+    os.environ['LC_ALL'] = 'C'
+    os.environ['LC_NUMERIC'] = 'C'
     try:
         aretomo_output = align_tilt_series_with_aretomo(
             tilt_series=np.stack([mrcfile.read(f)
                                  for f in df['rlnMicrographName']]),
             tilt_angles=df['rlnTomoNominalStageTiltAngle'],
             pixel_size=pixel_spacing_angstroms,
-            nominal_rotation_angle=df['rlnTomoNominalTiltAxisAngle'][0],
+            nominal_rotation_angle=df['rlnTomoNominalTiltAxisAngle'].iloc[0],
             basename=tilt_series.name,
             output_directory=aretomo_directory,
             sample_thickness_nanometers=sample_thickness_nanometers,
@@ -72,3 +77,13 @@ def align_single_tilt_series(
     except RuntimeError as e:
         error_console.log(
             f'ERROR: alignment for {tilt_series.name} failed with error: {str(e)}')
+        raise
+    finally:
+        if _saved_lc_all is None:
+            os.environ.pop('LC_ALL', None)
+        else:
+            os.environ['LC_ALL'] = _saved_lc_all
+        if _saved_lc_numeric is None:
+            os.environ.pop('LC_NUMERIC', None)
+        else:
+            os.environ['LC_NUMERIC'] = _saved_lc_numeric

@@ -48,7 +48,7 @@ def get_poses_along_filament_backbones(
         tomo_size = global_df.loc[tilt_series_id][
             ['rlnTomoSizeX', 'rlnTomoSizeY', 'rlnTomoSizeZ']
         ].to_numpy().astype(float)
-        tomo_center = (tomo_size / 2 - 1) * pixel_size
+        tomo_center = (tomo_size / 2) * pixel_size
         for filament_id, df in filament_df.groupby('rlnTomoManifoldIndex'):
             xyz = df[['rlnCoordinateX', 'rlnCoordinateY', 'rlnCoordinateZ']]
             xyz = xyz.to_numpy() * scale_factor - tomo_center
@@ -78,7 +78,7 @@ def get_poses_along_filament_backbones(
                 seq='ZYZ', degrees=True,
             )
 
-            # calculate total length of filament in pixels at tilt series pixel size
+            # calculate total length of filament in angstroms (path points are already in angstroms)
             point_sampler = path_samplers.PointSampler(spacing=0.1)
             points = point_sampler.sample(path)
             differences = np.diff(points, axis=0)
@@ -86,7 +86,6 @@ def get_poses_along_filament_backbones(
             total_length = np.sum(distances)
 
             # how far along the helix is each particle? in angstroms
-            total_length = total_length / pixel_size
             distance_along_helix = np.linspace(
                 0, 1, num=len(poses)) * total_length
 

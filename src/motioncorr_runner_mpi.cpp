@@ -135,7 +135,9 @@ void MotioncorrRunnerMpi::initialise()
 			flags[imic] = static_cast<uint8_t>((process_this ? 1u : 0u) | (ignore_this ? 2u : 0u));
 		}
 
-		// Create all required output directories ONCE on rank 0
+		// Create all required output directories ONCE on rank 0 (ensure fn_out exists even when --do_at_most 0)
+		if (fn_out != "")
+			mktree(fn_out);
 		FileName prevdir = "";
 		for (size_t imic = 0; imic < n_given; imic++)
 		{

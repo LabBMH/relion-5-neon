@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <cctype>
 #include "src/amyloid_finder_mpi.h"
 
 void AmyloidFinderMpi::read(int argc, char **argv)
@@ -43,20 +44,41 @@ void AmyloidFinderMpi::read(int argc, char **argv)
 	printMpiNodesMachineNames(*node);
 }
 
-#if defined _CUDA_ENABLED
 void AmyloidFinderMpi::deviceInitialise()
 {
-	int devCount;
-	accGPUGetDeviceCount(&devCount);
+#if defined _CUDA_ENABLED
+	int devCount = 0;
+	if (accGPUGetDeviceCount(&devCount) != 0 || devCount <= 0)
+	{
+		if (node->isLeader())
+			std::cerr << "WARNING: No usable CUDA GPU devices found; falling back to CPU for filament tracing." << std::endl;
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
 
-	std::vector < std::vector < std::string > > allThreadIDs;
-	untangleDeviceIDs(gpu_ids, allThreadIDs);
+	std::vector<int> dev_list;
+	if (!gpu_ids.empty() && std::isdigit(static_cast<unsigned char>(gpu_ids[0])))
+	{
+		std::vector<std::vector<std::string>> allThreadIDs;
+		untangleDeviceIDs(gpu_ids, allThreadIDs);
+		for (size_t i = 0; i < allThreadIDs.size(); i++)
+		{
+			for (size_t j = 0; j < allThreadIDs[i].size(); j++)
+			{
+				if (allThreadIDs[i][j].empty()) continue;
+				int id = textToInteger(allThreadIDs[i][j].c_str());
+				if (id < 0 || id >= devCount)
+					REPORT_ERROR("ERROR: Requested GPU device ID " + integerToString(id) + " is out of range (0.." + integerToString(devCount - 1) + ").");
+				dev_list.push_back(id);
+			}
+		}
+	}
 
-	// Sequential initialisation of GPUs on all ranks
-	if (!std::isdigit(*gpu_ids.begin()))
-		device_id = node->rank%devCount;
+	if (dev_list.empty())
+		device_id = node->rank % devCount;
 	else
-		device_id = textToInteger((allThreadIDs[node->rank][0]).c_str());
+		device_id = dev_list[static_cast<size_t>(node->rank) % dev_list.size()];
 
 	for (int follower = 0; follower < node->size; follower++)
 	{
@@ -67,8 +89,13 @@ void AmyloidFinderMpi::deviceInitialise()
 		}
 		node->barrierWait();
 	}
-}
+#else
+	if (node->isLeader())
+		std::cerr << "WARNING: RELION was compiled without CUDA support; falling back to CPU for filament tracing." << std::endl;
+	do_gpu = false;
+	device_id = -1;
 #endif
+}
 
 void AmyloidFinderMpi::run()
 {

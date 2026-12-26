@@ -267,16 +267,15 @@ static void scanOnDevice(T *in, const size_t count, T *out, virtualSYCL *devAcc)
 	{
 // This requires SYCL2020 for joint_inclusive_scan
 		using namespace sycl;
-
+		if (count == 0)
+			return;
 		const std::array<int,3> maxItem = dynamic_cast<devSYCL*>(devAcc)->maxItem;
-		const size_t runWorkItem = (count > maxItem[2]) ? maxItem[2] : count;
-		const size_t G = (count%runWorkItem == 0) ? count/runWorkItem : count/runWorkItem + 1;
-		const size_t WG = (G <= maxItem[1]) ? G : maxItem[1];
-		const size_t ND = (G <= maxItem[1]) ? 1 : ((G%WG == 0) ? G/WG : G/WG + 1);
+		const size_t runWorkItem = (count > (size_t)maxItem[2]) ? (size_t)maxItem[2] : count;
 
+		// Launch a single work-group because joint_inclusive_scan scans the entire [in, in+count) range.
 		Q->submit([&](handler& cgh)
 		{
-			cgh.parallel_for(nd_range<3>(range<3>(ND,WG,runWorkItem), range<3>(1,1,runWorkItem)), [=](nd_item<3> it)
+			cgh.parallel_for(nd_range<1>(range<1>(runWorkItem), range<1>(runWorkItem)), [=](nd_item<1> it)
 			{
 				auto g = it.get_group();
 				joint_inclusive_scan(g, in, in+count, out, sycl::plus<T>{});
@@ -346,9 +345,9 @@ static void sycl_kernel_exponentiate(
 	sycl::queue *Q = dynamic_cast<devSYCL*>(devAcc)->getQueue();
  #ifdef USE_MORE_ONEDPL
   #ifdef ACC_DOUBLE_PRECISION
-	dpl::transform(dynamic_cast<devSYCL*>(devAcc)->getDevicePolicy(), g_array, g_array+count, g_array, [=](T v) { v+=add; v = (v<KERNEL_EXP_VALUE) ? static_cast<T>(0) : sycl::exp(v); return v;});
+	dpl::transform(dynamic_cast<devSYCL*>(devAcc)->getDevicePolicy(), g_array, g_array+count, g_array, [=](T v) { v+=add; v = (!sycl::isfinite(v) || v<KERNEL_EXP_VALUE) ? static_cast<T>(0) : sycl::exp(v); return v;});
   #else
-	dpl::transform(dynamic_cast<devSYCL*>(devAcc)->getDevicePolicy(), g_array, g_array+count, g_array, [=](T v) { v+=add; v = (v<KERNEL_EXP_VALUE) ? static_cast<T>(0) : sycl::native::exp(v); return v;});
+	dpl::transform(dynamic_cast<devSYCL*>(devAcc)->getDevicePolicy(), g_array, g_array+count, g_array, [=](T v) { v+=add; v = (!sycl::isfinite(v) || v<KERNEL_EXP_VALUE) ? static_cast<T>(0) : sycl::native::exp(v); return v;});
   #endif
  #else
 	Q->submit([&](sycl::handler &cgh)
@@ -360,7 +359,7 @@ static void sycl_kernel_exponentiate(
 			if (idx < count)
 			{
 				T a = g_array[idx] + add;
-				if (a < KERNEL_EXP_VALUE)
+				if (!sycl::isfinite(a) || a < KERNEL_EXP_VALUE)
 					g_array[idx] = static_cast<T>(0);
 				else
   #ifdef ACC_DOUBLE_PRECISION
@@ -454,7 +453,7 @@ inline void collect2jobs(  int     grid_size,
 			s_thr_wsum_prior_offsetx_class[tid] 	= (XFLOAT)0.0;
 			s_thr_wsum_prior_offsety_class[tid] 	= (XFLOAT)0.0;
 			if(DATA3D)
-				s_thr_wsum_prior_offsety_class[tid] = (XFLOAT)0.0;
+				s_thr_wsum_prior_offsetz_class[tid] = (XFLOAT)0.0;
 		}
 
 
@@ -475,6 +474,8 @@ inline void collect2jobs(  int     grid_size,
 					s_o_weights[tid] += weight;
 					s_thr_wsum_prior_offsetx_class[tid] += weight *          g_oo_otrans_x[iy];
 					s_thr_wsum_prior_offsety_class[tid] += weight *          g_oo_otrans_y[iy];
+					if(DATA3D)
+						s_thr_wsum_prior_offsetz_class[tid] += weight *      g_oo_otrans_z[iy];
 					s_thr_wsum_sigma2_offset[tid]       += weight * g_myp_oo_otrans_x2y2z2[iy];
 				}
 			} 
@@ -1045,13 +1046,15 @@ size_t findThresholdIdxInCumulativeSum(T *data, const size_t count, T threshold,
 	dist = dpl::distance(data, iter);
  #else
 	dist = 0;
+	if (count <= 1)
+		return 0;
 	{
 		using namespace sycl;
 		auto buf = buffer{&dist, range{1}};
 
 		Q->submit([&](handler &cgh)
 		{
-			auto loc = accessor{buf, cgh, write_only};
+			auto loc = accessor{buf, cgh, read_write};
 			cgh.parallel_for(range<1>(count-1), [=](id<1> idx)
 			{
 				if (data[idx] <= threshold && data[idx+1] > threshold)

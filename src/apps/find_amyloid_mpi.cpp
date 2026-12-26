@@ -27,17 +27,16 @@ int main(int argc, char *argv[])
 	{
 		prm.read(argc, argv);
 
-		prm.initialise(prm.getRank());
+		prm.initialise(prm.getRank() == 0);
 
-#if defined _CUDA_ENABLED
         if (prm.do_gpu) prm.deviceInitialise();
-#endif
         
         prm.run();
 
 		MPI_Barrier(MPI_COMM_WORLD);
 
-        prm.finalise();
+        if (prm.getRank() == 0)
+            prm.finalise();
 
 	}
 

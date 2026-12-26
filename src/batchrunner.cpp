@@ -54,10 +54,10 @@ void BatchRunner::initialise()
 	FileName line;
 	mylines.clear();
 	done_lines.clear();
-	while (!fh_in.eof())
+	while (getline(fh_in, line))
 	{
-		getline(fh_in, line);
 		line.replaceAllSubstrings("MPI_NEWLINE","\n");
+		if (line.empty()) continue;
 		mylines.push_back(line);
 		done_lines.push_back(false);
 		if (!line.contains("MPI_BARRIER"))
@@ -132,7 +132,10 @@ void BatchRunner::run()
 
     }
 
-    // Remove the -CONTINUE file
+    // Remove the -CONTINUE file on full completion
+    FileName fn_cont = fn_in + "-CONTINUE";
+    if (exists(fn_cont))
+        std::remove(fn_cont.c_str());
 
 	if (verb > 0)
 	{

@@ -61,7 +61,7 @@ public:
 
 	std::map<std::string, std::string> mic2meta;
 public:
-	MovieReconstructor() { }
+	MovieReconstructor() : chosen_class(-1) { }
 
 	// Read command line arguments
 	void read(int argc, char **argv);
@@ -181,10 +181,12 @@ void MovieReconstructor::read(int argc, char **argv)
 		REPORT_ERROR("You have to specify the extraction box size (--window) as an even number.");
 	if (output_boxsize < 0 || output_boxsize % 2 != 0)
 		REPORT_ERROR("You have to specify the reconstruction box size (--scale) as an even number.");
-	if (nr_threads < 0 || nr_threads > 2)
+	if (nr_threads < 1 || nr_threads > 2)
 		REPORT_ERROR("Number of threads (--j) must be 1 or 2");
 	if (verb > 0 && do_ewald && mask_diameter < 0 && !(skip_mask && skip_weighting))
 		REPORT_ERROR("To apply Ewald sphere correction (--ewald), you have to specify the mask diameter(--mask_diameter).");
+
+	relionInitCpuThreading(nr_threads);
 }
 
 void MovieReconstructor::initialise()
@@ -261,9 +263,23 @@ void MovieReconstructor::backproject(int rank, int size)
 	FourierTransformer transformer[2];
 	Image<float> Iframe, Igain;
 
+	// Hoist ObservationModel pixel/box updates before the OpenMP parallel loop
+	// so worker threads never mutate or clear shared obsModel caches concurrently.
+	for (int og = 0; og < obsModel.numberOfOpticsGroups(); og++)
+	{
+		if (obsModel.getPixelSize(og) != angpix)
+			obsModel.setPixelSize(og, angpix);
+		if (obsModel.getBoxSize(og) != output_boxsize)
+			obsModel.setBoxSize(og, output_boxsize);
+	}
+
 	int frame_no = frame; // 1-indexed
 	for (int imov = 0; imov < nr_movies; imov++)
 	{	
+#ifndef DEBUG
+		if (verb > 0)
+			progress_bar(imov);
+#endif
 		mdts[imov].getValue(EMDL_MICROGRAPH_NAME, fn_mic, 0);
 		FileName fn_pre, fn_jobnr, fn_post;
 		decomposePipelineFileName(fn_mic, fn_pre, fn_jobnr, fn_post);
@@ -345,10 +361,6 @@ void MovieReconstructor::backproject(int rank, int size)
 			// You cannot do this within omp parallel (because current_object changes)
 			for (long int ipart = 0; ipart < mdts[imov].numberOfObjects(); ipart++)
 			{
-#ifndef DEBUG
-				progress_bar(imov);
-#endif
-
 				int this_subset = 0;
 				mdts[imov].getValue(EMDL_PARTICLE_RANDOM_SUBSET, this_subset, ipart);
 
@@ -363,8 +375,10 @@ void MovieReconstructor::backproject(int rank, int size)
 #ifdef DEBUG
 				std::cout << "\tstack_id = " << stack_id << " fn_stack = " << fn_stack << std::endl;
 #endif
-				if (stack_id > trajectories.size())
+				if (stack_id < 1 || (size_t)stack_id > trajectories.size())
 					REPORT_ERROR("Missing trajectory!");
+				if (trajectories[stack_id - 1].empty())
+					REPORT_ERROR("Empty trajectory for particle!");
 
 				RFLOAT coord_x, coord_y, origin_x, origin_y, traj_x, traj_y;
 				mdts[imov].getValue(EMDL_IMAGE_COORD_X, coord_x, ipart); // in micrograph pixel
@@ -405,8 +419,12 @@ void MovieReconstructor::backproject(int rank, int size)
 					const int src1 = int(floor(eer_frame_in_old_grouping));
 					const int src2 = src1 + 1;
 					const double frac = eer_frame_in_old_grouping - src1;
+					const size_t traj_len = trajectories[stack_id - 1].size();
 
-					if (src2 == trajectories[0].size()) // beyond end
+					if (src1 < 0 || (size_t)src1 >= traj_len)
+						REPORT_ERROR("EER frame number is out of bounds for particle trajectory!");
+
+					if ((size_t)src2 >= traj_len) // beyond end
 					{
 						dxM = trajectories[stack_id - 1][src1].x;
 						dyM = trajectories[stack_id - 1][src1].y;
@@ -420,6 +438,8 @@ void MovieReconstructor::backproject(int rank, int size)
 				}
 				else
 				{
+					if (frame_no < 1 || (size_t)frame_no > trajectories[stack_id - 1].size())
+						REPORT_ERROR("Frame number is out of bounds for particle trajectory!");
 					dxM = trajectories[stack_id - 1][frame_no - 1].x;
 					dyM = trajectories[stack_id - 1][frame_no - 1].y;
 				}
@@ -497,13 +517,7 @@ void MovieReconstructor::backprojectOneParticle(MetaDataTable &mdt, long int p, 
 	// (to avoid creating an Ewald ellipsoid)
 	const bool ctf_premultiplied = false;
 	const int opticsGroup = obsModel.getOpticsGroup(mdt, p);
-	#pragma omp critical(MovieReconstructor_backprojectOneParticle)
-	{
-		if (obsModel.getPixelSize(opticsGroup) != angpix)
-			obsModel.setPixelSize(opticsGroup, angpix);
-		if (obsModel.getBoxSize(opticsGroup) != output_boxsize)
-			obsModel.setBoxSize(opticsGroup, output_boxsize);
-	}	
+	// obsModel pixel/box sizes were hoisted before the OpenMP parallel loop.
 	//ctf_premultiplied = obsModel.getCtfPremultiplied(opticsGroup);
 	
 	if (do_ewald && ctf_premultiplied)

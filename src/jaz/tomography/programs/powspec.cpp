@@ -47,19 +47,41 @@ void PowspecProgram::run()
 		out = std::vector<double>(outSize, 0.0);
 	}
 			
+	if (fns.empty())
+	{
+		REPORT_ERROR("PowspecProgram::run: no input tilt stacks specified.");
+	}
+
+	if (res <= 0)
+	{
+		REPORT_ERROR("PowspecProgram::run: resolution (--r) must be positive.");
+	}
+
 	for (int i = 0; i < fns.size(); i++)
 	{
 		std::cout << "processing " << fns[i] << "..." << std::endl;
 		
 		BufferedImage<float> ts;
 		ts.read(fns[i]);
+
+		if (ts.zdim <= 0)
+		{
+			REPORT_ERROR("PowspecProgram::run: empty tilt stack: " + fns[i]);
+		}
 		
 		if (do_ratio)
 		{
+			if (ratio < 0 || ratio >= static_cast<int>(ts.zdim))
+			{
+				REPORT_ERROR_STR("PowspecProgram::run: --ratio frame index (" << ratio
+					<< ") out of range [0, " << ts.zdim << ") for " << fns[i]);
+			}
 			ps0 = PowerSpectrum::periodogramAverage1D(ts, res, 2.0, ratio);
 		}
 		
-		const double scale = (double) (res * res) / (double) fns.size() * (double) ts.zdim;
+		const double scale = separate
+			? ((double)(res * res) / (double)fns.size())
+			: ((double)(res * res) / ((double)fns.size() * (double)ts.zdim));
 		
 		for (int f = 0; f < ts.zdim; f++)
 		{	
@@ -89,7 +111,8 @@ void PowspecProgram::run()
 					
 					for (int i = 1; i < outSize; i++)
 					{
-						ofsR << i / (double)(res * pixSize)  << " " << ps[i] / ps0[i] << "\n";
+						const double rval = (ps0[i] != 0.0) ? (ps[i] / ps0[i]) : 0.0;
+						ofsR << i / (double)(res * pixSize)  << " " << rval << "\n";
 					}
 				}
 				

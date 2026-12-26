@@ -58,6 +58,9 @@ void MagFitProgram::run()
 
 	Log::endSection();
 
+	std::vector<BufferedImage<Equation2x2>> eqByGroup(gc);
+	std::vector<bool> groupHasEq(gc, false);
+
 	for (int t = 0; t < tc; t++)
 	{
 		int pc = particles[t].size();
@@ -98,8 +101,35 @@ void MagFitProgram::run()
 
 		std::cout << magMatrix << std::endl;
 
+		const int og = particleSet.getOpticsGroup(particles[t][0]);
+		if (og >= 0 && og < gc)
+		{
+			if (!groupHasEq[og])
+			{
+				eqByGroup[og] = equations;
+				groupHasEq[og] = true;
+			}
+			else
+			{
+				eqByGroup[og] += equations;
+			}
+		}
 
 		Log::endSection();
 	}
+
+	for (int og = 0; og < gc; og++)
+	{
+		if (!groupHasEq[og]) continue;
+		d2Matrix magMatrix = MagnificationHelper::solveLinearly(eqByGroup[og]);
+		particleSet.optTable.setValue(EMDL_IMAGE_MAG_MATRIX_00, magMatrix(0, 0), og);
+		particleSet.optTable.setValue(EMDL_IMAGE_MAG_MATRIX_01, magMatrix(0, 1), og);
+		particleSet.optTable.setValue(EMDL_IMAGE_MAG_MATRIX_10, magMatrix(1, 0), og);
+		particleSet.optTable.setValue(EMDL_IMAGE_MAG_MATRIX_11, magMatrix(1, 1), og);
+	}
+
+	particleSet.write(outDir + "particles.star");
+	optimisationSet.particles = outDir + "particles.star";
+	optimisationSet.write(outDir + "optimisation_set.star");
 }
 

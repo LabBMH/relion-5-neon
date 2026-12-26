@@ -52,7 +52,7 @@ def load_star(filename):
 
         # remove comments
         comment_pos = line.find('#')
-        if comment_pos > 0:
+        if comment_pos >= 0:
             line = line[:comment_pos]
 
         if line == "":
@@ -243,7 +243,7 @@ class SchemeGui(object):
         self.stderr_entry.yview_moveto('1.0')
         
         # Check whether the Scheme is running every 3 seconds
-        self.main_frame.after(0, self.check_running())
+        self.main_frame.after(0, self.check_running)
         
     def change_jobname(self, *args):
         job = load_star('Schemes/'+self.schemename+'/'+self.jobname_var.get()+'/job.star')

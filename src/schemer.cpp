@@ -204,7 +204,8 @@ void  SchemerOperator::readFromStarFile() const
 	long ii = 0;
 	MultidimArray<RFLOAT> for_sorting(MD.numberOfObjects());
 
-	long idx = (isFloatVariable(input2)) ? ROUND(schemer_global_floats[input2].value) : 0;
+	long idx = (isFloatVariable(input2)) ? ROUND(schemer_global_floats[input2].value)
+	         : (isNumber(input2) ? ROUND(textToFloat(input2)) : 0);
 	if (type == SCHEME_BOOLEAN_OPERATOR_READ_STAR ||
 		type == SCHEME_FLOAT_OPERATOR_READ_STAR ||
 		type == SCHEME_STRING_OPERATOR_READ_STAR)
@@ -294,7 +295,8 @@ void  SchemerOperator::readFromStarFile() const
 
 bool SchemerOperator::performOperation() const
 {
-	RFLOAT val2 = (isFloatVariable(input2)) ? schemer_global_floats[input2].value : 0;
+	RFLOAT val2 = (isFloatVariable(input2)) ? schemer_global_floats[input2].value
+	            : (isNumber(input2) ? textToFloat(input2) : 0);
 
 	if (type == SCHEME_BOOLEAN_OPERATOR_SET)
 	{
@@ -1648,7 +1650,7 @@ bool Scheme::executeOperator(FileName current_node)
 		if (changeStringForJobnames(mystring, current_node))
 		{
 			addStringVariable("xxx_tmp_input2", mystring);
-			my_op.input1 = "xxx_tmp_input2";
+			my_op.input2 = "xxx_tmp_input2";
 		}
 	}
 	if (isStringVariable(my_op.output))

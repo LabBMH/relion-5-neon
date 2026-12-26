@@ -2,6 +2,7 @@
 #include <string.h>
 #include <signal.h>
 #include <cassert>
+#include <vector>
 
 #include "src/acc/acc_backprojector.h"
 #include "src/acc/cpu/cpu_kernels/helper.h"
@@ -35,28 +36,32 @@ void backproject2D(
 		unsigned img_xy,
 		unsigned mdl_x,
 		int mdl_inity,
-		tbb::spin_mutex *mutexes)
+		tbb::spin_mutex *mutexes,
+		unsigned mdl_y = 0)
 {
 	int img_y_half = img_y / 2;
+	const int eff_mdl_y = (mdl_y > 0) ? (int)mdl_y : (int)(2 * (-mdl_inity) + 1);
 
 	int max_r2_out = max_r2 * padding_factor * padding_factor;
 
-	// pre-compute sin and cos for x and y direction
-	XFLOAT sin_x[translation_num][img_x], cos_x[translation_num][img_x];
-	XFLOAT sin_y[translation_num][img_y], cos_y[translation_num][img_y];
+	// pre-compute sin and cos for x and y direction (heap-allocated to avoid stack VLA overflow)
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)img_x);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)img_x);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)img_y);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)img_y);
 
 	computeSincosLookupTable2D(translation_num, g_trans_x, g_trans_y, 
 								img_x, img_y,
-								&sin_x[0][0], &cos_x[0][0], 
-								&sin_y[0][0], &cos_y[0][0]);
+								sin_x.data(), cos_x.data(), 
+								sin_y.data(), cos_y.data());
 
 	// Set up some other variables
 	alignas(MEM_ALIGN) XFLOAT s_eulers[4];
 	
 	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
 	
-	alignas(MEM_ALIGN) XFLOAT xp[img_x], yp[img_x];
-	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+	std::vector<XFLOAT> xp(img_x), yp(img_x);
+	std::vector<XFLOAT> real(img_x), imag(img_x), Fweight(img_x);
 	
 	for (unsigned long img=0; img<imageCount; img++) {
 
@@ -76,9 +81,9 @@ void backproject2D(
 			
 			int xmax = img_x;
 
-			memset(Fweight,0,sizeof(XFLOAT)*img_x);
-			memset(real,   0,sizeof(XFLOAT)*img_x);
-			memset(imag,   0,sizeof(XFLOAT)*img_x);
+			memset(Fweight.data(),0,sizeof(XFLOAT)*img_x);
+			memset(real.data(),   0,sizeof(XFLOAT)*img_x);
+			memset(imag.data(),   0,sizeof(XFLOAT)*img_x);
 			
 			for (unsigned long itrans = 0; itrans < translation_num; itrans++)
 			{
@@ -89,16 +94,16 @@ void backproject2D(
 
 				XFLOAT trans_cos_y, trans_sin_y;
 				if ( y < 0) {
-					trans_cos_y =  cos_y[itrans][-y];
-					trans_sin_y = -sin_y[itrans][-y];            
+					trans_cos_y =  cos_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];
+					trans_sin_y = -sin_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];            
 				}
 				else {
-					trans_cos_y = cos_y[itrans][y];
-					trans_sin_y = sin_y[itrans][y];
+					trans_cos_y = cos_y[(size_t)itrans * (size_t)img_y + (size_t)y];
+					trans_sin_y = sin_y[(size_t)itrans * (size_t)img_y + (size_t)y];
 				}
 
-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
-				XFLOAT *trans_sin_x = &sin_x[itrans][0];     
+				XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)img_x];
+				XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)img_x];     
 			
 				for(int x=0; x<xmax; x++) {
 					//WAVG
@@ -170,6 +175,11 @@ void backproject2D(
 				XFLOAT fy = yp[x] - y0;
 				y0 -= mdl_inity;
 				int y1 = y0 + 1;
+
+				if (x0 < 0 || x0 >= (int)mdl_x || y0 < 0 || y0 >= eff_mdl_y)
+					continue;
+				const bool has_x1 = (x0 + 1 < (int)mdl_x);
+				const bool has_y1 = (y1 < eff_mdl_y);
 				
 				XFLOAT mfx = (XFLOAT) 1.0 - fx;
 				XFLOAT mfy = (XFLOAT) 1.0 - fy;
@@ -190,13 +200,16 @@ void backproject2D(
 					g_model_imag  [idx_tmp] += dd00 * imag[x];
 					g_model_weight[idx_tmp] += dd00 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
-
-					g_model_real  [idx_tmp] += dd01 * real[x];
-					g_model_imag  [idx_tmp] += dd01 * imag[x];
-					g_model_weight[idx_tmp] += dd01 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
+						g_model_real  [idx_tmp] += dd01 * real[x];
+						g_model_imag  [idx_tmp] += dd01 * imag[x];
+						g_model_weight[idx_tmp] += dd01 * Fweight[x];
+					}
 				}  // scoping for first lock
 
+				if (has_y1)
 				{
 					idx_tmp = (size_t)y1 * (size_t)mdl_x + (size_t)x0;
 
@@ -205,10 +218,13 @@ void backproject2D(
 					g_model_imag  [idx_tmp] += dd10 * imag[x];
 					g_model_weight[idx_tmp] += dd10 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
-					g_model_real  [idx_tmp] += dd11 * real[x];
-					g_model_imag  [idx_tmp] += dd11 * imag[x];
-					g_model_weight[idx_tmp] += dd11 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
+						g_model_real  [idx_tmp] += dd11 * real[x];
+						g_model_imag  [idx_tmp] += dd11 * imag[x];
+						g_model_weight[idx_tmp] += dd11 * Fweight[x];
+					}
 				}  // scoping for second lock
 			}  // for x
 			
@@ -248,10 +264,12 @@ void backproject3D(
 		unsigned mdl_y,
 		int mdl_inity,
 		int mdl_initz,
-		tbb::spin_mutex *mutexes)
+		tbb::spin_mutex *mutexes,
+		unsigned mdl_z = 0)
 {
 	int img_y_half = img_y / 2;
 	int img_z_half = img_z / 2;
+	const int eff_mdl_z = (mdl_z > 0) ? (int)mdl_z : (int)mdl_y;
 
 	int max_r2_vol = max_r2 * padding_factor * padding_factor;
 	
@@ -260,8 +278,8 @@ void backproject3D(
 	
 	//   We collect block_size number of values before storing the results to
 	//   help vectorization and control memory accesses
-	alignas(MEM_ALIGN) XFLOAT real[block_size], imag[block_size], Fweight[block_size];
-	alignas(MEM_ALIGN) XFLOAT xp[block_size], yp[block_size], zp[block_size];
+	std::vector<XFLOAT> real(block_size), imag(block_size), Fweight(block_size);
+	std::vector<XFLOAT> xp(block_size), yp(block_size), zp(block_size);
 
 	for (unsigned long img=0; img<imageCount; img++) {
 
@@ -278,7 +296,7 @@ void backproject3D(
 
 		for (unsigned pass = 0; pass < pixel_pass_num; pass++)
 		{
-			memset(Fweight,0,sizeof(XFLOAT)*block_size);
+			memset(Fweight.data(),0,sizeof(XFLOAT)*block_size);
 			for(int tid=0; tid<block_size; tid++)
 			{
 				int ok_for_next(1);  // This flag avoids continues, helping the vectorizer
@@ -414,6 +432,12 @@ void backproject3D(
 					z0 -= mdl_initz;
 					int z1 = z0 + 1;
 
+					if (x0 < 0 || x0 >= (int)mdl_x || y0 < 0 || y0 >= (int)mdl_y || z0 < 0 || z0 >= eff_mdl_z)
+						continue;
+					const bool has_x1 = (x1 < (int)mdl_x);
+					const bool has_y1 = (y1 < (int)mdl_y);
+					const bool has_z1 = (z1 < eff_mdl_z);
+
 					XFLOAT mfx = (XFLOAT)1.0 - fx;
 					XFLOAT mfy = (XFLOAT)1.0 - fy;
 					XFLOAT mfz = (XFLOAT)1.0 - fz;
@@ -431,14 +455,18 @@ void backproject3D(
 						g_model_imag  [z0MdlxMdly + y0 * mdl_x + x0]+=dd000 * imag[tid];
 						g_model_weight[z0MdlxMdly + y0 * mdl_x + x0]+=dd000 * Fweight[tid];
 
-						g_model_real  [z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * real[tid];
-						g_model_imag  [z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * imag[tid];
-						g_model_weight[z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * Fweight[tid];
+						if (has_x1)
+						{
+							g_model_real  [z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * real[tid];
+							g_model_imag  [z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * imag[tid];
+							g_model_weight[z0MdlxMdly + y0 * mdl_x + x1]+=dd001 * Fweight[tid];
+						}
 					}
 
 					XFLOAT dd010 = mfz *  fy * mfx;
 					XFLOAT dd011 = mfz *  fy *  fx;
 
+					if (has_y1)
 					{
 						tbb::spin_mutex::scoped_lock lock(mutexes[z0 * mdl_y + y1]);
 
@@ -446,41 +474,54 @@ void backproject3D(
 						g_model_imag  [z0MdlxMdly + y1 * mdl_x + x0]+=dd010 * imag[tid];
 						g_model_weight[z0MdlxMdly + y1 * mdl_x + x0]+=dd010 * Fweight[tid];
 
-						g_model_real  [z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * real[tid];
-						g_model_imag  [z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * imag[tid];
-						g_model_weight[z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * Fweight[tid];
+						if (has_x1)
+						{
+							g_model_real  [z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * real[tid];
+							g_model_imag  [z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * imag[tid];
+							g_model_weight[z0MdlxMdly + y1 * mdl_x + x1]+=dd011 * Fweight[tid];
+						}
 					}
 
 					XFLOAT dd100 =  fz * mfy * mfx;
 					XFLOAT dd101 =  fz * mfy *  fx;
 
-					size_t z1MdlxMdly = (size_t)z1 * (size_t)mdl_x * (size_t)mdl_y;
-
+					if (has_z1)
 					{
-						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
+						size_t z1MdlxMdly = (size_t)z1 * (size_t)mdl_x * (size_t)mdl_y;
 
-						g_model_real  [z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * real[tid];
-						g_model_imag  [z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * imag[tid];
-						g_model_weight[z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * Fweight[tid];
+						{
+							tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
 
-						g_model_real  [z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * real[tid];
-						g_model_imag  [z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * imag[tid];
-						g_model_weight[z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * Fweight[tid];
-					}
+							g_model_real  [z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * real[tid];
+							g_model_imag  [z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * imag[tid];
+							g_model_weight[z1MdlxMdly + y0 * mdl_x + x0]+=dd100 * Fweight[tid];
 
-					XFLOAT dd110 =  fz *  fy * mfx;
-					XFLOAT dd111 =  fz *  fy *  fx;
+							if (has_x1)
+							{
+								g_model_real  [z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * real[tid];
+								g_model_imag  [z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * imag[tid];
+								g_model_weight[z1MdlxMdly + y0 * mdl_x + x1]+=dd101 * Fweight[tid];
+							}
+						}
 
-					{
-						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y1]);
+						XFLOAT dd110 =  fz *  fy * mfx;
+						XFLOAT dd111 =  fz *  fy *  fx;
 
-						g_model_real  [z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * real[tid];
-						g_model_imag  [z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * imag[tid];
-						g_model_weight[z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * Fweight[tid];
+						if (has_y1)
+						{
+							tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y1]);
 
-						g_model_real  [z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * real[tid];
-						g_model_imag  [z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * imag[tid];
-						g_model_weight[z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * Fweight[tid];
+							g_model_real  [z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * real[tid];
+							g_model_imag  [z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * imag[tid];
+							g_model_weight[z1MdlxMdly + y1 * mdl_x + x0]+=dd110 * Fweight[tid];
+
+							if (has_x1)
+							{
+								g_model_real  [z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * real[tid];
+								g_model_imag  [z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * imag[tid];
+								g_model_weight[z1MdlxMdly + y1 * mdl_x + x1]+=dd111 * Fweight[tid];
+							}
+						}
 					}
 				}  // Fweight[tid] > (RFLOAT) 0.0
 			}  // for tid
@@ -523,29 +564,33 @@ void backprojectRef3D(
 		unsigned mdl_y,
 		int      mdl_inity,
 		int      mdl_initz,
-		tbb::spin_mutex *mutexes)
+		tbb::spin_mutex *mutexes,
+		unsigned mdl_z = 0)
 {
 	int img_y_half = img_y / 2;
 	int img_y_half_2 = img_y_half * img_y_half;
 	int img_z_half = img_z / 2;
+	const int eff_mdl_z = (mdl_z > 0) ? (int)mdl_z : (int)mdl_y;
 
 	int max_r2_vol = max_r2 * padding_factor * padding_factor;
 
-	// Set up the sin and cos lookup tables
-	XFLOAT sin_x[trans_num][img_x], cos_x[trans_num][img_x];
-	XFLOAT sin_y[trans_num][img_y], cos_y[trans_num][img_y];
+	// Set up the sin and cos lookup tables (heap-allocated to avoid stack VLA overflow)
+	std::vector<XFLOAT> sin_x((size_t)trans_num * (size_t)img_x);
+	std::vector<XFLOAT> cos_x((size_t)trans_num * (size_t)img_x);
+	std::vector<XFLOAT> sin_y((size_t)trans_num * (size_t)img_y);
+	std::vector<XFLOAT> cos_y((size_t)trans_num * (size_t)img_y);
 
 	CpuKernels::computeSincosLookupTable2D(trans_num, g_trans_x, g_trans_y, img_x, img_y,
-							   &sin_x[0][0], &cos_x[0][0],
-							   &sin_y[0][0], &cos_y[0][0]);
+							   sin_x.data(), cos_x.data(),
+							   sin_y.data(), cos_y.data());
 	
 	// Set up some other variables
 	alignas(MEM_ALIGN) XFLOAT s_eulers[9];
 	
 	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
 
-	alignas(MEM_ALIGN) XFLOAT xp[img_x], yp[img_x], zp[img_x];
-	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+	std::vector<XFLOAT> xp(img_x), yp(img_x), zp(img_x);
+	std::vector<XFLOAT> real(img_x), imag(img_x), Fweight(img_x);
 
 		
 	for (unsigned long img=0; img<imageCount; img++) {
@@ -564,9 +609,9 @@ void backprojectRef3D(
 			int y2 = y * y;
 			int xmax = sqrt((XFLOAT)(img_y_half_2 - y2));  // minimize locking if possible
 
-			memset(Fweight,0,sizeof(XFLOAT)*img_x);
-			memset(real,   0,sizeof(XFLOAT)*img_x);
-			memset(imag,   0,sizeof(XFLOAT)*img_x);
+			memset(Fweight.data(),0,sizeof(XFLOAT)*img_x);
+			memset(real.data(),   0,sizeof(XFLOAT)*img_x);
+			memset(imag.data(),   0,sizeof(XFLOAT)*img_x);
 
 			for (unsigned long itrans = 0; itrans < trans_num; itrans++)
 			{
@@ -576,16 +621,16 @@ void backprojectRef3D(
 
 				XFLOAT trans_cos_y, trans_sin_y;
 				if ( y < 0) {
-					trans_cos_y =  cos_y[itrans][-y];
-					trans_sin_y = -sin_y[itrans][-y];
+					trans_cos_y =  cos_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];
+					trans_sin_y = -sin_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];
 				}
 				else {
-					trans_cos_y = cos_y[itrans][y];
-					trans_sin_y = sin_y[itrans][y];
+					trans_cos_y = cos_y[(size_t)itrans * (size_t)img_y + (size_t)y];
+					trans_sin_y = sin_y[(size_t)itrans * (size_t)img_y + (size_t)y];
 				}
 
-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
-				XFLOAT *trans_sin_x = &sin_x[itrans][0];
+				XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)img_x];
+				XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)img_x];
 
 #if _OPENMP >= 201307	// For OpenMP 4.0 and later
 				#pragma omp simd simdlen(SIMD_LEN)
@@ -668,6 +713,12 @@ void backprojectRef3D(
 				XFLOAT fz = zp[x] - z0;
 				z0 -= mdl_initz;
 
+				if (x0 < 0 || x0 >= (int)mdl_x || y0 < 0 || y0 >= (int)mdl_y || z0 < 0 || z0 >= eff_mdl_z)
+					continue;
+				const bool has_x1 = (x0 + 1 < (int)mdl_x);
+				const bool has_y1 = (y0 + 1 < (int)mdl_y);
+				const bool has_z1 = (z0 + 1 < eff_mdl_z);
+
 				XFLOAT mfx = (XFLOAT)1.0 - fx;
 				XFLOAT mfy = (XFLOAT)1.0 - fy;
 				XFLOAT mfz = (XFLOAT)1.0 - fz;
@@ -688,15 +739,19 @@ void backprojectRef3D(
 					g_model_imag  [idx_tmp]+=dd000 * imag[x];
 					g_model_weight[idx_tmp]+=dd000 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1; // z0 * mdl_x * mdl_y + y0 * mdl_x + x1;
-					g_model_real  [idx_tmp]+=dd001 * real[x];
-					g_model_imag  [idx_tmp]+=dd001 * imag[x];
-					g_model_weight[idx_tmp]+=dd001 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1; // z0 * mdl_x * mdl_y + y0 * mdl_x + x1;
+						g_model_real  [idx_tmp]+=dd001 * real[x];
+						g_model_imag  [idx_tmp]+=dd001 * imag[x];
+						g_model_weight[idx_tmp]+=dd001 * Fweight[x];
+					}
 				}
 
 				XFLOAT dd010 = (mfz - mfz_mfy) * mfx; // mfz *  fy *  mfx
 				XFLOAT dd011 = (mfz - mfz_mfy) - dd010; // mfz *  fy *  fx
 
+				if (has_y1)
 				{
 					tbb::spin_mutex::scoped_lock lock(mutexes[z0 * mdl_y + y0 + 1]);
 
@@ -705,45 +760,57 @@ void backprojectRef3D(
 					g_model_imag  [idx_tmp]+=dd010 * imag[x];
 					g_model_weight[idx_tmp]+=dd010 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1; // z0 * mdl_x * mdl_y + y1 * mdl_x + x1;
-					g_model_real  [idx_tmp]+=dd011 * real[x];
-					g_model_imag  [idx_tmp]+=dd011 * imag[x];
-					g_model_weight[idx_tmp]+=dd011 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1; // z0 * mdl_x * mdl_y + y1 * mdl_x + x1;
+						g_model_real  [idx_tmp]+=dd011 * real[x];
+						g_model_imag  [idx_tmp]+=dd011 * imag[x];
+						g_model_weight[idx_tmp]+=dd011 * Fweight[x];
+					}
 				}
 
 				XFLOAT dd100 = (mfy - mfz_mfy) * mfx; // fz *  mfy *  mfx
 				XFLOAT dd101 = (mfy - mfz_mfy) - dd100; // fz *  mfy *  fx
 				int z1 = z0 + 1;
 
+				if (has_z1)
 				{
-					tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
+					{
+						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
 
-					idx_tmp = z0_mdl_x_mdl_y + mdl_x_mdl_y + y0_mdl_x + (size_t)x0; // z1 * mdl_x * mdl_y + y0 * mdl_x + x0;
-					g_model_real  [idx_tmp]+=dd100 * real[x];
-					g_model_imag  [idx_tmp]+=dd100 * imag[x];
-					g_model_weight[idx_tmp]+=dd100 * Fweight[x];
+						idx_tmp = z0_mdl_x_mdl_y + mdl_x_mdl_y + y0_mdl_x + (size_t)x0; // z1 * mdl_x * mdl_y + y0 * mdl_x + x0;
+						g_model_real  [idx_tmp]+=dd100 * real[x];
+						g_model_imag  [idx_tmp]+=dd100 * imag[x];
+						g_model_weight[idx_tmp]+=dd100 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1; // z1 * mdl_x * mdl_y + y0 * mdl_x + x1;
-					g_model_real  [idx_tmp]+=dd101 * real[x];
-					g_model_imag  [idx_tmp]+=dd101 * imag[x];
-					g_model_weight[idx_tmp]+=dd101 * Fweight[x];
+						if (has_x1)
+						{
+							idx_tmp = idx_tmp + 1; // z1 * mdl_x * mdl_y + y0 * mdl_x + x1;
+							g_model_real  [idx_tmp]+=dd101 * real[x];
+							g_model_imag  [idx_tmp]+=dd101 * imag[x];
+							g_model_weight[idx_tmp]+=dd101 * Fweight[x];
+						}
+					}
 
-				}
+					XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx; // fz *  fy *  mfx
+					XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110; // fz *  fy *  fx
 
-				XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx; // fz *  fy *  mfx
-				XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110; // fz *  fy *  fx
+					if (has_y1)
+					{
+						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0 + 1]);
+						idx_tmp = z0_mdl_x_mdl_y + mdl_x_mdl_y + y0_mdl_x + (size_t)mdl_x + (size_t)x0; // z1 * mdl_x * mdl_y + y1 * mdl_x + x0;
+						g_model_real  [idx_tmp]+=dd110 * real[x];
+						g_model_imag  [idx_tmp]+=dd110 * imag[x];
+						g_model_weight[idx_tmp]+=dd110 * Fweight[x];
 
-				{
-					tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0 + 1]);
-					idx_tmp = z0_mdl_x_mdl_y + mdl_x_mdl_y + y0_mdl_x + (size_t)mdl_x + (size_t)x0; // z1 * mdl_x * mdl_y + y1 * mdl_x + x0;
-					g_model_real  [idx_tmp]+=dd110 * real[x];
-					g_model_imag  [idx_tmp]+=dd110 * imag[x];
-					g_model_weight[idx_tmp]+=dd110 * Fweight[x];
-
-					idx_tmp = idx_tmp + 1; // z1 * mdl_x * mdl_y + y1 * mdl_x + x1;
-					g_model_real  [idx_tmp]+=dd111 * real[x];
-					g_model_imag  [idx_tmp]+=dd111 * imag[x];
-					g_model_weight[idx_tmp]+=dd111 * Fweight[x];
+						if (has_x1)
+						{
+							idx_tmp = idx_tmp + 1; // z1 * mdl_x * mdl_y + y1 * mdl_x + x1;
+							g_model_real  [idx_tmp]+=dd111 * real[x];
+							g_model_imag  [idx_tmp]+=dd111 * imag[x];
+							g_model_weight[idx_tmp]+=dd111 * Fweight[x];
+						}
+					}
 				}
 			}  // for x direction
 
@@ -784,10 +851,12 @@ void backproject3D_SGD(
 		unsigned mdl_y,
 		int mdl_inity,
 		int mdl_initz,
-		tbb::spin_mutex *mutexes)
+		tbb::spin_mutex *mutexes,
+		unsigned mdl_z = 0)
 {
 	int img_y_half = img_y / 2;
 	int img_z_half = img_z / 2;
+	const int eff_mdl_z = (mdl_z > 0) ? (int)mdl_z : (int)mdl_y;
 
 	int max_r2_vol = max_r2 * padding_factor * padding_factor;
 	
@@ -800,9 +869,9 @@ void backproject3D_SGD(
 	//
 	//   We collect block_size number of values before storing the results to
 	//   help vectorization and control memory accesses
-	alignas(MEM_ALIGN) XFLOAT real[block_size], imag[block_size], Fweight[block_size];
-	alignas(MEM_ALIGN) XFLOAT ref_real[block_size], ref_imag[block_size];
-	alignas(MEM_ALIGN) XFLOAT xp[block_size], yp[block_size], zp[block_size];
+	std::vector<XFLOAT> real(block_size), imag(block_size), Fweight(block_size);
+	std::vector<XFLOAT> ref_real(block_size), ref_imag(block_size);
+	std::vector<XFLOAT> xp(block_size), yp(block_size), zp(block_size);
 		
 	for (unsigned long img=0; img<imageCount; img++) {
 
@@ -817,7 +886,7 @@ void backproject3D_SGD(
 			pixel_pass_num = (ceilf((float)img_xyz/(float)block_size));
 
 		for (unsigned pass = 0; pass < pixel_pass_num; pass++)   {
-			memset(Fweight,0,sizeof(XFLOAT)*block_size);
+			memset(Fweight.data(),0,sizeof(XFLOAT)*block_size);
 			for(int tid=0; tid<block_size; tid++) {
 				int ok_for_next(1);  // This flag avoids continues, helping the vectorizer
 
@@ -969,6 +1038,12 @@ void backproject3D_SGD(
 					z0 -= mdl_initz;
 					int z1 = z0 + 1;
 
+					if (x0 < 0 || x0 >= (int)mdl_x || y0 < 0 || y0 >= (int)mdl_y || z0 < 0 || z0 >= eff_mdl_z)
+						continue;
+					const bool has_x1 = (x1 < (int)mdl_x);
+					const bool has_y1 = (y1 < (int)mdl_y);
+					const bool has_z1 = (z1 < eff_mdl_z);
+
 					XFLOAT mfx = (XFLOAT)1.0 - fx;
 					XFLOAT mfy = (XFLOAT)1.0 - fy;
 					XFLOAT mfz = (XFLOAT)1.0 - fz;
@@ -985,14 +1060,18 @@ void backproject3D_SGD(
 						g_model_imag  [z0MdlxMdly + y0 * mdl_x + x0] += dd000 * imag[tid];
 						g_model_weight[z0MdlxMdly + y0 * mdl_x + x0] += dd000 * Fweight[tid];
 
-						g_model_real  [z0MdlxMdly + y0 * mdl_x + x1] += dd001 * real[tid];
-						g_model_imag  [z0MdlxMdly + y0 * mdl_x + x1] += dd001 * imag[tid];
-						g_model_weight[z0MdlxMdly + y0 * mdl_x + x1] += dd001 * Fweight[tid];
+						if (has_x1)
+						{
+							g_model_real  [z0MdlxMdly + y0 * mdl_x + x1] += dd001 * real[tid];
+							g_model_imag  [z0MdlxMdly + y0 * mdl_x + x1] += dd001 * imag[tid];
+							g_model_weight[z0MdlxMdly + y0 * mdl_x + x1] += dd001 * Fweight[tid];
+						}
 					}
 
 					XFLOAT dd010 = mfz *  fy * mfx;
 					XFLOAT dd011 = mfz *  fy *  fx;
 
+					if (has_y1)
 					{
 						tbb::spin_mutex::scoped_lock lock(mutexes[z0 * mdl_y + y1]);
 
@@ -1000,42 +1079,55 @@ void backproject3D_SGD(
 						g_model_imag  [z0MdlxMdly + y1 * mdl_x + x0] += dd010 * imag[tid];
 						g_model_weight[z0MdlxMdly + y1 * mdl_x + x0] += dd010 * Fweight[tid];
 
-						g_model_real  [z0MdlxMdly + y1 * mdl_x + x1] += dd011 * real[tid];
-						g_model_imag  [z0MdlxMdly + y1 * mdl_x + x1] += dd011 * imag[tid];
-						g_model_weight[z0MdlxMdly + y1 * mdl_x + x1] += dd011 * Fweight[tid];
+						if (has_x1)
+						{
+							g_model_real  [z0MdlxMdly + y1 * mdl_x + x1] += dd011 * real[tid];
+							g_model_imag  [z0MdlxMdly + y1 * mdl_x + x1] += dd011 * imag[tid];
+							g_model_weight[z0MdlxMdly + y1 * mdl_x + x1] += dd011 * Fweight[tid];
+						}
 					}
 
 					XFLOAT dd100 =  fz * mfy * mfx;
 					XFLOAT dd101 =  fz * mfy *  fx;
 
-					size_t z1MdlxMdly = (size_t)z1 * (size_t)mdl_x * (size_t)mdl_y;
-
+					if (has_z1)
 					{
-						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
+						size_t z1MdlxMdly = (size_t)z1 * (size_t)mdl_x * (size_t)mdl_y;
 
-						g_model_real  [z1MdlxMdly + y0 * mdl_x + x0] += dd100 * real[tid];
-						g_model_imag  [z1MdlxMdly + y0 * mdl_x + x0] += dd100 * imag[tid];
-						g_model_weight[z1MdlxMdly + y0 * mdl_x + x0] += dd100 * Fweight[tid];
+						{
+							tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y0]);
 
-						g_model_real  [z1MdlxMdly + y0 * mdl_x + x1] += dd101 * real[tid];
-						g_model_imag  [z1MdlxMdly + y0 * mdl_x + x1] += dd101 * imag[tid];
-						g_model_weight[z1MdlxMdly + y0 * mdl_x + x1] += dd101 * Fweight[tid];
+							g_model_real  [z1MdlxMdly + y0 * mdl_x + x0] += dd100 * real[tid];
+							g_model_imag  [z1MdlxMdly + y0 * mdl_x + x0] += dd100 * imag[tid];
+							g_model_weight[z1MdlxMdly + y0 * mdl_x + x0] += dd100 * Fweight[tid];
 
-					}
+							if (has_x1)
+							{
+								g_model_real  [z1MdlxMdly + y0 * mdl_x + x1] += dd101 * real[tid];
+								g_model_imag  [z1MdlxMdly + y0 * mdl_x + x1] += dd101 * imag[tid];
+								g_model_weight[z1MdlxMdly + y0 * mdl_x + x1] += dd101 * Fweight[tid];
+							}
 
-					XFLOAT dd110 =  fz *  fy * mfx;
-					XFLOAT dd111 =  fz *  fy *  fx;
+						}
 
-					{
-						tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y1]);
+						XFLOAT dd110 =  fz *  fy * mfx;
+						XFLOAT dd111 =  fz *  fy *  fx;
 
-						g_model_real  [z1MdlxMdly + y1 * mdl_x + x0] += dd110 * real[tid];
-						g_model_imag  [z1MdlxMdly + y1 * mdl_x + x0] += dd110 * imag[tid];
-						g_model_weight[z1MdlxMdly + y1 * mdl_x + x0] += dd110 * Fweight[tid];
+						if (has_y1)
+						{
+							tbb::spin_mutex::scoped_lock lock(mutexes[z1 * mdl_y + y1]);
 
-						g_model_real  [z1MdlxMdly + y1 * mdl_x + x1] += dd111 * real[tid];
-						g_model_imag  [z1MdlxMdly + y1 * mdl_x + x1] += dd111 * imag[tid];
-						g_model_weight[z1MdlxMdly + y1 * mdl_x + x1] += dd111 * Fweight[tid];
+							g_model_real  [z1MdlxMdly + y1 * mdl_x + x0] += dd110 * real[tid];
+							g_model_imag  [z1MdlxMdly + y1 * mdl_x + x0] += dd110 * imag[tid];
+							g_model_weight[z1MdlxMdly + y1 * mdl_x + x0] += dd110 * Fweight[tid];
+
+							if (has_x1)
+							{
+								g_model_real  [z1MdlxMdly + y1 * mdl_x + x1] += dd111 * real[tid];
+								g_model_imag  [z1MdlxMdly + y1 * mdl_x + x1] += dd111 * imag[tid];
+								g_model_weight[z1MdlxMdly + y1 * mdl_x + x1] += dd111 * Fweight[tid];
+							}
+						}
 					}
 
 				} // Fweight[tid] > (RFLOAT) 0.0
@@ -1072,28 +1164,32 @@ void backproject2D_SGD(
 		unsigned img_xy,
 		unsigned mdl_x,
 		int mdl_inity,
-		tbb::spin_mutex *mutexes)
+		tbb::spin_mutex *mutexes,
+		unsigned mdl_y = 0)
 {
 	int img_y_half = img_y / 2;
+	const int eff_mdl_y = (mdl_y > 0) ? (int)mdl_y : (int)(2 * (-mdl_inity) + 1);
 
 	int max_r2_out = max_r2 * padding_factor * padding_factor;
 
-	// pre-compute sin and cos for x and y direction
-	XFLOAT sin_x[translation_num][img_x], cos_x[translation_num][img_x];
-	XFLOAT sin_y[translation_num][img_y], cos_y[translation_num][img_y];
+	// pre-compute sin and cos for x and y direction (heap-allocated to avoid stack VLA overflow)
+	std::vector<XFLOAT> sin_x((size_t)translation_num * (size_t)img_x);
+	std::vector<XFLOAT> cos_x((size_t)translation_num * (size_t)img_x);
+	std::vector<XFLOAT> sin_y((size_t)translation_num * (size_t)img_y);
+	std::vector<XFLOAT> cos_y((size_t)translation_num * (size_t)img_y);
 
 	computeSincosLookupTable2D(translation_num, g_trans_x, g_trans_y,
 	                           img_x, img_y,
-	                           &sin_x[0][0], &cos_x[0][0],
-	                           &sin_y[0][0], &cos_y[0][0]);
+	                           sin_x.data(), cos_x.data(),
+	                           sin_y.data(), cos_y.data());
 
 	// Set up some other variables
 	alignas(MEM_ALIGN) XFLOAT s_eulers[4];
 
 	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
 
-	alignas(MEM_ALIGN) XFLOAT xp[img_x], yp[img_x];
-	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+	std::vector<XFLOAT> xp(img_x), yp(img_x);
+	std::vector<XFLOAT> real(img_x), imag(img_x), Fweight(img_x);
 
 	for (unsigned long img=0; img<imageCount; img++) {
 
@@ -1113,9 +1209,9 @@ void backproject2D_SGD(
 
 			int xmax = img_x;
 
-			memset(Fweight,0,sizeof(XFLOAT)*img_x);
-			memset(real,   0,sizeof(XFLOAT)*img_x);
-			memset(imag,   0,sizeof(XFLOAT)*img_x);
+			memset(Fweight.data(),0,sizeof(XFLOAT)*img_x);
+			memset(real.data(),   0,sizeof(XFLOAT)*img_x);
+			memset(imag.data(),   0,sizeof(XFLOAT)*img_x);
 
 			for(int x=0; x<xmax; x++) {
 				//WAVG
@@ -1143,16 +1239,16 @@ void backproject2D_SGD(
 
 					XFLOAT trans_cos_y, trans_sin_y;
 					if ( y < 0) {
-						trans_cos_y =  cos_y[itrans][-y];
-						trans_sin_y = -sin_y[itrans][-y];
+						trans_cos_y =  cos_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];
+						trans_sin_y = -sin_y[(size_t)itrans * (size_t)img_y + (size_t)(-y)];
 					}
 					else {
-						trans_cos_y = cos_y[itrans][y];
-						trans_sin_y = sin_y[itrans][y];
+						trans_cos_y = cos_y[(size_t)itrans * (size_t)img_y + (size_t)y];
+						trans_sin_y = sin_y[(size_t)itrans * (size_t)img_y + (size_t)y];
 					}
 
-					XFLOAT *trans_cos_x = &cos_x[itrans][0];
-					XFLOAT *trans_sin_x = &sin_x[itrans][0];
+					XFLOAT *trans_cos_x = &cos_x[(size_t)itrans * (size_t)img_x];
+					XFLOAT *trans_sin_x = &sin_x[(size_t)itrans * (size_t)img_x];
 
 					if(CTF_PREMULTIPLIED) {
 						my_weight = weight * weight_norm_inverse * minvsigma2;
@@ -1219,6 +1315,11 @@ void backproject2D_SGD(
 				y0 -= mdl_inity;
 				int y1 = y0 + 1;
 
+				if (x0 < 0 || x0 >= (int)mdl_x || y0 < 0 || y0 >= eff_mdl_y)
+					continue;
+				const bool has_x1 = (x0 + 1 < (int)mdl_x);
+				const bool has_y1 = (y1 < eff_mdl_y);
+
 				XFLOAT mfx = (XFLOAT) 1.0 - fx;
 				XFLOAT mfy = (XFLOAT) 1.0 - fy;
 
@@ -1238,13 +1339,16 @@ void backproject2D_SGD(
 					g_model_imag  [idx_tmp] += dd00 * imag[x];
 					g_model_weight[idx_tmp] += dd00 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
-
-					g_model_real  [idx_tmp] += dd01 * real[x];
-					g_model_imag  [idx_tmp] += dd01 * imag[x];
-					g_model_weight[idx_tmp] += dd01 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
+						g_model_real  [idx_tmp] += dd01 * real[x];
+						g_model_imag  [idx_tmp] += dd01 * imag[x];
+						g_model_weight[idx_tmp] += dd01 * Fweight[x];
+					}
 				}  // scoping for first lock
 
+				if (has_y1)
 				{
 					idx_tmp = (size_t)y1 * (size_t)mdl_x + (size_t)x0;
 
@@ -1253,10 +1357,13 @@ void backproject2D_SGD(
 					g_model_imag  [idx_tmp] += dd10 * imag[x];
 					g_model_weight[idx_tmp] += dd10 * Fweight[x];
 
-					idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
-					g_model_real  [idx_tmp] += dd11 * real[x];
-					g_model_imag  [idx_tmp] += dd11 * imag[x];
-					g_model_weight[idx_tmp] += dd11 * Fweight[x];
+					if (has_x1)
+					{
+						idx_tmp = idx_tmp + 1;  // x1 = x0 + 1
+						g_model_real  [idx_tmp] += dd11 * real[x];
+						g_model_imag  [idx_tmp] += dd11 * imag[x];
+						g_model_weight[idx_tmp] += dd11 * Fweight[x];
+					}
 				}  // scoping for second lock
 			}  // for x
 

@@ -4,6 +4,7 @@
 #include "raw_image.h"
 #include "resampling.h"
 #include "radial_avg.h"
+#include <algorithm>
 #include <src/jaz/math/fft.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
 
@@ -177,9 +178,16 @@ BufferedImage<double> PowerSpectrum::periodogramAverage2D(
 {
 	const int w_img = img.xdim;
 	const int h_img = img.ydim;
+
+	if (w_block <= 0 || h_block <= 0 || overlap <= 0.0 || w_img < w_block || h_img < h_block)
+	{
+		REPORT_ERROR_STR("PowerSpectrum::periodogramAverage2D: image size ("
+			<< w_img << "x" << h_img << ") is smaller than block size ("
+			<< w_block << "x" << h_block << ") or invalid overlap (" << overlap << ").");
+	}
 	
-	const int step_x = w_block / overlap;
-	const int step_y = h_block / overlap;
+	const int step_x = std::max(1, static_cast<int>(w_block / overlap));
+	const int step_y = std::max(1, static_cast<int>(h_block / overlap));
 	
 	BufferedImage<double> blockSpec(w_block, h_block), sumSpec(w_block/2+1, h_block);
 	sumSpec.fill(0.0);
@@ -193,12 +201,9 @@ BufferedImage<double> PowerSpectrum::periodogramAverage2D(
 		clutterFS.resize(w_block/2 + 1, h_block);
 	}
 	
-	for (int by = 0; by <= (h_img - h_block) / step_y; by++)
-	for (int bx = 0; bx <= (w_img - w_block) / step_x; bx++)
+	for (int origin_y = 0; origin_y + h_block <= h_img; origin_y += step_y)
+	for (int origin_x = 0; origin_x + w_block <= w_img; origin_x += step_x)
 	{			 
-		const int origin_x = bx * step_x;
-		const int origin_y = by * step_y;
-				
 		for (int y = 0; y < h_block; y++)
 		for (int x = 0; x < w_block; x++)
 		{
@@ -223,7 +228,7 @@ BufferedImage<double> PowerSpectrum::periodogramAverage2D(
 		count++;
 	}
 	
-	return sumSpec / (double)count;
+	return (count > 0) ? (sumSpec / (double)count) : sumSpec;
 }
 
 template <class T>

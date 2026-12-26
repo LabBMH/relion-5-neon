@@ -261,6 +261,11 @@ void MicrographHandler::findLowestFrameCount(
 		}
 	}
 
+	if (fcmin == std::numeric_limits<int>::max())
+	{
+		REPORT_ERROR("ERROR: MicrographHandler::findLowestFrameCount - no valid movies found.");
+	}
+
 	if (lastFrame >= fcmin)
 	{
 		std::cout << " - Warning: some movies contain only " << fcmin
@@ -358,6 +363,7 @@ void MicrographHandler::loadInitial(
 
 	for (int m = 0; m < mc; m++)
 	{
+		if (mdts[m].numberOfObjects() == 0) continue;
 		mdts[m].getValueToString(EMDL_MICROGRAPH_NAME, mgFn, 0);
 
 		// remove the pipeline job prefix
@@ -423,16 +429,59 @@ void MicrographHandler::loadInitial(
 	micrograph_size.x = micrograph.getWidth();
 	micrograph_size.y = micrograph.getHeight();
 
-	if (lastFrame >= micrograph.getNframes())
+	int effective_nframes = micrograph.getNframes();
+	// Check representative movies from any additional optics groups when lastFrame < 0
+	// so multi-optics datasets with heterogeneous frame counts per optics group do not
+	// silently drop valid movies from shorter-frame optics groups.
+	if (lastFrame < 0 && mc > 1)
 	{
-		REPORT_ERROR_STR("ERROR: There are only " << micrograph.getNframes()
+		std::map<int, bool> seen_og;
+		int max_og_frames = effective_nframes;
+		for (int m = 0; m < mc; m++)
+		{
+			if (mdts[m].numberOfObjects() == 0) continue;
+			int og = 1;
+			if (mdts[m].containsLabel(EMDL_IMAGE_OPTICS_GROUP))
+				mdts[m].getValue(EMDL_IMAGE_OPTICS_GROUP, og, 0);
+			if (seen_og.count(og)) continue;
+
+			std::string curMgFn;
+			FileName cur_pre, cur_jobnr, cur_post;
+			mdts[m].getValueToString(EMDL_MICROGRAPH_NAME, curMgFn, 0);
+			decomposePipelineFileName(curMgFn, cur_pre, cur_jobnr, cur_post);
+			std::string curMetaFn = getMetaName(cur_post, false);
+			if (curMetaFn.empty()) continue;
+
+			seen_og[og] = true;
+			if (curMetaFn == metaFn) continue;
+
+			Micrograph ogMic(curMetaFn);
+			int og_nf = ogMic.getNframes();
+			if (og_nf > 0)
+			{
+				if (og_nf < effective_nframes) effective_nframes = og_nf;
+				if (og_nf > max_og_frames) max_og_frames = og_nf;
+			}
+		}
+		if (effective_nframes < max_og_frames && verb)
+		{
+			std::cout << " + NOTE: Optics groups have heterogeneous movie frame counts (min="
+			          << effective_nframes << ", max=" << max_og_frames
+			          << "); using common frame count " << effective_nframes
+			          << " so shorter-frame optics groups are preserved.\n";
+		}
+	}
+
+	if (lastFrame >= effective_nframes)
+	{
+		REPORT_ERROR_STR("ERROR: There are only " << effective_nframes
 						 << " frames in " << metaFn << " - " << lastFrame
 						 << " have been requested using the --lastFrame option.");
 	}
 
 	if (lastFrame < 0)
 	{
-		fc = micrograph.getNframes() - firstFrame;
+		fc = effective_nframes - firstFrame;
 	}
 	else
 	{

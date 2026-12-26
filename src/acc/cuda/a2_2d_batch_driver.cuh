@@ -2123,7 +2123,9 @@ void stageAPrepare2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory 
 		fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);
 	}
 
-	const XFLOAT scale_correction = baseMLO->do_scale_correction ? (XFLOAT)baseMLO->mymodel.scale_correction[group_id] : (XFLOAT)1.0;
+	const XFLOAT scale_correction = baseMLO->do_scale_correction
+		? (XFLOAT)XMIPP_MAX((RFLOAT)0.001, baseMLO->mymodel.scale_correction[group_id])
+		: (XFLOAT)1.0;
 	const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
 		? baseMLO->image_coarse_size[optics_group]
 		: baseMLO->image_current_size[optics_group];

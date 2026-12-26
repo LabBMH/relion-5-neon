@@ -1538,6 +1538,9 @@ void ParticleSubtractor::initialise(int _rank, int _size)
 		opt.mydata.read(fn_sel, "", "", false, false, false, is_helical_segment);
 	}
 
+	if (opt.mydata.is_tomo)
+		REPORT_ERROR("ERROR: relion_particle_subtract does not support Cryo-ET 2D tilt-series stacks (is_tomo). Use RELION tomography subtomogram subtraction/reconstruction tools instead.");
+
 	// Fix --data optics-group sizing bug: resize AFTER fn_sel is loaded!
 	nr_particles_in_optics_group.assign(opt.mydata.obsModel.opticsMdt.numberOfObjects(), 0);
 
@@ -2159,6 +2162,11 @@ void ParticleSubtractor::run()
 		md_img.getValue(EMDL_ORIENT_ROT, rg.rot, part_id);
 		md_img.getValue(EMDL_ORIENT_TILT, rg.tilt, part_id);
 		md_img.getValue(EMDL_ORIENT_PSI, rg.psi, part_id);
+		if (opt.mymodel.ref_dim == 2)
+		{
+			rg.rot = 0.;
+			rg.tilt = 0.;
+		}
 		md_img.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, rg.ox_ang, part_id);
 		md_img.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, rg.oy_ang, part_id);
 		if (is_3d_data)
@@ -5333,6 +5341,11 @@ void ParticleSubtractor::subtractOneParticle(long int part_id, long int imgno, l
 	opt.mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot, part_id);
 	opt.mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt, part_id);
 	opt.mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi, part_id);
+	if (opt.mymodel.ref_dim == 2)
+	{
+		rot = 0.;
+		tilt = 0.;
+	}
 	opt.mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, XX(my_old_offset), part_id);
 	opt.mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, YY(my_old_offset), part_id);
 	if (opt.mymodel.data_dim == 3) opt.mydata.MDimg.getValue(EMDL_ORIENT_ORIGIN_Z_ANGSTROM, ZZ(my_old_offset), part_id);

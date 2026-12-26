@@ -6,7 +6,9 @@
 
 int main(int argc, char *argv[])
 {
-	IOParser parser;
+	try
+	{
+		IOParser parser;
 	
     DiscoverMotifProgram dmp;
 
@@ -51,6 +53,17 @@ int main(int argc, char *argv[])
 	relionInitCpuThreading(dmp.num_threads);
 	
 	dmp.run();
-		
-	return 0;
+	}
+	catch (RelionError XE)
+	{
+		std::cerr << XE;
+		return RELION_EXIT_FAILURE;
+	}
+	catch (const std::exception& e)
+	{
+		std::cerr << "ERROR: " << e.what() << std::endl;
+		return RELION_EXIT_FAILURE;
+	}
+
+	return RELION_EXIT_SUCCESS;
 }

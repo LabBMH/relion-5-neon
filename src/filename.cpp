@@ -308,7 +308,7 @@ FileName FileName::removeAllExtensions() const
 // Replace all substrings
 void FileName::replaceAllSubstrings(std::string from, std::string to)
 {
-	FileName result;
+	if (from.empty()) return;
 	size_t start_pos = 0;
 	while((start_pos = (*this).find(from, start_pos)) != std::string::npos)
 	{

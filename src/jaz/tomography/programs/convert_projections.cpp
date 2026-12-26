@@ -230,6 +230,8 @@ void ConvertProjectionsProgram::run()
 				ts1(x,y,f) = ts0(x,y,oldIndex[f]);
 			}
 		}
+
+		ts1.write(outFnCrop);
 	}
 }
 
@@ -385,8 +387,9 @@ void ConvertProjectionsProgram::readTiltCom(
 				{
 					currNum += list[i];
 				}
-				else if (i == list.size() || list[i] >= ' ' || list[i] <= ',')
+				else if (i == list.size() || list[i] == ' ' || list[i] == ',')
 				{
+					if (currNum.empty()) continue;
 					if (parsingRange)
 					{
 						std::istringstream sts(currNum);

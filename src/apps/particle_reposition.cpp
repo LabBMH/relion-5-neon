@@ -138,10 +138,10 @@ public:
 			for (int i = 0; i < obsModelMics.opticsMdt.numberOfObjects(); i++)
 			{
 				int my_optics_group;
-				obsModelMics.opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP, my_optics_group);
+				obsModelMics.opticsMdt.getValue(EMDL_IMAGE_OPTICS_GROUP, my_optics_group, i);
 				if (my_optics_group == optics_group_mic)
 				{
-					obsModelMics.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, mic_pixel_size);
+					obsModelMics.opticsMdt.getValue(EMDL_MICROGRAPH_PIXEL_SIZE, mic_pixel_size, i);
 					break;
 				}
 			}

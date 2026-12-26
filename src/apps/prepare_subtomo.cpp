@@ -153,6 +153,9 @@ public:
 		do_validation = parser.checkOption("--do_validation", "Use validation inside Gctf to analyse quality of the fit?");
 		gpu_ids = parser.getOption("--gpu", "(DOUBLE QUOTES NEEDED) Device ids for each MPI-thread, e.g \"0:1:2:3\"", "");
 		additional_gctf_options = parser.getOption("--extra_gctf_options", "(DOUBLE QUOTES NEEDED) Additional options for Gctf (e.g. \"--refine_local_astm\")", "");
+
+		if (parser.checkForErrors())
+			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
 	};
 
 	void clear()
@@ -235,7 +238,7 @@ public:
 					if (penv != NULL)
 						fn_gctf_exe = (std::string)penv;
 				}
-				if ( (fn_gctf_exe.length() < 2) && (!exists(fn_gctf_exe)) )
+				if ( (fn_gctf_exe.length() < 2) || (!exists(fn_gctf_exe)) )
 					REPORT_ERROR("Cannot find Gctf executable " + fn_gctf_exe);
 #ifdef DEBUG
 				if (gpu_ids != "")
@@ -254,7 +257,7 @@ public:
 					//if ( (additional_gctf_options[0] != '\"') || (additional_gctf_options[additional_gctf_options.length() - 1] != '\"') )
 					//	REPORT_ERROR("Additional gctf options should come with double quotes outside! (e.g. \"--refine_local_astm\")");
 				}
-				return RELION_EXIT_FAILURE;
+				return;
 #endif
 				std::cout << " Pixel size used in Gctf = " << angpix << " Angstrom(s)" << std::endl;
 				RFLOAT ratio = angpix / calc_angpix; // calc_angpix >= 0.001, no need to check again
@@ -270,7 +273,7 @@ public:
 					if (penv != NULL)
 						fn_ctffind_exe = (std::string)penv;
 				}
-				if ( (fn_ctffind_exe.length() < 2) && (!exists(fn_ctffind_exe)) )
+				if ( (fn_ctffind_exe.length() < 2) || (!exists(fn_ctffind_exe)) )
 					REPORT_ERROR("Cannot find CTFFIND executable " + fn_ctffind_exe);
 			}
 			// TODO: output CTF parameters!

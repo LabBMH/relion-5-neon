@@ -163,6 +163,18 @@ void SchedulerWindow::cb_execute(Fl_Widget*, void* v)
 	Fl::delete_widget(T);
 }
 
+static std::string guiShellQuote(const std::string &s)
+{
+	std::string q = "'";
+	for (size_t i = 0; i < s.size(); i++)
+	{
+		if (s[i] == '\'') q += "'\\''";
+		else q += s[i];
+	}
+	q += "'";
+	return q;
+}
+
 void SchedulerWindow::cb_execute_i()
 {
 	FileName fn_sched(schedule_name->value());
@@ -182,17 +194,17 @@ void SchedulerWindow::cb_execute_i()
 		if (use_ccpem_pipeliner)
 		{
 			std::string command = "reSPYon --run_schedule ";
-			command += " --name " + fn_sched;
-			command += " --nr_repeats " + myrepeat;
-			command += " --min_between " + mywait;
-			command += " --wait_min_before " + mywait_before;
-			command += " --wait_sec_after " + mywait_after;
+			command += " --name " + guiShellQuote(std::string(fn_sched));
+			command += " --nr_repeats " + guiShellQuote(myrepeat);
+			command += " --min_between " + guiShellQuote(mywait);
+			command += " --wait_min_before " + guiShellQuote(mywait_before);
+			command += " --wait_sec_after " + guiShellQuote(mywait_after);
 			command += " --jobs ";
 
 			for (int ijob = 0; ijob < my_jobs.size(); ijob++)
 			{
 				if (check_buttons[ijob]->value())
-					command += my_jobs[ijob] + " ";
+					command += guiShellQuote(my_jobs[ijob]) + " ";
 			}
 
 			// Run this in the background, so control returns to the window
@@ -205,21 +217,20 @@ void SchedulerWindow::cb_execute_i()
 		else
 		{
 			// Make a string with all job-ids to process
-			std::string jobids="\"";
+			std::string jobids_raw = "";
 			for (int ijob = 0; ijob < my_jobs.size(); ijob++)
 			{
 				if (check_buttons[ijob]->value())
-					jobids += my_jobs[ijob] + " ";
+					jobids_raw += my_jobs[ijob] + " ";
 			}
-			jobids += "\"";
 
-			std::string command = "relion_pipeliner --pipeline " + pipeline_name;
-			command += " --schedule " + fn_sched;
-			command += " --repeat " + myrepeat;
-			command += " --min_wait " + mywait;
-			command += " --min_wait_before " + mywait_before;
-			command += " --sec_wait_after " + mywait_after;
-			command += " --RunJobs " + jobids;
+			std::string command = "relion_pipeliner --pipeline " + guiShellQuote(pipeline_name);
+			command += " --schedule " + guiShellQuote(std::string(fn_sched));
+			command += " --repeat " + guiShellQuote(myrepeat);
+			command += " --min_wait " + guiShellQuote(mywait);
+			command += " --min_wait_before " + guiShellQuote(mywait_before);
+			command += " --sec_wait_after " + guiShellQuote(mywait_after);
+			command += " --RunJobs " + guiShellQuote(jobids_raw);
 			// Run this in the background, so control returns to the window
 			command += " &";
 			int res = system(command.c_str());
@@ -1974,7 +1985,7 @@ void GuiMainWindow::cb_display_io_node_i()
              pipeline.nodeList[mynode].type.find(LABEL_FRAMEALIGN_TOMOGRAMS) != std::string::npos)
     {
         command = "`which relion_tiltseries_select`"
-                  " --i " + pipeline.nodeList[mynode].name;
+                  " --i " + guiShellQuote(pipeline.nodeList[mynode].name);
 
         RelionJob selecttiltseriesjob;
         FileName fn_job = ".gui_tomo_select_tilt_series";
@@ -2024,15 +2035,15 @@ void GuiMainWindow::cb_display_io_node_i()
 			default_pdf_viewer=mydefault;
 		}
 		std::string myviewer(default_pdf_viewer);
-		command = myviewer + " " + pipeline.nodeList[mynode].name + "&";
+		command = myviewer + " " + guiShellQuote(pipeline.nodeList[mynode].name) + " &";
 	}
 	else if (pipeline.nodeList[mynode].type.find(LABEL_POLISH_PARAMS) != std::string::npos )
 	{
-		command = "cat " + pipeline.nodeList[mynode].name;
+		command = "cat " + guiShellQuote(pipeline.nodeList[mynode].name);
 	}
 	else
 	{
-		command = "relion_display --gui --i " + pipeline.nodeList[mynode].name + " &";
+		command = "relion_display --gui --i " + guiShellQuote(pipeline.nodeList[mynode].name) + " &";
 	}
 	//std::cerr << " command= " << command << std::endl;
 	int res= system(command.c_str());

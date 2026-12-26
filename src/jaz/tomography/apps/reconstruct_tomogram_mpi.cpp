@@ -50,6 +50,18 @@ int main(int argc, char *argv[])
 		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 		return RELION_EXIT_FAILURE;
 	}
+	catch (const std::exception& e)
+	{
+		std::cerr << "ERROR: " << e.what() << std::endl;
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
+		return RELION_EXIT_FAILURE;
+	}
+	catch (...)
+	{
+		std::cerr << "ERROR: Unknown exception in reconstruct_tomogram_mpi" << std::endl;
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
+		return RELION_EXIT_FAILURE;
+	}
 
     MPI_Barrier(MPI_COMM_WORLD);
 	MPI_Finalize();

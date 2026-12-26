@@ -17,6 +17,7 @@
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
+#include <cctype>
 #include "src/amyloid_finder.h"
 //#define DEBUG_BOUNDS
 
@@ -67,6 +68,8 @@ void AmyloidFinder::read(int argc, char **argv, int rank)
 	do_skip_tracing = parser.checkOption("--skip_tracing", "Skip tracing.");
     do_gpu = parser.checkOption("--gpu", "Use GPU acceleration when availiable");
     gpu_ids = parser.getOption("--gpu", "Device ids for each MPI-thread","default");
+    if (gpu_ids.rfind("--", 0) == 0)
+        gpu_ids = "default";
 
     int expert_section = parser.addSection("Expert options (typically no need to change)");
     signal_minres = textToFloat(parser.getOption("--signal_minres", "Minimum resolution value for signal (in A)", "4.85"));
@@ -90,7 +93,7 @@ void AmyloidFinder::usage()
 void AmyloidFinder::initialise(bool is_leader)
 {
     // Make sure fn_odir ends with a slash
-    if (fn_odir[fn_odir.length()-1] != '/')
+    if (!fn_odir.empty() && fn_odir[fn_odir.length()-1] != '/')
         fn_odir += "/";
 
     fn_ori_micrographs.clear();
@@ -187,6 +190,9 @@ void AmyloidFinder::initialise(bool is_leader)
         std::cout << " + Calculating FOM images for " << todo_micrographs_fom.size() << " micrographs... " << std::endl;
         std::cout << " + Tracing filaments for " << todo_micrographs_tracing.size() << " micrographs... " << std::endl;
     }
+
+    if (fn_ori_micrographs.empty())
+        REPORT_ERROR("ERROR: no input micrographs found in " + fn_in);
 
     // Read in header of first image
     Image<RFLOAT> Iin;
@@ -288,27 +294,50 @@ void AmyloidFinder::initialise(bool is_leader)
 }
 
 
-#if defined _CUDA_ENABLED
 void AmyloidFinder::deviceInitialise()
 {
-	int devCount;
-	accGPUGetDeviceCount(&devCount);
+#if defined _CUDA_ENABLED
+	int devCount = 0;
+	if (accGPUGetDeviceCount(&devCount) != 0 || devCount <= 0)
+	{
+		if (verb > 0)
+			std::cerr << "WARNING: No usable CUDA GPU devices found; falling back to CPU for filament tracing." << std::endl;
+		do_gpu = false;
+		device_id = -1;
+		return;
+	}
 
-	std::vector < std::vector < std::string > > allThreadIDs;
-	untangleDeviceIDs(gpu_ids, allThreadIDs);
+	std::vector<int> dev_list;
+	if (!gpu_ids.empty() && std::isdigit(static_cast<unsigned char>(gpu_ids[0])))
+	{
+		std::vector<std::vector<std::string>> allThreadIDs;
+		untangleDeviceIDs(gpu_ids, allThreadIDs);
+		for (size_t i = 0; i < allThreadIDs.size(); i++)
+		{
+			for (size_t j = 0; j < allThreadIDs[i].size(); j++)
+			{
+				if (allThreadIDs[i][j].empty()) continue;
+				int id = textToInteger(allThreadIDs[i][j].c_str());
+				if (id < 0 || id >= devCount)
+					REPORT_ERROR("ERROR: Requested GPU device ID " + integerToString(id) + " is out of range (0.." + integerToString(devCount - 1) + ").");
+				dev_list.push_back(id);
+			}
+		}
+	}
 
-	// Sequential initialisation of GPUs on all ranks
-	if (!std::isdigit(*gpu_ids.begin()))
-		device_id = 0;
-	else
-		device_id = textToInteger((allThreadIDs[0][0]).c_str());
+	device_id = dev_list.empty() ? 0 : dev_list[0];
 
-	if (verb>0)
+	if (verb > 0)
 	{
 		std::cout << " + Using GPU device " << device_id << std::endl;
 	}
-}
+#else
+	if (verb > 0)
+		std::cerr << "WARNING: RELION was compiled without CUDA support; falling back to CPU for filament tracing." << std::endl;
+	do_gpu = false;
+	device_id = -1;
 #endif
+}
 
 FileName AmyloidFinder::getOutputRootName(FileName fn_mic)
 {
@@ -1150,7 +1179,7 @@ void AmyloidFinder::runTracingBatch(long int my_first, long int my_last, int my_
 
     command += " -i " + fn_tracing_star;
     command += " -m " + fn_model_path;
-    if (do_gpu)
+    if (do_gpu && device_id >= 0)
     {
         command += " -d cuda:" + integerToString(device_id);
     }
@@ -1208,7 +1237,20 @@ void AmyloidFinder::finalise()
 
     MetaDataTable MDin;
     ObservationModel obsModel;
-    ObservationModel::loadSafely(fn_in, obsModel, MDin, "micrographs", verb);
+    const bool input_is_star = fn_in.isStarFile();
+    if (input_is_star)
+    {
+        ObservationModel::loadSafely(fn_in, obsModel, MDin, "micrographs", verb);
+    }
+    else
+    {
+        MDin.setName("micrographs");
+        for (size_t imic = 0; imic < fn_ori_micrographs.size(); imic++)
+        {
+            MDin.addObject();
+            MDin.setValue(EMDL_MICROGRAPH_NAME, fn_ori_micrographs[imic]);
+        }
+    }
 
     MetaDataTable MDcoords;
     MDcoords.setName("coordinate_files");
@@ -1272,7 +1314,10 @@ void AmyloidFinder::finalise()
     {
 
         FileName fn_mics = fn_odir + "micrographs_" + fn_out + ".star";
-        obsModel.save(MDin, fn_mics, "micrographs");
+        if (input_is_star && obsModel.opticsMdt.numberOfObjects() > 0)
+            obsModel.save(MDin, fn_mics, "micrographs");
+        else
+            MDin.write(fn_mics);
         if (verb > 0) std::cout << " Saved output micrograph STAR file with FOM images in: " << fn_mics << std::endl;
 
         CPlot2D *plot2De=new CPlot2D("Skewness of FOM for all micrographs");

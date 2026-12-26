@@ -64,6 +64,8 @@ void LocalParticleRefineProgram::run()
 	Log::beginSection("Initialising");
 
 		RefinementProgram::init();
+		if (num_threads < 1) num_threads = 1;
+		relionInitCpuThreading(num_threads);
 
 		const int tc = particles.size();
 

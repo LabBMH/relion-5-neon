@@ -303,8 +303,9 @@ public:
 
 			if (do_simulate && fn_ang_simulate != "")
 			{
-				std::cout << " Reading STAR file with angles for simulated images " << fn_ang << std::endl;
-				MDang_sim.read(fn_ang_simulate);
+				std::cout << " Reading STAR file with angles for simulated images " << fn_ang_simulate << std::endl;
+				ObservationModel obsModel_sim;
+				ObservationModel::loadSafely(fn_ang_simulate, obsModel_sim, MDang_sim);
 				std::cout << " Done reading STAR file with angles for simulated images!" << std::endl;
 				if (MDang_sim.numberOfObjects() < MDang.numberOfObjects())
 				{
@@ -752,7 +753,7 @@ public:
 									if (do_ctf || do_ctf2)
 									{
 										CTF ctf;
-										ctf.read(MDang, MDang, part_id);
+										ctf.readByGroup(MDang, &obsModel, part_id);
 										if (YSIZE(tw.Fctf) != box_y || XSIZE(tw.Fctf) != box_x / 2 + 1)
 											tw.Fctf.resizeNoCp(1, 1, box_y, box_x / 2 + 1);
 										ctf.getFftwImage(tw.Fctf, box_x, box_x, angpix, ctf_phase_flipped, false, do_ctf_intact_1st_peak, true);
@@ -1075,7 +1076,7 @@ public:
 						}
 						else
 						{
-							ctf.read(MDang, MDang, imgno);
+							ctf.readByGroup(MDang, &obsModel, imgno);
 							Fctf.resize(F2D);
 							ctf.getFftwImage(Fctf, XSIZE(vol()), XSIZE(vol()), angpix, ctf_phase_flipped, false,  do_ctf_intact_1st_peak, true);
 						}

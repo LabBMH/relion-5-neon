@@ -1289,7 +1289,7 @@ public:
 #elif _HIP_ENABLED
 		if (accType == accHIP)
 		{
-			HipShortcuts::cpyHostToDevice<T>(&value, &dPtr[idx], sizeof(T), stream);
+			HipShortcuts::cpyHostToDevice<T>(&value, &dPtr[idx], 1, stream);
 			streamSync();
 		}
 		else

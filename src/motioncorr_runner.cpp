@@ -30,6 +30,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tiffio.h>
 #include <unistd.h>
 
 #include "src/motioncorr_runner.h"
@@ -78,6 +79,91 @@ static bool isStackUnwinding()
 #else
 	return std::uncaught_exception();
 #endif
+}
+
+// Track whether the full pre-truncation movie list of a MotioncorrRunner contains EER movies
+// (so --do_at_most 0 still preserves EER .gain coordinate convention in prepareGainReference).
+static std::mutex g_runner_has_eer_mu;
+static std::unordered_map<const MotioncorrRunner *, bool> g_runner_has_eer;
+
+static void setRunnerHasEer(const MotioncorrRunner *runner, bool has_eer)
+{
+	std::lock_guard<std::mutex> lk(g_runner_has_eer_mu);
+	g_runner_has_eer[runner] = has_eer;
+}
+
+static bool getRunnerHasEer(const MotioncorrRunner *runner)
+{
+	std::lock_guard<std::mutex> lk(g_runner_has_eer_mu);
+	auto it = g_runner_has_eer.find(runner);
+	return (it != g_runner_has_eer.end()) ? it->second : false;
+}
+
+static void eraseRunnerHasEer(const MotioncorrRunner *runner)
+{
+	std::lock_guard<std::mutex> lk(g_runner_has_eer_mu);
+	g_runner_has_eer.erase(runner);
+}
+
+static void writeFloat32TiffAtomically(
+	const FileName &fn_out,
+	const MultidimArray<RFLOAT> &img,
+	bool top_down)
+{
+	const long int nx = XSIZE(img);
+	const long int ny = YSIZE(img);
+	if (nx <= 0 || ny <= 0)
+		REPORT_ERROR("writeFloat32TiffAtomically: invalid empty image for " + fn_out);
+
+	static std::atomic<uint64_t> tiff_tmp_seq(0);
+	std::ostringstream oss;
+	oss << fn_out << ".tmp." << static_cast<long>(::getpid()) << "."
+	    << tiff_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+	const std::string tmp_path = oss.str();
+
+	TIFF *tif = TIFFOpen(tmp_path.c_str(), "w");
+	if (tif == NULL)
+		REPORT_ERROR("writeFloat32TiffAtomically: failed to open " + tmp_path);
+
+	const uint32_t width = static_cast<uint32_t>(nx);
+	const uint32_t height = static_cast<uint32_t>(ny);
+	bool ok = true;
+	ok = ok && (TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, width) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_IMAGELENGTH, height) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, static_cast<uint16_t>(1)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(32)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, static_cast<uint16_t>(SAMPLEFORMAT_IEEEFP)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_ORIENTATION, static_cast<uint16_t>(ORIENTATION_TOPLEFT)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_PLANARCONFIG, static_cast<uint16_t>(PLANARCONFIG_CONTIG)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, static_cast<uint16_t>(PHOTOMETRIC_MINISBLACK)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_COMPRESSION, static_cast<uint16_t>(COMPRESSION_NONE)) == 1);
+	ok = ok && (TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0)) == 1);
+
+	std::vector<float> row_buf(static_cast<size_t>(nx));
+	for (uint32_t y = 0; ok && y < height; y++)
+	{
+		const long int src_y = top_down
+			? static_cast<long int>(y)
+			: (ny - 1 - static_cast<long int>(y));
+		for (long int x = 0; x < nx; x++)
+			row_buf[static_cast<size_t>(x)] = static_cast<float>(DIRECT_A2D_ELEM(img, src_y, x));
+		if (TIFFWriteScanline(tif, row_buf.data(), y, 0) < 0)
+			ok = false;
+	}
+
+	TIFFClose(tif);
+	if (!ok)
+	{
+		::unlink(tmp_path.c_str());
+		REPORT_ERROR("writeFloat32TiffAtomically: failed writing TIFF scanlines to " + tmp_path);
+	}
+
+	if (::rename(tmp_path.c_str(), fn_out.c_str()) != 0)
+	{
+		const int err = errno;
+		::unlink(tmp_path.c_str());
+		REPORT_ERROR("writeFloat32TiffAtomically: rename failed on " + fn_out + ": " + std::strerror(err));
+	}
 }
 
 // Deterministic serial hot-pixel RNG repair: MUST run strictly on the main thread
@@ -1186,6 +1272,7 @@ MotioncorrRunner::MotioncorrRunner()
 
 MotioncorrRunner::~MotioncorrRunner()
 {
+	eraseRunnerHasEer(this);
 	releaseGpuEngineInternal(false);
 }
 
@@ -1353,12 +1440,16 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	patch_x = textToInteger(parser.getOption("--patch_x", "Patching in X-direction for MOTIONCOR2", "1"));
 	patch_y = textToInteger(parser.getOption("--patch_y", "Patching in Y-direction for MOTIONCOR2", "1"));
 	group = textToInteger(parser.getOption("--group_frames", "Average together this many frames before calculating the beam-induced shifts", "1"));
+	if (group < 1)
+		REPORT_ERROR("ERROR: --group_frames must be >= 1.");
 	fn_defect = parser.getOption("--defect_file","Location of a MOTIONCOR2-style detector defect file (x y w h) or a defect map (1 means bad)", "");
 	fn_archive = parser.getOption("--archive","Location of the directory for archiving movies in 4-byte MRC format","");
  	even_odd_split = parser.checkOption("--even_odd_split", "Generate two images summed from odd and even movie frames. Later used for denoising in tomography.");
 	fn_other_motioncor2_args = parser.getOption("--other_motioncor2_args", "Additional arguments to MOTIONCOR2", "");
 	gpu_ids = parser.getOption("--gpu", "Device ids for each MPI-thread, e.g 0:1:2:3 (also opt-in GPU acceleration for --use_own)", "");
 	gpu_flag_present = parser.checkOption("--gpu", "");
+	if (gpu_ids.rfind("--", 0) == 0)
+		gpu_ids = "";
 
 	int doseweight_section = parser.addSection("Dose-weighting options");
 	do_dose_weighting = parser.checkOption("--dose_weighting", "Use dose-weighting scheme");
@@ -1583,6 +1674,18 @@ void MotioncorrRunner::initialiseCommonPreScan(
 		}
 	}
 
+	// Record whether the full input movie list (before --do_at_most truncation) contains EER movies
+	bool has_eer_all = false;
+	for (size_t i = 0; i < fn_mic_given_all.size(); i++)
+	{
+		if (EERRenderer::isEER(fn_mic_given_all[i]))
+		{
+			has_eer_all = true;
+			break;
+		}
+	}
+	setRunnerHasEer(this, has_eer_all);
+
 	// Make sure fn_out ends with a slash
 	if (fn_out[fn_out.length() - 1] != '/')
 		fn_out += "/";
@@ -1745,7 +1848,9 @@ void MotioncorrRunner::initialise()
 
 	buildWorkListsFromFlags(fn_mic_given_all, optics_group_given_all, pre_exp_given_all, flags);
 
-	// Make all output directories if necessary
+	// Make all output directories if necessary (ensure fn_out exists even when --do_at_most 0)
+	if (fn_out != "")
+		mktree(fn_out);
 	FileName prevdir = "";
 	for (size_t i = 0; i < fn_micrographs.size(); i++)
 	{
@@ -1773,12 +1878,53 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 	if (gain_rotation == 0 && gain_flip == 0) return;
 
 	// Need gain rotation and/or flipping
-
-	FileName fn_new_gain = fn_out + "gain.mrc";
+	const bool is_gain_ext = (fn_gain_reference.getExtension() == "gain");
+	FileName fn_new_gain = is_gain_ext ? (fn_out + "gain.gain") : (fn_out + "gain.mrc");
 	if (write_gain)
 	{
+		// Check pre-truncation movie list first (survives --do_at_most 0), with fallback to work lists
+		bool has_eer = getRunnerHasEer(this);
+		if (!has_eer)
+		{
+			for (size_t i = 0; i < fn_ori_micrographs.size(); i++)
+			{
+				if (EERRenderer::isEER(fn_ori_micrographs[i]))
+				{
+					has_eer = true;
+					break;
+				}
+			}
+		}
+		if (!has_eer)
+		{
+			for (size_t i = 0; i < fn_micrographs.size(); i++)
+			{
+				if (EERRenderer::isEER(fn_micrographs[i]))
+				{
+					has_eer = true;
+					break;
+				}
+			}
+		}
+
 		Image<RFLOAT> Iin, Iout;
-		Iin.read(fn_gain_reference);
+		if (is_gain_ext)
+		{
+			// Read only page 0 of Falcon .gain TIFF (may have multi-IFD defect thumbnails)
+			EERRenderer::silenceTIFFWarnings();
+			Iin.read(fn_gain_reference + ":tif", true, 0, false, true);
+			if (has_eer)
+			{
+				// Match EERRenderer::loadEERGain(): revert TIFF Y-flip so rotation/flipping acts in raw top-down EER coordinates
+				Image<RFLOAT> Iunflip;
+				ImageOp::flipY(Iin(), Iunflip());
+				Iin() = Iunflip();
+			}
+		}
+		else
+		{
+			Iin.read(fn_gain_reference);
+		}
 
 		if (gain_rotation == 0)
 			Iout() = Iin();
@@ -1801,12 +1947,17 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 		else
 			REPORT_ERROR("--gain_flip must be 0, 1 or 2");
 
-		// Since this is called after initialise(), we can assume that fn_out directory is already present
-		Iout.write(fn_new_gain);
+		// Since this is called after initialise(), we can assume that fn_out directory is already present.
+		// For Falcon .gain TIFFs, save directly as a 32-bit float TIFF with .gain extension (preserving
+		// multiplicative convention, exact 8K->4K arithmetic sums, zero defects, and top-down EER row order).
+		if (is_gain_ext)
+			writeFloat32TiffAtomically(fn_new_gain, Iout(), /*top_down=*/has_eer);
+		else
+			Iout.write(fn_new_gain);
 		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << fn_new_gain << std::endl;
 	}
 
-	fn_gain_reference =fn_new_gain;
+	fn_gain_reference = fn_new_gain;
 }
 
 FileName MotioncorrRunner::getOutputFileNames(FileName fn_mic, bool continue_even_odd)
@@ -2861,6 +3012,10 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 		if (nx % 2 != 0 || ny % 2 != 0)
 			REPORT_ERROR("The dimensions of the image after binning must be even");
 		prescaling = bin_factor;
+	}
+	else if (nx % 2 != 0 || ny % 2 != 0)
+	{
+		REPORT_ERROR("The dimensions of the image must be even");
 	}
 
 	const bool do_local = (patch_x > 2) && (patch_y > 2);

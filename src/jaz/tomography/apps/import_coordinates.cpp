@@ -170,6 +170,8 @@ int main(int argc, char *argv[])
 		relionInitCpuThreading(1);
 
         // Make sure outDir ends with a slash
+        if (outDir.empty())
+            REPORT_ERROR("ERROR: Output directory (--o) must not be empty.");
         if (outDir[outDir.length()-1] != '/')
             outDir += "/";
 
@@ -177,28 +179,39 @@ int main(int argc, char *argv[])
 
         MetaDataTable MDin, MDout;
         std::vector<FileName> fns_partfiles;
-        // See if the input is a linux wildcard
-        if (inStarFn.globFiles(fns_partfiles) == 1)
+        inStarFn.globFiles(fns_partfiles);
+        if (fns_partfiles.empty())
         {
-            MDin.read(inStarFn);
+            REPORT_ERROR("ERROR: No coordinate files found matching: " + inStarFn);
         }
-        else
+
+        bool is_list_star = false;
+        if (fns_partfiles.size() == 1 && fns_partfiles[0].getExtension() == "star")
+        {
+            MDin.read(fns_partfiles[0]);
+            if (MDin.containsLabel(EMDL_TOMO_IMPORT_PARTICLE_FILE))
+            {
+                is_list_star = true;
+            }
+        }
+
+        if (!is_list_star)
         {
             MDin.clear();
 
             // Read in sets of filenames and get the tomogram name from the filenames before their extension
-            std::vector<FileName> fns_partfiles;
-            inStarFn.globFiles(fns_partfiles);
             for (size_t i = 0; i < fns_partfiles.size(); i++)
             {
                 // If the partfile is a STAR file, see if it contains a rlnTomoName and use that one
                 MetaDataTable MDpart;
                 FileName tomoname = "None";
-                if (!(MDpart.read(fns_partfiles[i]) && MDpart.containsLabel(EMDL_TOMO_NAME)))
+                if (!(fns_partfiles[i].getExtension() == "star" && MDpart.read(fns_partfiles[i]) && MDpart.containsLabel(EMDL_TOMO_NAME)))
                 {
                     tomoname = (fns_partfiles[i].afterLastOf("/")).beforeLastOf(".");
-                    tomoname.replaceAllSubstrings(remove_substring, "");
-                    tomoname.replaceAllSubstrings(remove_substring2, "");
+                    if (!remove_substring.empty())
+                        tomoname.replaceAllSubstrings(remove_substring, "");
+                    if (!remove_substring2.empty())
+                        tomoname.replaceAllSubstrings(remove_substring2, "");
                 }
                 MDin.addObject();
                 MDin.setValue(EMDL_TOMO_NAME, tomoname);

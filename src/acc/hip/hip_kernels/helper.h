@@ -56,13 +56,13 @@ __global__ void hip_kernel_exponentiate(
 	{
 		T a = g_array[idx] + add;
 #ifdef ACC_DOUBLE_PRECISION
-		if (a < -700.)
-			g_array[idx] = 0.f;
+		if (!isfinite(a) || a < (T)(-700.0))
+			g_array[idx] = (T)0.0;
 		else
 			g_array[idx] = exp(a);
 #else
-		if (a < -88.f)
-			g_array[idx] = 0.;
+		if (!isfinite(a) || a < (T)(-88.0f))
+			g_array[idx] = (T)0.0f;
 		else
 			g_array[idx] = expf(a);
 #endif
@@ -115,7 +115,7 @@ __global__ void hip_kernel_collect2jobs(	XFLOAT *g_oo_otrans_x,          // otra
 	s_thr_wsum_prior_offsetx_class[tid] 	= (XFLOAT)0.0;
 	s_thr_wsum_prior_offsety_class[tid] 	= (XFLOAT)0.0;
 	if(DATA3D)
-		s_thr_wsum_prior_offsety_class[tid] = (XFLOAT)0.0;
+		s_thr_wsum_prior_offsetz_class[tid] = (XFLOAT)0.0;
 
 	long int pos = d_job_idx[bid];
   int job_size = d_job_num[bid];

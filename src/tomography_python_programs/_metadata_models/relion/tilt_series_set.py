@@ -39,8 +39,10 @@ class RlnTiltSeriesSet(BaseModel):
         star = starfile.read(filename, always_dict=True, parse_as_string=['rlnTomoName'])
         global_df = star['global'].set_index('rlnTomoName', drop=False)
         if tilt_series_id is not None:  # get single tilt-series
-            global_df = global_df.loc[tilt_series_id]
-            tilt_series_star_file = global_df['rlnTomoTiltSeriesStarFile']
+            if tilt_series_id not in global_df.index:
+                raise KeyError(f"Tilt series '{tilt_series_id}' not found in {filename}")
+            global_df = global_df.loc[[tilt_series_id]]
+            tilt_series_star_file = global_df['rlnTomoTiltSeriesStarFile'].iloc[0]
             tilt_series = [RlnTiltSeries.from_star_file(tilt_series_star_file)]
         else:  # get all tilt-series
             tilt_series = [
