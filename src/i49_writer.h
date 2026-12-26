@@ -212,8 +212,8 @@ struct Writer {
 			});
 			if (err)
 			{
+				// Keep err sticky so subsequent push/pushBytes/flush calls also observe the failure.
 				pending = err;
-				err = nullptr;
 			}
 			else
 			{
@@ -246,8 +246,8 @@ struct Writer {
 			});
 			if (err)
 			{
+				// Keep err sticky so subsequent push/pushBytes/flush calls also observe the failure.
 				pending = err;
-				err = nullptr;
 			}
 			else
 			{
@@ -272,7 +272,6 @@ struct Writer {
 			std::unique_lock<std::mutex> l(mu);
 			cv_done.wait(l, [this] { return q.empty() && busy == 0; });
 			pending = err;
-			err = nullptr;
 		}
 		if (pending)
 			std::rethrow_exception(pending);

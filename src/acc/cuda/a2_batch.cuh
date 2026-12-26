@@ -120,7 +120,7 @@ struct Stats
 	std::atomic<unsigned long long> a9_cc_groups{0}, a9_cc_tf32{0};
 	~Stats()
 	{
-		if (batchSize() <= 1) return;
+		if (batchSize() <= 1 || !verbose()) return;
 		if (a9_cc_groups > 0)
 			std::fprintf(stderr, "A9_CC groups=%llu tf32_groups=%llu\n", (unsigned long long)a9_cc_groups, (unsigned long long)a9_cc_tf32);
 		if (a0_tf32_gemms > 0)

@@ -50,7 +50,8 @@ struct alignas(64) ShmWorkStateHeader
 
 static bool isMpiPrefetchDisabled()
 {
-	return neon_env::disableFlag("RELION_NO_MOVIE_PREFETCH");
+	return neon_env::disableFlag("RELION_NO_MOVIE_PREFETCH")
+	    || (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() <= 0);
 }
 
 } // anonymous namespace

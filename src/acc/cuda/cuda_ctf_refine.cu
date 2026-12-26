@@ -1294,348 +1294,6 @@ __global__ __launch_bounds__(256, 4) void k_evalDefocus1DCostFP64(
 	}
 }
 
-struct Defocus1DState
-{
-	double dz_cur;
-	double f_cur;
-	double g_cur;
-	double hex_cur;
-	double hgn_cur;
-	double g0_abs;
-	double d_dir;
-	double step;
-	double dz_eval;
-	int iter;
-	int ls_iter;
-	int phase;
-	int conv;
-	int done;
-};
-
-// Kernel 4d: GPU-resident per-particle 1D safeguarded Newton + Armijo backtracking solver
-// for decoupled fpfff mode (Stage 1 MLE and Stage 3A soft prior).
-// Collapses ~30-50 host<->GPU syncs/micrograph to 1 sync/micrograph.
-template <bool USE_GAMMA0, bool FOLDED_BF_KF>
-__global__ __launch_bounds__(256, 4) void k_solveDefocus1DFP64(
-	const double * __restrict__ d_P2,
-	const double * __restrict__ d_OP,
-	const double * __restrict__ d_O2,
-	const double * __restrict__ d_gamma0,
-	const int * __restrict__ d_part_og,
-	const size_t * __restrict__ d_part_offsets,
-	const int * __restrict__ d_og_n_active,
-	const double * const * __restrict__ d_u2_ptrs,
-	const double * const * __restrict__ d_xu2_ptrs,
-	const double * const * __restrict__ d_yu2_ptrs,
-	const double * const * __restrict__ d_two_xuyu_ptrs,
-	const double * const * __restrict__ d_u4_ptrs,
-	const double * const * __restrict__ d_goff_ptrs,
-	const double * __restrict__ d_part_params,    // [pc * 7]
-	const double * __restrict__ d_prior_dz_plane, // [pc] or NULL
-	const double * __restrict__ d_prior_alpha,    // [pc] or NULL
-	double * __restrict__ d_dz_out,               // [pc]
-	int * __restrict__ d_conv_out,                // [pc]
-	int total_particles,
-	int max_iters,
-	double eps_tol)
-{
-	const int p = static_cast<int>(blockIdx.x);
-	if (p >= total_particles) return;
-
-	const int tid = static_cast<int>(threadIdx.x);
-	const int lane = tid & 31;
-	const int warp = tid >> 5;
-
-	const int og = d_part_og[p];
-	const int n_act = d_og_n_active[og];
-	const size_t off = d_part_offsets[p];
-
-	const double *p2_arr = d_P2 + off;
-	const double *op_arr = d_OP + off;
-	const double *g0_arr = USE_GAMMA0 ? (d_gamma0 + off) : NULL;
-	const double *u2_arr = USE_GAMMA0 ? d_u2_ptrs[og] : NULL;
-	const double *xu2_arr = USE_GAMMA0 ? NULL : d_xu2_ptrs[og];
-	const double *yu2_arr = USE_GAMMA0 ? NULL : d_yu2_ptrs[og];
-	const double *xy2_arr = USE_GAMMA0 ? NULL : d_two_xuyu_ptrs[og];
-	const double *u4_arr  = USE_GAMMA0 ? NULL : d_u4_ptrs[og];
-	const double *goff_arr = (!USE_GAMMA0 && d_goff_ptrs != NULL) ? d_goff_ptrs[og] : NULL;
-
-	const double *pp = d_part_params + static_cast<size_t>(p) * 7ULL;
-	const double dz_init = pp[1];
-	const double ph = USE_GAMMA0 ? 0.0 : pp[0];
-	const double a1 = USE_GAMMA0 ? 0.0 : pp[2];
-	const double a2 = USE_GAMMA0 ? 0.0 : pp[3];
-	const double cs = USE_GAMMA0 ? 0.0 : pp[4];
-	const double bf = FOLDED_BF_KF ? 0.0 : pp[5];
-	const double kf = FOLDED_BF_KF ? 1.0 : pp[6];
-	const bool bf_zero = (bf == 0.0);
-	const double neg_bf_4 = -0.25 * bf;
-
-	const double o2_p = d_O2[p];
-	const double alpha_p = (d_prior_alpha != NULL) ? d_prior_alpha[p] : 0.0;
-	const double dz_plane_p = (d_prior_dz_plane != NULL) ? d_prior_dz_plane[p] : 0.0;
-
-	__shared__ double s_warp[4][8];
-	__shared__ Defocus1DState s_st;
-
-	if (tid == 0)
-	{
-		s_st.dz_cur = dz_init;
-		s_st.f_cur = 0.0;
-		s_st.g_cur = 0.0;
-		s_st.hex_cur = 0.0;
-		s_st.hgn_cur = 0.0;
-		s_st.g0_abs = 0.0;
-		s_st.d_dir = 0.0;
-		s_st.step = 1.0;
-		s_st.dz_eval = dz_init;
-		s_st.iter = 0;
-		s_st.ls_iter = 0;
-		s_st.phase = 0;
-		s_st.conv = 0;
-		s_st.done = (max_iters <= 0 || !isfinite(dz_init)) ? 1 : 0;
-	}
-	__syncthreads();
-
-	while (!s_st.done)
-	{
-		const double dz = s_st.dz_eval;
-		double e_sum = 0.0;
-		double g_sum = 0.0;
-		double hex_sum = 0.0;
-		double hgn_sum = 0.0;
-
-		if constexpr (USE_GAMMA0 && FOLDED_BF_KF)
-		{
-			for (int k = tid; k < n_act; k += 256)
-			{
-				const double g0  = g0_arr[k];
-				const double u2  = __ldg(&u2_arr[k]);
-				const double p2e = p2_arr[k];
-				const double ope = op_arr[k];
-
-				const double gamma = g0 + dz * u2;
-				double sg, cg;
-				sincos(gamma, &sg, &cg);
-
-				const double t = sg * p2e + ope;
-				e_sum += sg * (t + ope);
-				const double cg_u2 = cg * u2;
-				g_sum += t * cg_u2;
-				hex_sum += ((cg * cg - sg * sg) * p2e - sg * ope) * (u2 * u2);
-				hgn_sum += (cg_u2 * cg_u2) * p2e;
-			}
-		}
-		else
-		{
-			const double dz_p_a1 = dz + a1;
-			const double dz_m_a1 = dz - a1;
-			for (int k = tid; k < n_act; k += 256)
-			{
-				const double x2  = __ldg(&xu2_arr[k]);
-				const double y2  = __ldg(&yu2_arr[k]);
-				const double xy2 = __ldg(&xy2_arr[k]);
-				const double u4k = __ldg(&u4_arr[k]);
-				const double u2  = x2 + y2;
-				const double goff = (goff_arr != NULL) ? __ldg(&goff_arr[k]) : 0.0;
-
-				const double gamma = ph + dz_p_a1 * x2 + a2 * xy2 + dz_m_a1 * y2 + cs * u4k + goff;
-				double sg, cg;
-				sincos(gamma, &sg, &cg);
-
-				double p2e = p2_arr[k];
-				double ope = op_arr[k];
-				if constexpr (!FOLDED_BF_KF)
-				{
-					const double env = bf_zero ? 1.0 : exp(neg_bf_4 * u2);
-					const double kf_env = kf * env;
-					p2e *= (kf_env * kf_env);
-					ope *= kf_env;
-				}
-
-				const double t = sg * p2e + ope;
-				e_sum += sg * (t + ope);
-				const double cg_u2 = cg * u2;
-				g_sum += t * cg_u2;
-				hex_sum += ((cg * cg - sg * sg) * p2e - sg * ope) * (u2 * u2);
-				hgn_sum += (cg_u2 * cg_u2) * p2e;
-			}
-		}
-
-		const double ve  = warpReduceSumFP64(e_sum);
-		const double vg  = warpReduceSumFP64(g_sum);
-		const double vhx = warpReduceSumFP64(hex_sum);
-		const double vhn = warpReduceSumFP64(hgn_sum);
-		if (lane == 0)
-		{
-			s_warp[0][warp] = ve;
-			s_warp[1][warp] = vg;
-			s_warp[2][warp] = vhx;
-			s_warp[3][warp] = vhn;
-		}
-		__syncthreads();
-
-		if (warp == 0)
-		{
-			const double fe  = warpReduceSumFP64((lane < 8) ? s_warp[0][lane] : 0.0);
-			const double fg  = warpReduceSumFP64((lane < 8) ? s_warp[1][lane] : 0.0);
-			const double fhx = warpReduceSumFP64((lane < 8) ? s_warp[2][lane] : 0.0);
-			const double fhn = warpReduceSumFP64((lane < 8) ? s_warp[3][lane] : 0.0);
-
-			if (lane == 0)
-			{
-				double f_val = fe + o2_p;
-				double g_val = 2.0 * fg;
-				double hex_val = 2.0 * fhx;
-				double hgn_val = 2.0 * fhn;
-				if (alpha_p > 0.0)
-				{
-					const double diff = dz - dz_plane_p;
-					f_val   += 0.5 * alpha_p * diff * diff;
-					g_val   += alpha_p * diff;
-					hex_val += alpha_p;
-					hgn_val += alpha_p;
-				}
-
-				const bool finite_ok = isfinite(f_val) && isfinite(g_val) && isfinite(hex_val) && isfinite(hgn_val);
-
-				if (s_st.phase == 0)
-				{
-					if (!finite_ok)
-					{
-						s_st.conv = 0;
-						s_st.done = 1;
-					}
-					else
-					{
-						s_st.f_cur = f_val;
-						s_st.g_cur = g_val;
-						s_st.hex_cur = hex_val;
-						s_st.hgn_cur = hgn_val;
-						s_st.g0_abs = fabs(g_val);
-
-						const double base_tol = eps_tol * fmax(1.0, fabs(s_st.dz_cur));
-						if (s_st.g0_abs == 0.0 ||
-						    (alpha_p <= 0.0 && s_st.g0_abs <= base_tol &&
-						     (hex_val <= 0.0 || s_st.g0_abs <= 1e-5 * hex_val)))
-						{
-							s_st.conv = 1;
-							s_st.done = 1;
-						}
-						else
-						{
-							const double curv = (hex_val > 1e-3 * hgn_val && hex_val > 0.0)
-							                  ? hex_val
-							                  : fmax(hgn_val, 1e-30);
-							double d = -g_val / curv;
-							const double max_step = 20.0;
-							if (fabs(d) > max_step) d = copysign(max_step, d);
-							if (!(g_val * d < 0.0) || !isfinite(d)) d = (g_val > 0.0) ? -1.0 : 1.0;
-
-							s_st.d_dir = d;
-							s_st.step = 1.0;
-							s_st.ls_iter = 0;
-							s_st.phase = 1;
-							s_st.dz_eval = s_st.dz_cur + s_st.d_dir;
-						}
-					}
-				}
-				else // s_st.phase == 1 (Armijo backtracking line search)
-				{
-					const double dg0 = s_st.g_cur * s_st.d_dir;
-					const bool armijo_ok = finite_ok && (f_val <= s_st.f_cur + 1e-4 * s_st.step * dg0);
-					const bool floor_ok = finite_ok && (f_val <= s_st.f_cur)
-					                   && (fabs(g_val) < 0.5 * fabs(s_st.g_cur)) && (s_st.step <= 1e-4);
-
-					if (armijo_ok || floor_ok)
-					{
-						const double dx_abs = fabs(s_st.step * s_st.d_dir);
-						s_st.dz_cur = s_st.dz_eval;
-						s_st.f_cur = f_val;
-						s_st.g_cur = g_val;
-						s_st.hex_cur = hex_val;
-						s_st.hgn_cur = hgn_val;
-						s_st.iter++;
-
-						const double cur_base_tol = eps_tol * fmax(1.0, fabs(s_st.dz_cur));
-						const double cur_g_tol = (alpha_p > 0.0 && s_st.g0_abs > 0.0)
-						                       ? fmin(cur_base_tol, fmax(1e-18, 1e-5 * s_st.g0_abs))
-						                       : cur_base_tol;
-						const bool grad_ok = (fabs(g_val) <= cur_g_tol);
-						const bool step_ok = (hex_val > 0.0)
-						                   ? (fabs(g_val) <= 1e-5 * hex_val || dx_abs <= 1e-6)
-						                   : (dx_abs <= 1e-6);
-
-						if (grad_ok && step_ok)
-						{
-							s_st.conv = 1;
-							s_st.done = 1;
-						}
-						else if (s_st.iter >= max_iters)
-						{
-							const bool near_ok = (fabs(g_val) <= 1e-9 * fmax(1.0, fabs(s_st.dz_cur)))
-							                  && (hex_val <= 0.0 || fabs(g_val) <= 1e-4 * hex_val);
-							s_st.conv = near_ok ? 1 : 0;
-							s_st.done = 1;
-						}
-						else
-						{
-							const double curv = (hex_val > 1e-3 * hgn_val && hex_val > 0.0)
-							                  ? hex_val
-							                  : fmax(hgn_val, 1e-30);
-							double d = -g_val / curv;
-							const double max_step = 20.0;
-							if (fabs(d) > max_step) d = copysign(max_step, d);
-							if (!(g_val * d < 0.0) || !isfinite(d)) d = (g_val > 0.0) ? -1.0 : 1.0;
-
-							s_st.d_dir = d;
-							s_st.step = 1.0;
-							s_st.ls_iter = 0;
-							s_st.dz_eval = s_st.dz_cur + s_st.d_dir;
-						}
-					}
-					else
-					{
-						s_st.ls_iter++;
-						double next_step = 0.5 * s_st.step;
-						if (finite_ok)
-						{
-							const double denom = 2.0 * (f_val - s_st.f_cur - s_st.step * dg0);
-							if (denom > 0.0 && isfinite(denom))
-							{
-								const double sq = -(dg0 * s_st.step * s_st.step) / denom;
-								if (isfinite(sq))
-									next_step = fmin(0.5 * s_st.step, fmax(0.1 * s_st.step, sq));
-							}
-						}
-						s_st.step = next_step;
-
-						if (s_st.ls_iter >= 25 ||
-						    fabs(s_st.step * s_st.d_dir) <= 1e-14 * fmax(1.0, fabs(s_st.dz_cur)))
-						{
-							const bool near_ok = (fabs(s_st.g_cur) <= 1e-9 * fmax(1.0, fabs(s_st.dz_cur)))
-							                  && (s_st.hex_cur <= 0.0 || fabs(s_st.g_cur) <= 1e-4 * s_st.hex_cur);
-							s_st.conv = near_ok ? 1 : 0;
-							s_st.done = 1;
-						}
-						else
-						{
-							s_st.dz_eval = s_st.dz_cur + s_st.step * s_st.d_dir;
-						}
-					}
-				}
-			}
-		}
-		__syncthreads();
-	}
-
-	if (tid == 0)
-	{
-		d_dz_out[p] = s_st.dz_cur;
-		d_conv_out[p] = s_st.conv;
-	}
-}
-
 // Kernel 5: Fused FP64 Tilt accumulation (exact match to TiltHelper::updateTiltShift)
 __global__ void k_accumulateTiltFP64(
 	const cufftDoubleComplex * __restrict__ d_obs,
@@ -2582,16 +2240,12 @@ struct CudaCtfRefineContext
 	double *d_lbfgs_O2 = NULL;
 	double *d_lbfgs_gamma0 = NULL;
 	double *d_lbfgs_split_buf = NULL;
-	double *d_lbfgs_prior_dz = NULL;
-	double *d_lbfgs_prior_alpha = NULL;
-	int *d_lbfgs_conv = NULL;
 	int *d_lbfgs_part_og = NULL;
 	size_t *d_lbfgs_part_offsets = NULL;
 	double *d_lbfgs_params = NULL;
 	double *d_lbfgs_out = NULL;
 	double *h_lbfgs_params = NULL;
 	double *h_lbfgs_out = NULL;
-	int *h_lbfgs_conv = NULL;
 	std::vector<double> h_lbfgs_k4;
 	std::vector<double> h_lbfgs_scale;
 
@@ -2638,7 +2292,6 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	}
 	if (ctx->h_lbfgs_params) cudaFreeHost(ctx->h_lbfgs_params);
 	if (ctx->h_lbfgs_out) cudaFreeHost(ctx->h_lbfgs_out);
-	if (ctx->h_lbfgs_conv) cudaFreeHost(ctx->h_lbfgs_conv);
 
 	if (ctx->has_plan_batch) cufftDestroy(ctx->plan_batch);
 	if (ctx->has_plan_single) cufftDestroy(ctx->plan_single);
@@ -2695,9 +2348,6 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	if (ctx->d_lbfgs_O2) cudaFree(ctx->d_lbfgs_O2);
 	if (ctx->d_lbfgs_gamma0) cudaFree(ctx->d_lbfgs_gamma0);
 	if (ctx->d_lbfgs_split_buf) cudaFree(ctx->d_lbfgs_split_buf);
-	if (ctx->d_lbfgs_prior_dz) cudaFree(ctx->d_lbfgs_prior_dz);
-	if (ctx->d_lbfgs_prior_alpha) cudaFree(ctx->d_lbfgs_prior_alpha);
-	if (ctx->d_lbfgs_conv) cudaFree(ctx->d_lbfgs_conv);
 	if (ctx->d_lbfgs_part_og) cudaFree(ctx->d_lbfgs_part_og);
 	if (ctx->d_lbfgs_part_offsets) cudaFree(ctx->d_lbfgs_part_offsets);
 	if (ctx->d_lbfgs_params) cudaFree(ctx->d_lbfgs_params);
@@ -3283,16 +2933,12 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 			    cudaMalloc(&ctx->d_lbfgs_O2, mp * sizeof(double)) != cudaSuccess ||
 			    (ctx->lbfgs_gamma0_ready && cudaMalloc(&ctx->d_lbfgs_gamma0, ctx->lbfgs_max_active_total * sizeof(double)) != cudaSuccess) ||
 			    cudaMalloc(&ctx->d_lbfgs_split_buf, split_bytes) != cudaSuccess ||
-			    cudaMalloc(&ctx->d_lbfgs_prior_dz, mp * sizeof(double)) != cudaSuccess ||
-			    cudaMalloc(&ctx->d_lbfgs_prior_alpha, mp * sizeof(double)) != cudaSuccess ||
-			    cudaMalloc(&ctx->d_lbfgs_conv, mp * sizeof(int)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_part_og, mp * sizeof(int)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_part_offsets, mp * sizeof(size_t)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_params, mp * 8ULL * sizeof(double)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_out, mp * 8ULL * sizeof(double)) != cudaSuccess ||
 			    cudaMallocHost(&ctx->h_lbfgs_params, mp * 8ULL * sizeof(double)) != cudaSuccess ||
-			    cudaMallocHost(&ctx->h_lbfgs_out, mp * 8ULL * sizeof(double)) != cudaSuccess ||
-			    cudaMallocHost(&ctx->h_lbfgs_conv, mp * sizeof(int)) != cudaSuccess)
+			    cudaMallocHost(&ctx->h_lbfgs_out, mp * 8ULL * sizeof(double)) != cudaSuccess)
 			{
 				fail_reason = "failed to allocate GPU L-BFGS buffers";
 				cudaCtfRefineDestroy(ctx);
@@ -4121,94 +3767,6 @@ bool cudaCtfRefineEvalDefocus1DCost(
 
 	if (h_cost_out != ctx->h_lbfgs_out)
 		std::memcpy(h_cost_out, ctx->h_lbfgs_out, out_bytes);
-	return true;
-}
-
-bool cudaCtfRefineSolveDefocus1D(
-	CudaCtfRefineContext *ctx,
-	int total_particles,
-	const double *h_part_params,
-	const double *h_prior_dz_plane,
-	const double *h_prior_alpha,
-	int max_iters,
-	double eps_tol,
-	double *h_dz_out,
-	int *h_conv_out)
-{
-	if (!ctx || !ctx->use_gpu_lbfgs || total_particles <= 0 || total_particles > ctx->lbfgs_max_particles ||
-	    h_part_params == NULL || h_dz_out == NULL || h_conv_out == NULL)
-		return false;
-
-	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
-	if (!dev_guard.ok()) return false;
-
-	const size_t in_bytes = static_cast<size_t>(total_particles) * 7ULL * sizeof(double);
-	const size_t p_bytes  = static_cast<size_t>(total_particles) * sizeof(double);
-	const size_t c_bytes  = static_cast<size_t>(total_particles) * sizeof(int);
-
-	if (h_part_params != ctx->h_lbfgs_params)
-		std::memcpy(ctx->h_lbfgs_params, h_part_params, in_bytes);
-
-	if (cudaMemcpyAsync(ctx->d_lbfgs_params, ctx->h_lbfgs_params, in_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
-		return false;
-
-	const double *d_prior_dz = NULL;
-	const double *d_prior_al = NULL;
-	if (h_prior_dz_plane != NULL && h_prior_alpha != NULL)
-	{
-		if (cudaMemcpyAsync(ctx->d_lbfgs_prior_dz, h_prior_dz_plane, p_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-		    cudaMemcpyAsync(ctx->d_lbfgs_prior_alpha, h_prior_alpha, p_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
-			return false;
-		d_prior_dz = ctx->d_lbfgs_prior_dz;
-		d_prior_al = ctx->d_lbfgs_prior_alpha;
-	}
-
-	if (ctx->lbfgs_folded_ready && ctx->lbfgs_gamma0_ready && ctx->d_lbfgs_gamma0 != NULL)
-	{
-		k_solveDefocus1DFP64<true, true><<<total_particles, 256, 0, ctx->stream>>>(
-			ctx->d_lbfgs_P2, ctx->d_lbfgs_OP, ctx->d_lbfgs_O2, ctx->d_lbfgs_gamma0,
-			ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
-			ctx->d_og_n_active, ctx->d_u2_ptrs,
-			ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs, ctx->d_goff_ptrs,
-			ctx->d_lbfgs_params, d_prior_dz, d_prior_al,
-			ctx->d_lbfgs_out, ctx->d_lbfgs_conv,
-			total_particles, max_iters, eps_tol);
-	}
-	else if (ctx->lbfgs_folded_ready)
-	{
-		k_solveDefocus1DFP64<false, true><<<total_particles, 256, 0, ctx->stream>>>(
-			ctx->d_lbfgs_P2, ctx->d_lbfgs_OP, ctx->d_lbfgs_O2, NULL,
-			ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
-			ctx->d_og_n_active, ctx->d_u2_ptrs,
-			ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs, ctx->d_goff_ptrs,
-			ctx->d_lbfgs_params, d_prior_dz, d_prior_al,
-			ctx->d_lbfgs_out, ctx->d_lbfgs_conv,
-			total_particles, max_iters, eps_tol);
-	}
-	else
-	{
-		k_solveDefocus1DFP64<false, false><<<total_particles, 256, 0, ctx->stream>>>(
-			ctx->d_lbfgs_P2, ctx->d_lbfgs_OP, ctx->d_lbfgs_O2, NULL,
-			ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
-			ctx->d_og_n_active, ctx->d_u2_ptrs,
-			ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs, ctx->d_goff_ptrs,
-			ctx->d_lbfgs_params, d_prior_dz, d_prior_al,
-			ctx->d_lbfgs_out, ctx->d_lbfgs_conv,
-			total_particles, max_iters, eps_tol);
-	}
-
-	if (cudaGetLastError() != cudaSuccess)
-		return false;
-
-	if (cudaMemcpyAsync(ctx->h_lbfgs_out, ctx->d_lbfgs_out, p_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->h_lbfgs_conv, ctx->d_lbfgs_conv, c_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-	    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-		return false;
-
-	if (h_dz_out != ctx->h_lbfgs_out)
-		std::memcpy(h_dz_out, ctx->h_lbfgs_out, p_bytes);
-	if (h_conv_out != ctx->h_lbfgs_conv)
-		std::memcpy(h_conv_out, ctx->h_lbfgs_conv, c_bytes);
 	return true;
 }
 

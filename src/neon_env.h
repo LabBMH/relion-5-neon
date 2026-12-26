@@ -339,20 +339,6 @@ inline double doubleVal(const char *name, double default_val, double min_val, do
 		return _ne_val.load(std::memory_order_relaxed) != 0; \
 	}())
 
-#define NEON_ENV_CACHED_DISABLE(name) \
-	([&]() noexcept -> bool { \
-		static std::atomic<uint32_t> _ne_ep{0u}; \
-		static std::atomic<int> _ne_val{0}; \
-		const uint32_t _cur = ::neon_env::cacheEpoch().load(std::memory_order_acquire); \
-		if (_ne_ep.load(std::memory_order_acquire) != _cur) { \
-			const bool _v = ::neon_env::disableFlag((name)); \
-			_ne_val.store(_v ? 1 : 0, std::memory_order_relaxed); \
-			_ne_ep.store(_cur, std::memory_order_release); \
-			return _v; \
-		} \
-		return _ne_val.load(std::memory_order_relaxed) != 0; \
-	}())
-
 #define NEON_ENV_CACHED_MODE(name, default_val, max_val) \
 	([&]() noexcept -> int { \
 		static std::atomic<uint32_t> _ne_ep{0u}; \

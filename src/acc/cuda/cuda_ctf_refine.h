@@ -33,9 +33,9 @@
 // Runtime toggle for SPA-U2 CtfRefine --gpu optimizations (RELION_CTF_GPU_OPT):
 //   0 = legacy Tier 2 GPU kernels & synchronous batch staging (note: RELION_STOCK_PARITY=1 disables CtfRefine --gpu completely in CtfRefiner::init())
 //   1 = register-lean specialized L-BFGS kernels + precomputed gamma0/(kf*env) folding,
-//       GPU-resident 1D solver for decoupled fpfff mode, zero-atomic pixel-stationary Stage B kernels,
+//       zero-atomic pixel-stationary Stage B kernels,
 //       double-buffered pinned staging, and skipped redundant compact P2/OP D2H [default]
-//   2 = optimized + live self-check (GPU 1D solver vs liblbfgs; zero-atomic vs legacy Stage B)
+//   2 = optimized + live self-check (zero-atomic vs legacy Stage B)
 #include "src/neon_env.h"
 inline int getCtfGpuOptMode()
 {
@@ -295,27 +295,6 @@ bool cudaCtfRefineEvalDefocus1DCost(
 	int total_particles,
 	const double *h_part_params,
 	double *h_cost_out);
-
-/**
- * GPU-resident per-particle 1D safeguarded Newton + Armijo backtracking solver
- * for decoupled fpfff mode (Stage 1 MLE and Stage 3A soft prior).
- * Collapses ~30-50 host<->GPU syncs/micrograph to 1 sync/micrograph.
- * h_part_params:    [total_particles * 7] (ph, dz_init, a1, a2, cs, bf, kf)
- * h_prior_dz_plane: [total_particles] or NULL if no prior
- * h_prior_alpha:    [total_particles] or NULL if no prior
- * h_dz_out:         [total_particles] optimized dz per particle
- * h_conv_out:       [total_particles] 1 if converged cleanly, 0 if host fallback needed
- */
-bool cudaCtfRefineSolveDefocus1D(
-	CudaCtfRefineContext *ctx,
-	int total_particles,
-	const double *h_part_params,
-	const double *h_prior_dz_plane,
-	const double *h_prior_alpha,
-	int max_iters,
-	double eps_tol,
-	double *h_dz_out,
-	int *h_conv_out);
 
 /**
  * Update only d_params for the current batch (e.g. after defocus/bfactor fit

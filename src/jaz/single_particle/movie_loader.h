@@ -510,9 +510,12 @@ class MovieLoader
 			}
 
 			// Runtime toggle for Wave 2 1-movie look-ahead NFS prefetch (MotionCorr & Polishing):
-			//   0 = off, 1 = on (default), 2 = live self-check verifying prefetched bytes vs direct read
+			//   0 = off (via RELION_MOVIE_PREFETCH=0 or RELION_NO_MOVIE_PREFETCH=1),
+			//   1 = on (default), 2 = live self-check verifying prefetched bytes vs direct read
 			static inline int getMoviePrefetchMode()
 			{
+				if (neon_env::disableFlag("RELION_NO_MOVIE_PREFETCH"))
+					return 0;
 				return neon_env::mode("RELION_MOVIE_PREFETCH", 1, 2);
 			}
 

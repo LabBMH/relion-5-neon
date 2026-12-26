@@ -4979,10 +4979,10 @@ This will affect the time it takes between the progress-bar in the expectation s
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
 
-	// RELION-5 Neon Version B options for SPA Class3D
+	// RELION-5 Neon options for SPA Class3D
 	if (!is_tomo)
 	{
-		joboptions["neon_c3d_pps_mode"] = JobOption("Per-particle intensity scaling:", job_neon_c3d_pps_options, 0, "RELION-5 Neon Version B per-particle scale correction (_rlnCtfScalefactor) for Class3D.\n- Off (Stock): standard RELION Class3D.\n- Frozen Consensus Scale (Recommended): estimates per-particle scales once from the initial consensus reference before iteration 1 and freezes them, preventing ice-thickness/scale-vs-class confounding (4.75x cleaner class separation!).\n- Live Per-Particle Scale: updates per-particle scales at each iteration starting from the start iteration below.");
+		joboptions["neon_c3d_pps_mode"] = JobOption("Per-particle intensity scaling:", job_neon_c3d_pps_options, 0, "RELION-5 Neon per-particle scale correction (_rlnCtfScalefactor) for Class3D.\n- Off (Stock): standard RELION Class3D.\n- Frozen Consensus Scale (Recommended): estimates per-particle scales once from the initial consensus reference before iteration 1 and freezes them, preventing ice-thickness/scale-vs-class confounding (4.75x cleaner class separation!).\n- Live Per-Particle Scale: updates per-particle scales at each iteration starting from the start iteration below.");
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Empirical-Bayes Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scale estimates toward 1.0 (default 4.0; 0 = unregularized ML).");
 		joboptions["neon_pps_start_iter"] = JobOption("Live scale start iteration:", std::string("2"), "Per-Particle Scale (PPS): Field 1 = Gaussian prior precision (default 4.0); Field 2 = first iteration to update per-particle scales in Live PPS mode (default 2).");
 
@@ -5574,10 +5574,10 @@ This will affect the time it takes between the progress-bar in the expectation s
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','.  For example: '0,0:1,1:0,0:1,1'");
 
-	// RELION-5 Neon Version B options for SPA 3D Auto-Refine
+	// RELION-5 Neon options for SPA 3D Auto-Refine
 	if (!is_tomo)
 	{
-		joboptions["do_neon_pps"] = JobOption("Per-particle intensity scaling (Neon)?", false, "Enable RELION-5 Neon Version B per-particle intensity scaling (_rlnCtfScalefactor) with Empirical-Bayes Gaussian prior regularization. Especially beneficial for tilted, mixed-ice, or variable-contrast SPA datasets.");
+		joboptions["do_neon_pps"] = JobOption("Per-particle intensity scaling (Neon)?", false, "Enable RELION-5 Neon per-particle intensity scaling (_rlnCtfScalefactor) with Empirical-Bayes Gaussian prior regularization. Especially beneficial for tilted, mixed-ice, or variable-contrast SPA datasets.");
 		joboptions["neon_pps_mode"] = JobOption("Per-particle scale mode:", job_neon_pps_mode_options, 0, "Lagged-EM (Recommended): updates per-particle scales at each M-step using exact GPU/CPU reduction in standard relion_refine[_mpi].\nDeep Joint (experimental): selects relion_refine_pps_exp[_mpi] (requires building RELION with -DBUILD_PPS_EXP=ON) which profiles optimal per-particle scale directly inside the E-step likelihood kernel.");
 		joboptions["neon_pps_prior"] = JobOption("Scale Gaussian prior precision:", std::string("4.0"), "Gaussian prior precision (1/sigma^2) shrinking noisy per-particle scales toward 1.0 (default 4.0; 0 = pure ML).");
 		joboptions["neon_pps_start_iter"] = JobOption("Scale start iteration:", std::string("2"), "First iteration at which per-particle scales are updated (default 2).");
@@ -7675,8 +7675,8 @@ This option cannot be done simultaneously with higher-order aberration estimatio
 
 	joboptions["do_4thorder"] = JobOption("Estimate 4th order aberrations?", false, "If set to Yes, then relion_ctf_refine will also estimate the Cs and the tetrafoil (4-fold astigmatism) per optics group. This option is only recommended for data sets that extend beyond 3 Angstrom resolution.");
 
-	// RELION-5 Neon Version B (Spatially Regularized Defocus) & Wave 7 opt-in GPU
-	joboptions["neon_reg_defocus_mode"] = JobOption("Spatially regularized defocus (Neon):", job_neon_reg_defocus_options, 0, "RELION-5 Neon Version B micrograph tilt-plane regularized per-particle defocus estimation (requires Fit defocus = Per-particle).\n- Off (Stock independent): independent per-particle fits.\n- Soft Tilt-Plane Prior (Recommended): Huber-IRLS micrograph tilt-plane fit with Gaussian prior sigma (A) shrinking noisy outliers toward the local ice plane.\n- Strict Tilt-Plane Fit: projects per-particle defoci onto the micrograph's fitted 2D tilt plane.");
+	// RELION-5 Neon spatially regularized defocus and opt-in GPU acceleration
+	joboptions["neon_reg_defocus_mode"] = JobOption("Spatially regularized defocus (Neon):", job_neon_reg_defocus_options, 0, "RELION-5 Neon micrograph tilt-plane regularized per-particle defocus estimation (requires Fit defocus = Per-particle).\n- Off (Stock independent): independent per-particle fits.\n- Soft Tilt-Plane Prior (Recommended): Huber-IRLS micrograph tilt-plane fit with Gaussian prior sigma (A) shrinking noisy outliers toward the local ice plane.\n- Strict Tilt-Plane Fit: projects per-particle defoci onto the micrograph's fitted 2D tilt plane.");
 	joboptions["neon_reg_defocus_sigma"] = JobOption("Defocus prior sigma (A, 0=auto):", 300, 0, 2000, 50, "Gaussian prior standard deviation (in Angstroms) around the fitted micrograph tilt plane when using Soft Tilt-Plane Prior mode (default 300 A; 0 = auto-estimate from CTFFIND-5 ice thickness).");
 	joboptions["neon_reg_defocus_min_parts"] = JobOption("Min particles per micrograph:", 6, 3, 30, 1, "Minimum particles required on a micrograph to fit a local 2D tilt plane (default 6; falls back cleanly to independent fits below this count).");
 	joboptions["do_neon_tilt_prior"] = JobOption("Use CTFFIND5 tilt prior?", false, "Initialize/regularize the micrograph tilt plane using CTFFIND-5 estimated sample tilt angles (if present in the STAR metadata).");

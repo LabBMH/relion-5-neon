@@ -66,6 +66,11 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		{"RELION_MOVIE_PREFETCH_MAX_MB",  "(auto)", "core"},
 		{"RELION_NO_MOVIE_PREFETCH",      "0 (default prefetch ON)", "core"},
 		{"RELION_NO_POOL_PREFETCH",       "0 (default prefetch ON)", "core"},
+		{"RELION_PREREAD_THREADS",        "(auto, 1-16)", "core"},
+		{"RELION_POOL_READER_THREADS",    "(auto, 1-16)", "core"},
+		{"RELION_SCRATCH_READER_THREADS", "4 (default, 1-16)", "core"},
+		{"RELION_AUTOPICK_IO_THREADS",    "4 (default, 1-16)", "core"},
+		{"RELION_CTFFIND_IO_THREADS",     "4 (default, 1-64)", "core"},
 		{"RELION_MPI_SHM_DISABLE",        "0 (default POSIX /dev/shm ON)", "core"},
 		{"RELION_LOCAL_STAGE_OUT",        "1 (default ON)", "core"},
 		{"RELION_IO_NFS_OPT",             "1 (default ON)", "core"},
@@ -134,7 +139,6 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		{"RELION_BP_COMPACT",             "1 (default ON)", "core"},
 		{"RELION_CTF_REG_FAST",           "1 (default ON)", "core"},
 		{"RELION_CTF_GPU_OPT",            "1 (default ON)", "core"},
-		{"RELION_CTF_GPU_1D_SOLVER",      "0 (default OFF, opt-in)", "core"},
 		{"RELION_CTF_WRITE_TEMP",         "0 (default RAM mode; 1 under STOCK_PARITY)", "core"},
 		{"RELION_PREPROCESS_OPT",         "1 (default ON)", "core"},
 		{"RELION_PREPROCESS_MPI_BALANCE", "1 (default ON)", "core"},
@@ -210,6 +214,7 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		{"SIDESPLITTER_MASK",             "(auto)", "companion"},
 		{"SIDESPLITTER_EXTRA_ARGS",       "(not set)", "companion"},
 		{"SIDESPLITTER_WISDOM",           "(not set)", "companion"},
+		{"RECOVAR_PYTHON_PATH",           "(auto-discovered)", "companion"},
 		{"RECOVAR_SCRATCH_BASE",          "(auto)", "companion"},
 
 		// Warp / WarpTools out-of-process bridge

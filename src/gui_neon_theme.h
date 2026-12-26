@@ -865,7 +865,7 @@ inline std::string setFlagValueToken(const std::string &args, const std::string 
 }
 
 // ======================== NEON VECTOR WELCOME PANEL ========================
-// Replaces 794 KB white-background gui_background.xpm with ~25 crisp vector X11 calls.
+// Crisp vector X11 welcome panel (~25 draw calls).
 class NeonWelcomeBox : public Fl_Widget
 {
 public:

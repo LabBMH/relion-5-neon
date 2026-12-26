@@ -83,10 +83,7 @@ static int lbfgs_ansi_opt_compute(void)
     e = getenv("RELION_CPU_LBFGS_OMP");
     if (e != NULL && e[0] != '\0')
         return lbfgs_parse_env_bool(e, 1);
-    e = getenv("RELION_LBFGS_OMP");
-    if (e != NULL && e[0] != '\0')
-        return lbfgs_parse_env_bool(e, 1);
-    return lbfgs_parse_env_bool(getenv("RELION_TOMO_ALIGN_GPU_OPT"), 1);
+    return 1;
 }
 
 static void lbfgs_ansi_opt_refresh(void)

@@ -502,14 +502,14 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar->add("Neon/Current Job Flags/Toggle Reuse Scratch (--reuse_scratch)", 0, cb_neon_toggle_reuse_scratch, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Current Job Flags/Toggle Blush Skip Spectral Trailing (Unsafe)...", 0, cb_neon_toggle_blush_skip_spectral, this);
 
-	menubar->add("Neon/Version B Tools/RECOVAR Continuous Heterogeneity...", 0, cb_neon_preset_recovar, this);
-	menubar->add("Neon/Version B Tools/Orientation Rebalance (orient --rebalance)...", 0, cb_neon_preset_rebalance, this);
-	menubar->add("Neon/Version B Tools/Post-Hoc spIsoNet Anisotropy Restore...", 0, cb_neon_preset_posthoc_spisonet, this, FL_MENU_DIVIDER);
-	menubar->add("Neon/Version B Tools/Diagnostics: 3DFSC and Orientation Audit...", 0, cb_neon_preset_diag_orient, this);
-	menubar->add("Neon/Version B Tools/Diagnostics: Class3D Convergence Audit...", 0, cb_neon_preset_diag_class3d, this);
-	menubar->add("Neon/Version B Tools/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this);
-	menubar->add("Neon/Version B Tools/Diagnostics: CTF and Tilted-Ice Plane Audit...", 0, cb_neon_preset_diag_ctf, this, FL_MENU_DIVIDER);
-	menubar->add("Neon/Version B Tools/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
+	menubar->add("Neon/Tools and Diagnostics/RECOVAR Continuous Heterogeneity...", 0, cb_neon_preset_recovar, this);
+	menubar->add("Neon/Tools and Diagnostics/Orientation Rebalance (orient --rebalance)...", 0, cb_neon_preset_rebalance, this);
+	menubar->add("Neon/Tools and Diagnostics/Post-Hoc spIsoNet Anisotropy Restore...", 0, cb_neon_preset_posthoc_spisonet, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Tools and Diagnostics/Diagnostics: 3DFSC and Orientation Audit...", 0, cb_neon_preset_diag_orient, this);
+	menubar->add("Neon/Tools and Diagnostics/Diagnostics: Class3D Convergence Audit...", 0, cb_neon_preset_diag_class3d, this);
+	menubar->add("Neon/Tools and Diagnostics/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this);
+	menubar->add("Neon/Tools and Diagnostics/Diagnostics: CTF and Tilted-Ice Plane Audit...", 0, cb_neon_preset_diag_ctf, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Tools and Diagnostics/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
 
 	menubar->add("Neon/Warp Tools/Probe Warp Environment and Models...", 0, cb_neon_warp_probe, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Warp Tools/Standalone Contaminant-Masked Micrographs...", 0, cb_neon_preset_warp_mask_mics, this);

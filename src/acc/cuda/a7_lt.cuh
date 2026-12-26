@@ -59,7 +59,7 @@ struct Registry
 	std::atomic<unsigned long long> tuneUs{0};
 	~Registry()
 	{
-		if (tuned.load() > 0)
+		if (tuned.load() > 0 && logOn())
 			std::fprintf(stderr, "A7_LT families_tuned=%llu adopted=%llu bit_rejected_candidates=%llu shapes_verified=%llu verify_failed=%llu tune_ms=%.1f calls{lt=%llu default=%llu}\n",
 			             tuned.load(), adopted.load(), bitReject.load(), verified.load(), verifyFail.load(), tuneUs.load() / 1000.0, callsLt.load(), callsDef.load());
 	}

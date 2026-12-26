@@ -54,6 +54,12 @@ inline int wavgMode()
 	return neon_env::mode("RELION_I93_WAVGACT", 1, 2);
 }
 
+inline bool statsLogOn()
+{
+	return neon_env::flag("RELION_NEON_STATS", false, /*honor_parity=*/false)
+	    || (neon_env::intVal("RELION_A2_VERBOSE", 0, 0, 100, false) > 0);
+}
+
 struct List { const unsigned *d = nullptr; int n = 0; };
 
 struct Cache
@@ -125,7 +131,7 @@ struct Cache
 
 	~Cache()
 	{
-		if (calls + bypass > 0)
+		if (calls + bypass > 0 && statsLogOn())
 			std::fprintf(stderr, "I93_%s mode=%d calls=%llu pixels_full=%llu pixels_active=%llu (%.1f%%) lists=%zu bypass=%llu\n",
 			             name, modefn(), calls, px_full, px_active, px_full ? 100.0 * (double)px_active / (double)px_full : 0.0,
 			             lists.size(), bypass);
@@ -202,7 +208,7 @@ inline const List *activeList(Cache &c, const R *arr, size_t P, size_t xdim, Pre
 		List l;
 		l.d = d;
 		l.n = (int)n;
-		if (c.lists.empty())
+		if (c.lists.empty() && statsLogOn())
 			std::fprintf(stderr, "I93: %s active-pixel list on (first: %zu of %zu pixels, row %zu) "
 			             "[opt-out: RELION_I93_%s=0]\n", c.modefn == d2cMode ? "coarse diff2" : "weighted-average (wavg)",
 			             n, P, xdim, c.name);

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #
-# RELION-5 Neon Version B - Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
+# RELION-5 Neon: Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
 #
 # Bridges RELION GUI jobs (PostProcess Neon tab & External job presets) cleanly to:
 #   - posthoc_spisonet : 3DFSC + spIsoNet AMP anisotropy restoration + PostProcess

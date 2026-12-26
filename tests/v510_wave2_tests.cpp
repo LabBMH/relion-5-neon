@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 // Permanent Catch2 regression tests for RELION-5 Neon v5.1.0 Wave 2 fixes:
-//   - NEON-S2-10: locale-independent neon_env::doubleVal, NEON_ENV_CACHED_DOUBLE, NEON_ENV_CACHED_DISABLE
+//   - NEON-S2-10: locale-independent neon_env::doubleVal and NEON_ENV_CACHED_DOUBLE
 //   - NEON-S2-07: boolean =true / =false / RELION_STOCK_PARITY=1 parsing via neon_env
 //   - NEON-S2-08: src/lbfgs/arithmetic_ansi.h negative integer (-1 -> 0) & parity/compat env gating
 //   - NEON-S1-18, NEON-S2-11, NEON-S2-18: QSUB backslash-continued launcher, canonical env forwarding,
@@ -175,11 +175,6 @@ double readCachedDoubleHelper(bool parity_default)
 	return NEON_ENV_CACHED_DOUBLE("RELION_W2_TEST_CACHED_DBL", 2.5, 0.5, 10.0, parity_default);
 }
 
-bool readCachedDisableHelper()
-{
-	return NEON_ENV_CACHED_DISABLE("RELION_W2_TEST_CACHED_DIS");
-}
-
 } // anonymous namespace
 
 TEST_CASE("NEON-S2-10: neon_env::doubleVal and NEON_ENV_CACHED_DOUBLE locale immunity, bounds, parity, and epoch invalidation", "[v510][wave2][neon_env]")
@@ -236,25 +231,6 @@ TEST_CASE("NEON-S2-10: neon_env::doubleVal and NEON_ENV_CACHED_DOUBLE locale imm
 		// RELION_STOCK_PARITY=1 with parity_default=true returns default 2.5 after invalidateCache()
 		ScopedWave2Env sp("RELION_STOCK_PARITY", "1");
 		CHECK(readCachedDoubleHelper(true) == Approx(2.5).margin(1e-12));
-	}
-
-	// NEON_ENV_CACHED_DISABLE epoch caching & =0 / =false / STOCK_PARITY semantics
-	{
-		ScopedWave2Env e("RELION_W2_TEST_CACHED_DIS", "false");
-		CHECK_FALSE(readCachedDisableHelper());
-
-		setenv("RELION_W2_TEST_CACHED_DIS", "true", 1);
-		CHECK_FALSE(readCachedDisableHelper()); // still cached until invalidateCache()
-
-		neon_env::invalidateCache();
-		CHECK(readCachedDisableHelper());
-
-		setenv("RELION_W2_TEST_CACHED_DIS", "0", 1);
-		neon_env::invalidateCache();
-		CHECK_FALSE(readCachedDisableHelper());
-
-		ScopedWave2Env sp("RELION_STOCK_PARITY", "1");
-		CHECK(readCachedDisableHelper());
 	}
 }
 
@@ -325,14 +301,20 @@ TEST_CASE("NEON-S2-08: lbfgs arithmetic_ansi negative integer (-1 -> 0) and pari
 	CHECK(lbfgs_ansi_opt_enabled() == 1);
 
 	{
+		ScopedWave2Env e("RELION_CPU_LBFGS_OMP", "0");
+		lbfgs_ansi_opt_refresh();
+		CHECK(lbfgs_ansi_opt_enabled() == 0);
+	}
+	{
 		ScopedWave2Env e("RELION_CPU_LBFGS_OMP", "-1");
 		lbfgs_ansi_opt_refresh();
 		CHECK(lbfgs_ansi_opt_enabled() == 0);
 	}
 	{
+		// RELION_TOMO_ALIGN_GPU_OPT is decoupled from CPU L-BFGS OpenMP gating
 		ScopedWave2Env e("RELION_TOMO_ALIGN_GPU_OPT", "-1");
 		lbfgs_ansi_opt_refresh();
-		CHECK(lbfgs_ansi_opt_enabled() == 0);
+		CHECK(lbfgs_ansi_opt_enabled() == 1);
 	}
 	{
 		ScopedWave2Env e("RELION_CPU_LBFGS_OMP", "1");
@@ -383,6 +365,13 @@ TEST_CASE("NEON-S2-11 & NEON-S2-13(3): shellSingleQuote edge cases and canonical
 	CHECK(hasEntry("RELION_CPU_LBFGS_OMP"));
 	CHECK(hasEntry("RELION_TOMO_STOCK_BUG_COMPAT"));
 	CHECK(hasEntry("RELION_HELIX_STOCK_BUG_COMPAT"));
+	CHECK(hasEntry("RECOVAR_PYTHON_PATH"));
+	CHECK(hasEntry("RELION_PREREAD_THREADS"));
+	CHECK(hasEntry("RELION_POOL_READER_THREADS"));
+	CHECK(hasEntry("RELION_SCRATCH_READER_THREADS"));
+	CHECK(hasEntry("RELION_AUTOPICK_IO_THREADS"));
+	CHECK(hasEntry("RELION_CTFFIND_IO_THREADS"));
+	CHECK_FALSE(hasEntry("RELION_CTF_GPU_1D_SOLVER"));
 }
 
 TEST_CASE("NEON-S1-18, NEON-S2-11 & NEON-S2-18: QSUB backslash-continued launcher, env quoting, and RELION_QSUB_NRTHREADS job.star", "[v510][wave2][qsub]")

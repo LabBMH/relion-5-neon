@@ -49,9 +49,18 @@ def _resolve_devices(gpu_arg):
     raw = "" if gpu_arg is None else str(gpu_arg).strip()
     if raw.lower() in ("cpu", "none", "nodevfiles", "off"):
         return ["cpu"]
-    numbers = re.findall(r"-?\d+", raw) if raw else []
-    if any(int(n_str) < 0 for n_str in numbers):
-        return ["cpu"]
+    # Match ONLY standalone signed integer tokens (never hyphens inside Slurm/MIG GPU UUIDs).
+    tokens = [tok.strip() for tok in re.split(r"[:,\s]+", raw) if tok.strip()] if raw else []
+    numbers = []
+    uuid_seen = set()
+    for tok in tokens:
+        if re.fullmatch(r"-?\d+", tok):
+            n = int(tok)
+            if n < 0:
+                return ["cpu"]
+            numbers.append(n)
+        elif tok.upper().startswith(("GPU-", "MIG-")):
+            uuid_seen.add(tok)
 
     if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
         print(
@@ -69,14 +78,16 @@ def _resolve_devices(gpu_arg):
     devices = []
     seen = set()
     oob = []
-    for n_str in numbers:
-        n = int(n_str)
+    for n in numbers:
         if n < device_count:
             if n not in seen:
                 seen.add(n)
                 devices.append(f"cuda:{n}")
         else:
             oob.append(n)
+
+    if not devices and uuid_seen:
+        return [f"cuda:{i}" for i in range(min(len(uuid_seen), device_count))]
 
     if not devices and oob and device_count == 1:
         print(

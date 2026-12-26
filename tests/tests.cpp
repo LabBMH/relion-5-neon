@@ -1,8 +1,6 @@
 #define CATCH_CONFIG_RUNNER
 
 #include <catch2/catch.hpp>
-#include "ctf.cpp"
-#include "cpu_polish_engine.cpp"
 
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>

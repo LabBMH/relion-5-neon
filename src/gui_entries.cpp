@@ -95,45 +95,6 @@ ShowHelpText::~ShowHelpText(){};
 void GuiEntry::clear()
 {
 	deactivate_option = -1;
-	/*
-	//joboption.clear();
-	if (inp != NULL)
-	{
-		delete inp;
-		inp = NULL;
-	}
-	if (help != NULL)
-	{
-		delete help;
-		help = NULL;
-	}
-	if (browse != NULL)
-	{
-		delete browse;
-		browse = NULL;
-	}
-	if (choice != NULL)
-	{
-		delete choice;
-		choice = NULL;
-	}
-	if (menu != NULL)
-	{
-		delete menu;
-		menu = NULL;
-	}
-	if (my_deactivate_group != NULL)
-	{
-		delete my_deactivate_group;
-		my_deactivate_group = NULL;
-	}
-	if (slider != NULL)
-	{
-		delete slider;
-		slider = NULL;
-	}
-	*/
-
 }
 bool create_scheduler_gui;
 

@@ -736,11 +736,6 @@ list(APPEND RELION_PYTHON_WRAPPERS
         python_blush
         python_dynamight
         python_topaz
-        python_pyem
-        python_neon_diag
-        python_spisonet
-        python_recovar
-        python_warp
         sidesplitter_neon
         neon_gui_tool
         python_modelangelo
