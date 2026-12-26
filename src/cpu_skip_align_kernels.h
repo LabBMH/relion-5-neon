@@ -129,8 +129,15 @@ inline SimdTier selectSimdTier()
 }
 
 // Exact analytic 3x3 cofactor/determinant inverse scaled by `scale` (zero heap allocation).
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void computeScaledAinv3x3(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT a[9])
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (MAT_XSIZE(A) == 3 && MAT_YSIZE(A) == 3)
 	{
 		const RFLOAT m00 = MAT_ELEM(A, 0, 0), m01 = MAT_ELEM(A, 0, 1), m02 = MAT_ELEM(A, 0, 2);
@@ -164,6 +171,9 @@ inline void computeScaledAinv3x3(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT
 		for (int c = 0; c < 3; c++)
 			a[r * 3 + c] = Ainv(r, c);
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 
 // ============================================================================
 // CPU-SA1: 3-tier SIMD tiled trilinear interpolation + diff2 kernels
@@ -1024,6 +1034,10 @@ inline bool projectorsShareGeometry3D(
 
 // Fused multi-class 2D->3D project + diff2 (SPA 3D & STA Mode A)
 // Adds each class's diff2 (for one img_id, excluding highres_Xi2) into out_diff2[0..K_act-1].
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void fusedProjectDiff2MultiClass(
 		const std::vector<Projector> &PPrefs,
 		const std::vector<int> &active_classes,
@@ -1037,6 +1051,9 @@ inline void fusedProjectDiff2MultiClass(
 		double * __restrict__ out_diff2,
 		SimdTier tier)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	const size_t n_act = active_classes.size();
 	if (n_act == 0)
 		return;
@@ -1209,6 +1226,9 @@ inline void fusedRotate3DDiff2MultiClass(
 		double * __restrict__ out_diff2,
 		SimdTier tier)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	const size_t n_act = active_classes.size();
 	if (n_act == 0)
 		return;
@@ -1468,6 +1488,9 @@ inline void fusedWsumResid2DMultiClass(
 		double &exp_wsum_pps_AA,
 		SimdTier tier)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	const size_t n_sig = sig_classes.size();
 	if (n_sig == 0)
 		return;
@@ -1656,6 +1679,9 @@ inline void fusedWsumResid3DMultiClass(
 		double &exp_wsum_pps_AA,
 		SimdTier tier)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	const size_t n_sig = sig_classes.size();
 	if (n_sig == 0)
 		return;
@@ -1832,6 +1858,9 @@ inline void fusedWsumResid3DMultiClass(
 		}
 	}
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 
 } // namespace cpu_sa
 

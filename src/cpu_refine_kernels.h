@@ -65,8 +65,15 @@ inline cpu_sa::SimdTier simdTier()
 }
 
 // Exact analytic 2x2 inverse scaled by `scale`: Ainv = scale * A^{-1}
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline bool computeScaledAinv2x2(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT a[4])
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (MAT_XSIZE(A) < 2 || MAT_YSIZE(A) < 2)
 		return false;
 	const double m00 = (double)MAT_ELEM(A, 0, 0);
@@ -83,6 +90,9 @@ inline bool computeScaledAinv2x2(const Matrix2D<RFLOAT> &A, RFLOAT scale, RFLOAT
 	a[3] = (RFLOAT)( m00 * inv);
 	return true;
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 
 // Precomputed active pixel list for 2D or 3D Fourier slices
 struct ActivePixelList

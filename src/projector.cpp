@@ -71,11 +71,18 @@ namespace
 {
 // Exact analytic 3x3 cofactor/determinant inverse (matching Matrix2D::inv() * scale)
 // with zero heap allocation; falls back to Matrix2D::inv() for non-3x3 matrices.
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 inline void computeScaledAinv3x2(const Matrix2D<RFLOAT> &A, RFLOAT scale,
                                  RFLOAT &a00, RFLOAT &a01,
                                  RFLOAT &a10, RFLOAT &a11,
                                  RFLOAT &a20, RFLOAT &a21)
 {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 	if (MAT_XSIZE(A) == 3 && MAT_YSIZE(A) == 3)
 	{
 		const RFLOAT m00 = MAT_ELEM(A, 0, 0), m01 = MAT_ELEM(A, 0, 1), m02 = MAT_ELEM(A, 0, 2);
@@ -107,6 +114,9 @@ inline void computeScaledAinv3x2(const Matrix2D<RFLOAT> &A, RFLOAT scale,
 		a20 = Ainv(2, 0); a21 = Ainv(2, 1);
 	}
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && !defined(__NVCC__)
+#pragma GCC pop_options
+#endif
 } // anonymous namespace
 
 void Projector::initialiseData(int current_size)
