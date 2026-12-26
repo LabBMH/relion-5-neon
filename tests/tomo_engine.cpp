@@ -858,13 +858,20 @@ TEST_CASE("RelionJob default job.star Stock RELION 5.1.1 hygiene across all Tomo
 		{ PROC_TOMO_CTFREFINE,            true,  "tomo_ctfrefine" },
 		{ PROC_TOMO_ALIGN,                true,  "tomo_align" },
 
-		// 6 shared Tomo-mode job types (is_tomo = true)
+		// All 13 shared Tomo-mode job types (is_tomo = true)
 		{ PROC_MOTIONCORR,                true,  "tomo_motioncorr" },
 		{ PROC_CTFFIND,                   true,  "tomo_ctffind" },
 		{ PROC_INIMODEL,                  true,  "tomo_inimodel" },
 		{ PROC_3DCLASS,                   true,  "tomo_3dclass" },
 		{ PROC_3DAUTO,                    true,  "tomo_3dauto" },
+		{ PROC_MULTIBODY,                 true,  "tomo_multibody" },
+		{ PROC_CLASSSELECT,               true,  "tomo_select" },
+		{ PROC_MASKCREATE,                true,  "tomo_maskcreate" },
+		{ PROC_JOINSTAR,                  true,  "tomo_joinstar" },
 		{ PROC_POST,                      true,  "tomo_post" },
+		{ PROC_RESMAP,                    true,  "tomo_localres" },
+		{ PROC_MODELANGELO,               true,  "tomo_modelangelo" },
+		{ PROC_EXTERNAL,                  true,  "tomo_external" },
 
 		// All 22 SPA job types (is_tomo = false)
 		{ PROC_IMPORT,                    false, "spa_import" },
@@ -891,7 +898,7 @@ TEST_CASE("RelionJob default job.star Stock RELION 5.1.1 hygiene across all Tomo
 		{ PROC_EXTERNAL,                  false, "spa_external" }
 	};
 
-	REQUIRE(configs.size() >= 34);
+	REQUIRE(configs.size() == 45);
 
 	TempDirGuard tmp("/tmp/relion_tomo_engine_jobstar_" + std::to_string(getpid()));
 

@@ -2,7 +2,7 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](STA_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Technical Overview](TECHNICAL_OVERVIEW.md) | [Issues & Bottlenecks](ISSUES_AND_BOTTLENECKS.md)
 
-This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.0.13`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), `v5.0.10-v5.0.11` helical hardening (`relion_helix_inimodel2d`, `RELION_INIT_PAR` helical priors, and `relion_particle_symmetry_expand --helix` `z = 0` original-particle retention), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
+This guide is a practical, job-by-job reference for running **helical cryo-EM reconstruction** with **RELION-5 Neon `v5.1.0`**. It covers every newly accelerated helical GPU and CPU stage, exact CLI flags and `RELION_HELIX_*=0|1|2` self-check toggles, upstream Stock RELION 5.1.1 helical bug fixes (`RELION_HELIX_STOCK_BUG_COMPAT=0|1`), `v5.0.10-v5.1.0` helical hardening and GPU unlocks (`relion_helix_inimodel2d`, `RELION_INIT_PAR` helical priors, `relion_particle_symmetry_expand --helix` `z = 0` retention, `v5.1.0` fused single-upload GPU `relion_helix_toolbox --impose`/`--search` and 3D helical VDAM GPU M-step including `--helical_symmetry_search`), and validated public benchmarks on **EMPIAR-10020** (Tobacco Mosaic Virus, TMV), **EMPIAR-10230** (Alzheimer's Tau paired helical filaments, PHF), and **EMPIAR-10019** (VipA/VipB contractile sheath).
 
 ---
 
@@ -30,7 +30,7 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 4. **Live Numerical Self-Checks (`=2`) & Stock Parity Escape Hatch**:
    - Every helical optimization exposes `0=off`, `1=on` (default), `2=live self-check` (`RELION_HELIX_OPT`, `RELION_HELIX_GPU_OPT`, `RELION_HELIX_SYM_GPU`, `RELION_HELIX_CPU_OPT`), and honors `RELION_STOCK_PARITY=1`.
 5. **Stock RELION 5.1.1 Interoperability**:
-   - All helical STAR columns (`rlnHelicalTubeID`, `rlnHelicalTrackLengthAngst`, `rlnAnglePsiPrior`, `rlnAngleTiltPrior`, `rlnAnglePsiFlipRatio`) and default `job.star` files remain 100% compatible with Stock RELION 5.1.1 (`42/42` tested SPA + Tomo default `job.star` files open with 0 warnings).
+   - All helical STAR columns (`rlnHelicalTubeID`, `rlnHelicalTrackLengthAngst`, `rlnAnglePsiPrior`, `rlnAngleTiltPrior`, `rlnAnglePsiFlipRatio`) and default `job.star` files remain 100% compatible with Stock RELION 5.1.1 (all `45/45` active SPA + Tomo default `job.star` files open with 0 warnings).
 
 ---
 
@@ -44,7 +44,7 @@ export RELION_LOCAL_CACHE_DIR=/local_nvme/relion_cache
 | **2D Helical Initial Model** | `relion_helix_inimodel2d` | CPU (lock-free OpenMP) | `--j` pre-padded FFTW + lock-free alignment | Tau AD `K=25` class averages: **`3.00x`** (`0.75 -> 0.25 s`) | `RELION_HELIX_CPU_OPT=0\|1\|2` |
 | **Helical `Class3D` (Align & `--skip_align`)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (full-GPU `--skip_align` unlocked) | 3-tier AVX-512 / AVX2 / scalar CPU | Unlocks `E1`/`E2` prior bucketing, `H7-S10`, GPU `--skip_align`, MPI Blush, and GPU helical symmetrization | `RELION_HELIX_OPT`, `RELION_HELIX_SYM_GPU`, `RELION_SKIP_ALIGN_EXT` |
 | **Helical `Refine3D` (`--helical_symmetry_search`)** | `relion_refine[_mpi] --helix` | Standard `--gpu` (`0:1` MPI) | 3-tier AVX-512 / AVX2 / scalar + OpenMP sym | Converged TMV 2-GPU MPI: **`8.57x`** on 2x RTX 4090 (`5.2x` less VRAM), **`6.37x-6.43x`** seeded on 2x Blackwell (`4.57-4.65 A`, `CC=0.99958`), **`7.02x`** on 2x Ada 4000 | `RELION_HELIX_OPT`, `RELION_HELIX_GPU_OPT`, `RELION_HELIX_SYM_GPU` |
-| **Helical Toolbox (`--impose`, `--search`)** | `relion_helix_toolbox` | **New opt-in `--gpu`** (FP64 CUDA) | **New `--j`** OpenMP real-space & CC search | `260^3` real TMV volume: `--impose` **`11.9x`** CPU / **`7.3x`** GPU; `--search` **`17.2x`** CPU / **`4.0x`** GPU (`CC = 1.0000000`) | `RELION_HELIX_CPU_OPT=0\|1\|2`, `RELION_HELIX_GPU_OPT=0\|1\|2` |
+| **Helical Toolbox (`--impose`, `--search`)** | `relion_helix_toolbox` | **New opt-in `--gpu`** (FP64 single-upload GPU search in `v5.1.0`) | **New `--j`** OpenMP real-space & CC search | `260^3` real TMV volume (`v5.1.0`): `--impose` **`6.36x`** CPU(16t) / **`5.95x`** GPU (`CC = 0.99999999`); `--search` **`10.70x`** CPU(16t) / **`11.88x`** GPU (exact 6-digit twist/rise match) | `RELION_HELIX_CPU_OPT=0\|1\|2`, `RELION_HELIX_GPU_OPT=0\|1\|2` |
 | **Helical Mask / PostProcess / Reconstruct** | `relion_mask_create`, `relion_postprocess`, `relion_reconstruct` | Opt-in `--gpu` (FP64) | OpenMP `--j` + fused `applyHelicalSymmetry` | Full FP64 GPU utilities + helical Z-windowed `PostProcess` + fused helical backprojection | `RELION_RECON_CPU_OPT=0\|1`, `RELION_HELIX_CPU_OPT=0\|1\|2` |
 
 ---
@@ -109,11 +109,11 @@ mpirun --bind-to none -np 3 relion_refine_mpi \
 ```
 
 ### 3.5 Helical Toolbox (`relion_helix_toolbox`)
-- Newly supports **`--j <N>`** (OpenMP parallel CPU execution) and opt-in **`--gpu <id>`** (FP64 CUDA execution) for `--impose` (real-space helical symmetry imposition) and `--search` (local twist/rise search).
-- On a real `260^3` TMV reconstruction (`24C` CPU / `RTX 4090`):
-  - `--impose`: Stock `3.57 s` -> **`0.30 s`** CPU (`--j 24`, **`11.9x`**) / **`0.49 s`** GPU (`--gpu 0`, **`7.3x`**; includes CUDA context init).
-  - `--search`: Stock `3.62 s` -> **`0.21 s`** CPU (`--j 24`, **`17.2x`**) / **`0.90 s`** GPU (`--gpu 0`, **`4.0x`**).
-  - For single-shot `relion_helix_toolbox` invocations on boxes `<= 300^3`, `--j <N>` CPU OpenMP is often faster than `--gpu` because it avoids CUDA driver initialization latency, whereas inside iterative `relion_refine --gpu` the CUDA context is already resident and `RELION_HELIX_SYM_GPU=1` eliminates D2H/H2D round-trips.
+- Newly supports **`--j <N>`** (OpenMP parallel CPU execution) and opt-in **`--gpu <id>`** (FP64 CUDA execution) for `--impose` (real-space helical symmetry imposition) and `--search` (local twist/rise search). In `v5.1.0`, GPU `--search` uploads the volume once, evaluates all twist/rise candidates directly on GPU via fused warp-reduced FP64 correlation kernels, and supports 3D helical VDAM GPU M-steps (including `--helical_symmetry_search`) inside `relion_refine --grad --helix`.
+- On a real `260^3` TMV reconstruction (`v5.1.0`, `16T` CPU / `RTX 4090`):
+  - `--impose`: Stock `3.413 s` -> **`0.537 s`** CPU (`--j 16`, **`6.36x`**) / **`0.573 s`** GPU (`--gpu 0`, **`5.95x`**, `CC = 0.99999999`).
+  - `--search`: Stock `10.493 s` -> **`0.981 s`** CPU (`--j 16`, **`10.70x`**) / **`0.883 s`** GPU (`--gpu 0`, **`11.88x`**, exact 6-digit twist `21.5945 deg` / rise `1.38233 A`).
+  - Inside iterative `relion_refine --gpu`, the CUDA context is already resident and `RELION_HELIX_SYM_GPU=1` eliminates D2H/H2D round-trips.
 
 ---
 

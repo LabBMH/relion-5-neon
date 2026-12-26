@@ -2,10 +2,10 @@
 
 > **Navigation:** [README](../README.md) | [SPA User Guide](SPA_USER_GUIDE.md) | [Helical User Guide](HELICAL_USER_GUIDE.md) | [Benchmarks](BENCHMARKS.md) | [Storage & SLURM Cache](STORAGE_AND_SLURM_CACHE.md) | [Technical Overview](TECHNICAL_OVERVIEW.md)
 
-This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.0.13`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), across-the-board CPU-only STA acceleration (`-DCUDA=OFF` or omitting `--gpu`), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
+This guide is a practical, job-by-job reference for running **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** with **RELION-5 Neon `v5.1.0`**. It covers every newly added `--gpu` flag, exact GPU syntax (CLI vs MPI vs CryoCARE vs GUI), across-the-board CPU-only STA acceleration (`-DCUDA=OFF` or omitting `--gpu`), user-facing changes compared to Stock RELION 5.1.1, and built-in validation toggles.
 
-> **Maturity & Recommended Caution (`v5.0.5-v5.0.13`)**:
-> Cryo-ET / STA GPU and CPU acceleration (introduced in `v5.0.5` and extended/hardened in `v5.0.7`, `v5.0.9`, `v5.0.11`, `v5.0.12`, and `v5.0.13`, including the `v5.0.11` 2D-stack subtomogram GPU SSNR scaling fix [`0.9999` GPU/CPU ratio vs Stock 5.1.1's `~7x` inflation], `--pad 1` `RELION_TOMO_REFINE_OPT=2` bounds fix, `v5.0.12` FP64 D10/E1 + Sterbenz-safe weight exponentiation fix eliminating multi-tilt FP32 cancellation, and `v5.0.13` native Mode A CUDA GPU `Class3D --skip_align` + zero-idle-context fallback hygiene resolving Issue `#6`) has been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`, plus CPU-only `-DCUDA=OFF` across 4 x86-64 CPU generations) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
+> **Maturity & Recommended Caution (`v5.0.5-v5.1.0`)**:
+> Cryo-ET / STA GPU and CPU acceleration (introduced in `v5.0.5` and extended/hardened through `v5.1.0`, including `v5.0.11` 2D-stack subtomogram GPU SSNR scaling parity, `v5.0.12` FP64 D10/E1 + Sterbenz-safe weight exponentiation, `v5.0.13` native Mode A CUDA GPU `Class3D --skip_align` + zero-idle-context fallback hygiene resolving Issue `#6`, and `v5.1.0` Ozaki Tensor-Core FP64 GEMM for dense `tomo_align --motion`, GPU `tomo_reconstruct_tomogram` optimization, and streaming `tomo_bin_stack` / single-slice `tomo_catalogue_tomos` memory reductions) has been benchmarked across 5 workstations (4 NVIDIA generations: `sm_75`/`sm_86`/`sm_89`/`sm_120`, plus CPU-only `-DCUDA=OFF` across 4 x86-64 CPU generations) on two public datasets: **EMPIAR-10164** (`C6` HIV-1 Gag VLPs, `3.32 A`) and **EMPIAR-10045** (`C1` yeast 80S ribosomes). Because real-world tomography datasets vary widely in tilt geometry, odd/non-square tomogram dimensions, and external tools:
 > - GPU acceleration on the **5 Jaz STA binaries** (`reconstruct_tomogram`, `subtomo`, `reconstruct_particle`, `refine_ctf`, `align`) is **explicitly opt-in via `--gpu`**. Omitting `--gpu` runs on CPU.
 > - Every STA GPU and CPU engine exposes a **`RELION_TOMO_*=0|1|2`** runtime toggle (`0` = off, `1` = on, `2` = live GPU-vs-CPU / Neon-vs-Stock self-check). On a new dataset, validate a small subset or first tomogram with `=2` before launching a large production run.
 
@@ -369,7 +369,7 @@ Launch the Tomo GUI with `relion --tomo` (`LC_NUMERIC=C` is enforced automatical
 
 - **New GPU controls in `relion --tomo`**: Dedicated **`Neon`** tabs on all 5 Jaz STA jobs (**Reconstruct tomograms**, **Extract subtomos**, **Reconstruct particle**, **CTF refinement**, **Bayesian polishing**) plus **Mask creation**, **Post-processing**, and **Motion correction** (`own MotionCorr GPU`); GPU checkbox in the **`Relion`** tab for **Local resolution**; and multi-GPU `0:1` / `0,1` support in **Denoise tomograms** for prediction.
 - **Global Storage & Cache menu (`Neon -> Storage and Cache`)**: Configures and propagates `RELION_LOCAL_CACHE_DIR`, `RELION_MOVIE_PREFETCH`, and `RELION_LOCAL_STAGE_OUT` automatically into submitted Tomo and SPA jobs.
-- **`42/42` Stock RELION 5.1.1 `job.star` compatibility**: Neon automatically omits Neon-only options from `job.star` whenever they remain at their Stock-equivalent default values (e.g., `use_gpu = No`). All `20/20` Tomo-mode and `22/22` SPA tested default `job.star` files open in untouched Stock RELION 5.1.1 with **0 warnings**.
+- **`45/45` Stock RELION 5.1.1 `job.star` compatibility**: Neon automatically omits Neon-only options from `job.star` whenever they remain at their Stock-equivalent default values (e.g., `use_gpu = No`). All `23/23` active Tomo-mode and `22/22` SPA GUI default `job.star` files open in untouched Stock RELION 5.1.1 with **0 warnings**.
 
 ---
 
@@ -414,7 +414,9 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 | `RELION_TOMO_CTF_CACHE` | `1` | Per-tomogram VRAM Fourier slice cache in `refine_ctf --gpu` (`2` = live self-check). |
 | `RELION_TOMO_MPI_BALANCE` | `1` | LPT sorting + intra-node SHM dynamic MPI work-stealing across all 5 Jaz STA binaries (`2` = live self-check). |
 | `RELION_TOMO_ALIGN_GPU_OPT` | `1` | Zero-spill template-specialized Phase B kernel & deterministic OpenMP reduction (`2` = live self-check). |
-| `RELION_TOMO_RECON_TOMO_OPT` | `1` | GPU 2D tilt resampling & persistent cuFFT sessions in `reconstruct_tomogram` (`2` = live self-check). |
+| `RELION_TOMO_ALIGN_OZAKI` | `1` | Ozaki Tensor-Core-emulated FP64 GEMM for dense `tomo_align --motion` (`0`/`1`/`2`). |
+| `RELION_TOMO_RECON_TOMO_OPT` / `_RECON_GPU_OPT` | `1` | GPU 2D tilt resampling, persistent cuFFT sessions & optimized CUDA WBP/Fourier kernels in `reconstruct_tomogram` (`2` = live self-check). |
+| `RELION_TOMO_BIN_STACK_STREAM` / `_CATALOGUE_OPT` / `_TAPER_OPT` | `1` | Streaming `tomo_bin_stack` (`2.6x` lower RSS), single-slice `tomo_catalogue_tomos` (`17.8x` lower RSS), and OpenMP `tomo_taper` (`0`/`1`). |
 | `RELION_TOMO_ASYNC_IO` | `1` | Overlapped asynchronous tomogram disk I/O in `reconstruct_tomogram` & `subtomo` (`0`/`1` boolean toggle). |
 | `RELION_TOMO_SUBTOMO_OPT` | `1` | Persistent MPI GPU runner/writer, separable 1D LUTs & dynamic CPU extraction in `subtomo` (`2` = live self-check). |
 | `RELION_CPU_SKIP_ALIGN_FUSED` / `_BP` / `_PREP` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only `--skip_align` for Mode A & Mode B (`RELION_CPU_SIMD=auto\|avx512\|avx2\|scalar`). |
