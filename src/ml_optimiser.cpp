@@ -824,7 +824,9 @@ bool MlOptimiser::runVdamGpuMstepPipeline(bool &out_gpu_mutated)
 						helical_z_percentage, gpu_hel_rise[c], gpu_hel_twist[c], width_mask_edge,
 						true, hdev);
 				}
-				p_iref_const[c] = MULTIDIM_ARRAY(gpu_Iref[c]);
+				// imposeHelicalSymmetryInRealSpace may reallocate gpu_Iref[c] via moveFrom; refresh both pointers!
+				p_iref[c] = MULTIDIM_ARRAY(gpu_Iref[c]);
+				p_iref_const[c] = p_iref[c];
 			}
 			if (!st->uploadIrefFromHost(p_iref_const) || !st->runPostReconCenterAndSolvent(cfg))
 				REPORT_ERROR("RELION_VDAM_GPU_MSTEP=2: Failed deferred GPU post-recon center/solvent after helical search.");

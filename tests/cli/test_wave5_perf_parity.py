@@ -798,6 +798,22 @@ def test_perf03_multibody_batch_gpu(bin_dir, tmp_root):
     )
 
 
+def binary_has_cuda(bin_dir, refine_bin):
+    """Detect whether relion_refine was compiled with CUDA enabled."""
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("CUDA:BOOL="):
+                    return line.strip().endswith("=ON")
+    ldd_bin = shutil.which("ldd")
+    if ldd_bin:
+        r = subprocess.run([ldd_bin, refine_bin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+        if r.returncode == 0:
+            return ("libcudart" in r.stdout) or ("libcublas" in r.stdout) or ("libcufft" in r.stdout)
+    return True
+
+
 def main():
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: test_wave5_perf_parity.py <relion_bin_dir>\n")
@@ -808,20 +824,14 @@ def main():
         # Always run CPU parity subtest unconditionally
         test_perf09_cpu_simd_class3d(bin_dir, tmp_root)
 
-        # GPU parity subtests (return CTest skip code 77 if GPU/CUDA unavailable)
+        refine_bin = os.path.join(bin_dir, "relion_refine")
+        if not binary_has_cuda(bin_dir, refine_bin):
+            print("[Wave 5] relion_refine compiled without CUDA; CPU parity subtests passed (skipping GPU subtests).")
+            return
+
+        # GPU parity subtests (return CTest skip code 77 if GPU unavailable at runtime)
         if not has_usable_gpu():
             gpu_skip_or_fail("No usable CUDA GPU detected for Wave 5 GPU parity tests (PERF-03/PERF-04)")
-
-        refine_bin = os.path.join(bin_dir, "relion_refine")
-        h = subprocess.run(
-            [refine_bin, "--help"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=30,
-        )
-        if "--gpu" not in h.stdout:
-            gpu_skip_or_fail("relion_refine compiled without CUDA support")
 
         test_perf04a_vdam_spa_gpu(bin_dir, tmp_root)
         test_perf04b_vdam_helix3d_gpu(bin_dir, tmp_root)

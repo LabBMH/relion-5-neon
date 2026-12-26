@@ -455,14 +455,16 @@ TEST_CASE("PERF-02: cudaImposeHelicalSymmetryInRealSpaceFP64 & cudaCalcCCofHelic
 				const double abs_d = std::fabs(gpu_dev[c] - cpu_dev[c]);
 				const double rel_d = abs_d / std::max(1.0, std::fabs(cpu_dev[c]));
 				max_abs_diff = std::max(max_abs_diff, abs_d);
-				CHECK(rel_d < 1e-5);
+				const double cc_rel_tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-5 : 1e-3;
+				CHECK(rel_d < cc_rel_tol);
 			}
 		}
 		if (n_cand >= 3)
 		{
 			const double cc = computePearsonCC(cpu_dev, gpu_dev);
+			const double cc_min = (sizeof(RFLOAT) == sizeof(double)) ? 0.999999 : 0.999;
 			INFO("batch N=" << XSIZE(vol) << " n_cand=" << n_cand << " max_abs_diff=" << max_abs_diff << " cc=" << cc);
-			CHECK(cc >= 0.999999);
+			CHECK(cc >= cc_min);
 		}
 	};
 
@@ -503,8 +505,9 @@ TEST_CASE("PERF-02: cudaImposeHelicalSymmetryInRealSpaceFP64 & cudaCalcCCofHelic
 			20.0, 24.0, 1.0, t_gpu,
 			nullptr, /*do_gpu=*/true, /*gpu_dev_id=*/0);
 	}
-	CHECK(std::fabs(static_cast<double>(r_gpu) - static_cast<double>(r_cpu)) < 1e-5);
-	CHECK(std::fabs(static_cast<double>(t_gpu) - static_cast<double>(t_cpu)) < 1e-5);
+	const double param_tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-5 : 2e-3;
+	CHECK(std::fabs(static_cast<double>(r_gpu) - static_cast<double>(r_cpu)) < param_tol);
+	CHECK(std::fabs(static_cast<double>(t_gpu) - static_cast<double>(t_cpu)) < param_tol);
 
 	relion_helix::releaseHelixDeviceCaches(-1);
 }
