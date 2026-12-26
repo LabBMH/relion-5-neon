@@ -25,6 +25,7 @@
 #include "src/jaz/tomography/tomo_mpi_balance.h"
 #include "src/jaz/tomography/tomogram.h"
 #include "src/pipeline_jobs.h"
+#include "tests/test_helpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,21 +38,7 @@
 
 namespace
 {
-	struct TempDirGuard
-	{
-		std::string path;
-		explicit TempDirGuard(std::string p) : path(std::move(p))
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-			std::filesystem::create_directories(path, ec);
-		}
-		~TempDirGuard()
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-		}
-	};
+	using neon_test::TempDirGuard;
 
 	template <typename T>
 	double maxComplexAbsDiff(const BufferedImage<tComplex<T>>& a, const BufferedImage<tComplex<T>>& b)
@@ -1121,28 +1108,16 @@ TEST_CASE("STA v5.0.7 Wave 2 large-N LBFGS determinism and toggle parity", "[tom
 	const int N = 40000; // >= 32768 exercises OpenMP + 16-block deterministic vecdot in arithmetic_ansi.h
 	DiagQuadOpt prob(N);
 	std::vector<double> init(N, 0.0);
-	struct LocalScopedEnv {
-		std::string name;
-		bool had = false;
-		std::string old;
-		LocalScopedEnv(const char *n, const char *v) : name(n) {
-			if (const char *c = std::getenv(n)) { had = true; old = c; }
-			if (v) setenv(n, v, 1); else unsetenv(n);
-		}
-		~LocalScopedEnv() {
-			if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
-		}
-	};
 	std::vector<double> sol_opt, sol_opt2, sol_stock;
 	{
-		LocalScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
-		LocalScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "1");
+		neon_test::ScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "1");
 		sol_opt = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
 		sol_opt2 = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
 	}
 	{
-		LocalScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
-		LocalScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "0");
+		neon_test::ScopedEnv e_sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv e_opt("RELION_TOMO_ALIGN_GPU_OPT", "0");
 		sol_stock = LBFGS::optimize(init, prob, 0, 50, 1e-10, 1e-12);
 	}
 
@@ -1162,30 +1137,13 @@ TEST_CASE("STA v5.0.7 Wave 2 large-N LBFGS determinism and toggle parity", "[tom
 
 	// RELION_STOCK_PARITY=1 must force tomoAlignGpuOptMode() to 0
 	{
-		LocalScopedEnv e_sp("RELION_STOCK_PARITY", "1");
+		neon_test::ScopedEnv e_sp("RELION_STOCK_PARITY", "1");
 		REQUIRE(relion_tomo::tomoAlignGpuOptMode() == 0);
 	}
 }
 
 TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_mpi]", "[v509][p603]")
 {
-	struct ScopedPathEnv
-	{
-		bool had = false;
-		std::string old;
-		explicit ScopedPathEnv(const std::string &val)
-		{
-			const char *p = std::getenv("PATH");
-			if (p != nullptr) { had = true; old = p; }
-			setenv("PATH", val.c_str(), 1);
-		}
-		~ScopedPathEnv()
-		{
-			if (had) setenv("PATH", old.c_str(), 1);
-			else unsetenv("PATH");
-		}
-	};
-
 	TempDirGuard empty_bin("/tmp/relion_p603_empty_" + std::to_string(getpid()));
 	TempDirGuard stub_bin("/tmp/relion_p603_stub_" + std::to_string(getpid()));
 
@@ -1204,7 +1162,7 @@ TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_m
 
 	// 1. Missing binary on PATH -> Deep Joint MUST return false with clear BUILD_PPS_EXP guidance
 	{
-		ScopedPathEnv path_guard(empty_bin.path);
+		neon_test::ScopedEnv path_guard("PATH", empty_bin.path.c_str());
 		for (int nr_mpi : {1, 3})
 		{
 			RelionJob job = makeJob(job_neon_pps_mode_options[1], nr_mpi);
@@ -1238,7 +1196,7 @@ TEST_CASE("P6-03 PROC_3DAUTO Deep Joint checks PATH for relion_refine_pps_exp[_m
 		REQUIRE(chmod(p.c_str(), 0755) == 0);
 	}
 	{
-		ScopedPathEnv path_guard(stub_bin.path);
+		neon_test::ScopedEnv path_guard("PATH", stub_bin.path.c_str());
 		for (int nr_mpi : {1, 3})
 		{
 			RelionJob job = makeJob(job_neon_pps_mode_options[1], nr_mpi);

@@ -82,29 +82,7 @@ inline void draw_up_box(int x, int y, int w, int h, Fl_Color c)
 	}
 }
 
-inline void draw_down_box(int x, int y, int w, int h, Fl_Color c)
-{
-	fl_color(c);
-	fl_rectf(x, y, w, h);
-	if (w > 2 && h > 2)
-	{
-		fl_color(NEON_BORDER);
-		fl_rect(x, y, w, h);
-	}
-}
-
-inline void draw_thin_up_box(int x, int y, int w, int h, Fl_Color c)
-{
-	fl_color(c);
-	fl_rectf(x, y, w, h);
-	if (w > 2 && h > 2)
-	{
-		fl_color(NEON_BORDER);
-		fl_rect(x, y, w, h);
-	}
-}
-
-inline void draw_thin_down_box(int x, int y, int w, int h, Fl_Color c)
+inline void draw_flat_border_box(int x, int y, int w, int h, Fl_Color c)
 {
 	fl_color(c);
 	fl_rectf(x, y, w, h);
@@ -120,7 +98,7 @@ inline void draw_round_box(int x, int y, int w, int h, Fl_Color c)
 	int d = (w < h) ? w : h;
 	if (d < 4)
 	{
-		draw_down_box(x, y, w, h, c);
+		draw_flat_border_box(x, y, w, h, c);
 		return;
 	}
 	int ox = x + (w - d) / 2;
@@ -168,44 +146,12 @@ inline std::string getNeonRcPath()
 	return std::string(home) + "/.relion_neon_rc";
 }
 
-inline double loadPersistedUiScale()
-{
-	// 1. Explicit environment override takes precedence (also propagates to child GUIs)
-	const double env_v = neon_env::doubleVal("RELION_GUI_SCALE", -1.0, -1e9, 1e9, false);
-	if (std::isfinite(env_v) && env_v >= 0.8 && env_v <= 2.5)
-		return clampUiScale(env_v);
-	// 2. Otherwise check ~/.relion_neon_rc (ONLY stores ui_scale, never Blush precision!)
-	std::string rc = getNeonRcPath();
-	if (!rc.empty())
-	{
-		std::ifstream in(rc.c_str());
-		std::string line;
-		while (std::getline(in, line))
-		{
-			if (line.compare(0, 9, "ui_scale=") == 0)
-			{
-				std::istringstream iss(line.substr(9));
-				iss.imbue(std::locale::classic());
-				double v = 0.0;
-				if ((iss >> v) && std::isfinite(v) && v >= 0.8 && v <= 2.5)
-					return clampUiScale(v);
-			}
-		}
-	}
-	return 1.0;
-}
-
 inline const char *scaleToLiteral(double s)
 {
 	s = clampUiScale(s);
 	if (s < 1.10) return "1.0";
 	if (s < 1.30) return "1.2";
 	return "1.4";
-}
-
-inline bool envFlagIsTrue(const char *name)
-{
-	return neon_env::flagNonParity(name, false);
 }
 
 inline bool isSafeRcPath(const std::string &p)
@@ -308,12 +254,27 @@ inline void readNeonRc(std::string &out_scale, std::string &out_cache_dir, std::
 	}
 }
 
+inline double loadPersistedUiScale()
+{
+	// 1. Explicit environment override takes precedence (also propagates to child GUIs)
+	const double env_v = neon_env::doubleVal("RELION_GUI_SCALE", -1.0, -1e9, 1e9, false);
+	if (std::isfinite(env_v) && env_v >= 0.8 && env_v <= 2.5)
+		return clampUiScale(env_v);
+	// 2. Otherwise check ~/.relion_neon_rc via readNeonRc()
+	std::string s_scale, s_dir, s_gb;
+	readNeonRc(s_scale, s_dir, s_gb);
+	double v = 0.0;
+	if (parseClassicRcDouble(s_scale, v) && v >= 0.8 && v <= 2.5)
+		return clampUiScale(v);
+	return 1.0;
+}
+
 inline void writeNeonRc(const std::string &scale_lit, const std::string &cache_dir, const std::string &cache_gb)
 {
 	std::string rc = getNeonRcPath();
 	if (rc.empty())
 		return;
-	std::string tmp = rc + ".tmp." + std::to_string((long)getpid());
+	std::string tmp = neon_env::uniqueTmpPath(rc);
 	{
 		std::ofstream out(tmp.c_str(), std::ios::out | std::ios::trunc);
 		if (!out.good())
@@ -457,15 +418,15 @@ inline void applyRelionNeonTheme()
 	Fl::set_color((Fl_Color)1, 255, 92, 138);
 
 	// Replace boxtypes in-place with fast 2-3 X11-call Neon drawers
-	Fl::set_boxtype(FL_UP_BOX,         draw_up_box,        1, 1, 2, 2);
-	Fl::set_boxtype(FL_DOWN_BOX,       draw_down_box,      1, 1, 2, 2);
-	Fl::set_boxtype(FL_THIN_UP_BOX,    draw_thin_up_box,   1, 1, 2, 2);
-	Fl::set_boxtype(FL_THIN_DOWN_BOX,  draw_thin_down_box, 1, 1, 2, 2);
-	Fl::set_boxtype(FL_ENGRAVED_BOX,   draw_thin_up_box,   1, 1, 2, 2);
-	Fl::set_boxtype(FL_EMBOSSED_BOX,   draw_thin_up_box,   1, 1, 2, 2);
-	Fl::set_boxtype(FL_BORDER_BOX,     draw_down_box,      1, 1, 2, 2);
-	Fl::set_boxtype(FL_ROUND_UP_BOX,   draw_round_box,     2, 2, 4, 4);
-	Fl::set_boxtype(FL_ROUND_DOWN_BOX, draw_round_box,     2, 2, 4, 4);
+	Fl::set_boxtype(FL_UP_BOX,         draw_up_box,          1, 1, 2, 2);
+	Fl::set_boxtype(FL_DOWN_BOX,       draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_THIN_UP_BOX,    draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_THIN_DOWN_BOX,  draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_ENGRAVED_BOX,   draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_EMBOSSED_BOX,   draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_BORDER_BOX,     draw_flat_border_box, 1, 1, 2, 2);
+	Fl::set_boxtype(FL_ROUND_UP_BOX,   draw_round_box,       2, 2, 4, 4);
+	Fl::set_boxtype(FL_ROUND_DOWN_BOX, draw_round_box,       2, 2, 4, 4);
 
 	Fl_Tooltip::color(NEON_BG_PANEL);
 	Fl_Tooltip::textcolor(NEON_FG_TEXT);

@@ -11,7 +11,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELION_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WORKSPACE_ROOT="$(cd "${RELION_DIR}/.." && pwd)"
 
-CISTEM_SRC="${CISTEM_SRC:-${WORKSPACE_ROOT}/external_tools/phase4_preprocessing/cisTEM_ctffind5_src}"
+# shellcheck source=../_apply_common.sh
+source "${SCRIPT_DIR}/../_apply_common.sh"
+
+DEFAULT_CISTEM_SRC="$(neon_default_upstream_dir "${WORKSPACE_ROOT}/ctffind5-upstream" "${WORKSPACE_ROOT}/external_tools/phase4_preprocessing/cisTEM_ctffind5_src")"
+CISTEM_SRC="${CISTEM_SRC:-${DEFAULT_CISTEM_SRC}}"
 BUILD_ROOT="${BUILD_ROOT:-${WORKSPACE_ROOT}/ctffind5-neon}"
 WX_VERSION="${WX_VERSION:-3.2.6}"
 WX_TARBALL="${WX_TARBALL:-}"

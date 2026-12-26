@@ -9,6 +9,7 @@
 #include <src/jaz/util/log.h>
 #include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/jaz/tomography/tomo_mpi_balance.h>
+#include <src/sys_ram_util.h>
 #include <src/jaz/cuda/tomo_gpu_common.h>
 #include <src/jaz/cuda/tomo_reconstruct_tomogram_gpu.h>
 #include <src/args.h>
@@ -54,42 +55,6 @@ inline int reconTomoOptMode()
 inline int tomoAsyncIoMode()
 {
     return NEON_ENV_CACHED_MODE("RELION_TOMO_ASYNC_IO", 1, 1);
-}
-
-size_t queryAvailableSystemRamBytes()
-{
-    std::ifstream ifs("/proc/meminfo");
-    if (!ifs) return 0;
-    std::string line;
-    size_t mem_available_kb = 0;
-    size_t mem_free_kb = 0;
-    size_t buffers_kb = 0;
-    size_t cached_kb = 0;
-    while (std::getline(ifs, line))
-    {
-        if (line.compare(0, 13, "MemAvailable:") == 0)
-        {
-            std::istringstream iss(line.substr(13));
-            iss >> mem_available_kb;
-            return mem_available_kb * 1024ULL;
-        }
-        else if (line.compare(0, 8, "MemFree:") == 0)
-        {
-            std::istringstream iss(line.substr(8));
-            iss >> mem_free_kb;
-        }
-        else if (line.compare(0, 8, "Buffers:") == 0)
-        {
-            std::istringstream iss(line.substr(8));
-            iss >> buffers_kb;
-        }
-        else if (line.compare(0, 7, "Cached:") == 0)
-        {
-            std::istringstream iss(line.substr(7));
-            iss >> cached_kb;
-        }
-    }
-    return (mem_free_kb + buffers_kb + cached_kb) * 1024ULL;
 }
 
 // Zero-copy transfer wrapper for BufferedImage<float> (BufferedImage lacks a move ctor).
@@ -318,7 +283,7 @@ struct TomoAsyncIoContext
             return;
 
         const size_t est_stack_bytes = frame_bytes * static_cast<size_t>(next_fc);
-        const size_t avail_ram = queryAvailableSystemRamBytes();
+        const size_t avail_ram = static_cast<size_t>(relion_sys_ram::queryAvailableRamBytes());
         if (avail_ram > 3ULL * est_stack_bytes)
         {
             prefetcher.start(*roTomogramSet, nextTask->tomoIdx, nextTask->doEven, nextTask->doOdd, w0, h0, d0);

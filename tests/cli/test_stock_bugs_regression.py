@@ -23,25 +23,12 @@ import subprocess
 import sys
 import tempfile
 
+from functools import partial
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from synth_helper import parse_star_table, read_mrc, write_mrc
+from synth_helper import parse_star_table, read_mrc, run_cmd as _run_cmd, write_mrc
 
-
-def run_cmd(cmd, cwd, env=None, timeout=30, expect_ok=True):
-    res = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-    )
-    if expect_ok and res.returncode != 0:
-        raise AssertionError(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-3000:]}"
-        )
-    return res
+run_cmd = partial(_run_cmd, timeout=30, return_proc=True)
 
 
 def test_s0_03_sym_expand_dir_collision(bin_dir, root):

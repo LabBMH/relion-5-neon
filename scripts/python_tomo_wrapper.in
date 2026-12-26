@@ -52,7 +52,7 @@ if ! _neon_stock_parity; then
 fi
 
 # Run the Python script with forwarded arguments
-"$python_executable" -c "from tomography_python_programs.pick import cli; exit(cli())" "$@"
+"$python_executable" -c "from tomography_python_programs.@TOMO_MODULE@ import cli; exit(cli())" "$@"
 
 # Check the return status of the python command
 if [ $? -ne 0 ]; then
@@ -62,4 +62,3 @@ fi
 
 # Exit
 exit 0
-

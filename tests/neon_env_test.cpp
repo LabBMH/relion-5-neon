@@ -4,6 +4,7 @@
 #include <catch2/catch.hpp>
 
 #include "src/neon_env.h"
+#include "tests/test_helpers.h"
 #include "src/acc/settings.h"
 #include "src/local_cache.h"
 #include "src/mrcs_reader.h"
@@ -31,35 +32,7 @@
 namespace
 {
 
-struct ScopedEnv
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedEnv(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-	~ScopedEnv()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
+using neon_test::ScopedEnv;
 
 } // namespace
 

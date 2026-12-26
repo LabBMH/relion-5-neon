@@ -34,41 +34,22 @@ import subprocess
 import sys
 import tempfile
 
+from functools import partial
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from synth_helper import (
+    binary_has_cuda,
     generate_synthetic_dataset,
     gpu_skip_or_fail,
     has_usable_gpu,
     parse_star_table,
     pearson_cc,
     read_mrc,
+    run_cmd as _run_cmd,
     write_mrc,
 )
 
-
-def run_cmd(cmd, env_extra=None, cwd=None, timeout=120):
-    env = os.environ.copy()
-    env.pop("RELION_STOCK_PARITY", None)
-    if env_extra:
-        for k, v in env_extra.items():
-            if v is None:
-                env.pop(k, None)
-            else:
-                env[k] = v
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-        cwd=cwd,
-        timeout=timeout,
-    )
-    if res.returncode != 0:
-        raise AssertionError(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-3000:]}"
-        )
-    return res.stdout
+run_cmd = partial(_run_cmd, clear_stock_parity=True)
 
 
 def parse_star_scalar(star_path, key):
@@ -801,22 +782,6 @@ def test_perf03_multibody_batch_gpu(bin_dir, tmp_root, is_double_acc=False):
         f"body001 CC={body_ccs['body001']:.6f}, body002 CC={body_ccs['body002']:.6f}, "
         f"MULTIBODY_BATCH=2 PASS, STOCK_PARITY=1 disable PASS"
     )
-
-
-def binary_has_cuda(bin_dir, refine_bin):
-    """Detect whether relion_refine was compiled with CUDA enabled."""
-    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
-    if os.path.isfile(cache_path):
-        with open(cache_path, "r", errors="replace") as fh:
-            for line in fh:
-                if line.startswith("CUDA:BOOL="):
-                    return line.strip().endswith("=ON")
-    ldd_bin = shutil.which("ldd")
-    if ldd_bin:
-        r = subprocess.run([ldd_bin, refine_bin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
-        if r.returncode == 0:
-            return ("libcudart" in r.stdout) or ("libcublas" in r.stdout) or ("libcufft" in r.stdout)
-    return True
 
 
 def binary_has_double_acc(refine_bin):

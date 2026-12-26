@@ -11,6 +11,7 @@
 #include "src/jaz/math/fft.h"
 #include "src/jaz/tomography/prediction.h"
 #include "src/jaz/tomography/tomogram.h"
+#include "tests/test_helpers.h"
 
 #include <cmath>
 #include <cstdint>
@@ -22,38 +23,7 @@
 
 namespace
 {
-struct ScopedEnvVar
-{
-	std::string name;
-	bool had_old;
-	std::string old_val;
-
-	explicit ScopedEnvVar(const char *var_name) : name(var_name), had_old(false)
-	{
-		const char *cur = std::getenv(var_name);
-		if (cur != nullptr)
-		{
-			had_old = true;
-			old_val = cur;
-		}
-	}
-
-	void set(const char *val) const
-	{
-		if (val != nullptr)
-			setenv(name.c_str(), val, 1);
-		else
-			unsetenv(name.c_str());
-	}
-
-	~ScopedEnvVar()
-	{
-		if (had_old)
-			setenv(name.c_str(), old_val.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-	}
-};
+using ScopedEnvVar = neon_test::ScopedEnv;
 } // anonymous namespace
 
 TEST_CASE("v510 float16 subnormals and AVX2+F16C bulk equivalence", "[v510][wave1][float16]")

@@ -677,9 +677,7 @@ bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
 	// Phase B TomoAlignLbfgsGpuContext offload on particle_count * frame_count >= 10240
 	// (overrideable via RELION_TOMO_ALIGN_GPU_LBFGS_MIN_WORK). On small tomograms, per-eval
 	// cudaStreamSynchronize latency exceeds CPU OpenMP evaluation time.
-	const int default_min_work =
-			(relion_tomo::alignGpuMode() == 2 || neon_env::mode("RELION_TOMO_ALIGN_GPU_OPT", 1, 2) == 2)
-			? 0 : 10240;
+	const int default_min_work = (relion_tomo::alignGpuMode() == 2) ? 0 : 10240;
 	const long long min_work = static_cast<long long>(
 			neon_env::intVal("RELION_TOMO_ALIGN_GPU_LBFGS_MIN_WORK", default_min_work, 0, INT_MAX));
 	const long long work = static_cast<long long>(pc) * static_cast<long long>(fc);
@@ -799,75 +797,11 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 	if (gpuCtx && gpuCtx->isInitialized())
 	{
 		const int gpuMode = relion_tomo::alignGpuMode();
-		const int gpuOptMode = relion_tomo::tomoAlignGpuOptMode();
 		const bool ozakiActive = (relion_tomo::tomoAlignOzakiMode() > 0);
 		const uint64_t evalIdx = gpuEvalCount++;
 		const bool doGpuSelfCheck = (gpuMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
-		const bool doOptSelfCheck = (gpuOptMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
 
-		std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
-		bool hostMatsBuilt = false;
-
-		double cost = 0.0;
-		if (gpuOptMode == 0)
-		{
-			buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
-			hostMatsBuilt = true;
-			cost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, gradDest);
-		}
-		else
-		{
-			cost = gpuCtx->evalDataTerm(x, gradDest);
-
-			if (doOptSelfCheck)
-			{
-				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
-				hostMatsBuilt = true;
-
-				std::vector<double> legacyGrad(xs, 0.0);
-				const double legacyCost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, legacyGrad);
-
-				if (!std::isfinite(cost) || !std::isfinite(legacyCost))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite cost: opt="
-						<< cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
-				}
-				const double optCostTol = ozakiActive ? 1e-8 : 1e-11;
-				const double costRel = std::abs(cost - legacyCost) / std::max(1.0, std::abs(legacyCost));
-				if (!std::isfinite(costRel) || !(costRel <= optCostTol))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check cost mismatch: rel_err="
-						<< costRel << ", tol=" << optCostTol
-						<< ", opt=" << cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
-				}
-
-				double maxGradDiff = 0.0;
-				double maxGradRef = 0.0;
-				for (int i = 0; i < xs; i++)
-				{
-					if (!std::isfinite(gradDest[i]) || !std::isfinite(legacyGrad[i]))
-					{
-						REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite grad at idx="
-							<< i << ", eval=" << evalIdx);
-					}
-					const double ad = std::abs(gradDest[i] - legacyGrad[i]);
-					const double ar = std::abs(legacyGrad[i]);
-					if (ad > maxGradDiff) maxGradDiff = ad;
-					if (ar > maxGradRef) maxGradRef = ar;
-				}
-				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
-				const double optGradRelTol = ozakiActive ? 1e-8 : 1e-11;
-				const double optGradCostTol = ozakiActive ? 1e-10 : 1e-13;
-				const double gradTol = optGradRelTol * std::max(1.0, maxGradRef) + optGradCostTol * std::abs(legacyCost);
-				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
-				{
-					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check grad mismatch: maxDiff="
-						<< maxGradDiff << ", rel_err=" << gradRel << ", tol=" << gradTol
-						<< ", maxRef=" << maxGradRef << ", legacyCost=" << legacyCost
-						<< ", eval=" << evalIdx);
-				}
-			}
-		}
+		double cost = gpuCtx->evalDataTerm(x, gradDest);
 
 		if (!settings.constParticles)
 		{
@@ -900,11 +834,8 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 
 		if (doGpuSelfCheck)
 		{
-			if (!hostMatsBuilt)
-			{
-				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
-				hostMatsBuilt = true;
-			}
+			std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
+			buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
 
 			std::vector<double> refGrad(xs, 0.0);
 			const double refCost = gradAndValueCpu(x, refGrad, P, P_phi, P_theta, P_psi);

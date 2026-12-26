@@ -12,6 +12,7 @@
 #include "src/euler.h"
 #include "src/fftw.h"
 #include "src/tabfuncs.h"
+#include "tests/test_helpers.h"
 #include <cmath>
 #include <cstdlib>
 #include <random>
@@ -19,23 +20,7 @@
 
 namespace
 {
-struct ScopedCpuEnv
-{
-	std::string key;
-	bool had_prev = false;
-	std::string prev_val;
-	ScopedCpuEnv(const char *k, const char *v) : key(k)
-	{
-		const char *old = std::getenv(k);
-		if (old != nullptr) { had_prev = true; prev_val = old; }
-		setenv(k, v, 1);
-	}
-	~ScopedCpuEnv()
-	{
-		if (had_prev) setenv(key.c_str(), prev_val.c_str(), 1);
-		else unsetenv(key.c_str());
-	}
-};
+using ScopedCpuEnv = neon_test::ScopedEnv;
 } // namespace
 
 TEST_CASE("W3A: 3-tier SIMD GEMM and dotRows exact equivalence (AVX-512 vs AVX2 vs scalar)", "[v509][cpu_refine][w3]")

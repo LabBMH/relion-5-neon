@@ -11,24 +11,14 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from synth_helper import generate_synthetic_dataset, pearson_cc, read_mrc, write_mrc
-
-
-def run_cmd(cmd, env, timeout=120):
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, timeout=timeout)
-    if res.returncode != 0:
-        raise AssertionError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-2000:]}")
-    return res.stdout
-
-
-def binary_is_fp32_cpu(bin_dir):
-    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
-    if os.path.isfile(cache_path):
-        with open(cache_path, "r", errors="replace") as fh:
-            for line in fh:
-                if line.startswith("DoublePrec_CPU:BOOL="):
-                    return line.strip().endswith("=OFF")
-    return False
+from synth_helper import (
+    binary_is_fp32_cpu,
+    generate_synthetic_dataset,
+    pearson_cc,
+    read_mrc,
+    run_cmd,
+    write_mrc,
+)
 
 
 def main():

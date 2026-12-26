@@ -4,9 +4,12 @@
 
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
 
 def write_mrc(path, data_3d, angpix=2.0, is_stack=False):
@@ -253,3 +256,121 @@ def gpu_skip_or_fail(reason):
         sys.exit(1)
     sys.stderr.write(f"SKIPPED: {reason}\n")
     sys.exit(77)
+
+
+def run_cmd(
+    cmd,
+    env_extra=None,
+    cwd=None,
+    timeout=120,
+    env=None,
+    expect_ok=True,
+    return_proc=False,
+    clear_stock_parity=False,
+    merge_stderr=True,
+):
+    """Run a CLI subprocess with optional env overrides and failure assertion."""
+    if env is None:
+        run_env = os.environ.copy()
+        if clear_stock_parity:
+            run_env.pop("RELION_STOCK_PARITY", None)
+    else:
+        run_env = env.copy()
+    if env_extra:
+        for k, v in env_extra.items():
+            if v is None:
+                run_env.pop(k, None)
+            else:
+                run_env[k] = v
+    res = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=(subprocess.STDOUT if merge_stderr else subprocess.PIPE),
+        text=True,
+        timeout=timeout,
+    )
+    if expect_ok and res.returncode != 0:
+        out_tail = (res.stdout or "")[-3000:]
+        err_tail = (res.stderr or "")[-1000:] if not merge_stderr else ""
+        raise AssertionError(
+            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{out_tail}{err_tail}"
+        )
+    return res if return_proc else res.stdout
+
+
+def binary_is_fp32_cpu(bin_dir):
+    """Detect whether RELION was compiled with DoublePrec_CPU=OFF (RELION_SINGLE_PRECISION)."""
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("DoublePrec_CPU:BOOL="):
+                    return line.strip().endswith("=OFF")
+    return False
+
+
+def binary_has_cuda(bin_dir, refine_bin):
+    """Detect whether relion_refine was compiled with CUDA enabled."""
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(bin_dir)), "CMakeCache.txt")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("CUDA:BOOL="):
+                    return line.strip().endswith("=ON")
+    ldd_bin = shutil.which("ldd")
+    if ldd_bin:
+        r = subprocess.run(
+            [ldd_bin, refine_bin],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        if r.returncode == 0:
+            return ("libcudart" in r.stdout) or ("libcublas" in r.stdout) or ("libcufft" in r.stdout)
+    return True
+
+
+def poll_process_gpu_pids(cmd, env_extra=None, timeout=120):
+    """Run cmd redirecting output to a temp file (avoiding pipe-buffer deadlocks) while polling nvidia-smi."""
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    saw_gpu = False
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as logf:
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+        t0 = time.time()
+        try:
+            while proc.poll() is None:
+                if time.time() - t0 > timeout:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    raise AssertionError(f"Timeout running: {' '.join(cmd)}")
+                try:
+                    smi = subprocess.run(
+                        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=5,
+                    )
+                    pids = {line.strip() for line in smi.stdout.splitlines() if line.strip()}
+                    if str(proc.pid) in pids:
+                        saw_gpu = True
+                except Exception:
+                    pass
+                time.sleep(0.05)
+            proc.wait(timeout=10)
+            logf.seek(0)
+            out = logf.read()
+            if proc.returncode != 0:
+                raise AssertionError(
+                    f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n{out[-3000:]}"
+                )
+            return out, saw_gpu
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)

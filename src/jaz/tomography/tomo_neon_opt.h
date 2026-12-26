@@ -16,16 +16,11 @@
 namespace relion_tomo
 {
 
-inline int parseToggleEnv(const char* name, int default_val)
-{
-	return neon_env::mode(name, default_val, 2);
-}
-
 // Wave 1: Cross-cutting Jaz tomography CPU/FFTW/I/O optimizations
 // 0 = off (stock behavior), 1 = on (default), 2 = live self-check vs stock path
 inline int cpuOptMode()
 {
-	return parseToggleEnv("RELION_TOMO_CPU_OPT", 1);
+	return neon_env::mode("RELION_TOMO_CPU_OPT", 1, 2);
 }
 
 // Category B upstream Stock RELION 5.1.1 math bug compatibility escape hatch
@@ -38,7 +33,7 @@ inline bool stockBugCompat()
 // Wave 3/4 GPU runtime toggles (0 = force CPU fallback, 1 = GPU on when --gpu requested, 2 = live self-check vs CPU)
 inline int reconPartGpuMode()
 {
-	return parseToggleEnv("RELION_TOMO_RECON_PART_GPU", 1);
+	return neon_env::mode("RELION_TOMO_RECON_PART_GPU", 1, 2);
 }
 
 // Analytical dominant-axis plane-slab FP64 backprojection kernel for reconstruct_particle --gpu:
@@ -52,27 +47,27 @@ inline int reconPartPlaneMode()
 		return 0;
 	if (neon_env::flag("RELION_TOMO_RECON_PART_PLANE_FORCE", false))
 		return 2;
-	return parseToggleEnv("RELION_TOMO_RECON_PART_PLANE", 1);
+	return neon_env::mode("RELION_TOMO_RECON_PART_PLANE", 1, 2);
 }
 
 inline int reconTomoGpuMode()
 {
-	return parseToggleEnv("RELION_TOMO_RECON_TOMO_GPU", 1);
+	return neon_env::mode("RELION_TOMO_RECON_TOMO_GPU", 1, 2);
 }
 
 inline int subtomoGpuMode()
 {
-	return parseToggleEnv("RELION_TOMO_SUBTOMO_GPU", 1);
+	return neon_env::mode("RELION_TOMO_SUBTOMO_GPU", 1, 2);
 }
 
 inline int ctfRefineGpuMode()
 {
-	return parseToggleEnv("RELION_TOMO_CTF_GPU", 1);
+	return neon_env::mode("RELION_TOMO_CTF_GPU", 1, 2);
 }
 
 inline int alignGpuMode()
 {
-	return parseToggleEnv("RELION_TOMO_ALIGN_GPU", 1);
+	return neon_env::mode("RELION_TOMO_ALIGN_GPU", 1, 2);
 }
 
 // OpenMP-safe self-check failure reporting:

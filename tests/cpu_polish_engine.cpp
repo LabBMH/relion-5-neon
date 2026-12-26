@@ -10,6 +10,7 @@
 #include "src/jaz/single_particle/motion/m11_gp_motion_fit.h"
 #include "src/jaz/single_particle/motion/motion_estimator.h"
 #include "src/jaz/single_particle/motion/frame_recombiner.h"
+#include "tests/test_helpers.h"
 
 #include <tiffio.h>
 
@@ -27,21 +28,7 @@
 
 namespace
 {
-	struct TempDirGuard
-	{
-		std::string path;
-		explicit TempDirGuard(std::string p) : path(std::move(p))
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-			std::filesystem::create_directories(path, ec);
-		}
-		~TempDirGuard()
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-		}
-	};
+	using neon_test::TempDirGuard;
 
 	void cpeMkdirs(const std::string& p)
 	{

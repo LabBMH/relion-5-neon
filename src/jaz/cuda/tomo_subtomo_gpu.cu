@@ -116,151 +116,9 @@ inline void destroyPlanBuckets(std::vector<PlanBucket>& buckets)
 	buckets.clear();
 }
 
-// Kernel 1A: Fused extractSquares + center-shift (no circle precrop)
-__global__ void k_extract_center_shift(
-	const float* __restrict__ tomo_stack,
-	const SubtomoSliceParams* __restrict__ slices,
-	float* __restrict__ out_rs,
-	int w0,
-	int h0,
-	int s02D,
-	int num_slices)
-{
-	const int s = blockIdx.x;
-	if (s >= num_slices) return;
-
-	const int n_pix = s02D * s02D;
-	const SubtomoSliceParams sp = slices[s];
-	const int half = s02D / 2;
-	const size_t dst_base = static_cast<size_t>(s) * static_cast<size_t>(n_pix);
-	const int stride = gridDim.y * blockDim.x;
-
-	for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < n_pix; idx += stride)
-	{
-		const int y = idx / s02D;
-		const int x = idx - y * s02D;
-
-		const int sx = (x + half) % s02D;
-		const int sy = (y + half) % s02D;
-
-		int xx = sx + sp.origin_x;
-		int yy = sy + sp.origin_y;
-		if (xx < 0) xx = 0;
-		else if (xx >= w0) xx = w0 - 1;
-		if (yy < 0) yy = 0;
-		else if (yy >= h0) yy = h0 - 1;
-
-		const size_t src_idx =
-			(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
-			* static_cast<size_t>(w0) + static_cast<size_t>(xx);
-		out_rs[dst_base + static_cast<size_t>(idx)] = tomo_stack[src_idx];
-	}
-}
-
-// Kernel 1B (reference/opt=0): Fused extractSquares + circle_precrop + center-shift
-__global__ void k_extract_precrop_center_shift(
-	const float* __restrict__ tomo_stack,
-	const SubtomoSliceParams* __restrict__ slices,
-	float* __restrict__ out_rs,
-	int w0,
-	int h0,
-	int s02D,
-	int num_slices)
-{
-	const int s = blockIdx.x;
-	if (s >= num_slices) return;
-
-	const SubtomoSliceParams sp = slices[s];
-	const int n_pix = s02D * s02D;
-	const int half = s02D / 2;
-	const double mx = static_cast<double>(half);
-	const double my = static_cast<double>(half);
-	const double crop_rad = mx;
-	const double falloff = 5.0;
-
-	double local_sum = 0.0;
-	int local_cnt = 0;
-
-	for (int idx = threadIdx.x; idx < n_pix; idx += blockDim.x)
-	{
-		const int sy = idx / s02D;
-		const int sx = idx - sy * s02D;
-		const double dx = static_cast<double>(sx) - mx;
-		const double dy = static_cast<double>(sy) - my;
-		const double r = sqrt(dx * dx + dy * dy);
-
-		if (r > crop_rad)
-		{
-			int xx = sx + sp.origin_x;
-			int yy = sy + sp.origin_y;
-			if (xx < 0) xx = 0;
-			else if (xx >= w0) xx = w0 - 1;
-			if (yy < 0) yy = 0;
-			else if (yy >= h0) yy = h0 - 1;
-
-			const size_t src_idx =
-				(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
-				* static_cast<size_t>(w0) + static_cast<size_t>(xx);
-			local_sum += static_cast<double>(tomo_stack[src_idx]);
-			local_cnt += 1;
-		}
-	}
-
-	__shared__ double s_sum[256];
-	__shared__ int s_cnt[256];
-	s_sum[threadIdx.x] = local_sum;
-	s_cnt[threadIdx.x] = local_cnt;
-	__syncthreads();
-
-	for (int stride = 128; stride > 0; stride >>= 1)
-	{
-		if (threadIdx.x < stride)
-		{
-			s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-			s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
-		}
-		__syncthreads();
-	}
-
-	const double mean_outside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
-	float* dst = out_rs + static_cast<size_t>(s) * static_cast<size_t>(n_pix);
-
-	for (int idx = threadIdx.x; idx < n_pix; idx += blockDim.x)
-	{
-		const int y = idx / s02D;
-		const int x = idx - y * s02D;
-		const int sx = (x + half) % s02D;
-		const int sy = (y + half) % s02D;
-
-		const double dx = static_cast<double>(sx) - mx;
-		const double dy = static_cast<double>(sy) - my;
-		const double r = sqrt(dx * dx + dy * dy);
-
-		double c;
-		if (r < crop_rad - falloff) c = 1.0;
-		else if (r < crop_rad) c = 0.5 - 0.5 * cos(TOMO_PI * (crop_rad - r) / falloff);
-		else c = 0.0;
-
-		float val = 0.0f;
-		if (c != 0.0)
-		{
-			int xx = sx + sp.origin_x;
-			int yy = sy + sp.origin_y;
-			if (xx < 0) xx = 0;
-			else if (xx >= w0) xx = w0 - 1;
-			if (yy < 0) yy = 0;
-			else if (yy >= h0) yy = h0 - 1;
-
-			const size_t src_idx =
-				(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
-				* static_cast<size_t>(w0) + static_cast<size_t>(xx);
-			val = static_cast<float>(c * (static_cast<double>(tomo_stack[src_idx]) - mean_outside));
-		}
-		dst[idx] = val;
-	}
-}
-
-// Kernel 1B (LUT fast path): Uses precomputed d_precrop_outside_idx and d_precrop_mask (zero sqrt/cos).
+// Kernel 1 (LUT path): Fused extractSquares + optional circle_precrop (via precomputed
+// d_precrop_outside_idx and d_precrop_mask, zero sqrt/cos) + center-shift.
+// When precrop_mask == nullptr (precrop_outside_cnt == 0), performs direct extract + center-shift.
 __global__ void k_extract_precrop_center_shift_lut(
 	const float* __restrict__ tomo_stack,
 	const SubtomoSliceParams* __restrict__ slices,
@@ -280,46 +138,50 @@ __global__ void k_extract_precrop_center_shift_lut(
 	const int n_pix = s02D * s02D;
 	const int half = s02D / 2;
 
-	double local_sum = 0.0;
-	for (int i = threadIdx.x; i < precrop_outside_cnt; i += blockDim.x)
+	double mean_outside = 0.0;
+	if (precrop_mask != nullptr && precrop_outside_cnt > 0)
 	{
-		const int p_idx = precrop_outside_idx[i];
-		const int sy = p_idx / s02D;
-		const int sx = p_idx - sy * s02D;
-
-		int xx = sx + sp.origin_x;
-		int yy = sy + sp.origin_y;
-		if (xx < 0) xx = 0;
-		else if (xx >= w0) xx = w0 - 1;
-		if (yy < 0) yy = 0;
-		else if (yy >= h0) yy = h0 - 1;
-
-		const size_t src_idx =
-			(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
-			* static_cast<size_t>(w0) + static_cast<size_t>(xx);
-		local_sum += static_cast<double>(tomo_stack[src_idx]);
-	}
-
-	__shared__ double s_sum[256];
-	s_sum[threadIdx.x] = local_sum;
-	__syncthreads();
-
-	for (int stride = 128; stride > 0; stride >>= 1)
-	{
-		if (threadIdx.x < stride)
+		double local_sum = 0.0;
+		for (int i = threadIdx.x; i < precrop_outside_cnt; i += blockDim.x)
 		{
-			s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+			const int p_idx = precrop_outside_idx[i];
+			const int sy = p_idx / s02D;
+			const int sx = p_idx - sy * s02D;
+
+			int xx = sx + sp.origin_x;
+			int yy = sy + sp.origin_y;
+			if (xx < 0) xx = 0;
+			else if (xx >= w0) xx = w0 - 1;
+			if (yy < 0) yy = 0;
+			else if (yy >= h0) yy = h0 - 1;
+
+			const size_t src_idx =
+				(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
+				* static_cast<size_t>(w0) + static_cast<size_t>(xx);
+			local_sum += static_cast<double>(tomo_stack[src_idx]);
 		}
+
+		__shared__ double s_sum[256];
+		s_sum[threadIdx.x] = local_sum;
 		__syncthreads();
+
+		for (int stride = 128; stride > 0; stride >>= 1)
+		{
+			if (threadIdx.x < stride)
+			{
+				s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+			}
+			__syncthreads();
+		}
+
+		mean_outside = s_sum[0] / static_cast<double>(precrop_outside_cnt);
 	}
 
-	const double mean_outside =
-		(precrop_outside_cnt > 0) ? (s_sum[0] / static_cast<double>(precrop_outside_cnt)) : 0.0;
 	float* dst = out_rs + static_cast<size_t>(s) * static_cast<size_t>(n_pix);
 
 	for (int idx = threadIdx.x; idx < n_pix; idx += blockDim.x)
 	{
-		const float c = precrop_mask[idx];
+		const float c = (precrop_mask != nullptr) ? precrop_mask[idx] : 1.0f;
 		float val = 0.0f;
 		if (c != 0.0f)
 		{
@@ -338,8 +200,10 @@ __global__ void k_extract_precrop_center_shift_lut(
 			const size_t src_idx =
 				(static_cast<size_t>(sp.frame_idx) * static_cast<size_t>(h0) + static_cast<size_t>(yy))
 				* static_cast<size_t>(w0) + static_cast<size_t>(xx);
-			val = static_cast<float>(static_cast<double>(c)
-				* (static_cast<double>(tomo_stack[src_idx]) - mean_outside));
+			val = (precrop_mask != nullptr)
+				? static_cast<float>(static_cast<double>(c)
+					* (static_cast<double>(tomo_stack[src_idx]) - mean_outside))
+				: tomo_stack[src_idx];
 		}
 		dst[idx] = val;
 	}
@@ -547,154 +411,6 @@ __global__ void k_fourier_process(
 	if (dst_weight != nullptr)
 	{
 		dst_weight[dst_idx] = w_val;
-	}
-}
-
-// Kernel 3 (reference/opt=0): Fused C2R FFT::Both norm (/ s2D) + optional cropCircle +
-// optional griddingPreCorrect + (unpadCenter2D_full for stack2d OR center-shift for 3D R2C).
-__global__ void k_post_c2r_crop_grid(
-	const float* __restrict__ src_rs,
-	float* __restrict__ dst_out,
-	int s2D,
-	int boundary,
-	int out2D,
-	int do_stack2d,
-	int do_circle_crop,
-	double crop_boundary,
-	int do_gridding_precorr,
-	int num_slices)
-{
-	const int s = blockIdx.x;
-	if (s >= num_slices) return;
-
-	const int n_in = s2D * s2D;
-	const int half = s2D / 2;
-	const double mx = static_cast<double>(half);
-	const double my = static_cast<double>(half);
-	const double crop_rad = mx - crop_boundary;
-	const double grid_crop_rad = mx - static_cast<double>(boundary);
-	const double falloff = 5.0;
-	const double inv_s2d = 1.0 / static_cast<double>(s2D);
-
-	const float* src = src_rs + static_cast<size_t>(s) * static_cast<size_t>(n_in);
-
-	double mean_outside = 0.0;
-	if (do_circle_crop)
-	{
-		double local_sum = 0.0;
-		int local_cnt = 0;
-
-		for (int idx = threadIdx.x; idx < n_in; idx += blockDim.x)
-		{
-			const int y = idx / s2D;
-			const int x = idx - y * s2D;
-			const double dx = static_cast<double>(x) - mx;
-			const double dy = static_cast<double>(y) - my;
-			const double r = sqrt(dx * dx + dy * dy);
-			if (r > crop_rad)
-			{
-				local_sum += static_cast<double>(src[idx]) * inv_s2d;
-				local_cnt += 1;
-			}
-		}
-
-		__shared__ double s_sum[256];
-		__shared__ int s_cnt[256];
-		s_sum[threadIdx.x] = local_sum;
-		s_cnt[threadIdx.x] = local_cnt;
-		__syncthreads();
-
-		for (int stride = 128; stride > 0; stride >>= 1)
-		{
-			if (threadIdx.x < stride)
-			{
-				s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-				s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
-			}
-			__syncthreads();
-		}
-
-		mean_outside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
-	}
-
-	if (do_stack2d)
-	{
-		const int n_out = out2D * out2D;
-		float* dst = dst_out + static_cast<size_t>(s) * static_cast<size_t>(n_out);
-
-		for (int idx = threadIdx.x; idx < n_out; idx += blockDim.x)
-		{
-			const int oy = idx / out2D;
-			const int ox = idx - oy * out2D;
-			const int x = ox + boundary;
-			const int y = oy + boundary;
-
-			double val = static_cast<double>(src[y * s2D + x]) * inv_s2d;
-			if (do_circle_crop || do_gridding_precorr)
-			{
-				const double dx = static_cast<double>(x) - mx;
-				const double dy = static_cast<double>(y) - my;
-				const double r = sqrt(dx * dx + dy * dy);
-
-				if (do_circle_crop)
-				{
-					double c;
-					if (r < crop_rad - falloff) c = 1.0;
-					else if (r < crop_rad) c = 0.5 - 0.5 * cos(TOMO_PI * (crop_rad - r) / falloff);
-					else c = 0.0;
-					val = c * (val - mean_outside);
-				}
-
-				if (do_gridding_precorr)
-				{
-					double g;
-					if (r < 1.0) g = 1.0;
-					else if (r < grid_crop_rad - 1.0) g = r / sin(TOMO_PI * r / grid_crop_rad);
-					else g = 0.0;
-					val *= g;
-				}
-			}
-			dst[idx] = static_cast<float>(val);
-		}
-	}
-	else
-	{
-		float* dst = dst_out + static_cast<size_t>(s) * static_cast<size_t>(n_in);
-
-		for (int idx = threadIdx.x; idx < n_in; idx += blockDim.x)
-		{
-			const int y = idx / s2D;
-			const int x = idx - y * s2D;
-			const int sx = (x + half) % s2D;
-			const int sy = (y + half) % s2D;
-
-			double val = static_cast<double>(src[sy * s2D + sx]) * inv_s2d;
-			if (do_circle_crop || do_gridding_precorr)
-			{
-				const double dx = static_cast<double>(sx) - mx;
-				const double dy = static_cast<double>(sy) - my;
-				const double r = sqrt(dx * dx + dy * dy);
-
-				if (do_circle_crop)
-				{
-					double c;
-					if (r < crop_rad - falloff) c = 1.0;
-					else if (r < crop_rad) c = 0.5 - 0.5 * cos(TOMO_PI * (crop_rad - r) / falloff);
-					else c = 0.0;
-					val = c * (val - mean_outside);
-				}
-
-				if (do_gridding_precorr)
-				{
-					double g;
-					if (r < 1.0) g = 1.0;
-					else if (r < grid_crop_rad - 1.0) g = r / sin(TOMO_PI * r / grid_crop_rad);
-					else g = 0.0;
-					val *= g;
-				}
-			}
-			dst[idx] = static_cast<float>(val);
-		}
 	}
 }
 
@@ -1597,24 +1313,21 @@ bool TomoSubtomoGpuRunner::initTomogram(
 		impl_->aberr_has_anti = cfg.has_antisym_aberr;
 	}
 
-	// Precompute radial mask LUTs once per box geometry when fast_opt is enabled
-	if (fast_opt)
+	// Precompute radial mask LUTs once per box geometry
+	if (cfg.do_circle_precrop)
 	{
-		if (cfg.do_circle_precrop)
+		if (!impl_->ensurePrecropLut(cfg.s02D))
 		{
-			if (!impl_->ensurePrecropLut(cfg.s02D))
-			{
-				return failCleanup("failed to initialize precrop radial mask LUT");
-			}
+			return failCleanup("failed to initialize precrop radial mask LUT");
 		}
-		if (impl_->need_real_s2d)
+	}
+	if (impl_->need_real_s2d)
+	{
+		if (!impl_->ensurePostcropGridLut(
+			cfg.s2D, cfg.boundary, cfg.do_circle_crop,
+			cfg.do_narrow_circle_crop, cfg.do_gridding_precorrection))
 		{
-			if (!impl_->ensurePostcropGridLut(
-				cfg.s2D, cfg.boundary, cfg.do_circle_crop,
-				cfg.do_narrow_circle_crop, cfg.do_gridding_precorrection))
-			{
-				return failCleanup("failed to initialize postcrop/gridding radial mask LUT");
-			}
+			return failCleanup("failed to initialize postcrop/gridding radial mask LUT");
 		}
 	}
 
@@ -1968,33 +1681,14 @@ void TomoSubtomoGpuRunner::submitBatchAsync(
 		impl_->d_slices[s_slot], impl_->h_slices_pinned[s_slot], slices_bytes,
 		cudaMemcpyHostToDevice, impl_->stream_compute), "H2D slices");
 
-	// Kernel 1: Extract squares + optional precrop + center shift
-	if (cfg.do_circle_precrop)
-	{
-		if (fast_opt && impl_->d_precrop_mask != nullptr)
-		{
-			k_extract_precrop_center_shift_lut<<<num_slices, 256, 0, impl_->stream_compute>>>(
-				impl_->d_tomo_stack, impl_->d_slices[s_slot],
-				impl_->d_precrop_mask, impl_->d_precrop_outside_idx, impl_->precrop_outside_cnt,
-				impl_->d_rs_s02d, cfg.w0, cfg.h0, cfg.s02D, num_slices);
-		}
-		else
-		{
-			k_extract_precrop_center_shift<<<num_slices, 256, 0, impl_->stream_compute>>>(
-				impl_->d_tomo_stack, impl_->d_slices[s_slot], impl_->d_rs_s02d,
-				cfg.w0, cfg.h0, cfg.s02D, num_slices);
-		}
-	}
-	else
-	{
-		const int n_pix0 = cfg.s02D * cfg.s02D;
-		const int gy = std::min((n_pix0 + 255) / 256, 65535);
-		const dim3 grid(num_slices, gy);
-		k_extract_center_shift<<<grid, 256, 0, impl_->stream_compute>>>(
-			impl_->d_tomo_stack, impl_->d_slices[s_slot], impl_->d_rs_s02d,
-			cfg.w0, cfg.h0, cfg.s02D, num_slices);
-	}
-	checkCuda(cudaGetLastError(), "k_extract");
+	// Kernel 1: Extract squares + optional precrop (LUT) + center shift
+	k_extract_precrop_center_shift_lut<<<num_slices, 256, 0, impl_->stream_compute>>>(
+		impl_->d_tomo_stack, impl_->d_slices[s_slot],
+		cfg.do_circle_precrop ? impl_->d_precrop_mask : nullptr,
+		cfg.do_circle_precrop ? impl_->d_precrop_outside_idx : nullptr,
+		cfg.do_circle_precrop ? impl_->precrop_outside_cnt : 0,
+		impl_->d_rs_s02d, cfg.w0, cfg.h0, cfg.s02D, num_slices);
+	checkCuda(cudaGetLastError(), "k_extract_precrop_center_shift_lut");
 
 	// Batched 2D R2C FFT (s02D x s02D) using smallest bucket >= num_slices
 	checkCufft(cufftExecR2C(
@@ -2063,37 +1757,19 @@ void TomoSubtomoGpuRunner::submitBatchAsync(
 		}
 
 		float* k3_dst = cfg.do_stack2d ? impl_->d_out_crop : impl_->d_rs_s02d;
-		if (fast_opt && impl_->d_postcrop_grid_mask != nullptr)
-		{
-			k_post_c2r_crop_grid_lut<<<num_slices, 256, 0, impl_->stream_compute>>>(
-				impl_->d_rs_s2d,
-				impl_->d_postcrop_grid_mask,
-				impl_->d_postcrop_outside_idx,
-				impl_->postcrop_outside_cnt,
-				k3_dst,
-				cfg.s2D,
-				cfg.boundary,
-				cfg.out2D,
-				cfg.do_stack2d ? 1 : 0,
-				cfg.do_circle_crop ? 1 : 0,
-				num_slices);
-		}
-		else
-		{
-			const double crop_boundary = cfg.do_narrow_circle_crop ? static_cast<double>(cfg.boundary) : 0.0;
-			k_post_c2r_crop_grid<<<num_slices, 256, 0, impl_->stream_compute>>>(
-				impl_->d_rs_s2d,
-				k3_dst,
-				cfg.s2D,
-				cfg.boundary,
-				cfg.out2D,
-				cfg.do_stack2d ? 1 : 0,
-				cfg.do_circle_crop ? 1 : 0,
-				crop_boundary,
-				cfg.do_gridding_precorrection ? 1 : 0,
-				num_slices);
-		}
-		checkCuda(cudaGetLastError(), "k_post_c2r_crop_grid");
+		k_post_c2r_crop_grid_lut<<<num_slices, 256, 0, impl_->stream_compute>>>(
+			impl_->d_rs_s2d,
+			impl_->d_postcrop_grid_mask,
+			impl_->d_postcrop_outside_idx,
+			impl_->postcrop_outside_cnt,
+			k3_dst,
+			cfg.s2D,
+			cfg.boundary,
+			cfg.out2D,
+			cfg.do_stack2d ? 1 : 0,
+			cfg.do_circle_crop ? 1 : 0,
+			num_slices);
+		checkCuda(cudaGetLastError(), "k_post_c2r_crop_grid_lut");
 	}
 
 	if (cfg.do_stack2d)

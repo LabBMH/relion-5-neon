@@ -27,6 +27,7 @@
 #endif
 
 #include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/cuda/cuda_mem_utils.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/cuda_float16.cuh"
 #ifndef ACC_DOUBLE_PRECISION
@@ -67,162 +68,13 @@ int gpuPartPrep2dMode()
     return parseEnvToggle("RELION_GPU_PART_PREP_2D", 1, 2);
 }
 
-static int cudaP2pMode()
-{
-    return parseEnvToggle("RELION_CUDA_P2P", 1, 1);
-}
-
 namespace {
 
-struct ScopedDevice {
-    int prev = -1;
-    bool switched = false;
-    bool ok = false;
+using ScopedDevice = relion_cuda::ScopedCudaDevice;
 
-    explicit ScopedDevice(int target) {
-        if (target < 0) return;
-        if (cudaGetDevice(&prev) != cudaSuccess) {
-            cudaGetLastError();
-            prev = -1;
-            return;
-        }
-        if (prev != target) {
-            if (cudaSetDevice(target) != cudaSuccess) {
-                cudaGetLastError();
-                return;
-            }
-            switched = true;
-        }
-        ok = true;
-    }
-    ~ScopedDevice() {
-        if (switched && prev >= 0) {
-            if (cudaSetDevice(prev) != cudaSuccess)
-                cudaGetLastError();
-        }
-    }
-};
-
-// Peer access cache (thread-safe, lazily enables and live-verifies peer access).
-// On some PCIe workstations (e.g., AMD Threadripper/EPYC with IOMMU / PCIe ACS enabled),
-// cudaDeviceCanAccessPeer() and cudaMemcpyPeerAsync() can report cudaSuccess while silently
-// dropping peer DMA writes. A one-time 256-byte loopback integrity probe catches broken P2P
-// deterministically and falls back to verified pinned-host staging.
 static bool tryEnablePeerAccess(int dev_a, int dev_b)
 {
-    if (dev_a == dev_b || dev_a < 0 || dev_b < 0)
-        return false;
-    if (cudaP2pMode() == 0)
-        return false;
-    static std::mutex mu;
-    static std::unordered_map<uint64_t, int> state; // 1 = verified enabled, 0 = unavailable/broken
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev_a)) << 32) |
-                         static_cast<uint32_t>(dev_b);
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = state.find(key);
-    if (it != state.end())
-        return it->second == 1;
-
-    int can = 0;
-    bool enabled = false;
-    bool peer_was_enabled = false;
-    if (cudaDeviceCanAccessPeer(&can, dev_a, dev_b) == cudaSuccess && can != 0)
-    {
-        ScopedDevice g(dev_a);
-        if (g.ok)
-        {
-            cudaError_t err = cudaDeviceEnablePeerAccess(dev_b, 0);
-            if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled)
-            {
-                if (err == cudaErrorPeerAccessAlreadyEnabled)
-                    cudaGetLastError();
-                peer_was_enabled = true;
-            }
-            else
-            {
-                cudaGetLastError();
-            }
-        }
-    }
-    else
-    {
-        cudaGetLastError();
-    }
-
-    if (peer_was_enabled)
-    {
-        constexpr size_t kProbeWords = 64;
-        constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
-        uint32_t h_src[kProbeWords];
-        uint32_t h_init[kProbeWords];
-        uint32_t h_out[kProbeWords];
-        for (size_t i = 0; i < kProbeWords; i++)
-        {
-            h_src[i]  = 0xA55A1234u ^ (static_cast<uint32_t>(i) * 0x9E3779B9u);
-            h_init[i] = ~h_src[i];
-            h_out[i]  = 0u;
-        }
-        uint32_t *d_dst = nullptr;
-        uint32_t *d_src = nullptr;
-        bool alloc_ok = false;
-        {
-            ScopedDevice ga(dev_a);
-            if (ga.ok && cudaMalloc(&d_dst, kProbeBytes) == cudaSuccess &&
-                cudaMemcpy(d_dst, h_init, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-                cudaDeviceSynchronize() == cudaSuccess)
-            {
-                ScopedDevice gb(dev_b);
-                if (gb.ok && cudaMalloc(&d_src, kProbeBytes) == cudaSuccess &&
-                    cudaMemcpy(d_src, h_src, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-                    cudaDeviceSynchronize() == cudaSuccess)
-                {
-                    alloc_ok = true;
-                }
-            }
-            if (!alloc_ok)
-                cudaGetLastError();
-        }
-        if (alloc_ok)
-        {
-            ScopedDevice ga(dev_a);
-            if (ga.ok &&
-                cudaMemcpyPeer(d_dst, dev_a, d_src, dev_b, kProbeBytes) == cudaSuccess &&
-                cudaDeviceSynchronize() == cudaSuccess &&
-                cudaMemcpy(h_out, d_dst, kProbeBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
-            {
-                if (std::memcmp(h_out, h_src, kProbeBytes) == 0)
-                {
-                    enabled = true;
-                }
-                else
-                {
-                    std::fprintf(stderr,
-                        "[RELION-Neon] WARNING: CUDA P2P (%d <- %d) reported supported by driver "
-                        "but failed 256-byte integrity probe (likely PCIe ACS / IOMMU); "
-                        "disabling P2P and falling back to verified pinned-host staging.\n",
-                        dev_a, dev_b);
-                }
-            }
-            else
-            {
-                cudaGetLastError();
-            }
-        }
-        if (d_dst != nullptr) { ScopedDevice ga(dev_a); cudaFree(d_dst); cudaGetLastError(); }
-        if (d_src != nullptr) { ScopedDevice gb(dev_b); cudaFree(d_src); cudaGetLastError(); }
-        if (!enabled)
-        {
-            ScopedDevice ga(dev_a);
-            if (ga.ok)
-            {
-                cudaDeviceDisablePeerAccess(dev_b);
-                cudaGetLastError();
-            }
-        }
-    }
-
-    state[key] = enabled ? 1 : 0;
-    return enabled;
+    return relion_cuda::verifyAndEnablePeerAccess(dev_a, dev_b);
 }
 
 // Persistent pinned host staging buffer (for fallback peer copies when P2P is unavailable).
@@ -295,7 +147,7 @@ static bool copyLinearPeer(
     if (dst_dev == src_dev)
     {
         ScopedDevice g(dst_dev);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
         if (cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, dst_stream) != cudaSuccess)
         {
             cudaGetLastError();
@@ -307,7 +159,7 @@ static bool copyLinearPeer(
     if (tryEnablePeerAccess(dst_dev, src_dev) && tryEnablePeerAccess(src_dev, dst_dev))
     {
         ScopedDevice g(dst_dev);
-        if (g.ok)
+        if (g.ok())
         {
             cudaError_t err = cudaMemcpyPeerAsync(dst_ptr, dst_dev, src_ptr, src_dev, bytes, dst_stream);
             if (err == cudaSuccess)
@@ -323,7 +175,7 @@ static bool copyLinearPeer(
     if (!hbuf) return false;
     {
         ScopedDevice gs(src_dev);
-        if (!gs.ok) return false;
+        if (!gs.ok()) return false;
         if (cudaMemcpy(hbuf, src_ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
         {
             cudaGetLastError();
@@ -332,7 +184,7 @@ static bool copyLinearPeer(
     }
     {
         ScopedDevice gd(dst_dev);
-        if (!gd.ok) return false;
+        if (!gd.ok()) return false;
         if (cudaMemcpyAsync(dst_ptr, hbuf, bytes, cudaMemcpyHostToDevice, dst_stream) != cudaSuccess ||
             cudaStreamSynchronize(dst_stream) != cudaSuccess)
         {
@@ -2570,7 +2422,7 @@ struct Dev3DCacheRegistry {
             Dev3DCache *c = kv.second;
             std::lock_guard<std::mutex> dlk(c->mu);
             ScopedDevice g(c->dev_id);
-            if (g.ok)
+            if (g.ok())
                 c->releaseAll();
         }
     }
@@ -2593,7 +2445,7 @@ bool shouldTrimSlabsForVdam(int device_id, bool dim_changed)
     if (dim_changed)
         return true;
     ScopedDevice g(device_id);
-    if (!g.ok)
+    if (!g.ok())
         return true;
     size_t free_b = 0, tot_b = 0;
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || tot_b == 0)
@@ -2643,7 +2495,7 @@ bool broadcast3DTextureArray(
         }
 
         ScopedDevice g(ddev);
-        if (!g.ok) { all_peer_ok = false; break; }
+        if (!g.ok()) { all_peer_ok = false; break; }
 
         cudaMemcpy3DPeerParms p = {0};
         p.srcArray = static_cast<cudaArray_t>(src_cuda_array);
@@ -2673,7 +2525,7 @@ bool broadcast3DTextureArray(
 
     {
         ScopedDevice gs(src_dev);
-        if (!gs.ok) return false;
+        if (!gs.ok()) return false;
         cudaMemcpy3DParms cp = {0};
         cp.srcArray = static_cast<cudaArray_t>(src_cuda_array);
         cp.dstPtr = make_cudaPitchedPtr(hbuf, static_cast<size_t>(xdim) * sizeof(float2), static_cast<size_t>(xdim), static_cast<size_t>(ydim));
@@ -2693,7 +2545,7 @@ bool broadcast3DTextureArray(
         if (ddev == src_dev && darr == src_cuda_array)
             continue;
         ScopedDevice gd(ddev);
-        if (!gd.ok) return false;
+        if (!gd.ok()) return false;
         cudaMemcpy3DParms cp = {0};
         cp.srcPtr = make_cudaPitchedPtr(hbuf, static_cast<size_t>(xdim) * sizeof(float2), static_cast<size_t>(xdim), static_cast<size_t>(ydim));
         cp.dstArray = static_cast<cudaArray_t>(darr);
@@ -2719,7 +2571,7 @@ bool readback3DTextureArray(
     if (dev_id < 0 || !cuda_array || xdim <= 0 || ydim <= 0 || zdim <= 0)
         return false;
     ScopedDevice g(dev_id);
-    if (!g.ok) return false;
+    if (!g.ok()) return false;
 
     const size_t total = static_cast<size_t>(xdim) * static_cast<size_t>(ydim) * static_cast<size_t>(zdim);
     out_xy_interleaved.resize(total * 2);
@@ -2749,7 +2601,7 @@ bool readback2DTexturePitched(
     if (dev_id < 0 || !tex2d_ptr || pitch_bytes == 0 || xdim <= 0 || ydim <= 0)
         return false;
     ScopedDevice g(dev_id);
-    if (!g.ok) return false;
+    if (!g.ok()) return false;
 
     const size_t total = static_cast<size_t>(xdim) * static_cast<size_t>(ydim);
     out_xy_interleaved.resize(total * 2);
@@ -2957,6 +2809,8 @@ bool cudaReconstructGrad3DPersistent(
     size_t min_free_bytes)
 {
     (void)r_max;
+    if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
+        return false;
     if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
         return false;
     if (ori_size <= 0 || pad_size <= 0 || (pad_size & 1) == 0 || padoridim <= 0 || padoridim < ori_size || (padoridim & 1) != 0 ||
@@ -2967,7 +2821,7 @@ bool cudaReconstructGrad3DPersistent(
     if (!sem_guard.lock(gpu_dev_id))
         return false;
     ScopedDevice dev_guard(gpu_dev_id);
-    if (!dev_guard.ok)
+    if (!dev_guard.ok())
         return false;
 
     Dev3DCache *cache = getDev3DCacheRegistry().get(gpu_dev_id);
@@ -3210,6 +3064,8 @@ bool cudaProjectorComputeFT3DPersistent(
     int gpu_dev_id,
     size_t min_free_bytes)
 {
+    if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
+        return false;
     if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
         return false;
     if (!h_vol_in || ori_size <= 0 || padoridim <= 0 || (padoridim & 1) != 0 || pad_size <= 0 || (pad_size & 1) == 0)
@@ -3221,7 +3077,7 @@ bool cudaProjectorComputeFT3DPersistent(
     if (!sem_guard.lock(gpu_dev_id, 0x50524F4Au))
         return false;
     ScopedDevice dev_guard(gpu_dev_id);
-    if (!dev_guard.ok)
+    if (!dev_guard.ok())
         return false;
 
     Dev3DCache *cache = getDev3DCacheRegistry().get(gpu_dev_id);
@@ -3356,7 +3212,7 @@ struct VdamGpuState::Impl {
         ScopedDevice g(dev0_id);
         size_t mfree = 0, mtot = 0;
         bool keep = false;
-        if (g.ok && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess)
+        if (g.ok() && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess)
             keep = (mfree > reserve_b + (512ULL << 20));
         cudaGetLastError();
         return keep;
@@ -3371,14 +3227,14 @@ struct VdamGpuState::Impl {
             {
                 ScopedDevice gp(pdev);
                 size_t mfree = 0, mtot = 0;
-                keep_peer = (gp.ok && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess &&
+                keep_peer = (gp.ok() && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess &&
                              mfree > reserve_b + (512ULL << 20));
                 cudaGetLastError();
             }
             if (!keep_peer)
             {
                 ScopedDevice gp(pdev);
-                if (!gp.ok) continue;
+                if (!gp.ok()) continue;
                 auto sit = peer_streams2d.find(pdev);
                 if (sit != peer_streams2d.end() && sit->second)
                     cudaStreamSynchronize(sit->second);
@@ -3394,7 +3250,7 @@ struct VdamGpuState::Impl {
         for (auto &kv : peer_bufs2d)
         {
             ScopedDevice gp(kv.first);
-            if (!gp.ok) continue;
+            if (!gp.ok()) continue;
             auto sit = peer_streams2d.find(kv.first);
             if (sit != peer_streams2d.end() && sit->second)
                 cudaStreamSynchronize(sit->second);
@@ -3410,7 +3266,7 @@ struct VdamGpuState::Impl {
         if (it != peer_streams2d.end())
             return it->second;
         ScopedDevice g(dev_id);
-        if (!g.ok) return nullptr;
+        if (!g.ok()) return nullptr;
         cudaStream_t s = nullptr;
         if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
             cudaGetLastError();
@@ -3567,7 +3423,7 @@ struct VdamGpuState::Impl {
         if (ref_dim == 2 && !gpu_devices.empty())
         {
             ScopedDevice g(gpu_devices[0]);
-            if (g.ok)
+            if (g.ok())
             {
                 if (st2d) cudaStreamSynchronize(st2d);
                 if (d2_fft_work)  { cudaFree(d2_fft_work);  d2_fft_work = nullptr;  cap2_fft_work = 0; }
@@ -3592,7 +3448,7 @@ struct VdamGpuState::Impl {
             {
                 if (dh.dev_id < 0) continue;
                 ScopedDevice g(dh.dev_id);
-                if (!g.ok) continue;
+                if (!g.ok()) continue;
                 if (dh.st) cudaStreamSynchronize(dh.st);
                 if (dh.d_misc)       { cudaFree(dh.d_misc);       dh.d_misc = nullptr;       dh.cap_misc = 0; }
                 if (dh.d_trans_tmp)  { cudaFree(dh.d_trans_tmp);  dh.d_trans_tmp = nullptr;  dh.cap_trans_tmp = 0; }
@@ -3618,7 +3474,7 @@ struct VdamGpuState::Impl {
                 {
                     if (c.dev_id < 0) continue;
                     ScopedDevice g(c.dev_id);
-                    if (!g.ok) continue;
+                    if (!g.ok()) continue;
                     if (c.d_bp_w2) { cudaFree(c.d_bp_w2); c.d_bp_w2 = nullptr; c.cap_bp_w2 = 0; }
                     if (c.d_bp_d2) { cudaFree(c.d_bp_d2); c.d_bp_d2 = nullptr; c.cap_bp_d2 = 0; }
                     if (c.d_bp_w1) { cudaFree(c.d_bp_w1); c.d_bp_w1 = nullptr; c.cap_bp_w1 = 0; }
@@ -3633,7 +3489,7 @@ struct VdamGpuState::Impl {
         if (ref_dim == 2 && !gpu_devices.empty())
         {
             ScopedDevice g(gpu_devices[0]);
-            if (g.ok)
+            if (g.ok())
             {
                 if (st2d) cudaStreamSynchronize(st2d);
                 for (auto &e : plans2d) {
@@ -3665,7 +3521,7 @@ struct VdamGpuState::Impl {
             for (auto &kv : peer_streams2d) {
                 if (kv.second) {
                     ScopedDevice gp(kv.first);
-                    if (gp.ok) {
+                    if (gp.ok()) {
                         cudaStreamSynchronize(kv.second);
                         cudaStreamDestroy(kv.second);
                         cudaGetLastError();
@@ -3681,7 +3537,7 @@ struct VdamGpuState::Impl {
             {
                 if (dh.dev_id < 0) continue;
                 ScopedDevice g(dh.dev_id);
-                if (!g.ok) continue;
+                if (!g.ok()) continue;
                 if (dh.st) cudaStreamSynchronize(dh.st);
                 cudaGetLastError();
             }
@@ -3689,7 +3545,7 @@ struct VdamGpuState::Impl {
             {
                 if (c.dev_id < 0) continue;
                 ScopedDevice g(c.dev_id);
-                if (!g.ok) continue;
+                if (!g.ok()) continue;
                 if (c.d_bp_w2)     cudaFree(c.d_bp_w2);
                 if (c.d_bp_d2)     cudaFree(c.d_bp_d2);
                 if (c.d_bp_w1)     cudaFree(c.d_bp_w1);
@@ -3705,7 +3561,7 @@ struct VdamGpuState::Impl {
             {
                 if (dh.dev_id < 0) continue;
                 ScopedDevice g(dh.dev_id);
-                if (!g.ok) continue;
+                if (!g.ok()) continue;
                 if (dh.d_misc)       cudaFree(dh.d_misc);
                 if (dh.d_ext_mask)   cudaFree(dh.d_ext_mask);
                 if (dh.d_trans_tmp)  cudaFree(dh.d_trans_tmp);
@@ -3796,6 +3652,8 @@ bool VdamGpuState::ensureInitializedFromHost(
     const std::vector<const Complex*> &h_Igrad2,
     size_t min_free_bytes)
 {
+    if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
+        return false;
     if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
         return false;
     if ((ref_dim != 2 && ref_dim != 3) || nr_classes <= 0 ||
@@ -3836,7 +3694,7 @@ bool VdamGpuState::ensureInitializedFromHost(
     {
         const int dev0 = gpu_devices[0];
         ScopedDevice g(dev0);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
 
         const size_t iref_bytes = static_cast<size_t>(nr_classes) * ref_elems * sizeof(double);
         const size_t ig1_bytes  = static_cast<size_t>(n_bproj) * ig_elems * sizeof(double2);
@@ -3951,7 +3809,7 @@ bool VdamGpuState::ensureInitializedFromHost(
             if (cls_on_d == 0) continue;
 
             ScopedDevice g(gpu_devices[d]);
-            if (!g.ok) return false;
+            if (!g.ok()) return false;
             size_t mfree = 0, mtot = 0;
             if (cudaMemGetInfo(&mfree, &mtot) != cudaSuccess)
             {
@@ -3979,7 +3837,7 @@ bool VdamGpuState::ensureInitializedFromHost(
         {
             impl_->dev3d[d].dev_id = gpu_devices[d];
             ScopedDevice g(gpu_devices[d]);
-            if (!g.ok || cudaStreamCreateWithFlags(&impl_->dev3d[d].st, cudaStreamNonBlocking) != cudaSuccess)
+            if (!g.ok() || cudaStreamCreateWithFlags(&impl_->dev3d[d].st, cudaStreamNonBlocking) != cudaSuccess)
             {
                 cudaGetLastError(); impl_->release(); return false;
             }
@@ -3996,7 +3854,7 @@ bool VdamGpuState::ensureInitializedFromHost(
             cr.dev_id = dev_id;
 
             ScopedDevice g(dev_id);
-            if (!g.ok) { impl_->release(); return false; }
+            if (!g.ok()) { impl_->release(); return false; }
 
             if (cudaMalloc(&cr.d_Iref, ref_elems * sizeof(double)) != cudaSuccess ||
                 cudaMalloc(&cr.d_Igrad1_h1, ig_elems * sizeof(double2)) != cudaSuccess ||
@@ -4054,7 +3912,7 @@ bool VdamGpuState::ensureInitializedFromHost(
         for (int d = 0; d < n_devs; d++)
         {
             ScopedDevice g(gpu_devices[d]);
-            if (!g.ok || cudaStreamSynchronize(impl_->dev3d[d].st) != cudaSuccess)
+            if (!g.ok() || cudaStreamSynchronize(impl_->dev3d[d].st) != cudaSuccess)
             {
                 cudaGetLastError(); impl_->release(); return false;
             }
@@ -4110,7 +3968,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
     {
         const int dev0 = impl_->gpu_devices[0];
         ScopedDevice g(dev0);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
 
         const size_t total_d_bytes = static_cast<size_t>(n_bproj) * bp_elems * sizeof(double2);
         const size_t total_w_bytes = static_cast<size_t>(n_bproj) * bp_elems * sizeof(double);
@@ -4179,7 +4037,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                 cudaStream_t pst = impl_->getPeerStream2D(bv.device_id);
                 {
                     ScopedDevice gs(bv.device_id);
-                    if (gs.ok &&
+                    if (gs.ok() &&
                         Impl::growBuf(pb.d_bproj_pack, pb.cap_bproj_pack, packed_all_bytes, reserve) &&
                         Impl::growBuf(pb.d_ptr_table, pb.cap_ptr_table, ptr_bytes, reserve))
                     {
@@ -4220,7 +4078,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                             bool d2h_ok = false;
                             {
                                 ScopedDevice gs(bv.device_id);
-                                if (gs.ok &&
+                                if (gs.ok() &&
                                     cudaMemcpyAsync(h_pack, pb.d_bproj_pack, packed_all_bytes, cudaMemcpyDeviceToHost, pst) == cudaSuccess &&
                                     cudaStreamSynchronize(pst) == cudaSuccess)
                                 {
@@ -4255,7 +4113,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                 if (!h_pack) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
                 {
                     ScopedDevice gs(bv.device_id);
-                    if (!gs.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                    if (!gs.ok()) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
                     cudaStream_t pst = (getVdamPipeOptMode() > 0) ? impl_->getPeerStream2D(bv.device_id) : nullptr;
                     for (int j = 0; j < n_bproj; j++)
                     {
@@ -4301,7 +4159,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                     }
                     {
                         ScopedDevice gs(bv.device_id);
-                        if (!gs.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                        if (!gs.ok()) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
                         for (int j = 0; j < n_bproj; j++)
                         {
                             float *dst_r = h_ref.data() + static_cast<size_t>(j) * 3ULL * bp_elems;
@@ -4368,7 +4226,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                 std::vector<bpcompact::BpCompactPlane> dev_p(static_cast<size_t>(bp_z));
                 {
                     ScopedDevice gs(bv.device_id);
-                    if (!gs.ok || cudaMemcpy(dev_p.data(), bv.d_compact_planes[j],
+                    if (!gs.ok() || cudaMemcpy(dev_p.data(), bv.d_compact_planes[j],
                                              static_cast<size_t>(bp_z) * sizeof(bpcompact::BpCompactPlane),
                                              cudaMemcpyDeviceToHost) != cudaSuccess)
                     {
@@ -4412,7 +4270,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             auto &cr = impl_->cls3d[c];
             auto &dh = impl_->dev3d[cr.owner_idx];
             ScopedDevice g(cr.dev_id);
-            if (!g.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+            if (!g.ok()) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
 
             size_t max_peer_elems = 0;
 #ifndef ACC_DOUBLE_PRECISION
@@ -4633,7 +4491,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
         for (int d = 0; d < n_devs; d++)
         {
             ScopedDevice g(impl_->dev3d[d].dev_id);
-            if (!g.ok || cudaStreamSynchronize(impl_->dev3d[d].st) != cudaSuccess)
+            if (!g.ok() || cudaStreamSynchronize(impl_->dev3d[d].st) != cudaSuccess)
             {
                 cudaGetLastError();
                 return false;
@@ -4655,6 +4513,8 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
 {
     if (!impl_->active || !impl_->has_ingested_bp)
         return false;
+    if (neon_env::disableFlag("RELION_NO_GPU_RECONSTRUCT", "RELION_NO_GPU_RECON"))
+        return false;
     if (sizeof(RFLOAT) != sizeof(double) || sizeof(Complex) != sizeof(double2))
         return false;
 
@@ -4669,7 +4529,7 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
         if (!impl_->d2_bp_data || !impl_->d2_bp_weight)
             return false;
         ScopedDevice g(impl_->gpu_devices[0]);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
         for (int j = 0; j < n_bproj; j++)
         {
             if (!h_bp_data[j] || !h_bp_weight[j]) return false;
@@ -4700,7 +4560,7 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
             if (impl_->pseudo_halfsets && (!cr.d_bp_d2 || !cr.d_bp_w2 || !h_bp_data[c + K] || !h_bp_weight[c + K]))
                 return false;
             ScopedDevice g(cr.dev_id);
-            if (!g.ok) return false;
+            if (!g.ok()) return false;
             if (cudaMemcpyAsync(h_bp_data[c],   cr.d_bp_d1, bp_elems * sizeof(double2), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess ||
                 cudaMemcpyAsync(h_bp_weight[c], cr.d_bp_w1, bp_elems * sizeof(double),  cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
             {
@@ -4720,7 +4580,7 @@ bool VdamGpuState::downloadIngestedBPrefToHost(
         for (const auto &dh : impl_->dev3d)
         {
             ScopedDevice g(dh.dev_id);
-            if (!g.ok || cudaStreamSynchronize(dh.st) != cudaSuccess)
+            if (!g.ok() || cudaStreamSynchronize(dh.st) != cudaSuccess)
             {
                 cudaGetLastError();
                 return false;
@@ -4804,7 +4664,7 @@ bool VdamGpuState::runMstep(
     {
         const int dev0 = impl_->gpu_devices[0];
         ScopedDevice g(dev0);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
         cudaStream_t st = impl_->st2d;
         const size_t reserve = impl_->scratchReserve(cfg.min_free_bytes);
 
@@ -5454,7 +5314,7 @@ bool VdamGpuState::runMstep(
             if (any_err.load()) continue;
             auto &dh = impl_->dev3d[d];
             ScopedDevice g(dh.dev_id);
-            if (!g.ok) { any_err.store(true); continue; }
+            if (!g.ok()) { any_err.store(true); continue; }
             cudaStream_t st = dh.st;
 
             // Misc buffer layout per device:
@@ -5548,7 +5408,7 @@ bool VdamGpuState::runMstep(
             if (any_err.load()) continue;
             auto &dh = impl_->dev3d[d];
             ScopedDevice g(dh.dev_id);
-            if (!g.ok) { any_err.store(true); continue; }
+            if (!g.ok()) { any_err.store(true); continue; }
             cudaStream_t st = dh.st;
 
             double *d_wsum       = dh.d_misc;
@@ -5728,7 +5588,7 @@ bool VdamGpuState::runMstep(
             if (any_err.load()) continue;
             auto &dh = impl_->dev3d[d];
             ScopedDevice g(dh.dev_id);
-            if (!g.ok) { any_err.store(true); continue; }
+            if (!g.ok()) { any_err.store(true); continue; }
             cudaStream_t st = dh.st;
 
             double *d_wsum       = dh.d_misc;
@@ -5849,7 +5709,7 @@ bool VdamGpuState::runMstep(
                     }
                 }
                 ScopedDevice g(cd.dev_id);
-                if (!g.ok)
+                if (!g.ok())
                 {
                     impl_->releaseTransientScratch(/*release_bp=*/true);
                     return false;
@@ -5900,7 +5760,7 @@ bool VdamGpuState::runMstep(
             if (any_err.load()) continue;
             auto &dh = impl_->dev3d[d];
             ScopedDevice g(dh.dev_id);
-            if (!g.ok) { any_err.store(true); continue; }
+            if (!g.ok()) { any_err.store(true); continue; }
 
             Dev3DCache *cache = getDev3DCacheRegistry().get(dh.dev_id);
             std::lock_guard<std::mutex> clk(cache->mu);
@@ -6118,7 +5978,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
     }
 
     ScopedDevice g0(dev0);
-    if (!g0.ok) return false;
+    if (!g0.ok()) return false;
     cudaStream_t st = impl_->st2d;
     const size_t reserve = impl_->scratchReserve(min_free_bytes);
 
@@ -6305,7 +6165,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                     for (const auto &sp : peers)
                     {
                         ScopedDevice gd(sp.first);
-                        if (!gd.ok || cudaStreamSynchronize(sp.second) != cudaSuccess)
+                        if (!gd.ok() || cudaStreamSynchronize(sp.second) != cudaSuccess)
                         {
                             cudaGetLastError();
                             all_ok = false;
@@ -6328,7 +6188,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                 {
                     auto &pb = impl_->peer_bufs2d[db.device_id];
                     ScopedDevice gd(db.device_id);
-                    if (gd.ok && Impl::growBuf(pb.d_proj_f2, pb.cap_proj_f2, batch_bytes, reserve))
+                    if (gd.ok() && Impl::growBuf(pb.d_proj_f2, pb.cap_proj_f2, batch_bytes, reserve))
                     {
                         bool got_on_peer = false;
                         if (impl_->canPeer2D(db.device_id, dev0))
@@ -6344,10 +6204,10 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                         if (!got_on_peer)
                         {
                             ScopedDevice gback(dev0);
-                            if (gback.ok && ensureHostBounce())
+                            if (gback.ok() && ensureHostBounce())
                             {
                                 ScopedDevice gd2(db.device_id);
-                                if (gd2.ok && cudaMemcpyAsync(pb.d_proj_f2, h_f2, batch_bytes, cudaMemcpyHostToDevice, pst) == cudaSuccess)
+                                if (gd2.ok() && cudaMemcpyAsync(pb.d_proj_f2, h_f2, batch_bytes, cudaMemcpyHostToDevice, pst) == cudaSuccess)
                                     got_on_peer = true;
                                 else
                                     cudaGetLastError();
@@ -6396,7 +6256,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                 {
                     if (!ensureHostBounce()) return false;
                     ScopedDevice gd(db.device_id);
-                    if (!gd.ok) return false;
+                    if (!gd.ok()) return false;
                     for (int b = 0; b < B; b++)
                     {
                         const int c = off + b;
@@ -6445,7 +6305,7 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                         std::vector<float2> h_peer0(out_elems);
                         {
                             ScopedDevice gd(db.device_id);
-                            if (!gd.ok ||
+                            if (!gd.ok() ||
                                 cudaMemcpy2D(h_peer0.data(), static_cast<size_t>(in_x) * sizeof(float2),
                                              db.tex2d_ptrs[0], db.tex2d_pitches[0],
                                              static_cast<size_t>(in_x) * sizeof(float2), pad_size,
@@ -6513,7 +6373,7 @@ bool VdamGpuState::computeAndUploadProjectors3D(
         if (any_err.load()) continue;
         const int dev_id = impl_->gpu_devices[d];
         ScopedDevice g(dev_id);
-        if (!g.ok) { any_err.store(true); continue; }
+        if (!g.ok()) { any_err.store(true); continue; }
 
         Dev3DCache *cache = getDev3DCacheRegistry().get(dev_id);
         std::lock_guard<std::mutex> clk(cache->mu);
@@ -6575,7 +6435,7 @@ bool VdamGpuState::uploadIrefFromHost(const std::vector<const RFLOAT*> &h_Iref)
     if (impl_->ref_dim == 2)
     {
         ScopedDevice g(impl_->gpu_devices[0]);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
         for (int c = 0; c < K; c++)
         {
             if (!h_Iref[c] ||
@@ -6600,7 +6460,7 @@ bool VdamGpuState::uploadIrefFromHost(const std::vector<const RFLOAT*> &h_Iref)
             auto &cr = impl_->cls3d[c];
             auto &dh = impl_->dev3d[cr.owner_idx];
             ScopedDevice g(cr.dev_id);
-            if (!g.ok || !h_Iref[c] ||
+            if (!g.ok() || !h_Iref[c] ||
                 cudaMemcpyAsync(cr.d_Iref, h_Iref[c], ref_elems * sizeof(double), cudaMemcpyHostToDevice, dh.st) != cudaSuccess)
             {
                 cudaGetLastError();
@@ -6610,7 +6470,7 @@ bool VdamGpuState::uploadIrefFromHost(const std::vector<const RFLOAT*> &h_Iref)
         for (const auto &dh : impl_->dev3d)
         {
             ScopedDevice g(dh.dev_id);
-            if (!g.ok || cudaStreamSynchronize(dh.st) != cudaSuccess)
+            if (!g.ok() || cudaStreamSynchronize(dh.st) != cudaSuccess)
             {
                 cudaGetLastError();
                 return false;
@@ -6646,7 +6506,7 @@ bool VdamGpuState::runPostReconCenterAndSolvent(const VdamStepConfig &cfg)
         if (any_err.load()) continue;
         auto &dh = impl_->dev3d[d];
         ScopedDevice g(dh.dev_id);
-        if (!g.ok) { any_err.store(true); continue; }
+        if (!g.ok()) { any_err.store(true); continue; }
         cudaStream_t st = dh.st;
 
         if (cfg.do_center_classes)
@@ -6796,7 +6656,7 @@ bool VdamGpuState::syncToHost(
     if (impl_->ref_dim == 2)
     {
         ScopedDevice g(impl_->gpu_devices[0]);
-        if (!g.ok) return false;
+        if (!g.ok()) return false;
         cudaStream_t st = impl_->st2d;
 
         std::vector<double> tmp_ig2;
@@ -6914,7 +6774,7 @@ bool VdamGpuState::syncToHost(
             auto &cr = impl_->cls3d[c];
             auto &dh = impl_->dev3d[cr.owner_idx];
             ScopedDevice g(cr.dev_id);
-            if (!g.ok) return false;
+            if (!g.ok()) return false;
             if (cudaMemcpyAsync(h_Iref[c], cr.d_Iref, ref_elems * sizeof(double), cudaMemcpyDeviceToHost, dh.st) != cudaSuccess)
                 return false;
 
@@ -7045,7 +6905,7 @@ bool VdamGpuState::syncToHost(
         for (const auto &dh : impl_->dev3d)
         {
             ScopedDevice g(dh.dev_id);
-            if (!g.ok || cudaStreamSynchronize(dh.st) != cudaSuccess)
+            if (!g.ok() || cudaStreamSynchronize(dh.st) != cudaSuccess)
                 return false;
         }
     }

@@ -55,13 +55,6 @@
 namespace
 {
 
-static bool isMotionCorrEnvFlagTrue(const char *name)
-{
-	if (std::strcmp(name, "RELION_STOCK_PARITY") == 0)
-		return neon_env::stockParity();
-	return neon_env::disableFlag(name);
-}
-
 // SPA-U3 runtime toggle: RELION_MC_GPU_PIPE=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1)
 static int getMcGpuPipeEnvMode()
 {
@@ -1501,7 +1494,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	if (skip_defect && !do_own) REPORT_ERROR("--skip_decet is valid only for --use_own");
 
 	mpi_rank = rank;
-	do_gpu_own = do_own && gpu_flag_present && !isMotionCorrEnvFlagTrue("RELION_NO_GPU_MOTIONCORR");
+	do_gpu_own = do_own && gpu_flag_present && !neon_env::disableFlag("RELION_NO_GPU_MOTIONCORR");
 	// Initialise verb for non-parallel execution
 	verb = 1;
 
@@ -1748,7 +1741,7 @@ void MotioncorrRunner::initialiseResolveOwnGpu()
 		do_gpu_own = false;
 		return;
 	}
-	if (gpu_flag_present && isMotionCorrEnvFlagTrue("RELION_NO_GPU_MOTIONCORR"))
+	if (gpu_flag_present && neon_env::disableFlag("RELION_NO_GPU_MOTIONCORR"))
 	{
 		if (verb > 0)
 		{
@@ -2016,7 +2009,7 @@ void MotioncorrRunner::run()
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
 	const bool use_prefetch = do_own && !use_host_prep && !fn_micrographs.empty()
 	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
-	                        && !isMotionCorrEnvFlagTrue("RELION_NO_MOVIE_PREFETCH");
+	                        && !neon_env::disableFlag("RELION_NO_MOVIE_PREFETCH");
 
 	struct RunCleanupGuard
 	{

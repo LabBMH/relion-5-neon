@@ -13,7 +13,6 @@ add_executable(tests
 		cpu_refine_kernels.cpp
 		cpu_utils_tomo.cpp
 		gpu_coverage_w5.cpp
-		v5013_gpu_fallback_tests.cpp
 		v510_wave1a_tests.cpp
 		v510_wave1_tests.cpp
 		v510_wave2_tests.cpp

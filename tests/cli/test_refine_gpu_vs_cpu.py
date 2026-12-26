@@ -18,14 +18,8 @@ from synth_helper import (
     parse_star_table,
     pearson_cc,
     read_mrc,
+    run_cmd,
 )
-
-
-def run_cmd(cmd, env=None, timeout=120):
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, timeout=timeout)
-    if res.returncode != 0:
-        raise AssertionError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-2000:]}")
-    return res.stdout
 
 
 def main():

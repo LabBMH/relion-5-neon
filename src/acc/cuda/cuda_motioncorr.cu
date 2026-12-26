@@ -542,32 +542,7 @@ __global__ void k_extractCcfSubcube(
 		d_src[(static_cast<size_t>(b) * static_cast<size_t>(nfy) + static_cast<size_t>(ly)) * static_cast<size_t>(nfx) + static_cast<size_t>(x)];
 }
 
-// Scale R2C output by 1/scale and directly extract (ccf_nfy, ccf_nfx) sub-cube for patch alignment
-__global__ void k_scaleAndExtractPatchCcf(
-	const cufftComplex * __restrict__ d_src,
-	cufftComplex * __restrict__ d_dst,
-	int nfy,
-	int nfx,
-	int ccf_nfy,
-	int ccf_nfx,
-	float scale)
-{
-	const size_t ccf_plane = static_cast<size_t>(ccf_nfy) * static_cast<size_t>(ccf_nfx);
-	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx >= ccf_plane) return;
-
-	const int y = static_cast<int>(idx / static_cast<size_t>(ccf_nfx));
-	const int x = static_cast<int>(idx - static_cast<size_t>(y) * static_cast<size_t>(ccf_nfx));
-	const int ccf_half = ccf_nfy / 2;
-	const int ly = (y > ccf_half) ? (y - ccf_nfy + nfy) : y;
-
-	cufftComplex v = d_src[static_cast<size_t>(ly) * static_cast<size_t>(nfx) + static_cast<size_t>(x)];
-	v.x /= scale;
-	v.y /= scale;
-	d_dst[idx] = v;
-}
-
-// Batched variant of k_scaleAndExtractPatchCcf for P patches sharing identical (nfy, nfx)
+// Scale R2C output by 1/scale and directly extract (ccf_nfy, ccf_nfx) sub-cube for P patches sharing identical (nfy, nfx)
 __global__ void k_scaleAndExtractPatchCcfBatch(
 	const cufftComplex * __restrict__ d_src,
 	cufftComplex * __restrict__ d_Fccf_pool,
@@ -673,24 +648,7 @@ __global__ void k_cropCenter2D(
 	d_dst[idx] = d_src[static_cast<size_t>(y + y_off) * static_cast<size_t>(src_w) + static_cast<size_t>(x + x_off)];
 }
 
-__global__ void k_clipPatch2D(
-	const float * __restrict__ d_src,
-	float * __restrict__ d_dst,
-	int src_nx,
-	int x_start,
-	int y_start,
-	int pnx,
-	int pny)
-{
-	const size_t n = static_cast<size_t>(pnx) * static_cast<size_t>(pny);
-	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx >= n) return;
-	const int py = static_cast<int>(idx / static_cast<size_t>(pnx));
-	const int px = static_cast<int>(idx - static_cast<size_t>(py) * static_cast<size_t>(pnx));
-	d_dst[idx] = d_src[static_cast<size_t>(y_start + py) * static_cast<size_t>(src_nx) + static_cast<size_t>(x_start + px)];
-}
-
-// Batched variant of k_clipPatch2D for P patches sharing identical (pny, pnx)
+// Extract P patches sharing identical (pny, pnx) into contiguous d_dst
 __global__ void k_clipPatchBatch2D(
 	const float * __restrict__ d_src,
 	float * __restrict__ d_dst,
@@ -3128,31 +3086,10 @@ struct CudaMotionCorrEngine::Impl
 	}
 
 	// Extract all patches from current group real-space sum d_aux_real into d_Fccf_pool.
-	// When use_batched == true, groups patches sharing identical (pny, pnx) and executes
-	// math-preserving batched cufftExecR2C (exact stock dimensions, zero FFT padding!).
-	bool extractPatchesForGroup(int igroup, bool use_batched)
+	// Groups patches sharing identical (pny, pnx) and executes math-preserving batched
+	// cufftExecR2C (exact stock dimensions, zero FFT padding; handles cur == 1 cleanly).
+	bool extractPatchesForGroup(int igroup)
 	{
-		if (!use_batched)
-		{
-			for (const auto &ps : patches)
-			{
-				const size_t p_real = static_cast<size_t>(ps.pnx) * static_cast<size_t>(ps.pny);
-				k_clipPatch2D<<<static_cast<unsigned int>((p_real + 255) / 256), 256, 0, compute_stream>>>(
-					d_aux_real, d_patch_real, nx, ps.x_start, ps.y_start, ps.pnx, ps.pny);
-
-				const PatchPlanSet &pset = patch_plans.at({ps.pny, ps.pnx});
-				if (cufftExecR2C(pset.r2c_1, d_patch_real, d_patch_fft) != CUFFT_SUCCESS)
-					return false;
-
-				const size_t p_ccf_plane = static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
-				cufftComplex *d_dst = d_Fccf_pool + ps.ccf_offset_elems + static_cast<size_t>(igroup) * p_ccf_plane;
-				const float scale = static_cast<float>(p_real);
-				k_scaleAndExtractPatchCcf<<<static_cast<unsigned int>((p_ccf_plane + 255) / 256), 256, 0, compute_stream>>>(
-					d_patch_fft, d_dst, ps.pny, ps.pnx / 2 + 1, ps.ccf_nfy, ps.ccf_nfx, scale);
-			}
-			return cudaGetLastError() == cudaSuccess;
-		}
-
 		for (const auto &grp : patch_batch_groups)
 		{
 			const PatchPlanSet &pset = patch_plans.at({grp.pny, grp.pnx});
@@ -3261,7 +3198,6 @@ struct CudaMotionCorrEngine::Impl
 		std::string &fail_reason)
 	{
 		const bool use_pipe = (cfg.gpu_pipe_mode > 0) && pipe_allocated;
-		const bool use_batched_patches = use_pipe && !patch_batch_groups.empty();
 		const int nfx = nx / 2 + 1;
 		const size_t work_real = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 		const size_t work_comp = static_cast<size_t>(nfx) * static_cast<size_t>(ny);
@@ -3381,7 +3317,7 @@ struct CudaMotionCorrEngine::Impl
 					k_accumFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
 						d_Ibuf[0], d_aux_real, work_real, cnt);
 				}
-				if (!extractPatchesForGroup(igroup, use_batched_patches))
+				if (!extractPatchesForGroup(igroup))
 				{
 					fail_reason = "Tier 1 extractPatchesForGroup failed";
 					return false;
@@ -3506,7 +3442,6 @@ struct CudaMotionCorrEngine::Impl
 		std::string &fail_reason)
 	{
 		const bool use_pipe = (cfg.gpu_pipe_mode > 0) && pipe_allocated;
-		const bool use_batched_patches = use_pipe && !patch_batch_groups.empty();
 		const int nfx = nx / 2 + 1;
 		const size_t work_real = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 		const size_t work_comp = static_cast<size_t>(nfx) * static_cast<size_t>(ny);
@@ -3725,7 +3660,7 @@ struct CudaMotionCorrEngine::Impl
 							return false;
 					}
 				}
-				if (!extractPatchesForGroup(igroup, use_batched_patches))
+				if (!extractPatchesForGroup(igroup))
 				{
 					fail_reason = "Tier 2 Pass 3 extractPatchesForGroup failed";
 					return false;

@@ -14,56 +14,10 @@ from synth_helper import (
     generate_synthetic_dataset,
     gpu_skip_or_fail,
     has_usable_gpu,
+    poll_process_gpu_pids,
+    run_cmd,
     write_mrc,
 )
-
-
-def run_cmd(cmd, env_extra=None, timeout=120):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout, env=env)
-    if res.returncode != 0:
-        raise AssertionError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-2500:]}")
-    return res.stdout
-
-
-def poll_process_gpu_pids(cmd, env_extra=None, timeout=120):
-    """Run cmd redirecting output to a temp file (avoiding pipe-buffer deadlocks) while polling nvidia-smi."""
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    saw_gpu = False
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as logf:
-        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
-        t0 = time.time()
-        try:
-            while proc.poll() is None:
-                if time.time() - t0 > timeout:
-                    proc.kill()
-                    proc.wait(timeout=10)
-                    raise AssertionError(f"Timeout running: {' '.join(cmd)}")
-                try:
-                    smi = subprocess.run(
-                        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5,
-                    )
-                    pids = {line.strip() for line in smi.stdout.splitlines() if line.strip()}
-                    if str(proc.pid) in pids:
-                        saw_gpu = True
-                except Exception:
-                    pass
-                time.sleep(0.05)
-            proc.wait(timeout=10)
-            logf.seek(0)
-            out = logf.read()
-            if proc.returncode != 0:
-                raise AssertionError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n{out[-2500:]}")
-            return out, saw_gpu
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
 
 
 def main():

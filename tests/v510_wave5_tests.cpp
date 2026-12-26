@@ -18,6 +18,7 @@
 #include "src/neon_env.h"
 #include "src/neon_env_registry.h"
 #include "src/projector.h"
+#include "tests/test_helpers.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,36 +33,7 @@
 namespace
 {
 
-struct ScopedWave5Env
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedWave5Env(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-
-	~ScopedWave5Env()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
+using ScopedWave5Env = neon_test::ScopedEnv;
 
 double computePearsonCC(const std::vector<double> &a, const std::vector<double> &b)
 {

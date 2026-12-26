@@ -16,6 +16,7 @@
 #include "src/jaz/single_particle/obs_model.h"
 #include "src/peer_memory.h"
 #include "src/neon_env.h"
+#include "tests/test_helpers.h"
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>
 #endif
@@ -32,35 +33,8 @@
 namespace
 {
 
-struct ScopedHelixEnv
-{
-	std::string name;
-	bool had_old = false;
-	std::string old_val;
-
-	ScopedHelixEnv(const char *n, const char *val) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had_old = true;
-			old_val = cur;
-		}
-		if (val != nullptr)
-			setenv(n, val, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-	~ScopedHelixEnv()
-	{
-		if (had_old)
-			setenv(name.c_str(), old_val.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
+using ScopedHelixEnv = neon_test::ScopedEnv;
+using neon_test::readFileText;
 
 #ifdef _CUDA_ENABLED
 bool hasUsableCudaDevice()
@@ -74,14 +48,6 @@ bool hasUsableCudaDevice()
 	return true;
 }
 #endif
-
-std::string readFileText(const std::string &path)
-{
-	std::ifstream ifs(path.c_str());
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	return oss.str();
-}
 
 std::string sourceRootFromFile()
 {

@@ -20,13 +20,20 @@ import sys
 import tempfile
 import time
 
+from functools import partial
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from synth_helper import (
     parse_star_table,
     pearson_cc,
+    poll_process_gpu_pids as _poll_process_gpu_pids,
     read_mrc,
+    run_cmd as _run_cmd,
     write_mrc,
 )
+
+run_cmd = partial(_run_cmd, timeout=180)
+poll_process_gpu_pids = partial(_poll_process_gpu_pids, timeout=180)
 
 
 def has_nvidia_smi():
@@ -38,53 +45,6 @@ def has_nvidia_smi():
         return res.returncode == 0 and bool(res.stdout.strip())
     except Exception:
         return False
-
-
-def run_cmd(cmd, env_extra=None, timeout=180):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout, env=env)
-    if res.returncode != 0:
-        raise AssertionError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-3000:]}")
-    return res.stdout
-
-
-def poll_process_gpu_pids(cmd, env_extra=None, timeout=180):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    saw_gpu = False
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as logf:
-        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
-        t0 = time.time()
-        try:
-            while proc.poll() is None:
-                if time.time() - t0 > timeout:
-                    proc.kill()
-                    proc.wait(timeout=10)
-                    raise AssertionError(f"Timeout running: {' '.join(cmd)}")
-                try:
-                    smi = subprocess.run(
-                        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5,
-                    )
-                    pids = {line.strip() for line in smi.stdout.splitlines() if line.strip()}
-                    if str(proc.pid) in pids:
-                        saw_gpu = True
-                except Exception:
-                    pass
-                time.sleep(0.05)
-            proc.wait(timeout=10)
-            logf.seek(0)
-            out = logf.read()
-            if proc.returncode != 0:
-                raise AssertionError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n{out[-3000:]}")
-            return out, saw_gpu
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
 
 
 def write_mrcs_stack(path, slices_2d, angpix=2.0):

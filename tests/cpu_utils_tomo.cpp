@@ -23,27 +23,11 @@
 #include "src/jaz/single_particle/obs_model.h"
 #include "src/jaz/tomography/projection/real_backprojection.h"
 #include "src/jaz/tomography/projection/Fourier_backprojection.h"
+#include "tests/test_helpers.h"
 
 namespace
 {
-struct ScopedEnvW4
-{
-	std::string key;
-	bool had_old = false;
-	std::string old_val;
-	ScopedEnvW4(const char *k, const char *v) : key(k)
-	{
-		const char *cur = std::getenv(k);
-		if (cur != nullptr) { had_old = true; old_val = cur; }
-		if (v != nullptr) setenv(k, v, 1);
-		else unsetenv(k);
-	}
-	~ScopedEnvW4()
-	{
-		if (had_old) setenv(key.c_str(), old_val.c_str(), 1);
-		else unsetenv(key.c_str());
-	}
-};
+using ScopedEnvW4 = neon_test::ScopedEnv;
 } // anonymous namespace
 
 TEST_CASE("W4: RealSpaceBackprojection 3-tier SIMD (AVX-512/AVX2/Scalar) exact parity", "[v509][w4][tomo_cpu]")

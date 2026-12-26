@@ -402,27 +402,11 @@ void loadConfigLocked()
 					uint64_t fs_total = 0, fs_avail = 0;
 					const bool have_fs = queryFsSpace(dir, fs_total, fs_avail);
 
-					auto parseDoubleC = [](const char *s, double &out_v) -> bool {
-						if (s == nullptr || s[0] == '\0')
-							return false;
-						std::istringstream iss(s);
-						iss.imbue(std::locale::classic());
-						double v = 0.0;
-						if (!(iss >> v) || !std::isfinite(v))
-							return false;
-						char trailing = '\0';
-						if (iss >> trailing)
-							return false;
-						out_v = v;
-						return true;
-					};
-
 					double budget_gb = 500.0;
-					if (const char *gb_env = std::getenv("RELION_LOCAL_CACHE_GB"))
+					const double env_gb = neon_env::doubleVal("RELION_LOCAL_CACHE_GB", -1.0, -1e9, 1e6, false);
+					if (env_gb > 0.0)
 					{
-						double v = 0.0;
-						if (parseDoubleC(gb_env, v) && v > 0.0)
-							budget_gb = v;
+						budget_gb = env_gb;
 					}
 					else if (have_fs && fs_total > 0)
 					{
@@ -438,11 +422,10 @@ void loadConfigLocked()
 					}
 
 					double min_free_gb = 100.0;
-					if (const char *mf_env = std::getenv("RELION_LOCAL_CACHE_MIN_FREE_GB"))
+					const double env_mf = neon_env::doubleVal("RELION_LOCAL_CACHE_MIN_FREE_GB", -1.0, -1e9, 1e6, false);
+					if (env_mf >= 0.0)
 					{
-						double v = 0.0;
-						if (parseDoubleC(mf_env, v) && v >= 0.0)
-							min_free_gb = v;
+						min_free_gb = env_mf;
 					}
 					else if (have_fs && fs_total < (300ULL << 30))
 					{
@@ -451,13 +434,7 @@ void loadConfigLocked()
 					}
 					c.min_free_bytes = static_cast<uint64_t>(std::min(min_free_gb, 1e6) * 1024.0 * 1024.0 * 1024.0);
 
-					double max_file_gb = 0.0;
-					if (const char *mxf_env = std::getenv("RELION_LOCAL_CACHE_MAX_FILE_GB"))
-					{
-						double v = 0.0;
-						if (parseDoubleC(mxf_env, v) && v > 0.0)
-							max_file_gb = v;
-					}
+					const double max_file_gb = neon_env::doubleVal("RELION_LOCAL_CACHE_MAX_FILE_GB", 0.0, 0.0, 1e6, false);
 					if (max_file_gb > 0.0)
 						c.max_file_bytes = static_cast<uint64_t>(std::min(max_file_gb, 1e6) * 1024.0 * 1024.0 * 1024.0);
 					else

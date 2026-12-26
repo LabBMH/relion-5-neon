@@ -740,13 +740,6 @@ list(APPEND RELION_PYTHON_WRAPPERS
         neon_gui_tool
         python_modelangelo
         python_fetch_weights
-	python_tomo_import
-	python_tomo_exclude_tilt_images
-	python_tomo_align_tilt_series
-	python_tomo_view
-	python_tomo_pick
-	python_tomo_get_particle_poses
-	python_tomo_denoise
 	filament_selection
 	python_trace_amyloids
 	schemegui
@@ -756,6 +749,26 @@ foreach (SCRIPT_FILE ${RELION_PYTHON_WRAPPERS})
     configure_file(
             ${CMAKE_SOURCE_DIR}/scripts/${SCRIPT_FILE}.in
             ${CMAKE_BINARY_DIR}/bin/relion_${SCRIPT_FILE}
+            @ONLY
+    )
+endforeach()
+
+set(RELION_TOMO_WRAPPERS
+    "python_tomo_import:import_tilt_series"
+    "python_tomo_exclude_tilt_images:exclude_tilt_images"
+    "python_tomo_align_tilt_series:align_tilt_series"
+    "python_tomo_view:view"
+    "python_tomo_pick:pick"
+    "python_tomo_get_particle_poses:get_particle_poses"
+    "python_tomo_denoise:denoise"
+)
+foreach (_TOMO_SPEC ${RELION_TOMO_WRAPPERS})
+    string(REPLACE ":" ";" _TOMO_PARTS "${_TOMO_SPEC}")
+    list(GET _TOMO_PARTS 0 _TOMO_SCRIPT)
+    list(GET _TOMO_PARTS 1 TOMO_MODULE)
+    configure_file(
+            ${CMAKE_SOURCE_DIR}/scripts/python_tomo_wrapper.in
+            ${CMAKE_BINARY_DIR}/bin/relion_${_TOMO_SCRIPT}
             @ONLY
     )
 endforeach()

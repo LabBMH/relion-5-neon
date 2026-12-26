@@ -10,7 +10,7 @@ Note on optional runtime hook: `spIsoNet` itself is MIT-licensed; enabling the o
 - `spisonet_neon.patch`: Audited unified patch applied cleanly to a fresh copy of upstream `spIsoNet`.
 - `daemon.py`: Persistent `/dev/shm` worker daemon mirroring `neon_tools/blush/daemon.py` (`PR_SET_PDEATHSIG`, parent PID watchdog, `0o600` Unix socket, hot PyTorch/CUDA context, in-memory `half1`/`half2` barrier with error propagation, post-iteration VRAM release, and guaranteed `/dev/shm` + socket cleanup on `atexit`/`SIGTERM`/`SIGINT`).
 - `apply_spisonet_neon.sh`: Reproducibly stages the patched runtime tree into sibling `../spisonet-neon/`.
-- `../../scripts/python_spisonet.in`: Launcher template configured by CMake to `bin/relion_python_spisonet` and `bin/relion_spisonet_neon`.
+- `../../scripts/python_spisonet.in`: Launcher template configured by CMake to `bin/relion_spisonet_neon`.
 
 ## Key Fixes & Accelerations
 

@@ -176,11 +176,6 @@ static void untrackAndUnlinkStageFile(int slot_idx, const std::string &path)
 	}
 }
 
-static bool envFlagTrue(const char *name)
-{
-	return neon_env::disableFlag(name);
-}
-
 static bool parseBoolOption(const std::string &val, bool default_val)
 {
 	if (val.empty()) return default_val;
@@ -789,7 +784,7 @@ void CtffindRunner::initStageDir()
 
 	std::string base = "/dev/shm";
 	stage_on_shm = false;
-	if (!envFlagTrue("RELION_CTFFIND_NO_SHM") &&
+	if (!neon_env::disableFlag("RELION_CTFFIND_NO_SHM") &&
 	    access(base.c_str(), W_OK | X_OK) == 0 &&
 	    hasShmSpace(base, kStageInitMinBytes + kShmSafetyMarginBytes))
 	{
@@ -1069,7 +1064,7 @@ void CtffindRunner::probeCtffindExecutable()
 	}
 
 	// Probe --batch-stdin capability once (for CTFFIND 5.0+ Neon workers)
-	if (is_ctffind4 && ctffind_ver_major >= 5 && !fn_ctffind_exe.empty() && !envFlagTrue("RELION_CTFFIND_NO_BATCH"))
+	if (is_ctffind4 && ctffind_ver_major >= 5 && !fn_ctffind_exe.empty() && !neon_env::disableFlag("RELION_CTFFIND_NO_BATCH"))
 	{
 		std::vector<std::string> help_argv;
 		help_argv.push_back(fn_ctffind_exe);

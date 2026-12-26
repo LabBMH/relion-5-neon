@@ -3,6 +3,7 @@
 // Exact FP64 / XFLOAT CUDA kernels for RELION-5 Neon helical reconstruction.
 #include "src/acc/cuda/cuda_helix.h"
 #include "src/acc/cuda/cuda_float16.cuh"
+#include "src/acc/cuda/cuda_mem_utils.h"
 #include "src/macros.h"
 
 #include <algorithm>
@@ -28,34 +29,6 @@ struct HelixHostCpx64
 };
 static_assert(sizeof(HelixHostCpx64) == sizeof(cufftDoubleComplex), "HelixHostCpx64 size mismatch");
 static_assert(alignof(HelixHostCpx64) <= alignof(cufftDoubleComplex), "HelixHostCpx64 align mismatch");
-
-struct ScopedHelixDeviceGuard
-{
-	int prev_dev = -1;
-	bool switched = false;
-	bool valid = false;
-
-	explicit ScopedHelixDeviceGuard(int req_dev)
-	{
-		int count = 0;
-		if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
-			return;
-		if (cudaGetDevice(&prev_dev) != cudaSuccess)
-			return;
-		if (req_dev >= 0 && req_dev < count && req_dev != prev_dev)
-		{
-			if (cudaSetDevice(req_dev) != cudaSuccess)
-				return;
-			switched = true;
-		}
-		valid = true;
-	}
-	~ScopedHelixDeviceGuard()
-	{
-		if (switched && prev_dev >= 0)
-			cudaSetDevice(prev_dev);
-	}
-};
 
 struct HelixMat9
 {
@@ -386,8 +359,8 @@ struct HelixSymScratchPool
 		}
 		if (to_delete && isCudaRuntimeAlive())
 		{
-			ScopedHelixDeviceGuard guard(to_delete->dev_id);
-			if (guard.valid)
+			relion_cuda::ScopedCudaDevice guard(to_delete->dev_id, true);
+			if (guard.ok())
 				to_delete->freeAll();
 		}
 	}
@@ -1336,8 +1309,8 @@ bool cudaImposeHelicalSymmetryInRealSpaceFP64(
 	if (!h_v_in || !h_v_out || xdim <= 0 || ydim <= 0 || zdim <= 0 || rise_pix <= 0.0)
 		return false;
 
-	ScopedHelixDeviceGuard guard(gpu_dev_id);
-	if (!guard.valid)
+	relion_cuda::ScopedCudaDevice guard(gpu_dev_id, true);
+	if (!guard.ok())
 		return false;
 
 	int cur_dev = 0;
@@ -1419,8 +1392,8 @@ void CudaHelixSearchSession::release()
 		return;
 	if (impl_->ready && isCudaRuntimeAlive())
 	{
-		ScopedHelixDeviceGuard guard(impl_->dev_id);
-		if (guard.valid)
+		relion_cuda::ScopedCudaDevice guard(impl_->dev_id, true);
+		if (guard.ok())
 		{
 			if (impl_->uses_scratch)
 			{
@@ -1452,8 +1425,8 @@ bool CudaHelixSearchSession::init(
 	if (!h_v_in || xdim <= 0 || ydim <= 0 || zdim <= 0)
 		return false;
 
-	ScopedHelixDeviceGuard guard(gpu_dev_id);
-	if (!guard.valid)
+	relion_cuda::ScopedCudaDevice guard(gpu_dev_id, true);
+	if (!guard.ok())
 		return false;
 
 	int cur_dev = 0;
@@ -1533,8 +1506,8 @@ bool CudaHelixSearchSession::evalBatch(
 			return false;
 	}
 
-	ScopedHelixDeviceGuard guard(impl_->dev_id);
-	if (!guard.valid)
+	relion_cuda::ScopedCudaDevice guard(impl_->dev_id, true);
+	if (!guard.ok())
 		return false;
 
 	HelixSymScratchDevice &scratch = *impl_->slot;
@@ -1605,8 +1578,8 @@ bool cudaApplyHelicalSymmetry3D(
 	    nr_helical_asu < 2 || xdim <= 0 || ydim <= 0 || zdim <= 0)
 		return false;
 
-	ScopedHelixDeviceGuard guard(gpu_dev_id);
-	if (!guard.valid)
+	relion_cuda::ScopedCudaDevice guard(gpu_dev_id, true);
+	if (!guard.ok())
 		return false;
 
 	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;

@@ -22,6 +22,7 @@
 #include "src/mask.h"
 #include "src/multidim_array.h"
 #include "src/neon_env.h"
+#include "tests/test_helpers.h"
 
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>
@@ -36,36 +37,7 @@
 namespace
 {
 
-struct ScopedWave4Env
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedWave4Env(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-
-	~ScopedWave4Env()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
+using ScopedWave4Env = neon_test::ScopedEnv;
 
 double computePearsonCC(const std::vector<double> &a, const std::vector<double> &b)
 {

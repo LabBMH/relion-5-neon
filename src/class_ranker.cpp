@@ -23,6 +23,7 @@
 #include "src/class_ranker.h"
 #include "src/fftw_plan_cache.h"
 #include "src/neon_env.h"
+#include "src/neon_env_registry.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -2289,17 +2290,7 @@ void ClassRanker::deployTorchModel(std::vector<float> &features, std::vector<flo
 	npy::SaveArrayAsNumpy(fn_out + "images.npy", false, 3, image_shape, subimages);
 
 	//run python wrapper command (shell-quote fn_out to handle spaces/special chars safely)
-	auto shellQuote = [](const std::string &path) -> std::string {
-		std::string q = "'";
-		for (size_t i = 0; i < path.size(); i++)
-		{
-			if (path[i] == '\'') q += "'\\''";
-			else q += path[i];
-		}
-		q += "'";
-		return q;
-	};
-	std::string cmd = "relion_python_classranker " + shellQuote(std::string(fn_out));
+	std::string cmd = "relion_python_classranker " + neon_env::shellSingleQuote(std::string(fn_out));
 	FILE* pipe = popen(cmd.c_str(), "r");
 	if (!pipe)
 		throw std::runtime_error("Failed to dispatch command: " + cmd);

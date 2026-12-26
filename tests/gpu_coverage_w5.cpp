@@ -19,10 +19,12 @@
 
 #include "src/macros.h"
 #include "src/complex.h"
+#include "src/ml_optimiser.h"
 #include "src/multidim_array.h"
 #include "src/backprojector.h"
 #include "src/pipeline_jobs.h"
 #include "src/postprocessing.h"
+#include "tests/test_helpers.h"
 #include "src/jaz/tomography/motion/modular_alignment/Fourier_2D_deformation_model.h"
 #include "src/jaz/math/Tait_Bryan_angles.h"
 #include "src/jaz/cuda/tomo_align_gpu.h"
@@ -738,32 +740,17 @@ TEST_CASE("Wave4 CudaCustomAllocator 8-thread multi-stream stress & cross-stream
 	REQUIRE(hasUsableCudaDeviceW5());
 	REQUIRE(cudaSetDevice(0) == cudaSuccess);
 
-	struct LocalAllocEnv {
-		std::string name;
-		bool had = false;
-		std::string old;
-		LocalAllocEnv(const char *n, const char *v) : name(n) {
-			if (const char *c = std::getenv(n)) { had = true; old = c; }
-			if (v) setenv(n, v, 1); else unsetenv(n);
-			neon_env::invalidateCache();
-		}
-		~LocalAllocEnv() {
-			if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
-			neon_env::invalidateCache();
-		}
-	};
-
 	// Verify RELION_STOCK_PARITY=1 disables RELION_ALLOC_OPT cleanly
 	{
-		LocalAllocEnv sp("RELION_STOCK_PARITY", "1");
-		LocalAllocEnv ao("RELION_ALLOC_OPT", "1");
+		neon_test::ScopedEnv sp("RELION_STOCK_PARITY", "1");
+		neon_test::ScopedEnv ao("RELION_ALLOC_OPT", "1");
 		CHECK(!neon_env::flag("RELION_ALLOC_OPT", true));
 	}
 
 	for (int opt_mode : {1, 0})
 	{
-		LocalAllocEnv sp("RELION_STOCK_PARITY", nullptr);
-		LocalAllocEnv ao("RELION_ALLOC_OPT", opt_mode ? "1" : "0");
+		neon_test::ScopedEnv sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv ao("RELION_ALLOC_OPT", opt_mode ? "1" : "0");
 
 		CudaCustomAllocator alloc(0, 256, 0);
 		alloc.enableDynamicMode(0, 0, (size_t)256 << 20, 1, false, 0, 8);
@@ -892,8 +879,8 @@ TEST_CASE("Wave4 CudaCustomAllocator 8-thread multi-stream stress & cross-stream
 
 	// Regression test for Wave 4 P0 #1 (free(a) racing out-of-lock sweep) & P0 #2 (concurrent resize/flush)
 	{
-		LocalAllocEnv sp("RELION_STOCK_PARITY", nullptr);
-		LocalAllocEnv ao("RELION_ALLOC_OPT", "1");
+		neon_test::ScopedEnv sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv ao("RELION_ALLOC_OPT", "1");
 
 		CudaCustomAllocator alloc(0, 256, 0);
 		alloc.enableDynamicMode(0, 0, (size_t)256 << 20, 1, false, 0, 4);
@@ -979,3 +966,25 @@ TEST_CASE("D10/E1 multi-tilt cryo-ET FP64 best_e and dense weights_exponent_coar
 	CHECK(err.empty());
 }
 #endif
+
+TEST_CASE("v5013 formatExternalGpuSpec preserves CUDA devices on CPU fallback without SYCL leak", "[v5013][gpu_fallback]")
+{
+	MlOptimiser opt;
+	opt.do_gpu = false;
+	opt.has_cuda_gpu_devices = false;
+	opt.gpuDevices.clear();
+	CHECK(opt.formatExternalGpuSpec().empty());
+
+	// Simulated SYCL-only or non-CUDA device list: has_cuda_gpu_devices stays false
+	opt.gpuDevices = {0, 1};
+	CHECK(opt.formatExternalGpuSpec().empty());
+
+	// CUDA devices were parsed (--gpu 0:1), then do_gpu fell back to false (e.g. --skip_align fallback):
+	// external tasks (Blush / external_reconstruct) must still receive colon-separated CUDA device IDs.
+	opt.has_cuda_gpu_devices = true;
+	CHECK(opt.formatExternalGpuSpec() == "0:1");
+
+	// Negative sentinel IDs are skipped
+	opt.gpuDevices = {-1, 1, 0};
+	CHECK(opt.formatExternalGpuSpec() == "1:0");
+}

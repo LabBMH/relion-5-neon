@@ -199,7 +199,6 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_TOMO_SUBTOMO_OPT` | `1` | STA Extract | Persistent MPI GPU runner/writer, separable 1D FP64 phase-shift/mask LUTs, dynamic CPU extraction (`0`/`1`/`2`). |
 | `RELION_LOCRES_GPU_FAST` | `1` | LocalRes | Fused local-box `scatterPad`, pruned Y-IFFT & `M=16` multi-grid batching (`0`/`1`/`2`). |
 | `RELION_CTF_GPU_OPT` | `1` | CtfRefine | 56-reg folded FP64 kernel + zero-atomic Stage B accumulation (`0`/`1`/`2`). |
-| `RELION_CTF_GPU_1D_SOLVER` | `0` (opt-in) | CtfRefine | Opt-in GPU 1D defocus solver (`0`/`1` boolean toggle, default off). |
 | `RELION_MC_GPU_PIPE` | `1` | MotionCorr | Dual-stream pinned staging + depth-1 async `HostPrepPipeline`/`AsyncOutputWriter` movie decode/write overlap (serial & MPI in `v5.1.0`, `0`/`1`/`2`). |
 | `RELION_RECON_BP_SLAB` | `1` | Reconstruct | Z-slab 2D->3D FP64 GPU backprojection + `PinnedBouncePool` + GPU symmetry (`0`/`1`/`2`). |
 | `RELION_PREPROCESS_OPT` | `1` | SPA Extract | Compact 1-D2H dust transfer, dual-stream staging, bucketed cuFFT, CPU reader pool (`0`/`1`/`2`). |

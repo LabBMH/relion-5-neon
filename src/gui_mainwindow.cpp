@@ -163,18 +163,6 @@ void SchedulerWindow::cb_execute(Fl_Widget*, void* v)
 	Fl::delete_widget(T);
 }
 
-static std::string guiShellQuote(const std::string &s)
-{
-	std::string q = "'";
-	for (size_t i = 0; i < s.size(); i++)
-	{
-		if (s[i] == '\'') q += "'\\''";
-		else q += s[i];
-	}
-	q += "'";
-	return q;
-}
-
 void SchedulerWindow::cb_execute_i()
 {
 	FileName fn_sched(schedule_name->value());
@@ -194,17 +182,17 @@ void SchedulerWindow::cb_execute_i()
 		if (use_ccpem_pipeliner)
 		{
 			std::string command = "reSPYon --run_schedule ";
-			command += " --name " + guiShellQuote(std::string(fn_sched));
-			command += " --nr_repeats " + guiShellQuote(myrepeat);
-			command += " --min_between " + guiShellQuote(mywait);
-			command += " --wait_min_before " + guiShellQuote(mywait_before);
-			command += " --wait_sec_after " + guiShellQuote(mywait_after);
+			command += " --name " + neon_env::shellSingleQuote(std::string(fn_sched));
+			command += " --nr_repeats " + neon_env::shellSingleQuote(myrepeat);
+			command += " --min_between " + neon_env::shellSingleQuote(mywait);
+			command += " --wait_min_before " + neon_env::shellSingleQuote(mywait_before);
+			command += " --wait_sec_after " + neon_env::shellSingleQuote(mywait_after);
 			command += " --jobs ";
 
 			for (int ijob = 0; ijob < my_jobs.size(); ijob++)
 			{
 				if (check_buttons[ijob]->value())
-					command += guiShellQuote(my_jobs[ijob]) + " ";
+					command += neon_env::shellSingleQuote(my_jobs[ijob]) + " ";
 			}
 
 			// Run this in the background, so control returns to the window
@@ -224,13 +212,13 @@ void SchedulerWindow::cb_execute_i()
 					jobids_raw += my_jobs[ijob] + " ";
 			}
 
-			std::string command = "relion_pipeliner --pipeline " + guiShellQuote(pipeline_name);
-			command += " --schedule " + guiShellQuote(std::string(fn_sched));
-			command += " --repeat " + guiShellQuote(myrepeat);
-			command += " --min_wait " + guiShellQuote(mywait);
-			command += " --min_wait_before " + guiShellQuote(mywait_before);
-			command += " --sec_wait_after " + guiShellQuote(mywait_after);
-			command += " --RunJobs " + guiShellQuote(jobids_raw);
+			std::string command = "relion_pipeliner --pipeline " + neon_env::shellSingleQuote(pipeline_name);
+			command += " --schedule " + neon_env::shellSingleQuote(std::string(fn_sched));
+			command += " --repeat " + neon_env::shellSingleQuote(myrepeat);
+			command += " --min_wait " + neon_env::shellSingleQuote(mywait);
+			command += " --min_wait_before " + neon_env::shellSingleQuote(mywait_before);
+			command += " --sec_wait_after " + neon_env::shellSingleQuote(mywait_after);
+			command += " --RunJobs " + neon_env::shellSingleQuote(jobids_raw);
 			// Run this in the background, so control returns to the window
 			command += " &";
 			int res = system(command.c_str());
@@ -1283,9 +1271,9 @@ void GuiMainWindow::syncNeonMenuState()
 	setToggle("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", neon_env::flag("RELION_MOVIE_PREFETCH", true));
 	setToggle("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", neon_env::flag("RELION_LOCAL_STAGE_OUT", true));
 
-	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"));
-	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"));
-	setToggle("Neon/Blush/torch.compile (Experimental)", relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"));
+	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !neon_env::flagNonParity("RELION_BLUSH_NO_DAEMON", false));
+	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", neon_env::flagNonParity("RELION_BLUSH_KEEP_FILES", false));
+	setToggle("Neon/Blush/torch.compile (Experimental)", neon_env::flagNonParity("RELION_BLUSH_COMPILE", false));
 
 	const char *prec_env = getenv("RELION_BLUSH_PRECISION");
 	std::string prec = (prec_env != NULL) ? std::string(prec_env) : "";
@@ -1894,7 +1882,7 @@ void GuiMainWindow::cb_display_io_node_i()
 		{
 			if (!fn_suffix.contains("coords_suffix_"))
 			{
-				command = "`which relion_manualpick` --i " + guiShellQuote(std::string(fn_suffix));
+				command = "`which relion_manualpick` --i " + neon_env::shellSingleQuote(std::string(fn_suffix));
 			}
 			else
 			{
@@ -1906,9 +1894,9 @@ void GuiMainWindow::cb_display_io_node_i()
 				fn_suffix = fn_suffix.afterLastOf("/").without("coords_suffix_");
 				fn_suffix = fn_suffix.withoutExtension();
 				// Launch the manualpicker...
-				command = "`which relion_manualpick` --i " + guiShellQuote(std::string(fn_star));
-				command += " --pickname " + guiShellQuote(std::string(fn_suffix));
-				command += " --odir " + guiShellQuote(std::string(fn_dirs));
+				command = "`which relion_manualpick` --i " + neon_env::shellSingleQuote(std::string(fn_star));
+				command += " --pickname " + neon_env::shellSingleQuote(std::string(fn_suffix));
+				command += " --odir " + neon_env::shellSingleQuote(std::string(fn_dirs));
 			}
 		}
 		else
@@ -1965,7 +1953,7 @@ void GuiMainWindow::cb_display_io_node_i()
 				command += " --blue " + manualpickjob.joboptions["blue_value"].getString();
 				command += " --red " + manualpickjob.joboptions["red_value"].getString();
 				if (manualpickjob.joboptions["fn_color"].getString().length() > 0)
-					command += " --color_star " + guiShellQuote(manualpickjob.joboptions["fn_color"].getString());
+					command += " --color_star " + neon_env::shellSingleQuote(manualpickjob.joboptions["fn_color"].getString());
 			}
 		}
 		else
@@ -1991,7 +1979,7 @@ void GuiMainWindow::cb_display_io_node_i()
              pipeline.nodeList[mynode].type.find(LABEL_FRAMEALIGN_TOMOGRAMS) != std::string::npos)
     {
         command = "`which relion_tiltseries_select`"
-                  " --i " + guiShellQuote(pipeline.nodeList[mynode].name);
+                  " --i " + neon_env::shellSingleQuote(pipeline.nodeList[mynode].name);
 
         RelionJob selecttiltseriesjob;
         FileName fn_job = ".gui_tomo_select_tilt_series";
@@ -2041,15 +2029,15 @@ void GuiMainWindow::cb_display_io_node_i()
 			default_pdf_viewer=mydefault;
 		}
 		std::string myviewer(default_pdf_viewer);
-		command = myviewer + " " + guiShellQuote(pipeline.nodeList[mynode].name) + " &";
+		command = myviewer + " " + neon_env::shellSingleQuote(pipeline.nodeList[mynode].name) + " &";
 	}
 	else if (pipeline.nodeList[mynode].type.find(LABEL_POLISH_PARAMS) != std::string::npos )
 	{
-		command = "cat " + guiShellQuote(pipeline.nodeList[mynode].name);
+		command = "cat " + neon_env::shellSingleQuote(pipeline.nodeList[mynode].name);
 	}
 	else
 	{
-		command = "relion_display --gui --i " + guiShellQuote(pipeline.nodeList[mynode].name) + " &";
+		command = "relion_display --gui --i " + neon_env::shellSingleQuote(pipeline.nodeList[mynode].name) + " &";
 	}
 	//std::cerr << " command= " << command << std::endl;
 	int res= system(command.c_str());
@@ -2151,25 +2139,7 @@ void GuiMainWindow::cb_print_cl_i()
 		}
 		else
 		{
-			std::string env_prefix;
-			const std::map<std::string, std::string> &jev = gui_jobwindows[iwin]->myjob.job_env_vars;
-			for (std::map<std::string, std::string>::const_iterator eit = jev.begin(); eit != jev.end(); ++eit)
-			{
-				std::string kclean;
-				for (size_t ci = 0; ci < eit->first.size(); ci++)
-				{
-					unsigned char ch = (unsigned char)eit->first[ci];
-					if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
-						kclean.push_back((char)ch);
-				}
-				const std::string vquoted = neon_env::shellSingleQuote(eit->second);
-				if (!kclean.empty() && vquoted.size() > 2)
-				{
-					if (env_prefix.empty())
-						env_prefix = "env ";
-					env_prefix += kclean + "=" + vquoted + " ";
-				}
-			}
+			const std::string env_prefix = neon_env::formatEnvPrefix(gui_jobwindows[iwin]->myjob.job_env_vars);
 			std::string command= "", mesg = " The command is: ";
 			for (int icom = 0; icom < (int)commands.size(); icom++)
 			{
@@ -2567,7 +2537,7 @@ void GuiMainWindow::cb_set_alias_i(std::string alias)
 		if (use_ccpem_pipeliner)
 		{
 			std::string jobname  = pipeline.processList[current_job].name;
-			std::string command  = "reSPYon --set_alias " + guiShellQuote(jobname) + " " + guiShellQuote(alias);
+			std::string command  = "reSPYon --set_alias " + neon_env::shellSingleQuote(jobname) + " " + neon_env::shellSingleQuote(alias);
 			int res = system(command.c_str());
 			is_done = true;
 			cb_reread_pipeline_i();
@@ -2615,7 +2585,7 @@ void GuiMainWindow::cb_abort_i(std::string alias)
 			if (use_ccpem_pipeliner)
 			{
 					std::string jobname = pipeline.processList[current_job].name;
-					std::string command = "reSPYon --set_status " + guiShellQuote(jobname) + " aborted";
+					std::string command = "reSPYon --set_status " + neon_env::shellSingleQuote(jobname) + " aborted";
 					int res = system(command.c_str());
 					cb_reread_pipeline_i();
 			}
@@ -2655,14 +2625,14 @@ void GuiMainWindow::cb_mark_as_finished_i(bool is_failed)
 		if (is_failed)
 		{
 			std::string jobname = pipeline.processList[current_job].name;
-			std::string command = "reSPYon --set_status " + guiShellQuote(jobname) + " failed";
+			std::string command = "reSPYon --set_status " + neon_env::shellSingleQuote(jobname) + " failed";
 			int res = system(command.c_str());
 		}
 
 		else
 		{
 			std::string jobname = pipeline.processList[current_job].name;
-			std::string command = "reSPYon --set_status " + guiShellQuote(jobname) + " finished";
+			std::string command = "reSPYon --set_status " + neon_env::shellSingleQuote(jobname) + " finished";
 			int res = system(command.c_str());
 		}
 		cb_reread_pipeline_i();
@@ -2868,7 +2838,7 @@ void GuiMainWindow::cb_undelete_job_i()
 		std::string trashdir = trashfile.substr(0,splitit);
 		splitit = trashdir.find_first_of("/\\");
 		std::string projdir = trashdir.substr(splitit+1);
-		std::string undelcom = "reSPYon --undelete_job " + guiShellQuote(projdir);
+		std::string undelcom = "reSPYon --undelete_job " + neon_env::shellSingleQuote(projdir);
 		int res = system(undelcom.c_str());
 		cb_reread_pipeline_i();
 	}
@@ -3232,7 +3202,7 @@ bool GuiMainWindow::getActiveRefineJobWindow(int &out_iwin, const char *action_n
 void GuiMainWindow::cb_neon_toggle_blush_daemon(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
-	if (relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"))
+	if (neon_env::flagNonParity("RELION_BLUSH_NO_DAEMON", false))
 		unsetenv("RELION_BLUSH_NO_DAEMON");
 	else
 		setenv("RELION_BLUSH_NO_DAEMON", "1", 1);
@@ -3242,7 +3212,7 @@ void GuiMainWindow::cb_neon_toggle_blush_daemon(Fl_Widget*, void* v)
 void GuiMainWindow::cb_neon_toggle_blush_keep_files(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
-	if (relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"))
+	if (neon_env::flagNonParity("RELION_BLUSH_KEEP_FILES", false))
 		unsetenv("RELION_BLUSH_KEEP_FILES");
 	else
 		setenv("RELION_BLUSH_KEEP_FILES", "1", 1);
@@ -3252,7 +3222,7 @@ void GuiMainWindow::cb_neon_toggle_blush_keep_files(Fl_Widget*, void* v)
 void GuiMainWindow::cb_neon_toggle_blush_compile(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
-	if (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"))
+	if (neon_env::flagNonParity("RELION_BLUSH_COMPILE", false))
 		unsetenv("RELION_BLUSH_COMPILE");
 	else
 		setenv("RELION_BLUSH_COMPILE", "1", 1);
@@ -3681,13 +3651,13 @@ std::string GuiMainWindow::formatActiveNeonSettings() const
 	oss << "UI Scale:          " << (int)std::lround(ui_scale * 100.0) << "% (persisted in ~/.relion_neon_rc)\n";
 	oss << "Log Refresh Rate:  " << (update_every_sec > 0 ? (std::to_string(update_every_sec) + " s") : "Paused") << "\n\n";
 	oss << "Blush Environment (inherited by local & queued jobs):\n";
-	oss << "  Persistent GPU Daemon:  " << (relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON") ? "OFF (RELION_BLUSH_NO_DAEMON=1)" : "ON (default)") << "\n";
+	oss << "  Persistent GPU Daemon:  " << (neon_env::flagNonParity("RELION_BLUSH_NO_DAEMON", false) ? "OFF (RELION_BLUSH_NO_DAEMON=1)" : "ON (default)") << "\n";
 	const char *prec = getenv("RELION_BLUSH_PRECISION");
 	oss << "  Precision:              " << ((prec && prec[0]) ? prec : "fp32 (lossless default)") << "\n";
 	const char *bsz = getenv("RELION_BLUSH_BATCH_SIZE");
 	oss << "  Batch Size:             " << ((bsz && bsz[0]) ? bsz : "default") << "\n";
-	oss << "  Keep Temp Files:        " << (relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES") ? "ON" : "OFF (default, /dev/shm auto-cleanup)") << "\n";
-	oss << "  torch.compile:          " << (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE") ? "ON" : "OFF (default)") << "\n";
+	oss << "  Keep Temp Files:        " << (neon_env::flagNonParity("RELION_BLUSH_KEEP_FILES", false) ? "ON" : "OFF (default, /dev/shm auto-cleanup)") << "\n";
+	oss << "  torch.compile:          " << (neon_env::flagNonParity("RELION_BLUSH_COMPILE", false) ? "ON" : "OFF (default)") << "\n";
 	const char *blush_mpi = getenv("RELION_BLUSH_MPI_PARALLEL");
 	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n";
 
@@ -3704,16 +3674,20 @@ std::string GuiMainWindow::formatActiveNeonSettings() const
 		    std::strcmp(reg[i].name, "RELION_BLUSH_COMPILE") == 0 ||
 		    std::strcmp(reg[i].name, "RELION_BLUSH_MPI_PARALLEL") == 0)
 			continue;
+		if (!neon_env::isVisibleInSettings(reg[i]))
+			continue;
 		const char *val = getenv(reg[i].name);
 		oss << "  " << reg[i].name << ": " << ((val && val[0]) ? val : reg[i].default_label) << "\n";
 	}
 	oss << "\n";
 
-	oss << "Neon Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
+	oss << "Neon Runtime Controls (user-facing defaults + any active internal overrides):\n";
 	auto showCategory = [&](const char *cat) {
 		for (std::size_t i = 0; i < reg_count; i++)
 		{
 			if (std::strcmp(reg[i].category, cat) != 0)
+				continue;
+			if (!neon_env::isVisibleInSettings(reg[i]))
 				continue;
 			const char *val = getenv(reg[i].name);
 			oss << "  " << reg[i].name << ": " << ((val && val[0]) ? val : reg[i].default_label) << "\n";

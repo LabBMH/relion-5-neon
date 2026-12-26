@@ -32,6 +32,7 @@
  * Forced to 0 when RELION_STOCK_PARITY=1.
  */
 #include "src/neon_env.h"
+#include "src/acc/cuda/cuda_mem_utils.h"
 inline int cudaReconBpSlabMode()
 {
 	return neon_env::mode("RELION_RECON_BP_SLAB", 1, 2);
@@ -72,19 +73,7 @@ bool cudaResolveGpuDevices(const std::string &gpu_ids, std::vector<int> &devices
  * RAII helper to switch to a target CUDA device (when enable == true) and restore the
  * previous device on destruction. Strictly touches ZERO CUDA APIs when enable == false.
  */
-class ScopedCudaDeviceGuard
-{
-public:
-	ScopedCudaDeviceGuard(bool enable, int dev_id);
-	~ScopedCudaDeviceGuard();
-	bool ok() const { return ok_; }
-private:
-	bool enabled_;
-	bool has_prev_;
-	int prev_dev_;
-	int target_dev_;
-	bool ok_;
-};
+using ScopedCudaDeviceGuard = relion_cuda::ScopedCudaDevice;
 
 /**
  * Exact-FP64 GPU 2D->3D backprojection session for relion_reconstruct / relion_reconstruct_mpi.
@@ -247,31 +236,6 @@ bool cudaReconstructWindowToRealSpace3D(
 	int gpu_dev_id,
 	size_t min_free_bytes,
 	bool do_gridding_correct = true);
-
-/**
- * Exact FP64 GPU gradient reconstruction for 3D BackProjector::reconstructGrad().
- * Leaves h_vol_out untouched on any failure so CPU fallback is always exact.
- */
-bool cudaReconstructGrad3D(
-	const RFLOAT *h_vol_in,
-	const Complex *h_grad_data,
-	int ori_size,
-	int pad_size,
-	int padoridim,
-	double padding_factor,
-	double normfft,
-	int max_r2,
-	int r_max,
-	double grad_stepsize,
-	double tau2_fudge,
-	bool use_fsc,
-	const RFLOAT *h_fsc_spectrum,
-	int fsc_len,
-	const RFLOAT *h_mom1_noise_power,
-	int mom1_noise_len,
-	RFLOAT *h_vol_out,
-	int gpu_dev_id,
-	size_t min_free_bytes);
 
 /**
  * Convert device Complex array (FP64 or FP32) to float2 on device and copy

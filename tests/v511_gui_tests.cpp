@@ -16,6 +16,7 @@
 #include "src/neon_env.h"
 #include "src/neon_env_registry.h"
 #include "src/pipeline_jobs.h"
+#include "tests/test_helpers.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -31,47 +32,6 @@
 namespace
 {
 
-struct ScopedGuiTestEnv
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedGuiTestEnv(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-
-	~ScopedGuiTestEnv()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
-
-static std::string makeTempDir(const std::string &tag)
-{
-	std::string tmpl = "/tmp/relion_v511_gui_" + tag + "_XXXXXX";
-	std::vector<char> buf(tmpl.begin(), tmpl.end());
-	buf.push_back('\0');
-	char *res = mkdtemp(buf.data());
-	REQUIRE(res != nullptr);
-	return std::string(res);
-}
-
 static void writeExecutableStub(const std::string &path)
 {
 	std::ofstream ofs(path.c_str());
@@ -85,7 +45,8 @@ static void writeExecutableStub(const std::string &path)
 
 TEST_CASE("GUI-H1: MultiBody SPA vs Tomo job.star dual-mode schema and round-trip", "[gui][v511]")
 {
-	std::string tmpdir = makeTempDir("h1_mb");
+	neon_test::TempDirGuard tmp("relion_v511_gui_h1_mb");
+	const std::string &tmpdir = tmp.path;
 
 	RelionJob spa_mb;
 	spa_mb.setTomo(false);
@@ -114,15 +75,12 @@ TEST_CASE("GUI-H1: MultiBody SPA vs Tomo job.star dual-mode schema and round-tri
 	CHECK(read_tomo.type == PROC_MULTIBODY);
 	CHECK(read_tomo.is_tomo == true);
 	CHECK(read_tomo.joboptions.find("do_auto_scratch") == read_tomo.joboptions.end());
-
-	std::remove((tmpdir + "/spa_job.star").c_str());
-	std::remove((tmpdir + "/tomo_job.star").c_str());
-	rmdir(tmpdir.c_str());
 }
 
 TEST_CASE("GUI-H2: CtffindRunner auto-discovers bundled ctffind5_neon from LMB default placeholder", "[gui][v511]")
 {
-	std::string tmpdir = makeTempDir("h2_ctf");
+	neon_test::TempDirGuard tmp("relion_v511_gui_h2_ctf");
+	const std::string &tmpdir = tmp.path;
 	std::string fake_ctffind5 = tmpdir + "/ctffind5_neon";
 	writeExecutableStub(fake_ctffind5);
 
@@ -138,9 +96,9 @@ TEST_CASE("GUI-H2: CtffindRunner auto-discovers bundled ctffind5_neon from LMB d
 	{
 		SECTION("Falls through from missing DEFAULTCTFFINDLOCATION to ctffind5_neon on PATH")
 		{
-			ScopedGuiTestEnv e_parity("RELION_STOCK_PARITY", nullptr);
-			ScopedGuiTestEnv e_ctf("RELION_CTFFIND_EXECUTABLE", nullptr);
-			ScopedGuiTestEnv e_path("PATH", new_path.c_str());
+			neon_test::ScopedEnv e_parity("RELION_STOCK_PARITY", nullptr);
+			neon_test::ScopedEnv e_ctf("RELION_CTFFIND_EXECUTABLE", nullptr);
+			neon_test::ScopedEnv e_path("PATH", new_path.c_str());
 
 			CtffindRunner runner;
 			runner.do_only_join_results = false;
@@ -152,9 +110,9 @@ TEST_CASE("GUI-H2: CtffindRunner auto-discovers bundled ctffind5_neon from LMB d
 
 		SECTION("Honors RELION_CTFFIND_EXECUTABLE when GUI passes DEFAULTCTFFINDLOCATION")
 		{
-			ScopedGuiTestEnv e_parity("RELION_STOCK_PARITY", nullptr);
-			ScopedGuiTestEnv e_ctf("RELION_CTFFIND_EXECUTABLE", custom_env_exe.c_str());
-			ScopedGuiTestEnv e_path("PATH", new_path.c_str());
+			neon_test::ScopedEnv e_parity("RELION_STOCK_PARITY", nullptr);
+			neon_test::ScopedEnv e_ctf("RELION_CTFFIND_EXECUTABLE", custom_env_exe.c_str());
+			neon_test::ScopedEnv e_path("PATH", new_path.c_str());
 
 			CtffindRunner runner;
 			runner.do_only_join_results = false;
@@ -165,9 +123,9 @@ TEST_CASE("GUI-H2: CtffindRunner auto-discovers bundled ctffind5_neon from LMB d
 
 		SECTION("Strict fail-fast preserved under RELION_STOCK_PARITY=1")
 		{
-			ScopedGuiTestEnv e_parity("RELION_STOCK_PARITY", "1");
-			ScopedGuiTestEnv e_ctf("RELION_CTFFIND_EXECUTABLE", nullptr);
-			ScopedGuiTestEnv e_path("PATH", new_path.c_str());
+			neon_test::ScopedEnv e_parity("RELION_STOCK_PARITY", "1");
+			neon_test::ScopedEnv e_ctf("RELION_CTFFIND_EXECUTABLE", nullptr);
+			neon_test::ScopedEnv e_path("PATH", new_path.c_str());
 
 			CtffindRunner runner;
 			runner.do_only_join_results = false;
@@ -178,18 +136,14 @@ TEST_CASE("GUI-H2: CtffindRunner auto-discovers bundled ctffind5_neon from LMB d
 
 	SECTION("Strict fail-fast preserved for custom non-existent user path")
 	{
-		ScopedGuiTestEnv e_parity("RELION_STOCK_PARITY", nullptr);
-		ScopedGuiTestEnv e_path("PATH", new_path.c_str());
+		neon_test::ScopedEnv e_parity("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv e_path("PATH", new_path.c_str());
 
 		CtffindRunner runner;
 		runner.do_only_join_results = false;
 		runner.fn_ctffind_exe = "/nonexistent/custom/ctffind_user_exe";
 		CHECK_THROWS_AS(runner.resolveCtffindExecutable(), RelionError);
 	}
-
-	std::remove(fake_ctffind5.c_str());
-	std::remove(custom_env_exe.c_str());
-	rmdir(tmpdir.c_str());
 }
 
 TEST_CASE("GUI-H3: Contaminant-masked CTFFIND passes --only_do_unfinished on Continue", "[gui][v511]")
@@ -276,8 +230,20 @@ TEST_CASE("GUI-H8: neon_env_registry blush category includes AUTO_BENCH and ARGS
 	const neon_env::RegistryEntry *reg = neon_env::registryEntries(count);
 	bool found_auto_bench = false;
 	bool found_args = false;
+	std::size_t user_facing_count = 0;
+	std::size_t internal_count = 0;
+	const neon_env::RegistryEntry *fd2_entry = nullptr;
+	const neon_env::RegistryEntry *parity_entry = nullptr;
 	for (std::size_t i = 0; i < count; i++)
 	{
+		if (reg[i].user_facing)
+			user_facing_count++;
+		else
+			internal_count++;
+		if (std::strcmp(reg[i].name, "RELION_FD2_FINE") == 0)
+			fd2_entry = &reg[i];
+		if (std::strcmp(reg[i].name, "RELION_STOCK_PARITY") == 0)
+			parity_entry = &reg[i];
 		if (std::strcmp(reg[i].category, "blush") == 0)
 		{
 			if (std::strcmp(reg[i].name, "RELION_BLUSH_AUTO_BENCH") == 0) found_auto_bench = true;
@@ -286,6 +252,23 @@ TEST_CASE("GUI-H8: neon_env_registry blush category includes AUTO_BENCH and ARGS
 	}
 	CHECK(found_auto_bench);
 	CHECK(found_args);
+	CHECK(user_facing_count >= 45);
+	CHECK(user_facing_count <= 70);
+	CHECK(internal_count >= 90);
+	REQUIRE(parity_entry != nullptr);
+	CHECK(parity_entry->user_facing);
+	CHECK(neon_env::isVisibleInSettings(*parity_entry));
+
+	REQUIRE(fd2_entry != nullptr);
+	CHECK_FALSE(fd2_entry->user_facing);
+	{
+		neon_test::ScopedEnv unset_fd2("RELION_FD2_FINE", nullptr);
+		CHECK_FALSE(neon_env::isVisibleInSettings(*fd2_entry));
+	}
+	{
+		neon_test::ScopedEnv set_fd2("RELION_FD2_FINE", "0");
+		CHECK(neon_env::isVisibleInSettings(*fd2_entry));
+	}
 }
 
 TEST_CASE("GUI-H9: shellSingleQuote safely wraps parentheses, spaces, and single quotes", "[gui][v511]")

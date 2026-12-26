@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #
-# RELION-5 Neon: spIsoNet launcher (`relion_python_spisonet` / `relion_spisonet_neon`).
+# RELION-5 Neon: spIsoNet launcher (`relion_spisonet_neon`).
 #
 # Dispatches seamlessly to:
 #   - Persistent /dev/shm daemon:  relion_spisonet_neon --daemon --socket ... [--gpu 0]

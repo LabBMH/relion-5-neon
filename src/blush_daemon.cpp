@@ -141,11 +141,6 @@ std::string getCurrentWorkingDir()
 	return ".";
 }
 
-bool envFlagTrue(const char *name)
-{
-	return neon_env::flag(name, false, /*honor_parity=*/false);
-}
-
 bool hasShmSpace(const std::string &dir, uint64_t required_bytes)
 {
 	struct statvfs st;
@@ -643,7 +638,7 @@ bool BlushDaemonClient::runStarFileWithShmOut(
 	size_t out_elems = 0;
 	ShmFileCleanupGuard cleanup;
 
-	if (ref_dim == 3 && ori_size > 0 && !envFlagTrue("RELION_BLUSH_KEEP_FILES")
+	if (ref_dim == 3 && ori_size > 0 && !neon_env::flagNonParity("RELION_BLUSH_KEEP_FILES", false)
 	    && access(shm_dir.c_str(), W_OK | X_OK) == 0)
 	{
 		out_elems = (size_t)ori_size * (size_t)ori_size * (size_t)ori_size;
@@ -728,7 +723,7 @@ bool BlushDaemonClient::runCompactShm(
 		return false;
 	if (ori_size <= 0 || (ori_size % 2) != 0 || r_max < 0 || !data.sameShape(weight) || STARTINGX(data) != 0)
 		return false;
-	if (envFlagTrue("RELION_BLUSH_KEEP_FILES"))
+	if (neon_env::flagNonParity("RELION_BLUSH_KEEP_FILES", false))
 		return false;
 
 	const std::string shm_dir = "/dev/shm";

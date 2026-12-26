@@ -38,15 +38,6 @@ namespace
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Extract/crop 2D-grid + FP64 LUT optimization toggle:
-// 0 = legacy 1D kernel (forced under RELION_STOCK_PARITY=1)
-// 1 = optimized 2D-grid + FP64 LUT (default)
-// 2 = run optimized and verify against legacy kernel on scratch buffer
-inline int reconPartExtractOptMode()
-{
-	return NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_PART_EXTRACT_OPT", 1, 2);
-}
-
 inline bool checkCudaOk(cudaError_t err, const char* what, bool verbose)
 {
 	if (err == cudaSuccess) return true;
@@ -153,179 +144,8 @@ struct SymMatDevice
 };
 
 // -----------------------------------------------------------------------------
-// Extraction + optional circle crop + center shift kernels
+// Extraction + optional circle crop + center shift kernels (2D-grid + FP64 LUT)
 // -----------------------------------------------------------------------------
-
-__global__ void extractAndCropCenterKernel(
-		const float* __restrict__ d_tomo_stack,
-		int w0, int h0,
-		int s02D,
-		bool do_circle_crop,
-		const GpuSliceMeta* __restrict__ d_meta,
-		float* __restrict__ d_rs_batch)
-{
-	const int k = blockIdx.x;
-	const int tid = threadIdx.x;
-	const GpuSliceMeta m = d_meta[k];
-
-	const int half_s = s02D / 2;
-	const double mx = static_cast<double>(half_s);
-	const double my = static_cast<double>(half_s);
-	const double crop_rad = mx;
-	const double falloff = 5.0; // EDGE_FALLOFF
-
-	const size_t frame_off = static_cast<size_t>(m.frame) * static_cast<size_t>(w0) * static_cast<size_t>(h0);
-	const size_t out_off = static_cast<size_t>(k) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
-	const int n_pix = s02D * s02D;
-
-	double local_sum = 0.0;
-	int local_cnt = 0;
-
-	for (int idx = tid; idx < n_pix; idx += blockDim.x)
-	{
-		const int y_out = idx / s02D;
-		const int x_out = idx - y_out * s02D;
-		const int x_in = (x_out + half_s) % s02D;
-		const int y_in = (y_out + half_s) % s02D;
-
-		int sx = x_in + m.origin_x;
-		int sy = y_in + m.origin_y;
-		if (sx < 0) sx = 0;
-		else if (sx >= w0) sx = w0 - 1;
-		if (sy < 0) sy = 0;
-		else if (sy >= h0) sy = h0 - 1;
-
-		const float val = d_tomo_stack[frame_off + static_cast<size_t>(sy) * static_cast<size_t>(w0) + static_cast<size_t>(sx)];
-		d_rs_batch[out_off + static_cast<size_t>(idx)] = val;
-
-		if (do_circle_crop)
-		{
-			const double dx = static_cast<double>(x_in) - mx;
-			const double dy = static_cast<double>(y_in) - my;
-			const double r = sqrt(dx * dx + dy * dy);
-			if (r > crop_rad)
-			{
-				local_sum += static_cast<double>(val);
-				local_cnt += 1;
-			}
-		}
-	}
-
-	if (!do_circle_crop) return;
-
-	__shared__ double s_sum[256];
-	__shared__ int s_cnt[256];
-	s_sum[tid] = local_sum;
-	s_cnt[tid] = local_cnt;
-	__syncthreads();
-
-	for (int stride = 128; stride > 0; stride >>= 1)
-	{
-		if (tid < stride)
-		{
-			s_sum[tid] += s_sum[tid + stride];
-			s_cnt[tid] += s_cnt[tid + stride];
-		}
-		__syncthreads();
-	}
-
-	const double meanOutside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
-
-	for (int idx = tid; idx < n_pix; idx += blockDim.x)
-	{
-		const int y_out = idx / s02D;
-		const int x_out = idx - y_out * s02D;
-		const int x_in = (x_out + half_s) % s02D;
-		const int y_in = (y_out + half_s) % s02D;
-
-		const double dx = static_cast<double>(x_in) - mx;
-		const double dy = static_cast<double>(y_in) - my;
-		const double r = sqrt(dx * dx + dy * dy);
-
-		double c;
-		if (r < crop_rad - falloff) c = 1.0;
-		else if (r < crop_rad) c = 0.5 - 0.5 * cos(kPi * (crop_rad - r) / falloff);
-		else c = 0.0;
-
-		const double val = static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
-		d_rs_batch[out_off + static_cast<size_t>(idx)] = static_cast<float>(c * (val - meanOutside));
-	}
-}
-
-__global__ void cropCircleInplaceCenteredKernel(
-		int s02D,
-		float* __restrict__ d_rs_batch)
-{
-	const int k = blockIdx.x;
-	const int tid = threadIdx.x;
-
-	const int half_s = s02D / 2;
-	const double mx = static_cast<double>(half_s);
-	const double my = static_cast<double>(half_s);
-	const double crop_rad = mx;
-	const double falloff = 5.0;
-
-	const size_t out_off = static_cast<size_t>(k) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
-	const int n_pix = s02D * s02D;
-
-	double local_sum = 0.0;
-	int local_cnt = 0;
-
-	for (int idx = tid; idx < n_pix; idx += blockDim.x)
-	{
-		const int y_out = idx / s02D;
-		const int x_out = idx - y_out * s02D;
-		const int x_in = (x_out + half_s) % s02D;
-		const int y_in = (y_out + half_s) % s02D;
-
-		const double dx = static_cast<double>(x_in) - mx;
-		const double dy = static_cast<double>(y_in) - my;
-		const double r = sqrt(dx * dx + dy * dy);
-		if (r > crop_rad)
-		{
-			local_sum += static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
-			local_cnt += 1;
-		}
-	}
-
-	__shared__ double s_sum[256];
-	__shared__ int s_cnt[256];
-	s_sum[tid] = local_sum;
-	s_cnt[tid] = local_cnt;
-	__syncthreads();
-
-	for (int stride = 128; stride > 0; stride >>= 1)
-	{
-		if (tid < stride)
-		{
-			s_sum[tid] += s_sum[tid + stride];
-			s_cnt[tid] += s_cnt[tid + stride];
-		}
-		__syncthreads();
-	}
-
-	const double meanOutside = (s_cnt[0] > 0) ? (s_sum[0] / static_cast<double>(s_cnt[0])) : 0.0;
-
-	for (int idx = tid; idx < n_pix; idx += blockDim.x)
-	{
-		const int y_out = idx / s02D;
-		const int x_out = idx - y_out * s02D;
-		const int x_in = (x_out + half_s) % s02D;
-		const int y_in = (y_out + half_s) % s02D;
-
-		const double dx = static_cast<double>(x_in) - mx;
-		const double dy = static_cast<double>(y_in) - my;
-		const double r = sqrt(dx * dx + dy * dy);
-
-		double c;
-		if (r < crop_rad - falloff) c = 1.0;
-		else if (r < crop_rad) c = 0.5 - 0.5 * cos(kPi * (crop_rad - r) / falloff);
-		else c = 0.0;
-
-		const double val = static_cast<double>(d_rs_batch[out_off + static_cast<size_t>(idx)]);
-		d_rs_batch[out_off + static_cast<size_t>(idx)] = static_cast<float>(c * (val - meanOutside));
-	}
-}
 
 // Precompute exact FP64 circle-crop LUT once per s02D:
 //   -1.0 for r > crop_rad (contributes to meanOutside, written as 0.0f in Pass 2)
@@ -603,61 +423,6 @@ __global__ void applyCropMask2DKernel(
 		const double val = static_cast<double>(d_rs_batch[out_idx]);
 		const double meanOutside = d_mean_outside[k];
 		d_rs_batch[out_idx] = static_cast<float>(c * (val - meanOutside));
-	}
-}
-
-// Self-check helper for RELION_TOMO_RECON_PART_EXTRACT_OPT=2:
-// Computes max |a - b| in FP64 and flags any non-finite elements.
-template <typename T>
-__global__ void verifyBuffersMaxAbsKernel(
-		const T* __restrict__ d_a,
-		const T* __restrict__ d_b,
-		size_t n_elems,
-		double* __restrict__ d_block_max,
-		int* __restrict__ d_bad_flag)
-{
-	const int tid = threadIdx.x;
-	const size_t grid_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
-	double local_max = 0.0;
-	int local_bad = 0;
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(tid);
-	     idx < n_elems;
-	     idx += grid_stride)
-	{
-		const double va = static_cast<double>(d_a[idx]);
-		const double vb = static_cast<double>(d_b[idx]);
-		if (!isfinite(va) || !isfinite(vb))
-		{
-			local_bad = 1;
-		}
-		else
-		{
-			const double diff = fabs(va - vb);
-			if (diff > local_max) local_max = diff;
-		}
-	}
-
-	__shared__ double s_max[256];
-	__shared__ int s_bad[256];
-	s_max[tid] = local_max;
-	s_bad[tid] = local_bad;
-	__syncthreads();
-
-	for (int stride = 128; stride > 0; stride >>= 1)
-	{
-		if (tid < stride)
-		{
-			if (s_max[tid + stride] > s_max[tid]) s_max[tid] = s_max[tid + stride];
-			s_bad[tid] |= s_bad[tid + stride];
-		}
-		__syncthreads();
-	}
-
-	if (tid == 0)
-	{
-		d_block_max[blockIdx.x] = s_max[0];
-		if (s_bad[0]) atomicExch(d_bad_flag, 1);
 	}
 }
 
@@ -2179,11 +1944,9 @@ bool TomoReconPartGpuContext::processTomogram(
 	}
 
 	// 2. Upload per-tomogram static tables
-	const int extract_opt = reconPartExtractOptMode();
 	const int crop_grid_x = (s02D + 31) / 32;
 	const int crop_grid_y = (s02D + 7) / 8;
 	const int crop_blocks_per_slice = crop_grid_x * crop_grid_y;
-	static constexpr int kVerifyBlocks = 256;
 
 	float* d_doseWeights = nullptr;
 	int* d_xRanges = nullptr;
@@ -2193,12 +1956,9 @@ bool TomoReconPartGpuContext::processTomogram(
 	float* d_tomo_stack = nullptr;
 
 	float* d_rs_batch = nullptr;
-	float* d_rs_ref = nullptr;
 	double* d_block_sum = nullptr;
 	int* d_block_cnt = nullptr;
 	double* d_mean_outside = nullptr;
-	double* d_verify_block_max = nullptr;
-	int* d_verify_bad_flag = nullptr;
 	cuComplex* d_fs_raw_batch = nullptr;
 	cuComplex* d_fs_batch = nullptr;
 	float* d_wgh_batch = nullptr;
@@ -2235,12 +1995,9 @@ bool TomoReconPartGpuContext::processTomogram(
 		safeCudaFree(d_wgh_batch);
 		safeCudaFree(d_fs_batch);
 		safeCudaFree(d_fs_raw_batch);
-		safeCudaFree(d_verify_bad_flag);
-		safeCudaFree(d_verify_block_max);
 		safeCudaFree(d_mean_outside);
 		safeCudaFree(d_block_cnt);
 		safeCudaFree(d_block_sum);
-		safeCudaFree(d_rs_ref);
 		safeCudaFree(d_rs_batch);
 		safeCudaFree(d_tomo_stack);
 		safeCudaFree(d_phaseShift);
@@ -2250,8 +2007,8 @@ bool TomoReconPartGpuContext::processTomogram(
 		safeCudaFree(d_doseWeights);
 	};
 
-	// Precompute/reuse FP64 circle-crop LUT once per s02D when circle crop optimization is enabled
-	if (do_circle_crop && extract_opt > 0)
+	// Precompute/reuse FP64 circle-crop LUT once per s02D
+	if (do_circle_crop)
 	{
 		if (impl_->d_crop_mask == nullptr || impl_->crop_mask_s02D != s02D)
 		{
@@ -2347,14 +2104,10 @@ bool TomoReconPartGpuContext::processTomogram(
 		  + static_cast<size_t>(s02D) * static_cast<size_t>(sh0) * sizeof(cuComplex)
 		  + static_cast<size_t>(s) * static_cast<size_t>(sh) * (sizeof(cuComplex) + sizeof(float))
 		  + sizeof(GpuSliceMeta) + sizeof(GpuSlicePrefilter) + sizeof(GpuSliceBackproj);
-	if (do_circle_crop && extract_opt > 0)
+	if (do_circle_crop)
 	{
 		per_slice_bytes += static_cast<size_t>(crop_blocks_per_slice) * (sizeof(double) + sizeof(int))
 		                 + sizeof(double);
-	}
-	if (extract_opt == 2)
-	{
-		per_slice_bytes += static_cast<size_t>(s02D) * static_cast<size_t>(s02D) * sizeof(float);
 	}
 
 	const size_t stack_bytes = static_cast<size_t>(w0) * static_cast<size_t>(h0) * static_cast<size_t>(fc) * sizeof(float);
@@ -2422,23 +2175,12 @@ bool TomoReconPartGpuContext::processTomogram(
 		return false;
 	}
 
-	if (do_circle_crop && extract_opt > 0)
+	if (do_circle_crop)
 	{
 		const size_t part_count = static_cast<size_t>(B_slices) * static_cast<size_t>(crop_blocks_per_slice);
 		if (!checkCudaOk(cudaMalloc(&d_block_sum, part_count * sizeof(double)), "cudaMalloc(crop_block_sum)", verbose) ||
 		    !checkCudaOk(cudaMalloc(&d_block_cnt, part_count * sizeof(int)), "cudaMalloc(crop_block_cnt)", verbose) ||
 		    !checkCudaOk(cudaMalloc(&d_mean_outside, static_cast<size_t>(B_slices) * sizeof(double)), "cudaMalloc(mean_outside)", verbose))
-		{
-			cleanup();
-			return false;
-		}
-	}
-
-	if (extract_opt == 2)
-	{
-		if (!checkCudaOk(cudaMalloc(&d_rs_ref, rs_batch_bytes), "cudaMalloc(rs_ref)", verbose) ||
-		    !checkCudaOk(cudaMalloc(&d_verify_block_max, static_cast<size_t>(kVerifyBlocks) * sizeof(double)), "cudaMalloc(verify_block_max)", verbose) ||
-		    !checkCudaOk(cudaMalloc(&d_verify_bad_flag, sizeof(int)), "cudaMalloc(verify_bad_flag)", verbose))
 		{
 			cleanup();
 			return false;
@@ -2479,82 +2221,6 @@ bool TomoReconPartGpuContext::processTomogram(
 		h_slab_ctf.resize(slab_voxels);
 	}
 
-	bool logged_extract_self_check = false;
-
-	auto verifyExtractBatch = [&](int n_batch, bool is_gpu_stack) {
-		const size_t check_elems = static_cast<size_t>(n_batch) * static_cast<size_t>(s02D) * static_cast<size_t>(s02D);
-		if (is_gpu_stack)
-		{
-			extractAndCropCenterKernel<<<n_batch, 256>>>(
-					d_tomo_stack, w0, h0, s02D, do_circle_crop, d_meta_batch, d_rs_ref);
-			if (!checkCudaOk(cudaGetLastError(), "extractAndCropCenterKernel(verify)", verbose))
-			{
-				cleanup();
-				REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: legacy extractAndCropCenterKernel failed during self-check");
-			}
-		}
-		else if (do_circle_crop)
-		{
-			if (!checkCudaOk(cudaMemcpy(d_rs_ref, h_rs_stream.data(), check_elems * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy(rs_ref_stream)", verbose))
-			{
-				cleanup();
-				REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: H2D rs_ref copy failed during self-check");
-			}
-			cropCircleInplaceCenteredKernel<<<n_batch, 256>>>(s02D, d_rs_ref);
-			if (!checkCudaOk(cudaGetLastError(), "cropCircleInplaceCenteredKernel(verify)", verbose))
-			{
-				cleanup();
-				REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: legacy cropCircleInplaceCenteredKernel failed during self-check");
-			}
-		}
-		else
-		{
-			return;
-		}
-
-		if (!checkCudaOk(cudaMemset(d_verify_bad_flag, 0, sizeof(int)), "cudaMemset(verify_bad_flag)", verbose))
-		{
-			cleanup();
-			REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cudaMemset(verify_bad_flag) failed");
-		}
-		verifyBuffersMaxAbsKernel<float><<<kVerifyBlocks, 256>>>(
-				d_rs_batch, d_rs_ref, check_elems, d_verify_block_max, d_verify_bad_flag);
-		if (!checkCudaOk(cudaGetLastError(), "verifyBuffersMaxAbsKernel", verbose))
-		{
-			cleanup();
-			REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: verifyBuffersMaxAbsKernel failed");
-		}
-
-		double h_block_max[kVerifyBlocks];
-		int h_bad = 0;
-		if (!checkCudaOk(cudaMemcpy(h_block_max, d_verify_block_max, sizeof(h_block_max), cudaMemcpyDeviceToHost), "cudaMemcpy(verify_block_max)", verbose) ||
-		    !checkCudaOk(cudaMemcpy(&h_bad, d_verify_bad_flag, sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(verify_bad_flag)", verbose))
-		{
-			cleanup();
-			REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: D2H copy failed during extract self-check");
-		}
-
-		double max_abs = 0.0;
-		for (int b = 0; b < kVerifyBlocks; b++)
-		{
-			if (h_block_max[b] > max_abs) max_abs = h_block_max[b];
-		}
-
-		constexpr double kTol = std::is_same<float, double>::value ? 1e-12 : 1e-5;
-		if (h_bad != 0 || !std::isfinite(max_abs) || !(max_abs <= kTol))
-		{
-			cleanup();
-			REPORT_ERROR_STR("relion_tomo_reconstruct_particle GPU: extractAndCropCenter self-check FAILED (max_abs="
-					<< max_abs << ", non_finite=" << h_bad << ", tol=" << kTol << ")");
-		}
-		if (verbose && !logged_extract_self_check)
-		{
-			std::cout << " + relion_tomo_reconstruct_particle GPU: extractAndCropCenter self-check PASSED (max_abs="
-			          << max_abs << ", tol=" << kTol << ")" << std::endl;
-			logged_extract_self_check = true;
-		}
-	};
-
 	auto prepareBatchSlices = [&](
 			const std::vector<HostSliceEntry>& hSlices,
 			size_t offset,
@@ -2585,20 +2251,10 @@ bool TomoReconPartGpuContext::processTomogram(
 			}
 		}
 
-		// Step A: Extract squares + center-shift + optional circle crop
+		// Step A: Extract squares + center-shift + optional circle crop (2D-grid + FP64 LUT)
 		if (gpu_resident_stack)
 		{
-			if (extract_opt == 0)
-			{
-				extractAndCropCenterKernel<<<n_batch, 256>>>(
-						d_tomo_stack, w0, h0, s02D, do_circle_crop, d_meta_batch, d_rs_batch);
-				if (!checkCudaOk(cudaGetLastError(), "extractAndCropCenterKernel", verbose))
-				{
-					cleanup();
-					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: extractAndCropCenterKernel failed");
-				}
-			}
-			else if (!do_circle_crop)
+			if (!do_circle_crop)
 			{
 				const dim3 block(32, 8, 1);
 				const dim3 grid(crop_grid_x, crop_grid_y, n_batch);
@@ -2636,11 +2292,6 @@ bool TomoReconPartGpuContext::processTomogram(
 					cleanup();
 					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: applyCropMask2DKernel failed");
 				}
-			}
-
-			if (extract_opt == 2)
-			{
-				verifyExtractBatch(n_batch, true);
 			}
 		}
 		else
@@ -2683,44 +2334,28 @@ bool TomoReconPartGpuContext::processTomogram(
 			}
 			if (do_circle_crop)
 			{
-				if (extract_opt == 0)
+				const dim3 block(32, 8, 1);
+				const dim3 grid(crop_grid_x, crop_grid_y, n_batch);
+				reduceOutsideInplace2DKernel<<<grid, block>>>(
+						s02D, impl_->d_crop_mask, d_rs_batch, d_block_sum, d_block_cnt);
+				if (!checkCudaOk(cudaGetLastError(), "reduceOutsideInplace2DKernel", verbose))
 				{
-					cropCircleInplaceCenteredKernel<<<n_batch, 256>>>(s02D, d_rs_batch);
-					if (!checkCudaOk(cudaGetLastError(), "cropCircleInplaceCenteredKernel", verbose))
-					{
-						cleanup();
-						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: cropCircleInplaceCenteredKernel failed");
-					}
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: reduceOutsideInplace2DKernel failed");
 				}
-				else
+				finalizeMeanOutsideKernel<<<n_batch, 256>>>(
+						d_block_sum, d_block_cnt, crop_blocks_per_slice, d_mean_outside);
+				if (!checkCudaOk(cudaGetLastError(), "finalizeMeanOutsideKernel", verbose))
 				{
-					const dim3 block(32, 8, 1);
-					const dim3 grid(crop_grid_x, crop_grid_y, n_batch);
-					reduceOutsideInplace2DKernel<<<grid, block>>>(
-							s02D, impl_->d_crop_mask, d_rs_batch, d_block_sum, d_block_cnt);
-					if (!checkCudaOk(cudaGetLastError(), "reduceOutsideInplace2DKernel", verbose))
-					{
-						cleanup();
-						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: reduceOutsideInplace2DKernel failed");
-					}
-					finalizeMeanOutsideKernel<<<n_batch, 256>>>(
-							d_block_sum, d_block_cnt, crop_blocks_per_slice, d_mean_outside);
-					if (!checkCudaOk(cudaGetLastError(), "finalizeMeanOutsideKernel", verbose))
-					{
-						cleanup();
-						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: finalizeMeanOutsideKernel failed");
-					}
-					applyCropMask2DKernel<<<grid, block>>>(
-							s02D, impl_->d_crop_mask, d_mean_outside, d_rs_batch);
-					if (!checkCudaOk(cudaGetLastError(), "applyCropMask2DKernel", verbose))
-					{
-						cleanup();
-						REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: applyCropMask2DKernel failed");
-					}
-					if (extract_opt == 2)
-					{
-						verifyExtractBatch(n_batch, false);
-					}
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: finalizeMeanOutsideKernel failed");
+				}
+				applyCropMask2DKernel<<<grid, block>>>(
+						s02D, impl_->d_crop_mask, d_mean_outside, d_rs_batch);
+				if (!checkCudaOk(cudaGetLastError(), "applyCropMask2DKernel", verbose))
+				{
+					cleanup();
+					REPORT_ERROR("relion_tomo_reconstruct_particle GPU fatal error: applyCropMask2DKernel failed");
 				}
 			}
 		}

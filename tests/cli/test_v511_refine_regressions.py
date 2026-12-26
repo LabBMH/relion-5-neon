@@ -20,24 +20,14 @@ import subprocess
 import sys
 import tempfile
 
+from functools import partial
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import synth_helper as sh
 import test_wave5_perf_parity as w5
 
-
-def run_cmd(cmd, env_extra=None, timeout=240):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    return subprocess.run(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-    )
+run_cmd = partial(sh.run_cmd, timeout=240, expect_ok=False, return_proc=True, merge_stderr=False)
 
 
 def has_cuda_gpu(bin_dir):

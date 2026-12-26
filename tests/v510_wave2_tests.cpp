@@ -16,6 +16,7 @@
 #include "src/pipeline_jobs.h"
 #include "src/peer_memory.h"
 #include "src/metadata_table.h"
+#include "tests/test_helpers.h"
 
 #include <clocale>
 #include <cmath>
@@ -38,36 +39,7 @@
 namespace
 {
 
-struct ScopedWave2Env
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedWave2Env(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-		neon_env::invalidateCache();
-	}
-
-	~ScopedWave2Env()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-		neon_env::invalidateCache();
-	}
-};
+using ScopedWave2Env = neon_test::ScopedEnv;
 
 struct ScopedNumericLocale
 {
@@ -94,38 +66,6 @@ struct ScopedNumericLocale
 		std::setlocale(LC_NUMERIC, saved.c_str());
 	}
 };
-
-struct ScopedTempDirW2
-{
-	std::string path;
-
-	explicit ScopedTempDirW2(const char *prefix)
-	{
-		std::string tmpl = std::string("/tmp/") + prefix + "_XXXXXX";
-		std::vector<char> buf(tmpl.begin(), tmpl.end());
-		buf.push_back('\0');
-		char *d = ::mkdtemp(buf.data());
-		REQUIRE(d != nullptr);
-		path = d;
-	}
-
-	~ScopedTempDirW2()
-	{
-		if (!path.empty())
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-		}
-	}
-};
-
-std::string readTextFileW2(const std::string &path)
-{
-	std::ifstream ifs(path.c_str());
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	return oss.str();
-}
 
 // Join POSIX backslash-continued physical lines into logical shell lines for verification.
 std::vector<std::string> parseLogicalShellLines(const std::string &script)
@@ -376,7 +316,7 @@ TEST_CASE("NEON-S2-11 & NEON-S2-13(3): shellSingleQuote edge cases and canonical
 
 TEST_CASE("NEON-S1-18, NEON-S2-11 & NEON-S2-18: QSUB backslash-continued launcher, env quoting, and RELION_QSUB_NRTHREADS job.star", "[v510][wave2][qsub]")
 {
-	ScopedTempDirW2 tmp("relion_w2_qsub");
+	neon_test::TempDirGuard tmp("relion_w2_qsub");
 
 	// 1. NEON-S1-18 + NEON-S2-11: backslash-continued mpirun template on 2-step job
 	//    (relion_warp sequential pre-step + relion_run_ctffind_mpi MPI step)
@@ -394,6 +334,7 @@ TEST_CASE("NEON-S1-18, NEON-S2-11 & NEON-S2-18: QSUB backslash-continued launche
 	{
 		ScopedWave2Env env_cache("RELION_LOCAL_CACHE_DIR", "/scratch/user+1/a b=c~@");
 		ScopedWave2Env env_sp("RELION_STOCK_PARITY", "1");
+		ScopedWave2Env env_internal("RELION_FD2_FINE", "0");
 
 		RelionJob job;
 		job.setTomo(false);
@@ -412,14 +353,16 @@ TEST_CASE("NEON-S1-18, NEON-S2-11 & NEON-S2-18: QSUB backslash-continued launche
 		REQUIRE(job.saveJobSubmissionScript(out_script, "CtfFind/job001/", commands, err));
 		CHECK(err.empty());
 
-		const std::string script = readTextFileW2(out_script);
+		const std::string script = neon_test::readFileText(out_script);
 		REQUIRE(!script.empty());
 
-		// Env exports preserve special characters verbatim via POSIX single-quoting and forward RELION_STOCK_PARITY
+		// Env exports preserve special characters verbatim via POSIX single-quoting and forward all set vars (including internal knobs)
 		const std::string expected_cache_export = "export RELION_LOCAL_CACHE_DIR='/scratch/user+1/a b=c~@'";
 		const std::string expected_sp_export = "export RELION_STOCK_PARITY='1'";
+		const std::string expected_internal_export = "export RELION_FD2_FINE='0'";
 		CHECK(script.find(expected_cache_export) != std::string::npos);
 		CHECK(script.find(expected_sp_export) != std::string::npos);
+		CHECK(script.find(expected_internal_export) != std::string::npos);
 
 		// Exports must appear AFTER #SBATCH directives and BEFORE any command execution
 		const std::size_t pos_sbatch = script.rfind("#SBATCH");

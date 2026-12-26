@@ -4148,10 +4148,8 @@ void BackProjector::reconstructGrad(
 			const RFLOAT *h_mom1_noise = (mom1_noise_power.nzyxdim > 0) ? MULTIDIM_ARRAY(mom1_noise_power) : NULL;
 			const int mom1_noise_len = (int)XSIZE(mom1_noise_power);
 
-			bool grad_gpu_ok = false;
-			if (vdam_mstep::vdamGpuMstepMode() > 0)
-			{
-				grad_gpu_ok = vdam_mstep::cudaReconstructGrad3DPersistent(
+			if (vdam_mstep::vdamGpuMstepMode() > 0 &&
+			    vdam_mstep::cudaReconstructGrad3DPersistent(
 					MULTIDIM_ARRAY(vol_out),
 					MULTIDIM_ARRAY(data),
 					ori_size,
@@ -4170,32 +4168,7 @@ void BackProjector::reconstructGrad(
 					mom1_noise_len,
 					MULTIDIM_ARRAY(gpu_vol_out),
 					gpu_dev_id,
-					min_free_gpu_bytes);
-			}
-			if (!grad_gpu_ok)
-			{
-				grad_gpu_ok = cudaReconstructGrad3D(
-					MULTIDIM_ARRAY(vol_out),
-					MULTIDIM_ARRAY(data),
-					ori_size,
-					pad_size,
-					padoridim,
-					(double)padding_factor,
-					normfft,
-					max_r2,
-					r_max,
-					(double)grad_stepsize,
-					(double)tau2_fudge,
-					use_fsc,
-					h_fsc,
-					fsc_len,
-					h_mom1_noise,
-					mom1_noise_len,
-					MULTIDIM_ARRAY(gpu_vol_out),
-					gpu_dev_id,
-					min_free_gpu_bytes);
-			}
-			if (grad_gpu_ok)
+					min_free_gpu_bytes))
 			{
 				vol_out.moveFrom(gpu_vol_out);
 				vol_out.setXmippOrigin();

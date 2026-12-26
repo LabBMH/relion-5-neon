@@ -182,8 +182,7 @@ class TomoAlignLbfgsGpuContext
 				const std::vector<double>& x,
 				std::vector<double>& gradDest) const;
 
-		// Legacy Phase B path: accepts host-computed frame matrices and runs unspecialized kernel.
-		// Used when RELION_TOMO_ALIGN_GPU_OPT=0 and for RELION_TOMO_ALIGN_GPU_OPT=2 self-check.
+		// Compatibility overload forwarding to the GPU-resident evaluator above.
 		double evalDataTerm(
 				const std::vector<double>& x,
 				const std::vector<gravis::d4Matrix>& P,

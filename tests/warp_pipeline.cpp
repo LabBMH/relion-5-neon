@@ -5,6 +5,7 @@
 #include <src/pipeline_jobs.h>
 #include <src/pipeline_control.h>
 #include <src/time.h>
+#include "tests/test_helpers.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -15,17 +16,11 @@
 
 namespace {
 
+using neon_test::readFileText;
+
 static std::string makeTempStarPath(const std::string &tag)
 {
 	return "/tmp/relion_warp_test_" + tag + "_" + std::to_string(getpid()) + ".star";
-}
-
-static std::string readFileText(const std::string &path)
-{
-	std::ifstream ifs(path);
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	return oss.str();
 }
 
 } // namespace

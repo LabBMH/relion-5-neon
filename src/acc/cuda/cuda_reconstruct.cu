@@ -560,38 +560,7 @@ __global__ void k_prepareFconv(
 	}
 }
 
-// In-place real array has row pitch = 2 * (pad_size/2 + 1) doubles, active columns j in [0, pad_size)
-__global__ void k_convoluteBlobRealSpace3D(
-	double * __restrict__ d_Mconv,
-	const double * __restrict__ d_blob_lut_scaled,
-	int pad_size,
-	int real_pitch)
-{
-	const int padhdim = pad_size / 2;
-	const size_t total = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	const size_t plane = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int k = static_cast<int>(idx / plane);
-		const size_t rem = idx - static_cast<size_t>(k) * plane;
-		const int i = static_cast<int>(rem / static_cast<size_t>(pad_size));
-		const int j = static_cast<int>(rem - static_cast<size_t>(i) * static_cast<size_t>(pad_size));
-
-		// Matches BackProjector::convoluteBlobRealSpace: kp = (k < pad_size/2) ? k : k - pad_size
-		const int kp = (k < padhdim) ? k : (k - pad_size);
-		const int ip = (i < padhdim) ? i : (i - pad_size);
-		const int jp = (j < padhdim) ? j : (j - pad_size);
-		const size_t r2 = static_cast<size_t>(kp * kp + ip * ip + jp * jp);
-
-		const size_t pitch_idx = (static_cast<size_t>(k) * static_cast<size_t>(pad_size) + static_cast<size_t>(i))
-		                       * static_cast<size_t>(real_pitch) + static_cast<size_t>(j);
-		d_Mconv[pitch_idx] *= d_blob_lut_scaled[r2];
-	}
-}
-
-// 2D-grid variant avoiding 64-bit integer divisions: blockIdx.y = k in [0, pad_size), blockIdx.x tiles (i, j)
+// 2D-grid blob convolution kernel avoiding 64-bit integer divisions: blockIdx.y = k in [0, pad_size), blockIdx.x tiles (i, j)
 __global__ void k_convoluteBlobRealSpace3DFast(
 	double * __restrict__ d_Mconv,
 	const double * __restrict__ d_blob_lut_scaled,
@@ -736,44 +705,7 @@ __global__ void k_windowFourierDownsizeAndCenterSign(
 
 // -------------------- Exact FP64 Slab/Pencil 3D cuFFT Kernels --------------------
 
-__global__ void k_gatherZPencils(
-	const cufftDoubleComplex * __restrict__ d_buf,
-	cufftDoubleComplex * __restrict__ d_pencil,
-	int N,
-	size_t xy_stride,
-	size_t p0,
-	int batch)
-{
-	const size_t total = static_cast<size_t>(batch) * static_cast<size_t>(N);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int b = static_cast<int>(idx / static_cast<size_t>(N));
-		const int k = static_cast<int>(idx - static_cast<size_t>(b) * static_cast<size_t>(N));
-		d_pencil[idx] = d_buf[static_cast<size_t>(k) * xy_stride + (p0 + static_cast<size_t>(b))];
-	}
-}
-
-__global__ void k_scatterZPencils(
-	const cufftDoubleComplex * __restrict__ d_pencil,
-	cufftDoubleComplex * __restrict__ d_buf,
-	int N,
-	size_t xy_stride,
-	size_t p0,
-	int batch)
-{
-	const size_t total = static_cast<size_t>(batch) * static_cast<size_t>(N);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int b = static_cast<int>(idx / static_cast<size_t>(N));
-		const int k = static_cast<int>(idx - static_cast<size_t>(b) * static_cast<size_t>(N));
-		d_buf[static_cast<size_t>(k) * xy_stride + (p0 + static_cast<size_t>(b))] = d_pencil[idx];
-	}
-}
-
 // Coalesced 16x16 shared-memory tiled Z-pencil gather/scatter (100% coalesced 256B loads/stores, 0 bank conflicts).
-// Replaces ~9.4 MB strided per-warp accesses on 1083^3 volumes while remaining bit-identical to k_gatherZPencils/k_scatterZPencils.
 __global__ void k_gatherZPencilsTiled(
 	const cufftDoubleComplex * __restrict__ d_buf,
 	cufftDoubleComplex * __restrict__ d_pencil,
@@ -911,72 +843,6 @@ __global__ void k_updateAndPrepareFconv3DSlab(
 	}
 }
 
-__global__ void k_initFnewweightAndFconvSlab(
-	const double * __restrict__ d_fw_slab,
-	double * __restrict__ d_fnw_slab,
-	cufftDoubleComplex * __restrict__ d_fconv_slab,
-	int pad_size,
-	int fxdim,
-	int max_r2,
-	int z0,
-	int cur_z)
-{
-	const size_t xy = static_cast<size_t>(pad_size) * static_cast<size_t>(fxdim);
-	const size_t total = static_cast<size_t>(cur_z) * xy;
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int kz = static_cast<int>(idx / xy);
-		const int k = z0 + kz;
-		const size_t rem = idx - static_cast<size_t>(kz) * xy;
-		const int i = static_cast<int>(rem / static_cast<size_t>(fxdim));
-		const int j = static_cast<int>(rem - static_cast<size_t>(i) * static_cast<size_t>(fxdim));
-
-		const int kp = (k < fxdim) ? k : (k - pad_size);
-		const int ip = (i < fxdim) ? i : (i - pad_size);
-		const long long r2 = static_cast<long long>(kp) * kp + static_cast<long long>(ip) * ip + static_cast<long long>(j) * j;
-
-		const double nw = (r2 < static_cast<long long>(max_r2)) ? 1.0 : 0.0;
-		d_fnw_slab[idx] = nw;
-		cufftDoubleComplex c;
-		c.x = nw * d_fw_slab[idx];
-		c.y = 0.0;
-		d_fconv_slab[idx] = c;
-	}
-}
-
-__global__ void k_updateFnewweight3DSlab(
-	const cufftDoubleComplex * __restrict__ d_fconv_slab,
-	double * __restrict__ d_fnw_slab,
-	int pad_size,
-	int fxdim,
-	int max_r2,
-	int z0,
-	int cur_z)
-{
-	const size_t xy = static_cast<size_t>(pad_size) * static_cast<size_t>(fxdim);
-	const size_t total = static_cast<size_t>(cur_z) * xy;
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int kz = static_cast<int>(idx / xy);
-		const int k = z0 + kz;
-		const size_t rem = idx - static_cast<size_t>(kz) * xy;
-		const int i = static_cast<int>(rem / static_cast<size_t>(fxdim));
-		const int j = static_cast<int>(rem - static_cast<size_t>(i) * static_cast<size_t>(fxdim));
-
-		const int kp = (k < fxdim) ? k : (k - pad_size);
-		const int ip = (i < fxdim) ? i : (i - pad_size);
-		const long long r2 = static_cast<long long>(kp) * kp + static_cast<long long>(ip) * ip + static_cast<long long>(j) * j;
-		if (r2 < static_cast<long long>(max_r2))
-		{
-			const cufftDoubleComplex c = d_fconv_slab[idx];
-			const double w = fmax(1e-6, hypot(c.x, c.y));
-			d_fnw_slab[idx] /= w;
-		}
-	}
-}
-
 __global__ void k_windowFourierUpsizeAndCenterSignSlab(
 	const cufftDoubleComplex * __restrict__ d_in_slab,
 	cufftDoubleComplex * __restrict__ d_out,
@@ -1073,7 +939,6 @@ struct SlabFft3DExecutor
 	int pencil_tail = 0;
 	int num_streams = 1;
 	bool need_d2z = false;
-	bool use_tiled_transpose = false;
 
 	cudaStream_t streams[2] = {0, 0};
 	bool has_streams[2] = {false, false};
@@ -1114,7 +979,7 @@ struct SlabFft3DExecutor
 	~SlabFft3DExecutor() { destroy(); }
 
 	bool createPlans(int n_dim, bool with_d2z, int req_slab_z, int req_pencil_batch,
-	                 int req_streams = 1, bool tiled = false)
+	                 int req_streams = 2)
 	{
 		destroy();
 		N = n_dim;
@@ -1122,7 +987,6 @@ struct SlabFft3DExecutor
 		real_pitch = 2 * fxdim;
 		need_d2z = with_d2z;
 		num_streams = (req_streams >= 2) ? 2 : 1;
-		use_tiled_transpose = tiled;
 
 		const size_t total_pencils = static_cast<size_t>(N) * static_cast<size_t>(fxdim);
 		slab_z = std::max(1, std::min(req_slab_z, N));
@@ -1234,40 +1098,19 @@ struct SlabFft3DExecutor
 	bool execZ1D(cufftDoubleComplex *d_buf, int direction)
 	{
 		const size_t xy_stride = static_cast<size_t>(N) * static_cast<size_t>(fxdim);
-		const int threads = 256;
+		const dim3 tblock(16, 16);
 		size_t chunk_idx = 0;
 		for (size_t p0 = 0; p0 < xy_stride; p0 += static_cast<size_t>(pencil_batch), chunk_idx++)
 		{
 			const int s = (num_streams == 2) ? static_cast<int>(chunk_idx & 1ULL) : 0;
 			cudaStream_t st = has_streams[s] ? streams[s] : 0;
 			const int cur_b = static_cast<int>(std::min<size_t>(static_cast<size_t>(pencil_batch), xy_stride - p0));
-			if (use_tiled_transpose && N <= 65535 && cur_b <= 65535)
-			{
-				const dim3 tblock(16, 16);
-				const dim3 tgrid((cur_b + 15) / 16, (N + 15) / 16);
-				k_gatherZPencilsTiled<<<tgrid, tblock, 0, st>>>(d_buf, d_pencil[s], N, xy_stride, p0, cur_b);
-			}
-			else
-			{
-				const size_t elems = static_cast<size_t>(cur_b) * static_cast<size_t>(N);
-				const int blocks = static_cast<int>(std::min<size_t>((elems + threads - 1) / threads, 65535ULL));
-				k_gatherZPencils<<<blocks, threads, 0, st>>>(d_buf, d_pencil[s], N, xy_stride, p0, cur_b);
-			}
+			const dim3 tgrid((cur_b + 15) / 16, (N + 15) / 16);
+			k_gatherZPencilsTiled<<<tgrid, tblock, 0, st>>>(d_buf, d_pencil[s], N, xy_stride, p0, cur_b);
 			if (cudaGetLastError() != cudaSuccess) return false;
 			cufftHandle plan = (cur_b == pencil_batch) ? p1d_full[s] : p1d_tail[s];
 			if (cufftExecZ2Z(plan, d_pencil[s], d_pencil[s], direction) != CUFFT_SUCCESS) return false;
-			if (use_tiled_transpose && N <= 65535 && cur_b <= 65535)
-			{
-				const dim3 tblock(16, 16);
-				const dim3 tgrid((cur_b + 15) / 16, (N + 15) / 16);
-				k_scatterZPencilsTiled<<<tgrid, tblock, 0, st>>>(d_pencil[s], d_buf, N, xy_stride, p0, cur_b);
-			}
-			else
-			{
-				const size_t elems = static_cast<size_t>(cur_b) * static_cast<size_t>(N);
-				const int blocks = static_cast<int>(std::min<size_t>((elems + threads - 1) / threads, 65535ULL));
-				k_scatterZPencils<<<blocks, threads, 0, st>>>(d_pencil[s], d_buf, N, xy_stride, p0, cur_b);
-			}
+			k_scatterZPencilsTiled<<<tgrid, tblock, 0, st>>>(d_pencil[s], d_buf, N, xy_stride, p0, cur_b);
 			if (cudaGetLastError() != cudaSuccess) return false;
 		}
 		return syncStreams();
@@ -1312,9 +1155,9 @@ struct SlabFft3DExecutor
 
 // Slab/pencil FP64 Preweight3D core implementation (caller already holds GpuReconSemGuard & cudaSetDevice).
 // Supports both device-resident Fweight/Fnewweight (fast) and host-staged Fweight/Fnewweight (tight VRAM).
-// When use_2stream is true: uses 2-stream Z-pencil/2D-XY overlap, coalesced tiled Z-transpose,
-// pinned double-buffered host-staged slab overlap, and fused update+prepare (-30% PCIe volume).
-static bool cudaReconstructPreweight3DSlabImplCore(
+// Slab/pencil 3D FP64 preweighting using 2-stream Z-pencil/2D-XY overlap, coalesced tiled
+// Z-transpose, pinned double-buffered host-staged slab overlap, and fused update+prepare.
+static bool cudaReconstructPreweight3DSlabImpl(
 	const RFLOAT *h_Fweight,
 	int pad_size,
 	int max_r2,
@@ -1323,9 +1166,10 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 	size_t blob_lut_size,
 	double *h_Fnewweight,
 	size_t min_free_bytes,
-	bool force_host_staged,
-	bool use_2stream)
+	bool force_host_staged)
 {
+	if (pad_size > 46340)
+		return false;
 	const int fxdim = pad_size / 2 + 1;
 	const int real_pitch = 2 * fxdim;
 	const size_t xy_elems = static_cast<size_t>(pad_size) * static_cast<size_t>(fxdim);
@@ -1361,8 +1205,8 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 	const size_t pencil_bytes_target = std::max<size_t>(32ULL << 20, std::min<size_t>(256ULL << 20, avail / 16ULL));
 	const size_t one_pencil_bytes = std::max<size_t>(1, static_cast<size_t>(pad_size) * sizeof(cufftDoubleComplex));
 	int pencil_batch = static_cast<int>(std::max<size_t>(2048ULL, std::min<size_t>(32768ULL, pencil_bytes_target / one_pencil_bytes)));
-	int fft_streams = use_2stream ? 2 : 1;
-	int io_slots = use_2stream ? 2 : 1;
+	int fft_streams = 2;
+	int io_slots = 2;
 
 	SlabFft3DExecutor fft;
 	bool host_staged = force_host_staged;
@@ -1374,7 +1218,7 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 	const bool prefer_dev_res = (!force_host_staged && avail > min_dev_res);
 	for (int attempt = 0; attempt < 11; attempt++)
 	{
-		if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams, use_2stream))
+		if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams))
 		{
 			if (fft_streams > 1 && (prefer_dev_res || slab_z <= 8))
 			{
@@ -1417,7 +1261,7 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 				continue;
 			}
 			// Re-try once more below with host_staged fallback allowed
-			if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams, use_2stream))
+			if (!fft.createPlans(pad_size, /*with_d2z=*/true, slab_z, pencil_batch, fft_streams))
 				continue;
 		}
 		if (avail > req_host_st)
@@ -1511,49 +1355,46 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 				return false;
 			}
 		}
-		if (use_2stream)
+		bool pin_ok = true;
+		for (int s = 0; s < io_slots; s++)
 		{
-			bool pin_ok = true;
-			for (int s = 0; s < io_slots; s++)
+			if (cudaStreamCreateWithFlags(&io_streams[s], cudaStreamNonBlocking) != cudaSuccess)
 			{
-				if (cudaStreamCreateWithFlags(&io_streams[s], cudaStreamNonBlocking) != cudaSuccess)
-				{
-					pin_ok = false; break;
-				}
-				has_io_streams[s] = true;
-				if (cudaEventCreateWithFlags(&ev_d2h[s], cudaEventDisableTiming) != cudaSuccess)
-				{
-					pin_ok = false; break;
-				}
-				has_ev_d2h[s] = true;
-				if (cudaMallocHost(&h_pin_fw[s], io_slab_bytes) != cudaSuccess ||
-					cudaMallocHost(&h_pin_fnw_in[s], io_slab_bytes) != cudaSuccess ||
-					cudaMallocHost(&h_pin_fnw_out[s], io_slab_bytes) != cudaSuccess)
-				{
-					pin_ok = false; break;
-				}
+				pin_ok = false; break;
 			}
-			if (pin_ok)
+			has_io_streams[s] = true;
+			if (cudaEventCreateWithFlags(&ev_d2h[s], cudaEventDisableTiming) != cudaSuccess)
 			{
-				use_pinned_io = true;
+				pin_ok = false; break;
 			}
-			else
+			has_ev_d2h[s] = true;
+			if (cudaMallocHost(&h_pin_fw[s], io_slab_bytes) != cudaSuccess ||
+				cudaMallocHost(&h_pin_fnw_in[s], io_slab_bytes) != cudaSuccess ||
+				cudaMallocHost(&h_pin_fnw_out[s], io_slab_bytes) != cudaSuccess)
 			{
-				// Clean fallback to synchronous host staging if OS RLIMIT_MEMLOCK denies pinned RAM
-				for (int s = 0; s < 2; s++)
-				{
-					if (has_ev_d2h[s])     { cudaEventDestroy(ev_d2h[s]);     has_ev_d2h[s] = false; }
-					if (has_io_streams[s]) { cudaStreamDestroy(io_streams[s]); has_io_streams[s] = false; }
-					if (h_pin_fnw_out[s])  { cudaFreeHost(h_pin_fnw_out[s]);  h_pin_fnw_out[s] = NULL; }
-					if (h_pin_fnw_in[s])   { cudaFreeHost(h_pin_fnw_in[s]);   h_pin_fnw_in[s] = NULL; }
-					if (h_pin_fw[s])       { cudaFreeHost(h_pin_fw[s]);       h_pin_fw[s] = NULL; }
-				}
-				if (d_slab_fnw[1]) { cudaFree(d_slab_fnw[1]); d_slab_fnw[1] = NULL; }
-				if (d_slab_fw[1])  { cudaFree(d_slab_fw[1]);  d_slab_fw[1] = NULL; }
-				io_slots = 1;
-				cudaGetLastError();
-				use_pinned_io = false;
+				pin_ok = false; break;
 			}
+		}
+		if (pin_ok)
+		{
+			use_pinned_io = true;
+		}
+		else
+		{
+			// Clean fallback to synchronous host staging if OS RLIMIT_MEMLOCK denies pinned RAM
+			for (int s = 0; s < 2; s++)
+			{
+				if (has_ev_d2h[s])     { cudaEventDestroy(ev_d2h[s]);     has_ev_d2h[s] = false; }
+				if (has_io_streams[s]) { cudaStreamDestroy(io_streams[s]); has_io_streams[s] = false; }
+				if (h_pin_fnw_out[s])  { cudaFreeHost(h_pin_fnw_out[s]);  h_pin_fnw_out[s] = NULL; }
+				if (h_pin_fnw_in[s])   { cudaFreeHost(h_pin_fnw_in[s]);   h_pin_fnw_in[s] = NULL; }
+				if (h_pin_fw[s])       { cudaFreeHost(h_pin_fw[s]);       h_pin_fw[s] = NULL; }
+			}
+			if (d_slab_fnw[1]) { cudaFree(d_slab_fnw[1]); d_slab_fnw[1] = NULL; }
+			if (d_slab_fw[1])  { cudaFree(d_slab_fw[1]);  d_slab_fw[1] = NULL; }
+			io_slots = 1;
+			cudaGetLastError();
+			use_pinned_io = false;
 		}
 	}
 
@@ -1592,27 +1433,17 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 
 	const int threads = 256;
 	const int blocks_f = static_cast<int>(std::min<size_t>((f_elems + threads - 1) / threads, 65535ULL));
-	const size_t real_elems = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size);
-	const int blocks_r = static_cast<int>(std::min<size_t>((real_elems + threads - 1) / threads, 65535ULL));
 	const int blocks_xy_r = static_cast<int>(std::min<size_t>((static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) + threads - 1) / threads, 65535ULL));
 	const int blocks_xy_f = static_cast<int>(std::min<size_t>((xy_elems + threads - 1) / threads, 65535ULL));
 
-	// Helper to launch convoluteBlobRealSpace3D (fast 2D-grid kernel when pad_size fits 32-bit plane)
 	auto launchConvoluteBlob = [&]() -> bool {
-		if (use_2stream && pad_size <= 46340)
-		{
-			const dim3 bgrid(blocks_xy_r, pad_size);
-			k_convoluteBlobRealSpace3DFast<<<bgrid, threads>>>(reinterpret_cast<double *>(d_buf), d_blob_lut, pad_size, real_pitch);
-		}
-		else
-		{
-			k_convoluteBlobRealSpace3D<<<blocks_r, threads>>>(reinterpret_cast<double *>(d_buf), d_blob_lut, pad_size, real_pitch);
-		}
+		const dim3 bgrid(blocks_xy_r, pad_size);
+		k_convoluteBlobRealSpace3DFast<<<bgrid, threads>>>(reinterpret_cast<double *>(d_buf), d_blob_lut, pad_size, real_pitch);
 		return (cudaGetLastError() == cudaSuccess);
 	};
 
-	// For host_staged + use_2stream: prime d_buf once before iter 0 (saves 4.74 GiB D2H on iter 0 start)
-	if (host_staged && use_2stream)
+	// For host_staged: prime d_buf once before iter 0 (saves full-volume D2H on iter 0 start)
+	if (host_staged)
 	{
 		if (use_pinned_io)
 		{
@@ -1681,41 +1512,6 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 				k_prepareFconv<<<blocks_f, threads>>>(d_Fweight, d_Fnewweight, d_buf, f_elems);
 			if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
 		}
-		else if (!use_2stream)
-		{
-			for (int z0 = 0; z0 < pad_size; z0 += io_slab_z)
-			{
-				const int cur_z = std::min(io_slab_z, pad_size - z0);
-				const size_t off = static_cast<size_t>(z0) * xy_elems;
-				const size_t elems = static_cast<size_t>(cur_z) * xy_elems;
-				const int blks = static_cast<int>(std::min<size_t>((elems + threads - 1) / threads, 65535ULL));
-				if (cudaMemcpy(d_slab_fw[0], h_fw_ptr + off, elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-				{
-					cleanup();
-					return false;
-				}
-				if (it == 0)
-				{
-					k_initFnewweightAndFconvSlab<<<blks, threads>>>(d_slab_fw[0], d_slab_fnw[0], d_buf + off, pad_size, fxdim, max_r2, z0, cur_z);
-					if (cudaGetLastError() != cudaSuccess ||
-						cudaMemcpy(h_Fnewweight + off, d_slab_fnw[0], elems * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
-					{
-						cleanup();
-						return false;
-					}
-				}
-				else
-				{
-					if (cudaMemcpy(d_slab_fnw[0], h_Fnewweight + off, elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-					{
-						cleanup();
-						return false;
-					}
-					k_prepareFconv<<<blks, threads>>>(d_slab_fw[0], d_slab_fnw[0], d_buf + off, elems);
-					if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-				}
-			}
-		}
 
 		// Ensure stream 0 / io_streams writes to d_buf are visible to non-blocking fft.streams
 		if (fft.num_streams == 2 && cudaDeviceSynchronize() != cudaSuccess) { cleanup(); return false; }
@@ -1731,28 +1527,6 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 		{
 			k_updateFnewweight3D<<<blocks_f, threads>>>(d_buf, d_Fnewweight, pad_size, fxdim, max_r2);
 			if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-		}
-		else if (!use_2stream)
-		{
-			for (int z0 = 0; z0 < pad_size; z0 += io_slab_z)
-			{
-				const int cur_z = std::min(io_slab_z, pad_size - z0);
-				const size_t off = static_cast<size_t>(z0) * xy_elems;
-				const size_t elems = static_cast<size_t>(cur_z) * xy_elems;
-				const int blks = static_cast<int>(std::min<size_t>((elems + threads - 1) / threads, 65535ULL));
-				if (cudaMemcpy(d_slab_fnw[0], h_Fnewweight + off, elems * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess)
-				{
-					cleanup();
-					return false;
-				}
-				k_updateFnewweight3DSlab<<<blks, threads>>>(d_buf + off, d_slab_fnw[0], pad_size, fxdim, max_r2, z0, cur_z);
-				if (cudaGetLastError() != cudaSuccess ||
-					cudaMemcpy(h_Fnewweight + off, d_slab_fnw[0], elems * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
-				{
-					cleanup();
-					return false;
-				}
-			}
 		}
 		else
 		{
@@ -1874,65 +1648,6 @@ static bool cudaReconstructPreweight3DSlabImplCore(
 	}
 
 	cleanup();
-	return true;
-}
-
-static bool cudaReconstructPreweight3DSlabImpl(
-	const RFLOAT *h_Fweight,
-	int pad_size,
-	int max_r2,
-	int max_iter,
-	const double *h_blob_lut,
-	size_t blob_lut_size,
-	double *h_Fnewweight,
-	size_t min_free_bytes,
-	bool force_host_staged)
-{
-	const int mode2s = getReconSlab2StreamMode();
-	const bool use_2s = (mode2s > 0);
-	if (!cudaReconstructPreweight3DSlabImplCore(
-			h_Fweight, pad_size, max_r2, max_iter, h_blob_lut, blob_lut_size,
-			h_Fnewweight, min_free_bytes, force_host_staged, use_2s))
-		return false;
-
-	if (mode2s == 2)
-	{
-		static std::atomic<int> chk2s_pre(0);
-		if (chk2s_pre.fetch_add(1, std::memory_order_relaxed) < 2)
-		{
-			const int fxdim = pad_size / 2 + 1;
-			const size_t f_elems = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) * static_cast<size_t>(fxdim);
-			std::vector<double> ref_out(f_elems, 0.0);
-			if (!cudaReconstructPreweight3DSlabImplCore(
-					h_Fweight, pad_size, max_r2, max_iter, h_blob_lut, blob_lut_size,
-					ref_out.data(), min_free_bytes, force_host_staged, /*use_2stream=*/false))
-			{
-				REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED: legacy 1-stream Preweight3DSlab returned false");
-			}
-			double max_abs = 0.0, max_ref = 1.0;
-			for (size_t i = 0; i < f_elems; i++)
-			{
-				const double rv = ref_out[i];
-				const double gv = h_Fnewweight[i];
-				const double ad = std::fabs(gv - rv);
-				if (std::fabs(rv) > max_ref) max_ref = std::fabs(rv);
-				if (ad > max_abs) max_abs = ad;
-				if (!std::isfinite(ad))
-					REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED: non-finite value in Preweight3DSlab");
-			}
-			const double rel = max_abs / max_ref;
-			if (rel > 1e-9)
-			{
-				std::ostringstream oss;
-				oss.imbue(std::locale::classic());
-				oss << std::scientific << rel;
-				REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED in Preweight3DSlab: max_rel_err=" + oss.str());
-			}
-			std::cout << " [RELION_RECON_SLAB_2STREAM=2] PASS Preweight3DSlab (pad_size=" << pad_size
-			          << ", force_host_staged=" << (force_host_staged ? 1 : 0)
-			          << ", max_rel_err=" << rel << ")" << std::endl;
-		}
-	}
 	return true;
 }
 
@@ -2290,10 +2005,14 @@ bool cudaReconstructPreweight3D(
 		}
 	}
 
+	if (pad_size > 46340)
+	{
+		cleanup();
+		return false;
+	}
 	const int threads = 256;
 	const int blocks_f = static_cast<int>(std::min<size_t>((f_elems + threads - 1) / threads, 65535ULL));
-	const size_t real_elems = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size);
-	const int blocks_r = static_cast<int>(std::min<size_t>((real_elems + threads - 1) / threads, 65535ULL));
+	const int blocks_xy_r = static_cast<int>(std::min<size_t>((static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) + threads - 1) / threads, 65535ULL));
 
 	for (int it = 0; it < max_iter; it++)
 	{
@@ -2309,7 +2028,8 @@ bool cudaReconstructPreweight3D(
 			return false;
 		}
 
-		k_convoluteBlobRealSpace3D<<<blocks_r, threads>>>(reinterpret_cast<double *>(d_buf), d_blob_lut, pad_size, real_pitch);
+		const dim3 bgrid(blocks_xy_r, pad_size);
+		k_convoluteBlobRealSpace3DFast<<<bgrid, threads>>>(reinterpret_cast<double *>(d_buf), d_blob_lut, pad_size, real_pitch);
 		if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
 
 		if (cufftExecD2Z(plan_d2z, reinterpret_cast<cufftDoubleReal *>(d_buf), d_buf) != CUFFT_SUCCESS)
@@ -2339,7 +2059,7 @@ bool cudaReconstructPreweight3D(
 	if (d_Fweight) { cudaFree(d_Fweight); d_Fweight = NULL; }
 	cudaGetLastError();
 
-	if (slab_mode == 2 || (slab_mode > 0 && getReconSlab2StreamMode() == 2))
+	if (slab_mode == 2)
 	{
 		static std::atomic<int> preweight_checked(0);
 		if (preweight_checked.fetch_add(1, std::memory_order_relaxed) < 2)
@@ -2523,9 +2243,7 @@ bool cudaReconstructWindowToRealSpace3D(
 			use_slab_fft = true;
 	}
 
-	const int mode2s = getReconSlab2StreamMode();
-	const bool default_2s = (mode2s > 0);
-	auto runWindowToReal = [&](bool do_slab_up, bool do_slab_z2d, bool use_2stream, std::vector<double> *out_f64_opt) -> bool
+	auto runWindowToReal = [&](bool do_slab_up, bool do_slab_z2d, std::vector<double> *out_f64_opt) -> bool
 	{
 		cufftDoubleComplex *l_in[2] = {NULL, NULL};
 		cufftDoubleComplex *h_pin_in[2] = {NULL, NULL};
@@ -2596,42 +2314,39 @@ bool cudaReconstructWindowToRealSpace3D(
 			int up_slots = 1;
 			bool use_pinned_up = false;
 			if (cudaMalloc(&l_in[0], in_slab_bytes) != cudaSuccess) { l_clean(); return false; }
-			if (use_2stream)
+			if (cudaMalloc(&l_in[1], in_slab_bytes) == cudaSuccess)
 			{
-				if (cudaMalloc(&l_in[1], in_slab_bytes) == cudaSuccess)
+				up_slots = 2;
+			}
+			else
+			{
+				cudaGetLastError();
+				up_slots = 1;
+			}
+			bool pin_ok = true;
+			for (int s = 0; s < up_slots; s++)
+			{
+				if (cudaStreamCreateWithFlags(&up_streams[s], cudaStreamNonBlocking) != cudaSuccess) { pin_ok = false; break; }
+				has_up_streams[s] = true;
+				if (cudaEventCreateWithFlags(&ev_up[s], cudaEventDisableTiming) != cudaSuccess) { pin_ok = false; break; }
+				has_ev_up[s] = true;
+				if (cudaMallocHost(&h_pin_in[s], in_slab_bytes) != cudaSuccess) { pin_ok = false; break; }
+			}
+			if (pin_ok)
+			{
+				use_pinned_up = true;
+			}
+			else
+			{
+				for (int s = 0; s < 2; s++)
 				{
-					up_slots = 2;
+					if (has_ev_up[s])      { cudaEventDestroy(ev_up[s]);      has_ev_up[s] = false; }
+					if (has_up_streams[s]) { cudaStreamDestroy(up_streams[s]); has_up_streams[s] = false; }
+					if (h_pin_in[s])       { cudaFreeHost(h_pin_in[s]);       h_pin_in[s] = NULL; }
 				}
-				else
-				{
-					cudaGetLastError();
-					up_slots = 1;
-				}
-				bool pin_ok = true;
-				for (int s = 0; s < up_slots; s++)
-				{
-					if (cudaStreamCreateWithFlags(&up_streams[s], cudaStreamNonBlocking) != cudaSuccess) { pin_ok = false; break; }
-					has_up_streams[s] = true;
-					if (cudaEventCreateWithFlags(&ev_up[s], cudaEventDisableTiming) != cudaSuccess) { pin_ok = false; break; }
-					has_ev_up[s] = true;
-					if (cudaMallocHost(&h_pin_in[s], in_slab_bytes) != cudaSuccess) { pin_ok = false; break; }
-				}
-				if (pin_ok)
-				{
-					use_pinned_up = true;
-				}
-				else
-				{
-					for (int s = 0; s < 2; s++)
-					{
-						if (has_ev_up[s])      { cudaEventDestroy(ev_up[s]);      has_ev_up[s] = false; }
-						if (has_up_streams[s]) { cudaStreamDestroy(up_streams[s]); has_up_streams[s] = false; }
-						if (h_pin_in[s])       { cudaFreeHost(h_pin_in[s]);       h_pin_in[s] = NULL; }
-					}
-					if (l_in[1]) { cudaFree(l_in[1]); l_in[1] = NULL; }
-					up_slots = 1;
-					cudaGetLastError();
-				}
+				if (l_in[1]) { cudaFree(l_in[1]); l_in[1] = NULL; }
+				up_slots = 1;
+				cudaGetLastError();
 			}
 
 			std::vector<cufftDoubleComplex> tmp_slab;
@@ -2830,11 +2545,11 @@ bool cudaReconstructWindowToRealSpace3D(
 			const size_t one_p = std::max<size_t>(1, static_cast<size_t>(padoridim) * sizeof(cufftDoubleComplex));
 			int pb2 = static_cast<int>(std::max<size_t>(2048ULL, std::min<size_t>(32768ULL, pb_target / one_p)));
 
-			int fft_streams2 = use_2stream ? 2 : 1;
+			int fft_streams2 = 2;
 			bool z2d_plan_ok = false;
 			for (int attempt = 0; attempt < 9; attempt++)
 			{
-				if (l_slab_fft.createPlans(padoridim, /*with_d2z=*/false, sz2, pb2, fft_streams2, use_2stream) &&
+				if (l_slab_fft.createPlans(padoridim, /*with_d2z=*/false, sz2, pb2, fft_streams2) &&
 					avail2 > l_slab_fft.auxBytes())
 				{
 					z2d_plan_ok = true;
@@ -2931,15 +2646,13 @@ bool cudaReconstructWindowToRealSpace3D(
 
 	if (use_slab_fft && has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
 
-	bool ran_slab_actual = (use_slab_upload && use_slab_fft);
-	if (!runWindowToReal(use_slab_upload, use_slab_fft, default_2s, NULL))
+	if (!runWindowToReal(use_slab_upload, use_slab_fft, NULL))
 	{
 		// Fragmentation fallback: if full 3D path failed, retry once with slab upload + slab Z2D
 		if (slab_mode > 0 && (!use_slab_upload || !use_slab_fft))
 		{
 			if (has_z2d) { cufftDestroy(plan_z2d); has_z2d = false; }
-			ran_slab_actual = true;
-			if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, default_2s, NULL))
+			if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, NULL))
 			{
 				cleanup();
 				return false;
@@ -2952,60 +2665,6 @@ bool cudaReconstructWindowToRealSpace3D(
 		}
 	}
 
-	// Live self-check (RELION_RECON_SLAB_2STREAM=2): compare 2-stream slab vs legacy 1-stream slab
-	if (mode2s == 2 && slab_mode > 0)
-	{
-		static std::atomic<int> win_2s_checked(0);
-		if (win_2s_checked.fetch_add(1, std::memory_order_relaxed) < 2)
-		{
-			std::vector<double> ref_vol, fast_vol;
-			const double *fast_ptr = NULL;
-			if (ran_slab_actual && sizeof(RFLOAT) == sizeof(double))
-			{
-				fast_ptr = reinterpret_cast<const double *>(h_vol_out);
-			}
-			else
-			{
-				if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, /*use_2stream=*/true, &fast_vol))
-				{
-					cleanup();
-					REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED: 2-stream WindowToRealSpace3D failed");
-				}
-				fast_ptr = fast_vol.data();
-			}
-			if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, /*use_2stream=*/false, &ref_vol))
-			{
-				cleanup();
-				REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED: legacy 1-stream WindowToRealSpace3D failed");
-			}
-			double max_abs = 0.0, max_ref = 1.0;
-			for (size_t i = 0; i < vol_elems; i++)
-			{
-				const double rv = ref_vol[i];
-				const double gv = fast_ptr[i];
-				const double ad = std::fabs(gv - rv);
-				if (std::fabs(rv) > max_ref) max_ref = std::fabs(rv);
-				if (ad > max_abs) max_abs = ad;
-				if (!std::isfinite(ad))
-				{
-					cleanup();
-					REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED: non-finite value in WindowToRealSpace3D");
-				}
-			}
-			const double rel = max_abs / max_ref;
-			if (rel > 1e-11)
-			{
-				cleanup();
-				std::ostringstream oss;
-				oss.imbue(std::locale::classic());
-				oss << std::scientific << rel;
-				REPORT_ERROR("RELION_RECON_SLAB_2STREAM=2 self-check FAILED in WindowToRealSpace3D: max_rel_err=" + oss.str());
-			}
-			std::cout << " [RELION_RECON_SLAB_2STREAM=2] PASS WindowToRealSpace3D (ori_size=" << ori_size
-			          << ", padoridim=" << padoridim << ", max_rel_err=" << rel << ")" << std::endl;
-		}
-	}
-
 	// Live self-check (RELION_RECON_SLAB_GPU=2): compare slab-upload + slab-Z2D vs h_vol_out from full 3D path
 	if (slab_mode == 2)
 	{
@@ -3015,7 +2674,7 @@ bool cudaReconstructWindowToRealSpace3D(
 			if (win_checked.fetch_add(1, std::memory_order_relaxed) < 2)
 			{
 				std::vector<double> slab_vol;
-				if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, default_2s, &slab_vol))
+				if (!runWindowToReal(/*do_slab_up=*/true, /*do_slab_z2d=*/true, &slab_vol))
 				{
 					cleanup();
 					REPORT_ERROR("RELION_RECON_SLAB_GPU=2 self-check FAILED: WindowToRealSpace3D slab execution failed");
@@ -3112,30 +2771,6 @@ bool cudaResolveGpuDevices(const std::string &gpu_ids, std::vector<int> &devices
 	return true;
 }
 
-ScopedCudaDeviceGuard::ScopedCudaDeviceGuard(bool enable, int dev_id)
-	: enabled_(enable), has_prev_(false), prev_dev_(0), target_dev_(dev_id), ok_(true)
-{
-	if (!enabled_)
-		return;
-	has_prev_ = (cudaGetDevice(&prev_dev_) == cudaSuccess);
-	if (!has_prev_)
-		cudaGetLastError();
-	if (cudaSetDevice(target_dev_) != cudaSuccess)
-	{
-		cudaGetLastError();
-		ok_ = false;
-	}
-}
-
-ScopedCudaDeviceGuard::~ScopedCudaDeviceGuard()
-{
-	if (enabled_ && ok_ && has_prev_ && prev_dev_ != target_dev_)
-	{
-		if (cudaSetDevice(prev_dev_) != cudaSuccess)
-			cudaGetLastError();
-	}
-}
-
 // -------------------- Exact-FP64 GPU 2D->3D Backprojection --------------------
 
 namespace
@@ -3156,6 +2791,10 @@ __device__ __forceinline__ void recon_atomic_add_complex(cufftDoubleComplex *dst
 		recon_atomic_add_double(&dst->y, im);
 }
 
+// Unified exact-FP64 2D->3D backprojection kernel (full-volume and Z-slab partitioned).
+// Computes (xp, yp, zp), Friedel flip, exact full-volume bounds check, and optional Z-slab culling
+// BEFORE FFT load / phase-shift sincos / CTF / optics LUTs.
+template<bool SLAB_MODE>
 __global__ void k_prepAndBackproject2Dto3D_FP64(
 	const cufftDoubleComplex * __restrict__ d_fft,
 	const CudaBp2DParticleParams * __restrict__ d_params,
@@ -3184,7 +2823,9 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 	int ctf_phase_flipped,
 	int only_flip_phases,
 	int intact_ctf_first_peak,
-	int do_fom_weighting)
+	int do_fom_weighting,
+	int z_slab_start,
+	int z_slab_end)
 {
 	const int b = static_cast<int>(blockIdx.y);
 	if (b >= n_particles)
@@ -3205,13 +2846,66 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 	const int y = (i < sh) ? i : (i - box_size);
 	const CudaBp2DParticleParams p = d_params[b];
 
-	// Early-out 3D sphere check before trig/CTF/LUT loads
+	// Compute (xp, yp, zp) and exact full-volume + optional Z-slab culling BEFORE shift/CTF/sincos/LUT loads
 	double xp = p.a00 * static_cast<double>(j) + p.a01 * static_cast<double>(y);
 	double yp = p.a10 * static_cast<double>(j) + p.a11 * static_cast<double>(y);
 	double zp = p.a20 * static_cast<double>(j) + p.a21 * static_cast<double>(y);
 	const double r2_3D = xp * xp + yp * yp + zp * zp;
 	if (r2_3D > static_cast<double>(max_r2))
 		return;
+
+	const bool do_trilinear = (is_trilinear || r2_3D < static_cast<double>(min_r2_nn));
+	bool is_neg_x = false;
+	int x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
+	double fx = 0.0, fy = 0.0, fz = 0.0;
+
+	if (do_trilinear)
+	{
+		if (xp < 0.0)
+		{
+			xp = -xp;
+			yp = -yp;
+			zp = -zp;
+			is_neg_x = true;
+		}
+		x0 = static_cast<int>(floor(xp));
+		fx = xp - static_cast<double>(x0);
+		x1 = x0 + 1;
+
+		const double y_fl = floor(yp);
+		fy = yp - y_fl;
+		y0 = static_cast<int>(y_fl) - vol_start_y;
+		y1 = y0 + 1;
+
+		const double z_fl = floor(zp);
+		fz = zp - z_fl;
+		z0 = static_cast<int>(z_fl) - vol_start_z;
+		z1 = z0 + 1;
+
+		if (x0 < 0 || x1 >= vol_xdim || y0 < 0 || y1 >= vol_ydim || z0 < 0 || z1 >= vol_zdim)
+			return;
+		if (SLAB_MODE && (z1 < z_slab_start || z0 >= z_slab_end))
+			return;
+	}
+	else
+	{
+		x0 = recon_round_away_from_zero(xp);
+		int iy0 = recon_round_away_from_zero(yp);
+		int iz0 = recon_round_away_from_zero(zp);
+		if (x0 < 0)
+		{
+			x0 = -x0;
+			iy0 = -iy0;
+			iz0 = -iz0;
+			is_neg_x = true;
+		}
+		y0 = iy0 - vol_start_y;
+		z0 = iz0 - vol_start_z;
+		if (x0 < 0 || x0 >= vol_xdim || y0 < 0 || y0 >= vol_ydim || z0 < 0 || z0 >= vol_zdim)
+			return;
+		if (SLAB_MODE && (z0 < z_slab_start || z0 >= z_slab_end))
+			return;
+	}
 
 	// Load unnormalized cuFFT output and apply RELION FourierTransformer 1/(s*s) forward normalization
 	cufftDoubleComplex val = d_fft[static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d)];
@@ -3275,18 +2969,18 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 		}
 
 		// Exact FP64 CTF::getFftwImage(do_damping = true)
-		double fx = static_cast<double>(j) * p.inv_s_angpix;
-		double fy = static_cast<double>(y) * p.inv_s_angpix;
+		double fx_u = static_cast<double>(j) * p.inv_s_angpix;
+		double fy_u = static_cast<double>(y) * p.inv_s_angpix;
 		if (valid_og && d_og_has_mag != NULL && d_og_has_mag[og])
 		{
 			const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
-			const double xd = M[0] * fx + M[1] * fy;
-			const double yd = M[2] * fx + M[3] * fy;
-			fx = xd;
-			fy = yd;
+			const double xd = M[0] * fx_u + M[1] * fy_u;
+			const double yd = M[2] * fx_u + M[3] * fy_u;
+			fx_u = xd;
+			fy_u = yd;
 		}
-		const double u2 = fx * fx + fy * fy;
-		double gamma = p.K1_Axx * fx * fx + p.K1_2Axy * fx * fy + p.K1_Ayy * fy * fy
+		const double u2 = fx_u * fx_u + fy_u * fy_u;
+		double gamma = p.K1_Axx * fx_u * fx_u + p.K1_2Axy * fx_u * fy_u + p.K1_Ayy * fy_u * fy_u
 		             + p.K2 * (u2 * u2) + p.gamma_const;
 		if (valid_og && d_gamma_ptrs != NULL)
 		{
@@ -3339,363 +3033,7 @@ __global__ void k_prepAndBackproject2Dto3D_FP64(
 		weight_val *= p.fom;
 	}
 
-	// Reconstructor line 717: zero DC data ONLY (do NOT zero weight_val!)
-	if (i == 0 && j == 0)
-	{
-		val.x = 0.0;
-		val.y = 0.0;
-	}
-
-	if (weight_val <= 0.0)
-		return;
-
-	const size_t xdim_s = static_cast<size_t>(vol_xdim);
-	const size_t ydim_s = static_cast<size_t>(vol_ydim);
-
-	if (is_trilinear || r2_3D < static_cast<double>(min_r2_nn))
-	{
-		bool is_neg_x = false;
-		if (xp < 0.0)
-		{
-			xp = -xp;
-			yp = -yp;
-			zp = -zp;
-			is_neg_x = true;
-		}
-
-		const int x0 = static_cast<int>(floor(xp));
-		const double fx = xp - static_cast<double>(x0);
-		const int x1 = x0 + 1;
-
-		const double y_fl = floor(yp);
-		const double fy = yp - y_fl;
-		const int y0 = static_cast<int>(y_fl) - vol_start_y;
-		const int y1 = y0 + 1;
-
-		const double z_fl = floor(zp);
-		const double fz = zp - z_fl;
-		const int z0 = static_cast<int>(z_fl) - vol_start_z;
-		const int z1 = z0 + 1;
-
-		if (x0 < 0 || x1 >= vol_xdim || y0 < 0 || y1 >= vol_ydim || z0 < 0 || z1 >= vol_zdim)
-			return;
-
-		if (is_neg_x)
-			val.y = -val.y;
-
-		const double mfx = 1.0 - fx;
-		const double mfy = 1.0 - fy;
-		const double mfz = 1.0 - fz;
-
-		const double dd000 = mfz * mfy * mfx;
-		const double dd001 = mfz * mfy *  fx;
-		const double dd010 = mfz *  fy * mfx;
-		const double dd011 = mfz *  fy *  fx;
-		const double dd100 =  fz * mfy * mfx;
-		const double dd101 =  fz * mfy *  fx;
-		const double dd110 =  fz *  fy * mfx;
-		const double dd111 =  fz *  fy *  fx;
-
-		const size_t z0y0 = (static_cast<size_t>(z0) * ydim_s + static_cast<size_t>(y0)) * xdim_s;
-		const size_t z0y1 = (static_cast<size_t>(z0) * ydim_s + static_cast<size_t>(y1)) * xdim_s;
-		const size_t z1y0 = (static_cast<size_t>(z1) * ydim_s + static_cast<size_t>(y0)) * xdim_s;
-		const size_t z1y1 = (static_cast<size_t>(z1) * ydim_s + static_cast<size_t>(y1)) * xdim_s;
-
-		const size_t idx000 = z0y0 + static_cast<size_t>(x0);
-		const size_t idx001 = z0y0 + static_cast<size_t>(x1);
-		const size_t idx010 = z0y1 + static_cast<size_t>(x0);
-		const size_t idx011 = z0y1 + static_cast<size_t>(x1);
-		const size_t idx100 = z1y0 + static_cast<size_t>(x0);
-		const size_t idx101 = z1y0 + static_cast<size_t>(x1);
-		const size_t idx110 = z1y1 + static_cast<size_t>(x0);
-		const size_t idx111 = z1y1 + static_cast<size_t>(x1);
-
-		recon_atomic_add_complex(&d_data[idx000], dd000 * val.x, dd000 * val.y);
-		recon_atomic_add_complex(&d_data[idx001], dd001 * val.x, dd001 * val.y);
-		recon_atomic_add_complex(&d_data[idx010], dd010 * val.x, dd010 * val.y);
-		recon_atomic_add_complex(&d_data[idx011], dd011 * val.x, dd011 * val.y);
-		recon_atomic_add_complex(&d_data[idx100], dd100 * val.x, dd100 * val.y);
-		recon_atomic_add_complex(&d_data[idx101], dd101 * val.x, dd101 * val.y);
-		recon_atomic_add_complex(&d_data[idx110], dd110 * val.x, dd110 * val.y);
-		recon_atomic_add_complex(&d_data[idx111], dd111 * val.x, dd111 * val.y);
-
-		if (dd000 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx000], dd000 * weight_val);
-		if (dd001 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx001], dd001 * weight_val);
-		if (dd010 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx010], dd010 * weight_val);
-		if (dd011 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx011], dd011 * weight_val);
-		if (dd100 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx100], dd100 * weight_val);
-		if (dd101 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx101], dd101 * weight_val);
-		if (dd110 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx110], dd110 * weight_val);
-		if (dd111 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx111], dd111 * weight_val);
-	}
-	else
-	{
-		int x0 = recon_round_away_from_zero(xp);
-		int y0 = recon_round_away_from_zero(yp);
-		int z0 = recon_round_away_from_zero(zp);
-		bool is_neg_x = false;
-		if (x0 < 0)
-		{
-			x0 = -x0;
-			y0 = -y0;
-			z0 = -z0;
-			is_neg_x = true;
-		}
-		const int yr = y0 - vol_start_y;
-		const int zr = z0 - vol_start_z;
-		if (x0 < 0 || x0 >= vol_xdim || yr < 0 || yr >= vol_ydim || zr < 0 || zr >= vol_zdim)
-			return;
-		if (is_neg_x)
-			val.y = -val.y;
-
-		const size_t idx = (static_cast<size_t>(zr) * ydim_s + static_cast<size_t>(yr)) * xdim_s + static_cast<size_t>(x0);
-		recon_atomic_add_complex(&d_data[idx], val.x, val.y);
-		recon_atomic_add_double(&d_weight[idx], weight_val);
-	}
-}
-
-// Z-slab partitioned exact-FP64 2D->3D backprojection kernel (SPA-U4).
-// Computes (xp, yp, zp), Friedel flip, exact full-volume bounds check, and Z-slab overlap BEFORE
-// FFT load / phase-shift sincos / CTF / optics LUTs. Scatters ONLY corners whose Z-index lies in
-// [z_slab_start, z_slab_end) -> zero double-counting, zero missed voxels, zero halo at slab seams.
-__global__ void k_prepAndBackproject2Dto3D_FP64_Slab(
-	const cufftDoubleComplex * __restrict__ d_fft,
-	const CudaBp2DParticleParams * __restrict__ d_params,
-	cufftDoubleComplex * __restrict__ d_data,
-	double * __restrict__ d_weight,
-	const double * const * __restrict__ d_gamma_ptrs,
-	const cufftDoubleComplex * const * __restrict__ d_phase_ptrs,
-	const double * const * __restrict__ d_mtf_ptrs,
-	const double * __restrict__ d_avg_mtf,
-	const int * __restrict__ d_og_has_mag,
-	const double * __restrict__ d_og_mag,
-	int num_optics,
-	int n_particles,
-	int box_size,
-	int sh,
-	int vol_xdim,
-	int vol_ydim,
-	int vol_zdim,
-	int vol_start_y,
-	int vol_start_z,
-	int max_r2,
-	int min_r2_nn,
-	int is_trilinear,
-	int do_ctf,
-	int do_ignore_optics,
-	int ctf_phase_flipped,
-	int only_flip_phases,
-	int intact_ctf_first_peak,
-	int do_fom_weighting,
-	int z_slab_start,
-	int z_slab_end)
-{
-	const int b = static_cast<int>(blockIdx.y);
-	if (b >= n_particles)
-		return;
-
-	const int idx2d = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
-	const int n2d = box_size * sh;
-	if (idx2d >= n2d)
-		return;
-
-	const int i = idx2d / sh;
-	const int j = idx2d - i * sh;
-
-	// Skip redundant x == 0 negative-y half-plane (exact match to BackProjector::backproject2Dto3D)
-	if (i >= sh && j == 0)
-		return;
-
-	const int y = (i < sh) ? i : (i - box_size);
-	const CudaBp2DParticleParams p = d_params[b];
-
-	// Compute (xp, yp, zp) and exact full-volume + Z-slab culling BEFORE shift/CTF/sincos/LUT loads
-	double xp = p.a00 * static_cast<double>(j) + p.a01 * static_cast<double>(y);
-	double yp = p.a10 * static_cast<double>(j) + p.a11 * static_cast<double>(y);
-	double zp = p.a20 * static_cast<double>(j) + p.a21 * static_cast<double>(y);
-	const double r2_3D = xp * xp + yp * yp + zp * zp;
-	if (r2_3D > static_cast<double>(max_r2))
-		return;
-
-	const bool do_trilinear = (is_trilinear || r2_3D < static_cast<double>(min_r2_nn));
-	bool is_neg_x = false;
-	int x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
-	double fx = 0.0, fy = 0.0, fz = 0.0;
-
-	if (do_trilinear)
-	{
-		if (xp < 0.0)
-		{
-			xp = -xp;
-			yp = -yp;
-			zp = -zp;
-			is_neg_x = true;
-		}
-		x0 = static_cast<int>(floor(xp));
-		fx = xp - static_cast<double>(x0);
-		x1 = x0 + 1;
-
-		const double y_fl = floor(yp);
-		fy = yp - y_fl;
-		y0 = static_cast<int>(y_fl) - vol_start_y;
-		y1 = y0 + 1;
-
-		const double z_fl = floor(zp);
-		fz = zp - z_fl;
-		z0 = static_cast<int>(z_fl) - vol_start_z;
-		z1 = z0 + 1;
-
-		// Exact full-volume bounds check
-		if (x0 < 0 || x1 >= vol_xdim || y0 < 0 || y1 >= vol_ydim || z0 < 0 || z1 >= vol_zdim)
-			return;
-		// Early-out if neither z0 nor z1 intersects [z_slab_start, z_slab_end)
-		if (z1 < z_slab_start || z0 >= z_slab_end)
-			return;
-	}
-	else
-	{
-		x0 = recon_round_away_from_zero(xp);
-		int iy0 = recon_round_away_from_zero(yp);
-		int iz0 = recon_round_away_from_zero(zp);
-		if (x0 < 0)
-		{
-			x0 = -x0;
-			iy0 = -iy0;
-			iz0 = -iz0;
-			is_neg_x = true;
-		}
-		y0 = iy0 - vol_start_y;
-		z0 = iz0 - vol_start_z;
-		// Exact full-volume bounds check
-		if (x0 < 0 || x0 >= vol_xdim || y0 < 0 || y0 >= vol_ydim || z0 < 0 || z0 >= vol_zdim)
-			return;
-		// Early-out if zr is outside [z_slab_start, z_slab_end)
-		if (z0 < z_slab_start || z0 >= z_slab_end)
-			return;
-	}
-
-	// Load unnormalized cuFFT output and apply RELION FourierTransformer 1/(s*s) forward normalization
-	cufftDoubleComplex val = d_fft[static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d)];
-	const double inv_n2 = 1.0 / (static_cast<double>(box_size) * static_cast<double>(box_size));
-	val.x *= inv_n2;
-	val.y *= inv_n2;
-
-	// CenterFFTbySign (2D: negate when (i ^ j) & 1)
-	if ((i ^ j) & 1)
-	{
-		val.x = -val.x;
-		val.y = -val.y;
-	}
-
-	// shiftImageInFourierTransform
-	if (p.has_shift)
-	{
-		const double dotp = p.twopi_xshift * static_cast<double>(j) + p.twopi_yshift * static_cast<double>(y);
-		double sb, ca;
-		sincos(dotp, &sb, &ca);
-		const double nr = ca * val.x - sb * val.y;
-		const double ni = ca * val.y + sb * val.x;
-		val.x = nr;
-		val.y = ni;
-	}
-
-	double weight_val = 1.0;
-	if (do_ctf)
-	{
-		const int og = p.og_idx;
-		const bool valid_og = (!do_ignore_optics && og >= 0 && og < num_optics);
-
-		if (valid_og)
-		{
-			if (d_phase_ptrs != NULL)
-			{
-				const cufftDoubleComplex *corr_arr = d_phase_ptrs[og];
-				if (corr_arr != NULL)
-				{
-					const cufftDoubleComplex c = corr_arr[idx2d];
-					const double nr = val.x * c.x - val.y * c.y;
-					const double ni = val.x * c.y + val.y * c.x;
-					val.x = nr;
-					val.y = ni;
-				}
-			}
-			if (d_mtf_ptrs != NULL && d_avg_mtf != NULL)
-			{
-				const double *mtf_arr = d_mtf_ptrs[og];
-				if (mtf_arr != NULL)
-				{
-					const double m = mtf_arr[idx2d];
-					const double am = d_avg_mtf[idx2d];
-					const double scale_mtf = (m > 0.0) ? (am / m) : 1.0;
-					val.x *= scale_mtf;
-					val.y *= scale_mtf;
-				}
-			}
-		}
-
-		double fx_u = static_cast<double>(j) * p.inv_s_angpix;
-		double fy_u = static_cast<double>(y) * p.inv_s_angpix;
-		if (valid_og && d_og_has_mag != NULL && d_og_has_mag[og])
-		{
-			const double *M = &d_og_mag[static_cast<size_t>(og) * 4];
-			const double xd = M[0] * fx_u + M[1] * fy_u;
-			const double yd = M[2] * fx_u + M[3] * fy_u;
-			fx_u = xd;
-			fy_u = yd;
-		}
-		const double u2 = fx_u * fx_u + fy_u * fy_u;
-		double gamma = p.K1_Axx * fx_u * fx_u + p.K1_2Axy * fx_u * fy_u + p.K1_Ayy * fy_u * fy_u
-		             + p.K2 * (u2 * u2) + p.gamma_const;
-		if (valid_og && d_gamma_ptrs != NULL)
-		{
-			const double *g_arr = d_gamma_ptrs[og];
-			if (g_arr != NULL)
-				gamma += g_arr[idx2d];
-		}
-
-		double ctf_val;
-		if (intact_ctf_first_peak && fabs(gamma) < (0.5 * RECON_BP_PI))
-			ctf_val = 1.0;
-		else
-			ctf_val = -sin(gamma);
-
-		if (p.dose >= 0.0)
-		{
-			if (u2 > 0.0)
-			{
-				const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-				ctf_val *= exp(-0.5 * p.dose / d0);
-			}
-		}
-		else if (p.K4 != 0.0)
-		{
-			ctf_val *= exp(p.K4 * u2);
-		}
-
-		if (ctf_phase_flipped)
-			ctf_val = fabs(ctf_val);
-		else if (only_flip_phases)
-			ctf_val = (ctf_val < 0.0) ? -1.0 : 1.0;
-
-		ctf_val *= p.scale;
-		if (fabs(ctf_val) < 1e-8)
-			ctf_val = (ctf_val >= 0.0) ? 1e-8 : -1e-8;
-
-		if (!p.ctf_premultiplied)
-		{
-			val.x *= ctf_val;
-			val.y *= ctf_val;
-		}
-		weight_val = ctf_val * ctf_val;
-	}
-
-	if (do_fom_weighting)
-	{
-		val.x *= p.fom;
-		val.y *= p.fom;
-		weight_val *= p.fom;
-	}
-
+	// Reconstructor zero DC data ONLY (do NOT zero weight_val!)
 	if (i == 0 && j == 0)
 	{
 		val.x = 0.0;
@@ -3717,14 +3055,14 @@ __global__ void k_prepAndBackproject2Dto3D_FP64_Slab(
 		const double mfy = 1.0 - fy;
 		const double mfz = 1.0 - fz;
 
-		if (z0 >= z_slab_start && z0 < z_slab_end)
+		if (!SLAB_MODE || (z0 >= z_slab_start && z0 < z_slab_end))
 		{
 			const double dd000 = mfz * mfy * mfx;
 			const double dd001 = mfz * mfy *  fx;
 			const double dd010 = mfz *  fy * mfx;
 			const double dd011 = mfz *  fy *  fx;
 
-			const size_t z0_loc = static_cast<size_t>(z0 - z_slab_start);
+			const size_t z0_loc = static_cast<size_t>(SLAB_MODE ? (z0 - z_slab_start) : z0);
 			const size_t z0y0 = (z0_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s;
 			const size_t z0y1 = (z0_loc * ydim_s + static_cast<size_t>(y1)) * xdim_s;
 
@@ -3744,14 +3082,14 @@ __global__ void k_prepAndBackproject2Dto3D_FP64_Slab(
 			if (dd011 * weight_val != 0.0) recon_atomic_add_double(&d_weight[idx011], dd011 * weight_val);
 		}
 
-		if (z1 >= z_slab_start && z1 < z_slab_end)
+		if (!SLAB_MODE || (z1 >= z_slab_start && z1 < z_slab_end))
 		{
 			const double dd100 =  fz * mfy * mfx;
 			const double dd101 =  fz * mfy *  fx;
 			const double dd110 =  fz *  fy * mfx;
 			const double dd111 =  fz *  fy *  fx;
 
-			const size_t z1_loc = static_cast<size_t>(z1 - z_slab_start);
+			const size_t z1_loc = static_cast<size_t>(SLAB_MODE ? (z1 - z_slab_start) : z1);
 			const size_t z1y0 = (z1_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s;
 			const size_t z1y1 = (z1_loc * ydim_s + static_cast<size_t>(y1)) * xdim_s;
 
@@ -3773,7 +3111,7 @@ __global__ void k_prepAndBackproject2Dto3D_FP64_Slab(
 	}
 	else
 	{
-		const size_t zr_loc = static_cast<size_t>(z0 - z_slab_start);
+		const size_t zr_loc = static_cast<size_t>(SLAB_MODE ? (z0 - z_slab_start) : z0);
 		const size_t idx = (zr_loc * ydim_s + static_cast<size_t>(y0)) * xdim_s + static_cast<size_t>(x0);
 		recon_atomic_add_complex(&d_data[idx], val.x, val.y);
 		recon_atomic_add_double(&d_weight[idx], weight_val);
@@ -4373,7 +3711,7 @@ bool cudaBackproject2DSubmitSlot(
 
 	if (ctx->num_slabs == 1)
 	{
-		k_prepAndBackproject2Dto3D_FP64<<<grid, threads, 0, ctx->stream>>>(
+		k_prepAndBackproject2Dto3D_FP64<false><<<grid, threads, 0, ctx->stream>>>(
 			ctx->d_fft,
 			ctx->d_params,
 			ctx->d_data,
@@ -4401,11 +3739,13 @@ bool cudaBackproject2DSubmitSlot(
 			ctx->cfg.ctf_phase_flipped,
 			ctx->cfg.only_flip_phases,
 			ctx->cfg.intact_ctf_first_peak,
-			ctx->cfg.do_fom_weighting);
+			ctx->cfg.do_fom_weighting,
+			0,
+			ctx->cfg.vol_zdim);
 	}
 	else
 	{
-		k_prepAndBackproject2Dto3D_FP64_Slab<<<grid, threads, 0, ctx->stream>>>(
+		k_prepAndBackproject2Dto3D_FP64<true><<<grid, threads, 0, ctx->stream>>>(
 			ctx->d_fft,
 			ctx->d_params,
 			ctx->d_data,
@@ -4507,454 +3847,10 @@ bool cudaBackproject2DFinishAndCopy(
 	return cudaBackproject2DFinishSlabAndCopy(ctx, 0, h_data, h_weight, vol_elems);
 }
 
-// -------------------- Exact FP64 GPU Gradient Reconstruction (3D) --------------------
+// -------------------- Complex Double -> Float2 3D Texture Copy --------------------
 
 namespace
 {
-
-struct GradPlanEntry
-{
-	int dev_id = -1;
-	int padoridim = 0;
-	cufftHandle plan_d2z = 0;
-	cufftHandle plan_z2d = 0;
-	size_t ws_d2z = 0;
-	size_t ws_z2d = 0;
-	uint64_t lru_stamp = 0;
-};
-
-struct GradPlanCache
-{
-	std::mutex mtx;
-	std::unordered_map<int, std::vector<GradPlanEntry>> by_dev;
-	uint64_t clock = 0;
-};
-
-static GradPlanCache &getGradPlanCache()
-{
-	// Heap-allocated to avoid cufftDestroy during static teardown after CUDA driver shutdown
-	static GradPlanCache *cache = new GradPlanCache();
-	return *cache;
-}
-
-static bool acquireCachedGradPlans(
-	int dev_id,
-	int padoridim,
-	cufftHandle &out_d2z,
-	cufftHandle &out_z2d,
-	size_t &out_ws_d2z,
-	size_t &out_ws_z2d)
-{
-	GradPlanCache &cache = getGradPlanCache();
-	GradPlanEntry evicted;
-	bool has_evicted = false;
-
-	{
-		std::lock_guard<std::mutex> lk(cache.mtx);
-		std::vector<GradPlanEntry> &entries = cache.by_dev[dev_id];
-
-		for (size_t i = 0; i < entries.size(); i++)
-		{
-			if (entries[i].padoridim == padoridim)
-			{
-				entries[i].lru_stamp = ++cache.clock;
-				out_d2z = entries[i].plan_d2z;
-				out_z2d = entries[i].plan_z2d;
-				out_ws_d2z = entries[i].ws_d2z;
-				out_ws_z2d = entries[i].ws_z2d;
-				return true;
-			}
-		}
-
-		const int out_x = padoridim / 2 + 1;
-		const int real_pitch = 2 * out_x;
-		long long int n[3] = {padoridim, padoridim, padoridim};
-		long long int r_embed[3] = {padoridim, padoridim, real_pitch};
-		long long int c_embed[3] = {padoridim, padoridim, out_x};
-		const long long int rdist = static_cast<long long int>(padoridim) * static_cast<long long int>(padoridim) * static_cast<long long int>(real_pitch);
-		const long long int cdist = static_cast<long long int>(padoridim) * static_cast<long long int>(padoridim) * static_cast<long long int>(out_x);
-
-		GradPlanEntry entry;
-		entry.dev_id = dev_id;
-		entry.padoridim = padoridim;
-
-		if (cufftCreate(&entry.plan_d2z) != CUFFT_SUCCESS)
-			return false;
-		if (cufftSetAutoAllocation(entry.plan_d2z, 0) != CUFFT_SUCCESS ||
-			cufftMakePlanMany64(entry.plan_d2z, 3, n, r_embed, 1, rdist, c_embed, 1, cdist, CUFFT_D2Z, 1, &entry.ws_d2z) != CUFFT_SUCCESS)
-		{
-			cufftDestroy(entry.plan_d2z);
-			return false;
-		}
-
-		if (cufftCreate(&entry.plan_z2d) != CUFFT_SUCCESS)
-		{
-			cufftDestroy(entry.plan_d2z);
-			return false;
-		}
-		if (cufftSetAutoAllocation(entry.plan_z2d, 0) != CUFFT_SUCCESS ||
-			cufftMakePlanMany64(entry.plan_z2d, 3, n, c_embed, 1, cdist, r_embed, 1, rdist, CUFFT_Z2D, 1, &entry.ws_z2d) != CUFFT_SUCCESS)
-		{
-			cufftDestroy(entry.plan_z2d);
-			cufftDestroy(entry.plan_d2z);
-			return false;
-		}
-
-		// Keep per-device cache bounded (<= 4 lightweight plan pairs per dev_id, never holding d_work).
-		// Each dev_id is serialized by CudaDeviceSemGuard so eviction only affects this device.
-		if (entries.size() >= 4)
-		{
-			size_t victim = 0;
-			for (size_t i = 1; i < entries.size(); i++)
-			{
-				if (entries[i].lru_stamp < entries[victim].lru_stamp)
-					victim = i;
-			}
-			evicted = entries[victim];
-			entries.erase(entries.begin() + victim);
-			has_evicted = true;
-		}
-
-		entry.lru_stamp = ++cache.clock;
-		entries.push_back(entry);
-
-		out_d2z = entry.plan_d2z;
-		out_z2d = entry.plan_z2d;
-		out_ws_d2z = entry.ws_d2z;
-		out_ws_z2d = entry.ws_z2d;
-	}
-
-	if (has_evicted)
-	{
-		// Active device is already dev_id (under ScopedCudaDeviceGuard + CudaDeviceSemGuard)
-		cudaDeviceSynchronize();
-		cufftDestroy(evicted.plan_d2z);
-		cufftDestroy(evicted.plan_z2d);
-		cudaGetLastError();
-	}
-
-	return true;
-}
-
-// Centered real-space pad from (ori_size^3) into in-place cuFFT buffer (padoridim, padoridim, real_pitch).
-// Exact match to Projector::computeFourierTransformMap XmippOrigin padding for both --pad 1 and --pad 2.
-__global__ void k_padVolToPaddedReal3D(
-	const double * __restrict__ d_vol,
-	double * __restrict__ d_Mpad,
-	int ori_size,
-	int padoridim,
-	int real_pitch)
-{
-	const int off = padoridim / 2 - ori_size / 2;
-	const size_t total = static_cast<size_t>(ori_size) * static_cast<size_t>(ori_size) * static_cast<size_t>(ori_size);
-	const size_t plane = static_cast<size_t>(ori_size) * static_cast<size_t>(ori_size);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int oz = static_cast<int>(idx / plane);
-		const size_t rem = idx - static_cast<size_t>(oz) * plane;
-		const int oy = static_cast<int>(rem / static_cast<size_t>(ori_size));
-		const int ox = static_cast<int>(rem - static_cast<size_t>(oy) * static_cast<size_t>(ori_size));
-
-		const int pz = oz + off;
-		const int py = oy + off;
-		const int px = ox + off;
-		const size_t dst_idx = (static_cast<size_t>(pz) * static_cast<size_t>(padoridim) + static_cast<size_t>(py))
-		                     * static_cast<size_t>(real_pitch) + static_cast<size_t>(px);
-		d_Mpad[dst_idx] = d_vol[idx];
-	}
-}
-
-// Fused CenterFFTbySign + scale (normfft / padoridim^3) + centered extract (r2 <= max_r2) into d_PPref.
-// d_PPref must be zero-initialized before launch.
-__global__ void k_gradExtractCentered3D(
-	const cufftDoubleComplex * __restrict__ d_Faux,
-	cufftDoubleComplex * __restrict__ d_PPref,
-	int padoridim,
-	int pad_size,
-	int max_r2,
-	double combined_scale)
-{
-	const int faux_x = padoridim / 2 + 1;
-	const int ppref_x = pad_size / 2 + 1;
-	const int pad_half = pad_size / 2;
-	const size_t faux_xy = static_cast<size_t>(padoridim) * static_cast<size_t>(faux_x);
-	const size_t ppref_xy = static_cast<size_t>(pad_size) * static_cast<size_t>(ppref_x);
-
-	const int max_r = static_cast<int>(floor(sqrt(static_cast<double>(max_r2))));
-	const int neg_lim = padoridim - faux_x;
-	const int pos_lim = faux_x - 1;
-	const int kp_min = -((max_r < neg_lim) ? max_r : neg_lim);
-	const int kp_max =  ((max_r < pos_lim) ? max_r : pos_lim);
-	const int ip_min = -((max_r < neg_lim) ? max_r : neg_lim);
-	const int ip_max =  ((max_r < pos_lim) ? max_r : pos_lim);
-	const int jp_max =  ((max_r < pos_lim) ? max_r : pos_lim);
-
-	const int nk = kp_max - kp_min + 1;
-	const int ni = ip_max - ip_min + 1;
-	const int nj = jp_max + 1;
-	if (nk <= 0 || ni <= 0 || nj <= 0)
-		return;
-
-	const size_t box_total = static_cast<size_t>(nk) * static_cast<size_t>(ni) * static_cast<size_t>(nj);
-	const size_t plane_ij = static_cast<size_t>(ni) * static_cast<size_t>(nj);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t linear = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; linear < box_total; linear += stride)
-	{
-		const int kk = static_cast<int>(linear / plane_ij);
-		const size_t rem = linear - static_cast<size_t>(kk) * plane_ij;
-		const int ii = static_cast<int>(rem / static_cast<size_t>(nj));
-		const int jp = static_cast<int>(rem - static_cast<size_t>(ii) * static_cast<size_t>(nj));
-
-		const int kp = kp_min + kk;
-		const int ip = ip_min + ii;
-		const long long r2 = static_cast<long long>(kp) * kp + static_cast<long long>(ip) * ip + static_cast<long long>(jp) * jp;
-		if (r2 > static_cast<long long>(max_r2))
-			continue;
-
-		const int dz = kp + pad_half;
-		const int dy = ip + pad_half;
-		if (dz < 0 || dz >= pad_size || dy < 0 || dy >= pad_size || jp >= ppref_x)
-			continue;
-
-		const int idz = (kp < 0) ? (kp + padoridim) : kp;
-		const int idy = (ip < 0) ? (ip + padoridim) : ip;
-		const size_t src_idx = static_cast<size_t>(idz) * faux_xy + static_cast<size_t>(idy) * static_cast<size_t>(faux_x) + static_cast<size_t>(jp);
-
-		cufftDoubleComplex val = d_Faux[src_idx];
-		const double sign = (((jp + idy + idz) & 1) != 0) ? -1.0 : 1.0;
-		const double mult = combined_scale * sign;
-		val.x *= mult;
-		val.y *= mult;
-
-		const size_t dst_idx = static_cast<size_t>(dz) * ppref_xy + static_cast<size_t>(dy) * static_cast<size_t>(ppref_x) + static_cast<size_t>(jp);
-		d_PPref[dst_idx] = val;
-	}
-}
-
-// Exact FP64 prev_power histogram summing amplitude hypot(re, im) for r2 < max_r2 (strict <).
-__global__ void k_gradPrevPower3D(
-	const cufftDoubleComplex * __restrict__ d_PPref,
-	double * __restrict__ d_prev_power,
-	double * __restrict__ d_counter,
-	int pad_size,
-	int max_r2,
-	double padding_factor,
-	int spec_len,
-	bool use_smem)
-{
-	extern __shared__ double smem_hist[];
-	double *s_prev = smem_hist;
-	double *s_cnt = smem_hist + spec_len;
-
-	if (use_smem)
-	{
-		for (int s = threadIdx.x; s < spec_len; s += blockDim.x)
-		{
-			s_prev[s] = 0.0;
-			s_cnt[s] = 0.0;
-		}
-		__syncthreads();
-	}
-
-	const int ppref_x = pad_size / 2 + 1;
-	const int pad_half = pad_size / 2;
-	const size_t ppref_xy = static_cast<size_t>(pad_size) * static_cast<size_t>(ppref_x);
-	const size_t total = static_cast<size_t>(pad_size) * ppref_xy;
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int oz = static_cast<int>(idx / ppref_xy);
-		const size_t rem = idx - static_cast<size_t>(oz) * ppref_xy;
-		const int oy = static_cast<int>(rem / static_cast<size_t>(ppref_x));
-		const int ox = static_cast<int>(rem - static_cast<size_t>(oy) * static_cast<size_t>(ppref_x));
-
-		const int k = oz - pad_half;
-		const int i = oy - pad_half;
-		const int j = ox;
-		const long long r2 = static_cast<long long>(k) * k + static_cast<long long>(i) * i + static_cast<long long>(j) * j;
-		if (r2 < static_cast<long long>(max_r2))
-		{
-			const double sf = sqrt(static_cast<double>(r2)) / padding_factor;
-			const int ires = (sf > 0.0) ? static_cast<int>(sf + 0.5) : 0;
-			if (ires >= 0 && ires < spec_len)
-			{
-				const cufftDoubleComplex c = d_PPref[idx];
-				const double amp = hypot(c.x, c.y);
-				if (use_smem)
-				{
-					recon_atomic_add_double(&s_prev[ires], amp);
-					recon_atomic_add_double(&s_cnt[ires], 1.0);
-				}
-				else
-				{
-					recon_atomic_add_double(&d_prev_power[ires], amp);
-					recon_atomic_add_double(&d_counter[ires], 1.0);
-				}
-			}
-		}
-	}
-
-	if (use_smem)
-	{
-		__syncthreads();
-		for (int s = threadIdx.x; s < spec_len; s += blockDim.x)
-		{
-			if (s_prev[s] != 0.0)
-				recon_atomic_add_double(&d_prev_power[s], s_prev[s]);
-			if (s_cnt[s] != 0.0)
-				recon_atomic_add_double(&d_counter[s], s_cnt[s]);
-		}
-	}
-}
-
-// Gradient update kernel for strict r2 < max_r2 (leaves r2 == max_r2 untouched).
-__global__ void k_gradUpdate3D(
-	cufftDoubleComplex * __restrict__ d_PPref,
-	const cufftDoubleComplex * __restrict__ d_grad,
-	const double * __restrict__ d_fsc_est,
-	int fsc_est_len,
-	int pad_size,
-	int max_r2,
-	double padding_factor,
-	double grad_stepsize,
-	double eff_tau2_fudge)
-{
-	const int ppref_x = pad_size / 2 + 1;
-	const int pad_half = pad_size / 2;
-	const size_t ppref_xy = static_cast<size_t>(pad_size) * static_cast<size_t>(ppref_x);
-	const size_t total = static_cast<size_t>(pad_size) * ppref_xy;
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int oz = static_cast<int>(idx / ppref_xy);
-		const size_t rem = idx - static_cast<size_t>(oz) * ppref_xy;
-		const int oy = static_cast<int>(rem / static_cast<size_t>(ppref_x));
-		const int ox = static_cast<int>(rem - static_cast<size_t>(oy) * static_cast<size_t>(ppref_x));
-
-		const int k = oz - pad_half;
-		const int i = oy - pad_half;
-		const int j = ox;
-		const long long r2 = static_cast<long long>(k) * k + static_cast<long long>(i) * i + static_cast<long long>(j) * j;
-		if (r2 < static_cast<long long>(max_r2))
-		{
-			const double sf = sqrt(static_cast<double>(r2)) / padding_factor;
-			const int ires = (sf > 0.0) ? static_cast<int>(sf + 0.5) : 0;
-			const double fsc = (ires >= 0 && ires < fsc_est_len) ? d_fsc_est[ires] : 0.0;
-			const double decay = (1.0 - fsc) / eff_tau2_fudge;
-			const cufftDoubleComplex g = d_grad[idx];
-			cufftDoubleComplex p = d_PPref[idx];
-			const double fg_x = fsc * g.x - decay * p.x;
-			const double fg_y = fsc * g.y - decay * p.y;
-			p.x += grad_stepsize * fg_x;
-			p.y += grad_stepsize * fg_y;
-			d_PPref[idx] = p;
-		}
-	}
-}
-
-// Fused decenter (r2 <= max_r2) + windowFourierTransform upsize (out_x > in_x) + CenterFFTbySign.
-// d_out must be zero-initialized before launch.
-__global__ void k_decenterUpsizeAndCenterSign3D(
-	const cufftDoubleComplex * __restrict__ d_PPref,
-	cufftDoubleComplex * __restrict__ d_out,
-	int pad_size,
-	int in_x,
-	int padoridim,
-	int out_x,
-	int max_r2)
-{
-	const int pad_half = pad_size / 2;
-	const long long win_r2 = static_cast<long long>(in_x - 1) * static_cast<long long>(in_x - 1);
-	const long long lim_r2 = (static_cast<long long>(max_r2) < win_r2) ? static_cast<long long>(max_r2) : win_r2;
-	const size_t in_xy = static_cast<size_t>(pad_size) * static_cast<size_t>(in_x);
-	const size_t total = static_cast<size_t>(pad_size) * in_xy;
-	const size_t out_xy = static_cast<size_t>(padoridim) * static_cast<size_t>(out_x);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int k = static_cast<int>(idx / in_xy);
-		const size_t rem = idx - static_cast<size_t>(k) * in_xy;
-		const int i = static_cast<int>(rem / static_cast<size_t>(in_x));
-		const int j = static_cast<int>(rem - static_cast<size_t>(i) * static_cast<size_t>(in_x));
-
-		const int kp = (k < in_x) ? k : (k - pad_size);
-		const int ip = (i < in_x) ? i : (i - pad_size);
-		const long long r2 = static_cast<long long>(kp) * kp + static_cast<long long>(ip) * ip + static_cast<long long>(j) * j;
-		if (r2 <= lim_r2)
-		{
-			const int sz = kp + pad_half;
-			const int sy = ip + pad_half;
-			const size_t src_idx = static_cast<size_t>(sz) * in_xy + static_cast<size_t>(sy) * static_cast<size_t>(in_x) + static_cast<size_t>(j);
-			cufftDoubleComplex v = d_PPref[src_idx];
-
-			const int ok = (kp < 0) ? (kp + padoridim) : kp;
-			const int oi = (ip < 0) ? (ip + padoridim) : ip;
-			if (((ok + oi + j) & 1) != 0)
-			{
-				v.x = -v.x;
-				v.y = -v.y;
-			}
-			const size_t oidx = static_cast<size_t>(ok) * out_xy + static_cast<size_t>(oi) * static_cast<size_t>(out_x) + static_cast<size_t>(j);
-			d_out[oidx] = v;
-		}
-	}
-}
-
-// Fused decenter (r2 <= max_r2) + windowFourierTransform downsize/equal (out_x <= in_x) + CenterFFTbySign.
-__global__ void k_decenterDownsizeAndCenterSign3D(
-	const cufftDoubleComplex * __restrict__ d_PPref,
-	cufftDoubleComplex * __restrict__ d_out,
-	int pad_size,
-	int in_x,
-	int padoridim,
-	int out_x,
-	int max_r2)
-{
-	const int pad_half = pad_size / 2;
-	const int neg_lim = -(pad_size - in_x);
-	const size_t in_xy = static_cast<size_t>(pad_size) * static_cast<size_t>(in_x);
-	const size_t out_xy = static_cast<size_t>(padoridim) * static_cast<size_t>(out_x);
-	const size_t total = static_cast<size_t>(padoridim) * out_xy;
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int k = static_cast<int>(idx / out_xy);
-		const size_t rem = idx - static_cast<size_t>(k) * out_xy;
-		const int i = static_cast<int>(rem / static_cast<size_t>(out_x));
-		const int j = static_cast<int>(rem - static_cast<size_t>(i) * static_cast<size_t>(out_x));
-
-		const int kp = (k < out_x) ? k : (k - padoridim);
-		const int ip = (i < out_x) ? i : (i - padoridim);
-		const long long r2 = static_cast<long long>(kp) * kp + static_cast<long long>(ip) * ip + static_cast<long long>(j) * j;
-
-		cufftDoubleComplex v;
-		v.x = 0.0;
-		v.y = 0.0;
-		if (r2 <= static_cast<long long>(max_r2) &&
-			kp >= neg_lim && kp < in_x &&
-			ip >= neg_lim && ip < in_x &&
-			j < in_x)
-		{
-			const int sz = kp + pad_half;
-			const int sy = ip + pad_half;
-			const size_t src_idx = static_cast<size_t>(sz) * in_xy + static_cast<size_t>(sy) * static_cast<size_t>(in_x) + static_cast<size_t>(j);
-			v = d_PPref[src_idx];
-			if (((k + i + j) & 1) != 0)
-			{
-				v.x = -v.x;
-				v.y = -v.y;
-			}
-		}
-		d_out[idx] = v;
-	}
-}
 
 __global__ void k_convertDouble2ToFloat2(
 	const double2 * __restrict__ d_src,
@@ -4970,380 +3866,6 @@ __global__ void k_convertDouble2ToFloat2(
 }
 
 } // anonymous namespace
-
-bool cudaReconstructGrad3D(
-	const RFLOAT *h_vol_in,
-	const Complex *h_grad_data,
-	int ori_size,
-	int pad_size,
-	int padoridim,
-	double padding_factor,
-	double normfft,
-	int max_r2,
-	int r_max,
-	double grad_stepsize,
-	double tau2_fudge,
-	bool use_fsc,
-	const RFLOAT *h_fsc_spectrum,
-	int fsc_len,
-	const RFLOAT *h_mom1_noise_power,
-	int mom1_noise_len,
-	RFLOAT *h_vol_out,
-	int gpu_dev_id,
-	size_t min_free_bytes)
-{
-	(void)r_max;
-	if (ori_size <= 0 || pad_size <= 0 || (pad_size & 1) == 0 || padoridim <= 0 || padoridim < ori_size || (padoridim & 1) != 0 ||
-		max_r2 < 0 || padding_factor <= 0.0 || normfft == 0.0 ||
-		h_vol_in == NULL || h_grad_data == NULL || h_vol_out == NULL)
-		return false;
-	if (use_fsc && (h_fsc_spectrum == NULL || fsc_len <= 0 || tau2_fudge == 0.0))
-		return false;
-	if (!use_fsc && mom1_noise_len > 0 && (h_mom1_noise_power == NULL || h_fsc_spectrum == NULL || fsc_len <= 0))
-		return false;
-	if (isGpuReconstructDisabled())
-		return false;
-
-	CudaDeviceSemGuard sem_guard;
-	if (!sem_guard.lock(gpu_dev_id))
-		return false;
-
-	ScopedCudaDeviceGuard dev_guard(true, gpu_dev_id);
-	if (!dev_guard.ok())
-		return false;
-
-	cufftHandle plan_d2z = 0, plan_z2d = 0;
-	size_t ws_d2z = 0, ws_z2d = 0;
-	if (!acquireCachedGradPlans(gpu_dev_id, padoridim, plan_d2z, plan_z2d, ws_d2z, ws_z2d))
-	{
-		cudaGetLastError();
-		return false;
-	}
-
-	const int in_x = pad_size / 2 + 1;
-	const int out_x = padoridim / 2 + 1;
-	const int real_pitch = 2 * out_x;
-	const int spec_len = ori_size / 2 + 1;
-
-	const size_t vol_elems = static_cast<size_t>(ori_size) * static_cast<size_t>(ori_size) * static_cast<size_t>(ori_size);
-	const size_t pad_c_elems = static_cast<size_t>(padoridim) * static_cast<size_t>(padoridim) * static_cast<size_t>(out_x);
-	const size_t ppref_elems = static_cast<size_t>(pad_size) * static_cast<size_t>(pad_size) * static_cast<size_t>(in_x);
-
-	const size_t vol_bytes = vol_elems * sizeof(double);
-	const size_t buf_bytes = pad_c_elems * sizeof(cufftDoubleComplex);
-	const size_t ppref_bytes = ppref_elems * sizeof(cufftDoubleComplex);
-	const size_t spec_bytes = static_cast<size_t>(spec_len) * sizeof(double);
-
-	// Phased peak VRAM calculation
-	const size_t peak_s1 = std::max<size_t>(vol_bytes + buf_bytes, buf_bytes + ws_d2z);
-	const size_t peak_s2 = buf_bytes + ppref_bytes;
-	const size_t peak_s3 = ppref_bytes + ppref_bytes + spec_bytes;
-	const size_t peak_s4 = std::max<size_t>(buf_bytes + ws_z2d, buf_bytes + vol_bytes + static_cast<size_t>(64));
-	const size_t peak_req = std::max<size_t>(std::max<size_t>(peak_s1, peak_s2), std::max<size_t>(peak_s3, peak_s4));
-	const size_t base_margin = 512ULL << 20;
-
-	size_t mem_free = 0, mem_tot = 0;
-	const bool vram_ok = (cudaMemGetInfo(&mem_free, &mem_tot) == cudaSuccess)
-	                  && (mem_free > base_margin)
-	                  && ((mem_free - base_margin) > min_free_bytes)
-	                  && ((mem_free - base_margin - min_free_bytes) > peak_req);
-	if (!vram_ok)
-	{
-		cudaGetLastError();
-		return false;
-	}
-
-	double *d_vol = NULL;
-	cufftDoubleComplex *d_buf = NULL;
-	cufftDoubleComplex *d_PPref = NULL;
-	cufftDoubleComplex *d_grad = NULL;
-	void *d_work = NULL;
-	double *d_prev_power = NULL;
-	double *d_counter = NULL;
-	double *d_fsc_est = NULL;
-	double *d_bg_accum = NULL;
-	double *d_vol_out = NULL;
-
-	auto cleanup = [&]()
-	{
-		cudaDeviceSynchronize();
-		if (d_vol_out) { cudaFree(d_vol_out); d_vol_out = NULL; }
-		if (d_bg_accum) { cudaFree(d_bg_accum); d_bg_accum = NULL; }
-		if (d_fsc_est) { cudaFree(d_fsc_est); d_fsc_est = NULL; }
-		if (d_counter) { cudaFree(d_counter); d_counter = NULL; }
-		if (d_prev_power) { cudaFree(d_prev_power); d_prev_power = NULL; }
-		if (d_work) { cudaFree(d_work); d_work = NULL; }
-		if (d_grad) { cudaFree(d_grad); d_grad = NULL; }
-		if (d_PPref) { cudaFree(d_PPref); d_PPref = NULL; }
-		if (d_buf) { cudaFree(d_buf); d_buf = NULL; }
-		if (d_vol) { cudaFree(d_vol); d_vol = NULL; }
-		cudaGetLastError();
-	};
-
-	const int threads = 256;
-
-	// Stage 1: Upload h_vol_in -> centered pad into d_buf -> free d_vol -> in-place CUFFT_D2Z
-	if (cudaMalloc(&d_vol, vol_bytes) != cudaSuccess ||
-		cudaMalloc(&d_buf, buf_bytes) != cudaSuccess ||
-		cudaMemset(d_buf, 0, buf_bytes) != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-
-	if (sizeof(RFLOAT) == sizeof(double))
-	{
-		if (cudaMemcpy(d_vol, h_vol_in, vol_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-	}
-	else
-	{
-		std::vector<double> tmp_vol(vol_elems);
-		for (size_t i = 0; i < vol_elems; i++)
-			tmp_vol[i] = static_cast<double>(h_vol_in[i]);
-		if (cudaMemcpy(d_vol, tmp_vol.data(), vol_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-	}
-
-	const int blocks_vol = static_cast<int>(std::min<size_t>((vol_elems + threads - 1) / threads, 65535ULL));
-	k_padVolToPaddedReal3D<<<blocks_vol, threads>>>(d_vol, reinterpret_cast<double *>(d_buf), ori_size, padoridim, real_pitch);
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	cudaFree(d_vol);
-	d_vol = NULL;
-
-	if (ws_d2z > 0)
-	{
-		if (cudaMalloc(&d_work, ws_d2z) != cudaSuccess ||
-			cufftSetWorkArea(plan_d2z, d_work) != CUFFT_SUCCESS)
-		{
-			cleanup();
-			return false;
-		}
-	}
-	if (cufftExecD2Z(plan_d2z, reinterpret_cast<cufftDoubleReal *>(d_buf), d_buf) != CUFFT_SUCCESS ||
-		cudaDeviceSynchronize() != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-	if (d_work) { cudaFree(d_work); d_work = NULL; }
-
-	// Stage 2: Fused CenterFFTbySign + scale(normfft / Mpad_size) + centered extract (r2 <= max_r2) into d_PPref
-	if (cudaMalloc(&d_PPref, ppref_bytes) != cudaSuccess ||
-		cudaMemset(d_PPref, 0, ppref_bytes) != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-
-	const double mpad_size = static_cast<double>(padoridim) * static_cast<double>(padoridim) * static_cast<double>(padoridim);
-	const double combined_scale = normfft / mpad_size;
-	k_gradExtractCentered3D<<<512, threads>>>(d_buf, d_PPref, padoridim, pad_size, max_r2, combined_scale);
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	// Free d_buf during gradient update to minimize peak VRAM
-	cudaFree(d_buf);
-	d_buf = NULL;
-
-	// Stage 3: Compute fsc_estimate (exact FP64 parity with BackProjector::reconstructGrad)
-	std::vector<double> h_fsc_est;
-	double eff_tau2_fudge = tau2_fudge;
-	if (!use_fsc)
-	{
-		h_fsc_est.assign(static_cast<size_t>(spec_len), 0.0);
-		if (mom1_noise_len > 0)
-		{
-			if (cudaMalloc(&d_prev_power, spec_bytes) != cudaSuccess ||
-				cudaMalloc(&d_counter, spec_bytes) != cudaSuccess ||
-				cudaMemset(d_prev_power, 0, spec_bytes) != cudaSuccess ||
-				cudaMemset(d_counter, 0, spec_bytes) != cudaSuccess)
-			{
-				cleanup();
-				return false;
-			}
-
-			const bool use_smem = (spec_len > 0 && spec_len <= 1024);
-			const size_t smem_bytes = use_smem ? (2ULL * static_cast<size_t>(spec_len) * sizeof(double)) : 0ULL;
-			k_gradPrevPower3D<<<512, threads, smem_bytes>>>(
-				d_PPref, d_prev_power, d_counter, pad_size, max_r2, padding_factor, spec_len, use_smem);
-			if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-			std::vector<double> h_prev_power(static_cast<size_t>(spec_len), 0.0);
-			std::vector<double> h_counter(static_cast<size_t>(spec_len), 0.0);
-			if (cudaMemcpy(h_prev_power.data(), d_prev_power, spec_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-				cudaMemcpy(h_counter.data(), d_counter, spec_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-			{
-				cleanup();
-				return false;
-			}
-			cudaFree(d_prev_power); d_prev_power = NULL;
-			cudaFree(d_counter);    d_counter = NULL;
-
-			for (int i = 0; i < spec_len; i++)
-			{
-				if (h_counter[i] > 0.0)
-				{
-					const double prev = h_prev_power[i] / h_counter[i];
-					double snr = 0.0;
-					if (i < mom1_noise_len && static_cast<double>(h_mom1_noise_power[i]) > 0.0)
-						snr = 2.0 * tau2_fudge * prev / static_cast<double>(h_mom1_noise_power[i]);
-					const double f = snr / (1.0 + snr);
-					const double fsc_spec_i = (i < fsc_len) ? static_cast<double>(h_fsc_spectrum[i]) : 0.0;
-					const double f_max = (f > fsc_spec_i) ? f : fsc_spec_i;
-					h_fsc_est[i] = (f_max < 1.0) ? f_max : 1.0;
-				}
-			}
-		}
-		else
-		{
-			h_fsc_est.assign(static_cast<size_t>(spec_len), 1.0);
-		}
-		eff_tau2_fudge = 1.0;
-	}
-	else
-	{
-		h_fsc_est.resize(static_cast<size_t>(fsc_len));
-		for (int i = 0; i < fsc_len; i++)
-			h_fsc_est[i] = static_cast<double>(h_fsc_spectrum[i]);
-	}
-
-	const int fsc_est_len = static_cast<int>(h_fsc_est.size());
-	const size_t fsc_est_bytes = h_fsc_est.size() * sizeof(double);
-
-	// Stage 4: Upload d_grad and d_fsc_est -> gradient update kernel for strict r2 < max_r2
-	if (cudaMalloc(&d_grad, ppref_bytes) != cudaSuccess ||
-		cudaMalloc(&d_fsc_est, fsc_est_bytes) != cudaSuccess ||
-		cudaMemcpy(d_fsc_est, h_fsc_est.data(), fsc_est_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-
-	if (sizeof(Complex) == sizeof(cufftDoubleComplex))
-	{
-		if (cudaMemcpy(d_grad, h_grad_data, ppref_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-	}
-	else
-	{
-		std::vector<cufftDoubleComplex> tmp_g(ppref_elems);
-		for (size_t i = 0; i < ppref_elems; i++)
-		{
-			tmp_g[i].x = static_cast<double>(h_grad_data[i].real);
-			tmp_g[i].y = static_cast<double>(h_grad_data[i].imag);
-		}
-		if (cudaMemcpy(d_grad, tmp_g.data(), ppref_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-	}
-
-	const int blocks_ppref = static_cast<int>(std::min<size_t>((ppref_elems + threads - 1) / threads, 65535ULL));
-	k_gradUpdate3D<<<blocks_ppref, threads>>>(
-		d_PPref, d_grad, d_fsc_est, fsc_est_len, pad_size, max_r2, padding_factor, grad_stepsize, eff_tau2_fudge);
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	cudaFree(d_grad);    d_grad = NULL;
-	cudaFree(d_fsc_est); d_fsc_est = NULL;
-
-	// Stage 5: Decenter (r2 <= max_r2) + windowFourierTransform + CenterFFTbySign into d_buf -> free d_PPref
-	if (cudaMalloc(&d_buf, buf_bytes) != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-	if (out_x > in_x)
-	{
-		if (cudaMemset(d_buf, 0, buf_bytes) != cudaSuccess) { cleanup(); return false; }
-		k_decenterUpsizeAndCenterSign3D<<<blocks_ppref, threads>>>(d_PPref, d_buf, pad_size, in_x, padoridim, out_x, max_r2);
-	}
-	else
-	{
-		const int blocks_out = static_cast<int>(std::min<size_t>((pad_c_elems + threads - 1) / threads, 65535ULL));
-		k_decenterDownsizeAndCenterSign3D<<<blocks_out, threads>>>(d_PPref, d_buf, pad_size, in_x, padoridim, out_x, max_r2);
-	}
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	cudaFree(d_PPref);
-	d_PPref = NULL;
-
-	// Stage 6: In-place CUFFT_Z2D -> free d_work
-	if (ws_z2d > 0)
-	{
-		if (cudaMalloc(&d_work, ws_z2d) != cudaSuccess ||
-			cufftSetWorkArea(plan_z2d, d_work) != CUFFT_SUCCESS)
-		{
-			cleanup();
-			return false;
-		}
-	}
-	if (cufftExecZ2D(plan_z2d, d_buf, reinterpret_cast<cufftDoubleReal *>(d_buf)) != CUFFT_SUCCESS ||
-		cudaDeviceSynchronize() != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-	if (d_work) { cudaFree(d_work); d_work = NULL; }
-
-	// Stage 7: Reuse Phase B exact FP64 softMaskOutsideMap + window + 1/normfft with do_gridding_correct = false
-	if (cudaMalloc(&d_bg_accum, 2 * sizeof(double)) != cudaSuccess ||
-		cudaMemset(d_bg_accum, 0, 2 * sizeof(double)) != cudaSuccess ||
-		cudaMalloc(&d_vol_out, vol_bytes) != cudaSuccess)
-	{
-		cleanup();
-		return false;
-	}
-
-	const double inv_normfft = 1.0 / normfft;
-	const double inv_norm_grid = 1.0 / (static_cast<double>(ori_size) * padding_factor);
-	const int blocks_reduce = static_cast<int>(std::min<size_t>((vol_elems + threads - 1) / threads, 512ULL));
-
-	k_softMaskBgReduce3D<<<blocks_reduce, threads>>>(
-		reinterpret_cast<const double *>(d_buf), padoridim, real_pitch, ori_size, inv_normfft, d_bg_accum);
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	k_windowSoftMaskAndGridCorrect3D<<<blocks_vol, threads>>>(
-		reinterpret_cast<const double *>(d_buf), d_vol_out, padoridim, real_pitch, ori_size,
-		inv_normfft, d_bg_accum, inv_norm_grid, false, false);
-	if (cudaGetLastError() != cudaSuccess) { cleanup(); return false; }
-
-	// Stage 8: D2H into h_vol_out only after all GPU stages succeeded (preserving h_vol_out on fallback)
-	if (sizeof(RFLOAT) == sizeof(double))
-	{
-		if (cudaMemcpy(h_vol_out, d_vol_out, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaDeviceSynchronize() != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-	}
-	else
-	{
-		std::vector<double> tmp_out(vol_elems);
-		if (cudaMemcpy(tmp_out.data(), d_vol_out, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaDeviceSynchronize() != cudaSuccess)
-		{
-			cleanup();
-			return false;
-		}
-		for (size_t i = 0; i < vol_elems; i++)
-			h_vol_out[i] = static_cast<RFLOAT>(tmp_out[i]);
-	}
-
-	cleanup();
-	return true;
-}
 
 bool cudaConvertComplexDoubleToFloat2AndCopy3DArray(
 	const Complex *d_src,

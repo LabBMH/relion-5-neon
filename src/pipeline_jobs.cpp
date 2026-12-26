@@ -825,13 +825,7 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 				emitted_job_env = true;
 				for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
 				{
-					std::string kclean;
-					for (size_t ci = 0; ci < eit->first.size(); ci++)
-					{
-						unsigned char ch = (unsigned char)eit->first[ci];
-						if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
-							kclean.push_back((char)ch);
-					}
+					const std::string kclean = neon_env::sanitizeEnvKey(eit->first);
 					const std::string vquoted = neon_env::shellSingleQuote(eit->second);
 					if (!kclean.empty() && vquoted.size() > 2)
 					{
@@ -1001,24 +995,7 @@ bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::st
 	else
 	{
 		// Build POSIX shell-agnostic env prefix for any per-job Neon environment variables
-		std::string env_prefix;
-		for (std::map<std::string, std::string>::const_iterator eit = job_env_vars.begin(); eit != job_env_vars.end(); ++eit)
-		{
-			std::string kclean;
-			for (size_t ci = 0; ci < eit->first.size(); ci++)
-			{
-				unsigned char ch = (unsigned char)eit->first[ci];
-				if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
-					kclean.push_back((char)ch);
-			}
-			const std::string vquoted = neon_env::shellSingleQuote(eit->second);
-			if (!kclean.empty() && vquoted.size() > 2)
-			{
-				if (env_prefix.empty())
-					env_prefix = "env ";
-				env_prefix += kclean + "=" + vquoted + " ";
-			}
-		}
+		const std::string env_prefix = neon_env::formatEnvPrefix(job_env_vars);
 
 		// If there are multiple commands, then join them all on a single line (final_command)
 		// Also add mpirun in front of those commands that have relion_ and _mpi` in it (if no submission via the queue is done)

@@ -35,7 +35,6 @@ namespace
 {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kCacheSelfCheckTol = 1e-11;
 
 inline const char* cacheTierName(CtfRefineCacheTier tier)
 {
@@ -585,14 +584,13 @@ __device__ __forceinline__ float computeCtfUnscaledLdg(
 }
 
 // -----------------------------------------------------------------------------
-// Cache Precomputation Kernel (Tier A: d_zobs_cache + d_prd_cache; Tier B: d_zobs_cache)
+// Cache Precomputation Kernel (d_zobs_cache + d_prd_cache)
 // - d_zobs_cache: 1/s-normalized, FP64-phase-shifted observed Fourier slices
 //   (DC intact, NO phaseShift so updateScale uses it directly).
-// - d_prd_cache (Tier A): unmodulated, dose-weighted, strictly OwnHalf d_ref[g->hs]
+// - d_prd_cache: unmodulated, dose-weighted, strictly OwnHalf d_ref[g->hs]
 //   3D trilinear forward projection (DC intact, NO xRanges zeroing).
 // -----------------------------------------------------------------------------
 
-template <bool CachePrd>
 __global__ __launch_bounds__(256, 3)
 void populateSliceCacheKernel(
 		const cuComplex* __restrict__ d_fs_raw_batch,
@@ -624,24 +622,21 @@ void populateSliceCacheKernel(
 	d_zobs_cache[cache_idx] = applyFftNormAndShift(
 			raw, x, y, s, sh, ldgVal(&g->posInNew_x), ldgVal(&g->posInNew_y));
 
-	if (CachePrd)
-	{
-		const double xd_in = static_cast<double>(x);
-		const double yd_in = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
-		// Gold-standard OwnHalf isolation: strictly read ONLY d_ref[g->hs]
-		const int hs = ldgVal(&g->hs);
-		const cuComplex* ref_vol = (hs == 0) ? d_ref0 : d_ref1;
-		const double pwx = ldgVal(&g->p00) * xd_in + ldgVal(&g->p01) * yd_in;
-		const double pwy = ldgVal(&g->p10) * xd_in + ldgVal(&g->p11) * yd_in;
-		const double pwz = ldgVal(&g->p20) * xd_in + ldgVal(&g->p21) * yd_in;
-		cuComplex prd = sampleRefHalfFftwTrilinear(ref_vol, sh, s, pwx, pwy, pwz);
+	const double xd_in = static_cast<double>(x);
+	const double yd_in = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
+	// Gold-standard OwnHalf isolation: strictly read ONLY d_ref[g->hs]
+	const int hs = ldgVal(&g->hs);
+	const cuComplex* ref_vol = (hs == 0) ? d_ref0 : d_ref1;
+	const double pwx = ldgVal(&g->p00) * xd_in + ldgVal(&g->p01) * yd_in;
+	const double pwy = ldgVal(&g->p10) * xd_in + ldgVal(&g->p11) * yd_in;
+	const double pwz = ldgVal(&g->p20) * xd_in + ldgVal(&g->p21) * yd_in;
+	cuComplex prd = sampleRefHalfFftwTrilinear(ref_vol, sh, s, pwx, pwy, pwz);
 
-		const int f = ldgVal(&g->frame);
-		const float dw = d_doseWeights[static_cast<size_t>(f) * plane_sz + xy_off];
-		prd.x *= dw;
-		prd.y *= dw;
-		d_prd_cache[cache_idx] = prd;
-	}
+	const int f = ldgVal(&g->frame);
+	const float dw = d_doseWeights[static_cast<size_t>(f) * plane_sz + xy_off];
+	prd.x *= dw;
+	prd.y *= dw;
+	d_prd_cache[cache_idx] = prd;
 }
 
 // -----------------------------------------------------------------------------
@@ -692,7 +687,7 @@ void accumDefocusCachedKernel(
 
 	for (int k = k_begin; k < k_end; k++)
 	{
-		const int idx = ldgVal(&d_order_by_frame[k]);
+		const int idx = (d_order_by_frame != nullptr) ? ldgVal(&d_order_by_frame[k]) : k;
 		const GpuCtfOnlyMeta* c = &d_ctf[idx];
 		const int f = ldgVal(&c->frame);
 		if (f != cur_f)
@@ -1013,467 +1008,6 @@ void accumAberrationsCachedKernel(
 }
 
 // -----------------------------------------------------------------------------
-// Tier B (ZobsCached=true) & Tier C (ZobsCached=false) Kernels
-// Register-reduced: SliceGeomMeta consumed BEFORE CTF; SliceCtfMeta loaded via
-// __ldg AFTER sampleRefHalfFftwTrilinear finishes; __launch_bounds__(256, 3).
-// -----------------------------------------------------------------------------
-
-template <bool ZobsCached>
-__global__ __launch_bounds__(256, 3)
-void accumDefocusKernel(
-		const cuComplex* __restrict__ d_fs_in,
-		const cuComplex* __restrict__ d_ref0,
-		const cuComplex* __restrict__ d_ref1,
-		const SliceGeomMeta* __restrict__ d_geom,
-		const SliceCtfMeta* __restrict__ d_ctf,
-		const int* __restrict__ d_order,
-		const float* __restrict__ d_doseWeights,
-		const float* __restrict__ d_freqWeights,
-		const int* __restrict__ d_xRanges,
-		const double* __restrict__ d_symmetrical,
-		const cuComplex* __restrict__ d_phaseShift,
-		int s, int sh, int fc,
-		int count_n,
-		double pix2ang,
-		double* __restrict__ d_even_soa)
-{
-	const int x = blockIdx.x * blockDim.x + threadIdx.x;
-	const int y = blockIdx.y * blockDim.y + threadIdx.y;
-	if (x >= sh || y >= s) return;
-	// DC (0,0) is explicitly zeroed for both observation and prediction in refineDefocus
-	if (x == 0 && y == 0) return;
-
-	const int z_chunks = gridDim.z;
-	const int cz = blockIdx.z;
-	const int k_begin = (count_n * cz) / z_chunks;
-	const int k_end = (count_n * (cz + 1)) / z_chunks;
-	if (k_begin >= k_end) return;
-
-	const double xd_in = static_cast<double>(x);
-	const double yd_in = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
-
-	const size_t plane_sz = static_cast<size_t>(s) * static_cast<size_t>(sh);
-	const size_t total_even_plane = static_cast<size_t>(fc) * plane_sz;
-	const size_t xy_off = static_cast<size_t>(y) * static_cast<size_t>(sh) + static_cast<size_t>(x);
-
-	int cur_f = -1;
-	int cur_xMax = 0;
-	float cur_dose = 0.0f;
-	double cur_wg = 0.0;
-
-	double rAxx = 0.0, rAxy = 0.0, rAyy = 0.0, rbx = 0.0, rby = 0.0;
-	bool has_accum = false;
-
-	for (int k = k_begin; k < k_end; k++)
-	{
-		const int idx = (d_order != nullptr) ? ldgVal(&d_order[k]) : k;
-		const int f = ldgVal(&d_geom[idx].frame);
-		if (f != cur_f)
-		{
-			if (has_accum && cur_f >= 0)
-			{
-				const size_t out_idx = static_cast<size_t>(cur_f) * plane_sz + xy_off;
-				atomicAddDouble(&d_even_soa[out_idx], rAxx);
-				atomicAddDouble(&d_even_soa[total_even_plane + out_idx], rAxy);
-				atomicAddDouble(&d_even_soa[2 * total_even_plane + out_idx], rAyy);
-				atomicAddDouble(&d_even_soa[3 * total_even_plane + out_idx], rbx);
-				atomicAddDouble(&d_even_soa[4 * total_even_plane + out_idx], rby);
-				rAxx = rAxy = rAyy = rbx = rby = 0.0;
-				has_accum = false;
-			}
-			cur_f = f;
-			cur_xMax = d_xRanges[static_cast<size_t>(f) * static_cast<size_t>(s) + static_cast<size_t>(y)];
-			if (x < cur_xMax)
-			{
-				const size_t pix_off = static_cast<size_t>(f) * plane_sz + xy_off;
-				cur_dose = d_doseWeights[pix_off];
-				cur_wg = static_cast<double>(d_freqWeights[pix_off]);
-			}
-		}
-
-		if (x >= cur_xMax) continue;
-
-		// Phase 1: Geometry + forward projection (SliceGeomMeta consumed before CTF)
-		cuComplex zobs;
-		cuComplex prd;
-		{
-			const SliceGeomMeta* g = &d_geom[idx];
-			const size_t slice_pix = static_cast<size_t>(idx) * plane_sz + xy_off;
-			if (ZobsCached)
-			{
-				zobs = d_fs_in[slice_pix];
-			}
-			else
-			{
-				const cuComplex raw = d_fs_in[slice_pix];
-				zobs = applyFftNormAndShift(raw, x, y, s, sh, ldgVal(&g->posInNew_x), ldgVal(&g->posInNew_y));
-			}
-
-			// Gold-standard OwnHalf isolation: strictly read ONLY d_ref[g->hs]
-			const int hs = ldgVal(&g->hs);
-			const cuComplex* ref_vol = (hs == 0) ? d_ref0 : d_ref1;
-			const double pwx = ldgVal(&g->p00) * xd_in + ldgVal(&g->p01) * yd_in;
-			const double pwy = ldgVal(&g->p10) * xd_in + ldgVal(&g->p11) * yd_in;
-			const double pwz = ldgVal(&g->p20) * xd_in + ldgVal(&g->p21) * yd_in;
-			prd = sampleRefHalfFftwTrilinear(ref_vol, sh, s, pwx, pwy, pwz);
-			prd.x *= cur_dose;
-			prd.y *= cur_dose;
-		}
-
-		// Phase 2: Load SliceCtfMeta via __ldg AFTER sampleRefHalfFftwTrilinear finishes
-		const SliceCtfMeta* c = &d_ctf[idx];
-		const float prdScale = static_cast<float>(-1.0 * ldgVal(&c->scale));
-		const cuComplex zprd = make_cuComplex(prdScale * prd.x, prdScale * prd.y);
-
-		double gamma = computeLowOrderGammaLdg(c, pix2ang * xd_in, pix2ang * yd_in);
-		if (d_symmetrical != nullptr || d_phaseShift != nullptr)
-		{
-			const int og = ldgVal(&c->og);
-			const size_t og_pix = static_cast<size_t>(og) * plane_sz + xy_off;
-			if (d_symmetrical != nullptr)
-			{
-				gamma += d_symmetrical[og_pix];
-			}
-			if (d_phaseShift != nullptr)
-			{
-				const cuComplex r = d_phaseShift[og_pix];
-				const float zr = zobs.x * r.x + zobs.y * r.y;
-				const float zi = zobs.y * r.x - zobs.x * r.y;
-				zobs.x = zr;
-				zobs.y = zi;
-			}
-		}
-
-		double sg, cg;
-		sincos(gamma, &sg, &cg);
-
-		const double zobs_r = static_cast<double>(zobs.x);
-		const double zobs_i = static_cast<double>(zobs.y);
-		const double zprd_r = static_cast<double>(zprd.x);
-		const double zprd_i = static_cast<double>(zprd.y);
-
-		const double zz = zobs_r * zprd_r + zobs_i * zprd_i;
-		const double nr = zprd_r * zprd_r + zprd_i * zprd_i;
-
-		rAxx += cur_wg * nr * sg * sg;
-		rAxy += cur_wg * nr * cg * sg;
-		rAyy += cur_wg * nr * cg * cg;
-		rbx  -= cur_wg * zz * sg;
-		rby  -= cur_wg * zz * cg;
-		has_accum = true;
-	}
-
-	if (has_accum && cur_f >= 0)
-	{
-		const size_t out_idx = static_cast<size_t>(cur_f) * plane_sz + xy_off;
-		atomicAddDouble(&d_even_soa[out_idx], rAxx);
-		atomicAddDouble(&d_even_soa[total_even_plane + out_idx], rAxy);
-		atomicAddDouble(&d_even_soa[2 * total_even_plane + out_idx], rAyy);
-		atomicAddDouble(&d_even_soa[3 * total_even_plane + out_idx], rbx);
-		atomicAddDouble(&d_even_soa[4 * total_even_plane + out_idx], rby);
-	}
-}
-
-template <bool ZobsCached>
-__global__ __launch_bounds__(256, 3)
-void accumScaleKernel(
-		const cuComplex* __restrict__ d_fs_in,
-		const cuComplex* __restrict__ d_ref0,
-		const cuComplex* __restrict__ d_ref1,
-		const SliceGeomMeta* __restrict__ d_geom,
-		const SliceCtfMeta* __restrict__ d_ctf,
-		const int* __restrict__ d_order,
-		const float* __restrict__ d_doseWeights,
-		const float* __restrict__ d_freqWeights,
-		const double* __restrict__ d_symmetrical,
-		int s, int sh,
-		double pix2ang,
-		double* __restrict__ d_sum_prdObs,
-		double* __restrict__ d_sum_prdSqr)
-{
-	const int j = blockIdx.x;
-	const int idx = (d_order != nullptr) ? ldgVal(&d_order[j]) : j;
-	const int blk_y = blockIdx.y;
-	const int n_blk_y = gridDim.y;
-	const int tid = threadIdx.x;
-
-	const SliceGeomMeta* g = &d_geom[idx];
-	const SliceCtfMeta* c = &d_ctf[idx];
-	const int frame = ldgVal(&g->frame);
-	const int hs = ldgVal(&g->hs);
-	const cuComplex* ref_vol = (hs == 0) ? d_ref0 : d_ref1;
-
-	const size_t plane_sz = static_cast<size_t>(s) * static_cast<size_t>(sh);
-	const size_t slice_off = static_cast<size_t>(idx) * plane_sz;
-	const size_t frame_off = static_cast<size_t>(frame) * plane_sz;
-	const int n_pix = s * sh;
-	const int stride = n_blk_y * blockDim.x;
-
-	double local_obs = 0.0;
-	double local_sqr = 0.0;
-
-	for (int pix = blk_y * blockDim.x + tid; pix < n_pix; pix += stride)
-	{
-		const int y = pix / sh;
-		const int x = pix - y * sh;
-
-		const double xx = static_cast<double>(x);
-		const double yy_s = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
-		const double r = sqrt(xx * xx + yy_s * yy_s);
-		if (static_cast<int>(r) >= sh) continue;
-
-		// Phase 1: Geometry + forward projection + dose weight (matches d_prd_cache order)
-		cuComplex zobs;
-		cuComplex prd_dw;
-		{
-			if (ZobsCached)
-			{
-				zobs = d_fs_in[slice_off + static_cast<size_t>(pix)];
-			}
-			else
-			{
-				const cuComplex raw = d_fs_in[slice_off + static_cast<size_t>(pix)];
-				zobs = applyFftNormAndShift(raw, x, y, s, sh, ldgVal(&g->posInNew_x), ldgVal(&g->posInNew_y));
-			}
-
-			const double pwx = ldgVal(&g->p00) * xx + ldgVal(&g->p01) * yy_s;
-			const double pwy = ldgVal(&g->p10) * xx + ldgVal(&g->p11) * yy_s;
-			const double pwz = ldgVal(&g->p20) * xx + ldgVal(&g->p21) * yy_s;
-			prd_dw = sampleRefHalfFftwTrilinear(ref_vol, sh, s, pwx, pwy, pwz);
-
-			const float dw = d_doseWeights[frame_off + static_cast<size_t>(pix)];
-			prd_dw.x *= dw;
-			prd_dw.y *= dw;
-		}
-
-		// Phase 2: Load SliceCtfMeta via __ldg AFTER sampleRefHalfFftwTrilinear finishes
-		const double obs_r = -static_cast<double>(zobs.x);
-		const double obs_i = -static_cast<double>(zobs.y);
-
-		double gamma_off = 0.0;
-		if (d_symmetrical != nullptr)
-		{
-			const int og = ldgVal(&c->og);
-			gamma_off = d_symmetrical[static_cast<size_t>(og) * plane_sz + static_cast<size_t>(pix)];
-		}
-		const float ctf_val = computeCtfUnscaledLdg(c, xx * pix2ang, yy_s * pix2ang, gamma_off);
-
-		const float prd_r_f = prd_dw.x * ctf_val;
-		const float prd_i_f = prd_dw.y * ctf_val;
-		const double prd_r = static_cast<double>(prd_r_f);
-		const double prd_i = static_cast<double>(prd_i_f);
-
-		const double fw = static_cast<double>(d_freqWeights[frame_off + static_cast<size_t>(pix)]);
-		local_obs += fw * (prd_r * obs_r + prd_i * obs_i);
-		local_sqr += fw * (prd_r * prd_r + prd_i * prd_i);
-	}
-
-	__shared__ double s_obs[256];
-	__shared__ double s_sqr[256];
-	s_obs[tid] = local_obs;
-	s_sqr[tid] = local_sqr;
-	__syncthreads();
-
-	for (int st = 128; st > 0; st >>= 1)
-	{
-		if (tid < st)
-		{
-			s_obs[tid] += s_obs[tid + st];
-			s_sqr[tid] += s_sqr[tid + st];
-		}
-		__syncthreads();
-	}
-
-	if (tid == 0)
-	{
-		atomicAddDouble(&d_sum_prdObs[frame], s_obs[0]);
-		atomicAddDouble(&d_sum_prdSqr[frame], s_sqr[0]);
-	}
-}
-
-template <bool ZobsCached>
-__global__ __launch_bounds__(256, 3)
-void accumAberrationsKernel(
-		const cuComplex* __restrict__ d_fs_in,
-		const cuComplex* __restrict__ d_ref0,
-		const cuComplex* __restrict__ d_ref1,
-		const SliceGeomMeta* __restrict__ d_geom,
-		const SliceCtfMeta* __restrict__ d_ctf,
-		const float* __restrict__ d_doseWeights,
-		const float* __restrict__ d_freqWeights,
-		const int* __restrict__ d_xRanges,
-		const double* __restrict__ d_symmetrical,
-		const cuComplex* __restrict__ d_phaseShift,
-		int s, int sh, int gc,
-		int count_n,
-		double pix2ang,
-		double* __restrict__ d_aberr_soa)
-{
-	const int x = blockIdx.x * blockDim.x + threadIdx.x;
-	const int y = blockIdx.y * blockDim.y + threadIdx.y;
-	if (x >= sh || y >= s) return;
-	// DC (0,0) is explicitly zeroed in AberrationFit::considerParticle
-	if (x == 0 && y == 0) return;
-
-	const int z_chunks = gridDim.z;
-	const int cz = blockIdx.z;
-	const int k_begin = (count_n * cz) / z_chunks;
-	const int k_end = (count_n * (cz + 1)) / z_chunks;
-	if (k_begin >= k_end) return;
-
-	const double xd_in = static_cast<double>(x);
-	const double yd_in = (y < s / 2) ? static_cast<double>(y) : static_cast<double>(y - s);
-
-	const size_t plane_sz = static_cast<size_t>(s) * static_cast<size_t>(sh);
-	const size_t total_g_plane = static_cast<size_t>(gc) * plane_sz;
-	const size_t xy_off = static_cast<size_t>(y) * static_cast<size_t>(sh) + static_cast<size_t>(x);
-
-	int cur_og = -1;
-	double cur_sym = 0.0;
-	cuComplex cur_phase = make_cuComplex(1.0f, 0.0f);
-
-	int cur_f = -1;
-	int cur_xMax = 0;
-	float cur_dose = 0.0f;
-	double cur_wg = 0.0;
-
-	double rAxx = 0.0, rAxy = 0.0, rAyy = 0.0, rbx = 0.0, rby = 0.0;
-	double roa = 0.0, robr = 0.0, robi = 0.0;
-	bool has_accum = false;
-
-	for (int idx = k_begin; idx < k_end; idx++)
-	{
-		const int og = ldgVal(&d_ctf[idx].og);
-		const int f = ldgVal(&d_geom[idx].frame);
-
-		if (og != cur_og)
-		{
-			if (has_accum && cur_og >= 0)
-			{
-				const size_t out_idx = static_cast<size_t>(cur_og) * plane_sz + xy_off;
-				atomicAddDouble(&d_aberr_soa[out_idx], rAxx);
-				atomicAddDouble(&d_aberr_soa[total_g_plane + out_idx], rAxy);
-				atomicAddDouble(&d_aberr_soa[2 * total_g_plane + out_idx], rAyy);
-				atomicAddDouble(&d_aberr_soa[3 * total_g_plane + out_idx], rbx);
-				atomicAddDouble(&d_aberr_soa[4 * total_g_plane + out_idx], rby);
-				atomicAddDouble(&d_aberr_soa[5 * total_g_plane + out_idx], roa);
-				atomicAddDouble(&d_aberr_soa[6 * total_g_plane + out_idx], robr);
-				atomicAddDouble(&d_aberr_soa[7 * total_g_plane + out_idx], robi);
-				rAxx = rAxy = rAyy = rbx = rby = 0.0;
-				roa = robr = robi = 0.0;
-				has_accum = false;
-			}
-			cur_og = og;
-			if (d_symmetrical != nullptr)
-			{
-				cur_sym = d_symmetrical[static_cast<size_t>(og) * plane_sz + xy_off];
-			}
-			if (d_phaseShift != nullptr)
-			{
-				cur_phase = d_phaseShift[static_cast<size_t>(og) * plane_sz + xy_off];
-			}
-		}
-
-		if (f != cur_f)
-		{
-			cur_f = f;
-			cur_xMax = d_xRanges[static_cast<size_t>(f) * static_cast<size_t>(s) + static_cast<size_t>(y)];
-			if (x < cur_xMax)
-			{
-				const size_t pix_off = static_cast<size_t>(f) * plane_sz + xy_off;
-				cur_dose = d_doseWeights[pix_off];
-				cur_wg = static_cast<double>(d_freqWeights[pix_off]);
-			}
-		}
-
-		if (x >= cur_xMax) continue;
-
-		// Phase 1: Geometry + forward projection (SliceGeomMeta consumed before CTF)
-		cuComplex zobs;
-		cuComplex prd;
-		{
-			const SliceGeomMeta* g = &d_geom[idx];
-			const size_t slice_pix = static_cast<size_t>(idx) * plane_sz + xy_off;
-			if (ZobsCached)
-			{
-				zobs = d_fs_in[slice_pix];
-			}
-			else
-			{
-				const cuComplex raw = d_fs_in[slice_pix];
-				zobs = applyFftNormAndShift(raw, x, y, s, sh, ldgVal(&g->posInNew_x), ldgVal(&g->posInNew_y));
-			}
-
-			// Gold-standard OwnHalf isolation: strictly read ONLY d_ref[g->hs]
-			const int hs = ldgVal(&g->hs);
-			const cuComplex* ref_vol = (hs == 0) ? d_ref0 : d_ref1;
-			const double pwx = ldgVal(&g->p00) * xd_in + ldgVal(&g->p01) * yd_in;
-			const double pwy = ldgVal(&g->p10) * xd_in + ldgVal(&g->p11) * yd_in;
-			const double pwz = ldgVal(&g->p20) * xd_in + ldgVal(&g->p21) * yd_in;
-			prd = sampleRefHalfFftwTrilinear(ref_vol, sh, s, pwx, pwy, pwz);
-			prd.x *= cur_dose;
-			prd.y *= cur_dose;
-		}
-
-		// Phase 2: Load SliceCtfMeta via __ldg AFTER sampleRefHalfFftwTrilinear finishes
-		const SliceCtfMeta* c = &d_ctf[idx];
-		const float prdScale = static_cast<float>(-1.0 * ldgVal(&c->scale));
-		const cuComplex zprd = make_cuComplex(prdScale * prd.x, prdScale * prd.y);
-
-		double gamma = computeLowOrderGammaLdg(c, pix2ang * xd_in, pix2ang * yd_in);
-		if (d_symmetrical != nullptr)
-		{
-			gamma += cur_sym;
-		}
-
-		double sg, cg;
-		sincos(gamma, &sg, &cg);
-		const double c_odd = -sg;
-
-		if (d_phaseShift != nullptr)
-		{
-			const float zr = zobs.x * cur_phase.x + zobs.y * cur_phase.y;
-			const float zi = zobs.y * cur_phase.x - zobs.x * cur_phase.y;
-			zobs.x = zr;
-			zobs.y = zi;
-		}
-
-		const double zobs_r = static_cast<double>(zobs.x);
-		const double zobs_i = static_cast<double>(zobs.y);
-		const double zprd_r = static_cast<double>(zprd.x);
-		const double zprd_i = static_cast<double>(zprd.y);
-
-		const double zz = zobs_r * zprd_r + zobs_i * zprd_i;
-		const double zq = zobs_i * zprd_r - zobs_r * zprd_i;
-		const double nr = zprd_r * zprd_r + zprd_i * zprd_i;
-
-		rAxx += cur_wg * nr * sg * sg;
-		rAxy += cur_wg * nr * cg * sg;
-		rAyy += cur_wg * nr * cg * cg;
-		rbx  -= cur_wg * zz * sg;
-		rby  -= cur_wg * zz * cg;
-
-		roa  += cur_wg * c_odd * c_odd * nr;
-		robr += cur_wg * c_odd * zz;
-		robi += cur_wg * c_odd * zq;
-		has_accum = true;
-	}
-
-	if (has_accum && cur_og >= 0)
-	{
-		const size_t out_idx = static_cast<size_t>(cur_og) * plane_sz + xy_off;
-		atomicAddDouble(&d_aberr_soa[out_idx], rAxx);
-		atomicAddDouble(&d_aberr_soa[total_g_plane + out_idx], rAxy);
-		atomicAddDouble(&d_aberr_soa[2 * total_g_plane + out_idx], rAyy);
-		atomicAddDouble(&d_aberr_soa[3 * total_g_plane + out_idx], rbx);
-		atomicAddDouble(&d_aberr_soa[4 * total_g_plane + out_idx], rby);
-		atomicAddDouble(&d_aberr_soa[5 * total_g_plane + out_idx], roa);
-		atomicAddDouble(&d_aberr_soa[6 * total_g_plane + out_idx], robr);
-		atomicAddDouble(&d_aberr_soa[7 * total_g_plane + out_idx], robi);
-	}
-}
-
-// -----------------------------------------------------------------------------
 // RAII GPU Buffer Guards
 // -----------------------------------------------------------------------------
 
@@ -1537,8 +1071,7 @@ struct CacheBuildBuffers
 
 	bool allocatePreflight(
 			int s, int sh,
-			int total_slices,
-			bool need_geom_batch)
+			int total_slices)
 	{
 		release();
 		if (total_slices <= 0) return true;
@@ -1546,7 +1079,7 @@ struct CacheBuildBuffers
 		const size_t per_slice_bytes =
 				static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float)
 				+ static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(cuComplex)
-				+ (need_geom_batch ? sizeof(SliceGeomMeta) : 0);
+				+ sizeof(SliceGeomMeta);
 		const size_t per_slice_with_fft = per_slice_bytes + 2 * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float);
 
 		const size_t free_vram = queryFreeVramBytes();
@@ -1567,7 +1100,7 @@ struct CacheBuildBuffers
 			const size_t rs_bytes = static_cast<size_t>(B) * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float);
 			const size_t fs_bytes = static_cast<size_t>(B) * static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(cuComplex);
 
-			bool ok = (!need_geom_batch || cudaMalloc(&d_geom_batch, geom_bytes) == cudaSuccess)
+			bool ok = (cudaMalloc(&d_geom_batch, geom_bytes) == cudaSuccess)
 			       && (cudaMalloc(&d_rs_batch, rs_bytes) == cudaSuccess)
 			       && (cudaMalloc(&d_fs_raw_batch, fs_bytes) == cudaSuccess)
 			       && (cudaMemset(d_rs_batch, 0, rs_bytes) == cudaSuccess);
@@ -1599,13 +1132,15 @@ struct CacheBuildBuffers
 	}
 };
 
-// RAII guard for per-stage uncached (Tier C) device allocations and cuFFT plan
+// RAII guard for per-stage streaming (Tier C) device allocations and cuFFT plan
 struct StageGpuBuffers
 {
 	SliceGeomMeta* d_geom_meta = nullptr;
 	SliceCtfMeta* d_ctf_meta = nullptr;
 	float* d_rs_batch = nullptr;
 	cuComplex* d_fs_raw_batch = nullptr;
+	cuComplex* d_zobs_batch = nullptr;
+	cuComplex* d_prd_batch = nullptr;
 	double* d_accum = nullptr;
 	cufftHandle fft_plan = 0;
 	bool has_plan = false;
@@ -1624,6 +1159,8 @@ struct StageGpuBuffers
 			has_plan = false;
 		}
 		safeCudaFree(d_accum);
+		safeCudaFree(d_prd_batch);
+		safeCudaFree(d_zobs_batch);
 		safeCudaFree(d_fs_raw_batch);
 		safeCudaFree(d_rs_batch);
 		safeCudaFree(d_ctf_meta);
@@ -1644,7 +1181,7 @@ struct StageGpuBuffers
 		const size_t accum_bytes = accum_doubles * sizeof(double);
 		const size_t per_slice_bytes =
 				static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float)
-				+ static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(cuComplex)
+				+ 3 * static_cast<size_t>(s) * static_cast<size_t>(sh) * sizeof(cuComplex)
 				+ sizeof(SliceGeomMeta) + sizeof(SliceCtfMeta);
 		// Conservative 2x factor for cuFFT workspace alongside RS+FS batch buffers
 		const size_t per_slice_with_fft = per_slice_bytes + 2 * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float);
@@ -1690,6 +1227,8 @@ struct StageGpuBuffers
 			       && (cudaMalloc(&d_ctf_meta, ctf_bytes) == cudaSuccess)
 			       && (cudaMalloc(&d_rs_batch, rs_bytes) == cudaSuccess)
 			       && (cudaMalloc(&d_fs_raw_batch, fs_bytes) == cudaSuccess)
+			       && (cudaMalloc(&d_zobs_batch, fs_bytes) == cudaSuccess)
+			       && (cudaMalloc(&d_prd_batch, fs_bytes) == cudaSuccess)
 			       && (cudaMemset(d_rs_batch, 0, rs_bytes) == cudaSuccess);
 
 			if (ok)
@@ -1712,6 +1251,8 @@ struct StageGpuBuffers
 			// Clean up batch buffers and halve B
 			cudaGetLastError();
 			if (has_plan) { cufftDestroy(fft_plan); has_plan = false; }
+			safeCudaFree(d_prd_batch);
+			safeCudaFree(d_zobs_batch);
 			safeCudaFree(d_fs_raw_batch);
 			safeCudaFree(d_rs_batch);
 			safeCudaFree(d_ctf_meta);
@@ -1935,107 +1476,6 @@ void extractBatchSquaresOnHost(
 	}
 }
 
-// -----------------------------------------------------------------------------
-// Live Self-Check Verification Helpers for RELION_TOMO_CTF_CACHE=2 (<= 1e-11)
-// -----------------------------------------------------------------------------
-
-void verifyPlaneRangeParity(
-		const double* cached,
-		const double* uncached,
-		size_t count,
-		double tol,
-		const char* label,
-		double& out_max_rel)
-{
-	double max_diff = 0.0;
-	double max_ref = 0.0;
-	for (size_t i = 0; i < count; i++)
-	{
-		const double g = cached[i];
-		const double r = uncached[i];
-		if (!std::isfinite(g) || !std::isfinite(r))
-		{
-			REPORT_ERROR_STR(label << ": non-finite value detected in RELION_TOMO_CTF_CACHE=2 self-check at index " << i);
-		}
-		const double d = std::abs(g - r);
-		const double a = std::abs(r);
-		if (d > max_diff) max_diff = d;
-		if (a > max_ref) max_ref = a;
-	}
-	const double rel = max_diff / std::max(1e-12, max_ref);
-	out_max_rel = rel;
-	if (!std::isfinite(rel) || !(rel <= tol))
-	{
-		REPORT_ERROR_STR(label << ": RELION_TOMO_CTF_CACHE=2 self-check FAILED (max_rel_err=" << rel
-				<< ", max_diff=" << max_diff << ", max_ref=" << max_ref << ", tol=" << tol << ")");
-	}
-}
-
-void verifyDefocusCacheParity(
-		const std::vector<double>& cached,
-		const std::vector<double>& uncached,
-		size_t total_even_plane,
-		double tol,
-		double& out_max_rel)
-{
-	if (cached.size() != uncached.size() || cached.size() != 5 * total_even_plane)
-	{
-		REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (defocus): buffer size mismatch.");
-	}
-	double rel_A = 0.0, rel_b = 0.0;
-	verifyPlaneRangeParity(cached.data(), uncached.data(), 3 * total_even_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (defocus EvenData.A)", rel_A);
-	verifyPlaneRangeParity(cached.data() + 3 * total_even_plane, uncached.data() + 3 * total_even_plane,
-			2 * total_even_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (defocus EvenData.b)", rel_b);
-	out_max_rel = std::max(rel_A, rel_b);
-}
-
-void verifyScaleCacheParity(
-		const std::vector<double>& cached,
-		const std::vector<double>& uncached,
-		size_t fc,
-		double tol,
-		double& out_max_rel)
-{
-	if (cached.size() != uncached.size() || cached.size() != 2 * fc)
-	{
-		REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (scale): buffer size mismatch.");
-	}
-	double rel_obs = 0.0, rel_sqr = 0.0;
-	verifyPlaneRangeParity(cached.data(), uncached.data(), fc, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (scale sum_prdObs)", rel_obs);
-	verifyPlaneRangeParity(cached.data() + fc, uncached.data() + fc, fc, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (scale sum_prdSqr)", rel_sqr);
-	out_max_rel = std::max(rel_obs, rel_sqr);
-}
-
-void verifyAberrationsCacheParity(
-		const std::vector<double>& cached,
-		const std::vector<double>& uncached,
-		size_t total_g_plane,
-		double tol,
-		double& out_max_rel)
-{
-	if (cached.size() != uncached.size() || cached.size() != 8 * total_g_plane)
-	{
-		REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (aberrations): buffer size mismatch.");
-	}
-	double rel_A = 0.0, rel_b = 0.0, rel_oa = 0.0, rel_ob = 0.0;
-	verifyPlaneRangeParity(cached.data(), uncached.data(), 3 * total_g_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (aberrations EvenData.A)", rel_A);
-	verifyPlaneRangeParity(cached.data() + 3 * total_g_plane, uncached.data() + 3 * total_g_plane,
-			2 * total_g_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (aberrations EvenData.b)", rel_b);
-	verifyPlaneRangeParity(cached.data() + 5 * total_g_plane, uncached.data() + 5 * total_g_plane,
-			total_g_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (aberrations OddData.a)", rel_oa);
-	verifyPlaneRangeParity(cached.data() + 6 * total_g_plane, uncached.data() + 6 * total_g_plane,
-			2 * total_g_plane, tol,
-			"relion_tomo_refine_ctf GPU cache self-check (aberrations OddData.b)", rel_ob);
-	out_max_rel = std::max(std::max(rel_A, rel_b), std::max(rel_oa, rel_ob));
-}
-
 } // anonymous namespace
 
 struct TomoCtfRefineGpuContext::Impl
@@ -2064,7 +1504,7 @@ struct TomoCtfRefineGpuContext::Impl
 	float* d_freqWeights = nullptr;
 	int* d_xRanges = nullptr;
 
-	// Per-tomogram VRAM-budgeted Fourier slice cache (Tier A / Tier B / Tier C)
+	// Per-tomogram VRAM-budgeted Fourier slice cache (Tier A full cache or Tier C streaming)
 	CtfRefineCacheTier cache_tier = CtfRefineCacheTier::None;
 	int cache_f0 = 0;
 	int cache_f1 = -1;
@@ -2073,15 +1513,13 @@ struct TomoCtfRefineGpuContext::Impl
 	std::vector<GpuCtfOnlyMeta> h_ctf_scratch;
 	int* d_order_by_frame = nullptr;
 	GpuCtfOnlyMeta* d_ctf_meta = nullptr;
-	SliceGeomMeta* d_geom_meta = nullptr; // Retained only under Tier B
-	cuComplex* d_zobs_cache = nullptr;    // Tier A & Tier B
-	cuComplex* d_prd_cache = nullptr;     // Tier A only
+	cuComplex* d_zobs_cache = nullptr;
+	cuComplex* d_prd_cache = nullptr;
 
 	void releaseCache()
 	{
 		safeCudaFree(d_prd_cache);
 		safeCudaFree(d_zobs_cache);
-		safeCudaFree(d_geom_meta);
 		safeCudaFree(d_ctf_meta);
 		safeCudaFree(d_order_by_frame);
 		h_ctf_scratch.clear();
@@ -2145,6 +1583,72 @@ struct TomoCtfRefineGpuContext::Impl
 				"cudaMemcpy(refresh d_ctf_meta)");
 	}
 
+	void extractFftAndPopulateBatch(
+			const Tomogram& tomogram,
+			StageGpuBuffers& stage,
+			const SliceGeomMeta* geom_ptr,
+			const SliceCtfMeta* ctf_ptr,
+			int batch_n,
+			int cpu_threads,
+			std::vector<float>& h_rs_batch,
+			const char* stage_tag)
+	{
+		const int B = stage.batch_cap;
+		const dim3 extract_block(32, 8, 1);
+		const dim3 block2d(16, 16, 1);
+		const int gx = (sh + 15) / 16;
+		const int gy = (s + 15) / 16;
+
+		checkCudaFatal(
+				cudaMemcpy(stage.d_geom_meta, geom_ptr, static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
+				stage_tag);
+		checkCudaFatal(
+				cudaMemcpy(stage.d_ctf_meta, ctf_ptr, static_cast<size_t>(batch_n) * sizeof(SliceCtfMeta), cudaMemcpyHostToDevice),
+				stage_tag);
+
+		if (stack_on_gpu)
+		{
+			extractCropCenterKernel<<<batch_n, extract_block>>>(
+					d_tomo_stack, tomo_w0, tomo_h0, s,
+					stage.d_geom_meta, d_crop_mask, d_crop_outside, stage.d_rs_batch);
+			checkCudaFatal(cudaGetLastError(), "extractCropCenterKernel");
+		}
+		else
+		{
+			extractBatchSquaresOnHost(tomogram.stack, s, geom_ptr, batch_n, cpu_threads, h_rs_batch);
+			checkCudaFatal(
+					cudaMemcpy(stage.d_rs_batch, h_rs_batch.data(),
+					           static_cast<size_t>(batch_n) * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float),
+					           cudaMemcpyHostToDevice),
+					stage_tag);
+			cropCircleInplaceCenteredKernel<<<batch_n, extract_block>>>(
+					s, d_crop_mask, d_crop_outside, stage.d_rs_batch);
+			checkCudaFatal(cudaGetLastError(), "cropCircleInplaceCenteredKernel");
+		}
+
+		if (batch_n < B)
+		{
+			const size_t slice_elems = static_cast<size_t>(s) * static_cast<size_t>(s);
+			checkCudaFatal(
+					cudaMemset(stage.d_rs_batch + static_cast<size_t>(batch_n) * slice_elems,
+					           0, static_cast<size_t>(B - batch_n) * slice_elems * sizeof(float)),
+					stage_tag);
+		}
+
+		checkCufftFatal(
+				cufftExecR2C(stage.fft_plan, stage.d_rs_batch, stage.d_fs_raw_batch),
+				stage_tag);
+
+		const dim3 pop_grid(gx, gy, batch_n);
+		populateSliceCacheKernel<<<pop_grid, block2d>>>(
+				stage.d_fs_raw_batch,
+				d_ref0, d_ref1,
+				stage.d_geom_meta, d_doseWeights,
+				s, sh, 0, batch_n,
+				stage.d_zobs_batch, stage.d_prd_batch);
+		checkCudaFatal(cudaGetLastError(), "populateSliceCacheKernel(streaming)");
+	}
+
 	bool runDefocusCached(
 			const Tomogram& tomogram,
 			int cpu_threads,
@@ -2179,29 +1683,14 @@ struct TomoCtfRefineGpuContext::Impl
 		if (z_chunks < 4 && cache_n >= 32) z_chunks = 4;
 		const dim3 grid(gx, gy, z_chunks);
 
-		if (cache_tier == CtfRefineCacheTier::TierA)
-		{
-			accumDefocusCachedKernel<<<grid, block2d>>>(
-					d_zobs_cache, d_prd_cache,
-					d_ctf_meta, d_order_by_frame,
-					d_freqWeights, d_xRanges,
-					d_symmetrical, d_phaseShift,
-					s, sh, fc, cache_n, pix2ang,
-					accum.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumDefocusCachedKernel");
-		}
-		else
-		{
-			accumDefocusKernel<true><<<grid, block2d>>>(
-					d_zobs_cache,
-					d_ref0, d_ref1,
-					d_geom_meta, d_ctf_meta, d_order_by_frame,
-					d_doseWeights, d_freqWeights, d_xRanges,
-					d_symmetrical, d_phaseShift,
-					s, sh, fc, cache_n, pix2ang,
-					accum.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumDefocusKernel<TierB>");
-		}
+		accumDefocusCachedKernel<<<grid, block2d>>>(
+				d_zobs_cache, d_prd_cache,
+				d_ctf_meta, d_order_by_frame,
+				d_freqWeights, d_xRanges,
+				d_symmetrical, d_phaseShift,
+				s, sh, fc, cache_n, pix2ang,
+				accum.d_accum);
+		checkCudaFatal(cudaGetLastError(), "accumDefocusCachedKernel");
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(defocus cached)");
 		h_even.resize(accum_doubles);
@@ -2211,7 +1700,7 @@ struct TomoCtfRefineGpuContext::Impl
 		return true;
 	}
 
-	bool runDefocusUncached(
+	bool runDefocusStreaming(
 			const Tomogram& tomogram,
 			const ParticleSet& particleSet,
 			const std::vector<ParticleIndex>& tomoParticles,
@@ -2245,8 +1734,6 @@ struct TomoCtfRefineGpuContext::Impl
 
 		const int B = stage.batch_cap;
 		std::vector<float> h_rs_batch;
-
-		const dim3 extract_block(32, 8, 1);
 		const dim3 block2d(16, 16, 1);
 		const int gx = (sh + 15) / 16;
 		const int gy = (s + 15) / 16;
@@ -2254,63 +1741,23 @@ struct TomoCtfRefineGpuContext::Impl
 		for (int offset = 0; offset < total_slices; offset += B)
 		{
 			const int batch_n = std::min(B, total_slices - offset);
-			const SliceGeomMeta* geom_ptr = h_geom.data() + offset;
-			const SliceCtfMeta* ctf_ptr = h_ctf.data() + offset;
-
-			checkCudaFatal(
-					cudaMemcpy(stage.d_geom_meta, geom_ptr, static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(defocus d_geom_meta)");
-			checkCudaFatal(
-					cudaMemcpy(stage.d_ctf_meta, ctf_ptr, static_cast<size_t>(batch_n) * sizeof(SliceCtfMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(defocus d_ctf_meta)");
-
-			if (stack_on_gpu)
-			{
-				extractCropCenterKernel<<<batch_n, extract_block>>>(
-						d_tomo_stack, tomo_w0, tomo_h0, s,
-						stage.d_geom_meta, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "extractCropCenterKernel");
-			}
-			else
-			{
-				extractBatchSquaresOnHost(tomogram.stack, s, geom_ptr, batch_n, cpu_threads, h_rs_batch);
-				checkCudaFatal(
-						cudaMemcpy(stage.d_rs_batch, h_rs_batch.data(),
-						           static_cast<size_t>(batch_n) * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float),
-						           cudaMemcpyHostToDevice),
-						"cudaMemcpy(defocus streaming d_rs_batch)");
-				cropCircleInplaceCenteredKernel<<<batch_n, extract_block>>>(
-						s, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "cropCircleInplaceCenteredKernel");
-			}
-
-			if (batch_n < B)
-			{
-				const size_t slice_elems = static_cast<size_t>(s) * static_cast<size_t>(s);
-				checkCudaFatal(
-						cudaMemset(stage.d_rs_batch + static_cast<size_t>(batch_n) * slice_elems,
-						           0, static_cast<size_t>(B - batch_n) * slice_elems * sizeof(float)),
-						"cudaMemset(defocus rs tail)");
-			}
-
-			checkCufftFatal(
-					cufftExecR2C(stage.fft_plan, stage.d_rs_batch, stage.d_fs_raw_batch),
-					"cufftExecR2C(defocus)");
+			extractFftAndPopulateBatch(
+					tomogram, stage, h_geom.data() + offset, h_ctf.data() + offset,
+					batch_n, cpu_threads, h_rs_batch, "defocus streaming");
 
 			int z_chunks = std::max(1, std::min(32, 256 / std::max(1, gx * gy)));
 			if (z_chunks > batch_n) z_chunks = batch_n;
 			if (z_chunks < 4 && batch_n >= 32) z_chunks = 4;
 
 			const dim3 grid(gx, gy, z_chunks);
-			accumDefocusKernel<false><<<grid, block2d>>>(
-					stage.d_fs_raw_batch,
-					d_ref0, d_ref1,
-					stage.d_geom_meta, stage.d_ctf_meta, nullptr,
-					d_doseWeights, d_freqWeights, d_xRanges,
+			accumDefocusCachedKernel<<<grid, block2d>>>(
+					stage.d_zobs_batch, stage.d_prd_batch,
+					stage.d_ctf_meta, nullptr,
+					d_freqWeights, d_xRanges,
 					d_symmetrical, d_phaseShift,
 					s, sh, fc, batch_n, pix2ang,
 					stage.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumDefocusKernel<TierC>");
+			checkCudaFatal(cudaGetLastError(), "accumDefocusCachedKernel(streaming)");
 		}
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(defocus)");
@@ -2351,27 +1798,13 @@ struct TomoCtfRefineGpuContext::Impl
 		const int blocks_per_slice = std::max(1, std::min(16, (256 + cache_n - 1) / cache_n));
 		const dim3 grid(cache_n, blocks_per_slice, 1);
 
-		if (cache_tier == CtfRefineCacheTier::TierA)
-		{
-			accumScaleCachedKernel<<<grid, 256>>>(
-					d_zobs_cache, d_prd_cache,
-					d_ctf_meta, d_order_by_frame,
-					d_freqWeights, d_symmetrical,
-					s, sh, pix2ang,
-					d_sum_prdObs, d_sum_prdSqr);
-			checkCudaFatal(cudaGetLastError(), "accumScaleCachedKernel");
-		}
-		else
-		{
-			accumScaleKernel<true><<<grid, 256>>>(
-					d_zobs_cache,
-					d_ref0, d_ref1,
-					d_geom_meta, d_ctf_meta, d_order_by_frame,
-					d_doseWeights, d_freqWeights, d_symmetrical,
-					s, sh, pix2ang,
-					d_sum_prdObs, d_sum_prdSqr);
-			checkCudaFatal(cudaGetLastError(), "accumScaleKernel<TierB>");
-		}
+		accumScaleCachedKernel<<<grid, 256>>>(
+				d_zobs_cache, d_prd_cache,
+				d_ctf_meta, d_order_by_frame,
+				d_freqWeights, d_symmetrical,
+				s, sh, pix2ang,
+				d_sum_prdObs, d_sum_prdSqr);
+		checkCudaFatal(cudaGetLastError(), "accumScaleCachedKernel");
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(scale cached)");
 		h_sums.resize(accum_doubles);
@@ -2381,7 +1814,7 @@ struct TomoCtfRefineGpuContext::Impl
 		return true;
 	}
 
-	bool runScaleUncached(
+	bool runScaleStreaming(
 			const Tomogram& tomogram,
 			const ParticleSet& particleSet,
 			const std::vector<ParticleIndex>& tomoParticles,
@@ -2415,65 +1848,23 @@ struct TomoCtfRefineGpuContext::Impl
 		double* d_sum_prdSqr = stage.d_accum + fc;
 		const int B = stage.batch_cap;
 		std::vector<float> h_rs_batch;
-		const dim3 extract_block(32, 8, 1);
 
 		for (int offset = 0; offset < total_slices; offset += B)
 		{
 			const int batch_n = std::min(B, total_slices - offset);
-			const SliceGeomMeta* geom_ptr = h_geom.data() + offset;
-			const SliceCtfMeta* ctf_ptr = h_ctf.data() + offset;
-
-			checkCudaFatal(
-					cudaMemcpy(stage.d_geom_meta, geom_ptr, static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(scale d_geom_meta)");
-			checkCudaFatal(
-					cudaMemcpy(stage.d_ctf_meta, ctf_ptr, static_cast<size_t>(batch_n) * sizeof(SliceCtfMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(scale d_ctf_meta)");
-
-			if (stack_on_gpu)
-			{
-				extractCropCenterKernel<<<batch_n, extract_block>>>(
-						d_tomo_stack, tomo_w0, tomo_h0, s,
-						stage.d_geom_meta, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "extractCropCenterKernel");
-			}
-			else
-			{
-				extractBatchSquaresOnHost(tomogram.stack, s, geom_ptr, batch_n, cpu_threads, h_rs_batch);
-				checkCudaFatal(
-						cudaMemcpy(stage.d_rs_batch, h_rs_batch.data(),
-						           static_cast<size_t>(batch_n) * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float),
-						           cudaMemcpyHostToDevice),
-						"cudaMemcpy(scale streaming d_rs_batch)");
-				cropCircleInplaceCenteredKernel<<<batch_n, extract_block>>>(
-						s, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "cropCircleInplaceCenteredKernel");
-			}
-
-			if (batch_n < B)
-			{
-				const size_t slice_elems = static_cast<size_t>(s) * static_cast<size_t>(s);
-				checkCudaFatal(
-						cudaMemset(stage.d_rs_batch + static_cast<size_t>(batch_n) * slice_elems,
-						           0, static_cast<size_t>(B - batch_n) * slice_elems * sizeof(float)),
-						"cudaMemset(scale rs tail)");
-			}
-
-			checkCufftFatal(
-					cufftExecR2C(stage.fft_plan, stage.d_rs_batch, stage.d_fs_raw_batch),
-					"cufftExecR2C(scale)");
+			extractFftAndPopulateBatch(
+					tomogram, stage, h_geom.data() + offset, h_ctf.data() + offset,
+					batch_n, cpu_threads, h_rs_batch, "scale streaming");
 
 			const int blocks_per_slice = std::max(1, std::min(16, (256 + batch_n - 1) / batch_n));
 			const dim3 grid(batch_n, blocks_per_slice, 1);
-			accumScaleKernel<false><<<grid, 256>>>(
-					stage.d_fs_raw_batch,
-					d_ref0, d_ref1,
-					stage.d_geom_meta, stage.d_ctf_meta, nullptr,
-					d_doseWeights, d_freqWeights,
-					d_symmetrical,
+			accumScaleCachedKernel<<<grid, 256>>>(
+					stage.d_zobs_batch, stage.d_prd_batch,
+					stage.d_ctf_meta, nullptr,
+					d_freqWeights, d_symmetrical,
 					s, sh, pix2ang,
 					d_sum_prdObs, d_sum_prdSqr);
-			checkCudaFatal(cudaGetLastError(), "accumScaleKernel<TierC>");
+			checkCudaFatal(cudaGetLastError(), "accumScaleCachedKernel(streaming)");
 		}
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(scale)");
@@ -2517,29 +1908,14 @@ struct TomoCtfRefineGpuContext::Impl
 		if (z_chunks < 4 && cache_n >= 32) z_chunks = 4;
 		const dim3 grid(gx, gy, z_chunks);
 
-		if (cache_tier == CtfRefineCacheTier::TierA)
-		{
-			accumAberrationsCachedKernel<<<grid, block2d>>>(
-					d_zobs_cache, d_prd_cache,
-					d_ctf_meta,
-					d_freqWeights, d_xRanges,
-					d_symmetrical, d_phaseShift,
-					s, sh, gc, cache_n, pix2ang,
-					accum.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumAberrationsCachedKernel");
-		}
-		else
-		{
-			accumAberrationsKernel<true><<<grid, block2d>>>(
-					d_zobs_cache,
-					d_ref0, d_ref1,
-					d_geom_meta, d_ctf_meta,
-					d_doseWeights, d_freqWeights, d_xRanges,
-					d_symmetrical, d_phaseShift,
-					s, sh, gc, cache_n, pix2ang,
-					accum.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumAberrationsKernel<TierB>");
-		}
+		accumAberrationsCachedKernel<<<grid, block2d>>>(
+				d_zobs_cache, d_prd_cache,
+				d_ctf_meta,
+				d_freqWeights, d_xRanges,
+				d_symmetrical, d_phaseShift,
+				s, sh, gc, cache_n, pix2ang,
+				accum.d_accum);
+		checkCudaFatal(cudaGetLastError(), "accumAberrationsCachedKernel");
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(aberrations cached)");
 		h_aberr.resize(accum_doubles);
@@ -2549,7 +1925,7 @@ struct TomoCtfRefineGpuContext::Impl
 		return true;
 	}
 
-	bool runAberrationsUncached(
+	bool runAberrationsStreaming(
 			const Tomogram& tomogram,
 			const ParticleSet& particleSet,
 			const std::vector<ParticleIndex>& tomoParticles,
@@ -2582,8 +1958,6 @@ struct TomoCtfRefineGpuContext::Impl
 
 		const int B = stage.batch_cap;
 		std::vector<float> h_rs_batch;
-
-		const dim3 extract_block(32, 8, 1);
 		const dim3 block2d(16, 16, 1);
 		const int gx = (sh + 15) / 16;
 		const int gy = (s + 15) / 16;
@@ -2591,63 +1965,23 @@ struct TomoCtfRefineGpuContext::Impl
 		for (int offset = 0; offset < total_slices; offset += B)
 		{
 			const int batch_n = std::min(B, total_slices - offset);
-			const SliceGeomMeta* geom_ptr = h_geom.data() + offset;
-			const SliceCtfMeta* ctf_ptr = h_ctf.data() + offset;
-
-			checkCudaFatal(
-					cudaMemcpy(stage.d_geom_meta, geom_ptr, static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(aberrations d_geom_meta)");
-			checkCudaFatal(
-					cudaMemcpy(stage.d_ctf_meta, ctf_ptr, static_cast<size_t>(batch_n) * sizeof(SliceCtfMeta), cudaMemcpyHostToDevice),
-					"cudaMemcpy(aberrations d_ctf_meta)");
-
-			if (stack_on_gpu)
-			{
-				extractCropCenterKernel<<<batch_n, extract_block>>>(
-						d_tomo_stack, tomo_w0, tomo_h0, s,
-						stage.d_geom_meta, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "extractCropCenterKernel");
-			}
-			else
-			{
-				extractBatchSquaresOnHost(tomogram.stack, s, geom_ptr, batch_n, cpu_threads, h_rs_batch);
-				checkCudaFatal(
-						cudaMemcpy(stage.d_rs_batch, h_rs_batch.data(),
-						           static_cast<size_t>(batch_n) * static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float),
-						           cudaMemcpyHostToDevice),
-						"cudaMemcpy(aberrations streaming d_rs_batch)");
-				cropCircleInplaceCenteredKernel<<<batch_n, extract_block>>>(
-						s, d_crop_mask, d_crop_outside, stage.d_rs_batch);
-				checkCudaFatal(cudaGetLastError(), "cropCircleInplaceCenteredKernel");
-			}
-
-			if (batch_n < B)
-			{
-				const size_t slice_elems = static_cast<size_t>(s) * static_cast<size_t>(s);
-				checkCudaFatal(
-						cudaMemset(stage.d_rs_batch + static_cast<size_t>(batch_n) * slice_elems,
-						           0, static_cast<size_t>(B - batch_n) * slice_elems * sizeof(float)),
-						"cudaMemset(aberrations rs tail)");
-			}
-
-			checkCufftFatal(
-					cufftExecR2C(stage.fft_plan, stage.d_rs_batch, stage.d_fs_raw_batch),
-					"cufftExecR2C(aberrations)");
+			extractFftAndPopulateBatch(
+					tomogram, stage, h_geom.data() + offset, h_ctf.data() + offset,
+					batch_n, cpu_threads, h_rs_batch, "aberrations streaming");
 
 			int z_chunks = std::max(1, std::min(32, 256 / std::max(1, gx * gy)));
 			if (z_chunks > batch_n) z_chunks = batch_n;
 			if (z_chunks < 4 && batch_n >= 32) z_chunks = 4;
 
 			const dim3 grid(gx, gy, z_chunks);
-			accumAberrationsKernel<false><<<grid, block2d>>>(
-					stage.d_fs_raw_batch,
-					d_ref0, d_ref1,
-					stage.d_geom_meta, stage.d_ctf_meta,
-					d_doseWeights, d_freqWeights, d_xRanges,
+			accumAberrationsCachedKernel<<<grid, block2d>>>(
+					stage.d_zobs_batch, stage.d_prd_batch,
+					stage.d_ctf_meta,
+					d_freqWeights, d_xRanges,
 					d_symmetrical, d_phaseShift,
 					s, sh, gc, batch_n, pix2ang,
 					stage.d_accum);
-			checkCudaFatal(cudaGetLastError(), "accumAberrationsKernel<TierC>");
+			checkCudaFatal(cudaGetLastError(), "accumAberrationsCachedKernel(streaming)");
 		}
 
 		checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(aberrations)");
@@ -2961,7 +2295,6 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 			const size_t one_cache_bytes = static_cast<size_t>(N) * plane_sz * sizeof(cuComplex);
 			const size_t half_budget = static_cast<size_t>(static_cast<double>(free_vram_after_accum) * 0.50);
 			const size_t meta_a_bytes = static_cast<size_t>(N) * (sizeof(int) + sizeof(GpuCtfOnlyMeta));
-			const size_t meta_b_bytes = meta_a_bytes + static_cast<size_t>(N) * sizeof(SliceGeomMeta);
 
 			// Tier A: 2 * N * sh * s * sizeof(cuComplex) <= 0.50 * free_vram_after_accum
 			if (one_cache_bytes <= half_budget / 2 &&
@@ -2969,13 +2302,6 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 			{
 				planned_tier = CtfRefineCacheTier::TierA;
 				planned_cache_bytes = 2 * one_cache_bytes + meta_a_bytes;
-			}
-			// Tier B: N * sh * s * sizeof(cuComplex) <= 0.50 * free_vram_after_accum
-			else if (one_cache_bytes <= half_budget &&
-			         one_cache_bytes + meta_b_bytes < static_cast<size_t>(static_cast<double>(free_vram_after_accum) * 0.85))
-			{
-				planned_tier = CtfRefineCacheTier::TierB;
-				planned_cache_bytes = one_cache_bytes + meta_b_bytes;
 			}
 			else
 			{
@@ -2988,10 +2314,10 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 	}
 
 	// Upload tomogram.stack (FP32) if it fits within 60% of live free VRAM WITHOUT
-	// squeezing out the planned Tier A/B slice cache or stage accumulators.
+	// squeezing out the planned Tier A slice cache or stage accumulators.
 	const size_t stack_bytes = static_cast<size_t>(fc) * static_cast<size_t>(w0) * static_cast<size_t>(h0) * sizeof(float);
 	const size_t est_min_batch = 32ULL * (static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float) * 3
-			+ plane_sz * sizeof(cuComplex));
+			+ plane_sz * sizeof(cuComplex) * 3);
 	const size_t reserve_headroom = max_stage_accum_bytes + planned_cache_bytes + est_min_batch + (128ULL * 1024ULL * 1024ULL);
 
 	impl_->stack_on_gpu = false;
@@ -3016,53 +2342,38 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 		}
 	}
 
-	// Allocate and populate Tier A or Tier B per-tomogram Fourier slice cache
-	if (planned_tier == CtfRefineCacheTier::TierA || planned_tier == CtfRefineCacheTier::TierB)
+	// Allocate and populate Tier A per-tomogram Fourier slice cache (fallback to Tier C on OOM)
+	if (planned_tier == CtfRefineCacheTier::TierA)
 	{
 		const int N = impl_->cache_n;
 		const size_t one_cache_bytes = static_cast<size_t>(N) * plane_sz * sizeof(cuComplex);
-		CtfRefineCacheTier target_tier = planned_tier;
 
-		// Try Tier A, then downgrade cleanly to Tier B, then Tier C if any allocation fails
-		while (target_tier == CtfRefineCacheTier::TierA || target_tier == CtfRefineCacheTier::TierB)
+		bool alloc_ok = (cudaMalloc(&impl_->d_order_by_frame, static_cast<size_t>(N) * sizeof(int)) == cudaSuccess)
+		             && (cudaMalloc(&impl_->d_ctf_meta, static_cast<size_t>(N) * sizeof(GpuCtfOnlyMeta)) == cudaSuccess)
+		             && (cudaMalloc(&impl_->d_zobs_cache, one_cache_bytes) == cudaSuccess)
+		             && (cudaMalloc(&impl_->d_prd_cache, one_cache_bytes) == cudaSuccess);
+
+		CacheBuildBuffers build;
+		if (alloc_ok)
 		{
-			const bool is_tier_a = (target_tier == CtfRefineCacheTier::TierA);
+			alloc_ok = build.allocatePreflight(s, sh, N);
+		}
 
-			bool alloc_ok = (cudaMalloc(&impl_->d_order_by_frame, static_cast<size_t>(N) * sizeof(int)) == cudaSuccess)
-			             && (cudaMalloc(&impl_->d_ctf_meta, static_cast<size_t>(N) * sizeof(GpuCtfOnlyMeta)) == cudaSuccess)
-			             && (cudaMalloc(&impl_->d_zobs_cache, one_cache_bytes) == cudaSuccess);
-			if (alloc_ok)
-			{
-				if (is_tier_a)
-				{
-					alloc_ok = (cudaMalloc(&impl_->d_prd_cache, one_cache_bytes) == cudaSuccess);
-				}
-				else
-				{
-					alloc_ok = (cudaMalloc(&impl_->d_geom_meta, static_cast<size_t>(N) * sizeof(SliceGeomMeta)) == cudaSuccess);
-				}
-			}
-
-			CacheBuildBuffers build;
-			if (alloc_ok)
-			{
-				alloc_ok = build.allocatePreflight(s, sh, N, is_tier_a);
-			}
-
-			if (!alloc_ok)
-			{
-				cudaGetLastError();
-				build.release();
-				safeCudaFree(impl_->d_prd_cache);
-				safeCudaFree(impl_->d_zobs_cache);
-				safeCudaFree(impl_->d_geom_meta);
-				safeCudaFree(impl_->d_ctf_meta);
-				safeCudaFree(impl_->d_order_by_frame);
-				target_tier = is_tier_a ? CtfRefineCacheTier::TierB : CtfRefineCacheTier::TierC;
-				continue;
-			}
-
-			// Upload d_order_by_frame and prepare host geometry array
+		if (!alloc_ok)
+		{
+			cudaGetLastError();
+			build.release();
+			safeCudaFree(impl_->d_prd_cache);
+			safeCudaFree(impl_->d_zobs_cache);
+			safeCudaFree(impl_->d_ctf_meta);
+			safeCudaFree(impl_->d_order_by_frame);
+			impl_->h_canon.clear();
+			impl_->h_canon.shrink_to_fit();
+			impl_->cache_n = 0;
+			impl_->cache_tier = CtfRefineCacheTier::TierC;
+		}
+		else
+		{
 			checkCudaFatal(
 					cudaMemcpy(impl_->d_order_by_frame, h_order_by_frame.data(),
 					           static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice),
@@ -3072,13 +2383,6 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 			for (int i = 0; i < N; i++)
 			{
 				h_geom[i] = impl_->h_canon[i].geom;
-			}
-			if (!is_tier_a)
-			{
-				checkCudaFatal(
-						cudaMemcpy(impl_->d_geom_meta, h_geom.data(),
-						           static_cast<size_t>(N) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
-						"cudaMemcpy(TierB d_geom_meta)");
 			}
 
 			const int B = build.batch_cap;
@@ -3092,26 +2396,17 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 			{
 				const int batch_n = std::min(B, N - offset);
 				const SliceGeomMeta* geom_host_ptr = h_geom.data() + offset;
-				const SliceGeomMeta* geom_dev_ptr = nullptr;
 
-				if (is_tier_a)
-				{
-					checkCudaFatal(
-							cudaMemcpy(build.d_geom_batch, geom_host_ptr,
-							           static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
-							"cudaMemcpy(cache build d_geom_batch)");
-					geom_dev_ptr = build.d_geom_batch;
-				}
-				else
-				{
-					geom_dev_ptr = impl_->d_geom_meta + offset;
-				}
+				checkCudaFatal(
+						cudaMemcpy(build.d_geom_batch, geom_host_ptr,
+						           static_cast<size_t>(batch_n) * sizeof(SliceGeomMeta), cudaMemcpyHostToDevice),
+						"cudaMemcpy(cache build d_geom_batch)");
 
 				if (impl_->stack_on_gpu)
 				{
 					extractCropCenterKernel<<<batch_n, extract_block>>>(
 							impl_->d_tomo_stack, w0, h0, s,
-							geom_dev_ptr, impl_->d_crop_mask, impl_->d_crop_outside, build.d_rs_batch);
+							build.d_geom_batch, impl_->d_crop_mask, impl_->d_crop_outside, build.d_rs_batch);
 					checkCudaFatal(cudaGetLastError(), "extractCropCenterKernel(cache build)");
 				}
 				else
@@ -3141,48 +2436,27 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 						"cufftExecR2C(cache build)");
 
 				const dim3 pop_grid(gx, gy, batch_n);
-				if (is_tier_a)
-				{
-					populateSliceCacheKernel<true><<<pop_grid, block2d>>>(
-							build.d_fs_raw_batch,
-							impl_->d_ref0, impl_->d_ref1,
-							geom_dev_ptr, impl_->d_doseWeights,
-							s, sh, offset, batch_n,
-							impl_->d_zobs_cache, impl_->d_prd_cache);
-					checkCudaFatal(cudaGetLastError(), "populateSliceCacheKernel<TierA>");
-				}
-				else
-				{
-					populateSliceCacheKernel<false><<<pop_grid, block2d>>>(
-							build.d_fs_raw_batch,
-							impl_->d_ref0, impl_->d_ref1,
-							geom_dev_ptr, impl_->d_doseWeights,
-							s, sh, offset, batch_n,
-							impl_->d_zobs_cache, nullptr);
-					checkCudaFatal(cudaGetLastError(), "populateSliceCacheKernel<TierB>");
-				}
+				populateSliceCacheKernel<<<pop_grid, block2d>>>(
+						build.d_fs_raw_batch,
+						impl_->d_ref0, impl_->d_ref1,
+						build.d_geom_batch, impl_->d_doseWeights,
+						s, sh, offset, batch_n,
+						impl_->d_zobs_cache, impl_->d_prd_cache);
+				checkCudaFatal(cudaGetLastError(), "populateSliceCacheKernel<TierA>");
 			}
 
 			checkCudaFatal(cudaDeviceSynchronize(), "cudaDeviceSynchronize(cache build)");
 			build.release();
 
-			// Under Tier A/B (non-self-check mode), tomogram.stack is no longer needed on GPU;
+			// Under Tier A, tomogram.stack is no longer needed on GPU;
 			// releasing it returns VRAM headroom for stage accumulators.
-			if (cache_mode != 2 && impl_->stack_on_gpu)
+			if (impl_->stack_on_gpu)
 			{
 				safeCudaFree(impl_->d_tomo_stack);
 				impl_->stack_on_gpu = false;
 			}
 
-			impl_->cache_tier = target_tier;
-			break;
-		}
-
-		if (impl_->cache_tier == CtfRefineCacheTier::TierC)
-		{
-			impl_->h_canon.clear();
-			impl_->h_canon.shrink_to_fit();
-			impl_->cache_n = 0;
+			impl_->cache_tier = CtfRefineCacheTier::TierA;
 		}
 	}
 
@@ -3191,8 +2465,6 @@ bool TomoCtfRefineGpuContext::beginTomogram(
 		const size_t used_cache_bytes =
 				(impl_->cache_tier == CtfRefineCacheTier::TierA)
 						? (2ULL * static_cast<size_t>(impl_->cache_n) * plane_sz * sizeof(cuComplex))
-				: (impl_->cache_tier == CtfRefineCacheTier::TierB)
-						? (static_cast<size_t>(impl_->cache_n) * plane_sz * sizeof(cuComplex))
 						: 0ULL;
 		std::cout << " + relion_tomo_refine_ctf GPU slice cache: " << cacheTierName(impl_->cache_tier)
 		          << " (N=" << impl_->cache_n
@@ -3227,8 +2499,7 @@ bool TomoCtfRefineGpuContext::accumulateDefocus(
 	const size_t plane_sz = static_cast<size_t>(s) * static_cast<size_t>(sh);
 	const size_t total_even_plane = static_cast<size_t>(fc) * plane_sz;
 
-	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA ||
-	                        impl_->cache_tier == CtfRefineCacheTier::TierB)
+	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA)
 	                    && (f0 == impl_->cache_f0 && f1 == impl_->cache_f1);
 
 	std::vector<double> h_even;
@@ -3238,25 +2509,10 @@ bool TomoCtfRefineGpuContext::accumulateDefocus(
 		{
 			return false;
 		}
-		if (ctfRefineCacheMode() == 2)
-		{
-			std::vector<double> h_ref;
-			if (!impl_->runDefocusUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_ref, verbose))
-			{
-				REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (defocus): uncached GPU accumulator failed pre-flight.");
-			}
-			double max_rel = 0.0;
-			verifyDefocusCacheParity(h_even, h_ref, total_even_plane, kCacheSelfCheckTol, max_rel);
-			if (verbose)
-			{
-				std::cout << " + relion_tomo_refine_ctf GPU cache self-check PASSED (defocus, "
-				          << cacheTierName(impl_->cache_tier) << ", max_rel_err=" << max_rel << ")" << std::endl;
-			}
-		}
 	}
 	else
 	{
-		if (!impl_->runDefocusUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_even, verbose))
+		if (!impl_->runDefocusStreaming(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_even, verbose))
 		{
 			return false;
 		}
@@ -3303,8 +2559,7 @@ bool TomoCtfRefineGpuContext::accumulateScale(
 	if (!isTomogramReady()) return false;
 
 	const int fc = impl_->tomo_fc;
-	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA ||
-	                        impl_->cache_tier == CtfRefineCacheTier::TierB)
+	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA)
 	                    && (f0 == impl_->cache_f0 && f1 == impl_->cache_f1);
 
 	std::vector<double> h_sums;
@@ -3314,25 +2569,10 @@ bool TomoCtfRefineGpuContext::accumulateScale(
 		{
 			return false;
 		}
-		if (ctfRefineCacheMode() == 2)
-		{
-			std::vector<double> h_ref;
-			if (!impl_->runScaleUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_ref, verbose))
-			{
-				REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (scale): uncached GPU accumulator failed pre-flight.");
-			}
-			double max_rel = 0.0;
-			verifyScaleCacheParity(h_sums, h_ref, static_cast<size_t>(fc), kCacheSelfCheckTol, max_rel);
-			if (verbose)
-			{
-				std::cout << " + relion_tomo_refine_ctf GPU cache self-check PASSED (scale, "
-				          << cacheTierName(impl_->cache_tier) << ", max_rel_err=" << max_rel << ")" << std::endl;
-			}
-		}
 	}
 	else
 	{
-		if (!impl_->runScaleUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_sums, verbose))
+		if (!impl_->runScaleStreaming(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_sums, verbose))
 		{
 			return false;
 		}
@@ -3365,8 +2605,7 @@ bool TomoCtfRefineGpuContext::accumulateAberrations(
 	const size_t plane_sz = static_cast<size_t>(s) * static_cast<size_t>(sh);
 	const size_t total_g_plane = static_cast<size_t>(gc) * plane_sz;
 
-	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA ||
-	                        impl_->cache_tier == CtfRefineCacheTier::TierB)
+	const bool use_cache = (impl_->cache_tier == CtfRefineCacheTier::TierA)
 	                    && (f0 == impl_->cache_f0 && f1 == impl_->cache_f1);
 
 	std::vector<double> h_aberr;
@@ -3376,25 +2615,10 @@ bool TomoCtfRefineGpuContext::accumulateAberrations(
 		{
 			return false;
 		}
-		if (ctfRefineCacheMode() == 2)
-		{
-			std::vector<double> h_ref;
-			if (!impl_->runAberrationsUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_ref, verbose))
-			{
-				REPORT_ERROR("relion_tomo_refine_ctf GPU cache self-check (aberrations): uncached GPU accumulator failed pre-flight.");
-			}
-			double max_rel = 0.0;
-			verifyAberrationsCacheParity(h_aberr, h_ref, total_g_plane, kCacheSelfCheckTol, max_rel);
-			if (verbose)
-			{
-				std::cout << " + relion_tomo_refine_ctf GPU cache self-check PASSED (aberrations, "
-				          << cacheTierName(impl_->cache_tier) << ", max_rel_err=" << max_rel << ")" << std::endl;
-			}
-		}
 	}
 	else
 	{
-		if (!impl_->runAberrationsUncached(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_aberr, verbose))
+		if (!impl_->runAberrationsStreaming(tomogram, particleSet, tomoParticles, f0, f1, cpu_threads, h_aberr, verbose))
 		{
 			return false;
 		}

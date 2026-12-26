@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include "src/pipeliner.h"
+#include "src/neon_env_registry.h"
 #include <unistd.h>
 
 namespace
@@ -547,18 +548,6 @@ long int PipeLine::addJob(RelionJob &thisjob, int as_status, bool do_write_minip
 	return myProcess;
 }
 
-static std::string pipelinerShellQuote(const std::string &s)
-{
-	std::string q = "'";
-	for (size_t i = 0; i < s.size(); i++)
-	{
-		if (s[i] == '\'') q += "'\\''";
-		else q += s[i];
-	}
-	q += "'";
-	return q;
-}
-
 // new function added for ccpem pipeliner
 bool PipeLine::PrintComCpipe(RelionJob &thisjob, int current_job, bool is_main_continue,
                                  bool is_scheduled, bool do_makedir,
@@ -566,7 +555,7 @@ bool PipeLine::PrintComCpipe(RelionJob &thisjob, int current_job, bool is_main_c
 {
 	if (!makeJobFilesCpipe(thisjob, current_job, false, is_main_continue, is_scheduled, error_message))
 	{
-		std::string error_com = "echo " + pipelinerShellQuote(error_message);
+		std::string error_com = "echo " + neon_env::shellSingleQuote(error_message);
 		int res = system(error_com.c_str());
 		return false;
 	}
@@ -609,7 +598,7 @@ bool PipeLine::makeJobFilesCpipe(RelionJob &_job, int &current_job, bool only_sc
 	if (is_main_continue)
 	{
 		//make the new job.star file to the job dir as continue_job.star
-		std::string movecom = "cp .TMP_runfiles/job.star " + pipelinerShellQuote(_job.outputName + "continue_job.star");
+		std::string movecom = "cp .TMP_runfiles/job.star " + neon_env::shellSingleQuote(_job.outputName + "continue_job.star");
 		int res = system(movecom.c_str());
 	}
 
@@ -640,7 +629,7 @@ bool PipeLine::runJobCpipe(RelionJob &_job, int &current_job, bool only_schedule
 			std::string job_num_string;
 			job_num_string =  buffer;
 			std::string jobname = "job" + job_num_string;
-			std::string command  = "reSPYon --schedule_job " + pipelinerShellQuote(jobname);
+			std::string command  = "reSPYon --schedule_job " + neon_env::shellSingleQuote(jobname);
 			int res = system(command.c_str());
 			return true;
 		}
@@ -658,7 +647,7 @@ bool PipeLine::runJobCpipe(RelionJob &_job, int &current_job, bool only_schedule
 	if (is_main_continue)
 	{
 		// run in the pipeliner
-		std::string command  = "reSPYon --continue_job " + pipelinerShellQuote(_job.outputName) + " &";
+		std::string command  = "reSPYon --continue_job " + neon_env::shellSingleQuote(_job.outputName) + " &";
 		int res = system(command.c_str());
 		std::cout << "Continuing job " << _job.outputName << std::endl;
 		return true;
@@ -1195,9 +1184,9 @@ void PipeLine::deleteNodesAndProcesses(std::vector<bool> &deleteNodes, std::vect
 			FileName fn_tree="Trash/" + firstdirs;
 			int res = mktree(fn_tree);
 			// Remove existing Trash directory if it exists, otherwise mv will fail
-			std::string q_trash_all = pipelinerShellQuote("Trash/" + std::string(alldirs));
-			std::string q_all = pipelinerShellQuote(std::string(alldirs));
-			std::string q_trash_first = pipelinerShellQuote("Trash/" + std::string(firstdirs) + "/.");
+			std::string q_trash_all = neon_env::shellSingleQuote("Trash/" + std::string(alldirs));
+			std::string q_all = neon_env::shellSingleQuote(std::string(alldirs));
+			std::string q_trash_first = neon_env::shellSingleQuote("Trash/" + std::string(firstdirs) + "/.");
 			std::string command = "rm -rf " + q_trash_all + "; mv -f " + q_all + " " + q_trash_first + " ; rm -rf " + q_all;
 			res = system(command.c_str());
 			// Also remove the symlink if it exists
@@ -1471,7 +1460,7 @@ void PipeLine::undeleteJob(FileName fn_undel)
 		{
 			mktree(fn_dir_dest);
 		}
-		std::string command = "mv " + pipelinerShellQuote("Trash/" + std::string(fn_dest)) + " " + pipelinerShellQuote(std::string(fn_dest));
+		std::string command = "mv " + neon_env::shellSingleQuote("Trash/" + std::string(fn_dest)) + " " + neon_env::shellSingleQuote(std::string(fn_dest));
 		std::cout << command << std::endl;
 		int res = system(command.c_str());
 
@@ -1713,7 +1702,7 @@ bool PipeLine::cleanupJob(int this_job, bool do_harsh, std::string &error_messag
 		// by removing entire directories, it could be the file is gone already
 		if (exists(fns_del[idel]))
 		{
-			std::string command = "mv -f " + pipelinerShellQuote(std::string(fns_del[idel])) + " " + pipelinerShellQuote(std::string(fn_dir));
+			std::string command = "mv -f " + neon_env::shellSingleQuote(std::string(fns_del[idel])) + " " + neon_env::shellSingleQuote(std::string(fn_dir));
 			int res = system(command.c_str());
 		}
 	} // end loop over all files to be deleted
@@ -1762,7 +1751,7 @@ void PipeLine::replaceFilesForImportExportOfScheduledJobs(FileName fn_in_dir, Fi
 			{
 				mktree(outfile.beforeLastOf("/"));
 			}
-			command =  "sed " + pipelinerShellQuote("s|" + find_pattern[ipatt] + "|" + replace_pattern[ipatt] + "|g") + " < " + pipelinerShellQuote(std::string(infile)) + " > " + pipelinerShellQuote(std::string(outfile));
+			command =  "sed " + neon_env::shellSingleQuote("s|" + find_pattern[ipatt] + "|" + replace_pattern[ipatt] + "|g") + " < " + neon_env::shellSingleQuote(std::string(infile)) + " > " + neon_env::shellSingleQuote(std::string(outfile));
 			//std::cerr << " Executing: " << command<<std::endl;
 			res = system(command.c_str());
 			if (ipatt+1 < find_pattern.size())

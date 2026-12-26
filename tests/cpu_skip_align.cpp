@@ -10,6 +10,7 @@
 #include "src/fftw.h"
 #include "src/mask.h"
 #include "src/projector.h"
+#include "tests/test_helpers.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -25,34 +26,7 @@
 namespace
 {
 
-struct ScopedEnvVar
-{
-	std::string name;
-	bool had_old = false;
-	std::string old_val;
-
-	ScopedEnvVar(const char *n, const char *val) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had_old = true;
-			old_val = cur;
-		}
-		if (val != nullptr)
-			setenv(n, val, 1);
-		else
-			unsetenv(n);
-	}
-
-	~ScopedEnvVar()
-	{
-		if (had_old)
-			setenv(name.c_str(), old_val.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-	}
-};
+using ScopedEnvVar = neon_test::ScopedEnv;
 
 Projector makeSyntheticProjector3D(int ori_size, int padding_factor, uint32_t seed)
 {

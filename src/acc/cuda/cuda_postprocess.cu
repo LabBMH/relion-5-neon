@@ -47,9 +47,9 @@ constexpr size_t LOCRES_BATCH_OUT_CAP_BYTES = 256ULL << 20;
 constexpr size_t PP_BASE_VRAM_MARGIN = 512ULL << 20;
 
 // SPA-U1 LocalRes GPU fast path toggle:
-//   0 = legacy per-point path (forced under RELION_STOCK_PARITY=1)
-//   1 = fast batched/resident/bucketed path (default)
-//   2 = fast path + live self-check vs legacy on first LOCRES_SELF_CHECK_POINTS points
+//   0 = disable GPU locres (clean Stock CPU fallback; forced under RELION_STOCK_PARITY=1)
+//   1 = fast batched/resident/bucketed GPU path (default)
+//   2 = fast GPU path + finiteness self-check on first LOCRES_SELF_CHECK_POINTS points
 inline int locresGpuFastMode()
 {
 	return neon_env::mode("RELION_LOCRES_GPU_FAST", 1, 2);
@@ -169,38 +169,6 @@ __global__ void k_padMaskVolX(
 		{
 			d_x_real[idx] = 0.0;
 		}
-	}
-}
-
-// Coalesced 16x16 shared-memory tiled transpose from d_x_freq[Lz, Ly, H]
-// into pre-zeroed d_y[L_max, H, N] at y = y0 + dy (so Stage 2 Y CUFFT_Z2Z is 100% coalesced).
-__global__ void k_scatterXtoY(
-	const cufftDoubleComplex * __restrict__ d_x_freq,
-	cufftDoubleComplex * __restrict__ d_y,
-	int N, int H, int Lz, int Ly, int y0)
-{
-	__shared__ cufftDoubleComplex tile[16][17];
-	const int dz = blockIdx.z;
-	if (dz >= Lz)
-		return;
-
-	const int kx_in = blockIdx.x * 16 + threadIdx.x;
-	const int dy_in = blockIdx.y * 16 + threadIdx.y;
-	if (kx_in < H && dy_in < Ly)
-	{
-		const size_t sidx = (static_cast<size_t>(dz) * static_cast<size_t>(Ly) + static_cast<size_t>(dy_in))
-		                  * static_cast<size_t>(H) + static_cast<size_t>(kx_in);
-		tile[threadIdx.y][threadIdx.x] = d_x_freq[sidx];
-	}
-	__syncthreads();
-
-	const int dy_out = blockIdx.y * 16 + threadIdx.x;
-	const int kx_out = blockIdx.x * 16 + threadIdx.y;
-	if (kx_out < H && dy_out < Ly)
-	{
-		const size_t didx = (static_cast<size_t>(dz) * static_cast<size_t>(H) + static_cast<size_t>(kx_out))
-		                  * static_cast<size_t>(N) + static_cast<size_t>(y0 + dy_out);
-		d_y[didx] = tile[threadIdx.x][threadIdx.y];
 	}
 }
 
@@ -463,31 +431,6 @@ __global__ void k_gatherFilterFTsumToZ(
 	}
 }
 
-// Scatter inverse Z-FFT outputs at z in [z0..z1] into pre-zeroed d_y1[L_max, H, N].
-__global__ void k_scatterZtoY(
-	const cufftDoubleComplex * __restrict__ d_z1,
-	cufftDoubleComplex * __restrict__ d_y1,
-	const int2 * __restrict__ d_pencils,
-	int p0, int chunk_n,
-	int N, int H, int z0, int Lz)
-{
-	const size_t total = static_cast<size_t>(chunk_n) * static_cast<size_t>(Lz);
-	const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-
-	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
-	{
-		const int p = static_cast<int>(idx / static_cast<size_t>(Lz));
-		const int dz = static_cast<int>(idx - static_cast<size_t>(p) * static_cast<size_t>(Lz));
-		const int2 pk = d_pencils[p0 + p];
-		const int ky = pk.x;
-		const int kx = pk.y;
-		const size_t sidx = static_cast<size_t>(p) * static_cast<size_t>(N) + static_cast<size_t>(z0 + dz);
-		const size_t didx = (static_cast<size_t>(dz) * static_cast<size_t>(H) + static_cast<size_t>(kx))
-		                  * static_cast<size_t>(N) + static_cast<size_t>(ky);
-		d_y1[didx] = d_z1[sidx];
-	}
-}
-
 // Pruned kx-major scatter: writes inverse Z-FFT outputs at z in [z0..z1] into
 // pre-zeroed d_y1[kx_max + 1, Lz, N] at ((kx * Lz + dz) * N + ky).
 __global__ void k_scatterZtoY_kxMajor(
@@ -511,38 +454,6 @@ __global__ void k_scatterZtoY_kxMajor(
 		const size_t didx = (static_cast<size_t>(kx) * static_cast<size_t>(Lz) + static_cast<size_t>(dz))
 		                  * static_cast<size_t>(N) + static_cast<size_t>(ky);
 		d_y1[didx] = d_z1[sidx];
-	}
-}
-
-// Coalesced 16x16 shared-memory tiled transpose from d_y1[L_max, H, N] (at y in [y0..y1])
-// into temporary X-input scratch d_x_freq[L_max * L_max, H] for Stage 3 X CUFFT_Z2D.
-__global__ void k_gatherYtoX(
-	const cufftDoubleComplex * __restrict__ d_y1,
-	cufftDoubleComplex * __restrict__ d_x_freq,
-	int N, int H, int Lz, int Ly, int y0)
-{
-	__shared__ cufftDoubleComplex tile[16][17];
-	const int dz = blockIdx.z;
-	if (dz >= Lz)
-		return;
-
-	const int dy_in = blockIdx.x * 16 + threadIdx.x;
-	const int kx_in = blockIdx.y * 16 + threadIdx.y;
-	if (dy_in < Ly && kx_in < H)
-	{
-		const size_t sidx = (static_cast<size_t>(dz) * static_cast<size_t>(H) + static_cast<size_t>(kx_in))
-		                  * static_cast<size_t>(N) + static_cast<size_t>(y0 + dy_in);
-		tile[threadIdx.y][threadIdx.x] = d_y1[sidx];
-	}
-	__syncthreads();
-
-	const int kx_out = blockIdx.y * 16 + threadIdx.x;
-	const int dy_out = blockIdx.x * 16 + threadIdx.y;
-	if (dy_out < Ly && kx_out < H)
-	{
-		const size_t didx = (static_cast<size_t>(dz) * static_cast<size_t>(Ly) + static_cast<size_t>(dy_out))
-		                  * static_cast<size_t>(H) + static_cast<size_t>(kx_out);
-		d_x_freq[didx] = tile[threadIdx.x][threadIdx.y];
 	}
 }
 
@@ -648,9 +559,6 @@ struct LocresGpuWorker
 
 	cufftHandle plan_x_d2z = 0;
 	cufftHandle plan_x_z2d = 0;
-	// Non-owning aliases into z2z_plans (batch == y_batch and batch == B_z) for legacy path
-	cufftHandle plan_y_z2z = 0;
-	cufftHandle plan_z_z2z = 0;
 	std::vector<Z2ZBucketPlan> z2z_plans;
 	bool has_x_d2z = false;
 	bool has_x_z2d = false;
@@ -666,11 +574,9 @@ struct LocresGpuWorker
 	RFLOAT *d_I1p = nullptr;
 	RFLOAT *d_I2p = nullptr;
 
-	// Bbox staging buffers (allocated when !use_resident_vols or fast_mode != 1)
+	// Bbox staging buffers (allocated when !use_resident_vols)
 	double *d_b1 = nullptr;
 	double *d_b2 = nullptr;
-	double *d_b1p = nullptr;
-	double *d_b2p = nullptr;
 	double *d_b_out = nullptr; // M * bbox_elems
 	double *d_x_real = nullptr;
 	cufftDoubleComplex *d_x_freq = nullptr;
@@ -688,7 +594,6 @@ struct LocresGpuWorker
 	double *h_pin_b1p = nullptr;
 	double *h_pin_b2p = nullptr;
 	double *h_pin_out[2] = { nullptr, nullptr };
-	double *h_pin_out_legacy = nullptr; // 1 bbox, only for fast_mode == 2
 	double *h_pin_fsc_accum = nullptr;  // M * 6 * H
 	double *h_pin_fsc_w = nullptr;      // M * H
 
@@ -716,8 +621,6 @@ struct LocresGpuWorker
 		for (auto &zp : z2z_plans)
 			cufftDestroy(zp.plan);
 		z2z_plans.clear();
-		plan_y_z2z = 0;
-		plan_z_z2z = 0;
 
 		if (d_work) { cudaFree(d_work); d_work = nullptr; }
 		if (d_fsc_w) { cudaFree(d_fsc_w); d_fsc_w = nullptr; }
@@ -729,8 +632,6 @@ struct LocresGpuWorker
 		if (d_x_freq) { cudaFree(d_x_freq); d_x_freq = nullptr; }
 		if (d_x_real) { cudaFree(d_x_real); d_x_real = nullptr; }
 		if (d_b_out) { cudaFree(d_b_out); d_b_out = nullptr; }
-		if (d_b2p) { cudaFree(d_b2p); d_b2p = nullptr; }
-		if (d_b1p) { cudaFree(d_b1p); d_b1p = nullptr; }
 		if (d_b2) { cudaFree(d_b2); d_b2 = nullptr; }
 		if (d_b1) { cudaFree(d_b1); d_b1 = nullptr; }
 		if (d_I2p) { cudaFree(d_I2p); d_I2p = nullptr; }
@@ -744,7 +645,6 @@ struct LocresGpuWorker
 
 		if (h_pin_fsc_w) { cudaFreeHost(h_pin_fsc_w); h_pin_fsc_w = nullptr; }
 		if (h_pin_fsc_accum) { cudaFreeHost(h_pin_fsc_accum); h_pin_fsc_accum = nullptr; }
-		if (h_pin_out_legacy) { cudaFreeHost(h_pin_out_legacy); h_pin_out_legacy = nullptr; }
 		if (h_pin_out[1]) { cudaFreeHost(h_pin_out[1]); h_pin_out[1] = nullptr; }
 		if (h_pin_out[0]) { cudaFreeHost(h_pin_out[0]); h_pin_out[0] = nullptr; }
 		if (h_pin_b2p) { cudaFreeHost(h_pin_b2p); h_pin_b2p = nullptr; }
@@ -768,7 +668,6 @@ bool initLocresWorker(
 	int L_tpl,
 	int B_z,
 	int num_fwd_pencils,
-	int fast_mode,
 	int mpi_size,
 	size_t max_points_hint,
 	const std::vector<int2> &h_pencils,
@@ -847,25 +746,21 @@ bool initLocresWorker(
 	}
 
 	// Collect deduplicated sorted 1D CUFFT_Z2Z batch sizes sharing d_work:
-	// - Legacy mode (0): only B_z and y_batch
-	// - Fast mode (1/2): power-of-2 buckets (64, 256, 512, 1024, 2048, 4096, 8192)
-	//   plus B_z, exact forward tail (num_fwd_pencils % B_z), and y_batch.
+	// power-of-2 buckets (64, 256, 512, 1024, 2048, 4096, 8192) plus B_z,
+	// exact forward tail (num_fwd_pencils % B_z), and y_batch.
 	std::vector<int> z2z_batches;
 	const int max_z2z_batch = std::max(B_z, w.y_batch);
 	z2z_batches.push_back(B_z);
 	z2z_batches.push_back(w.y_batch);
-	if (fast_mode >= 1)
+	const int pow2_buckets[] = { 64, 256, 512, 1024, 2048, 4096, 8192 };
+	for (int b : pow2_buckets)
 	{
-		const int pow2_buckets[] = { 64, 256, 512, 1024, 2048, 4096, 8192 };
-		for (int b : pow2_buckets)
-		{
-			if (b > 0 && b <= max_z2z_batch)
-				z2z_batches.push_back(b);
-		}
-		const int fwd_tail = (B_z > 0) ? (num_fwd_pencils % B_z) : 0;
-		if (fwd_tail > 0 && fwd_tail <= max_z2z_batch)
-			z2z_batches.push_back(fwd_tail);
+		if (b > 0 && b <= max_z2z_batch)
+			z2z_batches.push_back(b);
 	}
+	const int fwd_tail = (B_z > 0) ? (num_fwd_pencils % B_z) : 0;
+	if (fwd_tail > 0 && fwd_tail <= max_z2z_batch)
+		z2z_batches.push_back(fwd_tail);
 	std::sort(z2z_batches.begin(), z2z_batches.end());
 	z2z_batches.erase(std::unique(z2z_batches.begin(), z2z_batches.end()), z2z_batches.end());
 
@@ -890,8 +785,6 @@ bool initLocresWorker(
 			return false;
 		}
 		w.z2z_plans.push_back({ b, ph });
-		if (b == w.y_batch) w.plan_y_z2z = ph;
-		if (b == B_z)       w.plan_z_z2z = ph;
 		ws_max = std::max(ws_max, ws_b);
 	}
 
@@ -915,18 +808,14 @@ bool initLocresWorker(
 	                     && ((mem_free - PP_BASE_VRAM_MARGIN) > min_free_bytes);
 	const size_t avail_vram = has_margin ? (mem_free - PP_BASE_VRAM_MARGIN - min_free_bytes) : 0;
 
-	// Choose batch size M (1 in legacy mode, up to LOCRES_MAX_BATCH=16 in fast mode, sized to fit scratch)
-	int M = 1;
-	if (fast_mode >= 1)
-	{
-		M = std::min<int>(LOCRES_MAX_BATCH, std::max<int>(1, static_cast<int>(std::min<size_t>(max_points_hint, static_cast<size_t>(LOCRES_MAX_BATCH)))));
-	}
+	// Choose batch size M (up to LOCRES_MAX_BATCH=16, sized to fit scratch)
+	int M = std::min<int>(LOCRES_MAX_BATCH, std::max<int>(1, static_cast<int>(std::min<size_t>(max_points_hint, static_cast<size_t>(LOCRES_MAX_BATCH)))));
 	auto calcScratchReq = [&](int batch_m) -> size_t {
 		const size_t accum_b = static_cast<size_t>(batch_m) * static_cast<size_t>(6 * H) * sizeof(double);
 		const size_t fsc_w_b = static_cast<size_t>(batch_m) * static_cast<size_t>(H) * sizeof(double);
 		const size_t out_b = static_cast<size_t>(batch_m) * bbox_bytes;
-		// Reserve 4 * bbox_bytes conservatively for bbox input staging fallback
-		return ftsum_bytes + tpl_bytes + pencils_bytes + 4 * bbox_bytes + out_b
+		// Reserve 2 * bbox_bytes conservatively for bbox input staging fallback
+		return ftsum_bytes + tpl_bytes + pencils_bytes + 2 * bbox_bytes + out_b
 		     + x_real_bytes + x_freq_bytes + 2 * y_bytes + 2 * z_bytes
 		     + accum_b + fsc_w_b + ws_max;
 	};
@@ -976,7 +865,6 @@ bool initLocresWorker(
 	const size_t vol_elems = static_cast<size_t>(N) * static_cast<size_t>(N) * static_cast<size_t>(N);
 	const size_t vol_bytes = vol_elems * sizeof(RFLOAT);
 	const size_t vol4_bytes = 4ULL * vol_bytes;
-	if (fast_mode >= 1)
 	{
 		size_t cur_free = 0, cur_tot = 0;
 		const size_t rem_est = avail_vram - total_req;
@@ -1008,15 +896,12 @@ bool initLocresWorker(
 		}
 	}
 
-	// Allocate bbox staging buffers if needed (!use_resident_vols or legacy/self-check mode)
-	const bool need_bbox_staging = (!w.use_resident_vols) || (fast_mode != 1);
-	if (need_bbox_staging)
+	// Allocate bbox staging buffers if !use_resident_vols
+	if (!w.use_resident_vols)
 	{
-		const size_t pin_b_bytes = (!w.use_resident_vols ? static_cast<size_t>(M) : 1ULL) * bbox_bytes;
+		const size_t pin_b_bytes = static_cast<size_t>(M) * bbox_bytes;
 		if (cudaMalloc(&w.d_b1, bbox_bytes) != cudaSuccess ||
-			cudaMalloc(&w.d_b2, bbox_bytes) != cudaSuccess ||
-			cudaMalloc(&w.d_b1p, bbox_bytes) != cudaSuccess ||
-			cudaMalloc(&w.d_b2p, bbox_bytes) != cudaSuccess)
+			cudaMalloc(&w.d_b2, bbox_bytes) != cudaSuccess)
 		{
 			fail_reason = "cudaMalloc(bbox staging) failed on GPU " + std::to_string(target_dev_id);
 			w.destroy();
@@ -1034,10 +919,9 @@ bool initLocresWorker(
 	}
 
 	if (cudaMallocHost(&w.h_pin_out[0], b_out_bytes) != cudaSuccess ||
-		(fast_mode >= 1 && cudaMallocHost(&w.h_pin_out[1], b_out_bytes) != cudaSuccess) ||
-		(fast_mode == 2 && cudaMallocHost(&w.h_pin_out_legacy, bbox_bytes) != cudaSuccess) ||
+		cudaMallocHost(&w.h_pin_out[1], b_out_bytes) != cudaSuccess ||
 		cudaMallocHost(&w.h_pin_fsc_accum, accum_bytes) != cudaSuccess ||
-		(fast_mode >= 1 && cudaMallocHost(&w.h_pin_fsc_w, fsc_w_bytes) != cudaSuccess))
+		cudaMallocHost(&w.h_pin_fsc_w, fsc_w_bytes) != cudaSuccess)
 	{
 		fail_reason = "cudaMallocHost failed";
 		w.destroy();
@@ -1530,172 +1414,6 @@ bool enqueueLocresInverseFast(
 	if (cudaGetLastError() != cudaSuccess) return false;
 
 	if (cudaMemcpyAsync(h_pin_out_pt, d_b_out_pt, bb_elems * sizeof(double), cudaMemcpyDeviceToHost, w.stream) != cudaSuccess)
-		return false;
-
-	return true;
-}
-
-bool runLocresForwardPairGpu(
-	LocresGpuWorker &w,
-	const double *d_map1,
-	const double *d_map2,
-	int z0, int z1, int y0, int x0, int x1,
-	int Lz, int Ly, int Lx,
-	int dz_off, int dy_off, int dx_off,
-	int L_tpl,
-	double inv_n3,
-	int num_fwd_pencils,
-	std::vector<RFLOAT> &fsc_out)
-{
-	const int N = w.N;
-	const int H = w.H;
-	const int L_max = w.L_max;
-	const int L_max_rows = L_max * L_max;
-	const size_t y_bytes = static_cast<size_t>(L_max) * static_cast<size_t>(H) * static_cast<size_t>(N) * sizeof(cufftDoubleComplex);
-	const int threads = 256;
-	const int blocks_x = static_cast<int>(std::min<size_t>((static_cast<size_t>(L_max_rows) * static_cast<size_t>(N) + threads - 1) / threads, 65535ULL));
-	const dim3 block_tr(16, 16, 1);
-	const dim3 grid_tr((H + 15) / 16, (Ly + 15) / 16, Lz);
-
-	const int R_out_i = (L_tpl - 1) / 2;
-	const long long max_r2_lut = std::min<long long>(
-		static_cast<long long>(R_out_i) * static_cast<long long>(R_out_i),
-		3LL * static_cast<long long>(std::max(0, N - 1)) * static_cast<long long>(std::max(0, N - 1)));
-
-	// Map 1: Stage 1 (X D2Z) -> Tiled transpose to d_y1[L_max, H, N] -> Stage 2 (Y Z2Z)
-	k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-		d_map1, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
-	if (cudaGetLastError() != cudaSuccess) return false;
-	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
-	if (cudaMemsetAsync(w.d_y1, 0, y_bytes, w.stream) != cudaSuccess) return false;
-	k_scatterXtoY<<<grid_tr, block_tr, 0, w.stream>>>(w.d_x_freq, w.d_y1, N, H, Lz, Ly, y0);
-	if (cudaGetLastError() != cudaSuccess) return false;
-	if (cufftExecZ2Z(w.plan_y_z2z, w.d_y1, w.d_y1, CUFFT_FORWARD) != CUFFT_SUCCESS) return false;
-
-	// Map 2: Stage 1 (X D2Z) -> Tiled transpose to d_y2[L_max, H, N] -> Stage 2 (Y Z2Z)
-	k_padMaskBboxX<<<blocks_x, threads, 0, w.stream>>>(
-		d_map2, w.d_sphere_tpl, w.d_x_real, N, L_max_rows, Lz, Ly, Lx, x0, x1, dz_off, dy_off, dx_off, R_out_i, max_r2_lut, inv_n3);
-	if (cudaGetLastError() != cudaSuccess) return false;
-	if (cufftExecD2Z(w.plan_x_d2z, w.d_x_real, w.d_x_freq) != CUFFT_SUCCESS) return false;
-	if (cudaMemsetAsync(w.d_y2, 0, y_bytes, w.stream) != cudaSuccess) return false;
-	k_scatterXtoY<<<grid_tr, block_tr, 0, w.stream>>>(w.d_x_freq, w.d_y2, N, H, Lz, Ly, y0);
-	if (cudaGetLastError() != cudaSuccess) return false;
-	if (cufftExecZ2Z(w.plan_y_z2z, w.d_y2, w.d_y2, CUFFT_FORWARD) != CUFFT_SUCCESS) return false;
-
-	// Stage 3: Chunked Z CUFFT_Z2Z + Fused FP64 Shared-Mem getFSC
-	const size_t accum_bytes = static_cast<size_t>(3 * H) * sizeof(double);
-	if (cudaMemsetAsync(w.d_fsc_accum, 0, accum_bytes, w.stream) != cudaSuccess) return false;
-
-	for (int p0 = 0; p0 < num_fwd_pencils; p0 += w.B_z)
-	{
-		const int chunk_n = std::min(w.B_z, num_fwd_pencils - p0);
-		const size_t chunk_elems = static_cast<size_t>(chunk_n) * static_cast<size_t>(N);
-		const int blocks_g = static_cast<int>(std::min<size_t>((chunk_elems + threads - 1) / threads, 65535ULL));
-
-		k_gatherYtoZPair<<<blocks_g, threads, 0, w.stream>>>(
-			w.d_y1, w.d_y2, w.d_z1, w.d_z2, w.d_pencils, p0, chunk_n, N, H, z0, z1);
-		if (cudaGetLastError() != cudaSuccess) return false;
-
-		if (cufftExecZ2Z(w.plan_z_z2z, w.d_z1, w.d_z1, CUFFT_FORWARD) != CUFFT_SUCCESS) return false;
-		if (cufftExecZ2Z(w.plan_z_z2z, w.d_z2, w.d_z2, CUFFT_FORWARD) != CUFFT_SUCCESS) return false;
-
-		if (H <= LOCRES_SHMEM_SHELLS)
-		{
-			const int blocks_fsc = static_cast<int>(std::min<size_t>((chunk_elems + threads - 1) / threads, 256ULL));
-			k_fusedFscAccumShared<<<blocks_fsc, threads, 0, w.stream>>>(
-				w.d_z1, w.d_z2, w.d_pencils, p0, chunk_n, N, H, w.d_fsc_accum);
-		}
-		else
-		{
-			k_fusedFscAccumGlobal<<<blocks_g, threads, 0, w.stream>>>(
-				w.d_z1, w.d_z2, w.d_pencils, p0, chunk_n, N, H, w.d_fsc_accum);
-		}
-		if (cudaGetLastError() != cudaSuccess) return false;
-	}
-
-	if (cudaMemcpyAsync(w.h_pin_fsc_accum, w.d_fsc_accum, accum_bytes, cudaMemcpyDeviceToHost, w.stream) != cudaSuccess ||
-		cudaStreamSynchronize(w.stream) != cudaSuccess)
-		return false;
-
-	fsc_out.resize(static_cast<size_t>(H));
-	const double *num = w.h_pin_fsc_accum;
-	const double *den1 = w.h_pin_fsc_accum + H;
-	const double *den2 = w.h_pin_fsc_accum + 2 * H;
-	for (int s = 0; s < H; s++)
-	{
-		fsc_out[static_cast<size_t>(s)] = static_cast<RFLOAT>(num[s] / std::sqrt(den1[s] * den2[s]));
-	}
-	return true;
-}
-
-bool runLocresInverseGpu(
-	LocresGpuWorker &w,
-	const double *fsc_w,
-	int ires_max,
-	long long r2_cut,
-	double edge_low, double edge_high, double edge_width,
-	int num_inv_pencils,
-	int z0, int y0, int x0,
-	int Lz, int Ly, int Lx,
-	double *h_dst_out)
-{
-	const int N = w.N;
-	const int H = w.H;
-	const int L_max = w.L_max;
-	const int L_max_rows = L_max * L_max;
-	const size_t y_bytes = static_cast<size_t>(L_max) * static_cast<size_t>(H) * static_cast<size_t>(N) * sizeof(cufftDoubleComplex);
-	const int threads = 256;
-
-	if (cudaMemcpyAsync(w.d_fsc_w, fsc_w, static_cast<size_t>(ires_max + 1) * sizeof(double), cudaMemcpyHostToDevice, w.stream) != cudaSuccess)
-		return false;
-	if (cudaMemsetAsync(w.d_y1, 0, y_bytes, w.stream) != cudaSuccess)
-		return false;
-
-	// Inverse Stage 1: Fused filter on FTsum -> chunked 1D Z CUFFT_INVERSE -> scatter z in [z0..z1] into d_y1
-	for (int p0 = 0; p0 < num_inv_pencils; p0 += w.B_z)
-	{
-		const int chunk_n = std::min(w.B_z, num_inv_pencils - p0);
-		const size_t chunk_elems = static_cast<size_t>(chunk_n) * static_cast<size_t>(N);
-		const int blocks_z = static_cast<int>(std::min<size_t>((chunk_elems + threads - 1) / threads, 65535ULL));
-
-		k_gatherFilterFTsumToZ<<<blocks_z, threads, 0, w.stream>>>(
-			w.d_FTsum, w.d_fsc_w, w.d_pencils, w.d_z1, p0, chunk_n, N, H, ires_max, r2_cut, edge_low, edge_high, edge_width);
-		if (cudaGetLastError() != cudaSuccess) return false;
-
-		if (cufftExecZ2Z(w.plan_z_z2z, w.d_z1, w.d_z1, CUFFT_INVERSE) != CUFFT_SUCCESS) return false;
-
-		const size_t sc_elems = static_cast<size_t>(chunk_n) * static_cast<size_t>(Lz);
-		const int blocks_sc = static_cast<int>(std::min<size_t>((sc_elems + threads - 1) / threads, 65535ULL));
-		k_scatterZtoY<<<blocks_sc, threads, 0, w.stream>>>(
-			w.d_z1, w.d_y1, w.d_pencils, p0, chunk_n, N, H, z0, Lz);
-		if (cudaGetLastError() != cudaSuccess) return false;
-	}
-
-	// Inverse Stage 2: 1D Y CUFFT_INVERSE (100% coalesced batch = L_max * H)
-	if (cufftExecZ2Z(w.plan_y_z2z, w.d_y1, w.d_y1, CUFFT_INVERSE) != CUFFT_SUCCESS) return false;
-
-	// Inverse Stage 3: Tiled gather y in [y0..y1] into temporary X scratch d_x_freq -> 1D X CUFFT_Z2D (NO 1/N^3!) -> extract bbox
-	const int active_rows = Lz * Ly;
-	if (active_rows < L_max_rows)
-	{
-		const size_t tail_bytes = static_cast<size_t>(L_max_rows - active_rows) * static_cast<size_t>(H) * sizeof(cufftDoubleComplex);
-		if (cudaMemsetAsync(w.d_x_freq + static_cast<size_t>(active_rows) * static_cast<size_t>(H), 0, tail_bytes, w.stream) != cudaSuccess)
-			return false;
-	}
-	const dim3 block_tr(16, 16, 1);
-	const dim3 grid_tr((Ly + 15) / 16, (H + 15) / 16, Lz);
-	k_gatherYtoX<<<grid_tr, block_tr, 0, w.stream>>>(w.d_y1, w.d_x_freq, N, H, Lz, Ly, y0);
-	if (cudaGetLastError() != cudaSuccess) return false;
-
-	if (cufftExecZ2D(w.plan_x_z2d, w.d_x_freq, w.d_x_real) != CUFFT_SUCCESS) return false;
-
-	const size_t bb_elems = static_cast<size_t>(Lz) * static_cast<size_t>(Ly) * static_cast<size_t>(Lx);
-	const int blocks_bb = static_cast<int>(std::min<size_t>((bb_elems + threads - 1) / threads, 65535ULL));
-	k_extractBboxX<<<blocks_bb, threads, 0, w.stream>>>(w.d_x_real, w.d_b_out, N, Lz, Ly, Lx, x0);
-	if (cudaGetLastError() != cudaSuccess) return false;
-
-	if (cudaMemcpyAsync(h_dst_out, w.d_b_out, bb_elems * sizeof(double), cudaMemcpyDeviceToHost, w.stream) != cudaSuccess ||
-		cudaStreamSynchronize(w.stream) != cudaSuccess)
 		return false;
 
 	return true;
@@ -2236,6 +1954,11 @@ bool cudaPostprocessRunLocres(
 	pencil_entries.clear();
 
 	const int fast_mode = locresGpuFastMode();
+	if (fast_mode == 0)
+	{
+		fail_reason = "RELION_LOCRES_GPU_FAST=0: falling back to Stock CPU";
+		return false;
+	}
 
 	// Initialize per-GPU workers up front (drops any GPU that fails OOM/init; fallback if 0 succeed)
 	std::vector<LocresGpuWorker> workers(worker_devs.size());
@@ -2245,7 +1968,7 @@ bool cudaPostprocessRunLocres(
 	{
 		std::string err;
 		if (initLocresWorker(workers[wi], worker_devs[wi], N, L_max, L_tpl, B_z,
-		                     num_fwd_pencils, fast_mode, cfg.mpi_size, my_points.size(),
+		                     num_fwd_pencils, cfg.mpi_size, my_points.size(),
 		                     h_pencils, h_I1, h_I2, h_I1p, h_I2p, h_FTsum, h_sphere_tpl,
 		                     cfg.min_free_bytes, err))
 		{
@@ -2277,150 +2000,6 @@ bool cudaPostprocessRunLocres(
 
 	const size_t N_sz = static_cast<size_t>(N);
 	const size_t NN_sz = N_sz * N_sz;
-
-	// Legacy per-point worker (RELION_LOCRES_GPU_FAST=0 or RELION_STOCK_PARITY=1)
-	auto legacyWorkerLoop = [&](int wi)
-	{
-		LocresGpuWorker &w = workers[static_cast<size_t>(wi)];
-		ScopedCudaDeviceGuard dev_guard(true, w.dev_id);
-		if (!dev_guard.ok())
-		{
-			runtime_failed.store(true);
-			return;
-		}
-
-		std::vector<double> fsc_w(static_cast<size_t>(H), 0.0);
-
-		while (!abort_requested.load(std::memory_order_relaxed))
-		{
-			const size_t local_idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-			if (local_idx >= my_points.size())
-				break;
-			if (point_done[local_idx])
-				continue;
-
-			const CudaLocresPoint &pt = my_points[local_idx];
-
-			// Preserve stock center mapping: raisedCosineMask(..., kk, ii, jj) -> cx=kk, cy=ii, cz=jj
-			const int cz = static_cast<int>(pt.jj) - cfg.zinit;
-			const int cy = static_cast<int>(pt.ii) - cfg.yinit;
-			const int cx = static_cast<int>(pt.kk) - cfg.xinit;
-
-			const int z0 = std::max(0, cz - R_out);
-			const int z1 = std::min(N - 1, cz + R_out);
-			const int y0 = std::max(0, cy - R_out);
-			const int y1 = std::min(N - 1, cy + R_out);
-			const int x0 = std::max(0, cx - R_out);
-			const int x1 = std::min(N - 1, cx + R_out);
-
-			const int Lz = z1 - z0 + 1;
-			const int Ly = y1 - y0 + 1;
-			const int Lx = x1 - x0 + 1;
-			if (Lz <= 0 || Ly <= 0 || Lx <= 0)
-			{
-				CudaLocresPointResult empty_res;
-				empty_res.kk = pt.kk;
-				empty_res.ii = pt.ii;
-				empty_res.jj = pt.jj;
-				empty_res.global_nn = pt.global_nn;
-				empty_res.local_resol = std::min<float>(static_cast<float>(cfg.locres_minres), 999.f);
-				std::lock_guard<std::mutex> lk(host_mutex);
-				if (cfg.rank == 0 && on_point_done)
-					on_point_done(local_idx, nullptr, 0, 0, 0, 0, 0, 0, empty_res);
-				point_done[local_idx] = 1;
-				continue;
-			}
-
-			const int dz_off = (z0 - cz) + R_out;
-			const int dy_off = (y0 - cy) + R_out;
-			const int dx_off = (x0 - cx) + R_out;
-
-			stagePointBboxesToPinned(
-				h_I1, h_I2, h_I1p, h_I2p, N_sz, NN_sz,
-				z0, y0, x0, Lz, Ly, Lx,
-				w.h_pin_b1, w.h_pin_b2, w.h_pin_b1p, w.h_pin_b2p);
-
-			CudaLocresPointResult res;
-			res.kk = pt.kk;
-			res.ii = pt.ii;
-			res.jj = pt.jj;
-			res.global_nn = pt.global_nn;
-			LocresFilterParams fp;
-			bool ok = true;
-
-			{
-				CudaDeviceSemGuard sem_guard;
-				if (!sem_guard.lock(w.dev_id, PP_SEM_MAGIC))
-				{
-					ok = false;
-				}
-				else
-				{
-					const size_t bb_bytes = static_cast<size_t>(Lz) * static_cast<size_t>(Ly) * static_cast<size_t>(Lx) * sizeof(double);
-					if (cudaMemcpyAsync(w.d_b1,  w.h_pin_b1,  bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-						cudaMemcpyAsync(w.d_b2,  w.h_pin_b2,  bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-						cudaMemcpyAsync(w.d_b1p, w.h_pin_b1p, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-						cudaMemcpyAsync(w.d_b2p, w.h_pin_b2p, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess)
-					{
-						ok = false;
-					}
-
-					if (ok)
-					{
-						ok = runLocresForwardPairGpu(
-							w, w.d_b1, w.d_b2, z0, z1, y0, x0, x1, Lz, Ly, Lx,
-							dz_off, dy_off, dx_off, L_tpl, inv_n3, num_fwd_pencils, res.fsc_masked);
-					}
-					if (ok)
-					{
-						ok = runLocresForwardPairGpu(
-							w, w.d_b1p, w.d_b2p, z0, z1, y0, x0, x1, Lz, Ly, Lx,
-							dz_off, dy_off, dx_off, L_tpl, inv_n3, num_fwd_pencils, res.fsc_random_masked);
-					}
-
-					if (ok)
-					{
-						computeLocresFilterFromFscs(cfg, N, H, h_pencil_d2, res, fsc_w.data(), fp);
-						if (fp.r2_cut >= 0 && fp.num_inv_pencils > 0)
-						{
-							ok = runLocresInverseGpu(
-								w, fsc_w.data(), fp.ires_max, fp.r2_cut,
-								fp.edge_low, fp.edge_high, fp.edge_width,
-								fp.num_inv_pencils, z0, y0, x0, Lz, Ly, Lx,
-								w.h_pin_out[0]);
-						}
-					}
-
-					if (!ok)
-						cudaGetLastError();
-				}
-			}
-
-			if (!ok)
-			{
-				std::lock_guard<std::mutex> lk(host_mutex);
-				runtime_failed.store(true);
-				if (runtime_err.empty())
-					runtime_err = "CUDA/cuFFT runtime error on GPU " + std::to_string(w.dev_id);
-				break;
-			}
-
-			{
-				std::lock_guard<std::mutex> lk(host_mutex);
-				on_point_done(local_idx, (fp.r2_cut >= 0 ? w.h_pin_out[0] : nullptr), z0, y0, x0, Lz, Ly, Lx, res);
-				point_done[local_idx] = 1;
-				processed_count++;
-				if (cfg.rank == 0 && should_abort && (processed_count % 16 == 0))
-				{
-					if (should_abort())
-					{
-						aborted_out = true;
-						abort_requested.store(true, std::memory_order_relaxed);
-					}
-				}
-			}
-		}
-	};
 
 	// Fast multi-point batched worker (RELION_LOCRES_GPU_FAST=1|2)
 	struct BatchPointItem
@@ -2525,103 +2104,39 @@ bool cudaPostprocessRunLocres(
 			}
 		};
 
-		// Live self-check (fast_mode == 2): verify checked points in batch against legacy GPU path
+		// Live finiteness self-check (fast_mode == 2): verify checked points produce finite outputs
 		auto runSelfCheckOnBatch = [&](const std::vector<BatchPointItem> &batch, int slot) -> bool
 		{
-			std::vector<double> ref_fsc_w(static_cast<size_t>(H), 0.0);
 			for (size_t k = 0; k < batch.size(); k++)
 			{
 				const BatchPointItem &it = batch[k];
 				if (it.is_empty || it.local_idx >= static_cast<size_t>(LOCRES_SELF_CHECK_POINTS))
 					continue;
 
-				stagePointBboxesToPinned(
-					h_I1, h_I2, h_I1p, h_I2p, N_sz, NN_sz,
-					it.z0, it.y0, it.x0, it.Lz, it.Ly, it.Lx,
-					w.h_pin_b1, w.h_pin_b2, w.h_pin_b1p, w.h_pin_b2p);
-
-				const size_t bb_elems = static_cast<size_t>(it.Lz) * static_cast<size_t>(it.Ly) * static_cast<size_t>(it.Lx);
-				const size_t bb_bytes = bb_elems * sizeof(double);
-				if (cudaMemcpyAsync(w.d_b1,  w.h_pin_b1,  bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-					cudaMemcpyAsync(w.d_b2,  w.h_pin_b2,  bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-					cudaMemcpyAsync(w.d_b1p, w.h_pin_b1p, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess ||
-					cudaMemcpyAsync(w.d_b2p, w.h_pin_b2p, bb_bytes, cudaMemcpyHostToDevice, w.stream) != cudaSuccess)
-					return false;
-
-				CudaLocresPointResult ref_res;
-				ref_res.kk = it.res.kk;
-				ref_res.ii = it.res.ii;
-				ref_res.jj = it.res.jj;
-				ref_res.global_nn = it.res.global_nn;
-				if (!runLocresForwardPairGpu(
-						w, w.d_b1, w.d_b2, it.z0, it.z1, it.y0, it.x0, it.x1, it.Lz, it.Ly, it.Lx,
-						it.dz_off, it.dy_off, it.dx_off, L_tpl, inv_n3, num_fwd_pencils, ref_res.fsc_masked) ||
-					!runLocresForwardPairGpu(
-						w, w.d_b1p, w.d_b2p, it.z0, it.z1, it.y0, it.x0, it.x1, it.Lz, it.Ly, it.Lx,
-						it.dz_off, it.dy_off, it.dx_off, L_tpl, inv_n3, num_fwd_pencils, ref_res.fsc_random_masked))
-					return false;
-
-				LocresFilterParams ref_fp;
-				computeLocresFilterFromFscs(cfg, N, H, h_pencil_d2, ref_res, ref_fsc_w.data(), ref_fp);
-				if (ref_fp.r2_cut >= 0 && ref_fp.num_inv_pencils > 0)
+				bool non_finite = !std::isfinite(static_cast<double>(it.res.local_resol));
+				for (size_t s = 0; !non_finite && s < it.res.fsc_true.size(); s++)
 				{
-					if (!runLocresInverseGpu(
-							w, ref_fsc_w.data(), ref_fp.ires_max, ref_fp.r2_cut,
-							ref_fp.edge_low, ref_fp.edge_high, ref_fp.edge_width,
-							ref_fp.num_inv_pencils, it.z0, it.y0, it.x0, it.Lz, it.Ly, it.Lx,
-							w.h_pin_out_legacy))
-						return false;
+					if (!std::isfinite(static_cast<double>(it.res.fsc_true[s])))
+						non_finite = true;
 				}
-
-				bool non_finite = false;
-				double max_fsc_err = 0.0;
-				if (it.res.fsc_true.size() != ref_res.fsc_true.size())
+				if (!non_finite && it.fp.r2_cut >= 0)
 				{
-					max_fsc_err = 1e9;
-				}
-				else
-				{
-					for (size_t s = 0; s < it.res.fsc_true.size(); s++)
+					const size_t bb_elems = static_cast<size_t>(it.Lz) * static_cast<size_t>(it.Ly) * static_cast<size_t>(it.Lx);
+					const double *fast_bb = w.h_pin_out[slot] + k * w.bbox_elems;
+					for (size_t e = 0; e < bb_elems; e++)
 					{
-						const double fv = static_cast<double>(it.res.fsc_true[s]);
-						const double rv = static_cast<double>(ref_res.fsc_true[s]);
-						if (!std::isfinite(fv) || !std::isfinite(rv))
+						if (!std::isfinite(fast_bb[e]))
+						{
 							non_finite = true;
-						else
-							max_fsc_err = std::max(max_fsc_err, std::fabs(fv - rv));
+							break;
+						}
 					}
 				}
-
-				const double fast_lr = static_cast<double>(it.res.local_resol);
-				const double ref_lr  = static_cast<double>(ref_res.local_resol);
-				double lr_err = 0.0;
-				if (!std::isfinite(fast_lr) || !std::isfinite(ref_lr))
-					non_finite = true;
-				else
-					lr_err = std::fabs(fast_lr - ref_lr);
-
-				const double *fast_bb = (it.fp.r2_cut >= 0) ? (w.h_pin_out[slot] + k * w.bbox_elems) : nullptr;
-				const double *ref_bb  = (ref_fp.r2_cut >= 0) ? w.h_pin_out_legacy : nullptr;
-				double max_bb_err = 0.0;
-				for (size_t e = 0; e < bb_elems; e++)
-				{
-					const double fv = fast_bb ? fast_bb[e] : 0.0;
-					const double rv = ref_bb  ? ref_bb[e]  : 0.0;
-					if (!std::isfinite(fv) || !std::isfinite(rv))
-						non_finite = true;
-					else
-						max_bb_err = std::max(max_bb_err, std::fabs(fv - rv));
-				}
-
-				constexpr double SELF_CHECK_TOL = 1e-11;
-				if (non_finite || max_fsc_err > SELF_CHECK_TOL || lr_err > SELF_CHECK_TOL || max_bb_err > SELF_CHECK_TOL)
+				if (non_finite)
 				{
 					std::ostringstream oss;
 					oss << "RELION_LOCRES_GPU_FAST=2 self-check failed at point local_idx=" << it.local_idx
-					    << " (non_finite=" << (non_finite ? 1 : 0)
-					    << ", max_fsc_true_err=" << max_fsc_err
-					    << ", local_resol_err=" << lr_err
-					    << ", max_bbox_fil_err=" << max_bb_err << ", tol=1e-11)";
+					    << " (non-finite value detected)";
 					std::lock_guard<std::mutex> lk(host_mutex);
 					if (!self_check_failed.load())
 					{
@@ -2881,24 +2396,16 @@ bool cudaPostprocessRunLocres(
 		}
 	};
 
-	auto runWorker = [&](int wi)
-	{
-		if (fast_mode == 0)
-			legacyWorkerLoop(wi);
-		else
-			fastWorkerLoop(wi);
-	};
-
 	if (active_worker_indices.size() == 1)
 	{
-		runWorker(active_worker_indices[0]);
+		fastWorkerLoop(active_worker_indices[0]);
 	}
 	else
 	{
 		std::vector<std::thread> threads;
 		threads.reserve(active_worker_indices.size());
 		for (int wi : active_worker_indices)
-			threads.emplace_back(runWorker, wi);
+			threads.emplace_back(fastWorkerLoop, wi);
 		for (auto &t : threads)
 			t.join();
 	}

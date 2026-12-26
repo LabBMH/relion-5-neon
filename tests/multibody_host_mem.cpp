@@ -6,6 +6,7 @@
 #include "src/image.h"
 #include "src/metadata_table.h"
 #include "src/ml_model.h"
+#include "tests/test_helpers.h"
 
 #include <cmath>
 #include <cstdint>
@@ -18,21 +19,7 @@
 
 namespace
 {
-	struct TempDirGuard
-	{
-		std::string path;
-		explicit TempDirGuard(std::string p) : path(std::move(p))
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-			std::filesystem::create_directories(path, ec);
-		}
-		~TempDirGuard()
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-		}
-	};
+	using neon_test::TempDirGuard;
 
 	struct CompactBodyMasksGuard
 	{

@@ -12,9 +12,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELION_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WORKSPACE_ROOT="$(cd "${RELION_DIR}/.." && pwd)"
 
+# shellcheck source=../_apply_common.sh
+source "${SCRIPT_DIR}/../_apply_common.sh"
+
+DEFAULT_RECOVAR_SRC="$(neon_default_upstream_dir "${WORKSPACE_ROOT}/recovar-upstream" "${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/recovar")"
 RECOVAR_ENV_NAME="${RECOVAR_ENV_NAME:-recovar-neon}"
 RECOVAR_ENV_PREFIX="${RECOVAR_ENV_PREFIX:-}"
-RECOVAR_SRC="${RECOVAR_SRC:-${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/recovar}"
+RECOVAR_SRC="${RECOVAR_SRC:-${DEFAULT_RECOVAR_SRC}}"
 CUDA_LIB_OUT="${CUDA_LIB_OUT:-}"
 DETECTED_NVCC="${NVCC:-${CUDACXX:-}}"
 RECREATE=0
@@ -184,7 +188,7 @@ ENV_PYTHON="${ENV_PREFIX}/bin/python"
 ENV_RECOVAR="${ENV_PREFIX}/bin/recovar"
 
 # ---------------------------------------------------------------------------
-# 5. Stage a temporary copy of RECOVAR so external_tools/ stays 100% clean
+# 5. Stage a temporary copy of RECOVAR so the upstream source stays 100% clean
 #    (prevents setuptools_scm from writing recovar/_version.py or *.egg-info
 #     into the read-only upstream checkout)
 # ---------------------------------------------------------------------------

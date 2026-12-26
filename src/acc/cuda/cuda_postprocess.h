@@ -77,7 +77,8 @@ using CudaLocresAbortCheckFn = std::function<bool()>;
  * Run exact-FP64 pruned separable 1D batched cuFFT local-resolution sampling on GPU(s).
  *
  * - Controlled by RELION_LOCRES_GPU_FAST=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1):
- *   0 = legacy per-point path, 1 = fast batched/resident/bucketed path, 2 = fast + live self-check.
+ *   0 = disable GPU locres (Stock CPU fallback), 1 = fast batched/resident/bucketed path,
+ *   2 = fast GPU path + finiteness self-check.
  * - Deduplicates GPU IDs in standalone multi-GPU mode (mpi_size == 1); assigns
  *   rank % num_devs in MPI mode (mpi_size > 1).
  * - In MPI mode (mpi_size > 1), locks CudaDeviceSemGuard (PCI bus ID, magic 0x504F5354u)

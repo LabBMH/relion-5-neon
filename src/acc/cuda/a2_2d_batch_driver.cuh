@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "src/acc/cuda/e1_batched_fine.cuh"
+#include "src/acc/cuda/cuda_mem_utils.h"
 #include "src/acc/cuda/cuda_kernels/diff2_fine_2d.cuh"
 #include "src/acc/cuda/cuda_kernels/bp8_2d.cuh"
 
@@ -980,171 +981,11 @@ inline BundleCache2D *getBundleCache(MlDeviceBundle *bundle)
 // SPA-3: Host-Shared A2_2D Geometry + Interconnect-Guarded Verified P2P Cache
 // ---------------------------------------------------------------------------
 
-struct ScopedDevNonFatal
-{
-	int prev = -1;
-	bool switched = false;
-	bool ok = false;
-	explicit ScopedDevNonFatal(int dev)
-	{
-		if (dev < 0) return;
-		if (cudaGetDevice(&prev) != cudaSuccess) { cudaGetLastError(); prev = -1; return; }
-		if (prev != dev)
-		{
-			if (cudaSetDevice(dev) != cudaSuccess) { cudaGetLastError(); return; }
-			switched = true;
-		}
-		ok = true;
-	}
-	~ScopedDevNonFatal()
-	{
-		if (switched && prev >= 0)
-		{
-			if (cudaSetDevice(prev) != cudaSuccess)
-				cudaGetLastError();
-		}
-	}
-};
-
-// One-time live 4-byte cudaMemcpyPeerAsync probe per (devDst, devSrc) pair.
-// Catches silent P2P drops under AMD-Vi IOMMU / PCIe ACS and mixed-arch GPUs cleanly.
-struct PeerProbeEntry2D
-{
-	int devDst;
-	int devSrc;
-	bool verified;
-};
-
 inline bool canUseVerifiedP2P(int devDst, int devSrc)
 {
-	if (devDst == devSrc || devDst < 0 || devSrc < 0 || !p2pEnabled())
+	if (!p2pEnabled())
 		return false;
-	if (!neon_env::flag("RELION_CUDA_P2P", true))
-		return false;
-
-	static std::mutex probe_mu;
-	static std::vector<PeerProbeEntry2D> probe_cache;
-	std::lock_guard<std::mutex> lk(probe_mu);
-	for (const auto &e : probe_cache)
-		if (e.devDst == devDst && e.devSrc == devSrc)
-			return e.verified;
-
-	bool verified = false;
-	int can = 0;
-	if (cudaDeviceCanAccessPeer(&can, devDst, devSrc) == cudaSuccess && can != 0)
-	{
-		bool peer_enabled = false;
-		{
-			ScopedDevNonFatal gd(devDst);
-			if (gd.ok)
-			{
-				cudaError_t err = cudaDeviceEnablePeerAccess(devSrc, 0);
-				if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled)
-				{
-					if (err == cudaErrorPeerAccessAlreadyEnabled)
-						cudaGetLastError();
-					peer_enabled = true;
-				}
-				else
-				{
-					cudaGetLastError();
-				}
-			}
-		}
-
-		if (peer_enabled)
-		{
-			constexpr int kWords = 64; // 256 bytes, matching vdam_gpu_mstep.cu tryEnablePeerAccess
-			constexpr size_t kProbeBytes = kWords * sizeof(uint32_t);
-			uint32_t h_pat[kWords], h_poison[kWords], h_readback[kWords];
-			for (int i = 0; i < kWords; i++)
-			{
-				h_pat[i]      = 0xA55A1234u ^ (uint32_t)(i * 0x01010101u + 0x13579BDFu);
-				h_poison[i]   = ~h_pat[i];
-				h_readback[i] = 0u;
-			}
-			uint32_t *d_src = nullptr;
-			uint32_t *d_dst = nullptr;
-			cudaStream_t probe_st = nullptr;
-			bool setup_ok = false;
-
-			{
-				ScopedDevNonFatal gs(devSrc);
-				if (gs.ok &&
-				    cudaMalloc((void **)&d_src, kProbeBytes) == cudaSuccess &&
-				    cudaMemcpy(d_src, h_pat, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-				    cudaDeviceSynchronize() == cudaSuccess)
-				{
-					ScopedDevNonFatal gd(devDst);
-					if (gd.ok &&
-					    cudaMalloc((void **)&d_dst, kProbeBytes) == cudaSuccess &&
-					    cudaMemcpy(d_dst, h_poison, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-					    cudaStreamCreateWithFlags(&probe_st, cudaStreamNonBlocking) == cudaSuccess &&
-					    cudaDeviceSynchronize() == cudaSuccess)
-					{
-						setup_ok = true;
-					}
-				}
-				if (!setup_ok)
-					cudaGetLastError();
-			}
-
-			if (setup_ok)
-			{
-				ScopedDevNonFatal gd(devDst);
-				if (gd.ok &&
-				    cudaMemcpyPeerAsync(d_dst, devDst, d_src, devSrc, kProbeBytes, probe_st) == cudaSuccess &&
-				    cudaStreamSynchronize(probe_st) == cudaSuccess &&
-				    cudaMemcpy(h_readback, d_dst, kProbeBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
-				{
-					bool all_ok = true;
-					for (int i = 0; i < kWords; i++)
-					{
-						if (h_readback[i] != h_pat[i]) { all_ok = false; break; }
-					}
-					verified = all_ok;
-				}
-				else
-				{
-					cudaGetLastError();
-				}
-			}
-
-			if (probe_st != nullptr)
-			{
-				ScopedDevNonFatal gd(devDst);
-				cudaStreamDestroy(probe_st);
-			}
-			if (d_dst != nullptr)
-			{
-				ScopedDevNonFatal gd(devDst);
-				cudaFree(d_dst);
-			}
-			if (d_src != nullptr)
-			{
-				ScopedDevNonFatal gs(devSrc);
-				cudaFree(d_src);
-			}
-			if (!verified)
-			{
-				ScopedDevNonFatal gd(devDst);
-				if (gd.ok)
-					cudaDeviceDisablePeerAccess(devSrc);
-				std::fprintf(stderr,
-					"RELION_A2_2D_P2P: peer DMA integrity probe failed for GPU %d <- GPU %d "
-					"(e.g. PCIe ACS / IOMMU); disabled peer access and using host-pinned fallback.\n",
-					devDst, devSrc);
-			}
-			cudaGetLastError();
-		}
-	}
-	else
-	{
-		cudaGetLastError();
-	}
-
-	probe_cache.push_back(PeerProbeEntry2D{devDst, devSrc, verified});
-	return verified;
+	return relion_cuda::verifyAndEnablePeerAccess(devDst, devSrc);
 }
 
 // Process-wide host-shared A2_2D geometry table (invariant idx/kmap/Pk/kept across GPUs & iterations).
@@ -1683,8 +1524,8 @@ inline CacheEntry2D *ensureCache(
 							{
 								bool d2h_ok = false;
 								{
-									ScopedDevNonFatal gs(src_rec->src_device);
-									if (gs.ok &&
+									relion_cuda::ScopedCudaDevice gs(src_rec->src_device);
+									if (gs.ok() &&
 									    cudaMemcpy(hp, src_rec->dev_base, pq_bytes, cudaMemcpyDeviceToHost) == cudaSuccess)
 									{
 										d2h_ok = true;

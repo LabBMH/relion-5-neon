@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 
+from functools import partial
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from synth_helper import (
     has_usable_gpu,
@@ -28,25 +30,11 @@ from synth_helper import (
     parse_star_table,
     pearson_cc,
     read_mrc,
+    run_cmd as _run_cmd,
     write_mrc,
 )
 
-
-def run_cmd(cmd, cwd, env=None, timeout=60, expect_ok=True):
-    res = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-    )
-    if expect_ok and res.returncode != 0:
-        raise AssertionError(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-3000:]}"
-        )
-    return res
+run_cmd = partial(_run_cmd, timeout=60, return_proc=True)
 
 
 def write_uint8_tiff_stack(path, frames_u8):

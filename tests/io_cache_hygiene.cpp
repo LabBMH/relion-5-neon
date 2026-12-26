@@ -22,38 +22,13 @@
 #include "src/ml_optimiser.h"
 #include "src/mrcs_reader.h"
 #include "src/mrcs_writer.h"
+#include "tests/test_helpers.h"
 
 namespace
 {
 
-struct ScopedEnvVar
-{
-	std::string name;
-	bool had_old = false;
-	std::string old_val;
-
-	ScopedEnvVar(const char *k, const char *v) : name(k)
-	{
-		const char *cur = std::getenv(k);
-		if (cur != nullptr)
-		{
-			had_old = true;
-			old_val = cur;
-		}
-		if (v != nullptr)
-			::setenv(k, v, 1);
-		else
-			::unsetenv(k);
-	}
-
-	~ScopedEnvVar()
-	{
-		if (had_old)
-			::setenv(name.c_str(), old_val.c_str(), 1);
-		else
-			::unsetenv(name.c_str());
-	}
-};
+using ScopedEnvVar = neon_test::ScopedEnv;
+using neon_test::readFileText;
 
 void removeTree(const std::string &path)
 {
@@ -111,14 +86,6 @@ std::string findFirstMetaFile(const std::string &dir)
 	}
 	::closedir(d);
 	return found;
-}
-
-std::string readFileText(const std::string &path)
-{
-	std::ifstream in(path);
-	std::ostringstream ss;
-	ss << in.rdbuf();
-	return ss.str();
 }
 
 } // namespace

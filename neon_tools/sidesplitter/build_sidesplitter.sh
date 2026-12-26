@@ -4,14 +4,18 @@
 # Standalone GPL-3.0 builder for SideSplitter V1.2 (stock oracle + Neon OpenMP/CUDA cuFFT).
 # Stages read-only upstream source into sibling sidesplitter-neon/, applies sidesplitter_neon.patch,
 # adds sidesplitter_gpu.cu, and compiles into sidesplitter-neon/bin/.
-# NEVER mutates external_tools/ or links into GPL-2.0-or-later relion_lib.
+# NEVER mutates the upstream checkout or links into GPL-2.0-or-later relion_lib.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELION_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WORKSPACE_ROOT="$(cd "${RELION_DIR}/.." && pwd)"
 
-SIDESPLITTER_SRC="${SIDESPLITTER_SRC:-${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/SideSplitter}"
+# shellcheck source=../_apply_common.sh
+source "${SCRIPT_DIR}/../_apply_common.sh"
+
+DEFAULT_SIDESPLITTER_SRC="$(neon_default_upstream_dir "${WORKSPACE_ROOT}/sidesplitter-upstream" "${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/SideSplitter")"
+SIDESPLITTER_SRC="${SIDESPLITTER_SRC:-${DEFAULT_SIDESPLITTER_SRC}}"
 BUILD_ROOT="${BUILD_ROOT:-${WORKSPACE_ROOT}/sidesplitter-neon}"
 PATCH_FILE="${PATCH_FILE:-${SCRIPT_DIR}/sidesplitter_neon.patch}"
 GPU_SRC="${GPU_SRC:-${SCRIPT_DIR}/sidesplitter_gpu.cu}"

@@ -142,28 +142,6 @@ inline const DeviceProfile& getDeviceProfile(int dev = -1)
 	return profiles[dev];
 }
 
-inline int deviceComputeMajor(int dev = -1)
-{
-	if (dev < 0)
-	{
-		if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
-			return 0;
-	}
-	static constexpr int kMaxDevs = 64;
-	static std::atomic<int> cache[kMaxDevs];
-	if (dev < kMaxDevs)
-	{
-		int cached = cache[dev].load(std::memory_order_relaxed);
-		if (cached > 0)
-			return cached;
-	}
-	int major = 0;
-	if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
-		return 0;
-	if (dev < kMaxDevs && major > 0)
-		cache[dev].store(major, std::memory_order_relaxed);
-	return major;
-}
 #else
 inline const DeviceProfile& getDeviceProfile(int = -1)
 {
@@ -171,6 +149,11 @@ inline const DeviceProfile& getDeviceProfile(int = -1)
 	return fallback;
 }
 #endif
+
+inline int deviceComputeMajor(int dev = -1)
+{
+	return getDeviceProfile(dev).major;
+}
 
 } // namespace relion_cuda
 

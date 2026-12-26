@@ -30,26 +30,10 @@
 #include "src/funcs.h"
 #include "src/gui_entries.h"
 #include "src/metadata_label.h"
+#include "src/neon_env_registry.h"
 
 namespace
 {
-std::string shellQuote(const FileName &filename)
-{
-    const std::string input = filename;
-    std::string output("'");
-
-    for (size_t i = 0; i < input.size(); i++)
-    {
-        if (input[i] == '\'')
-            output += "'\\''";
-        else
-            output += input[i];
-    }
-
-    output += "'";
-    return output;
-}
-
 void ensureTrailingSlash(FileName &directory)
 {
     if (directory.length() > 0 && directory[directory.length() - 1] != '/')
@@ -222,8 +206,8 @@ void TiltSeriesSelectorGuiWindow::launchViewer(int index, bool show_ctf)
 
     std::ostringstream command;
     command << "relion_display"
-            << " --i " << shellQuote(output_tiltseries_stars[index])
-            << " --fn_imgs " << shellQuote(output_tiltseries_stars[index])
+            << " --i " << neon_env::shellSingleQuote(output_tiltseries_stars[index])
+            << " --fn_imgs " << neon_env::shellSingleQuote(output_tiltseries_stars[index])
             << " --slider3d "
             << " --j " << nr_threads;
 
@@ -272,7 +256,7 @@ void TiltSeriesSelectorGuiWindow::launchTomogramViewer(int index)
 
     std::ostringstream command;
     command << "relion_display"
-            << " --i " << shellQuote(filename)
+            << " --i " << neon_env::shellSingleQuote(filename)
             << " --slider3d "
             << " --scale " << tomogram_scale
             << " --sigma_contrast " << tomogram_sigma_contrast

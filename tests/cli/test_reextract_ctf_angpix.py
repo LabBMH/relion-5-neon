@@ -29,28 +29,9 @@ from synth_helper import (
     parse_star_table,
     pearson_cc,
     read_mrc,
+    run_cmd,
     write_mrc,
 )
-
-
-def run_cmd(cmd, cwd, env_extra=None, timeout=120):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    res = subprocess.run(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
-    if res.returncode != 0:
-        raise AssertionError(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.stdout[-3000:]}"
-        )
-    return res.stdout
 
 
 def build_synthetic_micrograph(mic_path, size=128, angpix=1.0, coords=None):

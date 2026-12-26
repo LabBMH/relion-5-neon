@@ -404,96 +404,6 @@ __global__ void k_preFftPrepFP64(
 	d_real[static_cast<size_t>(b) * static_cast<size_t>(n_pix) + static_cast<size_t>(pix)] = val * p.norm_scale;
 }
 
-// Kernel 3 (Legacy 1D scanline): used when RELION_SUBTRACT_OPT=0 and for RELION_SUBTRACT_OPT=2 self-check.
-__global__ void k_fusedProjectAndSubtractFP64_Legacy1D(
-	const cufftDoubleComplex * const * __restrict__ d_proj_ptrs,
-	cufftDoubleComplex * __restrict__ d_fft,
-	const CudaSubtractParticleParams * __restrict__ d_params,
-	const CudaSubtractBodyTransform * __restrict__ d_transforms,
-	const double * const * __restrict__ d_gamma_ptrs,
-	const cufftDoubleComplex * const * __restrict__ d_phase_ptrs,
-	const double * const * __restrict__ d_mtf_ptrs,
-	const double * __restrict__ d_avg_mtf,
-	const int * __restrict__ d_og_has_mag,
-	const double * __restrict__ d_og_mag,
-	double * __restrict__ d_ssnr_S2,
-	double * __restrict__ d_ssnr_N2,
-	double * __restrict__ d_ssnr_cnt,
-	int ssnr_len,
-	int n_particles,
-	int nr_bodies,
-	int box_size,
-	int sh,
-	int vol_xdim,
-	int vol_ydim,
-	int vol_zdim,
-	int vol_start_y,
-	int vol_start_z,
-	int r_max_ref_2,
-	int r_min_nn_ref_2,
-	int is_trilinear,
-	int do_ctf,
-	int ctf_phase_flipped,
-	int intact_ctf_first_peak,
-	int do_scale_correction,
-	int do_ssnr)
-{
-	const int b = static_cast<int>(blockIdx.y);
-	if (b >= n_particles) return;
-
-	const int n2d = box_size * sh;
-	const int idx2d = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
-	if (idx2d >= n2d) return;
-
-	const int yi = idx2d / sh;
-	const int xi = idx2d - yi * sh;
-	const int r_max_out = sh - 1;
-	const int r_max_out_2 = r_max_out * r_max_out;
-	const int y = (yi <= r_max_out) ? yi : (yi - box_size);
-
-	const CudaSubtractBodyTransform *t_base =
-		d_transforms + static_cast<size_t>(b) * static_cast<size_t>(nr_bodies);
-
-	cufftDoubleComplex fsub = sub_sampleProjectorGeneralFP64(
-		d_proj_ptrs, t_base, nr_bodies, xi, y, r_max_out_2,
-		vol_xdim, vol_ydim, vol_zdim, vol_start_y, vol_start_z,
-		r_max_ref_2, r_min_nn_ref_2, is_trilinear);
-
-	const CudaSubtractParticleParams &p = d_params[b];
-	sub_applyCtfAndScaleFP64(
-		fsub, p, d_gamma_ptrs, d_phase_ptrs, d_mtf_ptrs, d_avg_mtf,
-		d_og_has_mag, d_og_mag, xi, y, idx2d,
-		do_ctf, ctf_phase_flipped, intact_ctf_first_peak, do_scale_correction);
-
-	const size_t flat = static_cast<size_t>(b) * static_cast<size_t>(n2d) + static_cast<size_t>(idx2d);
-	cufftDoubleComplex fimg = d_fft[flat];
-	const double inv_s2 = 1.0 / (static_cast<double>(box_size) * static_cast<double>(box_size));
-	fimg.x *= inv_s2;
-	fimg.y *= inv_s2;
-
-	const double sgn = ((yi ^ xi) & 1) ? -1.0 : 1.0;
-	fimg.x -= sgn * fsub.x;
-	fimg.y -= sgn * fsub.y;
-
-	if (do_ssnr)
-	{
-		const int idx = sub_round_relion(sqrt(static_cast<double>(y * y + xi * xi)));
-		const int idx_remapped = sub_round_relion(p.remap_image_sizes * static_cast<double>(idx));
-		if (idx_remapped >= 0 && idx_remapped < ssnr_len)
-		{
-			const double s2 = (fsub.x * fsub.x + fsub.y * fsub.y) * 0.5;
-			const double n2 = (fimg.x * fimg.x + fimg.y * fimg.y) * 0.5;
-			relion_atomicAdd_double(&d_ssnr_S2[idx_remapped], s2);
-			relion_atomicAdd_double(&d_ssnr_N2[idx_remapped], n2);
-			relion_atomicAdd_double(&d_ssnr_cnt[idx_remapped], 1.0);
-		}
-	}
-	else
-	{
-		d_fft[flat] = fimg;
-	}
-}
-
 // Kernel 3a (S2 Fast Path): 2D (16, 16) tile grid specialized for
 // nr_bodies == 1 && is_trilinear && !do_ssnr to reduce register pressure
 // and maximize 3D projector L1/L2 cache locality.
@@ -1149,7 +1059,6 @@ struct CudaParticleSubtractContext
 	int cur_batch_half;
 	int cur_batch_small;
 	int cur_num_optics;
-	bool box_selfchecked;
 	std::string last_error;
 
 	// Pre-allocated max capacities across all unique box sizes
@@ -1248,7 +1157,7 @@ struct CudaParticleSubtractContext
 		  all_proj_resident(false), num_proj_slots(0),
 		  cur_box_size(0), cur_sh(0), cur_out_box(0),
 		  cur_batch_cap(0), cur_batch_half(0), cur_batch_small(0),
-		  cur_num_optics(0), box_selfchecked(false),
+		  cur_num_optics(0),
 		  max_batch_cap(0), work_bytes(0),
 		  stream_h2d(NULL), stream_compute(NULL), stream_d2h(NULL),
 		  has_stream_h2d(false), has_stream_compute(false), has_stream_d2h(false),
@@ -1914,7 +1823,6 @@ bool cudaParticleSubtractConfigureBox(
 		ctx->dev_out_used[d] = false;
 	}
 	ctx->next_dev_slot = 0;
-	ctx->box_selfchecked = false;
 
 	const int s = bcfg.box_size;
 	const int sh = s / 2 + 1;
@@ -2234,171 +2142,6 @@ static void launchOptimizedFusedKernel(
 	}
 }
 
-// RELION_SUBTRACT_OPT=2 live differential self-check comparing optimized 2D-tiled/fast/shared-SSNR
-// kernel output against legacy 1D kernel output (< 1e-12 FP64 relative/abs, zero NaN/Inf).
-static bool runOptMode2KernelSelfCheck(
-	CudaParticleSubtractContext *ctx,
-	int dev_slot,
-	int n_particles)
-{
-	const int s = ctx->cur_box_size;
-	const int sh = ctx->cur_sh;
-	const size_t n2d = static_cast<size_t>(s) * static_cast<size_t>(sh);
-	const size_t total_cpx = static_cast<size_t>(n_particles) * n2d;
-	const size_t fft_bytes = total_cpx * sizeof(cufftDoubleComplex);
-	const int threads = 256;
-	const dim3 grid1d(static_cast<unsigned int>((n2d + threads - 1) / threads),
-	                  static_cast<unsigned int>(n_particles));
-
-	if (!ctx->cfg.do_ssnr)
-	{
-		cufftDoubleComplex *d_fft_ref = NULL;
-		if (cudaMalloc(&d_fft_ref, fft_bytes) != cudaSuccess ||
-			cudaMemcpyAsync(d_fft_ref, ctx->d_fft, fft_bytes, cudaMemcpyDeviceToDevice, ctx->stream_compute) != cudaSuccess)
-		{
-			if (d_fft_ref) cudaFree(d_fft_ref);
-			ctx->last_error = "RELION_SUBTRACT_OPT=2: failed to allocate GPU self-check buffer";
-			return false;
-		}
-
-		launchOptimizedFusedKernel(ctx, dev_slot, n_particles);
-
-		k_fusedProjectAndSubtractFP64_Legacy1D<<<grid1d, threads, 0, ctx->stream_compute>>>(
-			ctx->d_proj_ptrs, d_fft_ref, ctx->d_params[dev_slot], ctx->d_transforms[dev_slot],
-			ctx->d_gamma_ptrs, ctx->d_phase_ptrs, ctx->d_mtf_ptrs, ctx->d_avg_mtf,
-			ctx->d_og_has_mag, ctx->d_og_mag,
-			NULL, NULL, NULL, 0,
-			n_particles, ctx->cfg.nr_bodies, s, sh,
-			ctx->cfg.vol_xdim, ctx->cfg.vol_ydim, ctx->cfg.vol_zdim,
-			ctx->cfg.vol_start_y, ctx->cfg.vol_start_z,
-			ctx->cfg.r_max_ref_2, ctx->cfg.r_min_nn_ref_2, ctx->cfg.is_trilinear,
-			ctx->cfg.do_ctf, ctx->cfg.ctf_phase_flipped, ctx->cfg.intact_ctf_first_peak,
-			ctx->cfg.do_scale_correction, 0);
-
-		std::unique_ptr<HostCpx64[]> h_opt(new HostCpx64[total_cpx]);
-		std::unique_ptr<HostCpx64[]> h_ref(new HostCpx64[total_cpx]);
-		bool copy_ok =
-			cudaStreamSynchronize(ctx->stream_compute) == cudaSuccess &&
-			cudaMemcpy(h_opt.get(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(h_ref.get(), d_fft_ref, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-		cudaFree(d_fft_ref);
-		if (!copy_ok)
-		{
-			ctx->last_error = "RELION_SUBTRACT_OPT=2: GPU self-check D2H failed";
-			return false;
-		}
-
-		double max_err = 0.0;
-		for (size_t i = 0; i < total_cpx; i++)
-		{
-			if (!std::isfinite(h_opt[i].x) || !std::isfinite(h_opt[i].y) ||
-				!std::isfinite(h_ref[i].x) || !std::isfinite(h_ref[i].y))
-			{
-				ctx->last_error = "RELION_SUBTRACT_OPT=2: NaN/Inf detected in GPU subtracted FFT at idx " + std::to_string(i);
-				return false;
-			}
-			const double dx = std::fabs(h_opt[i].x - h_ref[i].x);
-			const double dy = std::fabs(h_opt[i].y - h_ref[i].y);
-			const double scale_x = std::max(1.0, std::fabs(h_ref[i].x));
-			const double scale_y = std::max(1.0, std::fabs(h_ref[i].y));
-			const double rel = std::max(dx / scale_x, dy / scale_y);
-			if (rel > max_err) max_err = rel;
-		}
-		if (max_err > 1e-12)
-		{
-			std::ostringstream oss;
-			oss << "RELION_SUBTRACT_OPT=2: GPU 2D-tile/fast kernel mismatch vs legacy 1D (max_rel_err=" << max_err << " > 1e-12)";
-			ctx->last_error = oss.str();
-			return false;
-		}
-	}
-	else if (ctx->cfg.ssnr_len > 0)
-	{
-		const int slen = ctx->cfg.ssnr_len;
-		const size_t sbytes = static_cast<size_t>(slen) * sizeof(double);
-		std::vector<double> pre_S2(slen, 0.0), pre_N2(slen, 0.0), pre_cnt(slen, 0.0);
-		std::vector<double> post_S2(slen, 0.0), post_N2(slen, 0.0), post_cnt(slen, 0.0);
-		std::vector<double> ref_S2(slen, 0.0), ref_N2(slen, 0.0), ref_cnt(slen, 0.0);
-
-		double *d_ref_S2 = NULL, *d_ref_N2 = NULL, *d_ref_cnt = NULL;
-		if (cudaStreamSynchronize(ctx->stream_compute) != cudaSuccess ||
-			cudaMemcpy(pre_S2.data(), ctx->d_ssnr_S2, sbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaMemcpy(pre_N2.data(), ctx->d_ssnr_N2, sbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaMemcpy(pre_cnt.data(), ctx->d_ssnr_cnt, sbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-			cudaMalloc(&d_ref_S2, sbytes) != cudaSuccess ||
-			cudaMalloc(&d_ref_N2, sbytes) != cudaSuccess ||
-			cudaMalloc(&d_ref_cnt, sbytes) != cudaSuccess ||
-			cudaMemsetAsync(d_ref_S2, 0, sbytes, ctx->stream_compute) != cudaSuccess ||
-			cudaMemsetAsync(d_ref_N2, 0, sbytes, ctx->stream_compute) != cudaSuccess ||
-			cudaMemsetAsync(d_ref_cnt, 0, sbytes, ctx->stream_compute) != cudaSuccess)
-		{
-			if (d_ref_S2) cudaFree(d_ref_S2);
-			if (d_ref_N2) cudaFree(d_ref_N2);
-			if (d_ref_cnt) cudaFree(d_ref_cnt);
-			ctx->last_error = "RELION_SUBTRACT_OPT=2: failed to prepare GPU SSNR self-check";
-			return false;
-		}
-
-		launchOptimizedFusedKernel(ctx, dev_slot, n_particles);
-
-		k_fusedProjectAndSubtractFP64_Legacy1D<<<grid1d, threads, 0, ctx->stream_compute>>>(
-			ctx->d_proj_ptrs, ctx->d_fft, ctx->d_params[dev_slot], ctx->d_transforms[dev_slot],
-			ctx->d_gamma_ptrs, ctx->d_phase_ptrs, ctx->d_mtf_ptrs, ctx->d_avg_mtf,
-			ctx->d_og_has_mag, ctx->d_og_mag,
-			d_ref_S2, d_ref_N2, d_ref_cnt, slen,
-			n_particles, ctx->cfg.nr_bodies, s, sh,
-			ctx->cfg.vol_xdim, ctx->cfg.vol_ydim, ctx->cfg.vol_zdim,
-			ctx->cfg.vol_start_y, ctx->cfg.vol_start_z,
-			ctx->cfg.r_max_ref_2, ctx->cfg.r_min_nn_ref_2, ctx->cfg.is_trilinear,
-			ctx->cfg.do_ctf, ctx->cfg.ctf_phase_flipped, ctx->cfg.intact_ctf_first_peak,
-			ctx->cfg.do_scale_correction, 1);
-
-		bool copy_ok =
-			cudaStreamSynchronize(ctx->stream_compute) == cudaSuccess &&
-			cudaMemcpy(post_S2.data(), ctx->d_ssnr_S2, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(post_N2.data(), ctx->d_ssnr_N2, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(post_cnt.data(), ctx->d_ssnr_cnt, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(ref_S2.data(), d_ref_S2, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(ref_N2.data(), d_ref_N2, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(ref_cnt.data(), d_ref_cnt, sbytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-		cudaFree(d_ref_S2);
-		cudaFree(d_ref_N2);
-		cudaFree(d_ref_cnt);
-		if (!copy_ok)
-		{
-			ctx->last_error = "RELION_SUBTRACT_OPT=2: GPU SSNR self-check D2H failed";
-			return false;
-		}
-
-		for (int k = 0; k < slen; k++)
-		{
-			const double dS2 = post_S2[k] - pre_S2[k];
-			const double dN2 = post_N2[k] - pre_N2[k];
-			const double dC  = post_cnt[k] - pre_cnt[k];
-			if (!std::isfinite(dS2) || !std::isfinite(dN2) || !std::isfinite(dC) ||
-				!std::isfinite(ref_S2[k]) || !std::isfinite(ref_N2[k]) || !std::isfinite(ref_cnt[k]))
-			{
-				ctx->last_error = "RELION_SUBTRACT_OPT=2: NaN/Inf in GPU SSNR shell " + std::to_string(k);
-				return false;
-			}
-			const double err_S2 = std::fabs(dS2 - ref_S2[k]) / std::max(1.0, std::fabs(ref_S2[k]));
-			const double err_N2 = std::fabs(dN2 - ref_N2[k]) / std::max(1.0, std::fabs(ref_N2[k]));
-			const double err_C  = std::fabs(dC - ref_cnt[k]);
-			if (err_S2 > 1e-12 || err_N2 > 1e-12 || err_C > 1e-12)
-			{
-				std::ostringstream oss;
-				oss << "RELION_SUBTRACT_OPT=2: GPU shared-memory SSNR mismatch at shell " << k
-				    << " (err_S2=" << err_S2 << ", err_N2=" << err_N2 << ", err_cnt=" << err_C << ")";
-				ctx->last_error = oss.str();
-				return false;
-			}
-		}
-	}
-
-	ctx->box_selfchecked = true;
-	return true;
-}
-
 bool cudaParticleSubtractSubmit(
 	CudaParticleSubtractContext *ctx,
 	int in_slot,
@@ -2496,53 +2239,7 @@ bool cudaParticleSubtractSubmit(
 	}
 
 	// 5. Fused 3D slicing + shift + analytic CTF + odd Zernike + multi-MTF + scale + sign-fused subtract (or SSNR)
-	if (ctx->opt_mode == 0)
-	{
-		const size_t n2d = static_cast<size_t>(s) * static_cast<size_t>(sh);
-		dim3 grid(static_cast<unsigned int>((n2d + threads - 1) / threads),
-		          static_cast<unsigned int>(n_particles));
-		k_fusedProjectAndSubtractFP64_Legacy1D<<<grid, threads, 0, st_cmp>>>(
-			ctx->d_proj_ptrs,
-			ctx->d_fft,
-			ctx->d_params[dev_slot],
-			ctx->d_transforms[dev_slot],
-			ctx->d_gamma_ptrs,
-			ctx->d_phase_ptrs,
-			ctx->d_mtf_ptrs,
-			ctx->d_avg_mtf,
-			ctx->d_og_has_mag,
-			ctx->d_og_mag,
-			ctx->d_ssnr_S2,
-			ctx->d_ssnr_N2,
-			ctx->d_ssnr_cnt,
-			ctx->cfg.ssnr_len,
-			n_particles,
-			ctx->cfg.nr_bodies,
-			s,
-			sh,
-			ctx->cfg.vol_xdim,
-			ctx->cfg.vol_ydim,
-			ctx->cfg.vol_zdim,
-			ctx->cfg.vol_start_y,
-			ctx->cfg.vol_start_z,
-			ctx->cfg.r_max_ref_2,
-			ctx->cfg.r_min_nn_ref_2,
-			ctx->cfg.is_trilinear,
-			ctx->cfg.do_ctf,
-			ctx->cfg.ctf_phase_flipped,
-			ctx->cfg.intact_ctf_first_peak,
-			ctx->cfg.do_scale_correction,
-			ctx->cfg.do_ssnr);
-	}
-	else if (ctx->opt_mode == 2 && !ctx->box_selfchecked)
-	{
-		if (!runOptMode2KernelSelfCheck(ctx, dev_slot, n_particles))
-			return false;
-	}
-	else
-	{
-		launchOptimizedFusedKernel(ctx, dev_slot, n_particles);
-	}
+	launchOptimizedFusedKernel(ctx, dev_slot, n_particles);
 
 	if (!ctx->cfg.do_ssnr)
 	{

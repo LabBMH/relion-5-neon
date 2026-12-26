@@ -13,20 +13,7 @@
 
 #include "src/image.h"
 #include "src/ml_optimiser.h"
-
-namespace {
-
-std::string makeTempDirWave1A()
-{
-    std::string tmpl = "/tmp/relion_v510_w1a_XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char *dir = mkdtemp(buf.data());
-    REQUIRE(dir != nullptr);
-    return std::string(dir);
-}
-
-} // namespace
+#include "tests/test_helpers.h"
 
 TEST_CASE("NEON-S1-01 normalisePerParticleScales isolates half-sets during consensus_init", "[v510][wave1a][pps]")
 {
@@ -111,7 +98,8 @@ TEST_CASE("NEON-S1-01 normalisePerParticleScales isolates half-sets during conse
 
 TEST_CASE("NEON-S1-02 checkMask checks YSIZE and ZSIZE and initializes mask_pixel_size", "[v510][wave1a][mask]")
 {
-    const std::string tmp = makeTempDirWave1A();
+    neon_test::TempDirGuard tmp_guard("relion_v510_w1a");
+    const std::string &tmp = tmp_guard.path;
     const FileName fn_in = tmp + "/noncubic_mask.mrc";
     FileName fn_mask = fn_in;
 
@@ -139,10 +127,6 @@ TEST_CASE("NEON-S1-02 checkMask checks YSIZE and ZSIZE and initializes mask_pixe
     CHECK(XSIZE(Iout()) == 16);
     CHECK(YSIZE(Iout()) == 16);
     CHECK(ZSIZE(Iout()) == 16);
-
-    std::remove(fn_in.c_str());
-    std::remove(fn_mask.c_str());
-    rmdir(tmp.c_str());
 }
 
 TEST_CASE("NEON-S2-03 PPS guards and serial split-random-halves early rejection", "[v510][wave1a][pps]")

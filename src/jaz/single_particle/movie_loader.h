@@ -632,13 +632,8 @@ class MovieLoader
 							rsv = reserved_ram_bytes_;
 						}
 						const uint64_t avail_ram = getPerRankAvailableRamBytes(lmr, rsv);
-						uint64_t max_cap = (4ULL << 30);
-						if (const char *cap_env = std::getenv("RELION_MOVIE_PREFETCH_MAX_MB"))
-						{
-							long mb = std::strtol(cap_env, NULL, 10);
-							if (mb >= 64 && mb <= 32768)
-								max_cap = static_cast<uint64_t>(mb) << 20;
-						}
+						const uint64_t max_cap = static_cast<uint64_t>(
+							neon_env::intVal("RELION_MOVIE_PREFETCH_MAX_MB", 4096, 64, 32768)) << 20;
 						const uint64_t prefetch_cap = std::min<uint64_t>(
 							max_cap, static_cast<uint64_t>(avail_ram * 0.25));
 
@@ -816,13 +811,6 @@ class MovieLoader
 				Float32
 			};
 
-			struct MemTiffCursor
-			{
-				const unsigned char *data = NULL;
-				toff_t size = 0;
-				toff_t pos = 0;
-			};
-
 			struct ScopedTiffHandle
 			{
 				TIFF *t = NULL;
@@ -902,44 +890,6 @@ class MovieLoader
 				tiff_strip_bytes_ = 0;
 				mrc_slice_buf_.clear();
 				kind_ = Kind::NONE;
-			}
-
-			static tsize_t memTiffRead(thandle_t h, tdata_t buf, tsize_t len)
-			{
-				MemTiffCursor *c = static_cast<MemTiffCursor*>(h);
-				if (len <= 0 || c->pos >= c->size) return 0;
-				const toff_t avail = c->size - c->pos;
-				const toff_t n = (static_cast<toff_t>(len) < avail) ? static_cast<toff_t>(len) : avail;
-				std::memcpy(buf, c->data + c->pos, static_cast<size_t>(n));
-				c->pos += n;
-				return static_cast<tsize_t>(n);
-			}
-			static tsize_t memTiffWrite(thandle_t, tdata_t, tsize_t) { return static_cast<tsize_t>(-1); }
-			static toff_t memTiffSeek(thandle_t h, toff_t off, int whence)
-			{
-				MemTiffCursor *c = static_cast<MemTiffCursor*>(h);
-				int64_t base = 0;
-				if (whence == SEEK_SET) base = 0;
-				else if (whence == SEEK_CUR) base = static_cast<int64_t>(c->pos);
-				else if (whence == SEEK_END) base = static_cast<int64_t>(c->size);
-				else return static_cast<toff_t>(-1);
-				const int64_t target = base + static_cast<int64_t>(off);
-				if (target < 0 || target > static_cast<int64_t>(c->size))
-					return static_cast<toff_t>(-1);
-				c->pos = static_cast<toff_t>(target);
-				return c->pos;
-			}
-			static int memTiffClose(thandle_t) { return 0; }
-			static toff_t memTiffSize(thandle_t h) { return static_cast<MemTiffCursor*>(h)->size; }
-			static int memTiffMap(thandle_t, tdata_t*, toff_t*) { return 0; }
-			static void memTiffUnmap(thandle_t, tdata_t, toff_t) {}
-
-			static TIFF* openMemTiff(const std::string &name, MemTiffCursor &cursor)
-			{
-				return TIFFClientOpen(
-					name.c_str(), "rm", &cursor,
-					memTiffRead, memTiffWrite, memTiffSeek,
-					memTiffClose, memTiffSize, memTiffMap, memTiffUnmap);
 			}
 
 			static bool detectTiffFormat(
@@ -1576,7 +1526,7 @@ class MovieLoader
 					if (raw_bytes_ && !raw_bytes_->empty())
 					{
 						MemTiffCursor cur{raw_bytes_->data(), static_cast<toff_t>(raw_bytes_->size()), 0};
-						ScopedTiffHandle ftiff(openMemTiff(movieFn, cur));
+						ScopedTiffHandle ftiff(MovieLoader::openMemTiffHandle(movieFn, cur));
 						if (ftiff.t != NULL && !TIFFIsTiled(ftiff.t))
 						{
 							uint32_t width = 0, length = 0, rps = 0;
@@ -2020,7 +1970,7 @@ class MovieLoader
 							#pragma omp parallel num_threads(nt) if(nt > 1)
 							{
 								MemTiffCursor cur{raw_bytes_->data(), static_cast<toff_t>(raw_bytes_->size()), 0};
-								ScopedTiffHandle ftiff(openMemTiff(movieFn_, cur));
+								ScopedTiffHandle ftiff(MovieLoader::openMemTiffHandle(movieFn_, cur));
 								ScopedTiffBuf sbuf;
 								if (ftiff.t == NULL)
 								{
@@ -2136,7 +2086,7 @@ class MovieLoader
 						#pragma omp parallel num_threads(nt) if(nt > 1)
 						{
 							MemTiffCursor cur{raw_bytes_->data(), static_cast<toff_t>(raw_bytes_->size()), 0};
-							ScopedTiffHandle ftiff(openMemTiff(movieFn_, cur));
+							ScopedTiffHandle ftiff(MovieLoader::openMemTiffHandle(movieFn_, cur));
 							ScopedTiffBuf sbuf;
 
 							if (ftiff.t == NULL)

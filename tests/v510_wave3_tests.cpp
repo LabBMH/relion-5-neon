@@ -33,6 +33,7 @@
 #include "src/renderEER.h"
 #include "src/strings.h"
 #include "src/symmetries.h"
+#include "tests/test_helpers.h"
 
 #include <tiffio.h>
 
@@ -54,61 +55,8 @@
 namespace
 {
 
-struct ScopedWave3Env
-{
-	std::string name;
-	bool had = false;
-	std::string old;
-
-	ScopedWave3Env(const char *n, const char *v) : name(n)
-	{
-		const char *cur = std::getenv(n);
-		if (cur != nullptr)
-		{
-			had = true;
-			old = cur;
-		}
-		if (v != nullptr)
-			setenv(n, v, 1);
-		else
-			unsetenv(n);
-	}
-
-	~ScopedWave3Env()
-	{
-		if (had)
-			setenv(name.c_str(), old.c_str(), 1);
-		else
-			unsetenv(name.c_str());
-	}
-};
-
-struct ScopedTempDirW3
-{
-	std::string path;
-
-	explicit ScopedTempDirW3(const char *prefix)
-	{
-		const char *tmp_base = std::getenv("TMPDIR");
-		if (tmp_base == nullptr || tmp_base[0] == '\0')
-			tmp_base = "/tmp";
-		std::string tmpl = std::string(tmp_base) + "/" + prefix + "_XXXXXX";
-		std::vector<char> buf(tmpl.begin(), tmpl.end());
-		buf.push_back('\0');
-		char *d = ::mkdtemp(buf.data());
-		REQUIRE(d != nullptr);
-		path = d;
-	}
-
-	~ScopedTempDirW3()
-	{
-		if (!path.empty())
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(path, ec);
-		}
-	}
-};
+using ScopedWave3Env = neon_test::ScopedEnv;
+using ScopedTempDirW3 = neon_test::TempDirGuard;
 
 struct ScopedCwdW3
 {
