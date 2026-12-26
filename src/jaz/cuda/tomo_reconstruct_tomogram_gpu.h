@@ -74,6 +74,15 @@ struct TomoReconCtfParams
 
 #ifdef _CUDA_ENABLED
 
+// Release unused cached GPU scratch buffers and cuFFT plans for dev_id (< 0 releases all devices).
+// Invoke before process/MPI shutdown to avoid static destructor teardown ordering hazards.
+void tomoGpuReleaseDeviceCache(int dev_id = -1);
+
+// Self-test exercising partial tail-batch (fc % forced_batch != 0) direct-device execution
+// for both --Fc FourierCrop (runZeroDcAndResample2DResident) and in-place runApplyCtfResident.
+// Returns true iff all outputs are finite and match host-staged GPU references within 1e-4.
+bool tomoReconTailBatchSelfTest(int w, int h, int fc, int forced_batch);
+
 // Batched GPU 2D Zero-DC + Resampling matching Normalization::zeroDC_stack +
 // Resampling::downsampleFiltStack_2D_full (default) or Resampling::FourierCrop_fullStack (--Fc).
 // Dynamically chunks frames to <= 45% of live free VRAM (minimum 1 frame).

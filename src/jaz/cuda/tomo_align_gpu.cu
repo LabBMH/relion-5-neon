@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -91,6 +92,16 @@ inline void safeCudaFree(T*& ptr)
 		ptr = nullptr;
 	}
 }
+
+template <typename T>
+struct ScopedCudaPtr
+{
+	T* ptr = nullptr;
+	ScopedCudaPtr() = default;
+	~ScopedCudaPtr() { safeCudaFree(ptr); }
+	ScopedCudaPtr(const ScopedCudaPtr&) = delete;
+	ScopedCudaPtr& operator=(const ScopedCudaPtr&) = delete;
+};
 
 __device__ inline double atomicAddDouble(double* addr, double val)
 {
@@ -652,6 +663,604 @@ __global__ void unpackMotionGKernel(
 	d_grad_mot[dst_off + 1] = d_g_packed[src_off + 1];
 	d_grad_mot[dst_off + 2] = d_g_packed[src_off + 2];
 }
+
+#ifdef RELION_A2_BATCH_ENABLED
+// ============================================================================
+// PERF-08: Exact Ozaki 5-slice FP32 cublasSgemm (CUBLAS_PEDANTIC_MATH) for
+// dense STA Phase B GP motion GEMMs (D = B * X and G = B^T * S).
+//
+// Each K-block of size <= 256 is split per-row (A) and per-col (B) into S=5
+// exact integer slices in [-256, +256] (8 bits + 9 bits/slice = 44-bit mantissa):
+//   A(i,k) = sum_{s=0..4} q_s * 2^(eA[i] - 8 - 9*s) + rem_A (|rem_A| <= 2^(eA-45))
+//   B(k,j) = sum_{t=0..4} r_t * 2^(eB[j] - 8 - 9*t) + rem_B (|rem_B| <= 2^(eB-45))
+// Because |q_s| <= 256, |r_t| <= 256, and kb <= 256, every product sum satisfies
+// |sum_k q_s * r_t| <= 256 * 256 * 256 = 2^24, which is 100% BIT-FOR-BIT EXACT
+// in IEEE 754 FP32 (CUBLAS_PEDANTIC_MATH disables TF32 completely).
+// All 15 triangular pairs (s + t < 5) are accumulated in FP64 with separated
+// ldexp exponents to prevent overflow/underflow across the entire FP64 range.
+// ============================================================================
+constexpr int kOzakiSlices = 5;
+constexpr int kOzakiPairs = 15;
+constexpr int kOzakiKBlk = 256;
+constexpr long long kOzakiMinFlops = 128LL * 1024LL * 1024LL;
+constexpr size_t kOzakiBatched15MaxBytes = 32ULL << 20;
+
+// Ordered from smallest diagonal (s+t=4) to largest (s+t=0) for accurate FP64 accumulation.
+__device__ __constant__ int kOzakiPairS[kOzakiPairs] = {
+	0, 1, 2, 3, 4,  // d = 4
+	0, 1, 2, 3,     // d = 3
+	0, 1, 2,        // d = 2
+	0, 1,           // d = 1
+	0               // d = 0
+};
+__device__ __constant__ int kOzakiPairT[kOzakiPairs] = {
+	4, 3, 2, 1, 0,  // d = 4
+	3, 2, 1, 0,     // d = 3
+	2, 1, 0,        // d = 2
+	1, 0,           // d = 1
+	0               // d = 0
+};
+
+static constexpr int kHostOzakiPairS[kOzakiPairs] = {
+	0, 1, 2, 3, 4,
+	0, 1, 2, 3,
+	0, 1, 2,
+	0, 1,
+	0
+};
+static constexpr int kHostOzakiPairT[kOzakiPairs] = {
+	4, 3, 2, 1, 0,
+	3, 2, 1, 0,
+	2, 1, 0,
+	1, 0,
+	0
+};
+
+// Split col-major opA(A)(M x kb) block starting at k0 into 5 integer-valued FP32 slices
+// stored as col-major (M x kb) planes in d_As[s * M * kb + kk * M + i].
+// 1 block per row i, 128 threads/block (handles kb <= 256 in 1 pass, 2 elems/thread).
+template <bool TRANS_A>
+__global__ void ozakiSplitAKernel(
+		const double* __restrict__ d_A,
+		int lda,
+		int M,
+		int k0,
+		int kb,
+		float* __restrict__ d_As,
+		int* __restrict__ d_eA)
+{
+	const int i = blockIdx.x;
+	if (i >= M) return;
+	const int tid = threadIdx.x;
+
+	const int kk0 = tid;
+	const int kk1 = tid + 128;
+
+	double v0 = 0.0;
+	double v1 = 0.0;
+	if (kk0 < kb)
+	{
+		const int k = k0 + kk0;
+		v0 = TRANS_A ? d_A[static_cast<size_t>(i) * static_cast<size_t>(lda) + static_cast<size_t>(k)]
+		             : d_A[static_cast<size_t>(k) * static_cast<size_t>(lda) + static_cast<size_t>(i)];
+	}
+	if (kk1 < kb)
+	{
+		const int k = k0 + kk1;
+		v1 = TRANS_A ? d_A[static_cast<size_t>(i) * static_cast<size_t>(lda) + static_cast<size_t>(k)]
+		             : d_A[static_cast<size_t>(k) * static_cast<size_t>(lda) + static_cast<size_t>(i)];
+	}
+
+	const bool nf0 = (kk0 < kb) && !isfinite(v0);
+	const bool nf1 = (kk1 < kb) && !isfinite(v1);
+	double local_max = 0.0;
+	if (kk0 < kb && !nf0) local_max = fmax(local_max, fabs(v0));
+	if (kk1 < kb && !nf1) local_max = fmax(local_max, fabs(v1));
+
+	__shared__ double s_max[128];
+	__shared__ int s_nf[128];
+	__shared__ int s_exp;
+	__shared__ int s_has_nf;
+	__shared__ int s_is_zero;
+
+	s_max[tid] = local_max;
+	s_nf[tid] = (nf0 || nf1) ? 1 : 0;
+	__syncthreads();
+
+	for (int stride = 64; stride > 0; stride >>= 1)
+	{
+		if (tid < stride)
+		{
+			s_max[tid] = fmax(s_max[tid], s_max[tid + stride]);
+			s_nf[tid] |= s_nf[tid + stride];
+		}
+		__syncthreads();
+	}
+
+	if (tid == 0)
+	{
+		const int has_nf = s_nf[0];
+		const double mmax = s_max[0];
+		s_has_nf = has_nf;
+		if (has_nf)
+		{
+			s_exp = 0;
+			s_is_zero = 0;
+		}
+		else if (mmax == 0.0)
+		{
+			s_exp = 0;
+			s_is_zero = 1;
+		}
+		else
+		{
+			int e = 0;
+			frexp(mmax, &e);
+			s_exp = e;
+			s_is_zero = 0;
+		}
+		d_eA[i] = s_exp;
+	}
+	__syncthreads();
+
+	const int e = s_exp;
+	const int has_nf = s_has_nf;
+	const int is_zero = s_is_zero;
+	const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(kb);
+
+	auto emitElem = [&](int kk, double v) {
+		const size_t off = static_cast<size_t>(kk) * static_cast<size_t>(M) + static_cast<size_t>(i);
+		if (is_zero)
+		{
+			#pragma unroll
+			for (int s = 0; s < kOzakiSlices; s++)
+				d_As[static_cast<size_t>(s) * plane + off] = 0.0f;
+			return;
+		}
+		if (has_nf)
+		{
+			d_As[off] = static_cast<float>(v);
+			#pragma unroll
+			for (int s = 1; s < kOzakiSlices; s++)
+				d_As[static_cast<size_t>(s) * plane + off] = 0.0f;
+			return;
+		}
+		double rem = ldexp(v, -e);
+		double scaled = rem * 256.0;
+		double q = rint(scaled);
+		d_As[off] = static_cast<float>(q);
+		rem = scaled - q;
+		#pragma unroll
+		for (int s = 1; s < kOzakiSlices; s++)
+		{
+			scaled = rem * 512.0;
+			q = rint(scaled);
+			d_As[static_cast<size_t>(s) * plane + off] = static_cast<float>(q);
+			rem = scaled - q;
+		}
+	};
+
+	if (kk0 < kb) emitElem(kk0, v0);
+	if (kk1 < kb) emitElem(kk1, v1);
+}
+
+// Split col-major opB(B)(kb x N) block starting at k0 into 5 integer-valued FP32 slices
+// stored as col-major (kb x N) planes in d_Bs[t * kb * N + j * kb + kk].
+// 1 block per col j, 128 threads/block.
+template <bool TRANS_B>
+__global__ void ozakiSplitBKernel(
+		const double* __restrict__ d_B,
+		int ldb,
+		int N,
+		int k0,
+		int kb,
+		float* __restrict__ d_Bs,
+		int* __restrict__ d_eB)
+{
+	const int j = blockIdx.x;
+	if (j >= N) return;
+	const int tid = threadIdx.x;
+
+	const int kk0 = tid;
+	const int kk1 = tid + 128;
+
+	double v0 = 0.0;
+	double v1 = 0.0;
+	if (kk0 < kb)
+	{
+		const int k = k0 + kk0;
+		v0 = TRANS_B ? d_B[static_cast<size_t>(k) * static_cast<size_t>(ldb) + static_cast<size_t>(j)]
+		             : d_B[static_cast<size_t>(j) * static_cast<size_t>(ldb) + static_cast<size_t>(k)];
+	}
+	if (kk1 < kb)
+	{
+		const int k = k0 + kk1;
+		v1 = TRANS_B ? d_B[static_cast<size_t>(k) * static_cast<size_t>(ldb) + static_cast<size_t>(j)]
+		             : d_B[static_cast<size_t>(j) * static_cast<size_t>(ldb) + static_cast<size_t>(k)];
+	}
+
+	const bool nf0 = (kk0 < kb) && !isfinite(v0);
+	const bool nf1 = (kk1 < kb) && !isfinite(v1);
+	double local_max = 0.0;
+	if (kk0 < kb && !nf0) local_max = fmax(local_max, fabs(v0));
+	if (kk1 < kb && !nf1) local_max = fmax(local_max, fabs(v1));
+
+	__shared__ double s_max[128];
+	__shared__ int s_nf[128];
+	__shared__ int s_exp;
+	__shared__ int s_has_nf;
+	__shared__ int s_is_zero;
+
+	s_max[tid] = local_max;
+	s_nf[tid] = (nf0 || nf1) ? 1 : 0;
+	__syncthreads();
+
+	for (int stride = 64; stride > 0; stride >>= 1)
+	{
+		if (tid < stride)
+		{
+			s_max[tid] = fmax(s_max[tid], s_max[tid + stride]);
+			s_nf[tid] |= s_nf[tid + stride];
+		}
+		__syncthreads();
+	}
+
+	if (tid == 0)
+	{
+		const int has_nf = s_nf[0];
+		const double mmax = s_max[0];
+		s_has_nf = has_nf;
+		if (has_nf)
+		{
+			s_exp = 0;
+			s_is_zero = 0;
+		}
+		else if (mmax == 0.0)
+		{
+			s_exp = 0;
+			s_is_zero = 1;
+		}
+		else
+		{
+			int e = 0;
+			frexp(mmax, &e);
+			s_exp = e;
+			s_is_zero = 0;
+		}
+		d_eB[j] = s_exp;
+	}
+	__syncthreads();
+
+	const int e = s_exp;
+	const int has_nf = s_has_nf;
+	const int is_zero = s_is_zero;
+	const size_t plane = static_cast<size_t>(kb) * static_cast<size_t>(N);
+
+	auto emitElem = [&](int kk, double v) {
+		const size_t off = static_cast<size_t>(j) * static_cast<size_t>(kb) + static_cast<size_t>(kk);
+		if (is_zero)
+		{
+			#pragma unroll
+			for (int t = 0; t < kOzakiSlices; t++)
+				d_Bs[static_cast<size_t>(t) * plane + off] = 0.0f;
+			return;
+		}
+		if (has_nf)
+		{
+			d_Bs[off] = static_cast<float>(v);
+			#pragma unroll
+			for (int t = 1; t < kOzakiSlices; t++)
+				d_Bs[static_cast<size_t>(t) * plane + off] = 0.0f;
+			return;
+		}
+		double rem = ldexp(v, -e);
+		double scaled = rem * 256.0;
+		double q = rint(scaled);
+		d_Bs[off] = static_cast<float>(q);
+		rem = scaled - q;
+		#pragma unroll
+		for (int t = 1; t < kOzakiSlices; t++)
+		{
+			scaled = rem * 512.0;
+			q = rint(scaled);
+			d_Bs[static_cast<size_t>(t) * plane + off] = static_cast<float>(q);
+			rem = scaled - q;
+		}
+	};
+
+	if (kk0 < kb) emitElem(kk0, v0);
+	if (kk1 < kb) emitElem(kk1, v1);
+}
+
+// Accumulate all 15 FP32 partial planes into FP64 col-major C(M x N, ldc) in 1 pass.
+__global__ void ozakiAccum15Kernel(
+		const float* __restrict__ d_C15,
+		const int* __restrict__ d_eA,
+		const int* __restrict__ d_eB,
+		int M,
+		int N,
+		int ldc,
+		int overwrite,
+		double* __restrict__ d_C)
+{
+	const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+	const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+	if (idx >= total) return;
+
+	const int j = static_cast<int>(idx / static_cast<size_t>(M));
+	const int i = static_cast<int>(idx - static_cast<size_t>(j) * static_cast<size_t>(M));
+
+	const int eA = d_eA[i];
+	const int eB = d_eB[j];
+
+	double sum = 0.0;
+	#pragma unroll
+	for (int p = 0; p < kOzakiPairs; p++)
+	{
+		const int s = kOzakiPairS[p];
+		const int t = kOzakiPairT[p];
+		const double c_val = static_cast<double>(d_C15[static_cast<size_t>(p) * total + idx]);
+		const double term = ldexp(c_val, (eA - 8 - 9 * s) + (eB - 8 - 9 * t));
+		sum += term;
+	}
+
+	const size_t dst = static_cast<size_t>(j) * static_cast<size_t>(ldc) + static_cast<size_t>(i);
+	if (overwrite)
+		d_C[dst] = sum;
+	else
+		d_C[dst] += sum;
+}
+
+// Streaming 1-plane accumulation fallback when 15 * M * N * 4 > kOzakiBatched15MaxBytes.
+__global__ void ozakiAccum1Kernel(
+		const float* __restrict__ d_C1,
+		const int* __restrict__ d_eA,
+		const int* __restrict__ d_eB,
+		int M,
+		int N,
+		int ldc,
+		int s,
+		int t,
+		int overwrite,
+		double* __restrict__ d_C)
+{
+	const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+	const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+	if (idx >= total) return;
+
+	const int j = static_cast<int>(idx / static_cast<size_t>(M));
+	const int i = static_cast<int>(idx - static_cast<size_t>(j) * static_cast<size_t>(M));
+
+	const double c_val = static_cast<double>(d_C1[idx]);
+	const double term = ldexp(c_val, (d_eA[i] - 8 - 9 * s) + (d_eB[j] - 8 - 9 * t));
+
+	const size_t dst = static_cast<size_t>(j) * static_cast<size_t>(ldc) + static_cast<size_t>(i);
+	if (overwrite)
+		d_C[dst] = term;
+	else
+		d_C[dst] += term;
+}
+
+// Populate 15-element device pointer arrays for cublasSgemmBatched on-stream (CUDA Graph safe).
+__global__ void ozakiSetupBatchPtrsKernel(
+		const float* d_As,
+		size_t a_plane,
+		const float* d_Bs,
+		size_t b_plane,
+		float* d_C_tmp,
+		size_t c_plane,
+		const float** __restrict__ d_A_ptrs,
+		const float** __restrict__ d_B_ptrs,
+		float** __restrict__ d_C_ptrs)
+{
+	const int p = threadIdx.x;
+	if (p < kOzakiPairs)
+	{
+		const int s = kOzakiPairS[p];
+		const int t = kOzakiPairT[p];
+		d_A_ptrs[p] = d_As + static_cast<size_t>(s) * a_plane;
+		d_B_ptrs[p] = d_Bs + static_cast<size_t>(t) * b_plane;
+		d_C_ptrs[p] = d_C_tmp + static_cast<size_t>(p) * c_plane;
+	}
+}
+
+struct OzakiScratch
+{
+	float* d_As = nullptr;
+	float* d_Bs = nullptr;
+	float* d_C_tmp = nullptr;
+	int* d_eA = nullptr;
+	int* d_eB = nullptr;
+	const float** d_A_ptrs = nullptr;
+	const float** d_B_ptrs = nullptr;
+	float** d_C_ptrs = nullptr;
+	bool batched15 = false;
+
+	static size_t estimateBytes(int maxM, int maxN, int maxK)
+	{
+		const int maxKb = std::min(kOzakiKBlk, std::max(1, maxK));
+		const size_t as_bytes = static_cast<size_t>(kOzakiSlices) * static_cast<size_t>(maxM) * static_cast<size_t>(maxKb) * sizeof(float);
+		const size_t bs_bytes = static_cast<size_t>(kOzakiSlices) * static_cast<size_t>(maxKb) * static_cast<size_t>(maxN) * sizeof(float);
+		const size_t mn_bytes = static_cast<size_t>(maxM) * static_cast<size_t>(maxN) * sizeof(float);
+		const bool b15 = (mn_bytes <= kOzakiBatched15MaxBytes / static_cast<size_t>(kOzakiPairs));
+		const size_t c_bytes = b15 ? (static_cast<size_t>(kOzakiPairs) * mn_bytes) : mn_bytes;
+		const size_t ea_bytes = static_cast<size_t>(maxM) * sizeof(int);
+		const size_t eb_bytes = static_cast<size_t>(maxN) * sizeof(int);
+		const size_t ptrs_bytes = b15 ? (3ULL * static_cast<size_t>(kOzakiPairs) * sizeof(void*)) : 0ULL;
+		return as_bytes + bs_bytes + c_bytes + ea_bytes + eb_bytes + ptrs_bytes;
+	}
+
+	bool allocFor(int maxM, int maxN, int maxK, bool verbose)
+	{
+		release();
+		const int maxKb = std::min(kOzakiKBlk, std::max(1, maxK));
+		const size_t as_bytes = static_cast<size_t>(kOzakiSlices) * static_cast<size_t>(maxM) * static_cast<size_t>(maxKb) * sizeof(float);
+		const size_t bs_bytes = static_cast<size_t>(kOzakiSlices) * static_cast<size_t>(maxKb) * static_cast<size_t>(maxN) * sizeof(float);
+		const size_t mn_bytes = static_cast<size_t>(maxM) * static_cast<size_t>(maxN) * sizeof(float);
+		batched15 = (mn_bytes <= kOzakiBatched15MaxBytes / static_cast<size_t>(kOzakiPairs));
+		const size_t c_bytes = batched15 ? (static_cast<size_t>(kOzakiPairs) * mn_bytes) : mn_bytes;
+		const size_t ea_bytes = static_cast<size_t>(maxM) * sizeof(int);
+		const size_t eb_bytes = static_cast<size_t>(maxN) * sizeof(int);
+		const size_t ptr_arr_bytes = static_cast<size_t>(kOzakiPairs) * sizeof(float*);
+
+		if (!checkCudaPreFlight(cudaMalloc(&d_As, as_bytes), "cudaMalloc(ozaki d_As)", verbose) ||
+		    !checkCudaPreFlight(cudaMalloc(&d_Bs, bs_bytes), "cudaMalloc(ozaki d_Bs)", verbose) ||
+		    !checkCudaPreFlight(cudaMalloc(&d_C_tmp, c_bytes), "cudaMalloc(ozaki d_C_tmp)", verbose) ||
+		    !checkCudaPreFlight(cudaMalloc(&d_eA, ea_bytes), "cudaMalloc(ozaki d_eA)", verbose) ||
+		    !checkCudaPreFlight(cudaMalloc(&d_eB, eb_bytes), "cudaMalloc(ozaki d_eB)", verbose))
+		{
+			release();
+			return false;
+		}
+		if (batched15)
+		{
+			if (!checkCudaPreFlight(cudaMalloc(&d_A_ptrs, ptr_arr_bytes), "cudaMalloc(ozaki d_A_ptrs)", verbose) ||
+			    !checkCudaPreFlight(cudaMalloc(&d_B_ptrs, ptr_arr_bytes), "cudaMalloc(ozaki d_B_ptrs)", verbose) ||
+			    !checkCudaPreFlight(cudaMalloc(&d_C_ptrs, ptr_arr_bytes), "cudaMalloc(ozaki d_C_ptrs)", verbose))
+			{
+				release();
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void release()
+	{
+		safeCudaFree(d_C_ptrs);
+		safeCudaFree(d_B_ptrs);
+		safeCudaFree(d_A_ptrs);
+		safeCudaFree(d_eB);
+		safeCudaFree(d_eA);
+		safeCudaFree(d_C_tmp);
+		safeCudaFree(d_Bs);
+		safeCudaFree(d_As);
+		batched15 = false;
+	}
+};
+
+// Column-major FP64 GEMM via Ozaki 5-slice IEEE FP32 cublasSgemmBatched (CUBLAS_PEDANTIC_MATH):
+//   C(M x N) = opA(A)(M x K) * opB(B)(K x N), alpha = 1, beta = 0.
+// 100% stream-ordered and CUDA-Graph capture safe (zero allocs, zero host sync).
+bool ozakiDgemmCM(
+		cublasHandle_t handle,
+		cublasOperation_t transA,
+		cublasOperation_t transB,
+		int M, int N, int K,
+		const double* d_A, int lda,
+		const double* d_B, int ldb,
+		double* d_C, int ldc,
+		const OzakiScratch& scratch,
+		cudaStream_t stream,
+		bool throwOnError)
+{
+	auto checkCuda = [&](cudaError_t err, const char* what) -> bool {
+		if (err == cudaSuccess) return true;
+		if (throwOnError) requireCudaRuntime(err, what);
+		return false;
+	};
+
+	if (M <= 0 || N <= 0) return true;
+	if (K <= 0)
+	{
+		return checkCuda(
+				cudaMemset2DAsync(
+						d_C,
+						static_cast<size_t>(ldc) * sizeof(double),
+						0,
+						static_cast<size_t>(M) * sizeof(double),
+						static_cast<size_t>(N),
+						stream),
+				"cudaMemset2DAsync(ozaki K==0)");
+	}
+
+	const float alpha_f = 1.0f;
+	const float beta_f = 0.0f;
+	const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
+	const int accumThreads = 256;
+	const int accumBlocks = static_cast<int>((mn + static_cast<size_t>(accumThreads) - 1ULL) / static_cast<size_t>(accumThreads));
+
+	for (int k0 = 0; k0 < K; k0 += kOzakiKBlk)
+	{
+		const int kb = std::min(kOzakiKBlk, K - k0);
+		if (transA == CUBLAS_OP_T)
+			ozakiSplitAKernel<true><<<M, 128, 0, stream>>>(d_A, lda, M, k0, kb, scratch.d_As, scratch.d_eA);
+		else
+			ozakiSplitAKernel<false><<<M, 128, 0, stream>>>(d_A, lda, M, k0, kb, scratch.d_As, scratch.d_eA);
+		if (!checkCuda(cudaGetLastError(), "ozakiSplitAKernel")) return false;
+
+		if (transB == CUBLAS_OP_T)
+			ozakiSplitBKernel<true><<<N, 128, 0, stream>>>(d_B, ldb, N, k0, kb, scratch.d_Bs, scratch.d_eB);
+		else
+			ozakiSplitBKernel<false><<<N, 128, 0, stream>>>(d_B, ldb, N, k0, kb, scratch.d_Bs, scratch.d_eB);
+		if (!checkCuda(cudaGetLastError(), "ozakiSplitBKernel")) return false;
+
+		const size_t a_plane = static_cast<size_t>(M) * static_cast<size_t>(kb);
+		const size_t b_plane = static_cast<size_t>(kb) * static_cast<size_t>(N);
+
+		if (scratch.batched15)
+		{
+			if (k0 == 0 || kb != kOzakiKBlk)
+			{
+				ozakiSetupBatchPtrsKernel<<<1, kOzakiPairs, 0, stream>>>(
+						scratch.d_As, a_plane,
+						scratch.d_Bs, b_plane,
+						scratch.d_C_tmp, mn,
+						scratch.d_A_ptrs, scratch.d_B_ptrs, scratch.d_C_ptrs);
+				if (!checkCuda(cudaGetLastError(), "ozakiSetupBatchPtrsKernel")) return false;
+			}
+			const cublasStatus_t st = cublasSgemmBatched(
+					handle,
+					CUBLAS_OP_N, CUBLAS_OP_N,
+					M, N, kb,
+					&alpha_f,
+					scratch.d_A_ptrs, M,
+					scratch.d_B_ptrs, kb,
+					&beta_f,
+					scratch.d_C_ptrs, M,
+					kOzakiPairs);
+			if (st != CUBLAS_STATUS_SUCCESS)
+			{
+				if (throwOnError) requireCublasRuntime(st, "ozaki cublasSgemmBatched");
+				return false;
+			}
+			ozakiAccum15Kernel<<<accumBlocks, accumThreads, 0, stream>>>(
+					scratch.d_C_tmp, scratch.d_eA, scratch.d_eB,
+					M, N, ldc, (k0 == 0) ? 1 : 0, d_C);
+			if (!checkCuda(cudaGetLastError(), "ozakiAccum15Kernel")) return false;
+		}
+		else
+		{
+			for (int p = 0; p < kOzakiPairs; p++)
+			{
+				const int s = kHostOzakiPairS[p];
+				const int t = kHostOzakiPairT[p];
+				const cublasStatus_t st = cublasSgemm(
+						handle,
+						CUBLAS_OP_N, CUBLAS_OP_N,
+						M, N, kb,
+						&alpha_f,
+						scratch.d_As + static_cast<size_t>(s) * a_plane, M,
+						scratch.d_Bs + static_cast<size_t>(t) * b_plane, kb,
+						&beta_f,
+						scratch.d_C_tmp, M);
+				if (st != CUBLAS_STATUS_SUCCESS)
+				{
+					if (throwOnError) requireCublasRuntime(st, "ozaki cublasSgemm(stream)");
+					return false;
+				}
+				const int overwrite = (k0 == 0 && p == 0) ? 1 : 0;
+				ozakiAccum1Kernel<<<accumBlocks, accumThreads, 0, stream>>>(
+						scratch.d_C_tmp, scratch.d_eA, scratch.d_eB,
+						M, N, ldc, s, t, overwrite, d_C);
+				if (!checkCuda(cudaGetLastError(), "ozakiAccum1Kernel")) return false;
+			}
+		}
+	}
+
+	return true;
+}
+#endif // RELION_A2_BATCH_ENABLED
 
 #ifndef RELION_A2_BATCH_ENABLED
 // Tiled FP64 fallback GEMMs when cuBLAS is not linked (e.g., A2_BATCH=OFF or DoublePrec_ACC=ON)
@@ -2741,6 +3350,11 @@ struct TomoAlignLbfgsGpuContext::Impl
 #ifdef RELION_A2_BATCH_ENABLED
 	cublasHandle_t cublas = nullptr;
 	void* d_cublas_workspace = nullptr;
+	cublasHandle_t cublas_ozaki = nullptr;
+	void* d_cublas_ozaki_workspace = nullptr;
+	OzakiScratch ozakiScratch;
+	int ozakiMode = 0;
+	bool useOzakiGemm = false;
 #endif
 
 	double* d_CCs = nullptr;
@@ -2859,21 +3473,40 @@ struct TomoAlignLbfgsGpuContext::Impl
 				return false;
 
 #ifdef RELION_A2_BATCH_ENABLED
-			const double alpha = 1.0;
-			const double beta = 0.0;
-			const cublasStatus_t st = cublasDgemm(
-					cublas,
-					CUBLAS_OP_N, CUBLAS_OP_N,
-					cols, pc, bc,
-					&alpha,
-					d_x_packed, cols,
-					d_basis, bc,
-					&beta,
-					d_deltaPos, cols);
-			if (st != CUBLAS_STATUS_SUCCESS)
+			if (useOzakiGemm)
 			{
-				if (throwOnError) requireCublasRuntime(st, "cublasDgemm(D = B * X)");
-				return false;
+				if (!ozakiDgemmCM(
+						cublas_ozaki,
+						CUBLAS_OP_N, CUBLAS_OP_N,
+						cols, pc, bc,
+						d_x_packed, cols,
+						d_basis, bc,
+						d_deltaPos, cols,
+						ozakiScratch,
+						targetStream,
+						throwOnError))
+				{
+					return false;
+				}
+			}
+			else
+			{
+				const double alpha = 1.0;
+				const double beta = 0.0;
+				const cublasStatus_t st = cublasDgemm(
+						cublas,
+						CUBLAS_OP_N, CUBLAS_OP_N,
+						cols, pc, bc,
+						&alpha,
+						d_x_packed, cols,
+						d_basis, bc,
+						&beta,
+						d_deltaPos, cols);
+				if (st != CUBLAS_STATUS_SUCCESS)
+				{
+					if (throwOnError) requireCublasRuntime(st, "cublasDgemm(D = B * X)");
+					return false;
+				}
 			}
 #else
 			const dim3 block(kGemmTile, kGemmTile);
@@ -2936,21 +3569,40 @@ struct TomoAlignLbfgsGpuContext::Impl
 			const int bc = cfg.motion.bc;
 
 #ifdef RELION_A2_BATCH_ENABLED
-			const double alpha = 1.0;
-			const double beta = 0.0;
-			const cublasStatus_t st = cublasDgemm(
-					cublas,
-					CUBLAS_OP_N, CUBLAS_OP_T,
-					cols, bc, pc,
-					&alpha,
-					d_suffixDC, cols,
-					d_basis, bc,
-					&beta,
-					d_g_packed, cols);
-			if (st != CUBLAS_STATUS_SUCCESS)
+			if (useOzakiGemm)
 			{
-				if (throwOnError) requireCublasRuntime(st, "cublasDgemm(G = B^T * S)");
-				return false;
+				if (!ozakiDgemmCM(
+						cublas_ozaki,
+						CUBLAS_OP_N, CUBLAS_OP_T,
+						cols, bc, pc,
+						d_suffixDC, cols,
+						d_basis, bc,
+						d_g_packed, cols,
+						ozakiScratch,
+						targetStream,
+						throwOnError))
+				{
+					return false;
+				}
+			}
+			else
+			{
+				const double alpha = 1.0;
+				const double beta = 0.0;
+				const cublasStatus_t st = cublasDgemm(
+						cublas,
+						CUBLAS_OP_N, CUBLAS_OP_T,
+						cols, bc, pc,
+						&alpha,
+						d_suffixDC, cols,
+						d_basis, bc,
+						&beta,
+						d_g_packed, cols);
+				if (st != CUBLAS_STATUS_SUCCESS)
+				{
+					if (throwOnError) requireCublasRuntime(st, "cublasDgemm(G = B^T * S)");
+					return false;
+				}
 			}
 #else
 			const dim3 block(kGemmTile, kGemmTile);
@@ -3003,6 +3655,15 @@ void TomoAlignLbfgsGpuContext::release()
 		impl_->graphExec = nullptr;
 	}
 #ifdef RELION_A2_BATCH_ENABLED
+	impl_->ozakiScratch.release();
+	if (impl_->cublas_ozaki != nullptr)
+	{
+		cublasDestroy(impl_->cublas_ozaki);
+		impl_->cublas_ozaki = nullptr;
+	}
+	safeCudaFree(impl_->d_cublas_ozaki_workspace);
+	impl_->ozakiMode = 0;
+	impl_->useOzakiGemm = false;
 	if (impl_->cublas != nullptr)
 	{
 		cublasDestroy(impl_->cublas);
@@ -3155,6 +3816,14 @@ bool TomoAlignLbfgsGpuContext::init(
 
 	constexpr size_t kCublasWsBytes = 4ULL * 1024ULL * 1024ULL;
 	size_t motion_bytes = 0;
+#ifdef RELION_A2_BATCH_ENABLED
+	const int ozaki_mode = hasMotion ? tomoAlignOzakiMode() : 0;
+	const long long gemm_work = hasMotion
+			? (static_cast<long long>(cols) * static_cast<long long>(cfg.pc) * static_cast<long long>(cfg.motion.bc))
+			: 0LL;
+	bool want_ozaki = hasMotion && (ozaki_mode > 0) && (gemm_work >= kOzakiMinFlops || ozaki_mode == 2);
+	size_t ozaki_bytes = 0;
+#endif
 	if (hasMotion)
 	{
 		const size_t basis_bytes = static_cast<size_t>(cfg.pc) * static_cast<size_t>(cfg.motion.bc) * sizeof(double);
@@ -3163,15 +3832,33 @@ bool TomoAlignLbfgsGpuContext::init(
 		motion_bytes = basis_bytes + 2 * pf_bytes + 2 * bc_bytes;
 #ifdef RELION_A2_BATCH_ENABLED
 		motion_bytes += kCublasWsBytes;
+		if (want_ozaki)
+		{
+			const int maxN = std::max(cfg.pc, cfg.motion.bc);
+			const int maxK = std::max(cfg.pc, cfg.motion.bc);
+			ozaki_bytes = OzakiScratch::estimateBytes(cols, maxN, maxK) + kCublasWsBytes;
+		}
 #endif
 	}
 
-	const size_t total_bytes = ccs_bytes + init_pos_bytes + orig_2d_bytes + cent_proj_bytes +
-	                           frame_mats_bytes + x_bytes + grad_cost_bytes +
-	                           (useBlockPartials ? partials_bytes : 0ULL) + motion_bytes;
+	const size_t base_total_bytes = ccs_bytes + init_pos_bytes + orig_2d_bytes + cent_proj_bytes +
+	                                frame_mats_bytes + x_bytes + grad_cost_bytes +
+	                                (useBlockPartials ? partials_bytes : 0ULL) + motion_bytes;
+	const size_t vram_limit_75 = static_cast<size_t>(0.75 * static_cast<double>(free_vram));
+#ifdef RELION_A2_BATCH_ENABLED
+	if (want_ozaki && (base_total_bytes + ozaki_bytes > vram_limit_75))
+	{
+		// Optional Ozaki scratch would exceed 75% VRAM budget; stay on exact cublasDgemm.
+		want_ozaki = false;
+		ozaki_bytes = 0;
+	}
+	const size_t total_bytes = base_total_bytes + ozaki_bytes;
+#else
+	const size_t total_bytes = base_total_bytes;
+#endif
 
 	if (ccs_bytes > static_cast<size_t>(0.60 * static_cast<double>(free_vram)) ||
-	    total_bytes > static_cast<size_t>(0.75 * static_cast<double>(free_vram)))
+	    total_bytes > vram_limit_75)
 	{
 		if (verbose)
 		{
@@ -3308,6 +3995,51 @@ bool TomoAlignLbfgsGpuContext::init(
 			cudaGetLastError();
 		}
 #endif
+		// PERF-08: Set up Ozaki 5-slice FP32 cublasSgemmBatched (CUBLAS_PEDANTIC_MATH) when dense enough to win.
+		impl_->ozakiMode = ozaki_mode;
+		if (want_ozaki)
+		{
+			const int maxN = std::max(cfg.pc, cfg.motion.bc);
+			const int maxK = std::max(cfg.pc, cfg.motion.bc);
+			bool oz_ok = (cublasCreate(&impl_->cublas_ozaki) == CUBLAS_STATUS_SUCCESS) &&
+			             (cublasSetStream(impl_->cublas_ozaki, impl_->stream) == CUBLAS_STATUS_SUCCESS);
+			if (oz_ok)
+			{
+#if defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 11)
+				oz_ok = (cublasSetMathMode(impl_->cublas_ozaki, CUBLAS_PEDANTIC_MATH) == CUBLAS_STATUS_SUCCESS);
+#else
+				oz_ok = (cublasSetMathMode(impl_->cublas_ozaki, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS);
+#endif
+			}
+#if defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 12 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 4))
+			if (oz_ok && cudaMalloc(&impl_->d_cublas_ozaki_workspace, kCublasWsBytes) == cudaSuccess)
+			{
+				if (cublasSetWorkspace(impl_->cublas_ozaki, impl_->d_cublas_ozaki_workspace, kCublasWsBytes) != CUBLAS_STATUS_SUCCESS)
+				{
+					safeCudaFree(impl_->d_cublas_ozaki_workspace);
+				}
+			}
+			else if (oz_ok)
+			{
+				cudaGetLastError();
+			}
+#endif
+			if (oz_ok && impl_->ozakiScratch.allocFor(cols, maxN, maxK, /*verbose=*/false))
+			{
+				impl_->useOzakiGemm = true;
+			}
+			else
+			{
+				impl_->ozakiScratch.release();
+				if (impl_->cublas_ozaki != nullptr)
+				{
+					cublasDestroy(impl_->cublas_ozaki);
+					impl_->cublas_ozaki = nullptr;
+				}
+				safeCudaFree(impl_->d_cublas_ozaki_workspace);
+				impl_->useOzakiGemm = false;
+			}
+		}
 #endif
 	}
 
@@ -3348,7 +4080,14 @@ double TomoAlignLbfgsGpuContext::evalDataTerm(
 
 	// Eval 0 executes directly to warm up cuBLAS/driver heuristics; eval 1 lazily captures
 	// the entire GPU sequence into a reusable CUDA Graph (graceful fallback on capture error).
-	if (impl_->graphExec == nullptr && !impl_->graphCaptureFailed && impl_->fastEvalCount >= 1)
+	// Skip CUDA Graph capture when RELION_TOMO_ALIGN_OZAKI=2 self-check is active.
+	const bool allowGraph =
+#ifdef RELION_A2_BATCH_ENABLED
+		!(impl_->useOzakiGemm && impl_->ozakiMode == 2);
+#else
+		true;
+#endif
+	if (allowGraph && impl_->graphExec == nullptr && !impl_->graphCaptureFailed && impl_->fastEvalCount >= 1)
 	{
 		cudaGraph_t graph = nullptr;
 		const cudaError_t capErr = cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeThreadLocal);
@@ -3400,6 +4139,80 @@ double TomoAlignLbfgsGpuContext::evalDataTerm(
 	}
 
 	requireCudaRuntime(cudaStreamSynchronize(impl_->stream), "cudaStreamSynchronize(evalDataTerm)");
+
+#ifdef RELION_A2_BATCH_ENABLED
+	// PERF-08 live self-check (RELION_TOMO_ALIGN_OZAKI=2): compare Ozaki forward & backward GEMMs
+	// directly against exact cublasDgemm on evals 0, 1, 2 and every 64th eval.
+	if (impl_->hasMotion && impl_->useOzakiGemm && impl_->ozakiMode == 2 &&
+	    (impl_->fastEvalCount < 3 || (impl_->fastEvalCount % 64) == 0))
+	{
+		const int pc = impl_->cfg.pc;
+		const int bc = impl_->cfg.motion.bc;
+		const int cols = impl_->cols;
+		const size_t fwd_n = static_cast<size_t>(pc) * static_cast<size_t>(cols);
+		const size_t bwd_n = static_cast<size_t>(bc) * static_cast<size_t>(cols);
+
+		ScopedCudaPtr<double> d_ref_fwd;
+		ScopedCudaPtr<double> d_ref_bwd;
+		requireCudaRuntime(cudaMalloc(&d_ref_fwd.ptr, fwd_n * sizeof(double)), "ozaki check cudaMalloc(fwd)");
+		requireCudaRuntime(cudaMalloc(&d_ref_bwd.ptr, bwd_n * sizeof(double)), "ozaki check cudaMalloc(bwd)");
+
+		const double alpha = 1.0;
+		const double beta = 0.0;
+		requireCublasRuntime(
+				cublasDgemm(impl_->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+						cols, pc, bc, &alpha, impl_->d_x_packed, cols, impl_->d_basis, bc, &beta, d_ref_fwd.ptr, cols),
+				"ozaki check cublasDgemm(fwd)");
+		requireCublasRuntime(
+				cublasDgemm(impl_->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+						cols, bc, pc, &alpha, impl_->d_suffixDC, cols, impl_->d_basis, bc, &beta, d_ref_bwd.ptr, cols),
+				"ozaki check cublasDgemm(bwd)");
+
+		std::vector<double> h_oz_fwd(fwd_n), h_ref_fwd(fwd_n), h_oz_bwd(bwd_n), h_ref_bwd(bwd_n);
+		requireCudaRuntime(cudaMemcpyAsync(h_oz_fwd.data(), impl_->d_deltaPos, fwd_n * sizeof(double), cudaMemcpyDeviceToHost, impl_->stream), "ozaki check D2H(oz_fwd)");
+		requireCudaRuntime(cudaMemcpyAsync(h_ref_fwd.data(), d_ref_fwd.ptr, fwd_n * sizeof(double), cudaMemcpyDeviceToHost, impl_->stream), "ozaki check D2H(ref_fwd)");
+		requireCudaRuntime(cudaMemcpyAsync(h_oz_bwd.data(), impl_->d_g_packed, bwd_n * sizeof(double), cudaMemcpyDeviceToHost, impl_->stream), "ozaki check D2H(oz_bwd)");
+		requireCudaRuntime(cudaMemcpyAsync(h_ref_bwd.data(), d_ref_bwd.ptr, bwd_n * sizeof(double), cudaMemcpyDeviceToHost, impl_->stream), "ozaki check D2H(ref_bwd)");
+		requireCudaRuntime(cudaStreamSynchronize(impl_->stream), "ozaki check sync");
+		safeCudaFree(d_ref_bwd.ptr);
+		safeCudaFree(d_ref_fwd.ptr);
+
+		auto computeRelErr = [](const std::vector<double>& oz, const std::vector<double>& ref, bool& all_fin) -> double {
+			double max_ref = 0.0;
+			double max_abs = 0.0;
+			all_fin = true;
+			for (size_t i = 0; i < ref.size(); i++)
+			{
+				if (!std::isfinite(oz[i]) || !std::isfinite(ref[i]))
+				{
+					all_fin = false;
+					return 1.0;
+				}
+				const double ar = std::fabs(ref[i]);
+				if (ar > max_ref) max_ref = ar;
+				const double d = std::fabs(oz[i] - ref[i]);
+				if (d > max_abs) max_abs = d;
+			}
+			return max_abs / std::max(1.0, max_ref);
+		};
+
+		bool fin_fwd = true, fin_bwd = true;
+		const double fwd_rel = computeRelErr(h_oz_fwd, h_ref_fwd, fin_fwd);
+		const double bwd_rel = computeRelErr(h_oz_bwd, h_ref_bwd, fin_bwd);
+		const double max_rel = std::max(fwd_rel, bwd_rel);
+		const bool pass = fin_fwd && fin_bwd && (max_rel <= 1e-8);
+		std::fprintf(stderr,
+				"[RELION_TOMO_ALIGN_OZAKI=2] %s (eval=%llu, fwd_rel_err=%.3e, bwd_rel_err=%.3e, rel_err=%.3e)\n",
+				pass ? "PASS" : "FAIL",
+				static_cast<unsigned long long>(impl_->fastEvalCount),
+				fwd_rel, bwd_rel, max_rel);
+		if (!pass)
+		{
+			REPORT_ERROR_STR("RELION_TOMO_ALIGN_OZAKI=2 self-check failed: rel_err=" << max_rel << " > 1e-8");
+		}
+	}
+#endif
+
 	impl_->fastEvalCount++;
 
 	std::memcpy(gradDest.data(), impl_->h_gradAndCost_pinned, static_cast<size_t>(xs) * sizeof(double));
@@ -3574,6 +4387,144 @@ double TomoAlignLbfgsGpuContext::evalDataTerm(
 
 	std::memcpy(gradDest.data(), impl_->h_gradAndCost.data(), static_cast<size_t>(xs) * sizeof(double));
 	return impl_->h_gradAndCost[xs];
+}
+
+bool tomoAlignOzakiGemmSelfTest(int M, int N, int K, double* max_rel_err_out)
+{
+	if (max_rel_err_out != nullptr) *max_rel_err_out = 0.0;
+	if (M <= 0 || N <= 0 || K <= 0) return false;
+
+#ifndef RELION_A2_BATCH_ENABLED
+	return true;
+#else
+	// Row-major C(M x N) = A(M x K) * B(K x N)
+	// Col-major view: C^T(N x M) = B^T(N x K) * A^T(K x M)
+	const size_t a_n = static_cast<size_t>(M) * static_cast<size_t>(K);
+	const size_t b_n = static_cast<size_t>(K) * static_cast<size_t>(N);
+	const size_t c_n = static_cast<size_t>(M) * static_cast<size_t>(N);
+
+	std::vector<double> h_A(a_n), h_B(b_n), h_C_ref(c_n, 0.0), h_C_oz(c_n, 0.0);
+	// Deterministic mixed-sign, multi-scale test inputs spanning ~6 orders of magnitude
+	uint64_t rng = 0x9e3779b97f4a7c15ULL;
+	auto nextUniform = [&]() -> double {
+		rng ^= rng >> 12;
+		rng ^= rng << 25;
+		rng ^= rng >> 27;
+		const uint64_t r = rng * 2685821657736338717ULL;
+		return (static_cast<double>(r >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+	};
+	for (int i = 0; i < M; i++)
+	{
+		const double row_scale = std::pow(10.0, static_cast<double>((i % 7) - 3));
+		for (int k = 0; k < K; k++)
+			h_A[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(k)] = nextUniform() * row_scale;
+	}
+	for (int k = 0; k < K; k++)
+	{
+		for (int j = 0; j < N; j++)
+		{
+			const double col_scale = std::pow(10.0, static_cast<double>((j % 5) - 2));
+			h_B[static_cast<size_t>(k) * static_cast<size_t>(N) + static_cast<size_t>(j)] = nextUniform() * col_scale;
+		}
+	}
+
+	cudaStream_t stream = nullptr;
+	cublasHandle_t handle_ref = nullptr;
+	cublasHandle_t handle_oz = nullptr;
+	double *d_A = nullptr, *d_B = nullptr, *d_C_ref = nullptr, *d_C_oz = nullptr;
+	OzakiScratch scratch;
+
+	auto cleanup = [&]() {
+		scratch.release();
+		safeCudaFree(d_C_oz);
+		safeCudaFree(d_C_ref);
+		safeCudaFree(d_B);
+		safeCudaFree(d_A);
+		if (handle_oz != nullptr) { cublasDestroy(handle_oz); handle_oz = nullptr; }
+		if (handle_ref != nullptr) { cublasDestroy(handle_ref); handle_ref = nullptr; }
+		if (stream != nullptr) { cudaStreamDestroy(stream); stream = nullptr; }
+		cudaGetLastError();
+	};
+
+	if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+	    cublasCreate(&handle_ref) != CUBLAS_STATUS_SUCCESS ||
+	    cublasSetStream(handle_ref, stream) != CUBLAS_STATUS_SUCCESS ||
+	    cublasCreate(&handle_oz) != CUBLAS_STATUS_SUCCESS ||
+	    cublasSetStream(handle_oz, stream) != CUBLAS_STATUS_SUCCESS)
+	{
+		cleanup();
+		return false;
+	}
+#if defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 11)
+	if (cublasSetMathMode(handle_oz, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
+#else
+	if (cublasSetMathMode(handle_oz, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS)
+#endif
+	{
+		cleanup();
+		return false;
+	}
+
+	if (cudaMalloc(&d_A, a_n * sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_B, b_n * sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_C_ref, c_n * sizeof(double)) != cudaSuccess ||
+	    cudaMalloc(&d_C_oz, c_n * sizeof(double)) != cudaSuccess ||
+	    !scratch.allocFor(N, M, K, false))
+	{
+		cleanup();
+		return false;
+	}
+
+	if (cudaMemcpyAsync(d_A, h_A.data(), a_n * sizeof(double), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+	    cudaMemcpyAsync(d_B, h_B.data(), b_n * sizeof(double), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+	{
+		cleanup();
+		return false;
+	}
+
+	const double alpha = 1.0, beta = 0.0;
+	if (cublasDgemm(handle_ref, CUBLAS_OP_N, CUBLAS_OP_N,
+			N, M, K, &alpha, d_B, N, d_A, K, &beta, d_C_ref, N) != CUBLAS_STATUS_SUCCESS)
+	{
+		cleanup();
+		return false;
+	}
+
+	if (!ozakiDgemmCM(handle_oz, CUBLAS_OP_N, CUBLAS_OP_N,
+			N, M, K, d_B, N, d_A, K, d_C_oz, N, scratch, stream, /*throwOnError=*/false))
+	{
+		cleanup();
+		return false;
+	}
+
+	if (cudaMemcpyAsync(h_C_ref.data(), d_C_ref, c_n * sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+	    cudaMemcpyAsync(h_C_oz.data(), d_C_oz, c_n * sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+	    cudaStreamSynchronize(stream) != cudaSuccess)
+	{
+		cleanup();
+		return false;
+	}
+
+	cleanup();
+
+	double max_ref = 0.0;
+	double max_abs = 0.0;
+	for (size_t i = 0; i < c_n; i++)
+	{
+		if (!std::isfinite(h_C_ref[i]) || !std::isfinite(h_C_oz[i]))
+		{
+			if (max_rel_err_out != nullptr) *max_rel_err_out = 1.0;
+			return false;
+		}
+		const double ar = std::fabs(h_C_ref[i]);
+		if (ar > max_ref) max_ref = ar;
+		const double d = std::fabs(h_C_oz[i] - h_C_ref[i]);
+		if (d > max_abs) max_abs = d;
+	}
+	const double max_rel = max_abs / std::max(1.0, max_ref);
+	if (max_rel_err_out != nullptr) *max_rel_err_out = max_rel;
+	return (max_rel <= 1e-8);
+#endif
 }
 
 } // namespace relion_tomo

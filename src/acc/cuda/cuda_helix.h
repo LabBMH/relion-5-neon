@@ -46,10 +46,21 @@ inline int cpuOptMode() { return parseToggle012("RELION_HELIX_CPU_OPT", optMode(
 
 #ifdef _CUDA_ENABLED
 
+// Required capacity (in doubles) when passing an external scratch buffer d_partials_ext
+// to cudaSoftMaskOutsideMapForHelix* (2 * kHelixMaskMaxBlocks3D = 2 * 512 = 1024 doubles = 8 KiB).
+static constexpr size_t kHelixMaskPartialsCount = 1024;
+
+// Release all cached per-device CUDA scratch allocations held by cuda_helix (mask fallback
+// partials + helical symmetry / search buffers + pinned host staging).
+// Pass dev_id < 0 to release across all CUDA devices, or a specific device index >= 0.
+void releaseHelixDeviceCaches(int dev_id = -1);
+
 // Exact GPU softMaskOutsideMapForHelix on device image d_img (dim=2 or dim=3, XFLOAT=float or double).
 // Matrix A = Euler_angles2matrix(0, tilt_deg, psi_deg, false).transpose() passed as 9 FP64 scalars.
 // When d_random_img == NULL (do_zero_mask == true), performs exact 2-pass FP64 weighted background
 // average over d > D1 before blending; when d_random_img != NULL, blends with d_random_img in 1 pass.
+// When d_partials_ext != nullptr (capacity >= kHelixMaskPartialsCount doubles), uses it directly
+// with zero cudaMalloc and zero internal cache lookup.
 bool cudaSoftMaskOutsideMapForHelixF32(
 	float *d_img,
 	const float *d_random_img,
@@ -57,7 +68,8 @@ bool cudaSoftMaskOutsideMapForHelixF32(
 	int startx, int starty, int startz,
 	const double a[9],
 	double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr);
+	void *cuda_stream_ptr,
+	double *d_partials_ext = nullptr);
 
 bool cudaSoftMaskOutsideMapForHelixF64(
 	double *d_img,
@@ -66,28 +78,31 @@ bool cudaSoftMaskOutsideMapForHelixF64(
 	int startx, int starty, int startz,
 	const double a[9],
 	double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr);
+	void *cuda_stream_ptr,
+	double *d_partials_ext = nullptr);
 
 inline bool cudaSoftMaskOutsideMapForHelix(
 	float *d_img, const float *d_random_img,
 	int xdim, int ydim, int zdim, int startx, int starty, int startz,
 	const double a[9], double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr)
+	void *cuda_stream_ptr,
+	double *d_partials_ext = nullptr)
 {
 	return cudaSoftMaskOutsideMapForHelixF32(
 		d_img, d_random_img, xdim, ydim, zdim, startx, starty, startz,
-		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr);
+		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr, d_partials_ext);
 }
 
 inline bool cudaSoftMaskOutsideMapForHelix(
 	double *d_img, const double *d_random_img,
 	int xdim, int ydim, int zdim, int startx, int starty, int startz,
 	const double a[9], double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr)
+	void *cuda_stream_ptr,
+	double *d_partials_ext = nullptr)
 {
 	return cudaSoftMaskOutsideMapForHelixF64(
 		d_img, d_random_img, xdim, ydim, zdim, startx, starty, startz,
-		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr);
+		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr, d_partials_ext);
 }
 
 // Exact FP64 GPU imposeHelicalSymmetryInRealSpace. Returns false on OOM/no-GPU so caller falls back to CPU.
@@ -118,6 +133,41 @@ bool cudaCalcCCofHelicalSymmetryBatchFP64(
 	double *h_out_dev,
 	int *h_out_nr_vox,
 	int gpu_dev_id = -1);
+
+// PERF-02: RAII session keeping the 3D reference volume resident on GPU across all
+// zoom/grid iterations of localSearchHelicalSymmetry (single H2D upload, zero redundant transfers).
+class CudaHelixSearchSession
+{
+public:
+	CudaHelixSearchSession();
+	~CudaHelixSearchSession();
+
+	CudaHelixSearchSession(const CudaHelixSearchSession &) = delete;
+	CudaHelixSearchSession &operator=(const CudaHelixSearchSession &) = delete;
+
+	bool init(
+		const RFLOAT *h_v_in,
+		int xdim, int ydim, int zdim,
+		int startx, int starty, int startz,
+		int gpu_dev_id = -1);
+
+	bool isReady() const;
+
+	bool evalBatch(
+		double r_min_pix, double r_max_pix,
+		int startZ, int finishZ,
+		const double *h_rise_pix,
+		const double *h_twist_deg,
+		int n_cand,
+		double *h_out_dev,
+		int *h_out_nr_vox);
+
+	void release();
+
+private:
+	struct Impl;
+	Impl *impl_;
+};
 
 // Exact FP64 GPU BackProjector::applyHelicalSymmetry (fused hh-inner single volume pass).
 // Returns false on OOM/no-GPU so caller cleanly falls back to CPU.

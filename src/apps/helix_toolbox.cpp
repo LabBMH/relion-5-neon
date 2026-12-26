@@ -1237,8 +1237,14 @@ int main(int argc, char *argv[])
 	{
 		prm.usage();
 		std::cout << XE;
+#ifdef _CUDA_ENABLED
+		relion_helix::releaseHelixDeviceCaches(-1);
+#endif
 		return RELION_EXIT_FAILURE;
 	}
 
+#ifdef _CUDA_ENABLED
+	relion_helix::releaseHelixDeviceCaches(-1);
+#endif
 	return RELION_EXIT_SUCCESS;
 }

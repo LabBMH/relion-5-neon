@@ -21,7 +21,11 @@
 #include <src/args.h>
 #include <src/ml_optimiser.h>
 #include <src/jaz/single_particle/obs_model.h>
+#include <src/neon_env.h>
 #include <stdlib.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 class particle_reposition_parameters
 {
@@ -91,6 +95,40 @@ public:
 		}
 
 
+		// PERF-17(4): Pre-index particles by micrograph post-name in O(N_ptcl) instead of
+		// O(N_mic * N_ptcl) linear string scanning per micrograph.
+		const bool use_mic_index = neon_env::flag("RELION_REPOSITION_OPT", true);
+		std::unordered_map<std::string, std::vector<long int>> mic_to_particles;
+		std::vector<RFLOAT> distinct_particle_pixel_sizes;
+		if (use_mic_index)
+		{
+			const long int n_ptcl = optimiser.mydata.numberOfParticles();
+			mic_to_particles.reserve(static_cast<size_t>(DFi.numberOfObjects()) * 2 + 16);
+			for (long int part_id = 0; part_id < n_ptcl; part_id++)
+			{
+				if (do_subtract)
+				{
+					const RFLOAT ps = optimiser.mydata.getImagePixelSize(part_id);
+					bool seen = false;
+					for (RFLOAT existing : distinct_particle_pixel_sizes)
+					{
+						if (fabs(existing - ps) <= 1e-12)
+						{
+							seen = true;
+							break;
+						}
+					}
+					if (!seen)
+						distinct_particle_pixel_sizes.push_back(ps);
+				}
+				FileName fn_mic2;
+				optimiser.mydata.MDimg.getValue(EMDL_MICROGRAPH_NAME, fn_mic2, part_id);
+				FileName fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post;
+				decomposePipelineFileName(fn_mic2, fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post);
+				mic_to_particles[static_cast<std::string>(fn_mic2_post)].push_back(part_id);
+			}
+		}
+
 		// Loop over all micrographs
 		int barstep = XMIPP_MAX(1, DFi.numberOfObjects()/ 60);
 		init_progress_bar(DFi.numberOfObjects());
@@ -151,10 +189,30 @@ public:
 			FileName fn_mic_pre, fn_mic_jobnr, fn_mic_post;
 			decomposePipelineFileName(fn_mic, fn_mic_pre, fn_mic_jobnr, fn_mic_post);
 
-			// Loop over all particles
+			// Loop over particles belonging to this micrograph
 			bool found_one = false;
-			for (long int part_id = 0; part_id < optimiser.mydata.numberOfParticles(); part_id++)
+			const std::vector<long int> *mic_parts_ptr = NULL;
+			if (use_mic_index)
 			{
+				if (do_subtract)
+				{
+					for (RFLOAT ps : distinct_particle_pixel_sizes)
+					{
+						if (fabs(ps - mic_pixel_size) > 1e-6)
+							REPORT_ERROR("ERROR: subtract code has only been validated with same pixel size for particles and micrographs... Sorry!");
+					}
+				}
+				auto it = mic_to_particles.find(static_cast<std::string>(fn_mic_post));
+				if (it != mic_to_particles.end())
+					mic_parts_ptr = &(it->second);
+			}
+
+			const long int loop_count = use_mic_index
+				? (mic_parts_ptr ? static_cast<long int>(mic_parts_ptr->size()) : 0L)
+				: optimiser.mydata.numberOfParticles();
+			for (long int idx_p = 0; idx_p < loop_count; idx_p++)
+			{
+				const long int part_id = use_mic_index ? (*mic_parts_ptr)[idx_p] : idx_p;
 				int optics_group = optimiser.mydata.getOpticsGroup(part_id);
 				RFLOAT my_pixel_size = optimiser.mydata.getImagePixelSize(part_id);
 				int my_image_size = optimiser.mydata.getOpticsImageSize(optics_group);
@@ -162,11 +220,16 @@ public:
 				if (do_subtract && fabs(my_pixel_size - mic_pixel_size) > 1e-6)
 					REPORT_ERROR("ERROR: subtract code has only been validated with same pixel size for particles and micrographs... Sorry!");
 
-				FileName fn_mic2;
-				optimiser.mydata.MDimg.getValue(EMDL_MICROGRAPH_NAME, fn_mic2, part_id);
-				FileName fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post;
-                decomposePipelineFileName(fn_mic2, fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post);
-				if (fn_mic2_post == fn_mic_post)
+				bool is_match = use_mic_index;
+				if (!use_mic_index)
+				{
+					FileName fn_mic2;
+					optimiser.mydata.MDimg.getValue(EMDL_MICROGRAPH_NAME, fn_mic2, part_id);
+					FileName fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post;
+					decomposePipelineFileName(fn_mic2, fn_mic2_pre, fn_mic2_jobnr, fn_mic2_post);
+					is_match = (fn_mic2_post == fn_mic_post);
+				}
+				if (is_match)
 				{
 
 					found_one = true;

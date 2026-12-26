@@ -113,6 +113,11 @@ struct CudaCtfParticleParams
 	double inv_s_angpix;
 };
 
+struct CudaCtfParticleCtfUpdate
+{
+	double K1_Axx, K1_2Axy, K1_Ayy, K2, gamma_const, K4, scale;
+};
+
 struct CudaCtfRefineContext;
 
 /**
@@ -193,6 +198,21 @@ bool cudaCtfRefineDownloadObsPred(
 	int n_particles,
 	Complex *h_obs_dst,
 	Complex *h_predT_dst);
+
+/**
+ * Returns true if GPU B-factor radial accumulation buffers are ready.
+ */
+bool cudaCtfRefineHasBfactor(const CudaCtfRefineContext *ctx);
+
+/**
+ * PERF-05: Update ONLY the per-particle CTF scalar fields (56 B/particle) in
+ * resident ctx->d_params[0..n_particles-1] without re-uploading images,
+ * re-computing Euler matrices, or downloading d_obs/d_predT.
+ */
+bool cudaCtfRefineUpdateParticleCtfs(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	const CudaCtfParticleCtfUpdate *h_ctf_updates);
 
 /**
  * Wave 5B: Exact FP64 GPU radial accumulation for BFactorRefiner (--fit_bfacs --gpu).

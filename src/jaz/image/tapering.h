@@ -22,7 +22,11 @@
 #define TAPERING_H
 
 #include <src/jaz/image/raw_image.h>
+#include <src/neon_env.h>
+#include <algorithm>
 #include <string>
+#include <vector>
+#include <omp.h>
 #include <src/jaz/gravis/t3Vector.h>
 	
 class Tapering
@@ -196,6 +200,103 @@ void Tapering::taper(RawImage<T>& img, double r, int num_threads, bool exactMean
 	const int w = img.xdim;
 	const int h = img.ydim;
 	const int d = img.zdim;
+	if (w <= 0 || h <= 0 || d <= 0) return;
+
+	const int eff_threads = std::max(1, num_threads);
+	const bool use_opt = NEON_ENV_CACHED_FLAG("RELION_TOMO_TAPER_OPT", true);
+
+	if (use_opt)
+	{
+		// PERF-18: Precompute 1D separable cosine taper LUTs (eliminates O(w*h*d) cos() calls)
+		// and parallelize Pass-1 boundary mean + Pass-2 tapering with OpenMP.
+		std::vector<double> lut_x(static_cast<size_t>(w), 1.0);
+		std::vector<double> lut_y(static_cast<size_t>(h), 1.0);
+		std::vector<double> lut_z(static_cast<size_t>(d), 1.0);
+
+		for (int x = 0; x < w; x++)
+		{
+			double wx = 1.0;
+			if (x < r) wx *= (1.0 - cos(PI * (x + 1) / r)) / 2.0;
+			if (x >= w - r) wx *= (1.0 - cos(PI * (w - x) / r)) / 2.0;
+			lut_x[static_cast<size_t>(x)] = wx;
+		}
+		for (int y = 0; y < h; y++)
+		{
+			double wy = 1.0;
+			if (y < r) wy *= (1.0 - cos(PI * (y + 1) / r)) / 2.0;
+			if (y >= h - r) wy *= (1.0 - cos(PI * (h - y) / r)) / 2.0;
+			lut_y[static_cast<size_t>(y)] = wy;
+		}
+		for (int z = 0; z < d; z++)
+		{
+			double wz = 1.0;
+			if (z < r) wz *= (1.0 - cos(PI * (z + 1) / r)) / 2.0;
+			if (z >= d - r) wz *= (1.0 - cos(PI * (d - z) / r)) / 2.0;
+			lut_z[static_cast<size_t>(z)] = wz;
+		}
+
+		const bool use_omp = (eff_threads > 1 && d > 1 && !omp_in_parallel());
+
+		if (exactMean)
+		{
+			double dSum = 0.0;
+			double wgSum = 0.0;
+
+			#pragma omp parallel for num_threads(eff_threads) reduction(+:dSum,wgSum) schedule(static) if(use_omp)
+			for (int z = 0; z < d; z++)
+			{
+				const double wz = lut_z[static_cast<size_t>(z)];
+				for (int y = 0; y < h; y++)
+				{
+					const double wyz = wz * lut_y[static_cast<size_t>(y)];
+					double row_d = 0.0;
+					double row_w = 0.0;
+					for (int x = 0; x < w; x++)
+					{
+						const double t = wyz * lut_x[static_cast<size_t>(x)];
+						row_d += t * img(x, y, z);
+						row_w += t;
+					}
+					dSum += row_d;
+					wgSum += row_w;
+				}
+			}
+
+			const double wgMean = dSum / wgSum;
+
+			#pragma omp parallel for num_threads(eff_threads) schedule(static) if(use_omp)
+			for (int z = 0; z < d; z++)
+			{
+				const double wz = lut_z[static_cast<size_t>(z)];
+				for (int y = 0; y < h; y++)
+				{
+					const double wyz = wz * lut_y[static_cast<size_t>(y)];
+					for (int x = 0; x < w; x++)
+					{
+						const double t = wyz * lut_x[static_cast<size_t>(x)];
+						img(x, y, z) = t * img(x, y, z) + (1.0 - t) * wgMean;
+					}
+				}
+			}
+		}
+		else
+		{
+			#pragma omp parallel for num_threads(eff_threads) schedule(static) if(use_omp)
+			for (int z = 0; z < d; z++)
+			{
+				const double wz = lut_z[static_cast<size_t>(z)];
+				for (int y = 0; y < h; y++)
+				{
+					const double wyz = wz * lut_y[static_cast<size_t>(y)];
+					for (int x = 0; x < w; x++)
+					{
+						img(x, y, z) *= wyz * lut_x[static_cast<size_t>(x)];
+					}
+				}
+			}
+		}
+		return;
+	}
 
 	if (exactMean)
 	{
@@ -241,6 +342,81 @@ void Tapering::taper2D(RawImage<T>& img, double r, int num_threads, bool exactMe
 {
 	const int w = img.xdim;
 	const int h = img.ydim;
+	if (w <= 0 || h <= 0) return;
+
+	const int eff_threads = std::max(1, num_threads);
+	const bool use_opt = NEON_ENV_CACHED_FLAG("RELION_TOMO_TAPER_OPT", true);
+
+	if (use_opt)
+	{
+		std::vector<double> lut_x(static_cast<size_t>(w), 1.0);
+		std::vector<double> lut_y(static_cast<size_t>(h), 1.0);
+
+		for (int x = 0; x < w; x++)
+		{
+			double wx = 1.0;
+			if (x < r) wx *= (1.0 - cos(PI * (x + 1) / r)) / 2.0;
+			if (x >= w - r) wx *= (1.0 - cos(PI * (w - x) / r)) / 2.0;
+			lut_x[static_cast<size_t>(x)] = wx;
+		}
+		for (int y = 0; y < h; y++)
+		{
+			double wy = 1.0;
+			if (y < r) wy *= (1.0 - cos(PI * (y + 1) / r)) / 2.0;
+			if (y >= h - r) wy *= (1.0 - cos(PI * (h - y) / r)) / 2.0;
+			lut_y[static_cast<size_t>(y)] = wy;
+		}
+
+		const bool use_omp = (eff_threads > 1 && h > 1 && !omp_in_parallel());
+
+		if (exactMean)
+		{
+			double dSum = 0.0;
+			double wgSum = 0.0;
+
+			#pragma omp parallel for num_threads(eff_threads) reduction(+:dSum,wgSum) schedule(static) if(use_omp)
+			for (int y = 0; y < h; y++)
+			{
+				const double wy = lut_y[static_cast<size_t>(y)];
+				double row_d = 0.0;
+				double row_w = 0.0;
+				for (int x = 0; x < w; x++)
+				{
+					const double t = wy * lut_x[static_cast<size_t>(x)];
+					row_d += t * img(x, y);
+					row_w += t;
+				}
+				dSum += row_d;
+				wgSum += row_w;
+			}
+
+			const double wgMean = dSum / wgSum;
+
+			#pragma omp parallel for num_threads(eff_threads) schedule(static) if(use_omp)
+			for (int y = 0; y < h; y++)
+			{
+				const double wy = lut_y[static_cast<size_t>(y)];
+				for (int x = 0; x < w; x++)
+				{
+					const double t = wy * lut_x[static_cast<size_t>(x)];
+					img(x, y) = t * img(x, y) + (1.0 - t) * wgMean;
+				}
+			}
+		}
+		else
+		{
+			#pragma omp parallel for num_threads(eff_threads) schedule(static) if(use_omp)
+			for (int y = 0; y < h; y++)
+			{
+				const double wy = lut_y[static_cast<size_t>(y)];
+				for (int x = 0; x < w; x++)
+				{
+					img(x, y) *= wy * lut_x[static_cast<size_t>(x)];
+				}
+			}
+		}
+		return;
+	}
 
 	if (exactMean)
 	{
@@ -283,14 +459,20 @@ void Tapering::taperCircularly2D(RawImage<T>& img, double r0, double r1, int num
 {
 	const int w = img.xdim;
 	const int h = img.ydim;
+	if (w <= 0 || h <= 0) return;
+
+	const int eff_threads = std::max(1, num_threads);
+	const bool use_opt = NEON_ENV_CACHED_FLAG("RELION_TOMO_TAPER_OPT", true);
+	const bool use_omp = (use_opt && eff_threads > 1 && h > 1 && !omp_in_parallel());
 
 	if (exactMean)
 	{
 		double dSum = 0.0;
 		double wgSum = 0.0;
 
-		for (size_t y = 0; y < h; y++)
-		for (size_t x = 0; x < w; x++)
+		#pragma omp parallel for num_threads(eff_threads) reduction(+:dSum,wgSum) schedule(static) if(use_omp)
+		for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
 		{
 			const double t = getRadialTaperWeight2D(x,y,w,h,r0,r1);
 
@@ -300,7 +482,7 @@ void Tapering::taperCircularly2D(RawImage<T>& img, double r0, double r1, int num
 
 		const double wgMean = dSum / wgSum;
 
-		#pragma omp parallel for num_threads(num_threads)
+		#pragma omp parallel for num_threads(eff_threads)
 		for (size_t y = 0; y < h; y++)
 		for (size_t x = 0; x < w; x++)
 		{
@@ -311,7 +493,7 @@ void Tapering::taperCircularly2D(RawImage<T>& img, double r0, double r1, int num
 	}
 	else
 	{
-		#pragma omp parallel for num_threads(num_threads)
+		#pragma omp parallel for num_threads(eff_threads)
 		for (size_t y = 0; y < h; y++)
 		for (size_t x = 0; x < w; x++)
 		{

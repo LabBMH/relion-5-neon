@@ -13,6 +13,7 @@
 
 #include "tomo_reconstruct_tomogram_gpu.h"
 #include <src/error.h>
+#include <src/neon_env.h>
 
 #ifdef _CUDA_ENABLED
 
@@ -23,7 +24,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -87,6 +90,626 @@ inline size_t queryUsableVramBytes(size_t min_free_gpu_bytes)
 	}
 	const size_t reserve = min_free_gpu_bytes + kSafetyMarginBytes;
 	return (free_b > reserve) ? (free_b - reserve) : 0;
+}
+
+// ============================================================================
+// PERF-13b: Persistent per-device scratch buffer pool & cuFFT plan cache.
+// Eliminates repeated multi-hundred-MB cudaMalloc/cudaFree syncs and repeated
+// Bluestein/cuFFT plan creation across stages and tomograms.
+// Controlled by RELION_TOMO_RECON_GPU_OPT=0|1|2 (automatically 0 under
+// RELION_STOCK_PARITY=1, RELION_TOMO_RECON_TOMO_GPU=0, or RELION_TOMO_RECON_TOMO_OPT=0).
+// Teardown frees all cached GPU resources cleanly.
+// ============================================================================
+inline int tomoReconGpuOptMode()
+{
+	if (neon_env::stockParity())
+		return 0;
+	if (NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_TOMO_GPU", 1, 2) == 0)
+		return 0;
+	if (NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_TOMO_OPT", 1, 2) == 0)
+		return 0;
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_RECON_GPU_OPT", 1, 2);
+}
+
+// Optional test-only batch-size cap for exercising tail-batch (fc % batch_size != 0) paths.
+thread_local int g_test_max_batch_override = 0;
+
+struct TomoReconPlanKey
+{
+	int dev_id = 0;
+	int rank = 0;
+	long long n[3] = {0, 0, 0};
+	long long inembed[3] = {0, 0, 0};
+	long long onembed[3] = {0, 0, 0};
+	long long idist = 0;
+	long long odist = 0;
+	cufftType type = CUFFT_R2C;
+	int batch = 0;
+
+	bool operator==(const TomoReconPlanKey& o) const
+	{
+		return dev_id == o.dev_id && rank == o.rank &&
+		       n[0] == o.n[0] && n[1] == o.n[1] && n[2] == o.n[2] &&
+		       inembed[0] == o.inembed[0] && inembed[1] == o.inembed[1] && inembed[2] == o.inembed[2] &&
+		       onembed[0] == o.onembed[0] && onembed[1] == o.onembed[1] && onembed[2] == o.onembed[2] &&
+		       idist == o.idist && odist == o.odist &&
+		       type == o.type && batch == o.batch;
+	}
+};
+
+class PlanLease;
+
+class TomoReconGpuCache
+{
+public:
+	static TomoReconGpuCache& instance()
+	{
+		static TomoReconGpuCache cache;
+		return cache;
+	}
+
+	~TomoReconGpuCache()
+	{
+		releaseDevice(-1);
+	}
+
+	void releaseDevice(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		int devCount = 0;
+		const cudaError_t cnt_err = cudaGetDeviceCount(&devCount);
+		if (cnt_err == cudaErrorCudartUnloading || cnt_err != cudaSuccess || devCount <= 0)
+		{
+			if (dev_id < 0)
+			{
+				plans_.clear();
+				blocks_.clear();
+			}
+			return;
+		}
+		int prev_dev = 0;
+		const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+
+		for (size_t i = 0; i < plans_.size(); )
+		{
+			const auto& cp = plans_[i];
+			if ((dev_id < 0 || cp.key.dev_id == dev_id) && !cp.in_use)
+			{
+				if (cp.key.dev_id >= 0 && cp.key.dev_id < devCount)
+				{
+					if (cudaSetDevice(cp.key.dev_id) == cudaSuccess)
+						cufftDestroy(cp.plan);
+				}
+				plans_.erase(plans_.begin() + static_cast<std::ptrdiff_t>(i));
+			}
+			else
+			{
+				i++;
+			}
+		}
+
+		for (size_t i = 0; i < blocks_.size(); )
+		{
+			const auto& blk = blocks_[i];
+			if ((dev_id < 0 || blk.dev_id == dev_id) && !blk.in_use)
+			{
+				if (blk.ptr != nullptr && blk.dev_id >= 0 && blk.dev_id < devCount)
+				{
+					if (cudaSetDevice(blk.dev_id) == cudaSuccess)
+						cudaFree(blk.ptr);
+				}
+				blocks_.erase(blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+			}
+			else
+			{
+				i++;
+			}
+		}
+
+		if (has_prev && prev_dev >= 0 && prev_dev < devCount)
+			cudaSetDevice(prev_dev);
+		cudaGetLastError();
+	}
+
+	size_t unusedBytes(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		size_t sum = 0;
+		for (const auto& b : blocks_)
+		{
+			if (b.dev_id == dev_id && !b.in_use) sum += b.bytes;
+		}
+		return sum;
+	}
+
+	void trimUnused(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		trimUnusedLocked(dev_id);
+	}
+
+	cudaError_t acquire(int dev_id, size_t bytes, bool use_pool, void** out_ptr)
+	{
+		*out_ptr = nullptr;
+		if (bytes == 0) return cudaSuccess;
+		if (!use_pool)
+		{
+			return cudaMalloc(out_ptr, bytes);
+		}
+
+		std::lock_guard<std::mutex> lk(mu_);
+		// Best-fit search among unused cached blocks on this device (avoid oversized mismatch)
+		const size_t max_accept = std::max(bytes * 2ULL, bytes + (16ULL << 20));
+		int best_idx = -1;
+		size_t best_bytes = 0;
+		for (int i = 0; i < static_cast<int>(blocks_.size()); i++)
+		{
+			const PoolBlock& b = blocks_[static_cast<size_t>(i)];
+			if (b.dev_id == dev_id && !b.in_use && b.bytes >= bytes && b.bytes <= max_accept)
+			{
+				if (best_idx < 0 || b.bytes < best_bytes)
+				{
+					best_idx = i;
+					best_bytes = b.bytes;
+				}
+			}
+		}
+		if (best_idx >= 0)
+		{
+			PoolBlock& b = blocks_[static_cast<size_t>(best_idx)];
+			b.in_use = true;
+			b.last_used = ++tick_;
+			*out_ptr = b.ptr;
+			return cudaSuccess;
+		}
+
+		void* ptr = nullptr;
+		cudaError_t err = cudaMalloc(&ptr, bytes);
+		if (err != cudaSuccess)
+		{
+			cudaGetLastError();
+			trimUnusedLocked(dev_id);
+			err = cudaMalloc(&ptr, bytes);
+			if (err != cudaSuccess)
+			{
+				return err;
+			}
+		}
+		blocks_.push_back(PoolBlock{dev_id, ptr, bytes, true, ++tick_});
+		*out_ptr = ptr;
+		return cudaSuccess;
+	}
+
+	void release(int dev_id, void* ptr, bool keep_in_pool)
+	{
+		if (ptr == nullptr) return;
+		std::lock_guard<std::mutex> lk(mu_);
+		for (size_t i = 0; i < blocks_.size(); i++)
+		{
+			if (blocks_[i].ptr == ptr)
+			{
+				if (!keep_in_pool)
+				{
+					cudaFree(ptr);
+					blocks_.erase(blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+				}
+				else
+				{
+					blocks_[i].in_use = false;
+					blocks_[i].last_used = ++tick_;
+					evictExcessUnusedLocked(dev_id);
+				}
+				return;
+			}
+		}
+		cudaFree(ptr);
+	}
+
+	bool estimatePlanWorkSize(const TomoReconPlanKey& key, size_t& out_ws)
+	{
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			for (const auto& cp : plans_)
+			{
+				if (cp.key == key)
+				{
+					out_ws = cp.work_size;
+					return true;
+				}
+			}
+		}
+		constexpr long long kIntMax = static_cast<long long>(INT32_MAX);
+		if (key.rank <= 0 || key.rank > 3 || key.idist > kIntMax || key.odist > kIntMax)
+			return false;
+		int n_i[3] = {0, 0, 0};
+		int in_i[3] = {0, 0, 0};
+		int on_i[3] = {0, 0, 0};
+		for (int i = 0; i < key.rank; i++)
+		{
+			if (key.n[i] > kIntMax || key.inembed[i] > kIntMax || key.onembed[i] > kIntMax)
+				return false;
+			n_i[i] = static_cast<int>(key.n[i]);
+			in_i[i] = static_cast<int>(key.inembed[i]);
+			on_i[i] = static_cast<int>(key.onembed[i]);
+		}
+		size_t est = 0;
+		if (cufftEstimateMany(
+				key.rank, n_i,
+				in_i, 1, static_cast<int>(key.idist),
+				on_i, 1, static_cast<int>(key.odist),
+				key.type, key.batch, &est) == CUFFT_SUCCESS)
+		{
+			out_ws = est;
+			return true;
+		}
+		return false;
+	}
+
+	bool tryAcquireCachedPlan(const TomoReconPlanKey& key, PlanLease& out_lease);
+	bool createPlanUncached(const TomoReconPlanKey& key, PlanLease& out_lease);
+	void adoptPlanIntoCache(const TomoReconPlanKey& key, PlanLease& lease);
+
+	void releasePlan(cufftHandle plan)
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		for (auto& cp : plans_)
+		{
+			if (cp.plan == plan)
+			{
+				cp.in_use = false;
+				cp.last_used = ++tick_;
+				return;
+			}
+		}
+	}
+
+private:
+	struct PoolBlock
+	{
+		int dev_id;
+		void* ptr;
+		size_t bytes;
+		bool in_use;
+		uint64_t last_used;
+	};
+
+	struct CachedPlan
+	{
+		TomoReconPlanKey key;
+		cufftHandle plan;
+		size_t work_size;
+		uint64_t last_used;
+		bool in_use;
+	};
+
+	void trimUnusedLocked(int dev_id)
+	{
+		for (size_t i = 0; i < blocks_.size(); )
+		{
+			if (blocks_[i].dev_id == dev_id && !blocks_[i].in_use)
+			{
+				cudaFree(blocks_[i].ptr);
+				blocks_.erase(blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+			}
+			else
+			{
+				i++;
+			}
+		}
+	}
+
+	void evictExcessUnusedLocked(int dev_id)
+	{
+		constexpr size_t kMaxUnusedPerDevice = 16;
+		constexpr size_t kMaxUnusedBytesPerDevice = 2ULL << 30; // 2 GiB cap per device
+		while (true)
+		{
+			size_t cnt = 0;
+			size_t total_bytes = 0;
+			int oldest_idx = -1;
+			uint64_t oldest_tick = UINT64_MAX;
+			for (int i = 0; i < static_cast<int>(blocks_.size()); i++)
+			{
+				const PoolBlock& b = blocks_[static_cast<size_t>(i)];
+				if (b.dev_id == dev_id && !b.in_use)
+				{
+					cnt++;
+					total_bytes += b.bytes;
+					if (b.last_used < oldest_tick)
+					{
+						oldest_tick = b.last_used;
+						oldest_idx = i;
+					}
+				}
+			}
+			if ((cnt <= kMaxUnusedPerDevice && total_bytes <= kMaxUnusedBytesPerDevice) || oldest_idx < 0)
+				break;
+			cudaFree(blocks_[static_cast<size_t>(oldest_idx)].ptr);
+			blocks_.erase(blocks_.begin() + oldest_idx);
+		}
+	}
+
+	std::mutex mu_;
+	uint64_t tick_ = 0;
+	std::vector<PoolBlock> blocks_;
+	std::vector<CachedPlan> plans_;
+};
+
+class PlanLease
+{
+public:
+	PlanLease() = default;
+	PlanLease(const PlanLease&) = delete;
+	PlanLease& operator=(const PlanLease&) = delete;
+
+	PlanLease(PlanLease&& o) noexcept
+		: plan_(o.plan_), work_size_(o.work_size_), is_cached_(o.is_cached_), valid_(o.valid_)
+	{
+		o.plan_ = 0;
+		o.work_size_ = 0;
+		o.is_cached_ = false;
+		o.valid_ = false;
+	}
+
+	PlanLease& operator=(PlanLease&& o) noexcept
+	{
+		if (this != &o)
+		{
+			release();
+			plan_ = o.plan_;
+			work_size_ = o.work_size_;
+			is_cached_ = o.is_cached_;
+			valid_ = o.valid_;
+			o.plan_ = 0;
+			o.work_size_ = 0;
+			o.is_cached_ = false;
+			o.valid_ = false;
+		}
+		return *this;
+	}
+
+	~PlanLease()
+	{
+		release();
+	}
+
+	void reset(cufftHandle plan, size_t ws, bool is_cached)
+	{
+		release();
+		plan_ = plan;
+		work_size_ = ws;
+		is_cached_ = is_cached;
+		valid_ = true;
+	}
+
+	void markCached()
+	{
+		if (valid_) is_cached_ = true;
+	}
+
+	void release()
+	{
+		if (!valid_) return;
+		if (is_cached_)
+		{
+			TomoReconGpuCache::instance().releasePlan(plan_);
+		}
+		else
+		{
+			cufftDestroy(plan_);
+		}
+		plan_ = 0;
+		work_size_ = 0;
+		is_cached_ = false;
+		valid_ = false;
+	}
+
+	bool valid() const { return valid_; }
+	bool isCached() const { return is_cached_; }
+	cufftHandle handle() const { return plan_; }
+	size_t workSize() const { return work_size_; }
+
+private:
+	cufftHandle plan_ = 0;
+	size_t work_size_ = 0;
+	bool is_cached_ = false;
+	bool valid_ = false;
+};
+
+inline bool TomoReconGpuCache::tryAcquireCachedPlan(const TomoReconPlanKey& key, PlanLease& out_lease)
+{
+	out_lease.release();
+	std::lock_guard<std::mutex> lk(mu_);
+	for (auto& cp : plans_)
+	{
+		if (cp.key == key && !cp.in_use)
+		{
+			cp.in_use = true;
+			cp.last_used = ++tick_;
+			out_lease.reset(cp.plan, cp.work_size, /*is_cached=*/true);
+			return true;
+		}
+	}
+	return false;
+}
+
+inline bool TomoReconGpuCache::createPlanUncached(const TomoReconPlanKey& key, PlanLease& out_lease)
+{
+	out_lease.release();
+	auto attempt = [&](cufftHandle& plan, size_t& ws) -> bool
+	{
+		plan = 0;
+		ws = 0;
+		long long n_tmp[3] = { key.n[0], key.n[1], key.n[2] };
+		long long in_tmp[3] = { key.inembed[0], key.inembed[1], key.inembed[2] };
+		long long on_tmp[3] = { key.onembed[0], key.onembed[1], key.onembed[2] };
+
+		if (cufftCreate(&plan) != CUFFT_SUCCESS)
+		{
+			return false;
+		}
+		if (cufftSetAutoAllocation(plan, 0) != CUFFT_SUCCESS ||
+		    cufftMakePlanMany64(plan, key.rank, n_tmp,
+				in_tmp, 1, key.idist,
+				on_tmp, 1, key.odist,
+				key.type, key.batch, &ws) != CUFFT_SUCCESS)
+		{
+			cufftDestroy(plan);
+			plan = 0;
+			return false;
+		}
+		return true;
+	};
+
+	cufftHandle plan = 0;
+	size_t ws = 0;
+	if (!attempt(plan, ws))
+	{
+		cudaGetLastError();
+		trimUnused(key.dev_id);
+		if (!attempt(plan, ws))
+		{
+			cudaGetLastError();
+			return false;
+		}
+	}
+	out_lease.reset(plan, ws, /*is_cached=*/false);
+	return true;
+}
+
+inline void TomoReconGpuCache::adoptPlanIntoCache(const TomoReconPlanKey& key, PlanLease& lease)
+{
+	if (!lease.valid() || lease.isCached()) return;
+	std::lock_guard<std::mutex> lk(mu_);
+	// Avoid inserting duplicate keys (e.g., if another thread currently owns the cached copy).
+	for (const auto& cp : plans_)
+	{
+		if (cp.key == key)
+			return;
+	}
+	constexpr size_t kMaxPlansPerDevice = 24;
+	size_t dev_count = 0;
+	int oldest_idx = -1;
+	uint64_t oldest_tick = UINT64_MAX;
+	for (int i = 0; i < static_cast<int>(plans_.size()); i++)
+	{
+		const CachedPlan& cp = plans_[static_cast<size_t>(i)];
+		if (cp.key.dev_id == key.dev_id)
+		{
+			dev_count++;
+			if (!cp.in_use && cp.last_used < oldest_tick)
+			{
+				oldest_tick = cp.last_used;
+				oldest_idx = i;
+			}
+		}
+	}
+	if (dev_count >= kMaxPlansPerDevice)
+	{
+		if (oldest_idx < 0)
+		{
+			// All cached plans on this device are currently in_use; leave this lease uncached.
+			return;
+		}
+		cufftDestroy(plans_[static_cast<size_t>(oldest_idx)].plan);
+		plans_.erase(plans_.begin() + oldest_idx);
+	}
+	plans_.push_back(CachedPlan{key, lease.handle(), lease.workSize(), ++tick_, /*in_use=*/true});
+	lease.markCached();
+}
+
+// Acquire from cache if available (and use_cache), otherwise create uncached (NOT yet inserted into cache).
+inline bool acquirePlanTrial(const TomoReconPlanKey& key, bool use_cache, PlanLease& out_lease)
+{
+	if (use_cache && TomoReconGpuCache::instance().tryAcquireCachedPlan(key, out_lease))
+		return true;
+	return TomoReconGpuCache::instance().createPlanUncached(key, out_lease);
+}
+
+inline int currentCudaDevId()
+{
+	int dev = 0;
+	if (cudaGetDevice(&dev) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return 0;
+	}
+	return dev;
+}
+
+inline size_t queryEffectiveUsableVramBytes(size_t min_free_gpu_bytes, bool use_pool)
+{
+	size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	if (use_pool)
+	{
+		usable += TomoReconGpuCache::instance().unusedBytes(currentCudaDevId());
+	}
+	return usable;
+}
+
+template <typename T>
+inline cudaError_t reconPoolMalloc(T** ptr, size_t bytes, bool use_pool)
+{
+	void* raw = nullptr;
+	const cudaError_t err = TomoReconGpuCache::instance().acquire(currentCudaDevId(), bytes, use_pool, &raw);
+	*ptr = static_cast<T*>(raw);
+	return err;
+}
+
+template <typename T>
+inline void reconPoolFree(T*& ptr, bool keep_in_pool)
+{
+	if (ptr != nullptr)
+	{
+		TomoReconGpuCache::instance().release(currentCudaDevId(), static_cast<void*>(ptr), keep_in_pool);
+		ptr = nullptr;
+	}
+}
+
+inline TomoReconPlanKey makePlanKey2D(
+	int dev_id,
+	long long n0, long long n1,
+	long long in0, long long in1, long long idist,
+	long long on0, long long on1, long long odist,
+	cufftType type,
+	int batch)
+{
+	TomoReconPlanKey k;
+	k.dev_id = dev_id;
+	k.rank = 2;
+	k.n[0] = n0; k.n[1] = n1;
+	k.inembed[0] = in0; k.inembed[1] = in1;
+	k.onembed[0] = on0; k.onembed[1] = on1;
+	k.idist = idist;
+	k.odist = odist;
+	k.type = type;
+	k.batch = batch;
+	return k;
+}
+
+inline TomoReconPlanKey makePlanKeyND(
+	int dev_id,
+	int rank,
+	const long long* n,
+	const long long* inembed, long long idist,
+	const long long* onembed, long long odist,
+	cufftType type,
+	int batch)
+{
+	TomoReconPlanKey k;
+	k.dev_id = dev_id;
+	k.rank = rank;
+	for (int i = 0; i < rank && i < 3; i++)
+	{
+		k.n[i] = n[i];
+		k.inembed[i] = inembed[i];
+		k.onembed[i] = onembed[i];
+	}
+	k.idist = idist;
+	k.odist = odist;
+	k.type = type;
+	k.batch = batch;
+	return k;
 }
 
 struct TomoReconPsfProj
@@ -888,9 +1511,10 @@ bool runZSlabBackprojectFromDevice(
 	size_t min_free_gpu_bytes,
 	std::string* fail_reason)
 {
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
 	const size_t slice_elems = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 	const size_t slice_bytes = slice_elems * sizeof(float);
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t slab_budget = usable / 2ULL;
 	size_t slab_z = std::min<size_t>(
 		static_cast<size_t>(nz),
@@ -899,7 +1523,7 @@ bool runZSlabBackprojectFromDevice(
 	float* d_slab = nullptr;
 	while (slab_z >= 1)
 	{
-		if (cudaMalloc(&d_slab, slab_z * slice_bytes) == cudaSuccess)
+		if (reconPoolMalloc(&d_slab, slab_z * slice_bytes, use_opt) == cudaSuccess)
 		{
 			break;
 		}
@@ -943,14 +1567,14 @@ bool runZSlabBackprojectFromDevice(
 		if (cudaGetLastError() != cudaSuccess ||
 		    cudaMemcpy(h_out + host_off, d_slab, slab_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
 		{
-			cudaFree(d_slab);
+			reconPoolFree(d_slab, use_opt);
 			cudaGetLastError();
 			setFailReason(fail_reason, "Z-slab kernel/D2H failed in resident backproject");
 			return false;
 		}
 	}
 
-	cudaFree(d_slab);
+	reconPoolFree(d_slab, use_opt);
 	return (cudaDeviceSynchronize() == cudaSuccess);
 }
 
@@ -965,9 +1589,10 @@ bool runZSlabBackprojectPsfToHost(
 	size_t min_free_gpu_bytes,
 	std::string* fail_reason)
 {
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
 	const size_t slice_elems = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 	const size_t slice_bytes = slice_elems * sizeof(float);
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t slab_budget = usable / 2ULL;
 	size_t slab_z = std::min<size_t>(
 		static_cast<size_t>(nz),
@@ -976,7 +1601,7 @@ bool runZSlabBackprojectPsfToHost(
 	float* d_slab = nullptr;
 	while (slab_z >= 1)
 	{
-		if (cudaMalloc(&d_slab, slab_z * slice_bytes) == cudaSuccess)
+		if (reconPoolMalloc(&d_slab, slab_z * slice_bytes, use_opt) == cudaSuccess)
 		{
 			break;
 		}
@@ -1005,14 +1630,14 @@ bool runZSlabBackprojectPsfToHost(
 		if (cudaGetLastError() != cudaSuccess ||
 		    cudaMemcpy(h_psf + host_off, d_slab, slab_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
 		{
-			cudaFree(d_slab);
+			reconPoolFree(d_slab, use_opt);
 			cudaGetLastError();
 			setFailReason(fail_reason, "Z-slab kernel/D2H failed in resident backprojectPsf");
 			return false;
 		}
 	}
 
-	cudaFree(d_slab);
+	reconPoolFree(d_slab, use_opt);
 	return (cudaDeviceSynchronize() == cudaSuccess);
 }
 
@@ -1040,6 +1665,8 @@ bool runZeroDcAndResample2DCore(
 		return false;
 	}
 
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const int cur_dev = currentCudaDevId();
 	const size_t in_plane = static_cast<size_t>(w) * static_cast<size_t>(h);
 	const size_t in_frame_bytes = in_plane * sizeof(float);
 	const size_t out_plane = static_cast<size_t>(w_out) * static_cast<size_t>(h_out);
@@ -1068,7 +1695,7 @@ bool runZeroDcAndResample2DCore(
 			{
 				const int chunk_max = std::min(fc, 65535);
 				double* d_sums = nullptr;
-				if (cudaMalloc(&d_sums, static_cast<size_t>(chunk_max) * sizeof(double)) != cudaSuccess)
+				if (reconPoolMalloc(&d_sums, static_cast<size_t>(chunk_max) * sizeof(double), use_opt) != cudaSuccess)
 				{
 					cudaGetLastError();
 					setFailReason(fail_reason, "cudaMalloc failed for d_sums in resident zeroDC");
@@ -1083,7 +1710,7 @@ bool runZeroDcAndResample2DCore(
 					float* d_chunk = dst_ptr + static_cast<size_t>(f0) * in_plane;
 					if (cudaMemset(d_sums, 0, static_cast<size_t>(cur) * sizeof(double)) != cudaSuccess)
 					{
-						cudaFree(d_sums);
+						reconPoolFree(d_sums, use_opt);
 						cudaGetLastError();
 						setFailReason(fail_reason, "cudaMemset failed in resident zeroDC");
 						return false;
@@ -1096,13 +1723,13 @@ bool runZeroDcAndResample2DCore(
 					k_subtractMeanInPlace2D<<<blocks_sub, threads>>>(d_chunk, in_plane, cur, d_sums);
 					if (cudaGetLastError() != cudaSuccess)
 					{
-						cudaFree(d_sums);
+						reconPoolFree(d_sums, use_opt);
 						cudaGetLastError();
 						setFailReason(fail_reason, "zeroDC kernel launch failed in resident path");
 						return false;
 					}
 				}
-				cudaFree(d_sums);
+				reconPoolFree(d_sums, use_opt);
 			}
 			if (cudaDeviceSynchronize() != cudaSuccess)
 			{
@@ -1120,7 +1747,7 @@ bool runZeroDcAndResample2DCore(
 				return true;
 			}
 
-			const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+			const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 			if (usable == 0)
 			{
 				setFailReason(fail_reason, "insufficient free VRAM in zeroDC");
@@ -1141,12 +1768,12 @@ bool runZeroDcAndResample2DCore(
 			double* d_sums = nullptr;
 			auto cleanup = [&]()
 			{
-				if (d_sums) { cudaFree(d_sums); d_sums = nullptr; }
-				if (d_in)   { cudaFree(d_in);   d_in = nullptr; }
+				reconPoolFree(d_sums, use_opt);
+				reconPoolFree(d_in, use_opt);
 				cudaGetLastError();
 			};
-			if (cudaMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes) != cudaSuccess ||
-			    cudaMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double)) != cudaSuccess)
+			if (reconPoolMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes, use_opt) != cudaSuccess ||
+			    reconPoolMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double), use_opt) != cudaSuccess)
 			{
 				cleanup();
 				setFailReason(fail_reason, "cudaMalloc failed in host-staged zeroDC");
@@ -1201,7 +1828,7 @@ bool runZeroDcAndResample2DCore(
 		return false;
 	}
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	if (usable == 0)
 	{
 		setFailReason(fail_reason, "insufficient free VRAM in runZeroDcAndResample2DCore");
@@ -1243,13 +1870,13 @@ bool runZeroDcAndResample2DCore(
 		int batch_size = static_cast<int>(std::min<size_t>(
 			static_cast<size_t>(std::min(fc, 65535)),
 			std::max<size_t>(1ULL, budget_45 / std::max<size_t>(1ULL, per_frame_bytes))));
+		if (g_test_max_batch_override > 0)
+		{
+			batch_size = std::max(1, std::min(batch_size, g_test_max_batch_override));
+		}
 
-		cufftHandle plan_r2c = 0;
-		cufftHandle plan_c2r = 0;
-		bool has_r2c = false;
-		bool has_c2r = false;
-		size_t ws_r2c = 0;
-		size_t ws_c2r = 0;
+		PlanLease plan_r2c;
+		PlanLease plan_c2r;
 
 		float* d_in = nullptr;
 		float* d_padded = nullptr;
@@ -1260,63 +1887,69 @@ bool runZeroDcAndResample2DCore(
 
 		auto cleanup = [&]()
 		{
-			if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-			if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-			if (d_work)      { cudaFree(d_work);      d_work = nullptr; }
-			if (d_sums)      { cudaFree(d_sums);      d_sums = nullptr; }
-			if (d_out_batch) { cudaFree(d_out_batch); d_out_batch = nullptr; }
-			if (d_fs)        { cudaFree(d_fs);        d_fs = nullptr; }
-			if (d_padded)    { cudaFree(d_padded);    d_padded = nullptr; }
-			if (d_in)        { cudaFree(d_in);        d_in = nullptr; }
+			plan_r2c.release();
+			plan_c2r.release();
+			reconPoolFree(d_work, use_opt);
+			reconPoolFree(d_sums, use_opt);
+			reconPoolFree(d_out_batch, use_opt);
+			reconPoolFree(d_fs, use_opt);
+			reconPoolFree(d_padded, use_opt);
+			reconPoolFree(d_in, use_opt);
 			cudaGetLastError();
 		};
 
 		bool plan_ok = false;
 		while (batch_size >= 1)
 		{
-			long long int n_r2c[2] = { static_cast<long long int>(hp), static_cast<long long int>(wp) };
-			long long int n_c2r[2] = { static_cast<long long int>(hp), static_cast<long long int>(wp_out) };
-			long long int r_embed_in[2] = { static_cast<long long int>(hp), static_cast<long long int>(wp) };
-			long long int r_embed_out[2] = { static_cast<long long int>(hp), static_cast<long long int>(wp_out) };
-			long long int c_embed[2] = { static_cast<long long int>(hp), static_cast<long long int>(wph) };
 			const long long int rdist_in = static_cast<long long int>(pad_plane);
 			const long long int rdist_out = static_cast<long long int>(pad_out_plane);
 			const long long int cdist = static_cast<long long int>(fs_plane);
 
-			ws_r2c = 0;
-			ws_c2r = 0;
-			bool ok = true;
-			if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) ok = false;
-			else has_r2c = true;
-			if (ok && cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS) ok = false;
-			if (ok && cufftMakePlanMany64(plan_r2c, 2, n_r2c,
-					r_embed_in, 1, rdist_in, c_embed, 1, cdist,
-					CUFFT_R2C, batch_size, &ws_r2c) != CUFFT_SUCCESS) ok = false;
+			const TomoReconPlanKey key_r2c = makePlanKey2D(
+				cur_dev, hp, wp, hp, wp, rdist_in, hp, wph, cdist, CUFFT_R2C, batch_size);
+			const TomoReconPlanKey key_c2r = makePlanKey2D(
+				cur_dev, hp, wp_out, hp, wph, cdist, hp, wp_out, rdist_out, CUFFT_C2R, batch_size);
 
-			if (ok)
+			const size_t lim = (batch_size > 1) ? budget_45 : budget_75;
+			if (batch_size > 1)
 			{
-				if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS) ok = false;
-				else has_c2r = true;
+				size_t est_r2c = 0, est_c2r = 0;
+				if (TomoReconGpuCache::instance().estimatePlanWorkSize(key_r2c, est_r2c) &&
+				    TomoReconGpuCache::instance().estimatePlanWorkSize(key_c2r, est_c2r))
+				{
+					const size_t est_needed = static_cast<size_t>(batch_size) * per_frame_bytes + std::max(est_r2c, est_c2r);
+					if (est_needed > lim)
+					{
+						batch_size = std::max(1, batch_size / 2);
+						continue;
+					}
+				}
 			}
-			if (ok && cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS) ok = false;
-			if (ok && cufftMakePlanMany64(plan_c2r, 2, n_c2r,
-					c_embed, 1, cdist, r_embed_out, 1, rdist_out,
-					CUFFT_C2R, batch_size, &ws_c2r) != CUFFT_SUCCESS) ok = false;
+
+			bool ok = acquirePlanTrial(key_r2c, use_opt, plan_r2c);
+			if (ok)
+			{
+				ok = acquirePlanTrial(key_c2r, use_opt, plan_c2r);
+			}
 
 			if (ok)
 			{
-				const size_t ws_max = std::max(ws_r2c, ws_c2r);
+				const size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
 				const size_t needed = static_cast<size_t>(batch_size) * per_frame_bytes + ws_max;
-				const size_t lim = (batch_size > 1) ? budget_45 : budget_75;
 				if (needed <= lim)
 				{
+					if (use_opt)
+					{
+						TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+						TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+					}
 					plan_ok = true;
 					break;
 				}
 			}
 
-			if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-			if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
+			plan_r2c.release();
+			plan_c2r.release();
 			cudaGetLastError();
 
 			if (batch_size == 1) break;
@@ -1330,21 +1963,23 @@ bool runZeroDcAndResample2DCore(
 			return false;
 		}
 
+		const size_t ws_r2c = plan_r2c.workSize();
+		const size_t ws_c2r = plan_c2r.workSize();
 		const size_t ws_max = std::max(ws_r2c, ws_c2r);
-		if (cudaMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes) != cudaSuccess ||
-		    cudaMalloc(&d_padded, static_cast<size_t>(batch_size) * pad_bytes) != cudaSuccess ||
-		    cudaMalloc(&d_fs, static_cast<size_t>(batch_size) * fs_bytes) != cudaSuccess ||
-		    (!dst_is_device && cudaMalloc(&d_out_batch, static_cast<size_t>(batch_size) * out_frame_bytes) != cudaSuccess) ||
-		    (do_zero_dc && cudaMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double)) != cudaSuccess) ||
-		    (ws_max > 0 && cudaMalloc(&d_work, ws_max) != cudaSuccess))
+		if (reconPoolMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes, use_opt) != cudaSuccess ||
+		    reconPoolMalloc(&d_padded, static_cast<size_t>(batch_size) * pad_bytes, use_opt) != cudaSuccess ||
+		    reconPoolMalloc(&d_fs, static_cast<size_t>(batch_size) * fs_bytes, use_opt) != cudaSuccess ||
+		    (!dst_is_device && reconPoolMalloc(&d_out_batch, static_cast<size_t>(batch_size) * out_frame_bytes, use_opt) != cudaSuccess) ||
+		    (do_zero_dc && reconPoolMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double), use_opt) != cudaSuccess) ||
+		    (ws_max > 0 && reconPoolMalloc(&d_work, ws_max, use_opt) != cudaSuccess))
 		{
 			cleanup();
 			setFailReason(fail_reason, "cudaMalloc failed in default 2D resample");
 			return false;
 		}
 
-		if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c, d_work) != CUFFT_SUCCESS) ||
-		    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r, d_work) != CUFFT_SUCCESS))
+		if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c.handle(), d_work) != CUFFT_SUCCESS) ||
+		    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r.handle(), d_work) != CUFFT_SUCCESS))
 		{
 			cleanup();
 			setFailReason(fail_reason, "cufftSetWorkArea failed in default 2D resample");
@@ -1397,7 +2032,7 @@ bool runZeroDcAndResample2DCore(
 			k_clampPad2DBatch<<<blocks_pad, threads>>>(
 				d_in, d_padded, w, h, padding, wp, hp, cur_batch, do_zero_dc ? d_sums : nullptr);
 			if (cudaGetLastError() != cudaSuccess ||
-			    cufftExecR2C(plan_r2c, d_padded, d_fs) != CUFFT_SUCCESS)
+			    cufftExecR2C(plan_r2c.handle(), d_padded, d_fs) != CUFFT_SUCCESS)
 			{
 				cleanup();
 				setFailReason(fail_reason, "clampPad or cufftExecR2C failed in default 2D resample");
@@ -1408,7 +2043,7 @@ bool runZeroDcAndResample2DCore(
 			k_lowpass2DCosineBatch<<<blocks_fs, threads>>>(
 				d_fs, wp, wph, hp, cur_batch, f0_freq, a_slope, inv_norm);
 			if (cudaGetLastError() != cudaSuccess ||
-			    cufftExecC2R(plan_c2r, d_fs, d_padded) != CUFFT_SUCCESS)
+			    cufftExecC2R(plan_c2r.handle(), d_fs, d_padded) != CUFFT_SUCCESS)
 			{
 				cleanup();
 				setFailReason(fail_reason, "lowpass2D or cufftExecC2R failed in default 2D resample");
@@ -1475,20 +2110,24 @@ bool runZeroDcAndResample2DCore(
 	const size_t crop_bytes = crop_plane * sizeof(float);
 	const size_t fs_in_bytes = fs_in_plane * sizeof(cufftComplex);
 	const size_t fs_out_bytes = fs_out_plane * sizeof(cufftComplex);
+	bool fc_direct_dst = (use_opt && dst_is_device);
 	const size_t per_frame_bytes =
-		in_frame_bytes + crop_bytes + fs_in_bytes + fs_out_bytes + out_frame_bytes +
+		in_frame_bytes + crop_bytes + fs_in_bytes + fs_out_bytes +
+		(fc_direct_dst ? 0ULL : out_frame_bytes) +
 		(do_zero_dc ? sizeof(double) : 0ULL);
 
 	int batch_size = static_cast<int>(std::min<size_t>(
 		static_cast<size_t>(std::min(fc, 65535)),
 		std::max<size_t>(1ULL, budget_45 / std::max<size_t>(1ULL, per_frame_bytes))));
+	if (g_test_max_batch_override > 0)
+	{
+		batch_size = std::max(1, std::min(batch_size, g_test_max_batch_override));
+	}
 
-	cufftHandle plan_r2c = 0;
-	cufftHandle plan_c2r = 0;
-	bool has_r2c = false;
-	bool has_c2r = false;
-	size_t ws_r2c = 0;
-	size_t ws_c2r = 0;
+	PlanLease plan_r2c;
+	PlanLease plan_c2r;
+	PlanLease plan_r2c_tail;
+	PlanLease plan_c2r_tail;
 
 	float* d_in = nullptr;
 	float* d_crop = nullptr;
@@ -1500,66 +2139,73 @@ bool runZeroDcAndResample2DCore(
 
 	auto cleanup = [&]()
 	{
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-		if (d_work)      { cudaFree(d_work);      d_work = nullptr; }
-		if (d_sums)      { cudaFree(d_sums);      d_sums = nullptr; }
-		if (d_out_batch) { cudaFree(d_out_batch); d_out_batch = nullptr; }
-		if (d_fs_out)    { cudaFree(d_fs_out);    d_fs_out = nullptr; }
-		if (d_fs_in)     { cudaFree(d_fs_in);     d_fs_in = nullptr; }
-		if (d_crop)      { cudaFree(d_crop);      d_crop = nullptr; }
-		if (d_in)        { cudaFree(d_in);        d_in = nullptr; }
+		plan_r2c_tail.release();
+		plan_c2r_tail.release();
+		plan_r2c.release();
+		plan_c2r.release();
+		reconPoolFree(d_work, use_opt);
+		reconPoolFree(d_sums, use_opt);
+		reconPoolFree(d_out_batch, use_opt);
+		reconPoolFree(d_fs_out, use_opt);
+		reconPoolFree(d_fs_in, use_opt);
+		reconPoolFree(d_crop, use_opt);
+		reconPoolFree(d_in, use_opt);
 		cudaGetLastError();
 	};
+
+	const long long int rdist_in = static_cast<long long int>(crop_plane);
+	const long long int cdist_in = static_cast<long long int>(fs_in_plane);
+	const long long int cdist_out = static_cast<long long int>(fs_out_plane);
+	const long long int rdist_out = static_cast<long long int>(out_plane);
 
 	bool plan_ok = false;
 	while (batch_size >= 1)
 	{
-		long long int n_r2c[2] = { static_cast<long long int>(crop_h), static_cast<long long int>(w_in) };
-		long long int n_c2r[2] = { static_cast<long long int>(h_out), static_cast<long long int>(w_out) };
-		long long int r_in_embed[2] = { static_cast<long long int>(crop_h), static_cast<long long int>(w_in) };
-		long long int c_in_embed[2] = { static_cast<long long int>(crop_h), static_cast<long long int>(wh_in) };
-		long long int c_out_embed[2] = { static_cast<long long int>(h_out), static_cast<long long int>(wh_out) };
-		long long int r_out_embed[2] = { static_cast<long long int>(h_out), static_cast<long long int>(w_out) };
-		const long long int rdist_in = static_cast<long long int>(crop_plane);
-		const long long int cdist_in = static_cast<long long int>(fs_in_plane);
-		const long long int cdist_out = static_cast<long long int>(fs_out_plane);
-		const long long int rdist_out = static_cast<long long int>(out_plane);
+		const TomoReconPlanKey key_r2c = makePlanKey2D(
+			cur_dev, crop_h, w_in, crop_h, w_in, rdist_in, crop_h, wh_in, cdist_in, CUFFT_R2C, batch_size);
+		const TomoReconPlanKey key_c2r = makePlanKey2D(
+			cur_dev, h_out, w_out, h_out, wh_out, cdist_out, h_out, w_out, rdist_out, CUFFT_C2R, batch_size);
 
-		ws_r2c = 0;
-		ws_c2r = 0;
-		bool ok = true;
-		if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) ok = false;
-		else has_r2c = true;
-		if (ok && cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_r2c, 2, n_r2c,
-				r_in_embed, 1, rdist_in, c_in_embed, 1, cdist_in,
-				CUFFT_R2C, batch_size, &ws_r2c) != CUFFT_SUCCESS) ok = false;
-
-		if (ok)
+		const size_t lim = (batch_size > 1) ? budget_45 : budget_75;
+		if (batch_size > 1)
 		{
-			if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS) ok = false;
-			else has_c2r = true;
+			size_t est_r2c = 0, est_c2r = 0;
+			if (TomoReconGpuCache::instance().estimatePlanWorkSize(key_r2c, est_r2c) &&
+			    TomoReconGpuCache::instance().estimatePlanWorkSize(key_c2r, est_c2r))
+			{
+				const size_t est_needed = static_cast<size_t>(batch_size) * per_frame_bytes + std::max(est_r2c, est_c2r);
+				if (est_needed > lim)
+				{
+					batch_size = std::max(1, batch_size / 2);
+					continue;
+				}
+			}
 		}
-		if (ok && cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_c2r, 2, n_c2r,
-				c_out_embed, 1, cdist_out, r_out_embed, 1, rdist_out,
-				CUFFT_C2R, batch_size, &ws_c2r) != CUFFT_SUCCESS) ok = false;
+
+		bool ok = acquirePlanTrial(key_r2c, use_opt, plan_r2c);
+		if (ok)
+		{
+			ok = acquirePlanTrial(key_c2r, use_opt, plan_c2r);
+		}
 
 		if (ok)
 		{
-			const size_t ws_max = std::max(ws_r2c, ws_c2r);
+			const size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
 			const size_t needed = static_cast<size_t>(batch_size) * per_frame_bytes + ws_max;
-			const size_t lim = (batch_size > 1) ? budget_45 : budget_75;
 			if (needed <= lim)
 			{
+				if (use_opt)
+				{
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+				}
 				plan_ok = true;
 				break;
 			}
 		}
 
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
+		plan_r2c.release();
+		plan_c2r.release();
 		cudaGetLastError();
 
 		if (batch_size == 1) break;
@@ -1573,22 +2219,62 @@ bool runZeroDcAndResample2DCore(
 		return false;
 	}
 
-	const size_t ws_max = std::max(ws_r2c, ws_c2r);
-	if (cudaMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_crop, static_cast<size_t>(batch_size) * crop_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_fs_in, static_cast<size_t>(batch_size) * fs_in_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_fs_out, static_cast<size_t>(batch_size) * fs_out_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_out_batch, static_cast<size_t>(batch_size) * out_frame_bytes) != cudaSuccess ||
-	    (do_zero_dc && cudaMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double)) != cudaSuccess) ||
-	    (ws_max > 0 && cudaMalloc(&d_work, ws_max) != cudaSuccess))
+	size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
+	const int tail_batch = fc % batch_size;
+	if (fc_direct_dst && tail_batch > 0)
+	{
+		// P0 safety: NEVER run a batch_size C2R directly into dst_ptr on a partial tail batch.
+		const TomoReconPlanKey key_r2c_tail = makePlanKey2D(
+			cur_dev, crop_h, w_in, crop_h, w_in, rdist_in, crop_h, wh_in, cdist_in, CUFFT_R2C, tail_batch);
+		const TomoReconPlanKey key_c2r_tail = makePlanKey2D(
+			cur_dev, h_out, w_out, h_out, wh_out, cdist_out, h_out, w_out, rdist_out, CUFFT_C2R, tail_batch);
+
+		bool tail_ok = acquirePlanTrial(key_r2c_tail, use_opt, plan_r2c_tail) &&
+		               acquirePlanTrial(key_c2r_tail, use_opt, plan_c2r_tail);
+		if (tail_ok)
+		{
+			const size_t ws_all = std::max(ws_max, std::max(plan_r2c_tail.workSize(), plan_c2r_tail.workSize()));
+			const size_t needed_all = static_cast<size_t>(batch_size) * per_frame_bytes + ws_all;
+			if (needed_all <= budget_75)
+			{
+				if (use_opt)
+				{
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c_tail, plan_r2c_tail);
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r_tail, plan_c2r_tail);
+				}
+				ws_max = ws_all;
+			}
+			else
+			{
+				tail_ok = false;
+			}
+		}
+		if (!tail_ok)
+		{
+			plan_r2c_tail.release();
+			plan_c2r_tail.release();
+			cudaGetLastError();
+			fc_direct_dst = false;
+		}
+	}
+
+	if (reconPoolMalloc(&d_in, static_cast<size_t>(batch_size) * in_frame_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_crop, static_cast<size_t>(batch_size) * crop_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_fs_in, static_cast<size_t>(batch_size) * fs_in_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_fs_out, static_cast<size_t>(batch_size) * fs_out_bytes, use_opt) != cudaSuccess ||
+	    (!fc_direct_dst && reconPoolMalloc(&d_out_batch, static_cast<size_t>(batch_size) * out_frame_bytes, use_opt) != cudaSuccess) ||
+	    (do_zero_dc && reconPoolMalloc(&d_sums, static_cast<size_t>(batch_size) * sizeof(double), use_opt) != cudaSuccess) ||
+	    (ws_max > 0 && reconPoolMalloc(&d_work, ws_max, use_opt) != cudaSuccess))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cudaMalloc failed in GPU FourierCrop");
 		return false;
 	}
 
-	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c, d_work) != CUFFT_SUCCESS) ||
-	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r, d_work) != CUFFT_SUCCESS))
+	if ((plan_r2c.workSize() > 0 && cufftSetWorkArea(plan_r2c.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_c2r.workSize() > 0 && cufftSetWorkArea(plan_c2r.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_r2c_tail.valid() && plan_r2c_tail.workSize() > 0 && cufftSetWorkArea(plan_r2c_tail.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_c2r_tail.valid() && plan_c2r_tail.workSize() > 0 && cufftSetWorkArea(plan_c2r_tail.handle(), d_work) != CUFFT_SUCCESS))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftSetWorkArea failed in GPU FourierCrop");
@@ -1603,6 +2289,9 @@ bool runZeroDcAndResample2DCore(
 	for (int f0 = 0; f0 < fc; f0 += batch_size)
 	{
 		const int cur_batch = std::min(batch_size, fc - f0);
+		const bool is_tail = (cur_batch < batch_size);
+		const cufftHandle active_r2c = (is_tail && plan_r2c_tail.valid()) ? plan_r2c_tail.handle() : plan_r2c.handle();
+		const cufftHandle active_c2r = (is_tail && plan_c2r_tail.valid()) ? plan_c2r_tail.handle() : plan_c2r.handle();
 		const size_t cur_in_elems = static_cast<size_t>(cur_batch) * in_plane;
 		const size_t cur_crop_elems = static_cast<size_t>(cur_batch) * crop_plane;
 		const size_t cur_fs_out_elems = static_cast<size_t>(cur_batch) * fs_out_plane;
@@ -1639,31 +2328,35 @@ bool runZeroDcAndResample2DCore(
 		k_cropAndCenter2DBatch<<<blocks_crop, threads>>>(
 			d_in, d_crop, w, h, w_in, crop_h, cur_batch, do_zero_dc ? d_sums : nullptr);
 		if (cudaGetLastError() != cudaSuccess ||
-		    cufftExecR2C(plan_r2c, d_crop, d_fs_in) != CUFFT_SUCCESS)
+		    cufftExecR2C(active_r2c, d_crop, d_fs_in) != CUFFT_SUCCESS)
 		{
 			cleanup();
 			setFailReason(fail_reason, "cropAndCenter or cufftExecR2C failed in GPU FourierCrop");
 			return false;
 		}
 
+		float* d_c2r_dst = fc_direct_dst ? (dst_ptr + static_cast<size_t>(f0) * out_plane) : d_out_batch;
 		const int blocks_fc = static_cast<int>(std::min<size_t>((cur_fs_out_elems + threads - 1) / threads, 65535ULL));
 		k_fourierCropDecenter2DBatch<<<blocks_fc, threads>>>(
 			d_fs_in, d_fs_out, wh_in, crop_h, wh_out, h_out, cur_batch, total_scale);
 		if (cudaGetLastError() != cudaSuccess ||
-		    cufftExecC2R(plan_c2r, d_fs_out, d_out_batch) != CUFFT_SUCCESS)
+		    cufftExecC2R(active_c2r, d_fs_out, d_c2r_dst) != CUFFT_SUCCESS)
 		{
 			cleanup();
 			setFailReason(fail_reason, "fourierCropDecenter or cufftExecC2R failed in GPU FourierCrop");
 			return false;
 		}
 
-		const cudaMemcpyKind copy_kind = dst_is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
-		if (cudaMemcpy(dst_ptr + static_cast<size_t>(f0) * out_plane, d_out_batch,
-				cur_out_elems * sizeof(float), copy_kind) != cudaSuccess)
+		if (!fc_direct_dst)
 		{
-			cleanup();
-			setFailReason(fail_reason, "output copy failed in GPU FourierCrop");
-			return false;
+			const cudaMemcpyKind copy_kind = dst_is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+			if (cudaMemcpy(dst_ptr + static_cast<size_t>(f0) * out_plane, d_out_batch,
+					cur_out_elems * sizeof(float), copy_kind) != cudaSuccess)
+			{
+				cleanup();
+				setFailReason(fail_reason, "output copy failed in GPU FourierCrop");
+				return false;
+			}
 		}
 	}
 
@@ -1735,7 +2428,9 @@ bool tomoGpuApplyCtf(
 		return false;
 	}
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const int cur_dev = currentCudaDevId();
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	if (usable == 0)
 	{
 		setFailReason(fail_reason, "insufficient free VRAM in tomoGpuApplyCtf");
@@ -1764,12 +2459,8 @@ bool tomoGpuApplyCtf(
 		static_cast<size_t>(fc),
 		std::max<size_t>(1ULL, budget_50 / std::max<size_t>(1ULL, per_frame_bytes))));
 
-	cufftHandle plan_r2c = 0;
-	cufftHandle plan_c2r = 0;
-	bool has_r2c = false;
-	bool has_c2r = false;
-	size_t ws_r2c = 0;
-	size_t ws_c2r = 0;
+	PlanLease plan_r2c;
+	PlanLease plan_c2r;
 
 	float* d_real = nullptr;
 	cufftComplex* d_frameFS = nullptr;
@@ -1779,13 +2470,13 @@ bool tomoGpuApplyCtf(
 
 	auto cleanup = [&]()
 	{
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-		if (d_work)    { cudaFree(d_work);    d_work = nullptr; }
-		if (d_ctfs)    { cudaFree(d_ctfs);    d_ctfs = nullptr; }
-		if (d_psfFS)   { cudaFree(d_psfFS);   d_psfFS = nullptr; }
-		if (d_frameFS) { cudaFree(d_frameFS); d_frameFS = nullptr; }
-		if (d_real)    { cudaFree(d_real);    d_real = nullptr; }
+		plan_r2c.release();
+		plan_c2r.release();
+		reconPoolFree(d_work, use_opt);
+		reconPoolFree(d_ctfs, use_opt);
+		reconPoolFree(d_psfFS, use_opt);
+		reconPoolFree(d_frameFS, use_opt);
+		reconPoolFree(d_real, use_opt);
 		cudaGetLastError();
 	};
 
@@ -1795,48 +2486,54 @@ bool tomoGpuApplyCtf(
 	bool plan_ok = false;
 	while (batch_size >= 1)
 	{
-		long long int n_r2c[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
-		long long int n_c2r[2] = { static_cast<long long int>(h), static_cast<long long int>(nx_out) };
-		long long int r_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
-		long long int c_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(wh) };
 		const long long int rdist = static_cast<long long int>(frame_real_elems);
 		const long long int cdist = static_cast<long long int>(frame_cplx_elems);
 
-		ws_r2c = 0;
-		ws_c2r = 0;
+		const TomoReconPlanKey key_r2c = makePlanKey2D(
+			cur_dev, h, w, h, w, rdist, h, wh, cdist, CUFFT_R2C, batch_size);
+		const TomoReconPlanKey key_c2r = makePlanKey2D(
+			cur_dev, h, nx_out, h, wh, cdist, h, w, rdist, CUFFT_C2R, batch_size);
 
-		bool ok = true;
-		if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) ok = false;
-		else has_r2c = true;
-		if (ok && cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_r2c, 2, n_r2c,
-				r_embed, 1, rdist, c_embed, 1, cdist,
-				CUFFT_R2C, batch_size, &ws_r2c) != CUFFT_SUCCESS) ok = false;
-
-		if (ok)
+		const size_t lim = (batch_size > 1) ? budget_50 : budget_75;
+		if (batch_size > 1)
 		{
-			if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS) ok = false;
-			else has_c2r = true;
+			size_t est_r2c = 0, est_c2r = 0;
+			if (TomoReconGpuCache::instance().estimatePlanWorkSize(key_r2c, est_r2c) &&
+			    TomoReconGpuCache::instance().estimatePlanWorkSize(key_c2r, est_c2r))
+			{
+				const size_t est_needed = static_cast<size_t>(batch_size) * per_frame_bytes + std::max(est_r2c, est_c2r);
+				if (est_needed > lim)
+				{
+					batch_size = std::max(1, batch_size / 2);
+					continue;
+				}
+			}
 		}
-		if (ok && cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_c2r, 2, n_c2r,
-				c_embed, 1, cdist, r_embed, 1, rdist,
-				CUFFT_C2R, batch_size, &ws_c2r) != CUFFT_SUCCESS) ok = false;
+
+		bool ok = acquirePlanTrial(key_r2c, use_opt, plan_r2c);
+		if (ok)
+		{
+			ok = acquirePlanTrial(key_c2r, use_opt, plan_c2r);
+		}
 
 		if (ok)
 		{
-			const size_t ws_max = std::max(ws_r2c, ws_c2r);
+			const size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
 			const size_t needed = static_cast<size_t>(batch_size) * per_frame_bytes + ws_max;
-			const size_t lim = (batch_size > 1) ? budget_50 : budget_75;
 			if (needed <= lim)
 			{
+				if (use_opt)
+				{
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+				}
 				plan_ok = true;
 				break;
 			}
 		}
 
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
+		plan_r2c.release();
+		plan_c2r.release();
 		cudaGetLastError();
 
 		if (batch_size == 1) break;
@@ -1850,20 +2547,22 @@ bool tomoGpuApplyCtf(
 		return false;
 	}
 
+	const size_t ws_r2c = plan_r2c.workSize();
+	const size_t ws_c2r = plan_c2r.workSize();
 	const size_t ws_max = std::max(ws_r2c, ws_c2r);
-	if (cudaMalloc(&d_real, static_cast<size_t>(batch_size) * frame_real_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_frameFS, static_cast<size_t>(batch_size) * frame_cplx_bytes) != cudaSuccess ||
-	    (do_psf && cudaMalloc(&d_psfFS, static_cast<size_t>(batch_size) * frame_cplx_bytes) != cudaSuccess) ||
-	    cudaMalloc(&d_ctfs, ctfs_bytes) != cudaSuccess ||
-	    (ws_max > 0 && cudaMalloc(&d_work, ws_max) != cudaSuccess))
+	if (reconPoolMalloc(&d_real, static_cast<size_t>(batch_size) * frame_real_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_frameFS, static_cast<size_t>(batch_size) * frame_cplx_bytes, use_opt) != cudaSuccess ||
+	    (do_psf && reconPoolMalloc(&d_psfFS, static_cast<size_t>(batch_size) * frame_cplx_bytes, use_opt) != cudaSuccess) ||
+	    reconPoolMalloc(&d_ctfs, ctfs_bytes, use_opt) != cudaSuccess ||
+	    (ws_max > 0 && reconPoolMalloc(&d_work, ws_max, use_opt) != cudaSuccess))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cudaMalloc failed in tomoGpuApplyCtf");
 		return false;
 	}
 
-	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c, d_work) != CUFFT_SUCCESS) ||
-	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r, d_work) != CUFFT_SUCCESS))
+	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r.handle(), d_work) != CUFFT_SUCCESS))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftSetWorkArea failed in tomoGpuApplyCtf");
@@ -1897,7 +2596,7 @@ bool tomoGpuApplyCtf(
 			REPORT_ERROR("tomoGpuApplyCtf fatal error: H2D copy of frame batch failed");
 		}
 
-		if (cufftExecR2C(plan_r2c, d_real, d_frameFS) != CUFFT_SUCCESS)
+		if (cufftExecR2C(plan_r2c.handle(), d_real, d_frameFS) != CUFFT_SUCCESS)
 		{
 			cleanup();
 			REPORT_ERROR("tomoGpuApplyCtf fatal error: cufftExecR2C failed");
@@ -1922,7 +2621,7 @@ bool tomoGpuApplyCtf(
 			}
 		}
 
-		if (cufftExecC2R(plan_c2r, d_frameFS, d_real) != CUFFT_SUCCESS)
+		if (cufftExecC2R(plan_c2r.handle(), d_frameFS, d_real) != CUFFT_SUCCESS)
 		{
 			cleanup();
 			REPORT_ERROR("tomoGpuApplyCtf fatal error: cufftExecC2R (frame) failed");
@@ -1954,7 +2653,7 @@ bool tomoGpuApplyCtf(
 				}
 			}
 
-			if (cufftExecC2R(plan_c2r, d_psfFS, d_real) != CUFFT_SUCCESS)
+			if (cufftExecC2R(plan_c2r.handle(), d_psfFS, d_real) != CUFFT_SUCCESS)
 			{
 				cleanup();
 				REPORT_ERROR("tomoGpuApplyCtf fatal error: cufftExecC2R (psf) failed");
@@ -2021,7 +2720,8 @@ bool tomoGpuBackproject(
 		return false;
 	}
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t stack_bytes = static_cast<size_t>(sx) * static_cast<size_t>(sy) * static_cast<size_t>(fc) * sizeof(float);
 	const size_t proj_bytes = static_cast<size_t>(fc) * sizeof(TomoReconProj2x4);
 	const size_t slice_elems = static_cast<size_t>(nx) * static_cast<size_t>(ny);
@@ -2039,14 +2739,14 @@ bool tomoGpuBackproject(
 
 	auto cleanup = [&]()
 	{
-		if (d_slab)  { cudaFree(d_slab);  d_slab = nullptr; }
-		if (d_proj)  { cudaFree(d_proj);  d_proj = nullptr; }
-		if (d_stack) { cudaFree(d_stack); d_stack = nullptr; }
+		reconPoolFree(d_slab, use_opt);
+		reconPoolFree(d_proj, use_opt);
+		reconPoolFree(d_stack, use_opt);
 		cudaGetLastError();
 	};
 
-	if (cudaMalloc(&d_stack, stack_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_proj, proj_bytes) != cudaSuccess)
+	if (reconPoolMalloc(&d_stack, stack_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_proj, proj_bytes, use_opt) != cudaSuccess)
 	{
 		cleanup();
 		setFailReason(fail_reason, "cudaMalloc failed for stack/proj in tomoGpuBackproject");
@@ -2062,7 +2762,7 @@ bool tomoGpuBackproject(
 	}
 
 	// Dynamically size Z-slab to <= 50% of remaining free VRAM (capped at 256 slices).
-	const size_t usable_after = queryUsableVramBytes(min_free_gpu_bytes);
+	const size_t usable_after = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t slab_budget = usable_after / 2ULL;
 	size_t slab_z = std::min<size_t>(
 		static_cast<size_t>(nz),
@@ -2070,7 +2770,7 @@ bool tomoGpuBackproject(
 
 	while (slab_z >= 1)
 	{
-		if (cudaMalloc(&d_slab, slab_z * slice_bytes) == cudaSuccess)
+		if (reconPoolMalloc(&d_slab, slab_z * slice_bytes, use_opt) == cudaSuccess)
 		{
 			break;
 		}
@@ -2210,7 +2910,8 @@ bool tomoGpuBackprojectPsf(
 		Q.oy = P.r10 * cx + P.r11 * cy + P.r12 * cz + P.r13;
 	}
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t proj_bytes = static_cast<size_t>(fc) * sizeof(TomoReconPsfProj);
 	const size_t slice_elems = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 	const size_t slice_bytes = slice_elems * sizeof(float);
@@ -2226,12 +2927,12 @@ bool tomoGpuBackprojectPsf(
 
 	auto cleanup = [&]()
 	{
-		if (d_slab) { cudaFree(d_slab); d_slab = nullptr; }
-		if (d_proj) { cudaFree(d_proj); d_proj = nullptr; }
+		reconPoolFree(d_slab, use_opt);
+		reconPoolFree(d_proj, use_opt);
 		cudaGetLastError();
 	};
 
-	if (cudaMalloc(&d_proj, proj_bytes) != cudaSuccess ||
+	if (reconPoolMalloc(&d_proj, proj_bytes, use_opt) != cudaSuccess ||
 	    cudaMemcpy(d_proj, h_psf_proj.data(), proj_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
 	{
 		cleanup();
@@ -2239,7 +2940,7 @@ bool tomoGpuBackprojectPsf(
 		return false;
 	}
 
-	const size_t usable_after = queryUsableVramBytes(min_free_gpu_bytes);
+	const size_t usable_after = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t slab_budget = usable_after / 2ULL;
 	size_t slab_z = std::min<size_t>(
 		static_cast<size_t>(nz),
@@ -2247,7 +2948,7 @@ bool tomoGpuBackprojectPsf(
 
 	while (slab_z >= 1)
 	{
-		if (cudaMalloc(&d_slab, slab_z * slice_bytes) == cudaSuccess)
+		if (reconPoolMalloc(&d_slab, slab_z * slice_bytes, use_opt) == cudaSuccess)
 		{
 			break;
 		}
@@ -2344,12 +3045,18 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const int cur_dev = currentCudaDevId();
 	size_t free_b = 0, total_b = 0;
 	if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
 	{
 		cudaGetLastError();
 		setFailReason(fail_reason, "cudaMemGetInfo failed in tomoGpuCorrect3D_RS");
 		return false;
+	}
+	if (use_opt)
+	{
+		free_b += TomoReconGpuCache::instance().unusedBytes(cur_dev);
 	}
 	if (free_b <= min_free_gpu_bytes + kSafetyMarginBytes)
 	{
@@ -2379,10 +3086,8 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
-	cufftHandle plan_r2c = 0;
-	cufftHandle plan_c2r = 0;
-	bool has_r2c = false;
-	bool has_c2r = false;
+	PlanLease plan_r2c;
+	PlanLease plan_c2r;
 	float* d_real = nullptr;
 	cufftComplex* d_dataFS = nullptr;
 	cufftComplex* d_psfFS = nullptr;
@@ -2390,12 +3095,12 @@ bool tomoGpuCorrect3D_RS(
 
 	auto cleanup = [&]()
 	{
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-		if (d_work)   { cudaFree(d_work);   d_work = nullptr; }
-		if (d_psfFS)  { cudaFree(d_psfFS);  d_psfFS = nullptr; }
-		if (d_dataFS) { cudaFree(d_dataFS); d_dataFS = nullptr; }
-		if (d_real)   { cudaFree(d_real);   d_real = nullptr; }
+		plan_r2c.release();
+		plan_c2r.release();
+		reconPoolFree(d_work, use_opt);
+		reconPoolFree(d_psfFS, use_opt);
+		reconPoolFree(d_dataFS, use_opt);
+		reconPoolFree(d_real, use_opt);
 		cudaGetLastError();
 	};
 
@@ -2428,43 +3133,26 @@ bool tomoGpuCorrect3D_RS(
 	const long long int rdist_inv = static_cast<long long int>(n_real_out);
 	const long long int cdist = static_cast<long long int>(n_cplx);
 
-	size_t ws_r2c = 0;
-	size_t ws_c2r = 0;
-
-	if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS)
-	{
-		cleanup();
-		setFailReason(fail_reason, "cufftCreate(r2c) failed in tomoGpuCorrect3D_RS");
-		return false;
-	}
-	has_r2c = true;
-	if (cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS ||
-	    cufftMakePlanMany64(plan_r2c, rank, n_fwd,
-			r_embed_fwd, 1, rdist_fwd, c_embed, 1, cdist,
-			CUFFT_R2C, 1, &ws_r2c) != CUFFT_SUCCESS)
+	const TomoReconPlanKey key_r2c = makePlanKeyND(
+		cur_dev, rank, n_fwd, r_embed_fwd, rdist_fwd, c_embed, cdist, CUFFT_R2C, 1);
+	if (!acquirePlanTrial(key_r2c, use_opt, plan_r2c))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftMakePlanMany64(r2c) failed in tomoGpuCorrect3D_RS");
 		return false;
 	}
 
-	if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS)
-	{
-		cleanup();
-		setFailReason(fail_reason, "cufftCreate(c2r) failed in tomoGpuCorrect3D_RS");
-		return false;
-	}
-	has_c2r = true;
-	if (cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS ||
-	    cufftMakePlanMany64(plan_c2r, rank, n_inv,
-			c_embed, 1, cdist, r_embed_inv, 1, rdist_inv,
-			CUFFT_C2R, 1, &ws_c2r) != CUFFT_SUCCESS)
+	const TomoReconPlanKey key_c2r = makePlanKeyND(
+		cur_dev, rank, n_inv, c_embed, cdist, r_embed_inv, rdist_inv, CUFFT_C2R, 1);
+	if (!acquirePlanTrial(key_c2r, use_opt, plan_c2r))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftMakePlanMany64(c2r) failed in tomoGpuCorrect3D_RS");
 		return false;
 	}
 
+	const size_t ws_r2c = plan_r2c.workSize();
+	const size_t ws_c2r = plan_c2r.workSize();
 	const size_t ws_max = std::max(ws_r2c, ws_c2r);
 	const size_t total_needed = real_bytes + 2ULL * cplx_bytes + ws_max;
 	if (total_needed > budget)
@@ -2474,18 +3162,24 @@ bool tomoGpuCorrect3D_RS(
 		return false;
 	}
 
-	if (cudaMalloc(&d_real, real_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_dataFS, cplx_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_psfFS, cplx_bytes) != cudaSuccess ||
-	    (ws_max > 0 && cudaMalloc(&d_work, ws_max) != cudaSuccess))
+	if (use_opt)
+	{
+		TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+		TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+	}
+
+	if (reconPoolMalloc(&d_real, real_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_dataFS, cplx_bytes, use_opt) != cudaSuccess ||
+	    reconPoolMalloc(&d_psfFS, cplx_bytes, use_opt) != cudaSuccess ||
+	    (ws_max > 0 && reconPoolMalloc(&d_work, ws_max, use_opt) != cudaSuccess))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cudaMalloc failed in tomoGpuCorrect3D_RS");
 		return false;
 	}
 
-	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c, d_work) != CUFFT_SUCCESS) ||
-	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r, d_work) != CUFFT_SUCCESS))
+	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r.handle(), d_work) != CUFFT_SUCCESS))
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftSetWorkArea failed in tomoGpuCorrect3D_RS");
@@ -2494,7 +3188,7 @@ bool tomoGpuCorrect3D_RS(
 
 	// 1. Forward 3D R2C of data volume
 	if (cudaMemcpy(d_real, h_data, real_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-	    cufftExecR2C(plan_r2c, d_real, d_dataFS) != CUFFT_SUCCESS)
+	    cufftExecR2C(plan_r2c.handle(), d_real, d_dataFS) != CUFFT_SUCCESS)
 	{
 		cleanup();
 		setFailReason(fail_reason, "H2D/R2C of data failed in tomoGpuCorrect3D_RS");
@@ -2503,7 +3197,7 @@ bool tomoGpuCorrect3D_RS(
 
 	// 2. Forward 3D R2C of PSF volume (reusing d_real)
 	if (cudaMemcpy(d_real, h_psf, real_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-	    cufftExecR2C(plan_r2c, d_real, d_psfFS) != CUFFT_SUCCESS)
+	    cufftExecR2C(plan_r2c.handle(), d_real, d_psfFS) != CUFFT_SUCCESS)
 	{
 		cleanup();
 		setFailReason(fail_reason, "H2D/R2C of PSF failed in tomoGpuCorrect3D_RS");
@@ -2523,11 +3217,10 @@ bool tomoGpuCorrect3D_RS(
 	}
 
 	// Release d_psfFS early before inverse transform
-	cudaFree(d_psfFS);
-	d_psfFS = nullptr;
+	reconPoolFree(d_psfFS, use_opt);
 
 	// 4. Inverse 3D C2R and final 1/sqrt(N_out) normalization
-	if (cufftExecC2R(plan_c2r, d_dataFS, d_real) != CUFFT_SUCCESS)
+	if (cufftExecC2R(plan_c2r.handle(), d_dataFS, d_real) != CUFFT_SUCCESS)
 	{
 		cleanup();
 		setFailReason(fail_reason, "cufftExecC2R failed in tomoGpuCorrect3D_RS");
@@ -2580,19 +3273,20 @@ TomoReconGpuSession::~TomoReconGpuSession()
 
 void TomoReconGpuSession::release()
 {
+	const bool keep_in_pool = (tomoReconGpuOptMode() > 0);
 	if (d_stackAct_ != nullptr || d_psfStack_ != nullptr)
 	{
 		if (dev_id_ >= 0)
 		{
 			ScopedDeviceGuard dev_guard(dev_id_);
-			if (d_psfStack_ != nullptr) { cudaFree(d_psfStack_); d_psfStack_ = nullptr; }
-			if (d_stackAct_ != nullptr) { cudaFree(d_stackAct_); d_stackAct_ = nullptr; }
+			reconPoolFree(d_psfStack_, keep_in_pool);
+			reconPoolFree(d_stackAct_, keep_in_pool);
 			cudaGetLastError();
 		}
 		else
 		{
-			if (d_psfStack_ != nullptr) { cudaFree(d_psfStack_); d_psfStack_ = nullptr; }
-			if (d_stackAct_ != nullptr) { cudaFree(d_stackAct_); d_stackAct_ = nullptr; }
+			reconPoolFree(d_psfStack_, keep_in_pool);
+			reconPoolFree(d_stackAct_, keep_in_pool);
 			cudaGetLastError();
 		}
 	}
@@ -2635,7 +3329,8 @@ bool TomoReconGpuSession::runZeroDcAndResample2DResident(
 		return false;
 	}
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes);
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes, use_opt);
 	const size_t stack_bytes =
 		static_cast<size_t>(w_out) * static_cast<size_t>(h_out) * static_cast<size_t>(fc) * sizeof(float);
 	const size_t resident_need = stack_bytes * (reserve_psf_stack ? 2ULL : 1ULL);
@@ -2647,7 +3342,7 @@ bool TomoReconGpuSession::runZeroDcAndResample2DResident(
 	}
 
 	float* d_stack = nullptr;
-	if (cudaMalloc(&d_stack, stack_bytes) != cudaSuccess)
+	if (reconPoolMalloc(&d_stack, stack_bytes, use_opt) != cudaSuccess)
 	{
 		cudaGetLastError();
 		setFailReason(fail_reason, "cudaMalloc failed for resident d_stackAct");
@@ -2658,7 +3353,7 @@ bool TomoReconGpuSession::runZeroDcAndResample2DResident(
 			h_in, w, h, fc, do_zero_dc, do_resample, fourier_crop, factor, keep_size_even,
 			d_stack, true, w_out, h_out, min_free_gpu_bytes, fail_reason))
 	{
-		cudaFree(d_stack);
+		reconPoolFree(d_stack, use_opt);
 		cudaGetLastError();
 		return false;
 	}
@@ -2742,11 +3437,15 @@ bool TomoReconGpuSession::runApplyCtfResident(
 		return false;
 	}
 
+	const int opt_mode = tomoReconGpuOptMode();
+	const bool use_opt = (opt_mode > 0);
+	const int cur_dev = currentCudaDevId();
 	const int w = stack_w_;
 	const int h = stack_h_;
 	const int fc = stack_fc_;
 	const int wh = w / 2 + 1;
 	const int nx_out = 2 * (wh - 1);
+	bool use_inplace_direct = (use_opt && nx_out == w);
 	const size_t frame_real_elems = static_cast<size_t>(w) * static_cast<size_t>(h);
 	const size_t frame_out_elems = static_cast<size_t>(nx_out) * static_cast<size_t>(h);
 	const size_t frame_cplx_elems = static_cast<size_t>(wh) * static_cast<size_t>(h);
@@ -2755,7 +3454,7 @@ bool TomoReconGpuSession::runApplyCtfResident(
 	const size_t stack_bytes = static_cast<size_t>(fc) * frame_real_bytes;
 	const size_t ctfs_bytes = static_cast<size_t>(fc) * sizeof(TomoReconCtfParams);
 
-	const size_t usable = queryUsableVramBytes(min_free_gpu_bytes_);
+	const size_t usable = queryEffectiveUsableVramBytes(min_free_gpu_bytes_, use_opt);
 	const size_t fixed_need = ctfs_bytes + (do_psf ? stack_bytes : 0ULL);
 	if (usable == 0 || fixed_need > static_cast<size_t>(usable * 0.65))
 	{
@@ -2766,18 +3465,22 @@ bool TomoReconGpuSession::runApplyCtfResident(
 	const size_t rem_usable = usable - fixed_need;
 	const size_t budget_50 = rem_usable / 2ULL;
 	const size_t budget_75 = static_cast<size_t>(rem_usable * 0.75);
-	const size_t per_frame_bytes = frame_real_bytes + (do_psf ? 2ULL : 1ULL) * frame_cplx_bytes;
+	const size_t per_frame_bytes =
+		(use_inplace_direct ? 0ULL : frame_real_bytes) +
+		(do_psf ? 2ULL : 1ULL) * frame_cplx_bytes;
 
 	int batch_size = static_cast<int>(std::min<size_t>(
 		static_cast<size_t>(fc),
 		std::max<size_t>(1ULL, budget_50 / std::max<size_t>(1ULL, per_frame_bytes))));
+	if (g_test_max_batch_override > 0)
+	{
+		batch_size = std::max(1, std::min(batch_size, g_test_max_batch_override));
+	}
 
-	cufftHandle plan_r2c = 0;
-	cufftHandle plan_c2r = 0;
-	bool has_r2c = false;
-	bool has_c2r = false;
-	size_t ws_r2c = 0;
-	size_t ws_c2r = 0;
+	PlanLease plan_r2c;
+	PlanLease plan_c2r;
+	PlanLease plan_r2c_tail;
+	PlanLease plan_c2r_tail;
 
 	float* d_psf_new = nullptr;
 	float* d_real = nullptr;
@@ -2788,61 +3491,70 @@ bool TomoReconGpuSession::runApplyCtfResident(
 
 	auto cleanup_temp = [&](bool free_psf_new)
 	{
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-		if (d_work)    { cudaFree(d_work);    d_work = nullptr; }
-		if (d_ctfs)    { cudaFree(d_ctfs);    d_ctfs = nullptr; }
-		if (d_psfFS)   { cudaFree(d_psfFS);   d_psfFS = nullptr; }
-		if (d_frameFS) { cudaFree(d_frameFS); d_frameFS = nullptr; }
-		if (d_real)    { cudaFree(d_real);    d_real = nullptr; }
-		if (free_psf_new && d_psf_new) { cudaFree(d_psf_new); d_psf_new = nullptr; }
+		plan_r2c_tail.release();
+		plan_c2r_tail.release();
+		plan_r2c.release();
+		plan_c2r.release();
+		reconPoolFree(d_work, use_opt);
+		reconPoolFree(d_ctfs, use_opt);
+		reconPoolFree(d_psfFS, use_opt);
+		reconPoolFree(d_frameFS, use_opt);
+		reconPoolFree(d_real, use_opt);
+		if (free_psf_new) { reconPoolFree(d_psf_new, use_opt); }
 		cudaGetLastError();
 	};
+
+	const long long int rdist = static_cast<long long int>(frame_real_elems);
+	const long long int cdist = static_cast<long long int>(frame_cplx_elems);
 
 	bool plan_ok = false;
 	while (batch_size >= 1)
 	{
-		long long int n_r2c[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
-		long long int n_c2r[2] = { static_cast<long long int>(h), static_cast<long long int>(nx_out) };
-		long long int r_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(w) };
-		long long int c_embed[2] = { static_cast<long long int>(h), static_cast<long long int>(wh) };
-		const long long int rdist = static_cast<long long int>(frame_real_elems);
-		const long long int cdist = static_cast<long long int>(frame_cplx_elems);
+		const TomoReconPlanKey key_r2c = makePlanKey2D(
+			cur_dev, h, w, h, w, rdist, h, wh, cdist, CUFFT_R2C, batch_size);
+		const TomoReconPlanKey key_c2r = makePlanKey2D(
+			cur_dev, h, nx_out, h, wh, cdist, h, w, rdist, CUFFT_C2R, batch_size);
 
-		ws_r2c = 0;
-		ws_c2r = 0;
-		bool ok = true;
-		if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) ok = false;
-		else has_r2c = true;
-		if (ok && cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_r2c, 2, n_r2c,
-				r_embed, 1, rdist, c_embed, 1, cdist,
-				CUFFT_R2C, batch_size, &ws_r2c) != CUFFT_SUCCESS) ok = false;
-
-		if (ok)
+		const size_t lim = (batch_size > 1) ? budget_50 : budget_75;
+		if (batch_size > 1)
 		{
-			if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS) ok = false;
-			else has_c2r = true;
+			size_t est_r2c = 0, est_c2r = 0;
+			if (TomoReconGpuCache::instance().estimatePlanWorkSize(key_r2c, est_r2c) &&
+			    TomoReconGpuCache::instance().estimatePlanWorkSize(key_c2r, est_c2r))
+			{
+				const size_t est_needed = static_cast<size_t>(batch_size) * per_frame_bytes + std::max(est_r2c, est_c2r);
+				if (est_needed > lim)
+				{
+					batch_size = std::max(1, batch_size / 2);
+					continue;
+				}
+			}
 		}
-		if (ok && cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS) ok = false;
-		if (ok && cufftMakePlanMany64(plan_c2r, 2, n_c2r,
-				c_embed, 1, cdist, r_embed, 1, rdist,
-				CUFFT_C2R, batch_size, &ws_c2r) != CUFFT_SUCCESS) ok = false;
+
+		bool ok = acquirePlanTrial(key_r2c, use_opt, plan_r2c);
+		if (ok)
+		{
+			ok = acquirePlanTrial(key_c2r, use_opt, plan_c2r);
+		}
 
 		if (ok)
 		{
-			const size_t ws_max = std::max(ws_r2c, ws_c2r);
+			const size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
 			const size_t needed = static_cast<size_t>(batch_size) * per_frame_bytes + ws_max;
-			const size_t lim = (batch_size > 1) ? budget_50 : budget_75;
 			if (needed <= lim)
 			{
+				if (use_opt)
+				{
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+				}
 				plan_ok = true;
 				break;
 			}
 		}
 
-		if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-		if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
+		plan_r2c.release();
+		plan_c2r.release();
 		cudaGetLastError();
 
 		if (batch_size == 1) break;
@@ -2856,21 +3568,61 @@ bool TomoReconGpuSession::runApplyCtfResident(
 		return false;
 	}
 
-	const size_t ws_max = std::max(ws_r2c, ws_c2r);
-	if ((do_psf && cudaMalloc(&d_psf_new, stack_bytes) != cudaSuccess) ||
-	    cudaMalloc(&d_real, static_cast<size_t>(batch_size) * frame_real_bytes) != cudaSuccess ||
-	    cudaMalloc(&d_frameFS, static_cast<size_t>(batch_size) * frame_cplx_bytes) != cudaSuccess ||
-	    (do_psf && cudaMalloc(&d_psfFS, static_cast<size_t>(batch_size) * frame_cplx_bytes) != cudaSuccess) ||
-	    cudaMalloc(&d_ctfs, ctfs_bytes) != cudaSuccess ||
-	    (ws_max > 0 && cudaMalloc(&d_work, ws_max) != cudaSuccess))
+	size_t ws_max = std::max(plan_r2c.workSize(), plan_c2r.workSize());
+	const int tail_batch = fc % batch_size;
+	if (use_inplace_direct && tail_batch > 0)
+	{
+		// P0 safety: NEVER run batch_size R2C/C2R directly on d_stackAct_ / d_psf_new on a partial tail batch.
+		const TomoReconPlanKey key_r2c_tail = makePlanKey2D(
+			cur_dev, h, w, h, w, rdist, h, wh, cdist, CUFFT_R2C, tail_batch);
+		const TomoReconPlanKey key_c2r_tail = makePlanKey2D(
+			cur_dev, h, nx_out, h, wh, cdist, h, w, rdist, CUFFT_C2R, tail_batch);
+
+		bool tail_ok = acquirePlanTrial(key_r2c_tail, use_opt, plan_r2c_tail) &&
+		               acquirePlanTrial(key_c2r_tail, use_opt, plan_c2r_tail);
+		if (tail_ok)
+		{
+			const size_t ws_all = std::max(ws_max, std::max(plan_r2c_tail.workSize(), plan_c2r_tail.workSize()));
+			const size_t needed_all = static_cast<size_t>(batch_size) * per_frame_bytes + ws_all;
+			if (needed_all <= budget_75)
+			{
+				if (use_opt)
+				{
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c_tail, plan_r2c_tail);
+					TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r_tail, plan_c2r_tail);
+				}
+				ws_max = ws_all;
+			}
+			else
+			{
+				tail_ok = false;
+			}
+		}
+		if (!tail_ok)
+		{
+			plan_r2c_tail.release();
+			plan_c2r_tail.release();
+			cudaGetLastError();
+			use_inplace_direct = false;
+		}
+	}
+
+	if ((do_psf && reconPoolMalloc(&d_psf_new, stack_bytes, use_opt) != cudaSuccess) ||
+	    (!use_inplace_direct && reconPoolMalloc(&d_real, static_cast<size_t>(batch_size) * frame_real_bytes, use_opt) != cudaSuccess) ||
+	    reconPoolMalloc(&d_frameFS, static_cast<size_t>(batch_size) * frame_cplx_bytes, use_opt) != cudaSuccess ||
+	    (do_psf && reconPoolMalloc(&d_psfFS, static_cast<size_t>(batch_size) * frame_cplx_bytes, use_opt) != cudaSuccess) ||
+	    reconPoolMalloc(&d_ctfs, ctfs_bytes, use_opt) != cudaSuccess ||
+	    (ws_max > 0 && reconPoolMalloc(&d_work, ws_max, use_opt) != cudaSuccess))
 	{
 		cleanup_temp(true);
 		setFailReason(fail_reason, "cudaMalloc failed in runApplyCtfResident");
 		return false;
 	}
 
-	if ((ws_r2c > 0 && cufftSetWorkArea(plan_r2c, d_work) != CUFFT_SUCCESS) ||
-	    (ws_c2r > 0 && cufftSetWorkArea(plan_c2r, d_work) != CUFFT_SUCCESS) ||
+	if ((plan_r2c.workSize() > 0 && cufftSetWorkArea(plan_r2c.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_c2r.workSize() > 0 && cufftSetWorkArea(plan_c2r.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_r2c_tail.valid() && plan_r2c_tail.workSize() > 0 && cufftSetWorkArea(plan_r2c_tail.handle(), d_work) != CUFFT_SUCCESS) ||
+	    (plan_c2r_tail.valid() && plan_c2r_tail.workSize() > 0 && cufftSetWorkArea(plan_c2r_tail.handle(), d_work) != CUFFT_SUCCESS) ||
 	    cudaMemcpy(d_ctfs, h_ctfs, ctfs_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
 	{
 		cleanup_temp(true);
@@ -2887,9 +3639,127 @@ bool TomoReconGpuSession::runApplyCtfResident(
 	for (int f0 = 0; f0 < fc; f0 += batch_size)
 	{
 		const int cur_batch = std::min(batch_size, fc - f0);
+		const bool is_tail = (cur_batch < batch_size);
 		const size_t real_elems = static_cast<size_t>(cur_batch) * frame_real_elems;
 		const size_t cplx_elems = static_cast<size_t>(cur_batch) * frame_cplx_elems;
 		const size_t stack_off = static_cast<size_t>(f0) * frame_real_elems;
+
+		if (use_inplace_direct)
+		{
+			const cufftHandle active_r2c = is_tail ? plan_r2c_tail.handle() : plan_r2c.handle();
+			const cufftHandle active_c2r = is_tail ? plan_c2r_tail.handle() : plan_c2r.handle();
+			const bool do_self_chk = (opt_mode == 2 && (f0 == 0 || is_tail));
+
+			// Optional live self-check (RELION_TOMO_RECON_GPU_OPT=2) on first batch and any tail batch:
+			// verify direct in-place cuFFT + cached/tail plans match legacy out-of-place d_real path.
+			std::vector<float> h_chk_in;
+			if (do_self_chk)
+			{
+				h_chk_in.resize(real_elems);
+				if (cudaMemcpy(h_chk_in.data(), d_stackAct_ + stack_off,
+						real_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+				{
+					cleanup_temp(true);
+					REPORT_ERROR("RELION_TOMO_RECON_GPU_OPT=2 self-check D2H input failed");
+				}
+			}
+
+			if (cufftExecR2C(active_r2c, d_stackAct_ + stack_off, d_frameFS) != CUFFT_SUCCESS)
+			{
+				cleanup_temp(true);
+				REPORT_ERROR("runApplyCtfResident fatal error: cufftExecR2C (direct) failed");
+			}
+
+			const int blocks_c = static_cast<int>(std::min<size_t>((cplx_elems + threads - 1) / threads, 65535ULL));
+			k_applyCtf2DBatch<<<blocks_c, threads>>>(
+				d_frameFS, d_psfFS, d_ctfs, f0, cur_batch,
+				wh, h, inv_box_x, inv_box_y, inv_sqrtN_in);
+			if (cudaGetLastError() != cudaSuccess)
+			{
+				cleanup_temp(true);
+				REPORT_ERROR("runApplyCtfResident fatal error: k_applyCtf2DBatch launch failed");
+			}
+
+			if (cufftExecC2R(active_c2r, d_frameFS, d_stackAct_ + stack_off) != CUFFT_SUCCESS)
+			{
+				cleanup_temp(true);
+				REPORT_ERROR("runApplyCtfResident fatal error: cufftExecC2R (frame direct) failed");
+			}
+
+			const int blocks_r = static_cast<int>(std::min<size_t>((real_elems + threads - 1) / threads, 65535ULL));
+			k_scaleReal1D<<<blocks_r, threads>>>(d_stackAct_ + stack_off, real_elems, inv_sqrtN_out);
+			if (cudaGetLastError() != cudaSuccess)
+			{
+				cleanup_temp(true);
+				REPORT_ERROR("runApplyCtfResident fatal error: frame scale (direct) failed");
+			}
+
+			if (do_psf)
+			{
+				if (cufftExecC2R(active_c2r, d_psfFS, d_psf_new + stack_off) != CUFFT_SUCCESS)
+				{
+					cleanup_temp(true);
+					REPORT_ERROR("runApplyCtfResident fatal error: cufftExecC2R (psf direct) failed");
+				}
+				k_scaleReal1D<<<blocks_r, threads>>>(d_psf_new + stack_off, real_elems, inv_sqrtN_out);
+				if (cudaGetLastError() != cudaSuccess)
+				{
+					cleanup_temp(true);
+					REPORT_ERROR("runApplyCtfResident fatal error: psf scale (direct) failed");
+				}
+			}
+
+			if (do_self_chk)
+			{
+				float* d_ref = nullptr;
+				if (cudaMalloc(&d_ref, real_elems * sizeof(float)) != cudaSuccess ||
+				    cudaMemcpy(d_ref, h_chk_in.data(), real_elems * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+				    cufftExecR2C(active_r2c, d_ref, d_frameFS) != CUFFT_SUCCESS)
+				{
+					if (d_ref) cudaFree(d_ref);
+					cleanup_temp(true);
+					REPORT_ERROR("RELION_TOMO_RECON_GPU_OPT=2 self-check reference R2C failed");
+				}
+				k_applyCtf2DBatch<<<blocks_c, threads>>>(
+					d_frameFS, nullptr, d_ctfs, f0, cur_batch,
+					wh, h, inv_box_x, inv_box_y, inv_sqrtN_in);
+				if (cudaGetLastError() != cudaSuccess ||
+				    cufftExecC2R(active_c2r, d_frameFS, d_ref) != CUFFT_SUCCESS)
+				{
+					cudaFree(d_ref);
+					cleanup_temp(true);
+					REPORT_ERROR("RELION_TOMO_RECON_GPU_OPT=2 self-check reference C2R failed");
+				}
+				k_scaleReal1D<<<blocks_r, threads>>>(d_ref, real_elems, inv_sqrtN_out);
+				std::vector<float> h_opt(real_elems), h_ref(real_elems);
+				if (cudaGetLastError() != cudaSuccess ||
+				    cudaMemcpy(h_opt.data(), d_stackAct_ + stack_off, real_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+				    cudaMemcpy(h_ref.data(), d_ref, real_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+				{
+					cudaFree(d_ref);
+					cleanup_temp(true);
+					REPORT_ERROR("RELION_TOMO_RECON_GPU_OPT=2 self-check D2H compare failed");
+				}
+				cudaFree(d_ref);
+				double max_abs = 0.0;
+				bool all_fin = true;
+				for (size_t i = 0; i < real_elems; i++)
+				{
+					if (!std::isfinite(h_opt[i]) || !std::isfinite(h_ref[i])) { all_fin = false; break; }
+					const double d = std::fabs(static_cast<double>(h_opt[i]) - static_cast<double>(h_ref[i]));
+					if (d > max_abs) max_abs = d;
+				}
+				const bool pass = all_fin && (max_abs <= 1e-6);
+				std::fprintf(stderr, "[RELION_TOMO_RECON_GPU_OPT=2] %s (applyCtf f0=%d cur_batch=%d max_abs_diff=%.3e)\n",
+				             pass ? "PASS" : "FAIL", f0, cur_batch, max_abs);
+				if (!pass)
+				{
+					cleanup_temp(true);
+					REPORT_ERROR("RELION_TOMO_RECON_GPU_OPT=2 self-check failed: max_abs_diff > 1e-6");
+				}
+			}
+			continue;
+		}
 
 		if (cudaMemcpy(d_real, d_stackAct_ + stack_off,
 				real_elems * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess)
@@ -2898,7 +3768,7 @@ bool TomoReconGpuSession::runApplyCtfResident(
 			REPORT_ERROR("runApplyCtfResident fatal error: D2D read of d_stackAct failed");
 		}
 
-		if (cufftExecR2C(plan_r2c, d_real, d_frameFS) != CUFFT_SUCCESS)
+		if (cufftExecR2C(plan_r2c.handle(), d_real, d_frameFS) != CUFFT_SUCCESS)
 		{
 			cleanup_temp(true);
 			REPORT_ERROR("runApplyCtfResident fatal error: cufftExecR2C failed");
@@ -2923,7 +3793,7 @@ bool TomoReconGpuSession::runApplyCtfResident(
 			}
 		}
 
-		if (cufftExecC2R(plan_c2r, d_frameFS, d_real) != CUFFT_SUCCESS)
+		if (cufftExecC2R(plan_c2r.handle(), d_frameFS, d_real) != CUFFT_SUCCESS)
 		{
 			cleanup_temp(true);
 			REPORT_ERROR("runApplyCtfResident fatal error: cufftExecC2R (frame) failed");
@@ -2950,7 +3820,7 @@ bool TomoReconGpuSession::runApplyCtfResident(
 				}
 			}
 
-			if (cufftExecC2R(plan_c2r, d_psfFS, d_real) != CUFFT_SUCCESS)
+			if (cufftExecC2R(plan_c2r.handle(), d_psfFS, d_real) != CUFFT_SUCCESS)
 			{
 				cleanup_temp(true);
 				REPORT_ERROR("runApplyCtfResident fatal error: cufftExecC2R (psf) failed");
@@ -2974,11 +3844,7 @@ bool TomoReconGpuSession::runApplyCtfResident(
 	}
 
 	cleanup_temp(false);
-	if (d_psfStack_ != nullptr)
-	{
-		cudaFree(d_psfStack_);
-		d_psfStack_ = nullptr;
-	}
+	reconPoolFree(d_psfStack_, use_opt);
 	d_psfStack_ = d_psf_new;
 	return true;
 }
@@ -3024,6 +3890,8 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 		return false;
 	}
 
+	const bool use_opt = (tomoReconGpuOptMode() > 0);
+	const int cur_dev = currentCudaDevId();
 	const int fc = stack_fc_;
 	const size_t stack_bytes =
 		static_cast<size_t>(stack_w_) * static_cast<size_t>(stack_h_) * static_cast<size_t>(fc) * sizeof(float);
@@ -3032,10 +3900,10 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 	const size_t vol_bytes = n_real * sizeof(float);
 
 	TomoReconProj2x4* d_proj = nullptr;
-	if (cudaMalloc(&d_proj, proj_bytes) != cudaSuccess ||
+	if (reconPoolMalloc(&d_proj, proj_bytes, use_opt) != cudaSuccess ||
 	    cudaMemcpy(d_proj, h_proj, proj_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
 	{
-		if (d_proj) cudaFree(d_proj);
+		reconPoolFree(d_proj, use_opt);
 		cudaGetLastError();
 		setFailReason(fail_reason, "d_proj allocation/upload failed in resident backproject");
 		return false;
@@ -3059,7 +3927,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 		return out_p;
 	};
 
-	const size_t usable_now = queryUsableVramBytes(min_free_gpu_bytes_);
+	const size_t usable_now = queryEffectiveUsableVramBytes(min_free_gpu_bytes_, use_opt);
 
 	// Case A: No 3D Wiener deconvolution needed
 	if (!do_wiener)
@@ -3068,7 +3936,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 		if (usable_now > 0 && vol_bytes <= static_cast<size_t>(usable_now * 0.65))
 		{
 			float* d_out = nullptr;
-			if (cudaMalloc(&d_out, vol_bytes) == cudaSuccess)
+			if (reconPoolMalloc(&d_out, vol_bytes, use_opt) == cudaSuccess)
 			{
 				if (launchBackprojectIntoDevice(
 						d_stackAct_, stack_w_, stack_h_, fc, d_proj, d_out,
@@ -3078,7 +3946,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 				{
 					full_vol_ok = true;
 				}
-				cudaFree(d_out);
+				reconPoolFree(d_out, use_opt);
 				cudaGetLastError();
 			}
 			else
@@ -3094,20 +3962,15 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 					nx, ny, nz, origin_x, origin_y, origin_z, spacing, taperFalloff, taperDist,
 					min_free_gpu_bytes_, fail_reason))
 			{
-				cudaFree(d_proj);
+				reconPoolFree(d_proj, use_opt);
 				cudaGetLastError();
 				return false;
 			}
 		}
 
-		cudaFree(d_proj);
-		cudaFree(d_stackAct_);
-		d_stackAct_ = nullptr;
-		if (d_psfStack_ != nullptr)
-		{
-			cudaFree(d_psfStack_);
-			d_psfStack_ = nullptr;
-		}
+		reconPoolFree(d_proj, use_opt);
+		reconPoolFree(d_stackAct_, use_opt);
+		reconPoolFree(d_psfStack_, use_opt);
 		cudaGetLastError();
 		return true;
 	}
@@ -3130,12 +3993,8 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 
 	if (try_resident_wiener)
 	{
-		cufftHandle plan_r2c = 0;
-		cufftHandle plan_c2r = 0;
-		bool has_r2c = false;
-		bool has_c2r = false;
-		size_t ws_r2c = 0;
-		size_t ws_c2r = 0;
+		PlanLease plan_r2c;
+		PlanLease plan_c2r;
 
 		float* d_out = nullptr;
 		cufftComplex* d_dataFS = nullptr;
@@ -3145,13 +4004,13 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 
 		auto cleanup_3d = [&]()
 		{
-			if (has_r2c) { cufftDestroy(plan_r2c); has_r2c = false; }
-			if (has_c2r) { cufftDestroy(plan_c2r); has_c2r = false; }
-			if (d_psf_proj) { cudaFree(d_psf_proj); d_psf_proj = nullptr; }
-			if (d_work)     { cudaFree(d_work);     d_work = nullptr; }
-			if (d_psfFS)    { cudaFree(d_psfFS);    d_psfFS = nullptr; }
-			if (d_dataFS)   { cudaFree(d_dataFS);   d_dataFS = nullptr; }
-			if (d_out)      { cudaFree(d_out);      d_out = nullptr; }
+			plan_r2c.release();
+			plan_c2r.release();
+			reconPoolFree(d_psf_proj, use_opt);
+			reconPoolFree(d_work, use_opt);
+			reconPoolFree(d_psfFS, use_opt);
+			reconPoolFree(d_dataFS, use_opt);
+			reconPoolFree(d_out, use_opt);
 			cudaGetLastError();
 		};
 
@@ -3184,29 +4043,29 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 		const long long int rdist_inv = static_cast<long long int>(n_real_out);
 		const long long int cdist = static_cast<long long int>(n_cplx);
 
-		bool plans_ok = true;
-		if (cufftCreate(&plan_r2c) != CUFFT_SUCCESS) plans_ok = false;
-		else has_r2c = true;
-		if (plans_ok && (cufftSetAutoAllocation(plan_r2c, 0) != CUFFT_SUCCESS ||
-			cufftMakePlanMany64(plan_r2c, rank, n_fwd,
-				r_embed_fwd, 1, rdist_fwd, c_embed, 1, cdist,
-				CUFFT_R2C, 1, &ws_r2c) != CUFFT_SUCCESS)) plans_ok = false;
+		const TomoReconPlanKey key_r2c = makePlanKeyND(
+			cur_dev, rank, n_fwd, r_embed_fwd, rdist_fwd, c_embed, cdist, CUFFT_R2C, 1);
+		const TomoReconPlanKey key_c2r = makePlanKeyND(
+			cur_dev, rank, n_inv, c_embed, cdist, r_embed_inv, rdist_inv, CUFFT_C2R, 1);
 
+		bool plans_ok = acquirePlanTrial(key_r2c, use_opt, plan_r2c);
 		if (plans_ok)
 		{
-			if (cufftCreate(&plan_c2r) != CUFFT_SUCCESS) plans_ok = false;
-			else has_c2r = true;
+			plans_ok = acquirePlanTrial(key_c2r, use_opt, plan_c2r);
 		}
-		if (plans_ok && (cufftSetAutoAllocation(plan_c2r, 0) != CUFFT_SUCCESS ||
-			cufftMakePlanMany64(plan_c2r, rank, n_inv,
-				c_embed, 1, cdist, r_embed_inv, 1, rdist_inv,
-				CUFFT_C2R, 1, &ws_c2r) != CUFFT_SUCCESS)) plans_ok = false;
 
+		const size_t ws_r2c = plan_r2c.workSize();
+		const size_t ws_c2r = plan_c2r.workSize();
 		const size_t ws_max = std::max(ws_r2c, ws_c2r);
 		const size_t peak_3d = vol_bytes + 2ULL * cplx_bytes + ws_max;
 		if (plans_ok && peak_3d <= static_cast<size_t>((usable_now + stack_bytes) * 0.65))
 		{
-			if (cudaMalloc(&d_out, vol_bytes) == cudaSuccess)
+			if (use_opt)
+			{
+				TomoReconGpuCache::instance().adoptPlanIntoCache(key_r2c, plan_r2c);
+				TomoReconGpuCache::instance().adoptPlanIntoCache(key_c2r, plan_c2r);
+			}
+			if (reconPoolMalloc(&d_out, vol_bytes, use_opt) == cudaSuccess)
 			{
 				// Step 3: Backproject d_stackAct_ -> d_out (GPU-resident)
 				if (!launchBackprojectIntoDevice(
@@ -3214,7 +4073,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 						nx, ny, nz, origin_x, origin_y, origin_z, spacing, taperFalloff, taperDist))
 				{
 					cleanup_3d();
-					cudaFree(d_proj);
+					reconPoolFree(d_proj, use_opt);
 					setFailReason(fail_reason, "resident backproject(data) kernel launch failed");
 					return false;
 				}
@@ -3225,7 +4084,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 					if (cudaMemcpy(h_out_pre_wiener_debug->data(), d_out, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						setFailReason(fail_reason, "D2H copy of pre-Wiener debug volume failed");
 						return false;
 					}
@@ -3234,22 +4093,21 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 				// Allocate 3D FFT buffers & workspace BEFORE freeing d_stackAct_ so tight-VRAM
 				// allocation failure leaves d_stackAct_ intact for safe fallback.
 				bool alloc_3d_ok =
-					(cudaMalloc(&d_dataFS, cplx_bytes) == cudaSuccess) &&
-					(cudaMalloc(&d_psfFS, cplx_bytes) == cudaSuccess) &&
-					(ws_max == 0 || cudaMalloc(&d_work, ws_max) == cudaSuccess) &&
-					(ws_r2c == 0 || cufftSetWorkArea(plan_r2c, d_work) == CUFFT_SUCCESS) &&
-					(ws_c2r == 0 || cufftSetWorkArea(plan_c2r, d_work) == CUFFT_SUCCESS);
+					(reconPoolMalloc(&d_dataFS, cplx_bytes, use_opt) == cudaSuccess) &&
+					(reconPoolMalloc(&d_psfFS, cplx_bytes, use_opt) == cudaSuccess) &&
+					(ws_max == 0 || reconPoolMalloc(&d_work, ws_max, use_opt) == cudaSuccess) &&
+					(ws_r2c == 0 || cufftSetWorkArea(plan_r2c.handle(), d_work) == CUFFT_SUCCESS) &&
+					(ws_c2r == 0 || cufftSetWorkArea(plan_c2r.handle(), d_work) == CUFFT_SUCCESS);
 
 				if (alloc_3d_ok)
 				{
 					// Safe to release d_stackAct_ now that 3D Wiener resources are allocated.
-					cudaFree(d_stackAct_);
-					d_stackAct_ = nullptr;
+					reconPoolFree(d_stackAct_, use_opt);
 					// Forward 3D R2C of data volume
-					if (cufftExecR2C(plan_r2c, d_out, d_dataFS) != CUFFT_SUCCESS)
+					if (cufftExecR2C(plan_r2c.handle(), d_out, d_dataFS) != CUFFT_SUCCESS)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: 3D R2C(data) failed");
 					}
 
@@ -3261,26 +4119,24 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 								nx, ny, nz, origin_x, origin_y, origin_z, spacing, taperFalloff, taperDist))
 						{
 							cleanup_3d();
-							cudaFree(d_proj);
+							reconPoolFree(d_proj, use_opt);
 							REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: resident backproject(psf) failed");
 						}
-						cudaFree(d_psfStack_);
-						d_psfStack_ = nullptr;
+						reconPoolFree(d_psfStack_, use_opt);
 					}
 					else
 					{
 						const std::vector<TomoReconPsfProj> h_psf_proj = buildPsfProj();
 						const size_t psf_proj_bytes = static_cast<size_t>(fc) * sizeof(TomoReconPsfProj);
-						if (cudaMalloc(&d_psf_proj, psf_proj_bytes) != cudaSuccess ||
+						if (reconPoolMalloc(&d_psf_proj, psf_proj_bytes, use_opt) != cudaSuccess ||
 						    cudaMemcpy(d_psf_proj, h_psf_proj.data(), psf_proj_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
 						    !launchBackprojectPsfIntoDevice(d_psf_proj, fc, d_out, nx, ny, nz, spacing))
 						{
 							cleanup_3d();
-							cudaFree(d_proj);
+							reconPoolFree(d_proj, use_opt);
 							REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: resident backprojectPsf failed");
 						}
-						cudaFree(d_psf_proj);
-						d_psf_proj = nullptr;
+						reconPoolFree(d_psf_proj, use_opt);
 					}
 
 					if (h_psf_debug != nullptr)
@@ -3289,16 +4145,16 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 						if (cudaMemcpy(h_psf_debug->data(), d_out, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
 						{
 							cleanup_3d();
-							cudaFree(d_proj);
+							reconPoolFree(d_proj, use_opt);
 							REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: D2H copy of PSF debug volume failed");
 						}
 					}
 
 					// Step 5: Forward 3D R2C of PSF -> Wiener divide -> Inverse 3D C2R -> D2H h_out
-					if (cufftExecR2C(plan_r2c, d_out, d_psfFS) != CUFFT_SUCCESS)
+					if (cufftExecR2C(plan_r2c.handle(), d_out, d_psfFS) != CUFFT_SUCCESS)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: 3D R2C(psf) failed");
 					}
 
@@ -3309,18 +4165,17 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 					if (cudaGetLastError() != cudaSuccess)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: k_wienerDivide3D launch failed");
 					}
 
 					// Release d_psfFS early before inverse C2R
-					cudaFree(d_psfFS);
-					d_psfFS = nullptr;
+					reconPoolFree(d_psfFS, use_opt);
 
-					if (cufftExecC2R(plan_c2r, d_dataFS, d_out) != CUFFT_SUCCESS)
+					if (cufftExecC2R(plan_c2r.handle(), d_dataFS, d_out) != CUFFT_SUCCESS)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: 3D C2R failed");
 					}
 
@@ -3332,12 +4187,12 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 					    cudaDeviceSynchronize() != cudaSuccess)
 					{
 						cleanup_3d();
-						cudaFree(d_proj);
+						reconPoolFree(d_proj, use_opt);
 						REPORT_ERROR("runBackprojectAndOptionalWienerResident fatal error: scale/D2H/sync failed");
 					}
 
 					cleanup_3d();
-					cudaFree(d_proj);
+					reconPoolFree(d_proj, use_opt);
 					if (out_wiener_done != nullptr) *out_wiener_done = true;
 					return true;
 				}
@@ -3362,7 +4217,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 	{
 		if (d_stackAct_ == nullptr)
 		{
-			cudaFree(d_proj);
+			reconPoolFree(d_proj, use_opt);
 			setFailReason(fail_reason, "d_stackAct unavailable during resident Z-slab fallback");
 			return false;
 		}
@@ -3371,7 +4226,7 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 				nx, ny, nz, origin_x, origin_y, origin_z, spacing, taperFalloff, taperDist,
 				min_free_gpu_bytes_, fail_reason))
 		{
-			cudaFree(d_proj);
+			reconPoolFree(d_proj, use_opt);
 			return false;
 		}
 	}
@@ -3386,42 +4241,210 @@ bool TomoReconGpuSession::runBackprojectAndOptionalWienerResident(
 					nx, ny, nz, origin_x, origin_y, origin_z, spacing, taperFalloff, taperDist,
 					min_free_gpu_bytes_, fail_reason))
 			{
-				cudaFree(d_proj);
+				reconPoolFree(d_proj, use_opt);
 				return false;
 			}
-			cudaFree(d_psfStack_);
-			d_psfStack_ = nullptr;
+			reconPoolFree(d_psfStack_, use_opt);
 		}
 		else
 		{
 			const std::vector<TomoReconPsfProj> h_psf_proj = buildPsfProj();
 			const size_t psf_proj_bytes = static_cast<size_t>(fc) * sizeof(TomoReconPsfProj);
 			TomoReconPsfProj* d_psf_proj = nullptr;
-			if (cudaMalloc(&d_psf_proj, psf_proj_bytes) != cudaSuccess ||
+			if (reconPoolMalloc(&d_psf_proj, psf_proj_bytes, use_opt) != cudaSuccess ||
 			    cudaMemcpy(d_psf_proj, h_psf_proj.data(), psf_proj_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
 			    !runZSlabBackprojectPsfToHost(
 					d_psf_proj, fc, h_psf_fallback_vec->data(), nx, ny, nz, spacing,
 					min_free_gpu_bytes_, fail_reason))
 			{
-				if (d_psf_proj) cudaFree(d_psf_proj);
-				cudaFree(d_proj);
+				reconPoolFree(d_psf_proj, use_opt);
+				reconPoolFree(d_proj, use_opt);
 				cudaGetLastError();
 				return false;
 			}
-			cudaFree(d_psf_proj);
+			reconPoolFree(d_psf_proj, use_opt);
 		}
 	}
 
-	if (d_stackAct_ != nullptr)
-	{
-		cudaFree(d_stackAct_);
-		d_stackAct_ = nullptr;
-	}
-
-	cudaFree(d_proj);
+	reconPoolFree(d_stackAct_, use_opt);
+	reconPoolFree(d_proj, use_opt);
 	cudaGetLastError();
 	if (out_wiener_done != nullptr) *out_wiener_done = false;
 	return true;
+}
+
+void tomoGpuReleaseDeviceCache(int dev_id)
+{
+	TomoReconGpuCache::instance().releaseDevice(dev_id);
+}
+
+bool tomoReconTailBatchSelfTest(int w, int h, int fc, int forced_batch)
+{
+	if (w < 4 || h < 4 || fc <= 0 || forced_batch <= 0)
+		return false;
+
+	int dev_count = 0;
+	if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+	{
+		cudaGetLastError();
+		return false;
+	}
+
+	const int gpu_dev_id = 0;
+	const size_t in_plane = static_cast<size_t>(w) * static_cast<size_t>(h);
+	std::vector<float> h_in(static_cast<size_t>(fc) * in_plane);
+	for (int f = 0; f < fc; f++)
+	{
+		for (int y = 0; y < h; y++)
+		{
+			for (int x = 0; x < w; x++)
+			{
+				const double val = 0.25 + 0.1 * static_cast<double>(f)
+					+ std::sin(0.19 * static_cast<double>(x) + 0.13 * static_cast<double>(y) + 0.37 * static_cast<double>(f))
+					+ 0.5 * std::cos(0.11 * static_cast<double>(x) - 0.23 * static_cast<double>(y) - 0.29 * static_cast<double>(f));
+				h_in[static_cast<size_t>(f) * in_plane + static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+					static_cast<float>(val);
+			}
+		}
+	}
+
+	std::vector<TomoReconCtfParams> h_ctfs(static_cast<size_t>(fc));
+	for (int f = 0; f < fc; f++)
+	{
+		TomoReconCtfParams& p = h_ctfs[static_cast<size_t>(f)];
+		p.K1 = 0.0628;
+		p.K2 = 0.0012;
+		p.K3 = 0.07;
+		p.K5 = 0.0;
+		p.Axx = 12000.0 + 300.0 * static_cast<double>(f);
+		p.Axy = 150.0;
+		p.Ayy = 11500.0 + 250.0 * static_cast<double>(f);
+		p.scale = 0.85 + 0.01 * static_cast<double>(f % 5);
+		p.m00 = 1.0; p.m01 = 0.0; p.m10 = 0.0; p.m11 = 1.0;
+		p.has_mag = 0;
+		p._pad = 0;
+	}
+
+	struct ScopedBatchOverride
+	{
+		int prev;
+		explicit ScopedBatchOverride(int v) : prev(g_test_max_batch_override) { g_test_max_batch_override = v; }
+		~ScopedBatchOverride() { g_test_max_batch_override = prev; }
+	};
+
+	auto checkVecClose = [](const std::vector<float>& a, const std::vector<float>& b, double tol) -> bool
+	{
+		if (a.size() != b.size()) return false;
+		double max_ref = 0.0;
+		double max_abs = 0.0;
+		for (size_t i = 0; i < a.size(); i++)
+		{
+			if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return false;
+			const double ar = std::fabs(static_cast<double>(b[i]));
+			if (ar > max_ref) max_ref = ar;
+			const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+			if (d > max_abs) max_abs = d;
+		}
+		return (max_abs / std::max(1.0, max_ref)) <= tol;
+	};
+
+	// Test 1: --Fc FourierCrop (factor=2.0) direct-to-device + resident applyCtf(do_psf=true)
+	// with forced partial tail batch (fc % forced_batch != 0 when caller chooses non-divisor).
+	int w_out = 0, h_out = 0;
+	tomoResample2DOutputDims(w, h, true, 2.0, true, w_out, h_out);
+	if (w_out < 2 || (w_out % 2 != 0) || h_out < 2)
+		return false;
+
+	const size_t out_total = static_cast<size_t>(fc) * static_cast<size_t>(w_out) * static_cast<size_t>(h_out);
+	std::vector<float> h_fc_ref(out_total, 0.0f);
+	std::string fail;
+	if (!tomoGpuZeroDcAndResample2D(
+			h_in.data(), w, h, fc, true, true, true, 2.0, true,
+			h_fc_ref.data(), w_out, h_out, gpu_dev_id, 0, &fail))
+	{
+		return false;
+	}
+
+	TomoReconGpuSession session;
+	{
+		ScopedBatchOverride ov(forced_batch);
+		if (!session.runZeroDcAndResample2DResident(
+				h_in.data(), w, h, fc, true, true, true, 2.0, true,
+				w_out, h_out, true, gpu_dev_id, 0, &fail))
+		{
+			return false;
+		}
+	}
+
+	std::vector<float> h_fc_res(out_total, 0.0f);
+	if (!session.copyStackToHost(h_fc_res.data()) || !checkVecClose(h_fc_res, h_fc_ref, 1e-4))
+	{
+		session.release();
+		return false;
+	}
+
+	{
+		ScopedBatchOverride ov(forced_batch);
+		if (!session.runApplyCtfResident(true, 1.5, h_ctfs.data(), &fail))
+		{
+			session.release();
+			return false;
+		}
+	}
+
+	std::vector<float> h_ctf_ref = h_fc_ref;
+	std::vector<float> h_psf_ref(out_total, 0.0f);
+	if (!tomoGpuApplyCtf(h_ctf_ref.data(), h_psf_ref.data(), w_out, h_out, fc, 1.5, h_ctfs.data(), gpu_dev_id, 0, &fail))
+	{
+		session.release();
+		return false;
+	}
+
+	std::vector<float> h_ctf_res(out_total, 0.0f);
+	std::vector<float> h_psf_res(out_total, 0.0f);
+	const bool ok1 = session.copyStackToHost(h_ctf_res.data()) &&
+	                 session.copyPsfStackToHost(h_psf_res.data()) &&
+	                 checkVecClose(h_ctf_res, h_ctf_ref, 1e-4) &&
+	                 checkVecClose(h_psf_res, h_psf_ref, 1e-4);
+	session.release();
+	if (!ok1) return false;
+
+	// Test 2: Full-size (w x h) resident zeroDC + applyCtf(do_psf=true) with forced partial tail batch.
+	const size_t full_total = static_cast<size_t>(fc) * in_plane;
+	std::vector<float> h_zdc_ref(full_total, 0.0f);
+	if (!tomoGpuZeroDcAndResample2D(
+			h_in.data(), w, h, fc, true, false, false, 1.0, false,
+			h_zdc_ref.data(), w, h, gpu_dev_id, 0, &fail))
+	{
+		return false;
+	}
+	std::vector<float> h_full_ctf_ref = h_zdc_ref;
+	std::vector<float> h_full_psf_ref(full_total, 0.0f);
+	if (!tomoGpuApplyCtf(h_full_ctf_ref.data(), h_full_psf_ref.data(), w, h, fc, 1.5, h_ctfs.data(), gpu_dev_id, 0, &fail))
+	{
+		return false;
+	}
+
+	{
+		ScopedBatchOverride ov(forced_batch);
+		if (!session.runZeroDcAndResample2DResident(
+				h_in.data(), w, h, fc, true, false, false, 1.0, false,
+				w, h, true, gpu_dev_id, 0, &fail) ||
+		    !session.runApplyCtfResident(true, 1.5, h_ctfs.data(), &fail))
+		{
+			session.release();
+			return false;
+		}
+	}
+
+	std::vector<float> h_full_ctf_res(full_total, 0.0f);
+	std::vector<float> h_full_psf_res(full_total, 0.0f);
+	const bool ok2 = session.copyStackToHost(h_full_ctf_res.data()) &&
+	                 session.copyPsfStackToHost(h_full_psf_res.data()) &&
+	                 checkVecClose(h_full_ctf_res, h_full_ctf_ref, 1e-4) &&
+	                 checkVecClose(h_full_psf_res, h_full_psf_ref, 1e-4);
+	session.release();
+	return ok2;
 }
 
 } // namespace relion_tomo

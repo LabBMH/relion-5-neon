@@ -29,7 +29,7 @@ static inline bool d10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisati
 		return false;
 	if ((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc)
 		return false;
-	if (baseMLO->do_skip_align)
+	if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
 		return false;
 	if (sp.nr_images != 1 && !(op.is_tomo && tomoRefineOptMode() > 0))
 		return false;
@@ -1976,13 +1976,20 @@ void getFourierTransformsAndCtfs(long int part_id,
                 }
 
                 cudaStream_t st_hm = d_img.getStream();
+                AccPtr<double> d_helix_partials = ptrFactory.make<double>(relion_helix::kHelixMaskPartialsCount, st_hm);
+                double *d_helix_partials_ptr = NULL;
+                if (baseMLO->do_zero_mask)
+                {
+                    d_helix_partials.deviceAlloc();
+                    d_helix_partials_ptr = ~d_helix_partials;
+                }
                 gpu_helix_mask_done = relion_helix::cudaSoftMaskOutsideMapForHelix(
                     ~d_img, d_rand_ptr,
                     (int)slice_xdim, (int)slice_ydim, (int)slice_zdim,
                     stx, sty, stz, a9,
                     (double)my_mask_radius, (double)(my_mask_radius + cw),
                     (double)cyl_rad, (double)(cyl_rad + cw), (double)cw,
-                    &st_hm);
+                    &st_hm, d_helix_partials_ptr);
 
                 if (gpu_helix_mask_done && helix_opt == 2)
                 {
@@ -3778,6 +3785,7 @@ void getAllSquaredDifferencesCoarse(
 	    sp.nr_images == 1 &&
 	    baseMLO->mymodel.nr_bodies == 1 &&
 	    baseMLO->mymodel.orientational_prior_mode == NOPRIOR &&
+	    !baseMLO->do_skip_rotate &&
 	    !accMLO->generateProjectionPlanOnTheFly &&
 	    !accMLO->dataIs3D &&
 	    translation_num > 0 &&

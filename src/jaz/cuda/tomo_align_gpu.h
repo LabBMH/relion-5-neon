@@ -93,7 +93,35 @@ inline int tomoAlignGpuOptMode()
 	return neon_env::mode("RELION_TOMO_ALIGN_GPU_OPT", 1, 2);
 }
 
+// PERF-08: Dense STA Phase B L-BFGS GP motion GEMM Ozaki FP32-split toggle:
+// 0 = exact cublasDgemm
+// 1 = Ozaki 5-slice IEEE FP32 cublasSgemmBatched (CUBLAS_PEDANTIC_MATH) when M*N*K >= 128M (default)
+// 2 = live self-check of Ozaki vs exact cublasDgemm on evals 0, 1, 2 and every 64th eval
+// Forced to 0 under RELION_STOCK_PARITY=1 or RELION_TOMO_STOCK_BUG_COMPAT=1.
+// When RELION_TOMO_ALIGN_OZAKI is not explicitly set, also returns 0 whenever
+// RELION_TOMO_ALIGN_GPU_OPT=2 or RELION_TOMO_ALIGN_GPU=2 strict FP64 self-checks are active.
+inline int tomoAlignOzakiMode()
+{
+	if (neon_env::stockParity() ||
+	    neon_env::flag("RELION_TOMO_STOCK_BUG_COMPAT", false, /*honor_parity=*/false))
+		return 0;
+	const char* explicit_env = std::getenv("RELION_TOMO_ALIGN_OZAKI");
+	if (explicit_env == nullptr || explicit_env[0] == '\0')
+	{
+		if (tomoAlignGpuOptMode() == 2 ||
+		    neon_env::mode("RELION_TOMO_ALIGN_GPU", 1, 2) == 2)
+			return 0;
+	}
+	return NEON_ENV_CACHED_MODE("RELION_TOMO_ALIGN_OZAKI", 1, 2);
+}
+
 #ifdef _CUDA_ENABLED
+
+// Unit-test hook for PERF-08 Ozaki FP32-split GEMM vs exact cublasDgemm.
+// Computes row-major C(M x N) = A(M x K) * B(K x N) on GPU using both paths,
+// writes max relative error to *max_rel_err_out (if non-null), and returns true
+// iff all outputs are finite and max_rel_err <= 1e-8.
+bool tomoAlignOzakiGemmSelfTest(int M, int N, int K, double* max_rel_err_out);
 
 // Phase A: GPU-accelerated Prediction::computeCroppedCCs.
 // Strictly enforces gold-standard half-set isolation (referenceMap.image_FS[hs]).

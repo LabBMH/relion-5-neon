@@ -267,8 +267,11 @@ void MotioncorrRunnerMpi::run()
 	else
 		shared_gpu_alloc_counter = NULL;
 
+	const int mc_gpu_pipe = getEffectiveGpuPipeMode();
+	const bool use_host_prep = do_own && (mc_gpu_pipe > 0) && (total_mics > 1);
+
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
-	const bool use_prefetch = do_own && total_mics > 1
+	const bool use_prefetch = do_own && !use_host_prep && total_mics > 1
 	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
 	                        && !isMpiPrefetchDisabled();
 
@@ -329,6 +332,29 @@ void MotioncorrRunnerMpi::run()
 	int64_t local_done_count = 0;
 	int64_t last_bar_reported = 0;
 
+	// PERF-01: Tail-safe work-queue pre-claim for HostPrepPipeline overlap in MPI --gpu mode.
+	// Only claims the next movie when HostPrepPipeline confirms valid gain/defect cache & RAM budget.
+	auto claimNextForHostPrep = [&]() -> FileName
+	{
+		if (has_preclaimed)
+			return "";
+		const int64_t rem = remainingAfterClaim();
+		const int64_t tail_reserve = std::max<int64_t>(1, static_cast<int64_t>(shm_size) / 2);
+		const bool allow_preclaim = use_shm_stealing
+			? (rem > tail_reserve)
+			: (rem > 0);
+		if (!allow_preclaim)
+			return "";
+		const int64_t cand = claimNext();
+		if (cand >= 0 && cand < total_mics)
+		{
+			preclaimed_imic = cand;
+			has_preclaimed = true;
+			return fn_micrographs[cand];
+		}
+		return "";
+	};
+
 	while (true)
 	{
 		int64_t imic = -1;
@@ -370,11 +396,11 @@ void MotioncorrRunnerMpi::run()
 			}
 		}
 
-		// Abort through the pipeline_control system (stop prefetcher & release GPU before MPI_Abort!)
+		// Abort through the pipeline_control system (stop prefetcher & drain/abort GPU before MPI_Abort!)
 		if (pipeline_control_check_abort_job())
 		{
 			prefetcher.stop();
-			releaseGpuEngine();
+			abortGpuEngine();
 			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);
 		}
 
@@ -410,7 +436,15 @@ void MotioncorrRunnerMpi::run()
 		{
 			Micrograph mic;
 			mic.pre_exposure = my_pre_exp;
-			result = executeOwnMotionCorrectionWithPrefetch(fn_micrographs[imic], mic, have_payload ? &payload : NULL);
+			if (use_host_prep)
+			{
+				result = executeOwnMotionCorrectionWithHostPrep(
+					fn_micrographs[imic], mic, static_cast<int>(local_done_count), claimNextForHostPrep);
+			}
+			else
+			{
+				result = executeOwnMotionCorrectionWithPrefetch(fn_micrographs[imic], mic, have_payload ? &payload : NULL);
+			}
 			if (result)
 			{
 				saveModel(mic);

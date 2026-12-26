@@ -1504,6 +1504,7 @@ void MlDeviceBundle::releaseStaticCudaCaches()
 #if A2_COMPILED
 	e1::releaseAllHostScratches(device_id);
 #endif
+	relion_helix::releaseHelixDeviceCaches(device_id);
 }
 
 namespace {

@@ -800,6 +800,7 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 	{
 		const int gpuMode = relion_tomo::alignGpuMode();
 		const int gpuOptMode = relion_tomo::tomoAlignGpuOptMode();
+		const bool ozakiActive = (relion_tomo::tomoAlignOzakiMode() > 0);
 		const uint64_t evalIdx = gpuEvalCount++;
 		const bool doGpuSelfCheck = (gpuMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
 		const bool doOptSelfCheck = (gpuOptMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
@@ -831,11 +832,13 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite cost: opt="
 						<< cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
 				}
+				const double optCostTol = ozakiActive ? 1e-8 : 1e-11;
 				const double costRel = std::abs(cost - legacyCost) / std::max(1.0, std::abs(legacyCost));
-				if (!std::isfinite(costRel) || !(costRel <= 1e-11))
+				if (!std::isfinite(costRel) || !(costRel <= optCostTol))
 				{
 					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check cost mismatch: rel_err="
-						<< costRel << ", opt=" << cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
+						<< costRel << ", tol=" << optCostTol
+						<< ", opt=" << cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
 				}
 
 				double maxGradDiff = 0.0;
@@ -853,7 +856,9 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 					if (ar > maxGradRef) maxGradRef = ar;
 				}
 				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
-				const double gradTol = 1e-11 * std::max(1.0, maxGradRef) + 1e-13 * std::abs(legacyCost);
+				const double optGradRelTol = ozakiActive ? 1e-8 : 1e-11;
+				const double optGradCostTol = ozakiActive ? 1e-10 : 1e-13;
+				const double gradTol = optGradRelTol * std::max(1.0, maxGradRef) + optGradCostTol * std::abs(legacyCost);
 				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
 				{
 					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check grad mismatch: maxDiff="
@@ -910,11 +915,13 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 					<< cost << ", cpu=" << refCost << ", eval=" << evalIdx);
 			}
 
+			const double gpuCostTol = ozakiActive ? 1e-8 : 1e-10;
 			const double costRel = std::abs(cost - refCost) / std::max(1.0, std::abs(refCost));
-			if (!std::isfinite(costRel) || !(costRel <= 1e-10))
+			if (!std::isfinite(costRel) || !(costRel <= gpuCostTol))
 			{
 				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check cost mismatch: rel_err="
-					<< costRel << ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+					<< costRel << ", tol=" << gpuCostTol
+					<< ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
 			}
 
 			double maxGradDiff = 0.0;
@@ -931,7 +938,9 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 				if (ad > maxGradDiff) maxGradDiff = ad;
 				if (ar > maxGradRef) maxGradRef = ar;
 			}
-			const double gradTol = 1e-9 * std::max(1.0, maxGradRef) + 1e-11 * std::abs(refCost);
+			const double gpuGradRelTol = ozakiActive ? 1e-8 : 1e-9;
+			const double gpuGradCostTol = ozakiActive ? 1e-10 : 1e-11;
+			const double gradTol = gpuGradRelTol * std::max(1.0, maxGradRef) + gpuGradCostTol * std::abs(refCost);
 			if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
 			{
 				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="

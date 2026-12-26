@@ -1265,6 +1265,8 @@ MotioncorrRunner::MotioncorrRunner()
 	  shared_gpu_alloc_counter(NULL),
 	  last_movie_frame_bytes(0),
 	  gpu_fallback_warned_(false),
+	  gpu_tier3_latched_(false),
+	  gpu_tier3_min_failed_bytes_(0),
 	  last_movie_used_async_writer_(false),
 	  gpu_pipe_self_checked_(false)
 {
@@ -1324,6 +1326,8 @@ void MotioncorrRunner::releaseGpuEngineInternal(bool allow_throw)
 		gpu_engine_.reset();
 	}
 #endif
+	gpu_tier3_latched_ = false;
+	gpu_tier3_min_failed_bytes_ = 0;
 	shared_gpu_alloc_counter = NULL;
 
 	if (allow_throw && write_err)
@@ -1333,6 +1337,11 @@ void MotioncorrRunner::releaseGpuEngineInternal(bool allow_throw)
 void MotioncorrRunner::releaseGpuEngine()
 {
 	releaseGpuEngineInternal(!isStackUnwinding());
+}
+
+void MotioncorrRunner::abortGpuEngine()
+{
+	releaseGpuEngineInternal(false);
 }
 
 void MotioncorrRunner::computeMicMotionStats(const Micrograph &mic, RFLOAT dose_cutoff,
@@ -2069,60 +2078,15 @@ void MotioncorrRunner::run()
 			mic.pre_exposure = my_pre_exp;
 			if (use_host_prep)
 			{
-				HostFrameSlot *prep_slot = NULL;
-				int slot_idx = static_cast<int>(imic & 1);
-				if (host_prep_)
-				{
-					prep_slot = host_prep_->take(fn_micrographs[imic], slot_idx);
-					if (prep_slot == NULL)
-						slot_idx = static_cast<int>(imic & 1);
-				}
-
 				const long int next_imic = imic + 1;
-				const int next_slot_idx = slot_idx ^ 1;
-				auto kickNextMoviePrep = [&]()
+				auto claimNextSerial = [&]() -> FileName
 				{
 					if (next_imic >= static_cast<long int>(fn_micrographs.size()))
-						return;
-					if (!gain_defect_cache_.valid || !host_frame_pool_)
-						return;
-					const uint64_t pool_bytes = host_frame_pool_->currentPoolBytes();
-					const uint64_t avail_eff =
-						MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks) + pool_bytes;
-					if (last_movie_frame_bytes == 0 ||
-					    2ULL * last_movie_frame_bytes > static_cast<uint64_t>(avail_eff * 0.60))
-						return;
-
-					if (!host_prep_)
-						host_prep_.reset(new HostPrepPipeline(*host_frame_pool_));
-
-					HostPrepPipeline::Request preq;
-					preq.fn_mic = fn_micrographs[next_imic];
-					preq.target_slot = next_slot_idx;
-					preq.first_frame_sum = first_frame_sum;
-					preq.last_frame_sum = last_frame_sum;
-					preq.group = group;
-					preq.eer_upsampling = eer_upsampling;
-					preq.eer_grouping = eer_grouping;
-					preq.n_threads = n_threads;
-					preq.max_io_threads = max_io_threads;
-					preq.local_mpi_ranks = local_mpi_ranks;
-					preq.skip_defect = skip_defect;
-					preq.hotpixel_sigma = 6;
-					preq.cached_nx = gain_defect_cache_.nx;
-					preq.cached_ny = gain_defect_cache_.ny;
-					preq.cached_is_eer = gain_defect_cache_.is_eer;
-					preq.cached_eer_upsampling = gain_defect_cache_.eer_upsampling;
-					preq.gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
-					preq.has_static_bad = gain_defect_cache_.has_static_bad;
-					preq.bBad_static_ptr = gain_defect_cache_.has_static_bad
-						? MULTIDIM_ARRAY(gain_defect_cache_.bBad_static) : NULL;
-					preq.pool_bytes_snapshot = pool_bytes;
-					host_prep_->enqueue(preq);
+						return "";
+					return fn_micrographs[next_imic];
 				};
-
-				result = executeOwnMotionCorrectionInternal(
-					fn_micrographs[imic], mic, NULL, prep_slot, slot_idx, kickNextMoviePrep);
+				result = executeOwnMotionCorrectionWithHostPrep(
+					fn_micrographs[imic], mic, static_cast<int>(imic), claimNextSerial);
 			}
 			else
 			{
@@ -2842,6 +2806,73 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		fn_mic, mic, prefetched_payload_ptr, NULL, 0, std::function<void()>());
 }
 
+bool MotioncorrRunner::executeOwnMotionCorrectionWithHostPrep(
+	const FileName &fn_mic,
+	Micrograph &mic,
+	int default_slot_idx,
+	const std::function<FileName()> &claim_next_fn_mic)
+{
+	HostFrameSlot *prep_slot = NULL;
+	int slot_idx = default_slot_idx & 1;
+	if (host_prep_)
+	{
+		prep_slot = host_prep_->take(fn_mic, slot_idx);
+		if (prep_slot == NULL)
+			slot_idx = default_slot_idx & 1;
+	}
+
+	const int next_slot_idx = slot_idx ^ 1;
+	auto kickNextMoviePrep = [&]()
+	{
+		if (!claim_next_fn_mic)
+			return;
+		if (!gain_defect_cache_.valid || !host_frame_pool_)
+			return;
+		if (gpu_tier3_latched_ && last_movie_frame_bytes >= gpu_tier3_min_failed_bytes_)
+			return;
+		const uint64_t pool_bytes = host_frame_pool_->currentPoolBytes();
+		const uint64_t avail_eff =
+			MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks) + pool_bytes;
+		if (last_movie_frame_bytes == 0 ||
+		    2ULL * last_movie_frame_bytes > static_cast<uint64_t>(avail_eff * 0.60))
+			return;
+
+		const FileName next_fn = claim_next_fn_mic();
+		if (next_fn.empty())
+			return;
+
+		if (!host_prep_)
+			host_prep_.reset(new HostPrepPipeline(*host_frame_pool_));
+
+		HostPrepPipeline::Request preq;
+		preq.fn_mic = next_fn;
+		preq.target_slot = next_slot_idx;
+		preq.first_frame_sum = first_frame_sum;
+		preq.last_frame_sum = last_frame_sum;
+		preq.group = group;
+		preq.eer_upsampling = eer_upsampling;
+		preq.eer_grouping = eer_grouping;
+		preq.n_threads = n_threads;
+		preq.max_io_threads = max_io_threads;
+		preq.local_mpi_ranks = local_mpi_ranks;
+		preq.skip_defect = skip_defect;
+		preq.hotpixel_sigma = 6;
+		preq.cached_nx = gain_defect_cache_.nx;
+		preq.cached_ny = gain_defect_cache_.ny;
+		preq.cached_is_eer = gain_defect_cache_.is_eer;
+		preq.cached_eer_upsampling = gain_defect_cache_.eer_upsampling;
+		preq.gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
+		preq.has_static_bad = gain_defect_cache_.has_static_bad;
+		preq.bBad_static_ptr = gain_defect_cache_.has_static_bad
+			? MULTIDIM_ARRAY(gain_defect_cache_.bBad_static) : NULL;
+		preq.pool_bytes_snapshot = pool_bytes;
+		host_prep_->enqueue(preq);
+	};
+
+	return executeOwnMotionCorrectionInternal(
+		fn_mic, mic, NULL, prep_slot, slot_idx, kickNextMoviePrep);
+}
+
 bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 	const FileName &fn_mic,
 	Micrograph &mic,
@@ -3425,7 +3456,15 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 	// Opt-in Phase 1B + SPA-U3 GPU Execution Path (--use_own --gpu)
 	// =========================================================================
 #ifdef _CUDA_ENABLED
-	if (do_gpu_own && gpu_dev_id >= 0)
+	const bool tier3_latch_enabled = neon_env::flag("RELION_MC_TIER3_LATCH", true);
+	const bool skip_gpu_due_to_latch =
+		tier3_latch_enabled && gpu_tier3_latched_ && (movie_bytes >= gpu_tier3_min_failed_bytes_);
+	if (do_gpu_own && gpu_dev_id >= 0 && skip_gpu_due_to_latch)
+	{
+		logfile << "GPU MotionCorr skipped (Tier-3 CPU fallback latched for >= "
+		        << gpu_tier3_min_failed_bytes_ << " B); using CPU." << std::endl;
+	}
+	else if (do_gpu_own && gpu_dev_id >= 0)
 	{
 		if (do_dose_weighting)
 		{
@@ -3802,6 +3841,16 @@ bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
 		else
 		{
 			// Tier 3 graceful CPU fallback!
+			// PERF-17(5): Latch Tier-3 fallback for movies of the same or larger size so
+			// remaining movies skip repeated 0.4-1.0s failing VRAM/cuFFT allocation probes.
+			if (tier3_latch_enabled)
+			{
+				gpu_tier3_latched_ = true;
+				if (gpu_tier3_min_failed_bytes_ == 0 || movie_bytes < gpu_tier3_min_failed_bytes_)
+					gpu_tier3_min_failed_bytes_ = movie_bytes;
+			}
+			if (gpu_engine_)
+				gpu_engine_->release();
 			if (!gpu_fallback_warned_)
 			{
 				gpu_fallback_warned_ = true;

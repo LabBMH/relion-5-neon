@@ -1239,6 +1239,45 @@ void ClassRanker::calculateExpectedAngularErrors(int iclass, classFeatures &cf)
 				ctf.getFftwImage(Fctf, my_image_size, my_image_size, mymodel.pixel_size,
 						ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, false);
 			}
+			// PERF-17(2): Hoist invariant F1 (and CTF-weighted F1) outside the imode & while loops!
+			// F1 depends only on (part_id, rot1, tilt1, psi1, optics_group, iclass) and is
+			// identical across both imode=0/1 and all angular/shift error search iterations.
+			const bool hoist_f1 = neon_env::flag("RELION_CLASS_RANKER_OPT", true);
+			RFLOAT rot1_hoist = 0., tilt1_hoist = 0., psi1_hoist = 0.;
+			MultidimArray<Complex> F1_raw_hoist, F1_ctf_hoist, F2_hoist;
+			if (hoist_f1)
+			{
+				mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot1_hoist, part_id);
+				mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt1_hoist, part_id);
+				mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi1_hoist, part_id);
+
+				Matrix2D<RFLOAT> A1;
+				F1_raw_hoist.initZeros(current_image_size, current_image_size / 2 + 1);
+				Euler_angles2matrix(rot1_hoist, tilt1_hoist, psi1_hoist, A1, false);
+				if (mydata.obsModel.hasBoxSizes)
+				{
+					A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
+					A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
+				}
+				(mymodel.PPref[iclass]).get2DFourierTransform(F1_raw_hoist, A1);
+
+				if (do_ctf_correction)
+				{
+					F1_ctf_hoist = F1_raw_hoist;
+					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1_ctf_hoist)
+					{
+						DIRECT_MULTIDIM_ELEM(F1_ctf_hoist, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+					}
+					if (mydata.hasCtfPremultiplied())
+					{
+						FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1_ctf_hoist)
+						{
+							DIRECT_MULTIDIM_ELEM(F1_ctf_hoist, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+						}
+					}
+				}
+			}
+
 			// Search 2 times: ang and off
 			for (int imode = 0; imode < 2; imode++)
 			{
@@ -1286,7 +1325,7 @@ void ClassRanker::calculateExpectedAngularErrors(int iclass, classFeatures &cf)
 					if ( (imode == 0 && ang_error > 30.) || (imode == 1 && sh_error > 10.) )
 					  break;
 
-					MultidimArray<Complex > F1, F2;
+					MultidimArray<Complex > F1_local;
 					Matrix2D<RFLOAT> A1, A2;
 
 					// INSTEAD of below: get rot tilt and psi from data.star file for this 1/100 random particles
@@ -1296,21 +1335,30 @@ void ClassRanker::calculateExpectedAngularErrors(int iclass, classFeatures &cf)
 					RFLOAT xoff1 = 0.;
 					RFLOAT yoff1 = 0.;
 					RFLOAT zoff1 = 0.;
-					mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot1, part_id);
-					mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt1, part_id);
-					mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi1, part_id);
-
-					F1.initZeros(current_image_size, current_image_size/ 2 + 1);
-
-					// Get the FT of the first image
-					Euler_angles2matrix(rot1, tilt1, psi1, A1, false);
-					// Older versions of RELION dont have the metadata to do this, so disable then
-					if (mydata.obsModel.hasBoxSizes)
+					if (hoist_f1)
 					{
-						A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
-						A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
+						rot1 = rot1_hoist;
+						tilt1 = tilt1_hoist;
+						psi1 = psi1_hoist;
 					}
-					(mymodel.PPref[iclass]).get2DFourierTransform(F1, A1);    //?
+					else
+					{
+						mydata.MDimg.getValue(EMDL_ORIENT_ROT, rot1, part_id);
+						mydata.MDimg.getValue(EMDL_ORIENT_TILT, tilt1, part_id);
+						mydata.MDimg.getValue(EMDL_ORIENT_PSI, psi1, part_id);
+
+						F1_local.initZeros(current_image_size, current_image_size/ 2 + 1);
+
+						// Get the FT of the first image
+						Euler_angles2matrix(rot1, tilt1, psi1, A1, false);
+						// Older versions of RELION dont have the metadata to do this, so disable then
+						if (mydata.obsModel.hasBoxSizes)
+						{
+							A1 = mydata.obsModel.applyAnisoMag(A1, optics_group);
+							A1 = mydata.obsModel.applyScaleDifference(A1, optics_group, mymodel.ori_size, mymodel.pixel_size);
+						}
+						(mymodel.PPref[iclass]).get2DFourierTransform(F1_local, A1);    //?
+					}
 					// Apply the angular or shift error
 					RFLOAT rot2 = rot1;
 					RFLOAT tilt2 = tilt1;
@@ -1361,6 +1409,7 @@ void ClassRanker::calculateExpectedAngularErrors(int iclass, classFeatures &cf)
 					}
 
 					// Get the FT of the second image
+					MultidimArray<Complex> &F2 = F2_hoist;
 					if (mymodel.data_dim == 2)
 					  F2.initZeros(current_image_size, current_image_size/ 2 + 1);
 					else
@@ -1380,36 +1429,58 @@ void ClassRanker::calculateExpectedAngularErrors(int iclass, classFeatures &cf)
 					}
 					else
 					{
-						// Get shifted version
-						shiftImageInFourierTransform(F1, F2, (RFLOAT) mymodel.ori_size, -xshift, -yshift, -zshift);
+						// Get shifted version (always from un-CTF-multiplied F1)
+						MultidimArray<Complex> &F1_src = hoist_f1 ? F1_raw_hoist : F1_local;
+						shiftImageInFourierTransform(F1_src, F2, (RFLOAT) mymodel.ori_size, -xshift, -yshift, -zshift);
 					}
 
-					// Apply CTF to F1 and F2 if necessary
+					// Apply CTF to F1 (if not hoisted) and F2 if necessary
 					if (do_ctf_correction)
 					{
-						FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
+						if (hoist_f1)
 						{
-							DIRECT_MULTIDIM_ELEM(F1, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
-							DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
-						}
-
-						if (mydata.hasCtfPremultiplied())
-						{
-							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1)
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F2)
+							{
+								DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+							}
+							if (mydata.hasCtfPremultiplied())
+							{
+								FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F2)
 								{
-							  DIRECT_MULTIDIM_ELEM(F1, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
-							  DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+									DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+								}
+							}
+						}
+						else
+						{
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1_local)
+							{
+								DIRECT_MULTIDIM_ELEM(F1_local, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+								DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+							}
+
+							if (mydata.hasCtfPremultiplied())
+							{
+								FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(F1_local)
+								{
+									DIRECT_MULTIDIM_ELEM(F1_local, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+									DIRECT_MULTIDIM_ELEM(F2, n) *= DIRECT_MULTIDIM_ELEM(Fctf, n);
+								}
 							}
 						}
 					}
 
+					const MultidimArray<Complex> &F1_cmp = hoist_f1
+						? (do_ctf_correction ? F1_ctf_hoist : F1_raw_hoist)
+						: F1_local;
+
 					my_snr = 0.;
-					FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(F1)
+					FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM2D(F1_cmp)
 					{
 						int ires = ROUND(sqrt((RFLOAT)(ip*ip + jp*jp)));
 						if (ires < mymodel.ori_size / 2 + 1 && !(jp==0 && ip < 0))
 						{
-							my_snr += norm(DIRECT_A2D_ELEM(F1, i ,j) - DIRECT_A2D_ELEM(F2, i, j)) / (2 * mymodel.sigma2_noise[group_id](ires) );
+							my_snr += norm(DIRECT_A2D_ELEM(F1_cmp, i ,j) - DIRECT_A2D_ELEM(F2, i, j)) / (2 * mymodel.sigma2_noise[group_id](ires) );
 						}
 					}
 

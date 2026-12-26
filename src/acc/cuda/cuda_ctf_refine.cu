@@ -176,6 +176,24 @@ __device__ __forceinline__ double eval_ctf_bfac_fp64(
 	return retval;
 }
 
+// PERF-05: Patch only the updated per-particle CTF scalar fields in resident d_params.
+__global__ void k_patchParticleCtfsFP64(
+	CudaCtfParticleParams * __restrict__ d_params,
+	const CudaCtfParticleCtfUpdate * __restrict__ d_upd,
+	int n_particles)
+{
+	const int b = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+	if (b >= n_particles) return;
+	const CudaCtfParticleCtfUpdate u = d_upd[b];
+	d_params[b].K1_Axx      = u.K1_Axx;
+	d_params[b].K1_2Axy     = u.K1_2Axy;
+	d_params[b].K1_Ayy      = u.K1_Ayy;
+	d_params[b].K2          = u.K2;
+	d_params[b].gamma_const = u.gamma_const;
+	d_params[b].K4          = u.K4;
+	d_params[b].scale       = u.scale;
+}
+
 // Wave 5B: Per-particle FP64 radial accumulation for BFactorRefiner (--fit_bfacs --gpu).
 __global__ void k_accumulateBfactorRadialFP64(
 	const cufftDoubleComplex * __restrict__ d_obs,
@@ -2505,6 +2523,10 @@ struct CudaCtfRefineContext
 	cufftDoubleComplex *d_predT = NULL;
 	cufftDoubleComplex *d_predNT = NULL;
 	CudaCtfParticleParams *d_params = NULL;
+	CudaCtfParticleCtfUpdate *d_ctf_updates = NULL;
+	CudaCtfParticleCtfUpdate *h_ctf_updates = NULL;
+	cudaEvent_t ctf_upd_done = NULL;
+	bool ctf_upd_pending = false;
 
 	// Double-buffered pinned host staging for batch inputs (slot 0 & slot 1)
 	int num_staging_slots = 1;
@@ -2628,6 +2650,9 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	if (ctx->d_obs) cudaFree(ctx->d_obs);
 	if (ctx->d_predT) cudaFree(ctx->d_predT);
 	if (ctx->d_predNT) cudaFree(ctx->d_predNT);
+	if (ctx->ctf_upd_done) cudaEventDestroy(ctx->ctf_upd_done);
+	if (ctx->h_ctf_updates) cudaFreeHost(ctx->h_ctf_updates);
+	if (ctx->d_ctf_updates) cudaFree(ctx->d_ctf_updates);
 	if (ctx->d_params) cudaFree(ctx->d_params);
 
 	for (double *p : ctx->d_gamma_vec) if (p) cudaFree(p);
@@ -2978,10 +3003,14 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 
 	// Allocate batch scratch & double-buffered pinned host staging
 	const size_t offsets_bytes = static_cast<size_t>(batch_cap) * sizeof(size_t);
+	const size_t ctf_upd_bytes = static_cast<size_t>(batch_cap) * sizeof(CudaCtfParticleCtfUpdate);
 	if (cudaMalloc(&ctx->d_real, real_bytes) != cudaSuccess ||
 	    cudaMemsetAsync(ctx->d_real, 0, real_bytes, ctx->stream) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_obs, cpx_batch_bytes) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_params, params_bytes) != cudaSuccess ||
+	    cudaMalloc(&ctx->d_ctf_updates, ctf_upd_bytes) != cudaSuccess ||
+	    cudaMallocHost(&ctx->h_ctf_updates, ctf_upd_bytes) != cudaSuccess ||
+	    cudaEventCreateWithFlags(&ctx->ctf_upd_done, cudaEventDisableTiming) != cudaSuccess ||
 	    (need_predT_buf && cudaMalloc(&ctx->d_predT, cpx_batch_bytes) != cudaSuccess) ||
 	    (need_predNT_buf && cudaMalloc(&ctx->d_predNT, cpx_batch_bytes) != cudaSuccess) ||
 	    cudaMallocHost(&ctx->h_real[0], real_bytes) != cudaSuccess ||
@@ -3572,6 +3601,54 @@ bool cudaCtfRefineDownloadObsPred(
 		if (!downloadDoubleToComplex(h_predT_dst, ctx->d_predT, total, ctx->stream))
 			return false;
 	}
+	return true;
+}
+
+bool cudaCtfRefineHasBfactor(const CudaCtfRefineContext *ctx)
+{
+	return (ctx != NULL) && ctx->bfac_ready;
+}
+
+bool cudaCtfRefineUpdateParticleCtfs(
+	CudaCtfRefineContext *ctx,
+	int n_particles,
+	const CudaCtfParticleCtfUpdate *h_ctf_updates)
+{
+	if (!ctx || !ctx->d_params || !ctx->d_ctf_updates || !ctx->h_ctf_updates ||
+	    !h_ctf_updates || n_particles <= 0 || n_particles > ctx->batch_cap)
+		return false;
+
+	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
+	if (!dev_guard.ok()) return false;
+
+	if (ctx->ctf_upd_pending)
+	{
+		if (cudaEventSynchronize(ctx->ctf_upd_done) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return false;
+		}
+		ctx->ctf_upd_pending = false;
+	}
+
+	const size_t upd_bytes = static_cast<size_t>(n_particles) * sizeof(CudaCtfParticleCtfUpdate);
+	std::memcpy(ctx->h_ctf_updates, h_ctf_updates, upd_bytes);
+
+	if (cudaMemcpyAsync(ctx->d_ctf_updates, ctx->h_ctf_updates, upd_bytes,
+	                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+	    cudaEventRecord(ctx->ctf_upd_done, ctx->stream) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return false;
+	}
+	ctx->ctf_upd_pending = true;
+
+	const unsigned int blocks = static_cast<unsigned int>((n_particles + 255) / 256);
+	k_patchParticleCtfsFP64<<<blocks, 256, 0, ctx->stream>>>(
+		ctx->d_params, ctx->d_ctf_updates, n_particles);
+	if (cudaGetLastError() != cudaSuccess)
+		return false;
+
 	return true;
 }
 

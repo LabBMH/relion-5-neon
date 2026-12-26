@@ -258,7 +258,12 @@ protected:
 	void printInitialiseSummary();
 	bool executeOwnMotionCorrectionWithPrefetch(const FileName &fn_mic, Micrograph &mic,
 	                                            void *prefetched_payload = NULL);
+	bool executeOwnMotionCorrectionWithHostPrep(const FileName &fn_mic, Micrograph &mic,
+	                                            int default_slot_idx,
+	                                            const std::function<FileName()> &claim_next_fn_mic);
+	int getEffectiveGpuPipeMode() const;
 	void releaseGpuEngine();
+	void abortGpuEngine();
 
 private:
 	struct GainDefectCache
@@ -280,6 +285,8 @@ private:
 	std::unique_ptr<CudaMotionCorrEngine> gpu_engine_;
 #endif
 	bool gpu_fallback_warned_;
+	bool gpu_tier3_latched_;
+	uint64_t gpu_tier3_min_failed_bytes_;
 
 	struct HostFrameSlot;
 	struct HostFramePool;
@@ -291,7 +298,6 @@ private:
 	bool last_movie_used_async_writer_;
 	bool gpu_pipe_self_checked_;
 
-	int getEffectiveGpuPipeMode() const;
 	void stopHostPrep();
 	void flushAsyncWriter(bool allow_throw);
 	void releaseGpuEngineInternal(bool allow_throw);

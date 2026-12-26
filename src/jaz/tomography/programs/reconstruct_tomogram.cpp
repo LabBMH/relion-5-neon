@@ -960,6 +960,20 @@ void TomoBackprojectProgram::run(int rank, int size)
         configureGpuDevice(rank, size, rank == 0);
     }
 
+#ifdef _CUDA_ENABLED
+    struct ScopedTomoReconGpuCacheCleanup
+    {
+        int& dev_id_ref;
+        ~ScopedTomoReconGpuCacheCleanup()
+        {
+            if (dev_id_ref >= 0)
+            {
+                relion_tomo::tomoGpuReleaseDeviceCache(dev_id_ref);
+            }
+        }
+    } gpuCacheGuard{gpu_dev_id};
+#endif
+
     const int async_io_mode = tomoAsyncIoMode();
 
     auto runStaticTaskList = [&](const std::vector<int>& myTomoIds, bool show_progress)

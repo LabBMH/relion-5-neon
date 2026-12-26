@@ -16,6 +16,7 @@
 #include <src/jaz/util/log.h>
 
 #include <src/time.h>
+#include <algorithm>
 
 
 #define TEST_CC_SCALE 0
@@ -495,6 +496,78 @@ void Prediction::predictMicrograph(
 
 	target_slice.fill(0.f);
 
+	// PERF-18: Fast path gated on !RELION_STOCK_PARITY && RELION_TOMO_CPU_OPT > 0:
+	//  - Compute only frame f's trajectory position directly (O(1) instead of allocating fc frames -> O(fc*pc) total)
+	//  - Cull particles whose projected [c.x, c.x+s) x [c.y, c.y+s) box lies completely outside [0,w)x[0,h)
+	//    BEFORE running 3D forward projection, CTF modulation, phase shift, and 2D IFFT
+	//  - Reuse thread-local cached 2D FFTW plan with preserveInput=false (no planner mutex contention or copy)
+	const bool use_fast_predict = (!neon_env::stockParity() && relion_tomo::cpuOptMode() > 0);
+	if (use_fast_predict)
+	{
+		const double pix = tomogram.optics.pixelSize;
+		const d4Matrix& proj_f = tomogram.projectionMatrices[f];
+
+		for (int p = 0; p < pc; p++)
+		{
+			const ParticleIndex part_id = partIndices[p];
+			const d3Vector p0 = dataSet.getPosition(part_id, tomogram.centre, true);
+			d3Vector pos_f = p0;
+			if (dataSet.hasMotion)
+			{
+				const auto& shifts_ang = dataSet.motionTrajectories[part_id.value].shifts_Ang;
+				if (f >= 0 && f < static_cast<int>(shifts_ang.size()))
+				{
+					pos_f = p0 + shifts_ang[f] / pix;
+				}
+			}
+
+			const d2Vector q = tomogram.projectPoint(pos_f, f);
+			const i2Vector c(round(q.x) - s/2, round(q.y) - s/2);
+			if (c.x + s <= 0 || c.x >= w || c.y + s <= 0 || c.y >= h)
+			{
+				continue;
+			}
+
+			const d2Vector d(q.x - s/2 - c.x, q.y - s/2 - c.y);
+
+			BufferedImage<fComplex> prediction_FS = Prediction::predictModulated(
+					part_id, dataSet, proj_f, s,
+					tomogram.getCtf(f, p0),
+					tomogram.centre,
+					pix,
+					aberrationsCache,
+					referenceMap.image_FS,
+					halfSet,
+					modulation,
+					doseWeights,
+					ctfScale);
+
+			NewStackHelper::shiftStack(prediction_FS, {-d}, prediction_FS, true, 1);
+
+			FFT::inverseFourierTransform2D_cached(prediction_FS, prediction_RS, FFT::Both, /*preserveInput=*/false);
+
+			const int y0 = std::max(0, -c.y);
+			const int y1 = std::min<int>(static_cast<int>(prediction_RS.ydim), h - c.y);
+			const int x0 = std::max(0, -c.x);
+			const int x1 = std::min<int>(static_cast<int>(prediction_RS.xdim), w - c.x);
+			if (x0 >= x1 || y0 >= y1)
+			{
+				continue;
+			}
+			const int span_x = x1 - x0;
+
+			for (int y = y0; y < y1; y++)
+			{
+				float* dst_row = &target_slice(c.x + x0, c.y + y);
+				const float* src_row = &prediction_RS(x0, y);
+				for (int x = 0; x < span_x; x++)
+				{
+					dst_row[x] -= src_row[x];
+				}
+			}
+		}
+		return;
+	}
 
 	for (int p = 0; p < pc; p++)
 	{

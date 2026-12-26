@@ -113,7 +113,7 @@ def main():
                 assert "RELION_STOCK_PARITY=1" in out_sp, f"Missing STOCK_PARITY reason:\n{out_sp[-1500:]}"
             print("[gpu_fallback] RELION_STOCK_PARITY=1 refine --skip_align --gpu 0 PASS")
 
-            # 1c. --skip_rotate --gpu 0 -> clean CPU fallback with explicit --skip_rotate reason and 0 MiB GPU context
+            # 1c. --skip_rotate --gpu 0 with RELION_SKIP_ROTATE_GPU=0 -> clean CPU fallback with 0 MiB GPU context
             cmd_sr = [
                 refine_bin,
                 "--i", part_star, "--ref", ref_mrc, "--o", os.path.join(case_dir, "sr"),
@@ -122,11 +122,11 @@ def main():
                 "--particle_diameter", "40", "--angpix", "2.0", "--j", "2",
                 "--dont_combine_weights_via_disc", "--no_parallel_disc_io", "--gpu", "0",
             ]
-            out_sr, saw_gpu = poll_process_gpu_pids(cmd_sr)
+            out_sr, saw_gpu = poll_process_gpu_pids(cmd_sr, env_extra={"RELION_SKIP_ROTATE_GPU": "0"})
             if cuda_enabled_build:
-                assert not saw_gpu, "relion_refine --skip_rotate --gpu 0 created an idle CUDA context!"
+                assert not saw_gpu, "RELION_SKIP_ROTATE_GPU=0 relion_refine --skip_rotate --gpu 0 created an idle CUDA context!"
                 assert "--skip_rotate" in out_sr and "no GPU context allocated" in out_sr, f"Missing --skip_rotate reason:\n{out_sr[-1500:]}"
-            print("[gpu_fallback] refine --skip_rotate --gpu 0 PASS")
+            print("[gpu_fallback] RELION_SKIP_ROTATE_GPU=0 refine --skip_rotate --gpu 0 PASS")
         else:
             # CPU-only host: probe gracefully (passes on -DCUDA=OFF; skips CUDA-device tests on -DCUDA=ON without GPU)
             res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)

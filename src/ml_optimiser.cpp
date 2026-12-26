@@ -3294,6 +3294,14 @@ void MlOptimiser::initialiseGeneral(int rank)
             do_sycl = false;
             do_cpu = false;
         }
+        else if (do_skip_rotate && !do_skip_align && do_gpu &&
+                 NEON_ENV_CACHED_FLAG("RELION_SKIP_ROTATE_GPU", true))
+        {
+            // PERF-06: Keep CUDA GPU enabled tentatively for --skip_rotate; full eligibility
+            // is verified after mydata/mymodel load below.
+            do_sycl = false;
+            do_cpu = false;
+        }
         else
 #endif
         {
@@ -3618,7 +3626,7 @@ void MlOptimiser::initialiseGeneral(int rank)
         sampling.offset_range *= mymodel.pixel_size;
         sampling.offset_step *= mymodel.pixel_size;
     }
-    sampling.initialise(mymodel.ref_dim, (mymodel.data_dim == 3 || mydata.is_tomo), (do_gpu && !do_gpu_skip_align) || do_sycl || do_cpu, (verb>0),
+    sampling.initialise(mymodel.ref_dim, (mymodel.data_dim == 3 || mydata.is_tomo), (do_gpu && !do_gpu_skip_align && !do_skip_rotate) || do_sycl || do_cpu, (verb>0),
             do_local_searches_helical, (do_helical_refine) && (!ignore_helical_symmetry),
             helical_rise_initial, helical_twist_initial);
 
@@ -3926,6 +3934,56 @@ void MlOptimiser::initialiseGeneral(int rank)
                 std::cout << " Using batched CUDA GPU acceleration for " << mymodel.ref_dim << "D classification with --skip_align." << std::endl;
         }
     }
+#ifdef _CUDA_ENABLED
+    else if (do_skip_rotate && !do_skip_align && do_gpu)
+    {
+        // PERF-06: Rank-consistent eligibility check for CUDA GPU --skip_rotate (Class2D & Class3D).
+        // Routes to the per-particle GPU acc_ml_optimiser_impl.h path (A2 batch drivers explicitly
+        // require !do_skip_rotate since each particle carries its own fixed prior Euler angles).
+        const bool skip_rotate_gpu_on = NEON_ENV_CACHED_FLAG("RELION_SKIP_ROTATE_GPU", true);
+        const bool is_helical_seg = do_helical_refine || (mymodel.ref_dim == 2 && helical_tube_outer_diameter > 0.);
+        const bool gpu_skip_rotate_eligible =
+            skip_rotate_gpu_on &&
+            (mymodel.ref_dim == 2 || mymodel.ref_dim == 3) &&
+            mymodel.data_dim == 2 &&
+            mymodel.nr_bodies == 1 &&
+            !is_helical_seg &&
+            !do_firstiter_cc && !do_always_cc &&
+            !do_som && !do_only_sample_tilt &&
+            mymodel.interpolator == TRILINEAR;
+        if (!gpu_skip_rotate_eligible)
+        {
+            std::vector<std::string> reasons;
+            if (!skip_rotate_gpu_on) reasons.push_back("RELION_SKIP_ROTATE_GPU=0 or RELION_STOCK_PARITY=1");
+            if (mymodel.data_dim != 2) reasons.push_back("3D subtomogram volumes (data_dim=" + integerToString(mymodel.data_dim) + ")");
+            if (mymodel.ref_dim != 2 && mymodel.ref_dim != 3) reasons.push_back("unsupported ref_dim=" + integerToString(mymodel.ref_dim));
+            if (mymodel.nr_bodies != 1) reasons.push_back("multi-body refinement (nr_bodies=" + integerToString(mymodel.nr_bodies) + ")");
+            if (is_helical_seg) reasons.push_back("helical refinement (--helix)");
+            if (do_firstiter_cc || do_always_cc) reasons.push_back("maxCC (--firstiter_cc / --always_cc) with adaptive_oversampling=0");
+            if (do_som) reasons.push_back("--som");
+            if (do_only_sample_tilt) reasons.push_back("--only_sample_tilt");
+            if (mymodel.interpolator != TRILINEAR) reasons.push_back("non-trilinear interpolation (--NN)");
+            std::string reason_str;
+            for (size_t ri = 0; ri < reasons.size(); ri++)
+            {
+                if (ri > 0) reason_str += "; ";
+                reason_str += reasons[ri];
+            }
+
+            do_gpu = false;
+            mymodel.do_gpu = false;
+            mymodel.gpu_device_id = -1;
+            if (rank == 0)
+                std::cerr << "WARNING: GPU acceleration for --skip_rotate is not applicable to this configuration"
+                          << (reason_str.empty() ? "." : (" (" + reason_str + ").")) << std::endl
+                          << "Will continue on CPU (no GPU context allocated) and maintain GPU settings for external tasks (like Blush or external reconstruction)." << std::endl;
+        }
+        else if (rank == 0 && verb > 0)
+        {
+            std::cout << " Using CUDA GPU acceleration for " << mymodel.ref_dim << "D classification with --skip_rotate." << std::endl;
+        }
+    }
+#endif
 
     // For new thread-parallelization: each thread does 1 particle, so nr_pool=nr_threads
     nr_pool = x_pool*nr_threads;

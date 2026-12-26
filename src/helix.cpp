@@ -402,6 +402,17 @@ bool localSearchHelicalSymmetry(
 		(*o_ptr) << std::endl << " TAG   TWIST(DEGREES)  RISE(ANGSTROMS)         DEV" << std::endl;
 
 	// Local searches
+	// PERF-02: Upload the 3D reference volume to GPU ONCE before all zoom/grid iterations.
+#ifdef _CUDA_ENABLED
+	const int hsym_gpu = relion_helix::symGpuMode();
+	relion_helix::CudaHelixSearchSession gpu_search_session;
+	if (use_gpu && hsym_gpu > 0)
+	{
+		gpu_search_session.init(
+			MULTIDIM_ARRAY(v), (int)XSIZE(v), (int)YSIZE(v), (int)ZSIZE(v),
+			STARTINGX(v), STARTINGY(v), STARTINGZ(v), gpu_dev_id);
+	}
+#endif
 	helical_symmetry_list.clear();
 	iter_not_converged = 0;
 	for (iter = 1; iter <= 100; iter++)
@@ -434,8 +445,7 @@ bool localSearchHelicalSymmetry(
 
 		bool batch_gpu_done = false;
 #ifdef _CUDA_ENABLED
-		const int hsym_gpu = relion_helix::symGpuMode();
-		if (use_gpu && hsym_gpu > 0 && !new_ids.empty())
+		if (gpu_search_session.isReady() && !new_ids.empty())
 		{
 			long int r_max_XY = (XSIZE(v) < YSIZE(v)) ? XSIZE(v) : YSIZE(v);
 			r_max_XY = (r_max_XY + 1) / 2 - 1;
@@ -453,12 +463,10 @@ bool localSearchHelicalSymmetry(
 				c_rise[idx] = (double)helical_symmetry_list[new_ids[idx]].rise_pix;
 				c_twist[idx] = (double)helical_symmetry_list[new_ids[idx]].twist_deg;
 			}
-			if (relion_helix::cudaCalcCCofHelicalSymmetryBatchFP64(
-					MULTIDIM_ARRAY(v), (int)XSIZE(v), (int)YSIZE(v), (int)ZSIZE(v),
-					STARTINGX(v), STARTINGY(v), STARTINGZ(v),
+			if (gpu_search_session.evalBatch(
 					(double)r_min_pix, r_max_eff, startZ_g, finishZ_g,
 					c_rise.data(), c_twist.data(), (int)new_ids.size(),
-					c_dev.data(), c_nvox.data(), gpu_dev_id))
+					c_dev.data(), c_nvox.data()))
 			{
 				if (hsym_gpu == 2)
 				{

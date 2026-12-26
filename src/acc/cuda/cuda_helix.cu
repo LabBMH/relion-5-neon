@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace relion_helix
@@ -60,56 +62,565 @@ struct HelixMat9
 	double a[9];
 };
 
+static constexpr int kHelixMaskMaxBlocks2D = 256;
+static constexpr int kHelixMaskMaxBlocks3D = 512;
+static_assert(kHelixMaskPartialsCount >= (size_t)(2 * kHelixMaskMaxBlocks3D),
+              "kHelixMaskPartialsCount must hold 2 * kHelixMaskMaxBlocks3D doubles");
+static constexpr size_t kHelixPersistVolCapBytes = 256ULL << 20; // 256 MiB persistent cap per buffer
+
+inline bool isCudaRuntimeAlive()
+{
+	int count = 0;
+	const cudaError_t err = cudaGetDeviceCount(&count);
+	return (err == cudaSuccess && count > 0);
+}
+
+// Mutex-guarded per-(device, stream) fallback reduction scratch for softMaskOutsideMapForHelix
+// when caller does not supply d_partials_ext. Explicitly releasable via releaseHelixDeviceCaches()
+// so OpenMP worker threads never leak device memory past MPI_Finalize / teardown.
+struct HelixMaskScratchCache
+{
+	struct Entry
+	{
+		int dev_id = -1;
+		cudaStream_t stream = (cudaStream_t)0;
+		double *d_partials = NULL; // [2 * kHelixMaskMaxBlocks3D]
+	};
+
+	std::mutex mu;
+	std::vector<Entry> entries;
+
+	double *getPartialsLocked(int dev_id, cudaStream_t stream)
+	{
+		for (size_t i = 0; i < entries.size(); i++)
+		{
+			if (entries[i].dev_id == dev_id && entries[i].stream == stream)
+				return entries[i].d_partials;
+		}
+		double *ptr = NULL;
+		if (cudaMalloc(&ptr, (size_t)(2 * kHelixMaskMaxBlocks3D) * sizeof(double)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			return NULL;
+		}
+		Entry e;
+		e.dev_id = dev_id;
+		e.stream = stream;
+		e.d_partials = ptr;
+		entries.push_back(e);
+		return ptr;
+	}
+
+	void release(int dev_id)
+	{
+		std::vector<Entry> to_free;
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			if (!isCudaRuntimeAlive())
+			{
+				entries.clear();
+				return;
+			}
+			std::vector<Entry> keep;
+			keep.reserve(entries.size());
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				if (dev_id < 0 || entries[i].dev_id == dev_id)
+					to_free.push_back(entries[i]);
+				else
+					keep.push_back(entries[i]);
+			}
+			entries.swap(keep);
+		}
+		if (to_free.empty() || !isCudaRuntimeAlive())
+			return;
+
+		int prev_dev = -1;
+		const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+		std::vector<int> synced_devs;
+		for (size_t i = 0; i < to_free.size(); i++)
+		{
+			const int d = to_free[i].dev_id;
+			if (d >= 0 && std::find(synced_devs.begin(), synced_devs.end(), d) == synced_devs.end())
+			{
+				if (cudaSetDevice(d) == cudaSuccess)
+					cudaDeviceSynchronize();
+				synced_devs.push_back(d);
+			}
+		}
+		for (size_t i = 0; i < to_free.size(); i++)
+		{
+			if (to_free[i].d_partials != NULL)
+			{
+				if (to_free[i].dev_id >= 0)
+					cudaSetDevice(to_free[i].dev_id);
+				cudaFree(to_free[i].d_partials);
+			}
+		}
+		if (have_prev && prev_dev >= 0)
+			cudaSetDevice(prev_dev);
+		cudaGetLastError();
+	}
+
+	~HelixMaskScratchCache()
+	{
+		release(-1);
+	}
+};
+
+// Pooled per-device persistent scratch + pinned host staging for imposeHelicalSymmetryInRealSpace
+// and calcCCofHelicalSymmetryBatch / CudaHelixSearchSession.
+struct HelixSymScratchDevice
+{
+	int dev_id = -1;
+	bool in_use = false;
+	bool pending_free = false;
+	double *d_v = NULL;
+	size_t cap_dv = 0;
+	double *d_vout = NULL;
+	size_t cap_dvout = 0;
+	double *d_v_search = NULL;
+	size_t cap_dv_search = 0;
+
+	double *d_sin = NULL;
+	double *d_cos = NULL;
+	size_t cap_tab = 0;
+
+	double *d_rise = NULL;
+	double *d_twist = NULL;
+	double *d_dev = NULL;
+	int *d_nvox = NULL;
+	size_t cap_cand = 0;
+
+	double *h_pinned_vol = NULL;
+	size_t cap_pinned_vol = 0;
+
+	void freeVolBuffers()
+	{
+		if (d_v) { cudaFree(d_v); d_v = NULL; cap_dv = 0; }
+		if (d_vout) { cudaFree(d_vout); d_vout = NULL; cap_dvout = 0; }
+	}
+
+	void freeSearchBuffer()
+	{
+		if (d_v_search) { cudaFree(d_v_search); d_v_search = NULL; cap_dv_search = 0; }
+	}
+
+	void freeAll()
+	{
+		freeVolBuffers();
+		freeSearchBuffer();
+		if (d_sin) { cudaFree(d_sin); d_sin = NULL; }
+		if (d_cos) { cudaFree(d_cos); d_cos = NULL; }
+		cap_tab = 0;
+		if (d_rise) { cudaFree(d_rise); d_rise = NULL; }
+		if (d_twist) { cudaFree(d_twist); d_twist = NULL; }
+		if (d_dev) { cudaFree(d_dev); d_dev = NULL; }
+		if (d_nvox) { cudaFree(d_nvox); d_nvox = NULL; }
+		cap_cand = 0;
+		if (h_pinned_vol) { cudaFreeHost(h_pinned_vol); h_pinned_vol = NULL; cap_pinned_vol = 0; }
+	}
+
+	bool ensureImposeVol(size_t vol_bytes, size_t extra_bytes)
+	{
+		if (cap_dv >= vol_bytes && cap_dvout >= vol_bytes)
+			return true;
+		freeVolBuffers();
+		size_t free_b = 0, total_b = 0;
+		if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+		    free_b < 2 * vol_bytes + extra_bytes + (64ULL << 20))
+		{
+			cudaGetLastError();
+			return false;
+		}
+		if (cudaMalloc(&d_v, vol_bytes) != cudaSuccess ||
+		    cudaMalloc(&d_vout, vol_bytes) != cudaSuccess)
+		{
+			cudaGetLastError();
+			freeVolBuffers();
+			return false;
+		}
+		cap_dv = vol_bytes;
+		cap_dvout = vol_bytes;
+		return true;
+	}
+
+	bool ensureSearchVol(size_t vol_bytes, size_t extra_bytes)
+	{
+		if (cap_dv_search >= vol_bytes)
+			return true;
+		freeSearchBuffer();
+		size_t free_b = 0, total_b = 0;
+		if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+		    free_b < vol_bytes + extra_bytes + (64ULL << 20))
+		{
+			cudaGetLastError();
+			return false;
+		}
+		if (cudaMalloc(&d_v_search, vol_bytes) != cudaSuccess)
+		{
+			cudaGetLastError();
+			freeSearchBuffer();
+			return false;
+		}
+		cap_dv_search = vol_bytes;
+		return true;
+	}
+
+	bool ensureTab(size_t tab_bytes)
+	{
+		if (cap_tab >= tab_bytes)
+			return true;
+		if (d_sin) { cudaFree(d_sin); d_sin = NULL; }
+		if (d_cos) { cudaFree(d_cos); d_cos = NULL; }
+		cap_tab = 0;
+		if (cudaMalloc(&d_sin, tab_bytes) != cudaSuccess ||
+		    cudaMalloc(&d_cos, tab_bytes) != cudaSuccess)
+		{
+			cudaGetLastError();
+			if (d_sin) { cudaFree(d_sin); d_sin = NULL; }
+			if (d_cos) { cudaFree(d_cos); d_cos = NULL; }
+			return false;
+		}
+		cap_tab = tab_bytes;
+		return true;
+	}
+
+	bool ensureCand(size_t n_cand)
+	{
+		if (cap_cand >= n_cand)
+			return true;
+		if (d_rise) { cudaFree(d_rise); d_rise = NULL; }
+		if (d_twist) { cudaFree(d_twist); d_twist = NULL; }
+		if (d_dev) { cudaFree(d_dev); d_dev = NULL; }
+		if (d_nvox) { cudaFree(d_nvox); d_nvox = NULL; }
+		cap_cand = 0;
+		const size_t alloc_n = std::max<size_t>(n_cand, 256);
+		if (cudaMalloc(&d_rise, alloc_n * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&d_twist, alloc_n * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&d_dev, alloc_n * sizeof(double)) != cudaSuccess ||
+		    cudaMalloc(&d_nvox, alloc_n * sizeof(int)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			if (d_rise) { cudaFree(d_rise); d_rise = NULL; }
+			if (d_twist) { cudaFree(d_twist); d_twist = NULL; }
+			if (d_dev) { cudaFree(d_dev); d_dev = NULL; }
+			if (d_nvox) { cudaFree(d_nvox); d_nvox = NULL; }
+			return false;
+		}
+		cap_cand = alloc_n;
+		return true;
+	}
+
+	double *tryGetPinnedVol(size_t vol_bytes)
+	{
+		if (vol_bytes > kHelixPersistVolCapBytes)
+			return NULL;
+		if (cap_pinned_vol >= vol_bytes)
+			return h_pinned_vol;
+		if (h_pinned_vol)
+		{
+			cudaFreeHost(h_pinned_vol);
+			h_pinned_vol = NULL;
+			cap_pinned_vol = 0;
+		}
+		if (cudaHostAlloc(&h_pinned_vol, vol_bytes, cudaHostAllocDefault) != cudaSuccess)
+		{
+			cudaGetLastError();
+			h_pinned_vol = NULL;
+			cap_pinned_vol = 0;
+			return NULL;
+		}
+		cap_pinned_vol = vol_bytes;
+		return h_pinned_vol;
+	}
+};
+
+struct HelixSymScratchPool
+{
+	std::mutex mu;
+	std::vector<std::unique_ptr<HelixSymScratchDevice>> slots;
+
+	HelixSymScratchDevice *acquire(int dev_id)
+	{
+		std::lock_guard<std::mutex> lk(mu);
+		for (size_t i = 0; i < slots.size(); i++)
+		{
+			if (slots[i]->dev_id == dev_id && !slots[i]->in_use && !slots[i]->pending_free)
+			{
+				slots[i]->in_use = true;
+				return slots[i].get();
+			}
+		}
+		std::unique_ptr<HelixSymScratchDevice> entry(new HelixSymScratchDevice());
+		entry->dev_id = dev_id;
+		entry->in_use = true;
+		HelixSymScratchDevice *ptr = entry.get();
+		slots.push_back(std::move(entry));
+		return ptr;
+	}
+
+	void releaseSlot(HelixSymScratchDevice *slot)
+	{
+		if (slot == NULL)
+			return;
+		std::unique_ptr<HelixSymScratchDevice> to_delete;
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			for (size_t i = 0; i < slots.size(); i++)
+			{
+				if (slots[i].get() == slot)
+				{
+					if (slots[i]->pending_free)
+					{
+						to_delete = std::move(slots[i]);
+						slots.erase(slots.begin() + (std::ptrdiff_t)i);
+					}
+					else
+					{
+						slots[i]->in_use = false;
+					}
+					break;
+				}
+			}
+		}
+		if (to_delete && isCudaRuntimeAlive())
+		{
+			ScopedHelixDeviceGuard guard(to_delete->dev_id);
+			if (guard.valid)
+				to_delete->freeAll();
+		}
+	}
+
+	void releaseDevice(int dev_id)
+	{
+		std::vector<std::unique_ptr<HelixSymScratchDevice>> to_delete;
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			std::vector<std::unique_ptr<HelixSymScratchDevice>> keep;
+			keep.reserve(slots.size());
+			for (size_t i = 0; i < slots.size(); i++)
+			{
+				if (dev_id < 0 || slots[i]->dev_id == dev_id)
+				{
+					if (slots[i]->in_use)
+					{
+						slots[i]->pending_free = true;
+						keep.push_back(std::move(slots[i]));
+					}
+					else
+					{
+						to_delete.push_back(std::move(slots[i]));
+					}
+				}
+				else
+				{
+					keep.push_back(std::move(slots[i]));
+				}
+			}
+			slots.swap(keep);
+		}
+		if (to_delete.empty() || !isCudaRuntimeAlive())
+			return;
+		int prev_dev = -1;
+		const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+		for (size_t i = 0; i < to_delete.size(); i++)
+		{
+			if (to_delete[i]->dev_id >= 0)
+				cudaSetDevice(to_delete[i]->dev_id);
+			to_delete[i]->freeAll();
+		}
+		if (have_prev && prev_dev >= 0)
+			cudaSetDevice(prev_dev);
+		cudaGetLastError();
+	}
+
+	~HelixSymScratchPool()
+	{
+		releaseDevice(-1);
+	}
+};
+
+HelixMaskScratchCache &getGlobalMaskScratch()
+{
+	static HelixMaskScratchCache cache;
+	return cache;
+}
+
+HelixSymScratchPool &getGlobalSymScratchPool()
+{
+	static HelixSymScratchPool pool;
+	return pool;
+}
+
+struct ScopedHelixSymSlot
+{
+	HelixSymScratchDevice *slot = NULL;
+	explicit ScopedHelixSymSlot(int dev_id)
+		: slot(getGlobalSymScratchPool().acquire(dev_id))
+	{}
+	~ScopedHelixSymSlot()
+	{
+		if (slot != NULL)
+			getGlobalSymScratchPool().releaseSlot(slot);
+	}
+	ScopedHelixSymSlot(const ScopedHelixSymSlot &) = delete;
+	ScopedHelixSymSlot &operator=(const ScopedHelixSymSlot &) = delete;
+};
+
+bool uploadRfloatVolToDeviceFP64(
+	double *d_dst,
+	const RFLOAT *h_src,
+	size_t nvox,
+	HelixSymScratchDevice &scratch)
+{
+	const size_t vol_bytes = nvox * sizeof(double);
+	double *pinned = scratch.tryGetPinnedVol(vol_bytes);
+	if (pinned != NULL)
+	{
+#ifndef RELION_SINGLE_PRECISION
+		std::memcpy(pinned, h_src, vol_bytes);
+#else
+		for (size_t idx = 0; idx < nvox; idx++) pinned[idx] = (double)h_src[idx];
+#endif
+		return cudaMemcpy(d_dst, pinned, vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+	}
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpy(d_dst, h_src, vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+#else
+	std::unique_ptr<double[]> tmp(new double[nvox]);
+	for (size_t idx = 0; idx < nvox; idx++) tmp[idx] = (double)h_src[idx];
+	return cudaMemcpy(d_dst, tmp.get(), vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+#endif
+}
+
+bool downloadDeviceFP64ToRfloatVol(
+	RFLOAT *h_dst,
+	const double *d_src,
+	size_t nvox,
+	HelixSymScratchDevice &scratch)
+{
+	const size_t vol_bytes = nvox * sizeof(double);
+	double *pinned = scratch.tryGetPinnedVol(vol_bytes);
+	if (pinned != NULL)
+	{
+		if (cudaMemcpy(pinned, d_src, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+			return false;
+#ifndef RELION_SINGLE_PRECISION
+		std::memcpy(h_dst, pinned, vol_bytes);
+#else
+		for (size_t idx = 0; idx < nvox; idx++) h_dst[idx] = (RFLOAT)pinned[idx];
+#endif
+		return true;
+	}
+#ifndef RELION_SINGLE_PRECISION
+	return cudaMemcpy(h_dst, d_src, vol_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+#else
+	std::unique_ptr<double[]> tmp(new double[nvox]);
+	if (cudaMemcpy(tmp.get(), d_src, vol_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+		return false;
+	for (size_t idx = 0; idx < nvox; idx++) h_dst[idx] = (RFLOAT)tmp[idx];
+	return true;
+#endif
+}
+
 // =========================================================================
-// 1. GPU softMaskOutsideMapForHelix (2D single-block fused 2-pass + 3D multi-block)
+// 1. GPU softMaskOutsideMapForHelix (Multi-Block 2D & 3D deterministic FP64)
 // =========================================================================
 
 template <typename T>
-__global__ void k_softMaskHelix2DFused(
+__global__ void k_softMaskHelix2DPass1(
+	const T * __restrict__ d_img,
+	int xdim, int ydim,
+	int startx, int starty,
+	HelixMat9 m,
+	double D1, double D2, double cosine_width,
+	double * __restrict__ d_partials,
+	int nblocks)
+{
+	const int tid = (int)threadIdx.x;
+	const size_t npix = (size_t)xdim * (size_t)ydim;
+	const size_t gidx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)tid;
+	const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+	const double inv_cw = (cosine_width > 0.0) ? (PI / cosine_width) : 0.0;
+
+	double l_bg = 0.0;
+	double l_w = 0.0;
+	for (size_t idx = gidx; idx < npix; idx += stride)
+	{
+		const int yi = (int)(idx / (size_t)xdim);
+		const int xi = (int)(idx - (size_t)yi * (size_t)xdim);
+		const double i = (double)(yi + starty);
+		const double j = (double)(xi + startx);
+		const double yp = m.a[3] * j + m.a[4] * i;
+		const double d = fabs(yp);
+		if (d > D2)
+		{
+			l_bg += (double)d_img[idx];
+			l_w += 1.0;
+		}
+		else if (d > D1)
+		{
+			const double nw = 0.5 + 0.5 * cos((D2 - d) * inv_cw);
+			l_bg += nw * (double)d_img[idx];
+			l_w += nw;
+		}
+	}
+
+	__shared__ double s_bg[256];
+	__shared__ double s_w[256];
+	s_bg[tid] = l_bg;
+	s_w[tid] = l_w;
+	__syncthreads();
+	for (int s = 128; s > 0; s >>= 1)
+	{
+		if (tid < s)
+		{
+			s_bg[tid] += s_bg[tid + s];
+			s_w[tid] += s_w[tid + s];
+		}
+		__syncthreads();
+	}
+	if (tid == 0)
+	{
+		d_partials[blockIdx.x] = s_bg[0];
+		d_partials[nblocks + blockIdx.x] = s_w[0];
+	}
+}
+
+template <typename T>
+__global__ void k_softMaskHelix2DPass2(
 	T * __restrict__ d_img,
 	const T * __restrict__ d_rand,
+	const double * __restrict__ d_partials,
+	int nblocks,
 	int xdim, int ydim,
 	int startx, int starty,
 	HelixMat9 m,
 	double R1, double R2, double D1, double D2, double cosine_width)
 {
 	const int tid = (int)threadIdx.x;
-	const int nthreads = (int)blockDim.x;
-	const int npix = xdim * ydim;
+	const size_t npix = (size_t)xdim * (size_t)ydim;
+	const size_t gidx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)tid;
+	const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
 	const double inv_cw = (cosine_width > 0.0) ? (PI / cosine_width) : 0.0;
 
-	__shared__ double s_bg[512];
-	__shared__ double s_w[512];
+	__shared__ double s_bg[256];
+	__shared__ double s_w[256];
 	__shared__ double s_bg_avg;
 
 	if (d_rand == NULL)
 	{
-		double l_bg = 0.0;
-		double l_w = 0.0;
-		for (int idx = tid; idx < npix; idx += nthreads)
+		double b_bg = 0.0, b_w = 0.0;
+		for (int b = tid; b < nblocks; b += 256)
 		{
-			const int yi = idx / xdim;
-			const int xi = idx - yi * xdim;
-			const double i = (double)(yi + starty);
-			const double j = (double)(xi + startx);
-			const double yp = m.a[3] * j + m.a[4] * i;
-			const double d = fabs(yp);
-			if (d > D2)
-			{
-				l_bg += (double)d_img[idx];
-				l_w += 1.0;
-			}
-			else if (d > D1)
-			{
-				const double nw = 0.5 + 0.5 * cos((D2 - d) * inv_cw);
-				l_bg += nw * (double)d_img[idx];
-				l_w += nw;
-			}
+			b_bg += d_partials[b];
+			b_w  += d_partials[nblocks + b];
 		}
-		s_bg[tid] = l_bg;
-		s_w[tid] = l_w;
+		s_bg[tid] = b_bg;
+		s_w[tid] = b_w;
 		__syncthreads();
-		for (int s = nthreads >> 1; s > 0; s >>= 1)
+		for (int s = 128; s > 0; s >>= 1)
 		{
 			if (tid < s)
 			{
@@ -122,18 +633,17 @@ __global__ void k_softMaskHelix2DFused(
 			s_bg_avg = (s_w[0] >= 1e-5) ? (s_bg[0] / s_w[0]) : 0.0;
 		__syncthreads();
 	}
-	else if (tid == 0)
+	else
 	{
-		s_bg_avg = 0.0;
-	}
-	if (d_rand != NULL)
+		if (tid == 0) s_bg_avg = 0.0;
 		__syncthreads();
+	}
 
 	const double bg_avg = s_bg_avg;
-	for (int idx = tid; idx < npix; idx += nthreads)
+	for (size_t idx = gidx; idx < npix; idx += stride)
 	{
-		const int yi = idx / xdim;
-		const int xi = idx - yi * xdim;
+		const int yi = (int)(idx / (size_t)xdim);
+		const int xi = (int)(idx - (size_t)yi * (size_t)xdim);
 		const double i = (double)(yi + starty);
 		const double j = (double)(xi + startx);
 		const double yp = m.a[3] * j + m.a[4] * i;
@@ -166,7 +676,8 @@ __global__ void k_softMaskHelix3DPass1(
 	int startx, int starty, int startz,
 	HelixMat9 m,
 	double D1, double D2, double cosine_width,
-	double * __restrict__ d_accum)
+	double * __restrict__ d_partials,
+	int nblocks)
 {
 	const int tid = (int)threadIdx.x;
 	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
@@ -217,8 +728,8 @@ __global__ void k_softMaskHelix3DPass1(
 	}
 	if (tid == 0)
 	{
-		relion_atomicAdd_double(&d_accum[0], s_bg[0]);
-		relion_atomicAdd_double(&d_accum[1], s_w[0]);
+		d_partials[blockIdx.x] = s_bg[0];
+		d_partials[nblocks + blockIdx.x] = s_w[0];
 	}
 }
 
@@ -226,20 +737,55 @@ template <typename T>
 __global__ void k_softMaskHelix3DPass2(
 	T * __restrict__ d_img,
 	const T * __restrict__ d_rand,
-	const double * __restrict__ d_accum,
+	const double * __restrict__ d_partials,
+	int nblocks,
 	int xdim, int ydim, int zdim,
 	int startx, int starty, int startz,
 	HelixMat9 m,
 	double R1, double R2, double D1, double D2, double cosine_width)
 {
+	const int tid = (int)threadIdx.x;
 	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
 	const size_t xy = (size_t)xdim * (size_t)ydim;
-	const size_t gidx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+	const size_t gidx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)tid;
 	const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
 	const double inv_cw = (cosine_width > 0.0) ? (PI / cosine_width) : 0.0;
-	const double bg_avg = (d_rand == NULL && d_accum != NULL && d_accum[1] >= 1e-5)
-		? (d_accum[0] / d_accum[1]) : 0.0;
 
+	__shared__ double s_bg[256];
+	__shared__ double s_w[256];
+	__shared__ double s_bg_avg;
+
+	if (d_rand == NULL)
+	{
+		double b_bg = 0.0, b_w = 0.0;
+		for (int b = tid; b < nblocks; b += 256)
+		{
+			b_bg += d_partials[b];
+			b_w  += d_partials[nblocks + b];
+		}
+		s_bg[tid] = b_bg;
+		s_w[tid] = b_w;
+		__syncthreads();
+		for (int s = 128; s > 0; s >>= 1)
+		{
+			if (tid < s)
+			{
+				s_bg[tid] += s_bg[tid + s];
+				s_w[tid] += s_w[tid + s];
+			}
+			__syncthreads();
+		}
+		if (tid == 0)
+			s_bg_avg = (s_w[0] >= 1e-5) ? (s_bg[0] / s_w[0]) : 0.0;
+		__syncthreads();
+	}
+	else
+	{
+		if (tid == 0) s_bg_avg = 0.0;
+		__syncthreads();
+	}
+
+	const double bg_avg = s_bg_avg;
 	for (size_t idx = gidx; idx < nvox; idx += stride)
 	{
 		const int zi = (int)(idx / xy);
@@ -280,49 +826,92 @@ bool launchSoftMaskHelixImpl(
 	int startx, int starty, int startz,
 	const double a[9],
 	double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr)
+	void *cuda_stream_ptr,
+	double *d_partials_ext)
 {
 	if (!d_img || xdim <= 0 || ydim <= 0 || zdim <= 0)
 		return false;
 	cudaStream_t stream = (cuda_stream_ptr != NULL) ? *reinterpret_cast<cudaStream_t *>(cuda_stream_ptr) : (cudaStream_t)0;
+
 	HelixMat9 m;
 	for (int t = 0; t < 9; t++) m.a[t] = a[t];
 
 	if (zdim == 1)
 	{
-		k_softMaskHelix2DFused<T><<<1, 512, 0, stream>>>(
-			d_img, d_random_img, xdim, ydim, startx, starty, m,
+		const size_t npix = (size_t)xdim * (size_t)ydim;
+		int grid = (int)((npix + 255) / 256);
+		if (grid < 1) grid = 1;
+		if (grid > kHelixMaskMaxBlocks2D) grid = kHelixMaskMaxBlocks2D;
+
+		if (d_random_img == NULL && d_partials_ext == NULL)
+		{
+			int cur_dev = 0;
+			if (cudaGetDevice(&cur_dev) != cudaSuccess)
+				return false;
+			HelixMaskScratchCache &cache = getGlobalMaskScratch();
+			std::lock_guard<std::mutex> lk(cache.mu);
+			double *d_partials = cache.getPartialsLocked(cur_dev, stream);
+			if (d_partials == NULL)
+				return false;
+			k_softMaskHelix2DPass1<T><<<grid, 256, 0, stream>>>(
+				d_img, xdim, ydim, startx, starty, m,
+				D1, D2, cosine_width, d_partials, grid);
+			k_softMaskHelix2DPass2<T><<<grid, 256, 0, stream>>>(
+				d_img, d_random_img, d_partials, grid,
+				xdim, ydim, startx, starty, m,
+				R1, R2, D1, D2, cosine_width);
+			return cudaGetLastError() == cudaSuccess;
+		}
+
+		if (d_random_img == NULL)
+		{
+			k_softMaskHelix2DPass1<T><<<grid, 256, 0, stream>>>(
+				d_img, xdim, ydim, startx, starty, m,
+				D1, D2, cosine_width, d_partials_ext, grid);
+		}
+		k_softMaskHelix2DPass2<T><<<grid, 256, 0, stream>>>(
+			d_img, d_random_img, d_partials_ext, grid,
+			xdim, ydim, startx, starty, m,
 			R1, R2, D1, D2, cosine_width);
 		return cudaGetLastError() == cudaSuccess;
 	}
 
 	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
 	int grid = (int)((nvox + 255) / 256);
-	if (grid > 1024) grid = 1024;
-	double *d_accum = NULL;
-	if (d_random_img == NULL)
+	if (grid < 1) grid = 1;
+	if (grid > kHelixMaskMaxBlocks3D) grid = kHelixMaskMaxBlocks3D;
+
+	if (d_random_img == NULL && d_partials_ext == NULL)
 	{
-		if (cudaMalloc(&d_accum, 2 * sizeof(double)) != cudaSuccess)
+		int cur_dev = 0;
+		if (cudaGetDevice(&cur_dev) != cudaSuccess)
 			return false;
-		if (cudaMemsetAsync(d_accum, 0, 2 * sizeof(double), stream) != cudaSuccess)
-		{
-			cudaFree(d_accum);
+		HelixMaskScratchCache &cache = getGlobalMaskScratch();
+		std::lock_guard<std::mutex> lk(cache.mu);
+		double *d_partials = cache.getPartialsLocked(cur_dev, stream);
+		if (d_partials == NULL)
 			return false;
-		}
 		k_softMaskHelix3DPass1<T><<<grid, 256, 0, stream>>>(
 			d_img, xdim, ydim, zdim, startx, starty, startz, m,
-			D1, D2, cosine_width, d_accum);
+			D1, D2, cosine_width, d_partials, grid);
+		k_softMaskHelix3DPass2<T><<<grid, 256, 0, stream>>>(
+			d_img, d_random_img, d_partials, grid,
+			xdim, ydim, zdim, startx, starty, startz, m,
+			R1, R2, D1, D2, cosine_width);
+		return cudaGetLastError() == cudaSuccess;
+	}
+
+	if (d_random_img == NULL)
+	{
+		k_softMaskHelix3DPass1<T><<<grid, 256, 0, stream>>>(
+			d_img, xdim, ydim, zdim, startx, starty, startz, m,
+			D1, D2, cosine_width, d_partials_ext, grid);
 	}
 	k_softMaskHelix3DPass2<T><<<grid, 256, 0, stream>>>(
-		d_img, d_random_img, d_accum, xdim, ydim, zdim, startx, starty, startz, m,
+		d_img, d_random_img, d_partials_ext, grid,
+		xdim, ydim, zdim, startx, starty, startz, m,
 		R1, R2, D1, D2, cosine_width);
-	cudaError_t err = cudaGetLastError();
-	if (d_accum != NULL)
-	{
-		cudaStreamSynchronize(stream);
-		cudaFree(d_accum);
-	}
-	return err == cudaSuccess;
+	return cudaGetLastError() == cudaSuccess;
 }
 
 // =========================================================================
@@ -701,26 +1290,34 @@ __global__ void k_applyHelicalSymmetry3DFP64(
 
 } // anonymous namespace
 
+void releaseHelixDeviceCaches(int dev_id)
+{
+	getGlobalMaskScratch().release(dev_id);
+	getGlobalSymScratchPool().releaseDevice(dev_id);
+}
+
 bool cudaSoftMaskOutsideMapForHelixF32(
 	float *d_img, const float *d_random_img,
 	int xdim, int ydim, int zdim, int startx, int starty, int startz,
 	const double a[9], double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr)
+	void *cuda_stream_ptr,
+	double *d_partials_ext)
 {
 	return launchSoftMaskHelixImpl<float>(
 		d_img, d_random_img, xdim, ydim, zdim, startx, starty, startz,
-		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr);
+		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr, d_partials_ext);
 }
 
 bool cudaSoftMaskOutsideMapForHelixF64(
 	double *d_img, const double *d_random_img,
 	int xdim, int ydim, int zdim, int startx, int starty, int startz,
 	const double a[9], double R1, double R2, double D1, double D2, double cosine_width,
-	void *cuda_stream_ptr)
+	void *cuda_stream_ptr,
+	double *d_partials_ext)
 {
 	return launchSoftMaskHelixImpl<double>(
 		d_img, d_random_img, xdim, ydim, zdim, startx, starty, startz,
-		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr);
+		a, R1, R2, D1, D2, cosine_width, cuda_stream_ptr, d_partials_ext);
 }
 
 bool cudaImposeHelicalSymmetryInRealSpaceFP64(
@@ -743,13 +1340,18 @@ bool cudaImposeHelicalSymmetryInRealSpaceFP64(
 	if (!guard.valid)
 		return false;
 
+	int cur_dev = 0;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return false;
+
 	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
 	const size_t vol_bytes = nvox * sizeof(double);
 	const int rec_len = 2 + (int)std::ceil(((double)zdim + 2.0) / rise_pix);
 	const size_t tab_bytes = (size_t)rec_len * sizeof(double);
 
-	size_t free_b = 0, total_b = 0;
-	if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < 2 * vol_bytes + 2 * tab_bytes + (64ULL << 20))
+	ScopedHelixSymSlot slot_guard(cur_dev);
+	HelixSymScratchDevice &scratch = *slot_guard.slot;
+	if (!scratch.ensureImposeVol(vol_bytes, 2 * tab_bytes) || !scratch.ensureTab(tab_bytes))
 		return false;
 
 	std::vector<double> h_sin((size_t)rec_len), h_cos((size_t)rec_len);
@@ -760,33 +1362,18 @@ bool cudaImposeHelicalSymmetryInRealSpaceFP64(
 		h_cos[id] = std::cos(ang);
 	}
 
-	double *d_v = NULL, *d_vout = NULL, *d_sin = NULL, *d_cos = NULL;
-	bool ok = (cudaMalloc(&d_v, vol_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_vout, vol_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_sin, tab_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_cos, tab_bytes) == cudaSuccess);
-
+	bool ok = uploadRfloatVolToDeviceFP64(scratch.d_v, h_v_in, nvox, scratch);
 	if (ok)
 	{
-#ifndef RELION_SINGLE_PRECISION
-		ok = (cudaMemcpy(d_v, h_v_in, vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-#else
-		std::unique_ptr<double[]> tmp(new double[nvox]);
-		for (size_t idx = 0; idx < nvox; idx++) tmp[idx] = (double)h_v_in[idx];
-		ok = (cudaMemcpy(d_v, tmp.get(), vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-#endif
-	}
-	if (ok)
-	{
-		ok = (cudaMemcpy(d_sin, h_sin.data(), tab_bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
-		     (cudaMemcpy(d_cos, h_cos.data(), tab_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+		ok = (cudaMemcpy(scratch.d_sin, h_sin.data(), tab_bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
+		     (cudaMemcpy(scratch.d_cos, h_cos.data(), tab_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
 	}
 	if (ok)
 	{
 		const int threads = 256;
 		const unsigned int blocks = (unsigned int)((nvox + (size_t)threads - 1) / (size_t)threads);
 		k_imposeHelicalSymRealSpaceFP64<<<blocks, threads>>>(
-			d_v, d_vout, d_sin, d_cos, rec_len,
+			scratch.d_v, scratch.d_vout, scratch.d_sin, scratch.d_cos, rec_len,
 			xdim, ydim, zdim, startx, starty, startz,
 			r_min, r_max, d_min, d_max, D_min, D_max,
 			z_min, z_max, rise_pix, cosine_width_pix);
@@ -794,22 +1381,186 @@ bool cudaImposeHelicalSymmetryInRealSpaceFP64(
 	}
 	if (ok)
 	{
-#ifndef RELION_SINGLE_PRECISION
-		ok = (cudaMemcpy(h_v_out, d_vout, vol_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-#else
-		std::unique_ptr<double[]> tmp(new double[nvox]);
-		ok = (cudaMemcpy(tmp.get(), d_vout, vol_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-		if (ok)
-		{
-			for (size_t idx = 0; idx < nvox; idx++) h_v_out[idx] = (RFLOAT)tmp[idx];
-		}
-#endif
+		ok = downloadDeviceFP64ToRfloatVol(h_v_out, scratch.d_vout, nvox, scratch);
 	}
 
-	if (d_cos) cudaFree(d_cos);
-	if (d_sin) cudaFree(d_sin);
-	if (d_vout) cudaFree(d_vout);
-	if (d_v) cudaFree(d_v);
+	if (vol_bytes > kHelixPersistVolCapBytes)
+		scratch.freeVolBuffers();
+	return ok;
+}
+
+struct CudaHelixSearchSession::Impl
+{
+	int dev_id = -1;
+	int xdim = 0, ydim = 0, zdim = 0;
+	int startx = 0, starty = 0, startz = 0;
+	size_t vol_bytes = 0;
+	double *d_v = NULL;
+	HelixSymScratchDevice *slot = NULL;
+	bool uses_scratch = false;
+	bool ready = false;
+};
+
+CudaHelixSearchSession::CudaHelixSearchSession() : impl_(NULL) {}
+
+CudaHelixSearchSession::~CudaHelixSearchSession()
+{
+	release();
+}
+
+bool CudaHelixSearchSession::isReady() const
+{
+	return impl_ != NULL && impl_->ready;
+}
+
+void CudaHelixSearchSession::release()
+{
+	if (!impl_)
+		return;
+	if (impl_->ready && isCudaRuntimeAlive())
+	{
+		ScopedHelixDeviceGuard guard(impl_->dev_id);
+		if (guard.valid)
+		{
+			if (impl_->uses_scratch)
+			{
+				if (impl_->slot != NULL && impl_->vol_bytes > kHelixPersistVolCapBytes)
+					impl_->slot->freeSearchBuffer();
+			}
+			else if (impl_->d_v != NULL)
+			{
+				cudaFree(impl_->d_v);
+			}
+		}
+	}
+	if (impl_->slot != NULL)
+	{
+		getGlobalSymScratchPool().releaseSlot(impl_->slot);
+		impl_->slot = NULL;
+	}
+	delete impl_;
+	impl_ = NULL;
+}
+
+bool CudaHelixSearchSession::init(
+	const RFLOAT *h_v_in,
+	int xdim, int ydim, int zdim,
+	int startx, int starty, int startz,
+	int gpu_dev_id)
+{
+	release();
+	if (!h_v_in || xdim <= 0 || ydim <= 0 || zdim <= 0)
+		return false;
+
+	ScopedHelixDeviceGuard guard(gpu_dev_id);
+	if (!guard.valid)
+		return false;
+
+	int cur_dev = 0;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return false;
+
+	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
+	const size_t vol_bytes = nvox * sizeof(double);
+	HelixSymScratchDevice *slot = getGlobalSymScratchPool().acquire(cur_dev);
+
+	double *d_v = NULL;
+	bool uses_scratch = false;
+	if (vol_bytes <= kHelixPersistVolCapBytes)
+	{
+		if (!slot->ensureSearchVol(vol_bytes, 64ULL * 1024ULL))
+		{
+			getGlobalSymScratchPool().releaseSlot(slot);
+			return false;
+		}
+		d_v = slot->d_v_search;
+		uses_scratch = true;
+	}
+	else
+	{
+		size_t free_b = 0, total_b = 0;
+		if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < vol_bytes + (64ULL << 20))
+		{
+			getGlobalSymScratchPool().releaseSlot(slot);
+			return false;
+		}
+		if (cudaMalloc(&d_v, vol_bytes) != cudaSuccess)
+		{
+			cudaGetLastError();
+			getGlobalSymScratchPool().releaseSlot(slot);
+			return false;
+		}
+	}
+
+	if (!uploadRfloatVolToDeviceFP64(d_v, h_v_in, nvox, *slot))
+	{
+		if (!uses_scratch)
+			cudaFree(d_v);
+		getGlobalSymScratchPool().releaseSlot(slot);
+		return false;
+	}
+
+	impl_ = new Impl();
+	impl_->dev_id = cur_dev;
+	impl_->xdim = xdim;
+	impl_->ydim = ydim;
+	impl_->zdim = zdim;
+	impl_->startx = startx;
+	impl_->starty = starty;
+	impl_->startz = startz;
+	impl_->vol_bytes = vol_bytes;
+	impl_->d_v = d_v;
+	impl_->slot = slot;
+	impl_->uses_scratch = uses_scratch;
+	impl_->ready = true;
+	return true;
+}
+
+bool CudaHelixSearchSession::evalBatch(
+	double r_min_pix, double r_max_pix,
+	int startZ, int finishZ,
+	const double *h_rise_pix,
+	const double *h_twist_deg,
+	int n_cand,
+	double *h_out_dev,
+	int *h_out_nr_vox)
+{
+	if (!impl_ || !impl_->ready || !impl_->slot || !h_rise_pix || !h_twist_deg || !h_out_dev || !h_out_nr_vox || n_cand <= 0)
+		return false;
+	for (int c = 0; c < n_cand; c++)
+	{
+		if (!std::isfinite(h_rise_pix[c]) || std::fabs(h_rise_pix[c]) < 1e-6 || !std::isfinite(h_twist_deg[c]))
+			return false;
+	}
+
+	ScopedHelixDeviceGuard guard(impl_->dev_id);
+	if (!guard.valid)
+		return false;
+
+	HelixSymScratchDevice &scratch = *impl_->slot;
+	if (!scratch.ensureCand((size_t)n_cand))
+		return false;
+
+	const size_t cand_d_bytes = (size_t)n_cand * sizeof(double);
+	const size_t cand_i_bytes = (size_t)n_cand * sizeof(int);
+
+	bool ok = (cudaMemcpy(scratch.d_rise, h_rise_pix, cand_d_bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
+	          (cudaMemcpy(scratch.d_twist, h_twist_deg, cand_d_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+	if (ok)
+	{
+		k_calcCCHelicalSymBatchFP64<<<(unsigned int)n_cand, 256>>>(
+			impl_->d_v, impl_->xdim, impl_->ydim, impl_->zdim,
+			impl_->startx, impl_->starty, impl_->startz,
+			r_min_pix, r_max_pix, startZ, finishZ,
+			scratch.d_rise, scratch.d_twist, n_cand,
+			scratch.d_dev, scratch.d_nvox);
+		ok = (cudaGetLastError() == cudaSuccess) && (cudaDeviceSynchronize() == cudaSuccess);
+	}
+	if (ok)
+	{
+		ok = (cudaMemcpy(h_out_dev, scratch.d_dev, cand_d_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) &&
+		     (cudaMemcpy(h_out_nr_vox, scratch.d_nvox, cand_i_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+	}
 	return ok;
 }
 
@@ -826,71 +1577,13 @@ bool cudaCalcCCofHelicalSymmetryBatchFP64(
 	int *h_out_nr_vox,
 	int gpu_dev_id)
 {
-	if (!h_v_in || !h_rise_pix || !h_twist_deg || !h_out_dev || !h_out_nr_vox ||
-	    n_cand <= 0 || xdim <= 0 || ydim <= 0 || zdim <= 0)
+	CudaHelixSearchSession session;
+	if (!session.init(h_v_in, xdim, ydim, zdim, startx, starty, startz, gpu_dev_id))
 		return false;
-	for (int c = 0; c < n_cand; c++)
-	{
-		if (!std::isfinite(h_rise_pix[c]) || std::fabs(h_rise_pix[c]) < 1e-6 || !std::isfinite(h_twist_deg[c]))
-			return false;
-	}
-
-	ScopedHelixDeviceGuard guard(gpu_dev_id);
-	if (!guard.valid)
-		return false;
-
-	const size_t nvox = (size_t)xdim * (size_t)ydim * (size_t)zdim;
-	const size_t vol_bytes = nvox * sizeof(double);
-	const size_t cand_d_bytes = (size_t)n_cand * sizeof(double);
-	const size_t cand_i_bytes = (size_t)n_cand * sizeof(int);
-
-	size_t free_b = 0, total_b = 0;
-	if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < vol_bytes + 3 * cand_d_bytes + (64ULL << 20))
-		return false;
-
-	double *d_v = NULL, *d_rise = NULL, *d_twist = NULL, *d_dev = NULL;
-	int *d_nvox = NULL;
-	bool ok = (cudaMalloc(&d_v, vol_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_rise, cand_d_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_twist, cand_d_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_dev, cand_d_bytes) == cudaSuccess) &&
-	          (cudaMalloc(&d_nvox, cand_i_bytes) == cudaSuccess);
-
-	if (ok)
-	{
-#ifndef RELION_SINGLE_PRECISION
-		ok = (cudaMemcpy(d_v, h_v_in, vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-#else
-		std::unique_ptr<double[]> tmp(new double[nvox]);
-		for (size_t idx = 0; idx < nvox; idx++) tmp[idx] = (double)h_v_in[idx];
-		ok = (cudaMemcpy(d_v, tmp.get(), vol_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-#endif
-	}
-	if (ok)
-	{
-		ok = (cudaMemcpy(d_rise, h_rise_pix, cand_d_bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
-		     (cudaMemcpy(d_twist, h_twist_deg, cand_d_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-	}
-	if (ok)
-	{
-		k_calcCCHelicalSymBatchFP64<<<(unsigned int)n_cand, 256>>>(
-			d_v, xdim, ydim, zdim, startx, starty, startz,
-			r_min_pix, r_max_pix, startZ, finishZ,
-			d_rise, d_twist, n_cand, d_dev, d_nvox);
-		ok = (cudaGetLastError() == cudaSuccess) && (cudaDeviceSynchronize() == cudaSuccess);
-	}
-	if (ok)
-	{
-		ok = (cudaMemcpy(h_out_dev, d_dev, cand_d_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) &&
-		     (cudaMemcpy(h_out_nr_vox, d_nvox, cand_i_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-	}
-
-	if (d_nvox) cudaFree(d_nvox);
-	if (d_dev) cudaFree(d_dev);
-	if (d_twist) cudaFree(d_twist);
-	if (d_rise) cudaFree(d_rise);
-	if (d_v) cudaFree(d_v);
-	return ok;
+	return session.evalBatch(
+		r_min_pix, r_max_pix, startZ, finishZ,
+		h_rise_pix, h_twist_deg, n_cand,
+		h_out_dev, h_out_nr_vox);
 }
 
 bool cudaApplyHelicalSymmetry3D(

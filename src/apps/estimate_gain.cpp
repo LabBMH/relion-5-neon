@@ -18,13 +18,18 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <algorithm>
 #include <iostream>
+#include <vector>
+#include <memory>
+#include <exception>
 #include <omp.h>
 
 #include <src/time.h>
 #include <src/metadata_table.h>
 #include <src/args.h>
 #include <src/image.h>
+#include <src/neon_env.h>
 
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/renderEER.h>
@@ -114,11 +119,25 @@ class estimate_gain
 		}
 
 		std::cout << "The size of the input: NY = " << ny << " NX = " << nx << std::endl;
-		
-		for (int i = 0; i < n_threads; i++)
+
+		const bool use_opt = neon_env::flag("RELION_ESTIMATE_GAIN_OPT", true);
+
+		if (use_opt)
 		{
-			Isums[i]().resize(ny, nx);
-			Isums[i]().initZeros(ny, nx);
+			#pragma omp parallel for schedule(static, 1) num_threads(n_threads)
+			for (int i = 0; i < n_threads; i++)
+			{
+				Isums[i]().resize(ny, nx);
+				Isums[i]().initZeros(ny, nx);
+			}
+		}
+		else
+		{
+			for (int i = 0; i < n_threads; i++)
+			{
+				Isums[i]().resize(ny, nx);
+				Isums[i]().initZeros(ny, nx);
+			}
 		}
 
 		std::cout << "Summing frames ... " << std::endl;
@@ -129,88 +148,254 @@ class estimate_gain
 		else
 			init_progress_bar(MDin.numberOfObjects());
 
-		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
+		// PERF-17(1): Persistent per-thread scratch buffers + movie-level parallelism for EER
+		// eliminates per-movie malloc/munmap TLB shootdowns, cuts EER memset + FP64 accumulation
+		// bandwidth by n_threads x, and fuses the final thread merge into a single pass.
+		std::vector<MultidimArray<unsigned short>> eer_bufs;
+		std::vector<Image<RFLOAT>> frame_bufs;
+		if (use_opt)
 		{
-			MDin.getValue(EMDL_MICROGRAPH_MOVIE_NAME, fn_img);
+			eer_bufs.resize(n_threads);
+			frame_bufs.resize(n_threads);
+		}
 
-			int n_frames;
-			if (!EERRenderer::isEER(fn_img))
+		bool handled_eer_movie_parallel = false;
+		if (use_opt && n_threads > 1 && n_total_movies >= 2)
+		{
+			std::vector<FileName> all_fns;
+			all_fns.reserve(n_total_movies);
+			bool all_eer = true;
+			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
 			{
-				Ihead.read(fn_img, false, -1, false, true);
-				n_frames = NSIZE(Ihead());
-				
-				if (ny != YSIZE(Ihead()) || nx != XSIZE(Ihead()))
-				{
-					std::cerr << "The size of the movie " + fn_img + " does not much the size of the others. Skipped." << std::endl;
-					continue;
-				}
-
-				#pragma omp parallel for num_threads(n_threads)
-				for (int iframe = 0; iframe < n_frames; iframe++)
-				{
-					Image<RFLOAT> Iframe;
-					Iframe.read(fn_img, true, iframe, false, true); // mmap false, is_2D true
-					const int tid = omp_get_thread_num();
-					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Iframe())
-					{
-						DIRECT_MULTIDIM_ELEM(Isums[tid](), n) += DIRECT_MULTIDIM_ELEM(Iframe(), n);
-					}
-				}
-			}
-			else
-			{
-				EERRenderer renderer;
-				renderer.read(fn_img, eer_upsampling);
-				n_frames = renderer.getNFrames();
-				
-				if (ny != renderer.getHeight() || nx != renderer.getWidth())
-				{
-					std::cerr << "The size of the movie " + fn_img + " does not much the size of the others. Skipped." << std::endl;
-					continue;
-				}
-			
-				const int eer_grouping = (n_frames + n_threads - 1) / n_threads;
-				#pragma omp parallel for num_threads(n_threads)
-				for (int frame = 1; frame <= n_frames; frame += eer_grouping)
-				{
-					int frame_end = frame + eer_grouping - 1;
-					if (frame_end > n_frames)
-						frame_end = n_frames;	
-
-					const int tid = omp_get_thread_num();
-//					std::cout << " Thread " << tid << ": Rendering EER (hardware) frame " << frame << " to " << frame_end << std::endl;
-					MultidimArray<unsigned short> buf;
-					// unfortunately this function clears the buffer
-					renderer.renderFrames(frame, frame_end, buf); 
-					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(buf)
-					{
-						DIRECT_MULTIDIM_ELEM(Isums[tid](), n) += DIRECT_MULTIDIM_ELEM(buf, n);
-					}
-				}
+				MDin.getValue(EMDL_MICROGRAPH_MOVIE_NAME, fn_img);
+				all_fns.push_back(fn_img);
+				if (!EERRenderer::isEER(fn_img))
+					all_eer = false;
 			}
 
-			n_frames_used += n_frames;
-			n_movies_done++;
+			if (all_eer)
+			{
+				// Determine the exact prefix of movies matching Stock max_frames semantics
+				// (EERRenderer::read parses only headers; pixel data is deferred until lazyReadFrames).
+				std::vector<int> selected_idx;
+				selected_idx.reserve(all_fns.size());
+				if (max_frames <= 0)
+				{
+					for (int m = 0; m < (int)all_fns.size(); m++)
+						selected_idx.push_back(m);
+				}
+				else
+				{
+					long acc_frames = 0;
+					for (int m = 0; m < (int)all_fns.size(); m++)
+					{
+						EERRenderer hdr;
+						hdr.read(all_fns[m], eer_upsampling);
+						if (ny != hdr.getHeight() || nx != hdr.getWidth())
+						{
+							std::cerr << "The size of the movie " + all_fns[m] + " does not much the size of the others. Skipped." << std::endl;
+							continue;
+						}
+						selected_idx.push_back(m);
+						acc_frames += hdr.getNFrames();
+						if (acc_frames > max_frames)
+							break;
+					}
+				}
 
-			if (max_frames > 0 && n_frames_used > max_frames)
-				break;
+				if ((int)selected_idx.size() >= 2)
+				{
+					handled_eer_movie_parallel = true;
+					std::exception_ptr omp_exc = nullptr;
+					const int n_sel = (int)selected_idx.size();
+					const int par_thr = std::min(n_threads, n_sel);
+					const size_t npix = (size_t)ny * (size_t)nx;
 
-			if (max_frames > 0)
-				progress_bar(n_frames_used);
-			else
-				progress_bar(n_movies_done);
+					#pragma omp parallel for schedule(dynamic, 1) num_threads(par_thr)
+					for (int s = 0; s < n_sel; s++)
+					{
+						if (omp_exc) continue;
+						try
+						{
+							const FileName &fn_cur = all_fns[selected_idx[s]];
+							const int tid = omp_get_thread_num();
+							EERRenderer renderer;
+							renderer.read(fn_cur, eer_upsampling);
+							const int n_frames = renderer.getNFrames();
+							if (ny != renderer.getHeight() || nx != renderer.getWidth())
+							{
+								#pragma omp critical(estimate_gain_io)
+								{
+									std::cerr << "The size of the movie " + fn_cur + " does not much the size of the others. Skipped." << std::endl;
+								}
+								continue;
+							}
+
+							// Render up to 65535 hardware frames per call into persistent thread-local buffer
+							// (at most 1 electron/pixel/frame -> cannot overflow unsigned short).
+							RFLOAT *dst = MULTIDIM_ARRAY(Isums[tid]());
+							const int max_chunk = 65535;
+							for (int f0 = 1; f0 <= n_frames; f0 += max_chunk)
+							{
+								const int f1 = std::min(n_frames, f0 + max_chunk - 1);
+								renderer.renderFrames(f0, f1, eer_bufs[tid]);
+								const unsigned short *src = MULTIDIM_ARRAY(eer_bufs[tid]);
+								for (size_t n = 0; n < npix; n++)
+									dst[n] += (RFLOAT)src[n];
+							}
+
+							#pragma omp critical(estimate_gain_io)
+							{
+								n_frames_used += n_frames;
+								n_movies_done++;
+								if (max_frames > 0)
+									progress_bar(std::min((long)max_frames, n_frames_used));
+								else
+									progress_bar(n_movies_done);
+							}
+						}
+						catch (...)
+						{
+							#pragma omp critical(estimate_gain_exc)
+							{
+								if (!omp_exc) omp_exc = std::current_exception();
+							}
+						}
+					}
+					if (omp_exc)
+						std::rethrow_exception(omp_exc);
+				}
+			}
+		}
+
+		if (!handled_eer_movie_parallel)
+		{
+			FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDin)
+			{
+				MDin.getValue(EMDL_MICROGRAPH_MOVIE_NAME, fn_img);
+
+				int n_frames;
+				if (!EERRenderer::isEER(fn_img))
+				{
+					Ihead.read(fn_img, false, -1, false, true);
+					n_frames = NSIZE(Ihead());
+					
+					if (ny != YSIZE(Ihead()) || nx != XSIZE(Ihead()))
+					{
+						std::cerr << "The size of the movie " + fn_img + " does not much the size of the others. Skipped." << std::endl;
+						continue;
+					}
+
+					#pragma omp parallel for num_threads(n_threads)
+					for (int iframe = 0; iframe < n_frames; iframe++)
+					{
+						const int tid = omp_get_thread_num();
+						if (use_opt)
+						{
+							frame_bufs[tid].read(fn_img, true, iframe, false, true); // mmap false, is_2D true
+							const size_t npix = MULTIDIM_SIZE(frame_bufs[tid]());
+							RFLOAT *dst = MULTIDIM_ARRAY(Isums[tid]());
+							const RFLOAT *src = MULTIDIM_ARRAY(frame_bufs[tid]());
+							for (size_t n = 0; n < npix; n++)
+								dst[n] += src[n];
+						}
+						else
+						{
+							Image<RFLOAT> Iframe;
+							Iframe.read(fn_img, true, iframe, false, true); // mmap false, is_2D true
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Iframe())
+							{
+								DIRECT_MULTIDIM_ELEM(Isums[tid](), n) += DIRECT_MULTIDIM_ELEM(Iframe(), n);
+							}
+						}
+					}
+				}
+				else
+				{
+					EERRenderer renderer;
+					renderer.read(fn_img, eer_upsampling);
+					n_frames = renderer.getNFrames();
+					
+					if (ny != renderer.getHeight() || nx != renderer.getWidth())
+					{
+						std::cerr << "The size of the movie " + fn_img + " does not much the size of the others. Skipped." << std::endl;
+						continue;
+					}
+				
+					const int eer_grouping = (n_frames + n_threads - 1) / n_threads;
+					#pragma omp parallel for num_threads(n_threads)
+					for (int frame = 1; frame <= n_frames; frame += eer_grouping)
+					{
+						int frame_end = frame + eer_grouping - 1;
+						if (frame_end > n_frames)
+							frame_end = n_frames;	
+
+						const int tid = omp_get_thread_num();
+						if (use_opt)
+						{
+							renderer.renderFrames(frame, frame_end, eer_bufs[tid]);
+							const size_t npix = MULTIDIM_SIZE(eer_bufs[tid]);
+							RFLOAT *dst = MULTIDIM_ARRAY(Isums[tid]());
+							const unsigned short *src = MULTIDIM_ARRAY(eer_bufs[tid]);
+							for (size_t n = 0; n < npix; n++)
+								dst[n] += (RFLOAT)src[n];
+						}
+						else
+						{
+							MultidimArray<unsigned short> buf;
+							// unfortunately this function clears the buffer
+							renderer.renderFrames(frame, frame_end, buf); 
+							FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(buf)
+							{
+								DIRECT_MULTIDIM_ELEM(Isums[tid](), n) += DIRECT_MULTIDIM_ELEM(buf, n);
+							}
+						}
+					}
+				}
+
+				n_frames_used += n_frames;
+				n_movies_done++;
+
+				if (max_frames > 0 && n_frames_used > max_frames)
+					break;
+
+				if (max_frames > 0)
+					progress_bar(n_frames_used);
+				else
+					progress_bar(n_movies_done);
+			}
 		}
 		if (max_frames > 0)
 			progress_bar(max_frames);
 		else
 			progress_bar(MDin.numberOfObjects());
 
-		for (int i = 1; i < n_threads; i++)
+		if (use_opt && n_threads > 1)
 		{
-			#pragma omp parallel for num_threads(n_threads)
-			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Isums[0]())
+			// Single fused pass over pixels preserving exact left-to-right FP64 summation order
+			const size_t npix = MULTIDIM_SIZE(Isums[0]());
+			RFLOAT *dst = MULTIDIM_ARRAY(Isums[0]());
+			std::vector<const RFLOAT *> srcs(n_threads - 1);
+			for (int i = 1; i < n_threads; i++)
+				srcs[i - 1] = MULTIDIM_ARRAY(Isums[i]());
+			#pragma omp parallel for schedule(static) num_threads(n_threads)
+			for (size_t n = 0; n < npix; n++)
 			{
-				DIRECT_MULTIDIM_ELEM(Isums[0](), n) += DIRECT_MULTIDIM_ELEM(Isums[i](), n);
+				RFLOAT acc = dst[n];
+				for (int i = 0; i < n_threads - 1; i++)
+					acc += srcs[i][n];
+				dst[n] = acc;
+			}
+		}
+		else
+		{
+			for (int i = 1; i < n_threads; i++)
+			{
+				#pragma omp parallel for num_threads(n_threads)
+				FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Isums[0]())
+				{
+					DIRECT_MULTIDIM_ELEM(Isums[0](), n) += DIRECT_MULTIDIM_ELEM(Isums[i](), n);
+				}
 			}
 		}
 
