@@ -1581,7 +1581,9 @@ void MlDeviceBundle::clearSkipAlignCache()
 
 void MlDeviceBundle::releaseStaticCudaCaches()
 {
+#ifndef ACC_DOUBLE_PRECISION
 	i93act::releaseDevice(device_id);
+#endif
 #if A2_COMPILED
 	e1::releaseAllHostScratches(device_id);
 #endif
