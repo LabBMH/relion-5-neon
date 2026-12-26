@@ -1872,7 +1872,7 @@ def make_fig18(data):
         ("Whole-Dataset EMPIAR-10204 (sv_SE.UTF-8)", "2.92169 A Exact", "Full E2E chain; 641 STARs, 10.7M tokens, 0 comma-decimals"),
         ("Whole-Dataset EMPIAR-10164 & 10045 STA", "3.32 A / 29.76 A", "HIV-1 Gag job078 3.32 A & bin1 3.93 A; Yeast 80S 2.18x C1"),
         ("Whole-Dataset EMPIAR-10020 TMV Helical", "3,177 / 3,177 Segs", "3D VDAM 1.21x (CC=1.0), COMPAT=0 6.10 A vs COMPAT=1 8.87 A"),
-        ("Stock 5.1.1 job.star & Test Suite Coverage", "45/45 & 16/16 PASS", "22 SPA + 23 Tomo tabs (0 warn); 137 Catch2 + 68 Python tests"),
+        ("Stock 5.1.1 job.star & Test Suite Coverage", "45/45 & 18/18 PASS", "22 SPA + 23 Tomo tabs (0 warn); 145 Catch2 + 83 Python tests"),
         ("Build, Sanitizer & Multi-Host Portability", "11/11 & 0 Errors", "0 ASan/UBSan/compute-sanitizer errors, 0 leaked %zmm, 0 OOMs"),
         ("POSIX /dev/shm IPC & Neon CLI Matrix", "0 Leaks / 100% PASS", "PPS, Dynamic Automask, Focused, Float16, Blush, SideSplitter, Warp"),
     ]

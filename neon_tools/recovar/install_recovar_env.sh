@@ -12,13 +12,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELION_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WORKSPACE_ROOT="$(cd "${RELION_DIR}/.." && pwd)"
 
-# shellcheck source=../_apply_common.sh
-source "${SCRIPT_DIR}/../_apply_common.sh"
-
-DEFAULT_RECOVAR_SRC="$(neon_default_upstream_dir "${WORKSPACE_ROOT}/recovar-upstream" "${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/recovar")"
 RECOVAR_ENV_NAME="${RECOVAR_ENV_NAME:-recovar-neon}"
 RECOVAR_ENV_PREFIX="${RECOVAR_ENV_PREFIX:-}"
-RECOVAR_SRC="${RECOVAR_SRC:-${DEFAULT_RECOVAR_SRC}}"
+RECOVAR_SRC="${RECOVAR_SRC:-${WORKSPACE_ROOT}/recovar-upstream}"
 CUDA_LIB_OUT="${CUDA_LIB_OUT:-}"
 DETECTED_NVCC="${NVCC:-${CUDACXX:-}}"
 RECREATE=0

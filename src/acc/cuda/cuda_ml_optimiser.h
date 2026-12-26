@@ -207,7 +207,7 @@ public:
 	//Used for precalculations of projection setup
 	bool generateProjectionPlanOnTheFly;
 
-	// Per-worker A2 cuBLAS/cuBLASLt state, fd2fine workspace, orientation prior cache, and H7-S10/H14 caches
+	// Per-worker A2 cuBLAS state, fd2fine workspace, orientation prior cache, and H7-S10/H14 caches
 	void *a2thread;
 	void *fd2ws;
 #ifndef ACC_DOUBLE_PRECISION

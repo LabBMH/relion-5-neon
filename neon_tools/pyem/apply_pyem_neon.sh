@@ -11,8 +11,7 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd -P)"
 # shellcheck source=../_apply_common.sh
 source "${SCRIPT_DIR}/../_apply_common.sh"
 
-DEFAULT_UPSTREAM="$(neon_default_upstream_dir "${REPO_ROOT}/pyem-upstream" "${REPO_ROOT}/external_tools/phase1_diagnostics_and_curation/pyem")"
-SRC_DIR="${1:-${DEFAULT_UPSTREAM}}"
+SRC_DIR="${1:-${REPO_ROOT}/pyem-upstream}"
 DST_DIR_RAW="${2:-${REPO_ROOT}/pyem-neon}"
 PATCH_FILE="${SCRIPT_DIR}/pyem_v0.69_neon.patch"
 

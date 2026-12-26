@@ -13,8 +13,7 @@ ROOT_DIR="$(cd -- "${RELION_DIR}/.." && pwd -P)"
 # shellcheck source=../_apply_common.sh
 source "${SCRIPT_DIR}/../_apply_common.sh"
 
-DEFAULT_UPSTREAM="$(neon_default_upstream_dir "${ROOT_DIR}/spisonet-upstream" "${ROOT_DIR}/external_tools/phase1_companion_methods/spIsoNet")"
-UPSTREAM_DIR="${1:-${DEFAULT_UPSTREAM}}"
+UPSTREAM_DIR="${1:-${ROOT_DIR}/spisonet-upstream}"
 OUT_DIR_RAW="${2:-${ROOT_DIR}/spisonet-neon}"
 PATCH_FILE="${SCRIPT_DIR}/spisonet_neon.patch"
 DAEMON_FILE="${SCRIPT_DIR}/daemon.py"

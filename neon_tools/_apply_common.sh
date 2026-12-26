@@ -5,18 +5,6 @@
 # sourced by neon_tools/{blush,pyem,topaz,spisonet}/apply_*_neon.sh.
 unset CDPATH
 
-neon_default_upstream_dir() {
-    local preferred="$1"
-    local legacy_fallback="$2"
-    if [ -d "${preferred}" ]; then
-        printf '%s\n' "${preferred}"
-    elif [ -d "${legacy_fallback}" ]; then
-        printf '%s\n' "${legacy_fallback}"
-    else
-        printf '%s\n' "${preferred}"
-    fi
-}
-
 # Resolve canonical output path without creating any directories first.
 neon_resolve_nonexistent_path() {
     local target="$1"

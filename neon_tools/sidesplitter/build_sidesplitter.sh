@@ -11,11 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELION_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WORKSPACE_ROOT="$(cd "${RELION_DIR}/.." && pwd)"
 
-# shellcheck source=../_apply_common.sh
-source "${SCRIPT_DIR}/../_apply_common.sh"
-
-DEFAULT_SIDESPLITTER_SRC="$(neon_default_upstream_dir "${WORKSPACE_ROOT}/sidesplitter-upstream" "${WORKSPACE_ROOT}/external_tools/phase1_companion_methods/SideSplitter")"
-SIDESPLITTER_SRC="${SIDESPLITTER_SRC:-${DEFAULT_SIDESPLITTER_SRC}}"
+SIDESPLITTER_SRC="${SIDESPLITTER_SRC:-${WORKSPACE_ROOT}/sidesplitter-upstream}"
 BUILD_ROOT="${BUILD_ROOT:-${WORKSPACE_ROOT}/sidesplitter-neon}"
 PATCH_FILE="${PATCH_FILE:-${SCRIPT_DIR}/sidesplitter_neon.patch}"
 GPU_SRC="${GPU_SRC:-${SCRIPT_DIR}/sidesplitter_gpu.cu}"

@@ -17,4 +17,6 @@ Every companion tool under `neon_tools/` executes **strictly out-of-process** (s
 | `recovar/` | `ma-gilles/recovar` (`v1.0.0b1`) | MIT (`recovar/LICENSE`) | Isolated Python 3.11 / JAX CUDA 12 installer & VRAM-safe launcher |
 | `warp/` | `warpem/warp` (`main` @ `8fb08e9b`) + `cramerlab/boxnet` | Upstream Warp: GPL-3.0 (`warp/UPSTREAM_WARP_LICENSE.GPL-3.0`); Neon Python bridge: GPL-2.0-or-later | Out-of-process WarpTools Motion+CTF, Single-Pass preprocessing, Dual BoxNet3/BoxNet2 picking, universal contaminant masking (picking & CTF), movie-level extraction & direct Bayesian Polishing handoff |
 | `neon_diag/` | Original RELION-5 Neon module | GPL-2.0-or-later (root `LICENSE`) | Clean-room 3DFSC, Sphericity, cFAR, tFAR, SCF*, Class3D & scale CLI |
+| `gui_tool.py` | RELION-5 Neon (`relion_neon_gui_tool`) | GPL-2.0-or-later | GUI helper backing `Neon -> Tools and Diagnostics` menu actions and dialogs |
+| `tests/` | RELION-5 Neon | GPL-2.0-or-later | Python unit test suite (`83` unit tests across `neon_tools/` test files) |
 | `verify_relion_neon.sh` | RELION-5 Neon | GPL-2.0-or-later | Featherweight per-node SPA + STA GPU/CPU (`--no-gpu`)/MPI/Blush smoke test |

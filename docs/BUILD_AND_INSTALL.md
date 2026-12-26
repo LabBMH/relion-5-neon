@@ -105,6 +105,8 @@ make -j$(nproc)
 | `-DGUI=ON` | `ON` | Build the FLTK GUI (`relion` / `relion --tomo`). |
 | `-DCMAKE_INSTALL_PREFIX=...` | `/usr/local` | Optional install prefix for `make install`. |
 
+*(Intel SYCL GPU builds are documented in [`../README_sycl.md`](../README_sycl.md).)*
+
 ---
 
 ## 4. Validating Your Installation
@@ -115,7 +117,7 @@ make -j$(nproc)
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-Expected result on CUDA builds: **`16/16` CTest suites PASS** (`137` Catch2 CPU/GPU test cases across `relion_tests_cpu` [123] and `relion_tests_gpu` [14], `relion_mpi_tests_np2`, `relion_mpi_tests_np2_bad_shm`, and 12 end-to-end CLI regression tests under `tests/cli/`, covering `v5.1.0` Waves 1-5 audit hardening and performance parity, `neon_env` parsing, zero-idle-context GPU fallback hygiene, Cryo-ET / STA Mode A GPU `--skip_align`, GPU allocator 8-thread stress, SPA CPU polishing, helical GPU/CPU regressions, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels including `projectActiveFused3D`, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and all **`45/45` (`22` SPA + `23` Tomo-mode)** active GUI `job.star` Stock RELION 5.1.1 hygiene checks). On `-DCUDA=OFF` builds (`13` CTest suites registered in CPU-only builds and GitHub Actions CI), GPU-only tests cleanly skip (`rc=77`). Optional Python tool unit tests (**`68/68`** across `neon_tools/`) can also be run via `PYTHONPATH=neon_tools python3 -m unittest discover -s neon_tools`.
+Expected result on CUDA builds: **`18/18` CTest suites PASS** (`145` Catch2 CPU/GPU test cases across `relion_tests_cpu` [131] and `relion_tests_gpu` [14], `relion_mpi_tests_np2`, `relion_mpi_tests_np2_bad_shm`, and 14 end-to-end CLI regression tests under `tests/cli/`, covering `v5.1.0` Waves 1-5 audit hardening and performance parity, GUI/CTFFIND/CtfRefine/Reconstructor/MotionCorr hardening, `neon_env` parsing, zero-idle-context GPU fallback hygiene, Cryo-ET / STA Mode A GPU `--skip_align`, GPU allocator 8-thread stress, SPA CPU polishing, helical GPU/CPU regressions, across-the-board CPU-only 3-tier AVX-512/AVX2/scalar kernels including `projectActiveFused3D`, Wave 5 GPU coverage, `RELION_BP_COMPACT`, `RELION_MULTIBODY_HOST_MEM`, STA `tomo_engine` math/GPU checks, cache hygiene, Warp/PostProcess auto-mask pipelines, progress/abort guards, and all **`45/45` (`22` SPA + `23` Tomo-mode)** active GUI `job.star` Stock RELION 5.1.1 hygiene checks). On `-DCUDA=OFF` builds (`14` CTest suites registered in CPU-only builds and GitHub Actions CI), GPU-only tests cleanly skip (`rc=77`). Optional Python tool unit tests (**`83/83`** across 9 test files under `neon_tools/`) can also be run via `PYTHONPATH=neon_tools python3 -m unittest discover -s neon_tools`.
 
 ### Step 2: Featherweight GPU / MPI / SPA + STA Smoke Test
 ```bash

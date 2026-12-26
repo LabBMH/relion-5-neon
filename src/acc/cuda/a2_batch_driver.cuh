@@ -4,10 +4,10 @@
 #ifndef A2_BATCH_DRIVER_CUH_
 #define A2_BATCH_DRIVER_CUH_
 /*
- * A2/A0/A7/A9 staged batched global coarse scoring driver
+ * A2/A0/A9 staged batched global coarse scoring driver
  * (adapted from genisvalentin/relion relion-opt-v16, GPLv2;
  *  integrated with RELION-5 Neon dynamic 3-tier allocator, capped classStreams,
- *  savedFineEulers reuse, multi-GPU device-keyed cuBLASLt, and Version B guards).
+ *  savedFineEulers reuse, and multi-GPU cuBLAS handle management).
  */
 #include "src/neon_env.h"
 #include "src/acc/cuda/a2_batch.cuh"

@@ -17,11 +17,11 @@ In addition to the default, math-preserving performance engine, **RELION-5 Neon*
 | **Tilted / thick-ice / mixed-contrast data** | **Spatially Regularized Defocus (`300 A` soft tilt-plane)** in `CtfRefine` + **Per-Particle Scale (Lagged-EM, `prior=4.0`)** + **Blush** | `CTF refinement -> Neon` + `3D auto-refine -> Neon` |
 | **Membrane protein / micelle / crowded ice** | **Dynamic Auto-Masking** + **Dynamic Mask Envelope** + **SideSplitter GPU** or **Blush** | `3D auto-refine -> Neon` |
 | **Zero-neural-network local regularization** | **SideSplitter v1.2 GPU** + **Dynamic Auto-Masking** | `3D auto-refine -> Neon` |
-| **Preferred orientation / stretched map** | **Post-Hoc spIsoNet** in `PostProcess` (30-100x faster & sharper than in-loop), or zero-NN **Orientation Rebalance** (`orient --rebalance`) | `Post-processing -> Neon` or `Neon -> Tools` |
+| **Preferred orientation / stretched map** | **Post-Hoc spIsoNet** in `PostProcess` (30-100x faster & sharper than in-loop), or zero-NN **Orientation Rebalance** (`orient --rebalance`) | `Post-processing -> Neon` or `Neon -> Tools and Diagnostics` |
 | **Small flexible domain / local refinement** | **True Focused Local Refinement** (COM-pivot + on-the-fly Gold-Standard half-map subtraction in RAM = **0 GB disk bloat**) + **PPS** | `3D auto-refine -> Neon` |
 | **Focused 3D Classification (`--skip_align`)** | **True Focused Classification** + **Frozen Consensus Scale** (`--per_particle_scale_consensus_init`) + **Early-Stop (`2%`)** | `3D classification -> Neon` |
-| **Continuous conformational heterogeneity** | **RECOVAR** (isolated Python 3.11 JAX/CUDA env, `zdim >= 4`) | `Neon -> Tools -> RECOVAR` |
-| **Anisotropy & convergence QC** | **`relion_neon_diag`** (`orient`, `class3d`, `scale`) | `Post-processing -> Neon` or `Neon -> Tools` |
+| **Continuous conformational heterogeneity** | **RECOVAR** (isolated Python 3.11 JAX/CUDA env, `zdim >= 4`) | `Neon -> Tools and Diagnostics -> RECOVAR Continuous Heterogeneity...` |
+| **Anisotropy & convergence QC** | **`relion_neon_diag`** (`orient`, `class3d`, `scale`) | `Post-processing -> Neon` or `Neon -> Tools and Diagnostics` |
 
 ---
 
@@ -119,7 +119,7 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 - **spIsoNet Fixed-AMP (`relion_spisonet_neon`)**: Self-supervised 3D CNN anisotropy restoration with persistent `/dev/shm` daemon and GPU 3DFSC hook. **Always prefer Post-Hoc over In-Loop**: post-hoc runs in 3-13 min (30-100x faster than in-loop) and produces sharper, more isotropic maps.
 - **Diagnostics & Curation CLI (`relion_neon_diag`)**: Vectorized GPU/OpenMP 3DFSC, Sphericity, cFAR, tFAR, exact $SCF^*$, quality-aware angular rebalancing (`orient --rebalance`), Class3D convergence audit (`class3d`), and per-particle scale EM-GMM audit (`scale`).
 - **RECOVAR (`relion_recovar`)**: Continuous conformational heterogeneity in an isolated Python 3.11 / JAX CUDA 12 conda environment (`recovar-neon`) with automatic `--zdim >= 4` and `--mask from_halfmaps` guardrails.
-- **Unified GUI Integration**: All native extensions and companion tools are exposed in dedicated FLTK `Neon` job tabs and the top-bar `Neon` tools menu via `relion_neon_gui_tool`.
+- **Unified GUI Integration**: All native extensions and companion tools are exposed in dedicated FLTK `Neon` job tabs and the top-bar `Neon -> Tools and Diagnostics` menu via `relion_neon_gui_tool` (`neon_tools/gui_tool.py`).
 
 ---
 

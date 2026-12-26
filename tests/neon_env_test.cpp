@@ -183,7 +183,6 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 	CHECK(getRefineThrOptMode() == 0);
 	CHECK(getVdamMgpuOptMode() == 0);
 	CHECK(getReconSlabGpuMode() == 0);
-	CHECK(getReconSlab2StreamMode() == 0);
 	CHECK(getCtfRegFastMode() == 0);
 	CHECK(getPolishGpuAsyncMode() == 0);
 	CHECK(getPolishGpuFp32Mode() == 0);

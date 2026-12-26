@@ -1,6 +1,6 @@
 # Benchmarks & Gold-Standard Validation
 
-All benchmarks in this document compare **RELION-5 Neon `v5.1.0`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior releases **`v5.0.13`** / **`v5.0.12`** / **`v5.0.11`** / **`v5.0.10`** / **`v5.0.9`** / **`v5.0.8`** / **`v5.0.7`** / **`v5.0.5`** / **`v5.0.4`** / **`v5.0.3`** using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell), and 4 x86-64 CPU generations (24C & 12C Zen 4 AVX-512, 14C Intel Skylake-X, and 4C AVX2-only Intel Core i7-7700K)**.
+All benchmarks in this document compare **RELION-5 Neon `v5.1.0`** against untouched **Stock RELION `5.1.1`** (`3dem/relion` `ver5.1` @ `e7823d26`) and prior Neon `v5.0.x` releases (tracked in [`docs/benchmarks/version_history.json`](benchmarks/version_history.json)) using **100% public EMPIAR datasets** across **5 workstations, 10 GPUs, 6 GPU tiers, all 4 modern NVIDIA architectures (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell), and 4 x86-64 CPU generations (24C & 12C Zen 4 AVX-512, 14C Intel Skylake-X, and 4C AVX2-only Intel Core i7-7700K)**.
 
 - **Blush precision note**: Every Blush benchmark below runs at **stock-identical `FP32` precision** (`RELION_BLUSH_PRECISION` unset -> `precision="fp32"`, `use_amp=False`). Reduced precision (`bf16`/`fp16`/`auto`) is strictly opt-in and OFF by default; in `v5.0.4+`, opt-in `RELION_BLUSH_PRECISION=auto` runs a startup UNet microbenchmark so `bf16` is selected only where faster (`Blackwell sm_120`, `1.27x-1.31x`) while staying on `fp32`/TF32 on `Ada`/`Ampere`/`Turing`.
 - **User Guides (Job-by-Job Flags & Recipes)**: See [`docs/SPA_USER_GUIDE.md`](SPA_USER_GUIDE.md), [`docs/HELICAL_USER_GUIDE.md`](HELICAL_USER_GUIDE.md), and [`docs/STA_USER_GUIDE.md`](STA_USER_GUIDE.md) for practical `--gpu` / `--j` flags, GUI controls, and user-facing changes per job.
@@ -8,7 +8,7 @@ All benchmarks in this document compare **RELION-5 Neon `v5.1.0`** against untou
 - **Longitudinal version tracking**: Release-over-release canary timings (`Stock 5.1.1 -> v5.0.0 -> v5.0.3 -> v5.0.4 -> v5.0.5 -> v5.0.6 -> v5.0.7 -> v5.0.8 -> v5.0.9 -> v5.1.0`) are tracked in [`docs/benchmarks/version_history.json`](benchmarks/version_history.json).
 - **Slow-storage architecture & SLURM cache runbook**: See [`docs/STORAGE_AND_SLURM_CACHE.md`](STORAGE_AND_SLURM_CACHE.md) for the `v5.0.4+` source-mirrored persistent local NVMe cache (including `.mrc` STA caching in `v5.0.5`), MPI lazy copy-on-first-pass, async 3D checkpoints, movie prefetch, and SLURM prolog/epilog design.
 - **Bugs found & future bottlenecks**: See [`docs/ISSUES_AND_BOTTLENECKS.md`](ISSUES_AND_BOTTLENECKS.md) for every real bug caught and fixed during this campaign (including GitHub Issues `#4` and `#6`, 5 upstream helical fixes, and `v5.0.10-v5.1.0` audit hardening across `120` fixes) plus `v5.2.0+` roadmap items.
-- **Provenance & reproducibility**: All 18 figures (`fig1` through `fig18`) are generated deterministically at 300 DPI from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py) using a single Okabe-Ito colorblind-safe palette. The combined public ledger spans all 5 workstations, 8 public EMPIAR datasets (SPA + Helical + Cryo-ET/STA), all 4 NVIDIA generations, and AVX-512/AVX2-only CPUs with all **`45 / 45` (`22/22` SPA + `23/23` Tomo-mode)** active GUI default `job.star` compatibility checks PASS, **`16 / 16`** CTest suites (`137` Catch2 cases [`123` CPU + `14` GPU], `68/68` Python unit tests), **`11 / 11`** build/sanitizer variants PASS, **`0` leaked `%zmm`/`%ymm` symbols**, **`0` `compute-sanitizer` / Neon `ASan+UBSan` errors**, and **`0` Neon GPU OOMs**. All VRAM and host RAM values are standardized to binary `GiB` (`MiB / 1024`).
+- **Provenance & reproducibility**: All 18 figures (`fig1` through `fig18`) are generated deterministically at 300 DPI from [`docs/benchmarks/benchmark_data.json`](benchmarks/benchmark_data.json) by [`docs/benchmarks/generate_figures.py`](benchmarks/generate_figures.py) using a single Okabe-Ito colorblind-safe palette. The combined public ledger spans all 5 workstations, 8 public EMPIAR datasets (SPA + Helical + Cryo-ET/STA), all 4 NVIDIA generations, and AVX-512/AVX2-only CPUs with all **`45 / 45` (`22/22` SPA + `23/23` Tomo-mode)** active GUI default `job.star` compatibility checks PASS, **`18 / 18`** CTest suites (`145` Catch2 cases [`131` CPU + `14` GPU], `14` CLI regressions; `83 / 83` Python unit tests across 9 test files), **`11 / 11`** build/sanitizer variants PASS, **`72 / 72`** `compute-sanitizer` runs (`memcheck`, `racecheck`, `synccheck`, `initcheck`) with **`0` errors**, **`0` leaked `%zmm`/`%ymm` symbols**, **`0` Neon `ASan+UBSan` errors**, and **`0` Neon GPU OOMs**. All VRAM and host RAM values are standardized to binary `GiB` (`MiB / 1024`).
 
 ---
 
@@ -37,7 +37,7 @@ All benchmarks in this document compare **RELION-5 Neon `v5.1.0`** against untou
 | **Alzheimer's Tau PHF (Helical Tau AD)** | **EMPIAR-10230** | `60` micrographs, `200^2` (`2.3 A/px`), `K=25` | `AutoPick --LoG --gpu` (1G/2G across all 4 NVIDIA archs, matching coords), Helical Extract (CPU/GPU), Helical `Class2D` EM & VDAM (`18.5x` VRAM reduction), `relion_helix_inimodel2d` |
 | **VipA/VipB Contractile Sheath (Helical)** | **EMPIAR-10019** | `12` micrographs, helical tubes | End-to-end helical LoG GPU picking, helical extraction, and `Class2D` validation |
 
-Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark jobs passed (`99.5%`, including `69 / 69` in `v5.0.7`, `73 / 73` in `v5.0.4`, `239 / 239` in `v5.0.3`, and `100 / 100` SPA edge cases), complemented by the full 5-workstation **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`) STA matrix, the `v5.0.8` EMPIAR-10204 Warp integration matrix, the `v5.0.9` 5-workstation Helical + CPU-Only + Wave 5 GPU matrix (`478 / 478` archived passing records, including `54 / 54` adversarial & live `=2` cases PASS), the `v5.0.10-v5.0.13` audit-hardening, full-dataset/Neon-matrix, Wave 4 O(1) GPU allocator scaling, and Cryo-ET Mode A GPU `--skip_align` matrices, the `v5.1.0` whole-codebase audit (`120` fixes) and 18-engine public EMPIAR benchmark matrix (`B1`-`B9`), **`16 / 16`** CTest suites (`137` Catch2 CPU/GPU test cases [`123` CPU + `14` GPU], MPI & bad-SHM MPI, and 12 end-to-end CLI regressions) across all 4 NVIDIA generations and AVX2-only CPUs, **`68 / 68`** Python unit tests, all **`45 / 45` (`22/22` SPA + `23/23` Tomo-mode)** active GUI Stock 5.1.1 `job.star` interop checks, and **`0` Neon GPU OOMs**.
+Across all 5 workstations, **`1,640 / 1,648`** baseline SPA public benchmark jobs passed (`99.5%`, including `69 / 69` in `v5.0.7`, `73 / 73` in `v5.0.4`, `239 / 239` in `v5.0.3`, and `100 / 100` SPA edge cases), complemented by the full 5-workstation **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`) STA matrix, the `v5.0.8` EMPIAR-10204 Warp integration matrix, the `v5.0.9` 5-workstation Helical + CPU-Only + Wave 5 GPU matrix (`478 / 478` archived passing records, including `54 / 54` adversarial & live `=2` cases PASS), the `v5.0.10-v5.0.13` audit-hardening, full-dataset/Neon-matrix, Wave 4 O(1) GPU allocator scaling, and Cryo-ET Mode A GPU `--skip_align` matrices, the `v5.1.0` whole-codebase audit (`120` fixes) and 18-engine public EMPIAR benchmark matrix (`B1`-`B9`), **`18 / 18`** CTest suites (`145` Catch2 CPU/GPU test cases [`131` CPU + `14` GPU], MPI & bad-SHM MPI, and 14 end-to-end CLI regressions) across all 4 NVIDIA generations and AVX2-only CPUs, **`83 / 83`** Python unit tests, all **`45 / 45` (`22/22` SPA + `23/23` Tomo-mode)** active GUI Stock 5.1.1 `job.star` interop checks, and **`0` Neon GPU OOMs**.
 
 ---
 
@@ -219,7 +219,12 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 
 ---
 
-## 2.3 RELION-5 Neon `v5.0.7` 5-Wave Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity
+## Historical Point-Release Longitudinal Record (`v5.0.3` - `v5.0.7`)
+
+<details>
+<summary><b>2.3 RELION-5 Neon <code>v5.0.7</code>: 5-Wave Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity (<code>fig13</code>)</b></summary>
+
+### 2.3 RELION-5 Neon `v5.0.7` 5-Wave Release Gains Across 5 Workstations, CPU-Only SIMD & Stock 5.1.1 Parity
 
 ![v5.0.7 Release Gains, CPU SIMD and Stock 5.1.1 Parity](benchmarks/fig13_v507_perf_and_parity.png)
 
@@ -253,9 +258,12 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 | **EMPIAR-10164 STA `ReconPart` `job025` / `job078`** | `3.98769 A` / `3.32308 A` | **`3.98769 A`** / **`3.32308 A`** (exact) | `CC = 0.9999999966` (`job025`) & `0.9999999944` (`job078`) |
 | **Gold-Standard Half-2 Corruption Canary** | `0` H1 leaks | **`0 / 180` H1 pose diffs** | 100% Gold-Standard half-set isolation verified |
 
----
+</details>
 
-## 2.4 RELION-5 Neon `v5.0.5` Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks
+<details>
+<summary><b>2.4 RELION-5 Neon <code>v5.0.5</code>: Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks (<code>fig11</code>, <code>fig12</code>)</b></summary>
+
+### 2.4 RELION-5 Neon `v5.0.5` Full Cryo-ET / STA Pipeline, Memory Reductions (PR #2 & Issue #3) & SPA Canary Checks
 
 ![v5.0.5 Full Cryo-ET STA Pipeline Speedups](benchmarks/fig11_v505_sta_pipeline.png)
 
@@ -286,9 +294,12 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 | **SPA Canary: `Beta-Gal Polish`** | EMPIAR-10204 2-GPU FP64 (2x BlkW) | `v5.0.3`: `17.70 s` | **`13.52 s`** | FP64 parity verified |
 | **Stock 5.1.1 Interop & Catch2** | All 38 GUI types (`22` SPA + `16` Tomo-mode) + 4 GPU archs | `18/18` SPA `job.star` (`v5.0.4`) | **`38/38`** (`22` SPA + `16` Tomo-mode, `0` warn) | `17,892,091` Catch2 assertions (`23` test cases) PASS under default & `RELION_STOCK_PARITY=1` |
 
----
+</details>
 
-## 2.5 RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
+<details>
+<summary><b>2.5 RELION-5 Neon <code>v5.0.4</code>: Release Gains Over <code>v5.0.3</code> (Group A Slow-Storage + Group B Compute, <code>fig10</code>)</b></summary>
+
+### 2.5 RELION-5 Neon `v5.0.4` Release Gains Over `v5.0.3` (Group A Slow-Storage + Group B Compute)
 
 ![v5.0.4 Release Gains Over v5.0.3](benchmarks/fig10_v504_release_gains.png)
 
@@ -304,13 +315,18 @@ Cross-workstation validation confirmed clean builds, `41/41` Catch2 test cases (
 | **`RELION_LOCAL_STAGE_OUT`** + `RLIMIT_NOFILE` | `Subtract --gpu` output flush to NFS | `8.56 s` | **`7.78 s`** (**`1.10x`**) | `=2` PASS (`9.31 s`), soft `RLIMIT_NOFILE` lift PASS |
 | **FLTK GUI NFS Advisor + `job.star` Compat** | All 18 default SPA job types | `13/13` | **`18/18` PASS** | `0` Stock RELION 5.1.1 stderr warnings |
 
----
+</details>
 
-## 2.6 RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
+<details>
+<summary><b>2.6 RELION-5 Neon <code>v5.0.3</code>: Release Gains Over <code>v5.0.0</code> / <code>v5.0.2</code> (<code>fig9</code>)</b></summary>
+
+### 2.6 RELION-5 Neon `v5.0.3` Release Gains Over `v5.0.0` / `v5.0.2`
 
 ![v5.0.3 Release Gains Over v5.0.0 and v5.0.2](benchmarks/fig9_v503_release_gains.png)
 
 *Figure 9: Default-ON `v5.0.3` speedups over `v5.0.0`/`v5.0.2` across all 5 workstations and 4 NVIDIA generations: FP64 `1083^3` (`360^3 --pad 3`) slab/pencil GPU M-step (`r = 1.000000000000`, `rms_rel = 1.61e-13`, `0` OOMs down to `11 GiB`, Panel A), `Refine3D` high-`--j` thread-scaling fix (Panel B), GPU-accelerated regularized `CtfRefine --reg_defocus_sigma 300` (Panel C), and 1-GPU `Class2D VDAM` host-pipeline speedup (Panel D; `v5.0.3` also cut warm-cache NFS reads across `1,082` `.mrcs` stacks `300.6 -> 102.3 ms` [`2.94x`] first-pass and `16.1 -> 6.6 ms/it` [`2.46x`] steady-state, and sped up 2-GPU MPI FP64 Polishing by `1.24x-1.87x`).*
+
+</details>
 
 ---
 

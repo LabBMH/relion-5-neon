@@ -58,11 +58,11 @@ Without `--bind-to none`, OpenMPI's default `--bind-to core` pins all `--j` Open
 | 6 | **Denoise Tomograms** | `relion_python_tomo_denoise` (CryoCARE) | CLI `--gpu 0 --gpu 1` | Parallel multi-GPU tomogram sharding for `cryoCARE:predict`; automatic local-NVMe staging during `cryoCARE:train`; fixed empty `--cryocare-path` bug. | `RELION_LOCAL_STAGE_OUT=0\|1` |
 | 7 | **Pick Tomograms** | `relion_python_tomo_pick`, `..._get_particle_poses` | CPU / napari | Stock-compatible interactive picking (`particles`, `spheres`, `surfaces`, `filaments`). | None |
 | 8 | **Extract Subtomos** | `relion_tomo_subtomo[_mpi]` | **Opt-in:** `--gpu` | Persistent MPI GPU runner & async writer, separable 1D FP64 phase-shift/mask LUTs (`13.2x-64.9x` 2-GPU MPI) + `2.09x` faster dynamic CPU Mode B extraction (`--real_subtomo` stays CPU-only). | `RELION_TOMO_SUBTOMO_GPU`, `RELION_TOMO_SUBTOMO_OPT`, `RELION_TOMO_MPI_BALANCE` |
-| 9 | **Reconstruct Particle** | `relion_tomo_reconstruct_particle[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) `O(b^2*N)` plane-slab + 2D-LUT extraction + persistent Rank-0 cuFFT + async backup + LPT/SHM MPI (`11.3x` vs Stock / `1.40x-1.43x` vs `v5.0.5`, `CC=1.0`, tight-VRAM Z-slab to 11 GiB). | `RELION_TOMO_RECON_PART_GPU`, `RELION_TOMO_RECON_PART_EXTRACT_OPT`, `RELION_TOMO_ASYNC_BACKUP`, `RELION_TOMO_MPI_BALANCE` |
+| 9 | **Reconstruct Particle** | `relion_tomo_reconstruct_particle[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) `O(b^2*N)` plane-slab + 2D-LUT extraction + persistent Rank-0 cuFFT + async backup + LPT/SHM MPI (`11.3x` vs Stock / `1.40x-1.43x` vs `v5.0.5`, `CC=1.0`, tight-VRAM Z-slab to 11 GiB). | `RELION_TOMO_RECON_PART_GPU`, `RELION_TOMO_ASYNC_BACKUP`, `RELION_TOMO_MPI_BALANCE` |
 | 10 | **InitialModel (3D VDAM)** | `relion_refine` | Standard `--gpu` | Default-ON STA GPU engine: chunked `BP8_GRAD` for `T > 512`, GPU 2D tilt CTF, `H7-S10` residency, parallel `.mrcs` pool prefetch (`14.5x` vs Stock). | `RELION_TOMO_REFINE_OPT=0\|1\|2`, `RELION_TOMO_IO_OPT=0\|1\|2` |
 | 11 | **Class3D & Refine3D** | `relion_refine[_mpi]` | Standard `--gpu` (incl. Mode A `--skip_align`) or CPU-only AVX-512/AVX2 `--skip_align` | Default-ON STA GPU engine: FP64 GPU `tomo_sum_ctf2`, cross-tilt fused Mode A coarse diff2, `T > 256`/`512` fixes, `D10`/`BP8`/`E3`, `RELION_BP_COMPACT=1`, `v5.0.13` native CUDA GPU Mode A `Class3D --skip_align` (`5.74x-8.13x` vs Stock, `CC >= 0.9999`), plus CPU-only AVX-512/AVX2 `--skip_align` (`2.19x` Mode A, `1.30x` Mode B, `CC=1.0`, `0 MiB` idle GPU context on fallback). | `RELION_TOMO_REFINE_OPT`, `RELION_TOMO_SKIP_ALIGN_GPU`, `RELION_TOMO_IO_OPT`, `RELION_CPU_SKIP_ALIGN_*` |
 | 12 | **Tomo CTF Refinement** | `relion_tomo_refine_ctf[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) `OwnHalf` GPU engine with per-tomogram VRAM Fourier slice cache & LPT/SHM MPI (`25.3x` vs Stock / `3.14x` vs `v5.0.5` on `job027`); fixes upstream `updateScale` & Lambert bugs. | `RELION_TOMO_CTF_GPU`, `RELION_TOMO_CTF_CACHE`, `RELION_TOMO_MPI_BALANCE`, `RELION_TOMO_STOCK_BUG_COMPAT` |
-| 13 | **Tomo Polish (`align`)** | `relion_tomo_align[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) Phase A CCs + zero-spill Phase B GPU L-BFGS / Ozaki Tensor-Core FP64 GEMM + deterministic OpenMP reduction (`54.56x` vs Stock / `173.4 s` on `job030`). | `RELION_TOMO_ALIGN_GPU`, `RELION_TOMO_ALIGN_GPU_OPT`, `RELION_TOMO_ALIGN_OZAKI`, `RELION_TOMO_MPI_BALANCE`, `RELION_TOMO_STOCK_BUG_COMPAT` |
+| 13 | **Tomo Polish (`align`)** | `relion_tomo_align[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) Phase A CCs + zero-spill Phase B GPU L-BFGS / Ozaki Tensor-Core FP64 GEMM + deterministic OpenMP reduction (`54.56x` vs Stock / `173.4 s` on `job030`). | `RELION_TOMO_ALIGN_GPU`, `RELION_TOMO_ALIGN_OZAKI`, `RELION_CPU_LBFGS_OMP`, `RELION_TOMO_MPI_BALANCE`, `RELION_TOMO_STOCK_BUG_COMPAT` |
 | 14 | **Mask / PostProcess / LocalRes** | `relion_mask_create`, `relion_postprocess[_mpi]` | **Opt-in:** `--gpu` | Double-precision (FP64) GPU engines on STA maps (`69x` MaskCreate, `4.6x` PostProcess, `121.2x` LocalRes `192px`, `CC=1.0000000`). | `Neon` tab (`MaskCreate`, `PostProcess`); `Relion` tab (`LocalRes`) |
 
 ---
@@ -85,7 +85,7 @@ Without `--bind-to none`, OpenMPI's default `--bind-to core` pins all `--j` Open
   - Works on both CPU and Neon GPU `--use_own` (including with `--float16` and `--grouping_for_ps`).
   - Fixed `--only_do_unfinished` completion tracking for `_EVN.mrc` / `_ODD.mrc` and prevented dangling STAR references.
   - **CLI caveat**: If you pass `--dose_weighting` alongside `--even_odd_split --use_own` on the CLI, you **must** also pass `--save_noDW` so `_EVN.mrc` and `_ODD.mrc` are written (the Tomo GUI omits `--dose_weighting`, so GUI jobs always write them). Neon prints a clear warning if `--save_noDW` is missing.
-- **1-Movie Look-Ahead Prefetch (`RELION_MOVIE_PREFETCH=1`, default ON)**: Pre-reads the next raw movie on NFS/NAS while the GPU/CPU aligns the current tilt movie.
+- **1-Movie Look-Ahead Prefetch (`RELION_MOVIE_PREFETCH=1`, default ON)**: Pre-reads the next raw movie on NFS/NAS while the GPU/CPU aligns the current tilt movie (disable with `RELION_MOVIE_PREFETCH=0` or `RELION_NO_MOVIE_PREFETCH=1`, unified across serial & MPI `MotionCorr` and `Polish`).
 
 **FLTK Tomo GUI (`relion --tomo` -> `Motion correction`):**
 - Enable **`Accelerate own MotionCorr on GPU (Neon)?`** (`do_own_motioncor_gpu`) and optionally set **`GPU IDs`** (`own_motioncor_gpu_ids`, e.g., `0:1` for 2 MPI ranks, or leave empty for auto-assign). This stays completely separate from UCSF MotionCor2's `gpu_ids`.
@@ -100,14 +100,14 @@ mpirun --bind-to none -np 2 relion_run_motioncorr_mpi \
   --bin_factor 2 --bfactor 150 --patch_x 5 --patch_y 5 \
   --even_odd_split --float16 --grouping_for_ps 1
 ```
-*(Note: `--float16` requires `--grouping_for_ps > 0` so power spectra `_PS.mrc` are saved for CTFFIND `--use_given_ps`. Disable GPU motioncorr via `RELION_NO_GPU_MOTIONCORR=1`; live prefetch self-check via `RELION_MOVIE_PREFETCH=2`.)*
+*(Note: `--float16` requires `--grouping_for_ps > 0` so power spectra `_PS.mrc` are saved for CTFFIND `--use_given_ps`. Disable GPU motioncorr via `RELION_NO_GPU_MOTIONCORR=1`; disable movie prefetch via `RELION_MOVIE_PREFETCH=0` or `RELION_NO_MOVIE_PREFETCH=1`; live prefetch self-check via `RELION_MOVIE_PREFETCH=2`.)*
 
 ---
 
 ### Step 3: Tomo CTF Estimation (`relion_run_ctffind[_mpi]`)
 
 **What changed for you vs Stock 5.1.1:**
-- **Automatic CTFFIND4 / CTFFIND5 detection & persistent `--batch-stdin` pool**: Automatically detects `ctffind5_neon` / `ctffind5` or CTFFIND 4.1.x, probes its exact version banner once, adapts stdin prompts automatically (preventing prompt-mismatch hangs), and uses persistent `--batch-stdin` workers on CTFFIND 5.0+ (`12.7x` measured on 205 EMPIAR-10164 tilts with parallel CTFFIND4 at 24T; CTFFIND 5.0.2 `--batch-stdin` measured at `13.05x` on EMPIAR-10204 SPA). Disable batch mode with `RELION_CTFFIND_NO_BATCH=1`.
+- **Automatic `DEFAULTCTFFINDLOCATION` discovery, CTFFIND4 / CTFFIND5 detection & persistent `--batch-stdin` pool**: When `--ctffind_exe` is left at the upstream default `/public/EM/ctffind/ctffind.exe` and that path does not exist, `relion_run_ctffind` automatically resolves `RELION_CTFFIND_EXECUTABLE` or bundled/`PATH` `ctffind5_neon` -> `ctffind5` -> `ctffind` (still failing fast on explicit custom typos and honoring `RELION_STOCK_PARITY=1`). Probes the exact version banner once, adapts stdin prompts automatically (preventing prompt-mismatch hangs), and uses persistent `--batch-stdin` workers on CTFFIND 5.0+ (`12.7x` measured on 205 EMPIAR-10164 tilts with parallel CTFFIND4 at 24T; CTFFIND 5.0.2 `--batch-stdin` measured at `13.05x` on EMPIAR-10204 SPA). Disable batch mode with `RELION_CTFFIND_NO_BATCH=1`.
 - **Tomo defocus-search bug fixes**: Fixed uninitialized `exposure` / `nominal_defocus` variables with `--localsearch_nominal_defocus`, fixed clamping to `[min_defocus, max_defocus]`, and explicitly rejects invalid `--do_thickness` + `--use_given_ps` combinations.
 
 **Key Tomo CLI Flags:**
@@ -409,17 +409,16 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 | `RELION_TOMO_RECON_PART_PLANE` | `1` | `0` = gather kernel, `1` = auto plane-slab (`box >= 128`), `2` = always plane-slab (**not** self-check). |
 | `RELION_TOMO_CTF_GPU` | `1` (with `--gpu`) | `relion_tomo_refine_ctf --gpu` FP64 `OwnHalf` CUDA (`2` = live GPU-vs-CPU self-check). |
 | `RELION_TOMO_ALIGN_GPU` | `1` (with `--gpu`) | `relion_tomo_align --gpu` FP64 Phase A + Phase B CUDA (`2` = live GPU-vs-CPU self-check). |
-| `RELION_TOMO_RECON_PART_EXTRACT_OPT` | `1` | Coalesced 2D-LUT extraction, single-half Z-slab & Rank-0 cuFFT reuse in `reconstruct_particle` (`2` = live self-check). |
 | `RELION_TOMO_ASYNC_BACKUP` | `1` | Asynchronous per-tomogram backup writes in `reconstruct_particle` (`0`/`1` boolean toggle). |
-| `RELION_TOMO_CTF_CACHE` | `1` | Per-tomogram VRAM Fourier slice cache in `refine_ctf --gpu` (`2` = live self-check). |
+| `RELION_TOMO_CTF_CACHE` | `1` | Per-tomogram VRAM Fourier slice cache in `refine_ctf --gpu` (`0` = Tier C batched streaming, `1` = VRAM cache, `2` = live self-check). |
 | `RELION_TOMO_MPI_BALANCE` | `1` | LPT sorting + intra-node SHM dynamic MPI work-stealing across all 5 Jaz STA binaries (`2` = live self-check). |
-| `RELION_TOMO_ALIGN_GPU_OPT` | `1` | Zero-spill template-specialized Phase B kernel & deterministic OpenMP reduction (`2` = live self-check). |
+| `RELION_TOMO_ALIGN_GPU_OPT` | `1` | Legacy Phase B GPU-v1 retired and CPU L-BFGS moved to `RELION_CPU_LBFGS_OMP`; only checked inside `tomoAlignOzakiMode()` to suppress Ozaki when `=2`. |
 | `RELION_TOMO_ALIGN_OZAKI` | `1` | Ozaki Tensor-Core-emulated FP64 GEMM for dense `tomo_align --motion` (`0`/`1`/`2`). |
 | `RELION_TOMO_RECON_TOMO_OPT` / `_RECON_GPU_OPT` | `1` | GPU 2D tilt resampling, persistent cuFFT sessions & optimized CUDA WBP/Fourier kernels in `reconstruct_tomogram` (`2` = live self-check). |
 | `RELION_TOMO_BIN_STACK_STREAM` | `1` | Streaming `tomo_bin_stack` (`2.61x` lower RSS, `0`/`1`/`2`; `2` = live parity self-check). |
 | `RELION_TOMO_CATALOGUE_OPT` / `_TAPER_OPT` | `1` | Single-slice `tomo_catalogue_tomos` (`17.76x` lower RSS) and OpenMP 1D LUT `tomo_taper` (`0`/`1`). |
 | `RELION_TOMO_ASYNC_IO` | `1` | Overlapped asynchronous tomogram disk I/O in `reconstruct_tomogram` & `subtomo` (`0`/`1` boolean toggle). |
-| `RELION_TOMO_SUBTOMO_OPT` | `1` | Persistent MPI GPU runner/writer, separable 1D LUTs & dynamic CPU extraction in `subtomo` (`2` = live self-check). |
+| `RELION_TOMO_SUBTOMO_OPT` | `1` | Persistent MPI GPU runner/writer, separable 1D LUTs & dynamic CPU extraction in `subtomo` (`0` = Stock CPU/unoptimized path, `1` = on, `2` = live self-check). |
 | `RELION_CPU_SKIP_ALIGN_FUSED` / `_BP` / `_PREP` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only `--skip_align` for Mode A & Mode B (`RELION_CPU_SIMD=auto\|avx512\|avx2\|scalar`). |
 | `RELION_CPU_ALIGN_DIFF2` / `_HYBRID_BP` / `_WEIGHT_OPT` | `1` | Runtime **AVX-512 / AVX2+FMA / scalar** CPU-only aligned STA `relion_refine` kernels (`2` = live self-check; plus boolean `RELION_CPU_ALIGN_WSUM=0\|1`, `RELION_CPU_MSTEP_OPT=0\|1`). |
 | `RELION_TOMO_STOCK_BUG_COMPAT` | `0` | `0` = 6 upstream Stock 5.1.1 cryo-ET bug fixes ON; `1` = reproduce Stock bugs (forces CPU in `refine_ctf`/`align`). |

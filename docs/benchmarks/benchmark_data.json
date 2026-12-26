@@ -21,7 +21,7 @@
     },
     "public_runs_total": 1648,
     "public_runs_pass": 1640,
-    "edge_cases_pass": "137 Catch2 (123 CPU + 14 GPU) + 16/16 CTest + 68/68 Python + 11/11 build/sanitizer + 5-host live verification PASS",
+    "edge_cases_pass": "145 Catch2 (131 CPU + 14 GPU) + 18/18 CTest + 83/83 Python + 11/11 build/sanitizer + 5-host live verification PASS",
     "v503_delta_runs_total": 239,
     "v503_delta_runs_pass": 239,
     "v504_delta_runs_total": 73,
