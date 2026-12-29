@@ -32,6 +32,7 @@
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
 #define RELION_FLOAT16_HAS_X86_DISPATCH 1
+#include <cpuid.h>
 #include <immintrin.h>
 #else
 #define RELION_FLOAT16_HAS_X86_DISPATCH 0
@@ -244,7 +245,11 @@ inline bool cpuSupportsAvx2F16c()
 #if RELION_FLOAT16_HAS_X86_DISPATCH
 	static const bool hw_supported = []() -> bool {
 		__builtin_cpu_init();
-		return (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("f16c") != 0);
+		// Older GCC (e.g. 8.3) rejects __builtin_cpu_supports("f16c"), so read CPUID.1:ECX.F16C directly.
+		// The "avx2" test also covers OS support for the YMM state that F16C needs.
+		unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+		return (__builtin_cpu_supports("avx2") != 0) &&
+		       (__get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) && ((ecx & bit_F16C) != 0);
 	}();
 	if (!hw_supported)
 		return false;
