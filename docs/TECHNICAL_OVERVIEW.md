@@ -140,6 +140,7 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_D9_SUMS_Z` | `1` (auto) | 3D E-Step | Separable Z-phase `wavg` / `backproject3D` for wide translations (`0`/`1`/`2`). |
 | `RELION_D10_SPARSE_CAND` | `1` | 3D E-Step | GPU sparse coarse-to-fine candidate extraction (`0`/`1`/`2`). |
 | `RELION_BP8` / `RELION_E3_BP8_INNER` | `1` | 3D M-Step | Register-cached `BP8` (`0`/`1`) & replicated inner-sphere backprojection (`0`/`1`/`2`). |
+| `RELION_PASCAL_BP8` | `1` | 3D M-Step | `BP8` backprojection on Pascal (`sm_60`-`sm_62`); no effect on other GPUs (`0` = stock kernel, `1`, `2` = live self-check vs `cuda_kernel_backproject3D`). |
 | `RELION_A2_2D` | `1` | Class2D | Multi-class batched 2D coarse GEMM (`0`/`1`/`2`). |
 | `RELION_D10_2D` | `1` | Class2D | GPU sparse 2D coarse-to-fine candidates (`0`/`1`/`2`). |
 | `RELION_E1_2D` / `RELION_FINE_2D` | `1` | Class2D | Batched 2D fine scoring & grouped 2D `wavg` (`0`/`1`/`2`). |

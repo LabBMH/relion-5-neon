@@ -40,6 +40,12 @@ constexpr bool allowsVoltaPaths(int computeMajor)
 	return allows(computeMajor, 7);
 }
 
+// BP8 itself needs no Volta instruction (only BB7 warp matching does), so Pascal can run it.
+constexpr bool allowsPascalBp8(int computeMajor, int mode)
+{
+	return mode > 0 && computeMajor == 6 && allows(computeMajor, 6);
+}
+
 constexpr bool allowsTf32(int computeMajor)
 {
 	return allows(computeMajor, 8);

@@ -17,6 +17,7 @@
 #include "src/euler.h"
 #include "src/neon_env.h"
 #include "src/neon_env_registry.h"
+#include "src/acc/cuda/architecture_policy.h"
 #include "src/projector.h"
 #include "tests/test_helpers.h"
 
@@ -116,6 +117,17 @@ TEST_CASE("Wave 5: neon_env_registry includes all Wave 5 runtime controls", "[v5
 	CHECK(hasEntry("RELION_MULTIBODY_STOCK_BUG_COMPAT"));
 	CHECK(hasEntry("RELION_VDAM_GPU_MSTEP"));
 	CHECK(hasEntry("RELION_CPU_SIMD"));
+	CHECK(hasEntry("RELION_PASCAL_BP8"));
+}
+
+TEST_CASE("RELION_PASCAL_BP8 enables BP8 on compute capability 6.x only", "[pascal][bp8][env]")
+{
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(6, 0));
+	CHECK(relion_cuda::allowsPascalBp8(6, 1) == (relion_cuda::buildMajor == 0 || relion_cuda::buildMajor >= 6));
+	CHECK(relion_cuda::allowsPascalBp8(6, 2) == relion_cuda::allowsPascalBp8(6, 1));
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(5, 1));
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(7, 1));
+	CHECK_FALSE(relion_cuda::allowsVoltaPaths(6));
 }
 
 TEST_CASE("PERF-09: projectActiveFused3D scalar vs avx2 vs avx512 bit-tight parity & speedup", "[v510][wave5][perf09]")

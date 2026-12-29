@@ -148,6 +148,7 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		{"RELION_DIRECT_PPREF_MGPU",      "1 (default ON)", "core", false},
 		{"RELION_H8_TCACHE",              "1 (default ON)", "core", false},
 		{"RELION_BP8_2D",                 "1 (default ON)", "core", false},
+		{"RELION_PASCAL_BP8",             "1 (default ON)", "core", false},
 		{"RELION_FD2_FINE",               "1 (default ON)", "core", false},
 		{"RELION_CPU_SIMD",               "auto (runtime AVX-512 -> AVX2+FMA -> scalar)", "core", true},
 		{"RELION_CPU_ALIGN_DIFF2",        "1 (default ON)", "core", false},
