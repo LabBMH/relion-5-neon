@@ -611,6 +611,8 @@ __global__ void cuda_kernel_diff2_CC_coarse_3Dref(
 		int image_size
 		)
 {
+	static_assert(block_sz >= 32 && (block_sz % 32) == 0 && eulers_per_block > 0,
+	              "cuda_kernel_diff2_CC_coarse_3Dref requires block_sz to be a positive multiple of warpSize");
 	const int tid = threadIdx.x;
 	const unsigned first_orient = blockIdx.x * eulers_per_block;
 	constexpr int NUM_WARPS = block_sz / 32;
@@ -634,7 +636,8 @@ __global__ void cuda_kernel_diff2_CC_coarse_3Dref(
 	for (int i = tid; i < eulers_per_block * 9; i += block_sz)
 	{
 		const unsigned iorient = first_orient + i / 9;
-		s_eulers[i] = __ldg(&g_eulers[(iorient < orientation_num ? iorient : orientation_num - 1) * 9 + i % 9]) * pad;
+		const size_t e_orient = (iorient < orientation_num) ? (size_t)iorient : (size_t)(orientation_num - 1);
+		s_eulers[i] = __ldg(&g_eulers[e_orient * 9 + (size_t)(i % 9)]) * pad;
 	}
 
 	XFLOAT weight_acc[eulers_per_block] = {(XFLOAT)0.0};
@@ -734,10 +737,11 @@ __global__ void cuda_kernel_diff2_CC_coarse_3Dref(
 				#pragma unroll
 				for (int w = 0; w < NUM_WARPS; w++)
 					total_n += s_ref_real[eulers_per_block * w + j];
+				const size_t out_idx = (size_t)(first_orient + j) * (size_t)translation_num + (size_t)itrans;
 #ifdef ACC_DOUBLE_PRECISION
-				g_diff2s[(first_orient + j) * translation_num + itrans] += -(weight_acc[j] / sqrt(total_n));
+				g_diff2s[out_idx] += -(weight_acc[j] / sqrt(total_n));
 #else
-				g_diff2s[(first_orient + j) * translation_num + itrans] += -(weight_acc[j] / sqrtf(total_n));
+				g_diff2s[out_idx] += -(weight_acc[j] / sqrtf(total_n));
 #endif
 			}
 		}
