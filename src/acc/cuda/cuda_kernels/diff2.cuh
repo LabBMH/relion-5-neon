@@ -593,6 +593,161 @@ __global__ void cuda_kernel_diff2_CC_coarse(
 	}
 }
 
+// The scores of cuda_kernel_diff2_CC_coarse<true,false,...> with one projection for up to block_sz translations. A block takes
+// eulers_per_block orientations (blockIdx.x) and a slice of the translations (blockIdx.y). For every block_sz pixels each thread
+// projects one pixel for all orientations of the block; then every thread adds up the scores of one translation.
+template<int block_sz, int eulers_per_block>
+__global__ void cuda_kernel_diff2_CC_coarse_3Dref(
+		XFLOAT *g_eulers,
+		XFLOAT *g_imgs_real,
+		XFLOAT *g_imgs_imag,
+		XFLOAT *g_trans_x,
+		XFLOAT *g_trans_y,
+		AccProjectorKernel projector,
+		XFLOAT *g_corr_img,
+		XFLOAT *g_diff2s,
+		unsigned orientation_num,
+		unsigned translation_num,
+		int image_size
+		)
+{
+	static_assert(block_sz >= 32 && (block_sz % 32) == 0 && eulers_per_block > 0,
+	              "cuda_kernel_diff2_CC_coarse_3Dref requires block_sz to be a positive multiple of warpSize");
+	const int tid = threadIdx.x;
+	const unsigned first_orient = blockIdx.x * eulers_per_block;
+	constexpr int NUM_WARPS = block_sz / 32;
+
+	// The translations are shared out evenly over the blocks
+	const unsigned trans_per_block = (translation_num + gridDim.y - 1) / gridDim.y;
+	const unsigned itrans = blockIdx.y * trans_per_block + tid;
+	const bool has_trans = (unsigned)tid < trans_per_block && itrans < translation_num;
+	const XFLOAT tx = has_trans ? __ldg(&g_trans_x[itrans]) : (XFLOAT)0.0;
+	const XFLOAT ty = has_trans ? __ldg(&g_trans_y[itrans]) : (XFLOAT)0.0;
+
+	__shared__ XFLOAT s_eulers[eulers_per_block * 9];
+	__shared__ XFLOAT s_ref_real[block_sz * eulers_per_block];
+	__shared__ XFLOAT s_ref_imag[block_sz * eulers_per_block];
+	__shared__ XFLOAT s_real[block_sz];
+	__shared__ XFLOAT s_imag[block_sz];
+	__shared__ XFLOAT s_corr[block_sz];
+
+	// The last block may have fewer orientations: it repeats the last one and does not write it again
+	const XFLOAT pad = projector.padding_factor;
+	for (int i = tid; i < eulers_per_block * 9; i += block_sz)
+	{
+		const unsigned iorient = first_orient + i / 9;
+		const size_t e_orient = (iorient < orientation_num) ? (size_t)iorient : (size_t)(orientation_num - 1);
+		s_eulers[i] = __ldg(&g_eulers[e_orient * 9 + (size_t)(i % 9)]) * pad;
+	}
+
+	XFLOAT weight_acc[eulers_per_block] = {(XFLOAT)0.0};
+	XFLOAT norm_acc[eulers_per_block]   = {(XFLOAT)0.0};
+
+	const int imgX = projector.imgX;
+	const int imgY = projector.imgY;
+	const int maxR = projector.maxR;
+
+	for (int first_pixel = 0; first_pixel < image_size; first_pixel += block_sz)
+	{
+		__syncthreads();
+
+		const int pixel = first_pixel + tid;
+		if (pixel < image_size)
+		{
+			int y = pixel / imgX;
+			int x = pixel - y * imgX;
+			if (y > maxR)
+			{
+				if (y >= imgY - maxR)
+					y = y - imgY;
+				else
+					x = maxR;
+			}
+
+			s_real[tid] = __ldg(&g_imgs_real[pixel]);
+			s_imag[tid] = __ldg(&g_imgs_imag[pixel]);
+			const XFLOAT corr = __ldg(&g_corr_img[pixel]);
+			s_corr[tid] = corr;
+
+			#pragma unroll
+			for (int j = 0; j < eulers_per_block; j++)
+			{
+				const XFLOAT *e = &s_eulers[j * 9];
+				XFLOAT ref_real, ref_imag;
+				projector.project3Dmodel_premul(x, y, e[0], e[1], e[3], e[4], e[6], e[7], ref_real, ref_imag);
+				s_ref_real[eulers_per_block * tid + j] = ref_real;
+				s_ref_imag[eulers_per_block * tid + j] = ref_imag;
+				norm_acc[j] += (ref_real * ref_real + ref_imag * ref_imag) * corr;
+			}
+		}
+
+		__syncthreads();
+
+		if (has_trans)
+		{
+			// Each part of the image is added up by itself, which keeps the rounding of a long sum small
+			XFLOAT part[eulers_per_block] = {(XFLOAT)0.0};
+			for (int i = 0; i < block_sz && first_pixel + i < image_size; i++)
+			{
+				int y = (first_pixel + i) / imgX;
+				int x = (first_pixel + i) - y * imgX;
+				if (y > maxR)
+				{
+					if (y >= imgY - maxR)
+						y = y - imgY;
+					else
+						x = maxR;
+				}
+
+				XFLOAT real, imag;
+				translatePixel(x, y, tx, ty, s_real[i], s_imag[i], real, imag);
+
+				#pragma unroll
+				for (int j = 0; j < eulers_per_block; j++)
+					part[j] += (s_ref_real[eulers_per_block * i + j] * real + s_ref_imag[eulers_per_block * i + j] * imag) * s_corr[i];
+			}
+			#pragma unroll
+			for (int j = 0; j < eulers_per_block; j++)
+				weight_acc[j] += part[j];
+		}
+	}
+
+	// Each thread holds a part of the norm of every projection: add them up within the warps, then over the warps
+	__syncthreads();
+	#pragma unroll
+	for (int j = 0; j < eulers_per_block; j++)
+	{
+		XFLOAT norm = norm_acc[j];
+		#pragma unroll
+		for (int offset = 16; offset > 0; offset >>= 1)
+			norm += __shfl_down_sync(0xffffffff, norm, offset);
+		if ((tid & 31) == 0)
+			s_ref_real[eulers_per_block * (tid >> 5) + j] = norm;
+	}
+	__syncthreads();
+
+	if (has_trans)
+	{
+		#pragma unroll
+		for (int j = 0; j < eulers_per_block; j++)
+		{
+			if (first_orient + j < orientation_num)
+			{
+				XFLOAT total_n = (XFLOAT)0.0;
+				#pragma unroll
+				for (int w = 0; w < NUM_WARPS; w++)
+					total_n += s_ref_real[eulers_per_block * w + j];
+				const size_t out_idx = (size_t)(first_orient + j) * (size_t)translation_num + (size_t)itrans;
+#ifdef ACC_DOUBLE_PRECISION
+				g_diff2s[out_idx] += -(weight_acc[j] / sqrt(total_n));
+#else
+				g_diff2s[out_idx] += -(weight_acc[j] / sqrtf(total_n));
+#endif
+			}
+		}
+	}
+}
+
 template<bool REF3D, bool DATA3D, int block_sz,int chunk_sz>
 __global__ void cuda_kernel_diff2_CC_fine(
 		XFLOAT *g_eulers,

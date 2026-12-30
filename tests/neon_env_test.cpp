@@ -4,6 +4,7 @@
 #include <catch2/catch.hpp>
 
 #include "src/neon_env.h"
+#include "src/neon_env_registry.h"
 #include "tests/test_helpers.h"
 #include "src/acc/settings.h"
 #include "src/local_cache.h"
@@ -27,6 +28,7 @@
 #endif
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace
@@ -178,6 +180,7 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 	ScopedEnv e4("RELION_E2_LOCAL_BATCH", "2");
 	ScopedEnv e5("RELION_NO_POOL_PREFETCH", "0");
 	ScopedEnv e6("RELION_NO_GPU_DIRECT_PPREF", "false");
+	ScopedEnv e7("RELION_FIRSTITER_CC_OPT", "2");
 
 	CHECK(getVdamPipeOptMode() == 0);
 	CHECK(getRefineThrOptMode() == 0);
@@ -219,8 +222,18 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 #ifdef _CUDA_ENABLED
 	CHECK(cudaReconBpSlabMode() == 0);
 	CHECK(tomoRefineOptMode() == 0);
+	CHECK(firstiterCcOptMode() == 0);
 	CHECK(bpCompactMode() == 0);
 #endif
+	{
+		std::size_t reg_count = 0;
+		const neon_env::RegistryEntry *reg = neon_env::registryEntries(reg_count);
+		bool has_firstiter_cc = false;
+		for (std::size_t i = 0; i < reg_count; ++i)
+			if (std::strcmp(reg[i].name, "RELION_FIRSTITER_CC_OPT") == 0)
+				has_firstiter_cc = true;
+		CHECK(has_firstiter_cc);
+	}
 
 	// Disable flags must be true under RELION_STOCK_PARITY=1 even if explicitly set to 0/false
 	CHECK(neon_env::disableFlag("RELION_NO_POOL_PREFETCH") == true);
@@ -237,5 +250,8 @@ TEST_CASE("P7-06 RELION_STOCK_PARITY=1 disables all Neon optimization toggles un
 		CHECK(neon_env::disableFlag("RELION_NO_POOL_PREFETCH") == false);
 		CHECK(neon_env::disableFlag("RELION_NO_GPU_DIRECT_PPREF") == false);
 		CHECK(getVdamPipeOptMode() == 2);
+#ifdef _CUDA_ENABLED
+		CHECK(firstiterCcOptMode() == 2);
+#endif
 	}
 }

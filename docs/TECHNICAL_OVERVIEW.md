@@ -184,6 +184,7 @@ Every major optimization can be toggled at runtime without recompiling. For togg
 | `RELION_TOMO_STOCK_BUG_COMPAT` | `0` | STA / Tomo | `0` = upstream Stock 5.1.1 cryo-ET math fixes ON (default); `1` = restore Stock bug-for-bug behavior. |
 | `RELION_TOMO_CPU_OPT` | `1` | STA / Tomo | Jaz tomography CPU/FFTW/OpenMP/I/O optimizations (`0`/`1`/`2`). |
 | `RELION_TOMO_REFINE_OPT` | `1` | STA Refine | Mode A (2D tilt-stack) & Mode B (3D subtomo) GPU scoring/backprojection (`0`/`1`/`2`). |
+| `RELION_FIRSTITER_CC_OPT` | `1` | STA Refine | First-iteration correlation search with a 3D reference and 2D images: one projection for all translations (`0`/`1`/`2`). |
 | `RELION_TOMO_SKIP_ALIGN_GPU` | `1` (with `--gpu`) | STA Refine (`v5.0.13`) | Native CUDA GPU `--skip_align` for Cryo-ET / STA Mode A 2D tilt stacks (`0`/`1`/`2`). |
 | `RELION_TOMO_IO_OPT` | `1` | STA I/O | Parallel STA `.mrcs` prefetch, async depth-2 MPI pool, `.mrc` read-only cache & `fdatasync` elision (`0`/`1`/`2`). |
 | `RELION_TOMO_RECON_TOMO_GPU` | `1` (with `--gpu`) | STA Tomo | CUDA WBP & `--fourier` tomogram reconstruction (`0`/`1`/`2`). |
