@@ -30,9 +30,10 @@
 #include <limits>
 #include "src/neon_env.h"
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(_MSC_VER) && !defined(__CUDACC__) && !defined(__CUDA_ARCH__) && \
+    !defined(__HIP_DEVICE_COMPILE__) && !defined(__SYCL_DEVICE_ONLY__)
 #define RELION_FLOAT16_HAS_X86_DISPATCH 1
-#include <cpuid.h>
 #include <immintrin.h>
 #else
 #define RELION_FLOAT16_HAS_X86_DISPATCH 0
@@ -245,11 +246,18 @@ inline bool cpuSupportsAvx2F16c()
 #if RELION_FLOAT16_HAS_X86_DISPATCH
 	static const bool hw_supported = []() -> bool {
 		__builtin_cpu_init();
-		// Older GCC (e.g. 8.3) rejects __builtin_cpu_supports("f16c"), so read CPUID.1:ECX.F16C directly.
-		// The "avx2" test also covers OS support for the YMM state that F16C needs.
+		// GCC < 12 and Clang < 18 reject __builtin_cpu_supports("f16c"), and GCC < 11 <cpuid.h>
+		// lacks an include guard; query CPUID leaves 0/1 directly for AVX (bit 28) + F16C (bit 29).
+		// The "avx2" test also covers OS XSAVE/XGETBV support for the YMM state that F16C needs.
+		if (__builtin_cpu_supports("avx2") == 0)
+			return false;
 		unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-		return (__builtin_cpu_supports("avx2") != 0) &&
-		       (__get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) && ((ecx & bit_F16C) != 0);
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(0u));
+		if (eax < 1u)
+			return false;
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(1u));
+		constexpr unsigned int kAvxAndF16cMask = (1u << 28) | (1u << 29);
+		return (ecx & kAvxAndF16cMask) == kAvxAndF16cMask;
 	}();
 	if (!hw_supported)
 		return false;
