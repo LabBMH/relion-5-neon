@@ -17,7 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -209,6 +211,51 @@ TEST_CASE("v510 float16 convertDoubleToHalf and convertHalfToDouble FP64 clamp a
 	REQUIRE(bulk_h[4] == static_cast<float16>(0x0000u));
 	REQUIRE(bulk_h[8] == static_cast<float16>(0x0200u));
 	REQUIRE(bulk_h.back() == static_cast<float16>(0x8000u));
+}
+
+TEST_CASE("v510 float16 cpuSupportsAvx2F16c honors CPUID detection, RELION_STOCK_PARITY, and RELION_CPU_SIMD", "[v510][wave1][float16]")
+{
+	{
+		ScopedEnvVar parity("RELION_STOCK_PARITY", "1");
+		ScopedEnvVar simd("RELION_CPU_SIMD", "avx2");
+		CHECK_FALSE(relion_f16::cpuSupportsAvx2F16c());
+	}
+	for (const char *mode : {"0", "scalar", "SCALAR"})
+	{
+		ScopedEnvVar parity("RELION_STOCK_PARITY", "0");
+		ScopedEnvVar simd("RELION_CPU_SIMD", mode);
+		CHECK_FALSE(relion_f16::cpuSupportsAvx2F16c());
+	}
+#if RELION_FLOAT16_HAS_X86_DISPATCH && defined(__linux__)
+	{
+		ScopedEnvVar parity("RELION_STOCK_PARITY", nullptr);
+		ScopedEnvVar simd("RELION_CPU_SIMD", nullptr);
+		std::ifstream cpuinfo("/proc/cpuinfo");
+		std::string line;
+		bool seen_flags = false;
+		bool has_avx = false;
+		bool has_avx2 = false;
+		bool has_f16c = false;
+		while (std::getline(cpuinfo, line))
+		{
+			if (line.compare(0, 5, "flags") == 0)
+			{
+				seen_flags = true;
+				std::istringstream iss(line);
+				std::string tok;
+				while (iss >> tok)
+				{
+					if (tok == "avx")  has_avx = true;
+					if (tok == "avx2") has_avx2 = true;
+					if (tok == "f16c") has_f16c = true;
+				}
+				break;
+			}
+		}
+		if (seen_flags)
+			CHECK(relion_f16::cpuSupportsAvx2F16c() == (has_avx && has_avx2 && has_f16c));
+	}
+#endif
 }
 
 TEST_CASE("v510 lowPassFilterMap filter_edge_width=0 produces finite sharp step", "[v510][wave1][fftw]")
