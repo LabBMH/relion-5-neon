@@ -167,6 +167,14 @@ inline int tomoRefineOptMode()
 	return neon_env::mode("RELION_TOMO_REFINE_OPT", 1, 2);
 }
 
+// Correlation search of the first iteration (--firstiter_cc) with a 3D reference and 2D images: one projection for all translations.
+// 0 = off (one projection for every translation), 1 = on (default), 2 = live self-check of every score vs the original kernel.
+// Respects RELION_STOCK_PARITY=1 -> 0.
+inline int firstiterCcOptMode()
+{
+	return NEON_ENV_CACHED_MODE("RELION_FIRSTITER_CC_OPT", 1, 2);
+}
+
 // Z-plane compact 3D device back-projector runtime toggle:
 // 0 = off (dense volume), 1 = on (default), 2 = live self-check vs dense.
 // Respects RELION_STOCK_PARITY=1 -> 0.

@@ -219,6 +219,7 @@ inline const RegistryEntry *registryEntries(std::size_t &count) noexcept
 		// Cryo-ET / STA runtime controls
 		{"RELION_TOMO_REFINE_OPT",        "1 (default ON)", "sta", true},
 		{"RELION_TOMO_SKIP_ALIGN_GPU",    "1 (default ON)", "sta", true},
+		{"RELION_FIRSTITER_CC_OPT",       "1 (default ON)", "sta", true},
 		{"RELION_TOMO_ALIGN_GPU",         "1 (default ON)", "sta", true},
 		{"RELION_TOMO_ALIGN_GPU_OPT",     "1 (default ON)", "sta", false},
 		{"RELION_TOMO_ALIGN_OZAKI",       "1 (default ON)", "sta", false},

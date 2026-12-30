@@ -2593,6 +2593,32 @@ void mapAllWeightsToMweights(
 #endif
 }
 
+#ifdef _CUDA_ENABLED
+// RELION_FIRSTITER_CC_OPT=2: the largest difference between the two kernels' scores, relative to the largest score
+static void firstiterCcCompare(const std::vector<XFLOAT> &got, const std::vector<XFLOAT> &ref)
+{
+	double max_diff = 0.0, max_ref = 0.0;
+	for (size_t i = 0; i < ref.size(); i++)
+	{
+		const double a = (double)got[i], b = (double)ref[i];
+		if (!std::isfinite(a) || !std::isfinite(b))
+		{
+			if (std::isnan(a) != std::isnan(b) || std::isinf(a) != std::isinf(b))
+				REPORT_ERROR("RELION_FIRSTITER_CC_OPT=2: only one of the two kernels gave a non-finite score");
+			continue;
+		}
+		max_diff = std::max(max_diff, std::abs(a - b));
+		max_ref  = std::max(max_ref, std::abs(b));
+	}
+	const double rel = max_diff / std::max(1e-30, max_ref);
+	static std::atomic<unsigned long long> calls{0};
+	if (calls.fetch_add(1, std::memory_order_relaxed) < 8ULL)
+		std::fprintf(stderr, "RELION_FIRSTITER_CC_OPT=2: %zu scores, largest relative difference %.3g\n", ref.size(), rel);
+	if (rel > 1e-5)
+		REPORT_ERROR("RELION_FIRSTITER_CC_OPT=2: scores differ from the original kernel's, max_rel=" + std::to_string(rel));
+}
+#endif
+
 void runDiff2KernelCoarse(
 		AccProjectorKernel &projector,
 		XFLOAT *trans_x,
@@ -2615,6 +2641,50 @@ void runDiff2KernelCoarse(
 		int act_n)
 {
 	const long unsigned blocks3D = (data_is_3D? D2C_BLOCK_SIZE_DATA3D : D2C_BLOCK_SIZE_REF3D);
+
+#ifdef _CUDA_ENABLED
+	// The first iteration's correlation search for a 3D reference and 2D images (particles that A9 does not batch, such as every
+	// particle of tomography data): project each orientation once for all translations of a block. With only a few translations
+	// there is little to share, and the original kernel serves.
+	if (do_CC && projector.mdlZ != 0 && !data_is_3D && orientation_num > 0 && translation_num >= 16 && firstiterCcOptMode() > 0)
+	{
+		auto launchFused = [&](XFLOAT *dst)
+		{
+			dim3 blocks((orientation_num + D2C_EULERS_PER_BLOCK_REF3D - 1) / D2C_EULERS_PER_BLOCK_REF3D,
+			            (translation_num + D2C_BLOCK_SIZE_REF3D - 1) / D2C_BLOCK_SIZE_REF3D);
+			cuda_kernel_diff2_CC_coarse_3Dref<D2C_BLOCK_SIZE_REF3D, D2C_EULERS_PER_BLOCK_REF3D>
+				<<<blocks, D2C_BLOCK_SIZE_REF3D, 0, stream>>>(
+					d_eulers, Fimg_real, Fimg_imag, trans_x, trans_y, projector, corr_img, dst,
+					(unsigned)orientation_num, (unsigned)translation_num, (int)image_size);
+			LAUNCH_HANDLE_ERROR(cudaGetLastError());
+		};
+
+		if (firstiterCcOptMode() == 2)
+		{
+			const size_t nchk = (size_t)orientation_num * (size_t)translation_num;
+			XFLOAT *d_ref = nullptr;
+			if (cudaMalloc(&d_ref, nchk * sizeof(XFLOAT)) == cudaSuccess)
+			{
+				DEBUG_HANDLE_ERROR(cudaMemcpyAsync(d_ref, diff2s, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToDevice, stream));
+				launchFused(diff2s);
+				AccUtilities::diff2_CC_coarse<true,false,D2C_BLOCK_SIZE_REF3D>(
+					orientation_num, D2C_BLOCK_SIZE_REF3D, d_eulers, Fimg_real, Fimg_imag, trans_x, trans_y, trans_z,
+					projector, corr_img, d_ref, translation_num, image_size, local_sqrtXi2, stream);
+				LAUNCH_HANDLE_ERROR(cudaGetLastError());
+				std::vector<XFLOAT> h_got(nchk), h_ref(nchk);
+				DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_got.data(), diff2s, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
+				DEBUG_HANDLE_ERROR(cudaMemcpyAsync(h_ref.data(), d_ref, nchk * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream));
+				DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+				DEBUG_HANDLE_ERROR(cudaFree(d_ref));
+				firstiterCcCompare(h_got, h_ref);
+				return;
+			}
+			cudaGetLastError();
+		}
+		launchFused(diff2s);
+		return;
+	}
+#endif
 
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 	// K1/A3 register-tiled coarse kernel (3D reference, 2D data). RELION_D2C_IMPL=0 selects original kernel.

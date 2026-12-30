@@ -400,6 +400,7 @@ Setting **`RELION_STOCK_PARITY=1`** disables all Neon fast paths below (forcing 
 |---|---|---|
 | `RELION_TOMO_CPU_OPT` | `1` | Jaz CPU/FFTW/OpenMP/MPI work-stealing optimizations (`2` = live self-check). |
 | `RELION_TOMO_REFINE_OPT` | `1` | STA `relion_refine[_mpi]` Mode A & Mode B GPU scoring/backprojection (`2` = live self-check). |
+| `RELION_FIRSTITER_CC_OPT` | `1` | First iteration of a global search (`--firstiter_cc`) on 2D tilt stacks: one projection of the reference for all translations (`0` = one for every translation, `2` = live self-check of every score). |
 | `RELION_TOMO_SKIP_ALIGN_GPU` | `1` (with `--gpu`) | Native CUDA GPU `--skip_align` for Cryo-ET / STA Mode A 2D tilt stacks (`0` = CPU fallback with `0 MiB` GPU context, `2` = live GPU-vs-CPU self-check per iteration). |
 | `RELION_TOMO_IO_OPT` | `1` | Parallel `.mrcs` pool prefetch, depth-2 async MPI pool, `.mrc` NVMe cache & `fdatasync` elision (`2` = live self-check). |
 | `RELION_BP_COMPACT` | `1` | Z-plane compact 3D device back-projectors for Mode A (`2` = dense-vs-compact + zero-padding self-check). |
