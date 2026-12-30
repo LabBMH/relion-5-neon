@@ -123,11 +123,39 @@ TEST_CASE("Wave 5: neon_env_registry includes all Wave 5 runtime controls", "[v5
 TEST_CASE("RELION_PASCAL_BP8 enables BP8 on compute capability 6.x only", "[pascal][bp8][env]")
 {
 	CHECK_FALSE(relion_cuda::allowsPascalBp8(6, 0));
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(6, -1));
 	CHECK(relion_cuda::allowsPascalBp8(6, 1) == (relion_cuda::buildMajor == 0 || relion_cuda::buildMajor >= 6));
 	CHECK(relion_cuda::allowsPascalBp8(6, 2) == relion_cuda::allowsPascalBp8(6, 1));
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(0, 1));
 	CHECK_FALSE(relion_cuda::allowsPascalBp8(5, 1));
 	CHECK_FALSE(relion_cuda::allowsPascalBp8(7, 1));
+	CHECK_FALSE(relion_cuda::allowsPascalBp8(8, 1));
 	CHECK_FALSE(relion_cuda::allowsVoltaPaths(6));
+
+	{
+		neon_test::ScopedEnv clear_sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv unset_p("RELION_PASCAL_BP8", nullptr);
+		CHECK(relion_cuda::pascalBp8Mode() == 1);
+	}
+	{
+		neon_test::ScopedEnv clear_sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv off_p("RELION_PASCAL_BP8", "0");
+		CHECK(relion_cuda::pascalBp8Mode() == 0);
+		CHECK_FALSE(relion_cuda::allowsPascalBp8(6, relion_cuda::pascalBp8Mode()));
+	}
+	{
+		neon_test::ScopedEnv clear_sp("RELION_STOCK_PARITY", nullptr);
+		neon_test::ScopedEnv chk_p("RELION_PASCAL_BP8", "2");
+		CHECK(relion_cuda::pascalBp8Mode() == 2);
+		CHECK(relion_cuda::allowsPascalBp8(6, relion_cuda::pascalBp8Mode()) ==
+		      (relion_cuda::buildMajor == 0 || relion_cuda::buildMajor >= 6));
+	}
+	{
+		neon_test::ScopedEnv sp("RELION_STOCK_PARITY", "1");
+		neon_test::ScopedEnv chk_p("RELION_PASCAL_BP8", "2");
+		CHECK(relion_cuda::pascalBp8Mode() == 0);
+		CHECK_FALSE(relion_cuda::allowsPascalBp8(6, relion_cuda::pascalBp8Mode()));
+	}
 }
 
 TEST_CASE("PERF-09: projectActiveFused3D scalar vs avx2 vs avx512 bit-tight parity & speedup", "[v510][wave5][perf09]")

@@ -4,6 +4,8 @@
 #ifndef RELION_CUDA_ARCHITECTURE_POLICY_H
 #define RELION_CUDA_ARCHITECTURE_POLICY_H
 
+#include "src/neon_env.h"
+
 #ifdef _CUDA_ENABLED
 #include <cuda_runtime.h>
 #include <atomic>
@@ -40,7 +42,12 @@ constexpr bool allowsVoltaPaths(int computeMajor)
 	return allows(computeMajor, 7);
 }
 
-// BP8 itself needs no Volta instruction (only BB7 warp matching does), so Pascal can run it.
+// BP8 itself needs no Volta instruction (unlike the retired BB7 warp-matching kernel), so Pascal can run it.
+inline int pascalBp8Mode() noexcept
+{
+	return NEON_ENV_CACHED_MODE("RELION_PASCAL_BP8", 1, 2);
+}
+
 constexpr bool allowsPascalBp8(int computeMajor, int mode)
 {
 	return mode > 0 && computeMajor == 6 && allows(computeMajor, 6);

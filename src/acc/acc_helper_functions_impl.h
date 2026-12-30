@@ -1528,26 +1528,21 @@ static inline void launchBp8(
 	}
 	else
 	{
-		if (run_self_check && translation_num <= BP8_CAP_PAIRS && BP.mdlXYZ > 0)
+		if ((run_self_check || (translation_num > BP8_CAP_PAIRS && tomoRefineOptMode() == 2)) && BP.mdlXYZ > 0)
 		{
-			static std::atomic<unsigned long long> bp8_pascal_chk_ctr{0};
-			const unsigned long long cidx = bp8_pascal_chk_ctr.fetch_add(1, std::memory_order_relaxed);
-			if (cidx < 16ULL || (cidx & 63ULL) == 0ULL)
+			static std::atomic<unsigned long long> bp8_chk_ctr{0};
+			const unsigned long long cidx = bp8_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+			const unsigned long long warm = run_self_check ? 16ULL : 8ULL;
+			if (cidx < warm || (cidx & 63ULL) == 0ULL)
 			{
-				runVolumeParityCheck(false, 1e-5,
-					"RELION_PASCAL_BP8=2 self-check non-finite value",
-					"RELION_PASCAL_BP8=2 self-check mismatch vs cuda_kernel_backproject3D");
-			}
-		}
-		if (translation_num > BP8_CAP_PAIRS && tomoRefineOptMode() == 2 && BP.mdlXYZ > 0)
-		{
-			static std::atomic<unsigned long long> bp8_chunk_chk_ctr{0};
-			const unsigned long long cidx = bp8_chunk_chk_ctr.fetch_add(1, std::memory_order_relaxed);
-			if (cidx < 8ULL || (cidx & 63ULL) == 0ULL)
-			{
-				runVolumeParityCheck(false, 1e-4,
-					"RELION_TOMO_REFINE_OPT=2 chunked BP8 non-finite value",
-					"RELION_TOMO_REFINE_OPT=2 chunked BP8 mismatch vs cuda_kernel_backproject3D");
+				const double tol = (translation_num > BP8_CAP_PAIRS) ? 1e-4 : 1e-5;
+				runVolumeParityCheck(false, tol,
+					run_self_check
+						? "RELION_PASCAL_BP8=2 self-check non-finite value"
+						: "RELION_TOMO_REFINE_OPT=2 chunked BP8 non-finite value",
+					run_self_check
+						? "RELION_PASCAL_BP8=2 self-check mismatch vs cuda_kernel_backproject3D"
+						: "RELION_TOMO_REFINE_OPT=2 chunked BP8 mismatch vs cuda_kernel_backproject3D");
 			}
 		}
 		else if (translation_num <= BP8_CAP_PAIRS && e3m == 2 && bp_inner != nullptr && BP.mdlXYZ > 0)
@@ -2417,12 +2412,14 @@ void runBackProjectKernel(
 						imgX, imgY, imgX * imgY,
 						BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, zc.dev, bp_planes);
 			}
-			else if (!accUseOrigBackprojectKernel() && imageCount > 0 &&
+			else if (const int dev_major = relion_cuda::deviceComputeMajor(),
+			         pascal_bp8_mode = (dev_major == 6) ? relion_cuda::pascalBp8Mode() : 0;
+				!accUseOrigBackprojectKernel() && imageCount > 0 &&
 				imageCount <= ACC_TILED_MAX_ORIENTATIONS &&
 				NEON_ENV_CACHED_FLAG("RELION_BP8", true) &&
 				NEON_ENV_CACHED_FLAG("RELION_BB7_BPAGG", true) &&
-				(relion_cuda::allowsVoltaPaths(relion_cuda::deviceComputeMajor()) ||
-				 relion_cuda::allowsPascalBp8(relion_cuda::deviceComputeMajor(), NEON_ENV_CACHED_MODE("RELION_PASCAL_BP8", 1, 2))) &&
+				(relion_cuda::allowsVoltaPaths(dev_major) ||
+				 relion_cuda::allowsPascalBp8(dev_major, pascal_bp8_mode)) &&
 				(translation_num <= BP8_CAP_PAIRS || tomoRefineOptMode() > 0))
 			{
 				launchBp8<false>(
@@ -2430,7 +2427,7 @@ void runBackProjectKernel(
 					d_weights, d_Minvsigma2s, d_ctfs, translation_num, significant_weight,
 					weight_norm, d_eulers, imgX, imgY, imgZ, imageCount,
 					ctf_premultiplied, optStream, bp_planes,
-					relion_cuda::deviceComputeMajor() == 6 && NEON_ENV_CACHED_MODE("RELION_PASCAL_BP8", 1, 2) == 2);
+					dev_major == 6 && pascal_bp8_mode == 2);
 			}
 			else
 #endif /* !ACC_DOUBLE_PRECISION */
