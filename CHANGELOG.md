@@ -2,6 +2,16 @@
 
 All notable changes in **RELION-5 Neon** relative to upstream **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) are documented here.
 
+## [v5.1.2] - 2026-12-30
+
+Community patch release integrating pull requests #7, #8, and #9 on top of `v5.1.1`.
+
+### Highlights
+- **STA First-Iteration CC Optimization (`RELION_FIRSTITER_CC_OPT=0|1|2`, PR #9 by `@rtviii`)**: Added `cuda_kernel_diff2_CC_coarse_3Dref` to project each orientation once across up to 128 translations during `--firstiter_cc` searches on 3D references with 2D images (`translation_num >= 16`), with 64-bit `size_t` indexing, Release `HANDLE_ERROR` self-checking (`=2`), and `RELION_STOCK_PARITY=1` fallback. Measured `12.3x` faster (`15.91 s` to `1.29 s`) on EMPIAR-10164 2D tilt stacks (120 particles, box 96, 515 translations, `120/120` identical poses, map `CC = 1.000000000`) and `36.2x` faster (`372.6 s` to `10.3 s`) on the synthetic `--bench` workload on RTX 4000 Ada (`sm_89`).
+- **Pascal `BP8` Back-Projection (`RELION_PASCAL_BP8=0|1|2`, PR #7 by `@genisvalentin`)**: Enabled non-gradient `BP8` 3D back-projection on Pascal (`sm_60`-`sm_62`), with `=2` live self-checks covering standard and chunked (`> 512` translations) paths and `RELION_STOCK_PARITY=1` fallback. Reported `7.0x` faster box-800 multi-body E-step (`11.60` to `1.65 min`, unchanged peak VRAM) on Tesla P100 (`sm_60`).
+- **GCC 8-11 / Clang <=17 `float16` Build Fix (PR #8 by `@genisvalentin`)**: Replaced `__builtin_cpu_supports("f16c")` in `src/float16.h` with inline x86-64 `cpuid` leaf 0/1 detection for AVX and F16C (avoiding `<cpuid.h>` include-guard and macro conflicts), added device-pass guards (`_MSC_VER`, `__CUDA_ARCH__`, `__HIP_DEVICE_COMPILE__`, `__SYCL_DEVICE_ONLY__`), and added Catch2 coverage for `relion_f16::cpuSupportsAvx2F16c()`.
+- **Verification**: `19/19` CTest suites (`147` Catch2 cases [`133` CPU + `14` GPU], `15` CLI regressions including `cli_tomo_firstiter_cc_gpu`), `mpirun -np 3 relion_mpi_tests`, `4`-tool `compute-sanitizer` (`0/0/0/0`), CPU `ASan+UBSan` (`133/133` PASS), `-DDoublePrec_ACC=ON` (`<= 1.07e-15` rel diff), `-DCUDA_ARCH="60;61;89"`, `-DALTCPU=ON`, `-DDoublePrec_CPU=OFF`, `-DBUILD_PPS_EXP=ON`, `-DCachedAlloc=OFF`, `-DCustomAllocMemGuards=ON`, and `neon_env_registry.h` (`171` total entries: `62` user-facing, `109` internal).
+
 ## [v5.1.1] - 2026-12-26
 
 ### GUI & Untested Coverage Hardening
