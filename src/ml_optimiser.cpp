@@ -14706,7 +14706,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 if (mymodel.data_dim == 3 || mydata.is_tomo)
                     myprior_z = ZZ(exp_prior);
             }
-            const bool offset_zero_fix = (!neon_env::stockParity() && !relionHelixStockBugCompat() && my_sigma2_offset_x < 0.0001);
+            const bool offset_zero_fix = (!neon_env::stockParity() && !relionHelixStockBugCompat() && !mymodel.hasNoOffsetPrior(ibody) && my_sigma2_offset_x < 0.0001);
             RFLOAT min_off_dist2_mean = LARGE_NUMBER;
             if (offset_zero_fix)
             {
@@ -14824,7 +14824,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 }
             }
 
-            const bool offset_zero_fix_c = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            const bool offset_zero_fix_c = (!neon_env::stockParity() && !helix_bug_compat && !mymodel.hasNoOffsetPrior(ibody) && my_sigma2_offset_x < 0.0001);
             RFLOAT min_off_dist2_c = LARGE_NUMBER;
             if (offset_zero_fix_c)
             {

@@ -195,7 +195,7 @@ static inline void d10BuildCoarsePriors(
 						rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, CART_TO_HELICAL_COORDS);
 			}
 		}
-		const bool offset_zero_fix = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+		const bool offset_zero_fix = (!neon_env::stockParity() && !helix_bug_compat && !baseMLO->mymodel.hasNoOffsetPrior(ibody) && my_sigma2_offset_x < 0.0001);
 		double min_off_dist2 = 1e30;
 		if (offset_zero_fix)
 		{
@@ -6787,7 +6787,7 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 }
             }
 
-            const bool offset_zero_fix_w = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            const bool offset_zero_fix_w = (!neon_env::stockParity() && !helix_bug_compat && !baseMLO->mymodel.hasNoOffsetPrior(ibody) && my_sigma2_offset_x < 0.0001);
             double min_off_dist2_w = 1e30;
             if (offset_zero_fix_w)
             {
