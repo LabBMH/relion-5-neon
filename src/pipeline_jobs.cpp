@@ -6053,7 +6053,7 @@ loop_\n\
 _rlnBodyMaskName\n\
 _rlnBodyRotateRelativeTo\n\
 _rlnBodySigmaAngles\n\
-_rlnBodySigmaOffset\n\
+_rlnBodySigmaOffsetAngst\n\
 large_body_mask.mrc 2 10 2\n\
 small_body_mask.mrc 1 10 2\n\
 head_body_mask.mrc 2 10 2\n\
@@ -6061,7 +6061,7 @@ head_body_mask.mrc 2 10 2\n\
 Where each data line represents a different body, and: \n \
  - rlnBodyMaskName contains the name of a soft-edged mask with values in [0,1] that define the body; \n\
  - rlnBodyRotateRelativeTo defines relative to which other body this body rotates (first body is number 1); \n\
- - rlnBodySigmaAngles and _rlnBodySigmaOffset are the standard deviations (widths) of Gaussian priors on the consensus rotations and translations; \n\
+ - rlnBodySigmaAngles and _rlnBodySigmaOffsetAngst are the standard deviations (widths) of Gaussian priors on the consensus rotations (in degrees) and translations (in Angstroms); \n\
 \n \
 Optionally, there can be a fifth column with _rlnBodyReferenceName. Entries can be 'None' (without the ''s) or the name of a MRC map with an initial reference for that body. In case the entry is None, the reference will be taken from the density in the consensus refinement.\n \n\
 Also note that larger bodies should be above smaller bodies in the STAR file. For more information, see the multi-body paper.");

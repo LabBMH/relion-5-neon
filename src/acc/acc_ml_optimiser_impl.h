@@ -195,7 +195,8 @@ static inline void d10BuildCoarsePriors(
 						rot_deg, tilt_deg, psi_deg, accMLO->shiftsIs3D ? 3 : 2, CART_TO_HELICAL_COORDS);
 			}
 		}
-		const bool offset_zero_fix = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+		const bool body_no_offset_prior = (baseMLO->offset_range_x <= 0. && baseMLO->mymodel.hasNoOffsetPrior(ibody));
+		const bool offset_zero_fix = (!neon_env::stockParity() && !helix_bug_compat && !body_no_offset_prior && my_sigma2_offset_x < 0.0001);
 		double min_off_dist2 = 1e30;
 		if (offset_zero_fix)
 		{
@@ -249,6 +250,12 @@ static inline void d10BuildCoarsePriors(
 				pdf_zeros = (d2 > min_off_dist2 + 1e-6);
 				pdf = pdf_zeros ? 0. : 1.;
 			}
+			else if (my_sigma2_offset_x < 0.0001)
+			{
+				// Avoid float divide-by-zero UB when sigma2_offset == 0 (e.g. deprecated rlnBodySigmaOffset or RELION_STOCK_PARITY=1).
+				pdf_zeros = false;
+				pdf = 1.;
+			}
 			else
 			{
 				double tdiff2 = 0.;
@@ -262,16 +269,8 @@ static inline void d10BuildCoarsePriors(
 						tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
 				}
 				tdiff2 *= my_pixel_size * my_pixel_size;
-				if (my_sigma2_offset_x < 0.0001)
-				{
-					pdf_zeros = tdiff2 > 0.;
-					pdf = pdf_zeros ? 0. : 1.;
-				}
-				else
-				{
-					pdf_zeros = false;
-					pdf = tdiff2;
-				}
+				pdf_zeros = false;
+				pdf = tdiff2;
 			}
 			pdf_offset_zeros[(exp_iclass - sp.iclass_min) * sp.nr_trans + itrans] = (bool)pdf_zeros;
 			pdf_offset[(exp_iclass - sp.iclass_min) * sp.nr_trans + itrans] = (XFLOAT)pdf;
@@ -6787,7 +6786,8 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                 }
             }
 
-            const bool offset_zero_fix_w = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            const bool body_no_offset_prior_w = (baseMLO->offset_range_x <= 0. && baseMLO->mymodel.hasNoOffsetPrior(ibody));
+            const bool offset_zero_fix_w = (!neon_env::stockParity() && !helix_bug_compat && !body_no_offset_prior_w && my_sigma2_offset_x < 0.0001);
             double min_off_dist2_w = 1e30;
             if (offset_zero_fix_w)
             {
@@ -6852,6 +6852,12 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                     pdf_zeros = (d2 > min_off_dist2_w + 1e-6);
                     pdf = pdf_zeros ? 0. : 1.;
                 }
+                else if (my_sigma2_offset_x < 0.0001)
+                {
+                    // Avoid float divide-by-zero UB when sigma2_offset == 0 (e.g. deprecated rlnBodySigmaOffset or RELION_STOCK_PARITY=1).
+                    pdf_zeros = false;
+                    pdf = 1.;
+                }
                 else
                 {
                     double tdiff2 = 0.;
@@ -6871,17 +6877,8 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
 
                     // P(offset|sigma2_offset)
                     // This is the probability of the offset, given the model offset and variance.
-                    if (my_sigma2_offset_x < 0.0001)
-                    {
-                        pdf_zeros = tdiff2 > 0.;
-                        pdf = pdf_zeros ? 0. : 1.;
-
-                    }
-                    else
-                    {
-                        pdf_zeros = false;
-                        pdf = tdiff2;
-                    }
+                    pdf_zeros = false;
+                    pdf = tdiff2;
                 }
 
                 pdf_offset_zeros[(exp_iclass-sp.iclass_min)*sp.nr_trans + itrans] = pdf_zeros;

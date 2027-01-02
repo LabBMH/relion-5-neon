@@ -2564,7 +2564,8 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 								h_nl_off[(size_t)b * (size_t)T + (size_t)it] = std::isfinite(nl) ? (float)nl : INFINITY;
 							}
 						}
-						else if (sx2 < 0.0001 && !neon_env::stockParity() && !relionHelixStockBugCompat())
+						else if (sx2 < 0.0001 && !neon_env::stockParity() && !relionHelixStockBugCompat()
+						         && !(baseMLO->offset_range_x <= 0. && baseMLO->mymodel.hasNoOffsetPrior(ibody)))
 						{
 							double min_off_dist2 = 1e30;
 							for (long it = 0; it < T; it++)

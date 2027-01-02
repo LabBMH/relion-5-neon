@@ -206,6 +206,13 @@ public:
 	// Stddev in offsets for the orientational pdf of each body
 	std::vector<RFLOAT> sigma_offset_bodies;
 
+	// Bodies without a prior on the offsets: the body STAR file has the deprecated rlnBodySigmaOffset, whose value is not used
+	std::vector<bool> no_offset_prior_bodies;
+	bool hasNoOffsetPrior(int ibody) const
+	{
+		return nr_bodies > 1 && ibody >= 0 && (size_t)ibody < no_offset_prior_bodies.size() && no_offset_prior_bodies[ibody];
+	}
+
 	// Is this body kept fixed in refinement?
 	std::vector<int> keep_fixed_bodies;
 
@@ -377,6 +384,7 @@ public:
 			sigma_tilt_bodies = MD.sigma_tilt_bodies;
 			sigma_psi_bodies = MD.sigma_psi_bodies;
 			sigma_offset_bodies = MD.sigma_offset_bodies;
+			no_offset_prior_bodies = MD.no_offset_prior_bodies;
 			keep_fixed_bodies = MD.keep_fixed_bodies;
 			max_radius_mask_bodies = MD.max_radius_mask_bodies;
 			PPref = MD.PPref;
@@ -430,6 +438,7 @@ public:
 		sigma_tilt_bodies.clear();
 		sigma_psi_bodies.clear();
 		sigma_offset_bodies.clear();
+		no_offset_prior_bodies.clear();
 		keep_fixed_bodies.clear();
 		max_radius_mask_bodies.clear();
 		PPref.clear();

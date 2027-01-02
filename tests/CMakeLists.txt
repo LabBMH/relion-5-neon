@@ -101,6 +101,10 @@ if (Python3_FOUND)
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_stock_bugs_regression.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_stock_bugs_regression PROPERTIES TIMEOUT 120)
 
+	add_test(NAME cli_multibody_sigma_offset
+		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_multibody_sigma_offset.py ${RELION_TEST_BIN_DIR})
+	set_tests_properties(cli_multibody_sigma_offset PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
 	add_test(NAME cli_wave4_perf_parity
 		COMMAND ${Python3_EXECUTABLE} ${RELION_CLI_DIR}/test_wave4_perf_parity.py ${RELION_TEST_BIN_DIR})
 	set_tests_properties(cli_wave4_perf_parity PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)

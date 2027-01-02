@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -436,4 +437,105 @@ TEST_CASE("Multibody host mem: PPref host buffer release deallocates buffers and
 	REQUIRE(model.masks_bodies.empty());
 	REQUIRE(model.masks_bodies_f.empty());
 	REQUIRE(model.bodyMaskBytes() == 0.0);
+}
+
+TEST_CASE("Body STAR file: deprecated rlnBodySigmaOffset gives a warning and no offset prior", "[multibody_host_mem]")
+{
+	TempDirGuard tmp("/tmp/relion_test_body_sigma_offset_" + std::to_string(static_cast<long>(getpid())));
+	auto writeBodies = [&](EMDLabel sigma_offset_label, RFLOAT sigma_val = 2.0, int nb = 2) -> FileName
+	{
+		MetaDataTable MD;
+		for (int b = 0; b < nb; b++)
+		{
+			const std::string fn_mrc = tmp.path + "/body_" + std::to_string(b) + ".mrc";
+			Image<RFLOAT> img;
+			img() = makeSoftSphereMask(24, (b == 0) ? -4.0 : 4.0, 0.0, 0.0, 2.5, 5.5);
+			img.write(FileName(fn_mrc));
+			MD.addObject();
+			MD.setValue(EMDL_BODY_MASK_NAME, FileName(fn_mrc));
+			MD.setValue(EMDL_BODY_ROTATE_RELATIVE_TO, (nb > 1) ? (2 - b) : 1);
+			MD.setValue(EMDL_BODY_SIGMA_ANG, 10.0);
+			MD.setValue(sigma_offset_label, sigma_val);
+		}
+		const FileName fn_star(tmp.path + "/bodies.star");
+		MD.write(fn_star);
+		return fn_star;
+	};
+	auto load = [&](MlModel &model, const FileName &fn_star, int rank, int nb = 2) -> std::string
+	{
+		model.pixel_size = 1.5;
+		model.norm_body_mask_overlap = false;
+		model.PPref.resize(nb);
+		std::ostringstream err;
+		std::streambuf *old = std::cerr.rdbuf(err.rdbuf());
+		try { model.initialiseBodies(fn_star, FileName(tmp.path + "/run"), false, rank); }
+		catch (...) { std::cerr.rdbuf(old); throw; }
+		std::cerr.rdbuf(old);
+		return err.str();
+	};
+
+	const FileName fn_old = writeBodies(EMDL_BODY_SIGMA_OFFSET);
+	MlModel leader, follower;
+	const std::string warning = load(leader, fn_old, 0);
+	const size_t pos = warning.find("rlnBodySigmaOffset.");
+	REQUIRE(pos != std::string::npos);
+	REQUIRE(warning.find("WARNING", pos) == std::string::npos); // once, not per body
+	REQUIRE(load(follower, fn_old, 1).find("rlnBodySigmaOffset") == std::string::npos);
+	for (int b = 0; b < 2; b++)
+	{
+		REQUIRE(leader.hasNoOffsetPrior(b));
+		REQUIRE(follower.hasNoOffsetPrior(b));
+		REQUIRE(leader.sigma_offset_bodies[b] == 0.);
+	}
+	// Copy constructor, copy assignment, clear(), and initialise() lifecycle
+	const MlModel copy = leader;
+	REQUIRE(copy.hasNoOffsetPrior(1));
+	MlModel assigned;
+	assigned = leader;
+	REQUIRE(assigned.hasNoOffsetPrior(0));
+	REQUIRE(assigned.hasNoOffsetPrior(1));
+	assigned.clear();
+	REQUIRE_FALSE(assigned.hasNoOffsetPrior(0));
+	MlModel reused;
+	reused = leader;
+	reused.ori_size = 16;
+	reused.padding_factor = 2;
+	reused.ref_dim = 3;
+	reused.data_dim = 2;
+	reused.interpolator = TRILINEAR;
+	reused.r_min_nn = 10;
+	reused.nr_classes = 1;
+	reused.nr_bodies = 2;
+	reused.nr_groups = 1;
+	reused.nr_optics_groups = 1;
+	reused.initialise();
+	REQUIRE_FALSE(reused.hasNoOffsetPrior(0));
+	REQUIRE_FALSE(reused.hasNoOffsetPrior(1));
+
+	// Single-body STAR file (nr_bodies == 1) never triggers multi-body no-offset-prior override
+	const FileName fn_single = writeBodies(EMDL_BODY_SIGMA_OFFSET, 2.0, 1);
+	MlModel single_body;
+	(void)load(single_body, fn_single, 1, 1);
+	REQUIRE_FALSE(single_body.hasNoOffsetPrior(0));
+
+	// Explicit rlnBodySigmaOffsetAngst = 2.0 (Gaussian prior, no warning)
+	const FileName fn_new = writeBodies(EMDL_BODY_SIGMA_OFFSET_ANGSTROM, 2.0);
+	MlModel angst;
+	REQUIRE(load(angst, fn_new, 0).find("rlnBodySigmaOffset") == std::string::npos);
+	for (int b = 0; b < 2; b++)
+	{
+		REQUIRE_FALSE(angst.hasNoOffsetPrior(b));
+		REQUIRE(angst.sigma_offset_bodies[b] == 2.);
+	}
+
+	// Explicit rlnBodySigmaOffsetAngst = 0.0 (zero-sigma prior, no warning, hasNoOffsetPrior == false)
+	const FileName fn_zero = writeBodies(EMDL_BODY_SIGMA_OFFSET_ANGSTROM, 0.0);
+	MlModel angst_zero;
+	REQUIRE(load(angst_zero, fn_zero, 0).find("rlnBodySigmaOffset") == std::string::npos);
+	for (int b = 0; b < 2; b++)
+	{
+		REQUIRE_FALSE(angst_zero.hasNoOffsetPrior(b));
+		REQUIRE(angst_zero.sigma_offset_bodies[b] == 0.);
+	}
+	REQUIRE_FALSE(MlModel().hasNoOffsetPrior(0)); // not multi-body
 }

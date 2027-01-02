@@ -14706,7 +14706,8 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 if (mymodel.data_dim == 3 || mydata.is_tomo)
                     myprior_z = ZZ(exp_prior);
             }
-            const bool offset_zero_fix = (!neon_env::stockParity() && !relionHelixStockBugCompat() && my_sigma2_offset_x < 0.0001);
+            const bool body_no_offset_prior = (offset_range_x <= 0. && mymodel.hasNoOffsetPrior(ibody));
+            const bool offset_zero_fix = (!neon_env::stockParity() && !relionHelixStockBugCompat() && !body_no_offset_prior && my_sigma2_offset_x < 0.0001);
             RFLOAT min_off_dist2_mean = LARGE_NUMBER;
             if (offset_zero_fix)
             {
@@ -14748,6 +14749,13 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                     pdf_offset_count ++;
                     continue;
                 }
+                if (my_sigma2_offset_x < 0.0001)
+                {
+                    // Avoid float divide-by-zero UB when sigma2_offset == 0 (e.g. deprecated rlnBodySigmaOffset or RELION_STOCK_PARITY=1).
+                    pdf_offset_mean += (RFLOAT)1.;
+                    pdf_offset_count ++;
+                    continue;
+                }
                 RFLOAT tdiff2 = 0.;
                 if ( (!do_helical_refine) || (ignore_helical_symmetry) )
                     tdiff2 += (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * my_sigma2_offset_x);
@@ -14763,13 +14771,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
 
                 // P(offset|sigma2_offset)
                 // This is the probability of the offset, given the model offset and variance.
-                RFLOAT pdf_offset;
-                if (my_sigma2_offset_x < 0.0001)
-                    pdf_offset_mean += ( tdiff2 > 0.) ? 0. : 1.;
-                else
-                {
-                    pdf_offset_mean += exp(tdiff2) / my_offset_norm;
-                }
+                pdf_offset_mean += exp(tdiff2) / my_offset_norm;
                 pdf_offset_count ++;
             }
         }
@@ -14783,6 +14785,122 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
         const bool hoist_pdf_offset = (weight_opt_mode > 0) &&
             !(helix_bug_compat_w && do_helical_refine && !ignore_helical_symmetry);
         std::vector<RFLOAT> hoisted_pdf_offset;
+
+        // When offset_zero_fix pins translations to the nearest-prior shift, re-anchor
+        // exp_min_diff2 to the minimum diff2 among allowed (non-zero-prior) poses so exp(-diff2)
+        // cannot underflow to 0 on CPU (especially in FP32, threshold 88) while keeping
+        // log(exp_sum_weight) - exp_min_diff2 and normalized weights mathematically invariant.
+        const bool body_no_offset_prior_all = (offset_range_x <= 0. && mymodel.hasNoOffsetPrior(ibody));
+        const bool offset_zero_fix_all = (!neon_env::stockParity() && !helix_bug_compat_w && !body_no_offset_prior_all && my_sigma2_offset_x < 0.0001);
+        if (offset_zero_fix_all && exp_itrans_max >= exp_itrans_min)
+        {
+            RFLOAT min_allowed_diff2 = LARGE_NUMBER;
+            const long int ntr_all = exp_itrans_max - exp_itrans_min + 1;
+            const long int over_stride = exp_nr_oversampled_rot * exp_nr_oversampled_trans;
+            std::vector<char> allowed_tr((size_t)ntr_all, 0);
+            for (int exp_iclass = exp_iclass_min; exp_iclass <= exp_iclass_max; exp_iclass++)
+            {
+                RFLOAT pr_x = 0., pr_y = 0., pr_z = 0.;
+                if (mymodel.nr_bodies > 1)
+                {
+                    pr_x = pr_y = pr_z = 0.;
+                }
+                else if (mymodel.ref_dim == 2 && !do_helical_refine)
+                {
+                    pr_x = XX(mymodel.prior_offset_class[exp_iclass]);
+                    pr_y = YY(mymodel.prior_offset_class[exp_iclass]);
+                }
+                else
+                {
+                    pr_x = XX(exp_prior);
+                    pr_y = YY(exp_prior);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                        pr_z = ZZ(exp_prior);
+                }
+                if (do_helical_refine && !ignore_helical_symmetry)
+                {
+                    RFLOAT pr_len2 = pr_x * pr_x + pr_y * pr_y +
+                        ((mymodel.data_dim == 3 || mydata.is_tomo) ? pr_z * pr_z : (RFLOAT)0.);
+                    if (pr_len2 > 0.00001)
+                    {
+                        RFLOAT rot_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_ROT);
+                        RFLOAT tilt_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_TILT);
+                        RFLOAT psi_deg = DIRECT_A2D_ELEM(exp_metadata, metadata_offset, METADATA_PSI);
+                        transformCartesianAndHelicalCoords(pr_x, pr_y, pr_z, pr_x, pr_y, pr_z,
+                                                           rot_deg, tilt_deg, psi_deg,
+                                                           (mymodel.data_dim == 3 || mydata.is_tomo) ? 3 : 2,
+                                                           CART_TO_HELICAL_COORDS);
+                    }
+                }
+                RFLOAT min_d2 = LARGE_NUMBER;
+                for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++)
+                {
+                    const RFLOAT ox = old_offset_x + sampling.translations_x[itrans];
+                    const RFLOAT oy = old_offset_y + sampling.translations_y[itrans];
+                    RFLOAT d2 = 0.;
+                    if ((!do_helical_refine) || (ignore_helical_symmetry))
+                        d2 += (ox - pr_x) * (ox - pr_x);
+                    d2 += (oy - pr_y) * (oy - pr_y);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    {
+                        const RFLOAT oz = old_offset_z + sampling.translations_z[itrans];
+                        if ((!do_helical_refine) || (ignore_helical_symmetry))
+                            d2 += (oz - pr_z) * (oz - pr_z);
+                    }
+                    if (d2 < min_d2)
+                        min_d2 = d2;
+                }
+                std::fill(allowed_tr.begin(), allowed_tr.end(), 0);
+                for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++)
+                {
+                    const RFLOAT ox = old_offset_x + sampling.translations_x[itrans];
+                    const RFLOAT oy = old_offset_y + sampling.translations_y[itrans];
+                    RFLOAT d2 = 0.;
+                    if ((!do_helical_refine) || (ignore_helical_symmetry))
+                        d2 += (ox - pr_x) * (ox - pr_x);
+                    d2 += (oy - pr_y) * (oy - pr_y);
+                    if (mymodel.data_dim == 3 || mydata.is_tomo)
+                    {
+                        const RFLOAT oz = old_offset_z + sampling.translations_z[itrans];
+                        if ((!do_helical_refine) || (ignore_helical_symmetry))
+                            d2 += (oz - pr_z) * (oz - pr_z);
+                    }
+                    if (d2 <= min_d2 + (RFLOAT)1e-6)
+                        allowed_tr[(size_t)(itrans - exp_itrans_min)] = 1;
+                }
+                for (long int idir = exp_idir_min, iorient = 0; idir <= exp_idir_max; idir++)
+                {
+                    for (long int ipsi = exp_ipsi_min; ipsi <= exp_ipsi_max; ipsi++, iorient++)
+                    {
+                        RFLOAT pdf_ori;
+                        if (do_skip_align || do_skip_rotate)
+                            pdf_ori = mymodel.pdf_class[exp_iclass];
+                        else if (mymodel.orientational_prior_mode == NOPRIOR)
+                            pdf_ori = DIRECT_MULTIDIM_ELEM(mymodel.pdf_direction[exp_iclass], idir);
+                        else
+                            pdf_ori = exp_directions_prior[idir] * exp_psi_prior[ipsi];
+                        if (pdf_ori <= (RFLOAT)0.)
+                            continue;
+                        const long int iorientclass = exp_iclass * exp_nr_dir * exp_nr_psi + iorient;
+                        long int ihidden = iorientclass * exp_nr_trans;
+                        for (long int itrans = exp_itrans_min; itrans <= exp_itrans_max; itrans++, ihidden++)
+                        {
+                            if (!allowed_tr[(size_t)(itrans - exp_itrans_min)])
+                                continue;
+                            long int ihidden_over = ihidden * over_stride;
+                            for (long int ov = 0; ov < over_stride; ov++, ihidden_over++)
+                            {
+                                const RFLOAT val = DIRECT_A1D_ELEM(exp_Mweight, ihidden_over);
+                                if (val >= (RFLOAT)0. && val < min_allowed_diff2)
+                                    min_allowed_diff2 = val;
+                            }
+                        }
+                    }
+                }
+            }
+            if (min_allowed_diff2 < LARGE_NUMBER)
+                exp_min_diff2 = min_allowed_diff2;
+        }
 
         for (int exp_iclass = exp_iclass_min; exp_iclass <= exp_iclass_max; exp_iclass++)
         {
@@ -14824,7 +14942,8 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                 }
             }
 
-            const bool offset_zero_fix_c = (!neon_env::stockParity() && !helix_bug_compat && my_sigma2_offset_x < 0.0001);
+            const bool body_no_offset_prior_c = (offset_range_x <= 0. && mymodel.hasNoOffsetPrior(ibody));
+            const bool offset_zero_fix_c = (!neon_env::stockParity() && !helix_bug_compat && !body_no_offset_prior_c && my_sigma2_offset_x < 0.0001);
             RFLOAT min_off_dist2_c = LARGE_NUMBER;
             if (offset_zero_fix_c)
             {
@@ -14871,6 +14990,10 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                         }
                         po = (d2 > min_off_dist2_c + (RFLOAT)1e-6) ? (RFLOAT)0. : (RFLOAT)1.;
                     }
+                    else if (my_sigma2_offset_x < 0.0001)
+                    {
+                        po = (RFLOAT)1.;
+                    }
                     else
                     {
                         RFLOAT tdiff2 = 0.;
@@ -14884,7 +15007,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                                 tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
                         }
                         tdiff2 *= pix2;
-                        po = (my_sigma2_offset_x < 0.0001) ? ((tdiff2 > 0.) ? (RFLOAT)0. : (RFLOAT)1.) : (exp(tdiff2) / my_offset_norm);
+                        po = exp(tdiff2) / my_offset_norm;
                     }
                     if (pdf_offset_mean > 0.)
                         po /= pdf_offset_mean;
@@ -14960,6 +15083,10 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                                 }
                                 pdf_offset = (d2 > min_off_dist2_c + (RFLOAT)1e-6) ? (RFLOAT)0. : (RFLOAT)1.;
                             }
+                            else if (my_sigma2_offset_x < 0.0001)
+                            {
+                                pdf_offset = (RFLOAT)1.;
+                            }
                             else
                             {
                                 RFLOAT tdiff2 = 0.;
@@ -14973,10 +15100,7 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                                         tdiff2 += (offset_z - myprior_z) * (offset_z - myprior_z) / (-2. * my_sigma2_offset_z);
                                 }
                                 tdiff2 *= my_pixel_size * my_pixel_size;
-                                if (my_sigma2_offset_x < 0.0001)
-                                    pdf_offset = ( tdiff2 > 0.) ? 0. : 1.;
-                                else
-                                    pdf_offset = exp ( tdiff2 ) / my_offset_norm;
+                                pdf_offset = exp ( tdiff2 ) / my_offset_norm;
                             }
                             if (pdf_offset_mean > 0.)
                                 pdf_offset /= pdf_offset_mean;
@@ -15005,17 +15129,20 @@ void MlOptimiser::convertAllSquaredDifferencesToWeights(long int part_id, int ib
                                 {
                                     // Set the weight base to the probability of the parameters given the prior
                                     RFLOAT weight = pdf_orientation * pdf_offset;
-                                    RFLOAT diff2 = DIRECT_A1D_ELEM(exp_Mweight, ihidden_over) - exp_min_diff2;
-                                    // next line because of numerical precision of exp-function
+                                    if (weight > (RFLOAT)0.)
+                                    {
+                                        RFLOAT diff2 = DIRECT_A1D_ELEM(exp_Mweight, ihidden_over) - exp_min_diff2;
+                                        // next line because of numerical precision of exp-function
 #ifdef RELION_SINGLE_PRECISION
-                                    if (diff2 > 88.)
-                                        weight = 0.;
+                                        if (diff2 > 88.)
+                                            weight = 0.;
 #else
-                                    if (diff2 > 700.)
-                                        weight = 0.;
+                                        if (diff2 > 700.)
+                                            weight = 0.;
 #endif
-                                    // TODO: use tabulated exp function?
-                                    else weight *= exp(-diff2);
+                                        // TODO: use tabulated exp function?
+                                        else weight *= exp(-diff2);
+                                    }
 
 
                                     //std::cerr << "ihidden_over= "<<ihidden_over << " weight= " << weight << " diff2= " << diff2
