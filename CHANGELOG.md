@@ -2,6 +2,15 @@
 
 All notable changes in **RELION-5 Neon** relative to upstream **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) are documented here.
 
+## [v5.1.3] - 2027-01-02
+
+Patch release integrating pull request #10 on top of `v5.1.2`.
+
+### Highlights
+- **Multi-Body Deprecated `rlnBodySigmaOffset` Stock Parity & Warning (PR #10 by `@genisvalentin`)**: Restored Stock RELION 5 behavior (no offset prior) and added a once-per-file rank-0 `stderr` warning when a Multi-Body STAR file uses the deprecated `rlnBodySigmaOffset` column (whose value is ignored by upstream RELION, leaving `sigma_offset_bodies = 0`, which had triggered `offset_zero_fix` in `v5.1.0`-`v5.1.2` and collapsed translational search to the central shift). Added `MlModel::hasNoOffsetPrior(ibody)` across CPU (`src/ml_optimiser.cpp`), GPU/ALTCPU/HIP/SYCL (`src/acc/acc_ml_optimiser_impl.h`), and batched Multi-Body GPU (`src/acc/cuda/a2_batch_driver.cuh`). Explicit `rlnBodySigmaOffsetAngst` (including `= 0`) is unchanged.
+- **Zero-Sigma Hardening & GUI Help Fix**: Eliminated float divide-by-zero UB (`UBSan`) across all 5 zero-sigma `else` branches (`src/ml_optimiser.cpp` and `src/acc/acc_ml_optimiser_impl.h`), fixed a CPU `offset_zero_fix` underflow / `0 * inf = NaN` crash on FP32 and FP64 CPU builds by re-anchoring `exp_min_diff2` over non-zero-prior poses and guarding `exp(-diff2)` on `weight > 0`, reset `no_offset_prior_bodies` in `MlModel::initialise()`, and updated the Multi-Body "Body STAR file" GUI help example in `src/pipeline_jobs.cpp` to `_rlnBodySigmaOffsetAngst` (with units).
+- **Verification**: `20/20` CTest suites (`148` Catch2 cases [`134` CPU + `14` GPU], `16` CLI regressions including `cli_multibody_sigma_offset`), `mpirun -np 3 relion_mpi_tests`, `PERF-03` Multi-Body GPU parity, `8/8` NVIDIA `compute-sanitizer` runs (`memcheck`, `racecheck`, `synccheck`, `initcheck` on `MULTIBODY_BATCH=0` and `2`, `0/0/0/0`), CPU `ASan+UBSan` (`0` errors on live Multi-Body CPU runs), all 5 CI-matrix builds (`CPU FP64`, `CPU FP32`, `ALTCPU`, `CUDA Release`, `CUDA DoublePrec_ACC=ON`), and 2,000-particle real-data EMPIAR-10028 `360px` 2-body validation (restoring `37`/`52` distinct shifts and `CC = 1.00000000` vs flat prior under `RELION_STOCK_PARITY=1`, including `--continue`).
+
 ## [v5.1.2] - 2026-12-30
 
 Community patch release integrating pull requests #7, #8, and #9 on top of `v5.1.1`.
