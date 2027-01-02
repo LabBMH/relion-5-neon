@@ -210,7 +210,7 @@ public:
 	std::vector<bool> no_offset_prior_bodies;
 	bool hasNoOffsetPrior(int ibody) const
 	{
-		return ibody >= 0 && (size_t)ibody < no_offset_prior_bodies.size() && no_offset_prior_bodies[ibody];
+		return nr_bodies > 1 && ibody >= 0 && (size_t)ibody < no_offset_prior_bodies.size() && no_offset_prior_bodies[ibody];
 	}
 
 	// Is this body kept fixed in refinement?

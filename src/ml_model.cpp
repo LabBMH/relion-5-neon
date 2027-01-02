@@ -218,6 +218,7 @@ void MlModel::initialise(bool _do_grad, bool _pseudo_halfsets)
 	sigma_tilt_bodies.resize(nr_bodies, 0.);
 	sigma_psi_bodies.resize(nr_bodies, 0.);
 	sigma_offset_bodies.resize(nr_bodies, 0.);
+	no_offset_prior_bodies.assign(nr_bodies, false);
 	keep_fixed_bodies.resize(nr_bodies, 0);
 	pointer_body_overlap.resize(nr_bodies, nr_bodies);
 	max_radius_mask_bodies.resize(nr_bodies, -1);
@@ -1742,6 +1743,7 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 	std::vector<int> relatives_to;
 	Matrix1D<RFLOAT> one_direction(3);
 	bool has_rotate_directions = false;
+	bool warned_deprecated_sigma_offset = false;
 	FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)
 	{
 		MD.getValue(EMDL_BODY_MASK_NAME, fn_mask);
@@ -1856,9 +1858,12 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 			// Stock RELION reads this deprecated label (in pixels) but does not use its value: there is no prior on the offsets
 			sigma_offset_bodies[nr_bodies] = 0.;
 			no_offset_prior_bodies[nr_bodies] = true;
-			if (rank == 0 && nr_bodies == 0)
+			if (rank == 0 && !warned_deprecated_sigma_offset)
+			{
+				warned_deprecated_sigma_offset = true;
 				std::cerr << "WARNING: " << fn_masks << " contains the deprecated column rlnBodySigmaOffset. Its values are ignored: "
 				          << "there will be no prior on the offsets of the bodies. To use a prior, provide rlnBodySigmaOffsetAngst (in Angstroms) instead." << std::endl;
+			}
 		}
 		else
 		{
